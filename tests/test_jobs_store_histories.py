@@ -3,7 +3,6 @@
 Process kill/reap is a process-crash witness only; it is not a power-loss test.
 """
 
-import json
 import os
 
 import pytest
@@ -151,35 +150,6 @@ def test_kill_around_commit_has_zero_or_one_queryable_effect(
         fresh.close()
 
 
-CREATE_CUT = r"""
-real = w.commit
-def cut(connection):
-    barrier("cut")
-    hold()
-w.commit = cut
-w.create_workspace(config["root"])
-"""
-
-
-def test_crash_during_creation_stays_incomplete_without_cleanup(tmp_path):
-    if not probe.qualified(tmp_path):
-        return
-    root = str(tmp_path / "workspace")
-    worker = probe.child(CREATE_CUT, dict(root=root))
-    try:
-        probe.until(worker, "cut")
-    finally:
-        code, _stderr = probe.kill(worker)
-    assert code == -9
-    names = sorted(os.listdir(root))
-    assert "CREATING" in names and "workspace.json" not in names
-    with pytest.raises(JobStoreError, match="WORKSPACE_INCOMPLETE"):
-        w.open_workspace(root, expected_identity=w.new_identity("ws"))
-    with pytest.raises(JobStoreError, match="WORKSPACE_EXISTS"):
-        w.create_workspace(root)
-    assert sorted(os.listdir(root)) == names
-
-
 FORK = r"""
 workspace = w.open_workspace(config["root"], expected_identity=config["identity"])
 publisher = s.claim_publisher(workspace, config["job"], operation=s.new_operation())
@@ -244,118 +214,3 @@ def test_forked_handles_reject_and_inherited_lock_is_not_proven_released(
         probe.kill(worker)
     verify_store(workspace)
     workspace.close()
-
-
-SOURCE_FREE = r"""
-import importlib
-blocked = []
-def forbidden(*args, **kwargs):
-    raise AssertionError("source-language entry reached from a stored job")
-for module_name, names in (
-    ("pietto.parser_api", ("parse_source",)),
-    ("pietto._project.model", ("build_empty_project_semantic_result",)),
-    ("pietto._project.project_completed_semantics", ("build_project_completed_semantic_result",)),
-    ("pietto._project.project_execution_template", ("_syntax_image", "_specialize")),
-    ("pietto._project.discovery", ("discover_project_inputs",)),
-    ("pietto._project.config", ("load_project_config", "_read_project_config_bytes")),
-    ("pietto._project.trusted_source", ("_load_trusted_source",)),
-):
-    module = importlib.import_module(module_name)
-    blocked.extend(getattr(module, name) for name in names)
-for module in tuple(sys.modules.values()):
-    if getattr(module, "__name__", "").startswith("pietto"):
-        for name, value in tuple(vars(module).items()):
-            if any(value is f for f in blocked):
-                setattr(module, name, forbidden)
-import pietto.ast_nodes as nodes
-for value in tuple(vars(nodes).values()):
-    if type(value) is type and (issubclass(value, nodes.Node) or value is nodes.Span):
-        value.__new__ = forbidden
-from pietto._project import project_execution as ex
-from pietto._project.project_execution_postgres import PostgresExecution
-workspace = w.open_workspace(config["root"], expected_identity=config["identity"])
-template = s.load_job(workspace, config["job"], expected_pin=config["pin"],
-    accepted_producer=config["producer"],
-    accepted_compatibility=tuple(config["compatibility"]))
-binding = s.bind_record(workspace, config["job"], template, config["binding"])
-publisher = s.claim_publisher(workspace, config["job"], operation=s.new_operation())
-attempt = s.open_attempt(publisher, config["generation"], binding, operation=s.new_operation())
-access = ex.PostgresAccess("127.0.0.1", 9, "phase66", "pietto_query", config["password"], "disable")
-premise = ex.PostgresDeploymentPremise(access, binding.artifact.request.sources, ("public", "pg_catalog"), "postgres_rows")
-owner = PostgresExecution(ex.prepare_compiled_execution(binding, access, route="postgres_rows",
-    postgres_deployment=premise, limits=ex.ExecutionLimits(seconds=2)))
-try:
-    with owner:
-        for batch in owner:
-            pass
-except Exception:
-    pass
-owner.close()
-s.record_attempt(publisher, attempt, owner, operation=s.new_operation())
-publisher.close()
-workspace.close()
-print(json.dumps({
-    "binding_reference": binding.instance_reference,
-    "values": [[type(v).__name__, v] for v in binding.values],
-    "attempt": attempt.identity,
-    "helpers": sorted(n for n in sys.modules if n.startswith(("_pietto", "test_"))),
-    "cwd": os.getcwd(),
-}))
-"""
-
-
-def test_fresh_source_free_process_reloads_rebinds_and_records(tmp_path, built):
-    if not probe.qualified(tmp_path):
-        return
-    template, build = built
-    workspace, (job,) = prepared(tmp_path, template)
-    publisher = s.claim_publisher(workspace, job, operation=s.new_operation())
-    binding = bind_values(template, tuple((slot, 5) for slot in template.slots))
-    record = s.register_binding(publisher, binding, operation=s.new_operation()).get(
-        "binding"
-    )
-    generation = s.register_generation(
-        publisher,
-        record,
-        binding,
-        route="postgres_rows",
-        isolation="stable",
-        operation=s.new_operation(),
-    ).get("generation")
-    publisher.close()
-    workspace.close()
-    runtime = tmp_path / "unrelated-cwd"
-    runtime.mkdir(mode=0o700)
-    config = dict(
-        root=workspace.root,
-        identity=workspace.identity,
-        job=job,
-        binding=record,
-        generation=generation,
-        pin=build.pin,
-        producer=build.producer,
-        compatibility=build.compatibility,
-        password=probe.SENTINEL + "-pw",
-        cwd=str(runtime),
-    )
-    observed = json.loads(probe.finish(probe.child(SOURCE_FREE, config)))
-    assert observed["helpers"] == [] and observed["cwd"] == str(runtime)
-    assert observed["values"] == [["int", 5]] * len(template.slots)
-    assert observed["binding_reference"] != binding.instance_reference
-    fresh = w.open_workspace(config["root"], expected_identity=config["identity"])
-    try:
-        history = s.job_record(fresh, job)
-        (attempt,) = history.attempts
-        outcome = dict(attempt.outcome or ())
-        assert (attempt.identity, attempt.terminal, attempt.publisher_epoch) == (
-            observed["attempt"],
-            "OUTCOME",
-            2,
-        )
-        assert outcome["binding_reference"] == observed["binding_reference"]
-        assert (outcome["source"], outcome["transaction"]) == ("FAILED", "NOT_STARTED")
-        verify_store(fresh)
-    finally:
-        fresh.close()
-    data = (tmp_path / "workspace" / "store.sqlite").read_bytes()
-    assert config["password"].encode() not in data

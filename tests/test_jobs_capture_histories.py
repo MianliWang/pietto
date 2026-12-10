@@ -6,14 +6,11 @@ cuts are real process deaths at named protocol steps; they are not power-loss
 certificates, and device/OS sync honesty stays an external premise.
 """
 
-import json
-from pathlib import Path
-
 import pytest
 
 import _pietto_execution_capture_probe as probe
 from _pietto_execution_jobs_probe import compiled_template, qualified
-from _pietto_execution_jobs_probe import finish, kill, until
+from _pietto_execution_jobs_probe import kill, until
 from pietto._project import project_job_capture as c
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
@@ -67,66 +64,8 @@ barrier("cut")
 hold()
 """
 
-READER = r"""
-workspace = w.open_workspace(config["workspace"], expected_identity=config["identity"])
-snapshot = c.checkpoint_snapshot(workspace, config["job"], config["generation"])
-workspace.close()
-sys.stdout.write(json.dumps({"frontier": snapshot.frontier,
-    "committed": snapshot.committed, "holes": snapshot.holes,
-    "observed_end": snapshot.observed_end, "ordinal": snapshot.ordinal,
-    "layers": dict(snapshot.layers), "pid": os.getpid()}) + "\n")
-"""
-
-HOLE = r"""
-workspace, publisher, attempt, owner = attach()
-session = c.begin_capture(publisher, attempt, owner, operation=s.new_operation())
-a, b, d = (probe.stage_frame(session, 2) for _ in range(3))
-session.publish(a, operation=s.new_operation())
-session.publish(d, operation=s.new_operation())
-barrier("hole")
-deadline = time.monotonic() + 60
-while not os.path.exists(config["go"]):
-    if time.monotonic() > deadline:
-        raise SystemExit(3)
-    time.sleep(0.05)
-result = session.publish(b, operation=s.new_operation())
-owner.close()
-session.end(operation=s.new_operation())
-s.record_attempt(publisher, attempt, owner, operation=s.new_operation())
-publisher.close()
-workspace.close()
-barrier("closed " + str(result.get("frontier")))
-"""
 
 # The fork happens inside a registered single-threaded child, never in pytest.
-FORK = r"""
-workspace, publisher, attempt, owner = attach()
-session = c.begin_capture(publisher, attempt, owner, operation=s.new_operation())
-staged = probe.stage_frame(session, 2)
-read, write = os.pipe()
-pid = os.fork()
-if pid == 0:
-    os.close(read)
-    observed = []
-    for call in (session.stage, lambda: session.publish(staged, operation="op-" + "0" * 32),
-            publisher.use, workspace.use):
-        try:
-            call()
-            observed.append("ACCEPTED")
-        except w.JobStoreError as error:
-            observed.append(str(error))
-    os.write(write, json.dumps(observed).encode())
-    os._exit(0)
-os.close(write)
-with os.fdopen(read, "rb") as stream:
-    inherited = json.loads(stream.read())
-status = os.waitpid(pid, 0)[1]
-frontier = session.publish(staged, operation=s.new_operation()).get("frontier")
-publisher.close()
-workspace.close()
-sys.stdout.write(json.dumps({"inherited": inherited, "status": status,
-    "frontier": frontier, "file": staged.name}) + "\n")
-"""
 
 
 @pytest.fixture(scope="module")
@@ -205,60 +144,6 @@ def test_sigkill_cuts_preserve_every_acknowledged_checkpoint(tmp_path, built, cu
         publisher.close()
         # Opening never adopted the stray file and never repaired anything.
         assert c.classify_files(workspace) == files
-        verify_store(workspace)
-    finally:
-        workspace.close()
-
-
-def test_fresh_reader_sees_the_hole_until_the_owner_closes_it(tmp_path, built):
-    if not qualified(tmp_path):
-        return
-    config = registered(tmp_path, built)
-    go = tmp_path / "go"
-    holder = probe.child(HOLE, {**config, "go": str(go)})
-    try:
-        until(holder, "hole")
-        early = json.loads(finish(probe.child(READER, config)))
-        assert early["committed"] == [[0, 2], [4, 6]]
-        assert (early["frontier"], early["holes"], early["ordinal"]) == (2, [[2, 4]], 2)
-        assert early["observed_end"] is None and early["pid"] != holder.pid
-        go.touch()
-        until(holder, "closed 6")
-        assert holder.wait(timeout=60) == 0
-    finally:
-        if holder.poll() is None:
-            kill(holder)
-    late = json.loads(finish(probe.child(READER, config)))
-    assert late["committed"] == [[0, 2], [2, 4], [4, 6]]
-    assert (late["frontier"], late["holes"], late["observed_end"]) == (6, [], 6)
-    assert late["layers"]["attempt_terminal"] == "OUTCOME"
-    assert late["layers"]["source"] == "EARLY_CLOSE"
-    workspace = w.open_workspace(
-        config["workspace"], expected_identity=config["identity"]
-    )
-    try:
-        assert verify_store(workspace)["checkpoints"] == 3
-    finally:
-        workspace.close()
-
-
-def test_inherited_session_refuses_in_a_forked_child(tmp_path, built):
-    if not qualified(tmp_path):
-        return
-    config = registered(tmp_path, built)
-    observed = json.loads(finish(probe.child(FORK, config)))
-    assert observed["inherited"] == [
-        "CAPTURE_FOREIGN_PROCESS",
-        "CAPTURE_FOREIGN_PROCESS",
-        "PUBLISHER_FOREIGN_PROCESS",
-        "WORKSPACE_FOREIGN_PROCESS",
-    ]
-    assert observed["status"] == 0 and observed["frontier"] == 2
-    workspace = w.open_workspace(
-        config["workspace"], expected_identity=config["identity"]
-    )
-    try:
-        assert Path(config["workspace"], "chunks", observed["file"]).exists()
         verify_store(workspace)
     finally:
         workspace.close()

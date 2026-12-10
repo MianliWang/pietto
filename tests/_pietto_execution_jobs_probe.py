@@ -22,6 +22,8 @@ STORAGE_CLASS_VARIABLE = "PIETTO_STORAGE_CLASS"
 STORAGE_CLASSES = ("hosted-refusal", "qualified", "report")
 # This session's --pietto-storage-class value, set by tests/conftest.py.
 STORAGE_CLASS_OPTION = None
+# The job store's smallest workspace budget.
+MIN_BUDGET = 8 * 1024 * 1024
 
 
 def compiled_template(
@@ -77,57 +79,33 @@ def qualified(path):
     """True on the allowlisted profile. Otherwise assert the explicit refusal,
     then act by the storage class: hosted-refusal returns False, qualified
     fails and report skips as a counted not-run storage positive."""
-    from pietto import _dispatch
-    from pietto._project import project_job_workspace as w
+    import shutil
+
+    from pietto import execution
 
     declared = storage_class(option=STORAGE_CLASS_OPTION)
     refused = Path(path) / "refused-workspace"
-    # The extension links its own SQLite: there its public route answers.
-    native = _dispatch.claimed("api.execution")
     try:
-        if native:
-            _native_profile(refused)
-        else:
-            w.storage_profile(str(path))
-    except w.JobStoreError as error:
-        assert str(error) in (
+        execution.create_workspace(refused, budget_bytes=MIN_BUDGET)
+    except execution.RequestRejected as error:
+        detail = str(error.detail)
+        if not detail.startswith("WORKSPACE_PROFILE_"):
+            raise
+        assert detail in (
             "WORKSPACE_PROFILE_PLATFORM",
             "WORKSPACE_PROFILE_SQLITE",
             "WORKSPACE_PROFILE_FILESYSTEM",
         )
-        if not native:
-            try:
-                w.create_workspace(str(refused))
-            except w.JobStoreError as again:
-                assert str(again) == str(error)
-            else:
-                raise AssertionError("unqualified profile created a workspace")
         assert not refused.exists()
         if declared == "hosted-refusal":
             return False
         import pytest
 
         if declared == "qualified":
-            pytest.fail("PIETTO_STORAGE_REQUIRED " + str(error), pytrace=False)
-        pytest.skip("PIETTO_NOT_RUN storage-positive " + str(error))
-    return True
-
-
-def _native_profile(refused):
-    """Raise the extension's profile refusal as Python's JobStoreError; a
-    workspace it creates on a qualified profile is removed."""
-    import shutil
-
-    from pietto import execution
-    from pietto._project import project_job_workspace as w
-
-    try:
-        execution.create_workspace(refused, budget_bytes=w.MIN_BUDGET)
-    except execution.RequestRejected as error:
-        if not str(error.detail).startswith("WORKSPACE_PROFILE_"):
-            raise
-        raise w.JobStoreError(error.detail) from None
+            pytest.fail("PIETTO_STORAGE_REQUIRED " + detail, pytrace=False)
+        pytest.skip("PIETTO_NOT_RUN storage-positive " + detail)
     shutil.rmtree(refused)
+    return True
 
 
 def root_of(template):

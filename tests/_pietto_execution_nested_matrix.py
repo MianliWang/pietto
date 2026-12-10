@@ -17,26 +17,14 @@ No driver, pyarrow or database is loaded or reached.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from collections.abc import Iterable
+from dataclasses import dataclass
 import inspect
-from pathlib import Path
 import re
-import select
-import socket
-import sys
-import threading
-import time
 from typing import Any
 
-import pietto.execution as execution
-from pietto._project import project_execution_nested as nested
-from pietto._project import project_job_workspace as private_workspace
-from pietto.execution import _relay as relay
 
 ENTRIES = ("execute", "save", "save_recoverable", "recover", "relay_live")
-ROUTES = ("postgres_rows", "postgres_adbc", "mysql_rows")
 FLAT: frozenset[str] = frozenset()
 CLOSURES = (
     frozenset({"collect"}),
@@ -71,8 +59,6 @@ NO_SHAPE = frozenset(
     }
 )
 
-SENTINEL = "MATRIXSENTINELPW"
-WINDOW = 0.25
 DRIVERS = ("adbc_driver", "psycopg", "pyarrow", "mysql")
 COLLECTION_WORDS = frozenset(
     {
@@ -156,25 +142,6 @@ class Fact:
         return (self.connects, self.workspaces, self.sinks, self.files, self.threads)
 
 
-def operations(query: Any) -> frozenset[str]:
-    """The collection operations of the query's own compiled records."""
-    root = query._template.artifact.request.verification.completed.root
-    return nested.collection_operations(root.records)
-
-
-@contextmanager
-def seam(closure: frozenset[str] | None) -> Iterator[None]:
-    """Every gate's collection predicate reports `closure`; None keeps the
-    real predicate."""
-    real = nested.collection_operations
-    if closure is not None:
-        nested.collection_operations = lambda records: closure
-    try:
-        yield
-    finally:
-        nested.collection_operations = real
-
-
 def unclassified(module: Any) -> tuple[str, ...]:
     """Entries of ``module.__all__`` outside exactly one class or in a class
     their parameters contradict, and class names the module lacks."""
@@ -193,230 +160,6 @@ def unclassified(module: Any) -> tuple[str, ...]:
         ):
             wrong.add(name)
     return tuple(sorted(wrong))
-
-
-def public_call(
-    query: Any, entry: str, route: str, *, root: Path, port: int, premise=True
-) -> Callable[[], Any]:
-    """A zero-argument call of one public query entry on `route`; the access
-    points at `port` with the sentinel password, the workspace is never opened."""
-    sources = query._template.artifact.request.sources
-    schemas = tuple(dict.fromkeys(source.namespace for source in sources))
-    if route == "mysql_rows":
-        access: Any = execution.MySQLAccess(
-            "127.0.0.1", port, "matrix", "u", SENTINEL, "/dev/null", "u@%"
-        )
-        deployment: Any = execution.MySQLDeploymentPremise(schemas)
-    else:
-        access = execution.PostgresAccess("127.0.0.1", port, "matrix", "u", SENTINEL)
-        deployment = execution.PostgresDeploymentPremise(schemas + ("pg_catalog",))
-    arguments: dict[str, Any] = dict(
-        route=route, access=access, premise=deployment if premise else None
-    )
-    workspace = object.__new__(execution.WorkspaceRef)
-    object.__setattr__(workspace, "root", str(root))
-    object.__setattr__(workspace, "identity", "ws-" + "4" * 32)
-    if entry == "execute":
-        return lambda: execution.execute(query, **arguments)
-    if entry == "save":
-        return lambda: execution.save(
-            workspace, query, operation=execution.new_operation(), **arguments
-        )
-    if entry == "relay_live":
-        return lambda: execution.relay_live(
-            workspace,
-            query,
-            operation=execution.new_operation(),
-            **arguments,
-            sink_root=None,
-            expected_sink_identity="snk-" + "0" * 32,
-            sink_namespace="relay",
-            sink_epoch=1,
-            sink_retention="retention",
-            sink_budget_bytes=private_workspace.DEFAULT_BUDGET,
-        )
-    inputs = tuple(
-        execution.R2SourceInput(
-            source.namespace,
-            source.name,
-            "provider",
-            "v1",
-            "r1",
-            source.namespace,
-            "registry",
-            "SELECT 1",
-            ("id",),
-            "pietto_query",
-            "retained",
-        )
-        for source in sources
-    )
-
-    def r2() -> dict[str, Any]:
-        return dict(
-            query=query,
-            source_requirements=inputs,
-            operation=execution.new_operation(),
-            limits=execution.ExecutionLimits(),
-            **arguments,
-        )
-
-    if entry == "save_recoverable":
-        return lambda: execution.save_recoverable(workspace, **r2())
-    bundle = execution.export_bundle(query)
-    return lambda: execution.recover(
-        workspace,
-        job="job-" + "5" * 32,
-        generation="gen-" + "6" * 32,
-        checkpoint=None,
-        expected_pin=bundle.pin,
-        accepted_producer=bundle.producer,
-        accepted_compatibility=bundle.compatibility,
-        purpose="matrix recovery",
-        seconds=1,
-        **r2(),
-    )
-
-
-def _tree(base: Path) -> list[str]:
-    return sorted(str(path.relative_to(base)) for path in base.rglob("*"))
-
-
-class Witness:
-    """One test function's effect witnesses over the cells it drives."""
-
-    def __init__(self, base: Path) -> None:
-        self.base = Path(base)
-        self.workspaces = 0
-        self.sinks = 0
-        self._pending: list[Fact] = []
-
-    def __enter__(self) -> Witness:
-        self._listener = socket.create_server(("127.0.0.1", 0))
-        self._listener.setblocking(False)
-        self.port = self._listener.getsockname()[1]
-        self._real = opener, resolver = (
-            private_workspace.open_workspace,
-            relay._sink_target,
-        )
-
-        def open_workspace(*arguments: Any, **keywords: Any) -> Any:
-            self.workspaces += 1
-            return opener(*arguments, **keywords)
-
-        def sink_target(*arguments: Any) -> Any:
-            self.sinks += 1
-            return resolver(*arguments)
-
-        private_workspace.open_workspace = open_workspace
-        relay._sink_target = sink_target
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        private_workspace.open_workspace, relay._sink_target = self._real
-        self._listener.close()
-
-    def accepted(self, window: float = WINDOW) -> int:
-        """Connections the listener receives within the whole `window`, so a
-        handshake the kernel completes late still counts here."""
-        deadline = time.monotonic() + window
-        count = 0
-        while select.select(
-            [self._listener], [], [], max(0.0, deadline - time.monotonic())
-        )[0]:
-            try:
-                connection, _ = self._listener.accept()
-            except BlockingIOError:
-                continue
-            connection.close()
-            count += 1
-        return count
-
-    def observe(self, call: Callable[[], Any]) -> dict[str, Any]:
-        """The word and the in-process effects of one call."""
-        files, threads = _tree(self.base), set(threading.enumerate())
-        modules, workspaces, sinks = set(sys.modules), self.workspaces, self.sinks
-        chained = leaked = False
-        try:
-            value = call()
-        except execution.RequestRejected as error:
-            code, detail = error.code, error.detail
-            chained = error.__cause__ is not None or error.__context__ is not None
-            leaked = SENTINEL in f"{error}{error!r}{code}{detail}"
-        except Exception as error:  # recorded: no public entry may raise it
-            code, detail = "RAISED:" + type(error).__name__, None
-            leaked = SENTINEL in f"{error}{error!r}"
-        else:
-            code, detail = "ADMIT", type(value).__name__
-            if hasattr(value, "close"):
-                value.close()
-        return dict(
-            code=code,
-            detail=detail,
-            chained=chained,
-            leaked=leaked,
-            workspaces=self.workspaces - workspaces,
-            sinks=self.sinks - sinks,
-            files=_tree(self.base) != files,
-            threads=bool(set(threading.enumerate()) - threads),
-            drivers=tuple(
-                sorted(n for n in set(sys.modules) - modules if n.startswith(DRIVERS))
-            ),
-        )
-
-    def drive(
-        self,
-        query: Any,
-        entry: str,
-        route: str,
-        *,
-        subject: str = "",
-        closure: frozenset[str] | None = None,
-        premise: bool = True,
-    ) -> None:
-        """Call one public entry twice under `seam(closure)`; its fact is
-        returned by the next ``settle``."""
-        call = public_call(
-            query,
-            entry,
-            route,
-            root=self.base / "never-opened",
-            port=self.port,
-            premise=premise,
-        )
-        operated = operations(query) if closure is None else closure
-        with seam(closure):
-            first = self.observe(call)
-            second = self.observe(call)
-        for flag in ("chained", "leaked", "files", "threads"):
-            first[flag] = first[flag] or second[flag]
-        again = (
-            second["code"],
-            second["detail"],
-            second["workspaces"],
-            second["sinks"],
-        )
-        fact = Fact(
-            subject,
-            query.dialect,
-            query.origin,
-            entry,
-            route,
-            operated,
-            again=again,
-            connects=-1,
-            **first,
-        )
-        self._pending.append(fact)
-
-    def settle(self) -> list[Fact]:
-        """Keep the original facts; a shared connection cannot name its caller."""
-        pending, self._pending = self._pending, []
-        shared_connects = self.accepted()
-        return [
-            replace(fact, connects=0, shared_connects=shared_connects)
-            for fact in pending
-        ]
 
 
 def _rank(word: tuple[str, str | None]) -> float:

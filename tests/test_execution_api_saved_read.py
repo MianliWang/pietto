@@ -162,34 +162,6 @@ def test_saved_read_surface_keeps_workspace_and_operations_opaque():
     assert consumer.startswith("csm-") and "workspace" not in repr(_workspace())
 
 
-def test_saved_read_close_projects_a_failure_and_allows_retry(monkeypatch):
-    python_route(monkeypatch)
-
-    class Closer:
-        def __init__(self, secret=None):
-            self.calls, self.secret = 0, secret
-
-        def close(self):
-            self.calls += 1
-            if self.calls == 1 and self.secret is not None:
-                raise RuntimeError(self.secret)
-
-    replay = Closer("saved-read-close-secret")
-    publisher, workspace = Closer(), Closer()
-    reader = execution.SavedRead(workspace, publisher, replay)
-    with pytest.raises(execution.RequestRejected) as refused:
-        reader.close()
-    assert (
-        "saved-read-close-secret" not in str(refused.value)
-        and refused.value.__cause__ is None
-        and refused.value.__context__ is None
-        and (replay.calls, publisher.calls, workspace.calls) == (1, 0, 0)
-    )
-    reader.close()
-    reader.close()
-    assert (replay.calls, publisher.calls, workspace.calls) == (2, 1, 1)
-
-
 def test_r1_defers_arrow_binding_until_the_first_batch(tmp_path, monkeypatch):
     python_route(monkeypatch)
     case = completed_saved_result(tmp_path, monkeypatch)

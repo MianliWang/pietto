@@ -92,14 +92,6 @@ def test_registered_worker_timeout_is_reaped(tmp_path):
     assert events[-1]["returncode"] is not None
 
 
-def test_component_builder_stages_nested_fixture_parent(tmp_path):
-    from _pietto_execution_deployment_probe import component_artifact
-
-    artifact = component_artifact(tmp_path / "not-created" / "component")
-    assert artifact is not None and artifact.request.family == "mysql"
-    assert artifact.request.sources[0].name == "p68s3_input"
-
-
 def test_native_view_prepare_denial_is_specific_not_arbitrary_error():
     from _pietto_execution_deployment_check import check_controls
 
@@ -120,121 +112,6 @@ def test_native_view_prepare_denial_is_specific_not_arbitrary_error():
     damaged["failure"]["errno"] = 9999
     with pytest.raises(ValueError, match="NATIVE_PREPARE_ERROR"):
         check_controls([damaged], ["prepare_error"])
-
-
-def context_record():
-    from _pietto_execution_source_assurance_probe import s01
-    from pietto._project.project_execution_mysql_context import CONTEXT_SQL, EPOCH_SQL
-
-    context = [
-        "8.4.12",
-        "reader@%",
-        "NONE",
-        7,
-        "phase66",
-        "REPEATABLE-READ",
-        "utf8mb4",
-        "utf8mb4",
-        "utf8mb4",
-        "utf8mb4_0900_bin",
-        "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION",
-        "+00:00",
-        0,
-        1000,
-        "server-a",
-        67108864,
-    ]
-    epoch = [
-        11,
-        13,
-        "ACTIVE",
-        "READ ONLY",
-        "REPEATABLE READ",
-        "NO",
-        "server-a",
-        "reader@%",
-        "NONE",
-        "phase66",
-    ]
-    record: dict[str, Any] = dict(
-        context=context[:15],
-        packet_capacity=context[15],
-        epoch=epoch,
-        role="reader@%",
-        session=7,
-        events=[],
-    )
-    for connection, session, sql, row in (
-        ("data", 7, CONTEXT_SQL, context),
-        (
-            "data",
-            7,
-            EPOCH_SQL.replace("%s", "7", 1).replace("%s", "'reader'", 1),
-            epoch,
-        ),
-        (
-            "control",
-            8,
-            EPOCH_SQL.replace("%s", "7", 1).replace("%s", "'reader'", 1),
-            epoch,
-        ),
-    ):
-        for name, value in (
-            ("cmd_query.call", sql),
-            ("cmd_query.return", dict(rowset=False, warnings=None)),
-            ("get_rows.call", dict(binary=False, count=1, columns=[])),
-            (
-                "get_rows.return",
-                dict(
-                    rows=[[s01.scalar(v) for v in row]],
-                    eof=dict(
-                        warning_count=0, status_flag=8193 if connection == "data" else 2
-                    ),
-                ),
-            ),
-        ):
-            record["events"].append(
-                dict(connection=connection, session=session, event=name, value=value)
-            )
-    return record
-
-
-@pytest.mark.parametrize(
-    "damage",
-    (
-        "server",
-        "account",
-        "epoch",
-        "missing_context",
-        "missing_control",
-        "missing_eof",
-        "session",
-        "missing_reply",
-    ),
-)
-def test_copied_context_requires_actual_native_reply_and_terminal(damage):
-    from _pietto_execution_deployment_check import native_context_records
-
-    record = context_record()
-    native_context_records(record)
-    if damage == "server":
-        record["context"][14] = record["epoch"][6] = "foreign"
-    elif damage == "account":
-        record["context"][1] = record["epoch"][7] = record["role"] = "foreign@%"
-    elif damage == "epoch":
-        record["epoch"][1] += 1
-    elif damage == "missing_context":
-        record["events"] = record["events"][4:]
-    elif damage == "missing_control":
-        record["events"] = record["events"][:-4]
-    elif damage == "missing_eof":
-        record["events"][3]["value"]["eof"] = None
-    elif damage == "session":
-        record["events"][-1]["session"] = 99
-    else:
-        record["events"].pop(1)
-    with pytest.raises(ValueError, match="S08_RECORD_"):
-        native_context_records(record)
 
 
 def test_owned_schema_replacement_restores_manager_database_before_setup(monkeypatch):

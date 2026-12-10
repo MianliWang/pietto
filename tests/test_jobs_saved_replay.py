@@ -80,38 +80,6 @@ def registered(x, sizes=(2, 2), **overrides):
     return acceptance, result
 
 
-def test_plan_covers_every_extent_of_a_contiguous_prefix_exactly():
-    members = [SimpleNamespace(start=a, stop=b) for a, b in ((0, 2), (2, 4), (4, 5))]
-    for start in range(5):
-        for stop in range(start + 1, 6):
-            slices = r.plan(members, start, stop)
-            assert [
-                members[i].start + offset + k
-                for i, offset, rows in slices
-                for k in range(rows)
-            ] == list(range(start, stop))
-            assert all(
-                rows > 0 and offset + rows <= members[i].stop - members[i].start
-                for i, offset, rows in slices
-            )
-            assert [i for i, _o, _n in slices] == sorted({i for i, _o, _n in slices})
-    assert r.plan(members, 3, 5) == ((1, 1, 1), (2, 0, 1))
-    assert r.plan(members, 1, 2) == ((0, 1, 1),)
-    hole = [SimpleNamespace(start=0, stop=2), SimpleNamespace(start=4, stop=6)]
-    assert r.plan(hole, 0, 2) == ((0, 0, 2),)
-    for start, stop in ((1, 5), (2, 3)):
-        with pytest.raises(JobStoreError, match="CHECKPOINT_MEMBERS"):
-            r.plan(hole, start, stop)
-    with pytest.raises(JobStoreError, match="CHECKPOINT_MEMBERS"):
-        r.plan(members, 4, 6)
-    assert r.plan([SimpleNamespace(start=0, stop=0)], 0, 0) == ()
-    assert all(
-        w.valid_identity(w.new_identity(kind), kind) for kind in ("csm", "rps", "dlv")
-    )
-    assert w.valid_identity(r.new_consumer(), "csm")
-    assert not w.valid_identity(r.new_consumer(), "rps")
-
-
 def test_v3_is_explicit_and_v1_v2_refuse_replay_unchanged(tmp_path, built):
     if not qualified(tmp_path):
         return

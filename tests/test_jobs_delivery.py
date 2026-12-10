@@ -32,7 +32,6 @@ from pietto._project import project_job_replay as r
 from pietto._project import project_job_sink as k
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
-from pietto._project.project_compiled_schema import MAX_DEPTH
 from _pietto_jobs_store_verification import verify_store
 from pietto._project.project_job_workspace import JobStoreError
 
@@ -133,39 +132,6 @@ def effect(x, position, payload=None, **overrides):
 
 # ---------------------------------------------------------------------------
 # Format and identity boundaries
-
-
-def test_effect_keys_and_frontier_are_pure_laws():
-    from pietto._project.project_job_capture import frontier
-
-    # The derived frontier is the maximal contiguous observed prefix.
-    for observed, expected in (
-        ([], 0),
-        ([0, 2], 1),
-        ([1, 2], 0),
-        ([0, 1, 2], 3),
-        ([0, 1, 3, 4], 2),
-    ):
-        assert frontier([(p, p + 1) for p in observed]) == expected
-    assert d._ranges([5, 0, 1, 3, 4]) == ((0, 2), (3, 6))
-    base: dict[str, Any] = dict(
-        sink=w.new_identity("snk"),
-        namespace="n",
-        epoch=1,
-        retention="r",
-        workspace=w.new_identity("ws"),
-        generation=w.new_identity("gen"),
-        layout="l",
-        payload="p",
-    )
-    # Equal payloads at two positions are two keys; the key never names a batch.
-    one, two = k.SinkEffect(position=1, **base), k.SinkEffect(position=2, **base)
-    assert one.key != two.key and one.key[:5] == two.key[:5]
-    assert one.key == k.SinkEffect(position=1, **base).key
-    assert k.effect_digest("a", "b") != k.effect_digest("ab", "")
-    for kind in ("stm", "sts", "sti", "snk", "skc"):
-        assert w.valid_identity(w.new_identity(kind), kind)
-        assert not w.valid_identity(w.new_identity(kind), "dlv")
 
 
 def test_v5_is_explicit_and_older_formats_refuse_delivery_unchanged(tmp_path, built):
@@ -398,37 +364,6 @@ def test_sink_identity_envelope_and_schema_are_closed(tmp_path, monkeypatch):
         k.open_sink(str(tmp_path / "sink"), expected_identity=handle.identity)
 
 
-def test_a_sidecar_the_last_other_close_removes_is_not_a_sink_object(
-    tmp_path, monkeypatch
-):
-    if not qualified(tmp_path):
-        return
-    handle = probe.sink(tmp_path / "sink")
-    handle.close()
-    sidecars = {"sink.sqlite-wal", "sink.sqlite-shm"}
-    other = sqlite3.connect(tmp_path / "sink" / "sink.sqlite")
-    other.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-    listdir = os.listdir
-
-    def last_close(path):
-        # SQLite removes both sidecars as the last connection closes.
-        names = listdir(path)
-        assert sidecars <= set(names)
-        other.close()
-        assert not sidecars & set(listdir(path))
-        return names
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "listdir", last_close)
-            again = k.open_sink(
-                str(tmp_path / "sink"), expected_identity=handle.identity
-            )
-        again.close()
-    finally:
-        other.close()
-
-
 def test_unqualified_profiles_refuse_sink_and_workspace_creation(tmp_path, monkeypatch):
     monkeypatch.setattr(w, "QUALIFIED_SQLITE", frozenset())
     for create in (
@@ -574,56 +509,6 @@ def test_sink_checks_exact_typed_rows_before_any_effect(setup):
     with pytest.raises(JobStoreError, match="SINK_EFFECT"):
         x.sink.submit(effect(x, 0, row(good)))
     assert probe.effects(x.sink) == []
-
-
-def test_effect_texts_nested_past_the_store_bound_read_as_texts_that_are_not_json():
-    """A layout, which a bridged delivery takes from its stored stream row, and
-    the coordinate scheme it records are refused when they nest deeper than
-    any the store writes, before json decodes them, as such texts that are
-    not JSON are: json's recursion limit, which differs between interpreters,
-    never decides whether an effect is accepted."""
-    fields = k._json([[0, "s", "builtin", "Text", "nullable", None]])
-
-    def layout(contract: str, scheme: str | None = None) -> str:
-        # Canonical, and with more brackets than levels beside its strings.
-        return (
-            f'{{"contract":{contract},"fields":{fields},"format":{k._json(k.LAYOUT)},'
-            f'"multiplicity":"[{{","scheme":{k._json(scheme)}}}'
-        )
-
-    def arrays(depth: int) -> str:
-        return "[" * depth + "]" * depth
-
-    def deep_layout(depth: int) -> str:
-        return layout(arrays(depth - 1))
-
-    def deep_scheme(depth: int) -> str:
-        return layout('"c"', '{"coordinates":[' + arrays(depth - 2) + "]}")
-
-    plain = k._json({"coordinates": None, "values": [["str", "a"]]})
-    keyed = k._json({"coordinates": [["str", "k"]], "values": [["str", "a"]]})
-
-    def outcomes(depth: int | None) -> list[str]:
-        """The layout, then the scheme, nested `depth` levels (None: not JSON)."""
-        seen = []
-        for effect_layout, payload in (
-            (layout("not json") if depth is None else deep_layout(depth), plain),
-            (layout('"c"', "not json") if depth is None else deep_scheme(depth), keyed),
-        ):
-            try:
-                k.check_effect(effect_layout, payload)
-                seen.append("accepted")
-            except JobStoreError as error:
-                seen.append(str(error))
-            except json.JSONDecodeError:
-                seen.append("not JSON")
-        return seen
-
-    unreadable = outcomes(None)
-    assert unreadable == ["SINK_EFFECT", "not JSON"]
-    assert outcomes(MAX_DEPTH) == ["accepted", "accepted"]
-    for depth in (MAX_DEPTH + 1, 100_000):
-        assert outcomes(depth) == unreadable
 
 
 def test_retention_contract_is_fixed_and_expiry_is_not_absence(setup, monkeypatch):

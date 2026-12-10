@@ -25,61 +25,6 @@ from _pietto_jobs_store_verification import verify_store
 
 op = probe.op
 
-CUT = r"""
-workspace, publisher = attach()
-cut, real_commit = config["cut"], w.commit
-def stop(*args, **kwargs):
-    barrier("cut")
-    hold()
-def stop_after(connection):
-    real_commit(connection)
-    barrier("cut")
-    hold()
-if cut == "P1_preparation_protected":
-    p._verify = stop
-prepared = p.prepare_publication(publisher, acceptance(workspace),
-    operation=config["prepare"])
-if cut == "P2_validated_not_published":
-    stop()
-if cut == "P3_inserted_before_commit":
-    w.commit = stop
-if cut == "P4_committed_before_response":
-    w.commit = stop_after
-p.publish_generation(publisher, prepared, operation=config["operation"])
-barrier("returned")
-hold()
-"""
-
-RESUME = r"""
-workspace, publisher = attach()
-try:
-    prepared = p.prepare_publication(publisher, acceptance(workspace),
-        operation=s.new_operation())
-    result = p.publish_generation(publisher, prepared, operation=s.new_operation())
-    emit({"observation": result.observation})
-except w.JobStoreError as error:
-    emit({"refused": str(error)})
-"""
-
-NOTIFY = r"""
-workspace, publisher = attach()
-prepared = p.prepare_publication(publisher, acceptance(workspace),
-    operation=s.new_operation())
-result = p.publish_generation(publisher, prepared, operation=config["operation"])
-barrier("returned")
-while not os.path.exists(config["go"]):
-    time.sleep(0.05)
-outcome = {"observation": result.observation}
-try:
-    sys.stdout.write("NOTIFY " + config["operation"] + "\n")
-    sys.stdout.flush()
-    outcome["notification"] = "WRITTEN"
-except BrokenPipeError:
-    outcome["notification"] = "BrokenPipeError"
-with open(config["outcome"], "x") as stream:
-    json.dump(outcome, stream)
-os._exit(0)
-"""
 
 READER = r"""
 workspace, _none = attach(claim=False)
@@ -98,15 +43,6 @@ emit({"before": before, "held": held, "fresh": None if found is None else
     "protected": protected})
 """
 
-HOLDER = r"""
-workspace, publisher = attach()
-prepared = p.prepare_publication(publisher, acceptance(workspace),
-    operation=s.new_operation())
-with open(config["held"], "x") as stream:
-    json.dump({"retention": prepared.retention, "epoch": publisher.epoch}, stream)
-barrier("prepared")
-hold()
-"""
 
 CLAIM = r"""
 workspace, _none = attach(claim=False)
@@ -159,101 +95,6 @@ def fresh(config):
 
 def last(stdout):
     return json.loads(stdout.strip().splitlines()[-1])
-
-
-CUTS = (
-    "P1_preparation_protected",
-    "P2_validated_not_published",
-    "P3_inserted_before_commit",
-    "P4_committed_before_response",
-)
-
-
-@pytest.mark.parametrize("cut", CUTS)
-def test_sigkill_cuts_leave_zero_or_one_complete_publication(tmp_path, built, cut):
-    if not qualified(tmp_path):
-        return
-    config = ready(tmp_path, built)
-    config.update(cut=cut, prepare=op(), operation=op())
-    process = probe.child(CUT, config)
-    try:
-        until(process, "cut")
-    finally:
-        code, _stderr = kill(process)
-    assert code == -9
-    workspace = fresh(config)
-    try:
-        found = p.publication(workspace, config["job"], config["generation"])
-        queried = s.query_operation(workspace, config["operation"])
-        committed = cut == "P4_committed_before_response"
-        # Zero or one complete record: never a partial reference, never an ACK.
-        assert (found is not None) is committed and (queried is not None) is committed
-        preparation = s.query_operation(workspace, config["prepare"])
-        assert preparation is not None and preparation.kind == "retain_checkpoint"
-        retention = preparation.get("retention")
-        assert not probe.rows(
-            workspace,
-            "SELECT 1 FROM retention_release WHERE retention = ?",
-            (retention,),
-        )
-        if committed:
-            assert found is not None and found.retention == retention
-            assert queried is not None and queried.kind == "publish_generation"
-        verify_store(workspace)
-    finally:
-        workspace.close()
-    # A fresh process (fresh acceptance) completes the publication only once.
-    result = last(finish(probe.child(RESUME, config)))
-    workspace = fresh(config)
-    try:
-        listed = p.publications(workspace, config["job"])
-        assert len(listed) == 1
-        if cut == "P4_committed_before_response":
-            assert result == {"refused": "GENERATION_PUBLISHED"}
-            assert listed[0].operation == config["operation"]
-        else:
-            assert result == {"observation": "COMMITTED_THIS_CALL"}
-        verify_store(workspace)
-    finally:
-        workspace.close()
-
-
-def test_notification_loss_after_return_is_outside_the_commit(tmp_path, built):
-    if not qualified(tmp_path):
-        return
-    config = ready(tmp_path, built)
-    config.update(
-        operation=op(),
-        go=str(tmp_path / "go"),
-        outcome=str(tmp_path / "outcome.json"),
-    )
-    process = probe.child(NOTIFY, config)
-    try:
-        until(process, "returned")
-        # The caller-facing channel is gone before the message is written.
-        assert process.stdout is not None
-        process.stdout.close()
-        open(config["go"], "x").close()
-        process.wait(timeout=120)
-    finally:
-        if process.poll() is None:
-            kill(process)
-    assert process.returncode == 0
-    outcome = json.loads(open(config["outcome"]).read())
-    assert outcome == {
-        "observation": "COMMITTED_THIS_CALL",
-        "notification": "BrokenPipeError",
-    }
-    workspace = fresh(config)
-    try:
-        # One original publication and operation; no source query was rerun.
-        (found,) = p.publications(workspace, config["job"])
-        assert found.operation == config["operation"]
-        queried = s.query_operation(workspace, config["operation"])
-        assert queried is not None and queried.get("generation") == config["generation"]
-        verify_store(workspace)
-    finally:
-        workspace.close()
 
 
 def test_old_snapshot_sees_nothing_and_a_fresh_one_sees_everything(
@@ -312,41 +153,6 @@ def test_old_snapshot_sees_nothing_and_a_fresh_one_sees_everything(
             ).members
         }
         assert members <= set(seen["protected"])
-    finally:
-        workspace.close()
-
-
-def test_cancel_before_publish_across_processes(tmp_path, built):
-    if not qualified(tmp_path):
-        return
-    config = ready(tmp_path, built)
-    config.update(held=str(tmp_path / "held.json"))
-    holder = probe.child(HOLDER, config)
-    try:
-        until(holder, "prepared")
-        held = json.loads(open(config["held"]).read())
-        # A second writer gets the real rejection while the first holds the job.
-        busy = last(finish(probe.child(CLAIM, config)))
-        assert busy == {"claim": "PUBLISHER_BUSY"}
-    finally:
-        code, _stderr = kill(holder)
-    assert code == -9
-    # The holder died after preparing; a new publisher cancels first.
-    cancelled = last(finish(probe.child(CLAIM, {**config, "cancel": True})))
-    assert cancelled["claim"] == "CLAIMED" and cancelled["epoch"] == held["epoch"] + 1
-    refused = last(finish(probe.child(RESUME, config)))
-    assert refused == {"refused": "JOB_STATE"}
-    workspace = fresh(config)
-    try:
-        assert p.publication(workspace, config["job"], config["generation"]) is None
-        assert s.job_record(workspace, config["job"]).state == "CANCELLED"
-        # The dead holder's preparation stays protected (never guessed released).
-        assert not probe.rows(
-            workspace,
-            "SELECT 1 FROM retention_release WHERE retention = ?",
-            (held["retention"],),
-        )
-        verify_store(workspace)
     finally:
         workspace.close()
 

@@ -1,0 +1,86 @@
+"""Pietto's public CLI, run in this process on a written source file or project.
+
+Where a test called the compiler's internals (the parser's tree, `analyze`,
+`build_ir`, the SQL emitters, the project pipeline), it asserts what a user
+sees instead: the exit code and the exact stdout and stderr bytes of
+`pietto.cli.main`, which every install serves the same way.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
+import io
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from pietto.cli import main
+
+PROJECT_CONFIG = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
+
+
+@dataclass(frozen=True)
+class Run:
+    """One CLI run: its exit code and the bytes it wrote."""
+
+    code: int
+    out: bytes
+    err: bytes
+
+    @property
+    def text(self) -> str:
+        return self.out.decode("utf-8")
+
+    @property
+    def json(self) -> Any:
+        return json.loads(self.out)
+
+    @property
+    def codes(self) -> list[str]:
+        """The JSON output's diagnostic codes, in order."""
+        return [item["code"] for item in self.json["diagnostics"]]
+
+
+def run(*argv: str | os.PathLike[str], cwd: str | os.PathLike[str] = ".") -> Run:
+    """`pietto ARGV` in this process, from `cwd`, as a process would see it."""
+    out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    with chdir(cwd), redirect_stdout(out), redirect_stderr(err):
+        code = main([os.fspath(argument) for argument in argv])
+    out.flush()
+    err.flush()
+    return Run(code, out.buffer.getvalue(), err.buffer.getvalue())
+
+
+def source(directory: Path, text: str, name: str = "main.pietto") -> Path:
+    """Write one source file; JSON output names it by `name` when run from `directory`."""
+    path = directory / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def project(
+    directory: Path, files: Mapping[str, str], config: str = PROJECT_CONFIG
+) -> Path:
+    """Write `directory/project` with `pietto.toml` and `files`; return its root."""
+    root = directory / "project"
+    for name, text in {"pietto.toml": config, **files}.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+def check(directory: Path, text: str, *options: str) -> Run:
+    """`pietto check main.pietto --format json OPTIONS` on `text`."""
+    name = source(directory, text).name
+    return run("check", name, "--format", "json", *options, cwd=directory)
+
+
+def emit_sql(directory: Path, text: str, dialect: str, *options: str) -> Run:
+    """`pietto emit-sql main.pietto --dialect DIALECT OPTIONS` on `text`."""
+    name = source(directory, text).name
+    return run("emit-sql", name, "--dialect", dialect, *options, cwd=directory)

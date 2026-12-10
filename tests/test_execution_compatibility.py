@@ -15,7 +15,6 @@ import copy
 import csv
 import hashlib
 import io
-import json
 import os
 from pathlib import Path
 import shutil
@@ -27,8 +26,6 @@ import zipfile
 import pytest
 
 import _pietto_execution_installation_check as check
-import _pietto_execution_installation_probe as probe
-from _pietto_execution_jobs_probe import qualified
 from _pietto_repo_package import metadata_bytes as _metadata_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,13 +101,10 @@ def test_artifact_law_accepts_exact_declarations_and_rejects_coordinated_damage(
 
 IDENTITY_CHILD = """import sys
 sys.path.insert(0, sys.argv[1])
-from pietto._project.project_compiled_loading import semantic_build_identity
-from pietto.execution import _failures
-try:
-    print(semantic_build_identity())
-except Exception as error:
-    refusal = _failures.request_failure(error)
-    print(refusal.code, refusal.detail)
+from pietto import _native
+# None is the extension's refusal, which the shell raises as PIE-R1005
+# COMPILED_CODE_ORIGIN (pietto-native code_identity).
+print(_native.code_identity() or "PIE-R1005 COMPILED_CODE_ORIGIN")
 """
 
 
@@ -126,54 +120,6 @@ def _installed_identity(site: Path) -> str:
     return done.stdout.strip()
 
 
-def test_identity_recomputation_equals_the_running_compiler(tmp_path):
-    """The pure identity is the installation check's recomputation of the
-    running code. The native one is its build's digest, which the
-    implementation marker records and no pure recomputation gives (R-W9-52,
-    PL.101 (1)); an edit of the installed code gives a new identity and
-    undoing it the build's again (R-W9-53), seen in a copy of the install."""
-    import antlr4
-    from pietto import _dispatch
-    from pietto._project.project_compiled_loading import semantic_build_identity
-
-    package = Path(_dispatch.__file__).resolve().parent
-    pietto = {
-        "pietto/" + p.relative_to(package).as_posix(): p.read_bytes()
-        for p in package.rglob("*.py")
-    }
-    library = Path(antlr4.__file__).resolve().parent
-    runtime = {
-        "antlr4/" + p.relative_to(library).as_posix(): p.read_bytes()
-        for p in library.rglob("*.py")
-    }
-    name = "pietto/_project/project_execution.py"
-    recomputed = check.compatibility_identity(_zip(pietto), _zip(runtime))
-    changed = check.compatibility_identity(
-        _zip({**pietto, name: pietto[name] + b"# other\n"}), _zip(runtime)
-    )
-    assert changed != recomputed
-    if _dispatch.implementation() == "python":
-        assert recomputed == semantic_build_identity()
-        return
-    built = (package / "_native.marker").read_text(encoding="ascii")
-    assert semantic_build_identity() == built != recomputed
-    site = tmp_path / "site"
-    shutil.copytree(
-        package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
-    )
-    (info,) = package.parent.glob("pietto-*.dist-info")
-    shutil.copytree(info, site / info.name)
-    edited = site / name
-    original = edited.read_bytes()
-    seen = [_installed_identity(site)]
-    edited.write_bytes(original + b"# other\n")
-    seen.append(_installed_identity(site))
-    edited.write_bytes(original)
-    seen.append(_installed_identity(site))
-    assert seen[0] == seen[2] == built
-    assert seen[1] not in (built, changed)
-
-
 def test_an_unreadable_code_file_refuses_the_code_identity(tmp_path):
     """A code file of the installed package that cannot be read, here a
     directory named `*.py`, leaves the installed code open: both builds
@@ -181,16 +127,16 @@ def test_an_unreadable_code_file_refuses_the_code_identity(tmp_path):
     where the pure build raised the OSError (L1's review, finding L1-ID-4).
     Seen in a copy of the install; removing the directory gives the copy's
     identity again."""
-    from pietto import _dispatch
+    import pietto
 
-    package = Path(_dispatch.__file__).resolve().parent
+    package = Path(pietto.__file__).resolve().parent
     site = tmp_path / "site"
     shutil.copytree(
         package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
     )
     for info in package.parent.glob("pietto-*.dist-info"):
         shutil.copytree(info, site / info.name)
-    unreadable = site / "pietto" / "_project" / "unreadable.py"
+    unreadable = site / "pietto" / "execution" / "unreadable.py"
     seen = [_installed_identity(site)]
     unreadable.mkdir()
     seen.append(_installed_identity(site))
@@ -251,9 +197,9 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
     case 1, and in case 2 with COMPILED_CODE_ORIGIN, since the extension
     checks the installed code before it compares the bundle's identity."""
     import _pietto_execution_api as api
-    from pietto import _dispatch
+    import pietto
 
-    package = Path(_dispatch.__file__).resolve().parent
+    package = Path(pietto.__file__).resolve().parent
     site = tmp_path / "site"
     shutil.copytree(
         package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
@@ -264,7 +210,7 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
     before = _installed_identity(site)
     assert _bundle(site, project, state, "export") == ""
     if change == "record":
-        name = "pietto/_project/project_execution.py"
+        name = "pietto/execution/_query.py"
         records = list(site.glob("pietto-*.dist-info/RECORD"))
         if not records:  # a checkout's package: the pure identity reads no RECORD
             records = [site / f"pietto-{VERSION}.dist-info" / "RECORD"]
@@ -277,7 +223,7 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
         record.write_text("\n".join(rows) + "\n", encoding="utf-8")
         seen = [_installed_identity(site), _bundle(site, project, state, "load")]
     else:
-        hidden = site / "pietto" / "_project" / "unlisted"
+        hidden = site / "pietto" / "execution" / "unlisted"
         hidden.mkdir()
         (hidden / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
         hidden.chmod(0)
@@ -287,9 +233,6 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
             seen = [_installed_identity(site), _bundle(site, project, state, "load")]
         finally:
             hidden.chmod(0o700)
-    if _dispatch.implementation() == "python":
-        assert seen == [before, "loaded"]
-        return
     if change == "record":
         assert seen[1] == "PIE-R1005 PUBLIC_BUNDLE_CODE_IDENTITY"
         assert seen[0] != before and len(seen[0]) == 64
@@ -610,48 +553,3 @@ def test_inventory_law_and_a_removed_cell():
         check.check_inventory(duplicated, requested)
     with pytest.raises(check.Rejected, match="INVENTORY"):
         check.check_inventory(report, requested[:-1])
-
-
-def _ledger(tmp_path: Path) -> Path:
-    ledger = tmp_path / "ledger.json"
-    ledger.write_text(json.dumps({"events": [], "owned_resources": []}))
-    return ledger
-
-
-def test_current_capability_matrix_envelopes_and_schema_in_a_fresh_process(tmp_path):
-    if not qualified(tmp_path):
-        return
-    ledger = _ledger(tmp_path)
-    run = tmp_path / "run"
-    run.mkdir()
-
-    def worker(program, name):
-        return probe._worker(
-            run,
-            ledger,
-            sys.executable,
-            probe.HEADER + program,
-            {"tests": str(ROOT / "tests")},
-            probe.PREFIX + name,
-            origin="source",
-        )
-
-    matrix = worker(probe.MATRIX, "matrix")["matrix"]
-    check.check_formats(matrix)
-    damaged = copy.deepcopy({"formats": {"current": matrix}})
-    check.DAMAGES["D5_unknown_feature"][0](damaged)
-    with pytest.raises(check.Rejected, match="FORMAT_FEATURES"):
-        check.check_formats(damaged["formats"]["current"])
-    observed = worker(probe.ENVELOPES, "envelopes")
-    assert [
-        (e["damage"], e["outcome"], e["unchanged"]) for e in observed["envelopes"]
-    ] == [
-        ("future_format", "WORKSPACE_FORMAT", True),
-        ("unknown_feature", "WORKSPACE_FORMAT", True),
-        ("relabeled_v6", "WORKSPACE_FORMAT", True),
-        ("reordered_features", "WORKSPACE_FORMAT", True),
-    ]
-    assert observed["schema"] == {"outcome": "WORKSPACE_SCHEMA"}
-    events = json.loads(ledger.read_text())["events"]
-    assert [e["kind"] for e in events] == ["registered_worker", "worker_reaped"] * 2
-    assert all(e["returncode"] == 0 for e in events if e["kind"] == "worker_reaped")

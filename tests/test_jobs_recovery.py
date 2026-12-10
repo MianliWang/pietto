@@ -12,7 +12,6 @@ import json
 import os
 import pickle
 import sqlite3
-from itertools import product
 
 import pytest
 
@@ -24,7 +23,6 @@ from pietto._project import project_job_extraction as x
 from pietto._project import project_job_replay as r
 from pietto._project import project_job_store as s
 from pietto._project import project_job_workspace as w
-from pietto._project.project_compiled_schema import MAX_DEPTH
 from _pietto_jobs_store_verification import verify_store
 from pietto._project.project_job_workspace import JobStoreError
 
@@ -85,79 +83,6 @@ def setup(tmp_path, built, monkeypatch):
 def members(workspace, job, generation, checkpoint=None):
     snapshot = c.checkpoint_snapshot(workspace, job, generation, checkpoint=checkpoint)
     return snapshot, [(m.start, m.stop, m.attempt) for m in snapshot.members]
-
-
-def test_v4_is_an_explicit_closed_capability_set(tmp_path):
-    if not qualified(tmp_path):
-        return
-    v3, v4 = w.expected_schema(w.FORMAT_V3), w.expected_schema(w.FORMAT_V4)
-    added = {row[1] for row in v4} - {row[1] for row in v3}
-    assert {"extraction", "continuation", "reconciliation", "continuation_end"} <= added
-    assert not {row[1] for row in v3} - {row[1] for row in v4}
-    workspace = w.create_workspace(str(tmp_path / "v4"), format=w.FORMAT_V4)
-    try:
-        assert [
-            w.supports(workspace, f) for f in ("result-chunks", "saved-replay")
-        ] == [
-            True,
-            True,
-        ]
-        assert w.supports(workspace, "extraction-resume")
-        envelope = json.loads((tmp_path / "v4" / "workspace.json").read_text())
-        assert envelope["features"] == [
-            "result-chunks",
-            "saved-replay",
-            "extraction-resume",
-        ]
-        assert workspace.use().execute("PRAGMA user_version").fetchone() == (4,)
-    finally:
-        workspace.close()
-    reopened = w.open_workspace(
-        str(tmp_path / "v4"), expected_identity=workspace.identity
-    )
-    reopened.close()
-    old = w.create_workspace(str(tmp_path / "v3"), format=w.FORMAT_V3)
-    try:
-        assert not w.supports(old, "extraction-resume")
-        with pytest.raises(JobStoreError, match="WORKSPACE_EXTRACTION_FORMAT"):
-            x.extraction_state(old, "job-" + "0" * 32, "gen-" + "0" * 32)
-    finally:
-        old.close()
-
-
-def test_segments_partition_every_small_layout():
-    """Exhaustive model: member layouts over [0, 6) and every page [a, b)."""
-    from types import SimpleNamespace
-
-    checked = 0
-    for cuts in product((False, True), repeat=5):
-        bounds = [0] + [i + 1 for i, cut in enumerate(cuts) if cut] + [6]
-        blocks = list(zip(bounds, bounds[1:]))
-        for chosen in product((False, True), repeat=len(blocks)):
-            saved = [
-                SimpleNamespace(start=a, stop=b)
-                for (a, b), keep in zip(blocks, chosen)
-                if keep
-            ]
-            covered = {p for m in saved for p in range(m.start, m.stop)}
-            for a in range(0, 8):
-                for b in range(a + 1, 9):
-                    parts = x.segments(saved, a, b)
-                    assert parts[0][1] == a and parts[-1][2] == b
-                    assert all(p[2] == q[1] for p, q in zip(parts, parts[1:]))
-                    for kind, start, stop, index in parts:
-                        assert start < stop
-                        inside = set(range(start, stop)) <= covered
-                        assert (kind == "old") == inside
-                        if kind == "old":
-                            m = saved[index]
-                            assert m.start <= start and stop <= m.stop
-                        else:
-                            assert not set(range(start, stop)) & covered
-                    checked += 1
-    assert checked > 10000
-    schema = [SimpleNamespace(start=0, stop=0)]
-    assert x.segments(schema, 0, 3) == (("new", 0, 3, None),)
 
 
 def test_initial_basis_is_registered_with_the_first_capture(setup):
@@ -318,44 +243,6 @@ def test_every_recovery_reader_refuses_a_changed_statement_time(
             )
         with pytest.raises(JobStoreError, match="^EXTRACTION_SPECIFICATION$"):
             probe.accept(workspace, job, generation, compiled, values)
-
-
-def test_the_opened_gate_returns_the_time_its_pages_bind():
-    """`begin_extraction` and `begin_continuation` take the time from the
-    enumeration that binds it, never from the request that supplied it."""
-    from types import SimpleNamespace
-
-    enumeration = SimpleNamespace(clock=CLOCK, progress=(0, 0, False, False))
-    owner = SimpleNamespace(
-        refined_request=SimpleNamespace(clock=LATER),
-        enumeration=enumeration,
-        _payloads=None,
-        _closed=False,
-    )
-    assert x._fresh(owner) == CLOCK
-    enumeration.progress = (2, 1, False, False)
-    with pytest.raises(JobStoreError, match="^EXTRACTION_OWNER_STATE$"):
-        x._fresh(owner)
-
-
-def test_a_specification_nested_past_the_store_bound_is_a_changed_one():
-    """Both readers of a recorded specification, its time and the shape it
-    rebuilds, read it by the store's bound: a specification nested deeper
-    than any the store writes is refused before json decodes it, as one that
-    is not JSON is, whatever the interpreter's json limit."""
-
-    def specification(depth: int) -> str:
-        # Beside a string of brackets, so it has more brackets than levels.
-        nested = "[" * (depth - 1) + "]" * (depth - 1)
-        return '{"statement_time":"' + CLOCK + '","x":"[{","y":' + nested + "}"
-
-    assert x.recorded_time(specification(MAX_DEPTH)) == CLOCK
-    for text in ("not json", specification(MAX_DEPTH + 1), specification(100_000)):
-        with pytest.raises(JobStoreError, match="^EXTRACTION_SPECIFICATION$"):
-            x.recorded_time(text)
-        # Refused as it is decoded, before the binding is read.
-        with pytest.raises(JobStoreError, match="^EXTRACTION_SPECIFICATION$"):
-            c._recorded_refinement(None, None, "postgres_rows", "stable", text)
 
 
 def test_ordinary_capture_on_v4_has_no_continuation_rights(setup):

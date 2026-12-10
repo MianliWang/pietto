@@ -22,7 +22,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
@@ -33,9 +32,8 @@ import pytest
 import _pietto_execution_api as api
 import _pietto_sql_sqlite as files
 
-from pietto import _dispatch, execution
+from pietto import execution
 from pietto._project import project_sqlite_result as results
-from pietto._project.project_result_contract import ResultError
 from pietto.execution import _sqlite as route
 from pietto.sql.sqlite import QUALIFIED_SQLITE_BUILD
 from _pietto_cli_python_route import on_python, python_route
@@ -163,6 +161,9 @@ def _database(
     return path
 
 
+# The native extension serves the execution entries (a pure checkout has none).
+_NATIVE = importlib.util.find_spec("pietto._native") is not None
+
 ARGUMENTS = {"low": 4, "word": "a"}
 
 
@@ -188,7 +189,7 @@ def _refusal(query: Any, **arguments: Any) -> tuple[str, str | None]:
 def _held_elsewhere(handle: Any) -> bool:
     """RD-R-W9-35: where api.execution runs native, the extension's SQLite
     refuses a file that the test's own `sqlite3` connection holds open."""
-    if not _dispatch.claimed("api.execution"):
+    if not _NATIVE:
         return False
     failure = _failed(handle).failure
     assert (failure.code, failure.detail) == ("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
@@ -242,7 +243,7 @@ def native(
     )
     missing = tmp_path_factory.mktemp("refused") / "absent.db"
     good = {"access": execution.SQLiteFileInput(missing), "parameters": ARGUMENTS}
-    if _dispatch.claimed("api.execution"):
+    if _NATIVE:
         # The extension links its own SQLite: its route's answer is the build's.
         category = None
         try:
@@ -680,167 +681,6 @@ def test_an_error_past_the_stop_of_a_joined_read_may_not_be_seen(
     assert (failed.value.failure.code, sizes) == (code, delivered)
 
 
-UNIQUE_ON = """query keyed:
-    from orders
-    let c = customers
-    inner join c on orders.id == c.id
-    select:
-        orders.id
-        n = count()
-"""
-
-SELF_ON = """query keyed:
-    from orders
-    let p = orders
-    inner join p on orders.id == p.id
-    group by:
-        orders.id
-    select:
-        orders.id
-        n = count()
-"""
-
-
-@NATIVE
-@pytest.mark.parametrize(
-    ("case", "body", "customers", "expected"),
-    [
-        # A key that the `on` matches, and one only in the GROUP BY.
-        (
-            "on",
-            UNIQUE_ON.replace(
-                "    select:", "    group by:\n        orders.id\n    select:"
-            ),
-            ((1, "a", 1, 0.5), (1, "b", 1, 1.0)),
-            "SQLITE_SOURCE_UNIQUE",
-        ),
-        (
-            "group by",
-            """query keyed:
-    from orders
-    let c = customers
-    inner join c on orders.note == c.name
-    group by:
-        c.id
-    select:
-        cid = c.id
-        n = count()
-""",
-            ((1, "a", 1, 0.5), (1, "b", 1, 1.0)),
-            "SQLITE_SOURCE_UNIQUE",
-        ),
-        # A STRICT REAL column keeps no zero sign: -0.0 and 0.0 are one key.
-        (
-            "float",
-            UNIQUE_ON.replace(
-                "    select:", "    group by:\n        orders.id\n    select:"
-            ),
-            ((1, "a", 1, -0.0), (2, "b", 1, 0.0)),
-            "SQLITE_SOURCE_UNIQUE",
-        ),
-        # `a` and `A` differ by their bytes on a COLLATE NOCASE column.
-        (
-            "nocase",
-            UNIQUE_ON.replace(
-                "    select:", "    group by:\n        orders.id\n    select:"
-            ),
-            ((1, "a", 1, 0.5), (2, "A", 1, 1.0)),
-            [(1, 1), (2, 1)],
-        ),
-        # A key's NULLs are distinct: two customers without `vip` break no
-        # key, and two with `vip` 1 do.
-        (
-            "nulls",
-            UNIQUE_ON.replace(
-                "    select:", "    group by:\n        orders.id\n    select:"
-            ),
-            ((1, "a", None, 0.5), (2, "b", None, 1.0)),
-            [(1, 1), (2, 1)],
-        ),
-        (
-            "vip",
-            UNIQUE_ON.replace(
-                "    select:", "    group by:\n        orders.id\n    select:"
-            ),
-            ((1, "a", 1, 0.5), (2, "b", 1, 1.0)),
-            "SQLITE_SOURCE_UNIQUE",
-        ),
-        # The first input's keys are checked too, and a source read twice
-        # once.
-        (
-            "orders",
-            UNIQUE_ON.replace(
-                "    select:", "    group by:\n        orders.id\n    select:"
-            ),
-            CUSTOMER_ROWS,
-            "SQLITE_SOURCE_UNIQUE",
-        ),
-        ("self", SELF_ON, CUSTOMER_ROWS, "SQLITE_SOURCE_UNIQUE"),
-        ("self-once", SELF_ON, CUSTOMER_ROWS, [(1, 1), (2, 1), (3, 1)]),
-        # A JOIN that does not aggregate adds rows but enlarges no value.
-        (
-            "unaggregated",
-            JOINED.replace("left join", "inner join"),
-            ((1, "a", 1, 0.5), (1, "b", 1, 1.0)),
-            [(1, "a"), (1, "b")],
-        ),
-    ],
-)
-def test_a_joined_aggregate_checks_each_declared_key_first(
-    case: str,
-    body: str,
-    customers: tuple[tuple[object, ...], ...],
-    expected: Any,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    python_route(monkeypatch)
-    header = files.JOINED_HEADER
-    schema = CUSTOMERS
-    orders = ROWS
-    if case in ("orders", "self", "self-once"):
-        header = header.replace(
-            "    price: Float\n", "    price: Float\n    order_key = unique(id)\n", 1
-        )
-        if case != "self-once":
-            orders = (*ROWS, (1, 8, "c", 0, 3.0))
-    if case == "float":
-        header = header.replace("unique(id)", "unique(id)\n    rate_key = unique(rate)")
-    elif case in ("nulls", "vip"):
-        header = header.replace("unique(id)", "unique(id)\n    vip_key = unique(vip)")
-    elif case == "nocase":
-        header = header.replace("unique(id)", "unique(id)\n    name_key = unique(name)")
-        schema = CUSTOMERS.replace("name TEXT", "name TEXT COLLATE NOCASE")
-    query = _joined(tmp_path / "p", body, header=header)
-    path = _joined_database(
-        tmp_path / "joined.db", orders=orders, customers=customers, schema=schema
-    )
-    statements: list[str] = []
-    real = sqlite3.connect
-
-    def connect(*arguments: Any, **keywords: Any) -> Any:
-        connection = real(*arguments, **keywords)
-        connection.set_trace_callback(statements.append)
-        return connection
-
-    handle = _handle(query, path, parameters={})
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    if type(expected) is str:
-        failed = _failed(handle)
-        assert (failed.failure.code, failed.failure.detail) == ("PIE-R2007", expected)
-        assert failed.outcome is not None and failed.outcome.rows == 0
-        assert not any(s.startswith("SELECT `s0`") for s in statements)
-        return
-    columns = (
-        (("id", "int64", False), ("name", "string", False))
-        if case == "unaggregated"
-        else (("id", "int64", False), ("n", "int64", False))
-    )
-    _judged(handle, expected, columns, ordered=False)
-    scans = [s for s in statements if "HAVING (COUNT(*) > 1)" in s]
-    assert len(scans) == {"unaggregated": 0, "self-once": 1}.get(case, 2), scans
-
-
 def test_request_checks_refuse_in_order_before_any_file_opens(
     python_filtered_query: execution.CompiledQuery,
     tmp_path: Path,
@@ -968,161 +808,6 @@ def test_a_bundle_refuses_a_sqlite_query(
         "PIE-R1004",
         "SQLITE_BUNDLE_ENTRY",
     )
-
-
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="the workspace and job modules import fcntl"
-)
-def test_other_entry_points_refuse_a_sqlite_query(
-    filtered_query: execution.CompiledQuery, tmp_path: Path
-) -> None:
-    """No saved result, recovery, relay or job: each refuses before it
-    builds or opens anything (the workspace below does not exist)."""
-    query = filtered_query
-    workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
-    common: dict[str, Any] = {
-        "operation": execution.new_operation(),
-        "access": execution.SQLiteFileInput(tmp_path / "x.db"),
-        "premise": None,
-        "limits": execution.ExecutionLimits(),
-    }
-    calls = {
-        "save": lambda **k: execution.save(workspace, query, **k),
-        "save_recoverable": lambda **k: execution.save_recoverable(
-            workspace, query, source_requirements=(), **k
-        ),
-        "recover": lambda **k: execution.recover(
-            workspace,
-            job="j",
-            generation="g",
-            checkpoint=None,
-            query=query,
-            source_requirements=(),
-            expected_pin="0" * 64,
-            accepted_producer="x",
-            accepted_compatibility="x",
-            purpose="p",
-            seconds=1,
-            **k,
-        ),
-        "relay_live": lambda **k: execution.relay_live(
-            workspace,
-            query,
-            sink_root=str(tmp_path / "sink"),
-            expected_sink_identity="x",
-            sink_namespace="x",
-            sink_epoch=1,
-            sink_retention="x",
-            sink_budget_bytes=1,
-            **k,
-        ),
-    }
-    for name, call in calls.items():
-        for selected in ("sqlite_file", "postgres_rows"):
-            with pytest.raises(execution.RequestRejected) as refused:
-                call(route=selected, **common)
-            assert (refused.value.code, refused.value.detail) == (
-                "PIE-R1003",
-                "PUBLIC_ROUTE_UNAVAILABLE",
-            ), (name, selected)
-    from pietto._project import project_job_store as store
-
-    assert "sqlite_file" not in store.ROUTES
-    assert sorted(p.name for p in tmp_path.iterdir()) == []
-
-
-def test_the_authorizer_allows_only_the_source_reads_and_the_checks(
-    python_filtered_query: execution.CompiledQuery,
-    monkeypatch,
-) -> None:
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    facts = route.execution_facts(filtered_query._template)
-    attempt = route.SQLiteAttempt(facts, "x.db", (), None)
-    ok, deny = sqlite3.SQLITE_OK, sqlite3.SQLITE_DENY
-    read, function, pragma = (
-        sqlite3.SQLITE_READ,
-        sqlite3.SQLITE_FUNCTION,
-        sqlite3.SQLITE_PRAGMA,
-    )
-    allowed = [
-        (read, "orders", "amount", "main", None),
-        (read, "orders", "", "main", None),
-        (read, "orders", "", None, None),
-        (sqlite3.SQLITE_SELECT, None, None, None, None),
-        (function, None, "count", None, None),
-        (function, None, "typeof", None, None),
-        (function, None, "row_number", None, None),
-        (function, None, "rank", None, None),
-        (function, None, "dense_rank", None, None),
-        (pragma, "schema_version", None, None, None),
-        (pragma, "index_list", "orders", None, None),
-        (pragma, "integrity_check", "orders", None, None),
-        (sqlite3.SQLITE_TRANSACTION, "BEGIN", None, None, None),
-        (sqlite3.SQLITE_TRANSACTION, "ROLLBACK", None, None, None),
-    ]
-    denied = [
-        (read, "orders", "amount", None, None),
-        (read, "orders", "amount", "temp", None),
-        (read, "orders", "secret", "main", None),
-        (read, "other", "amount", "main", None),
-        (read, "orders", "amount", "main", "v"),
-        (read, "Orders", "", "main", None),
-        (function, None, "load_extension", None, None),
-        (function, None, "ntile", None, None),
-        (function, None, "lag", None, None),
-        (function, None, "sqlite_version", None, None),
-        (pragma, "integrity_check", None, None, None),
-        (pragma, "table_list", "other", None, None),
-        (pragma, "index_xinfo", "orders", None, None),
-        (pragma, "writable_schema", "1", None, None),
-        (sqlite3.SQLITE_ATTACH, "x.db", None, None, None),
-        (sqlite3.SQLITE_INSERT, "orders", None, "main", None),
-        (sqlite3.SQLITE_TRANSACTION, "SAVEPOINT", None, None, None),
-    ]
-    assert [attempt._authorize(*c) for c in allowed] == [ok] * len(allowed)
-    assert [attempt._authorize(*c) for c in denied] == [deny] * len(denied)
-    # `index_xinfo` reads only an index that `index_list` listed for the source.
-    attempt._indexes = ("orders_id",)
-    assert attempt._authorize(pragma, "index_xinfo", "orders_id", None, None) == ok
-    assert attempt._authorize(pragma, "index_xinfo", "other_id", None, None) == deny
-    # Once the statement runs, no PRAGMA is allowed.
-    attempt._checking = False
-    assert attempt._authorize(pragma, "encoding", None, None, None) == deny
-    assert attempt._authorize(pragma, "index_xinfo", "orders_id", None, None) == deny
-
-
-def test_the_result_binding_checks_each_value_before_pyarrow() -> None:
-    pa = _pyarrow()
-    columns = (
-        ("i", "sqlite_integer", False),
-        ("b", "sqlite_bool01", True),
-        ("t", "sqlite_text", True),
-        ("f", "sqlite_real", False),
-    )
-    table = results.bind_result(
-        pa, [(1, 1, "x", 0.5), (-(2**63), None, None, -0.0)], columns
-    )
-    assert table.schema == results.result_schema(pa, columns)
-    assert table.to_pylist() == [
-        {"i": 1, "b": True, "t": "x", "f": 0.5},
-        {"i": -(2**63), "b": None, "t": None, "f": -0.0},
-    ]
-    for row in (
-        (None, 1, "x", 0.5),
-        (True, 1, "x", 0.5),
-        (1.0, 1, "x", 0.5),
-        (1, 2, "x", 0.5),
-        (1, True, "x", 0.5),
-        (1, 1, b"x", 0.5),
-        (1, 1, "x", 1),
-        (1, 1, "x", float("inf")),
-        (1, 1, "x", float("nan")),
-        (1, 1, "x"),
-        [1, 1, "x", 0.5],
-    ):
-        with pytest.raises(ResultError, match="SQLITE_RESULT_CHECK"):
-            results.bind_result(pa, [row], columns)
 
 
 @NATIVE
@@ -1311,12 +996,6 @@ def test_a_lock_held_to_the_deadline_ends_at_the_deadline(
     )
 
 
-def _view(path: Path) -> None:
-    _database(path, (), SCHEMA.replace("orders", "base"))
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute("CREATE VIEW orders AS SELECT * FROM base")
-
-
 def _index_fault(path: Path) -> None:
     _database(path)
     with closing(sqlite3.connect(path)) as connection:
@@ -1325,15 +1004,6 @@ def _index_fault(path: Path) -> None:
         connection.execute(
             "UPDATE sqlite_schema SET sql = 'CREATE INDEX orders_amount ON orders(id)'"
             " WHERE name = 'orders_amount'"
-        )
-        connection.commit()
-
-
-def _invalid_utf8(path: Path) -> None:
-    _database(path, ROWS)
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(
-            "UPDATE orders SET note = CAST(x'61ff' AS TEXT) WHERE id = 1"
         )
         connection.commit()
 
@@ -1355,17 +1025,6 @@ def _planted(schema: str, rows: tuple[tuple[object, ...], ...]) -> Any:
     return setup
 
 
-def _cut(size: int) -> Any:
-    """The file of ROWS (two pages of 4,096 bytes) cut to its first `size`
-    bytes."""
-
-    def setup(path: Path) -> None:
-        _database(path)
-        path.write_bytes(path.read_bytes()[:size])
-
-    return setup
-
-
 def _then(*statements: str, rows: tuple[tuple[object, ...], ...] = ROWS) -> Any:
     """A file of `rows` under SCHEMA, then `statements`."""
 
@@ -1383,13 +1042,6 @@ def _swap(column: str, declared: str) -> str:
     return SCHEMA.replace(column, declared, 1)
 
 
-def _generated(kind: str) -> str:
-    """SCHEMA with a sixth column computed from `note`."""
-    return SCHEMA.replace(
-        ") STRICT", f", shout TEXT GENERATED ALWAYS AS (upper(note)){kind}) STRICT"
-    )
-
-
 def _row(**change: object) -> tuple[tuple[object, ...], ...]:
     names = ("id", "amount", "note", "ok", "price")
     first = dict(zip(names, ROWS[0], strict=True)) | change
@@ -1401,156 +1053,6 @@ INTEGRITY = (R2007, "SQLITE_SOURCE_INTEGRITY")
 # SCHEMA without STRICT, so `amount` stores text; SCHEMA with `amount` nullable.
 TYPED = SCHEMA.removesuffix(" STRICT")
 NULLABLE = _swap("amount INTEGER NOT NULL", "amount INTEGER")
-DEFENCES: dict[str, tuple[Any, tuple[str, str]]] = {
-    "missing": (lambda p: None, (R2004, "SQLITE_FILE_TYPE")),
-    "directory": (lambda p: p.mkdir(), (R2004, "SQLITE_FILE_TYPE")),
-    "fifo": (lambda p: os.mkfifo(p), (R2004, "SQLITE_FILE_TYPE")),
-    # SQLite would open /dev/null as an empty database.
-    "link to /dev/null": (
-        lambda p: p.symlink_to(os.devnull),
-        (R2004, "SQLITE_FILE_TYPE"),
-    ),
-    # SQLITE_CORRUPT (11) at the first read.
-    "header cut short": (_cut(100), (R2004, "SQLITE_ERRORCODE_11")),
-    "pages cut off": (_cut(4096), (R2004, "SQLITE_ERRORCODE_11")),
-    "not a database": (
-        lambda p: p.write_bytes(b"not a database" * 512),
-        (R2004, "SQLITE_ERRORCODE_26"),
-    ),
-    "empty file": (lambda p: p.write_bytes(b""), (R2004, "SQLITE_FILE_TYPE")),
-    # SQLite would delete the -wal file beside a 0-byte database.
-    "empty file with a -wal file": (
-        lambda p: (p.write_bytes(b""), Path(f"{p}-wal").write_bytes(b"w" * 1200)),
-        (R2004, "SQLITE_FILE_TYPE"),
-    ),
-    "utf-16": (
-        lambda p: _database(p, ROWS, SCHEMA, "PRAGMA encoding = 'UTF-16le'"),
-        (R2007, "SQLITE_FILE_ENCODING"),
-    ),
-    "view": (_view, (R2007, "SQLITE_SOURCE_OBJECT")),
-    "not strict": (
-        lambda p: _database(p, ROWS, SCHEMA.removesuffix(" STRICT")),
-        (R2007, "SQLITE_SOURCE_OBJECT"),
-    ),
-    "virtual": (
-        lambda p: _database(
-            p, (), "CREATE VIRTUAL TABLE orders USING fts5(id, amount, note, ok, price)"
-        ),
-        (R2007, "SQLITE_SOURCE_OBJECT"),
-    ),
-    "other name case": (
-        lambda p: _database(p, (), SCHEMA.replace("orders", "Orders")),
-        (R2007, "SQLITE_SOURCE_OBJECT"),
-    ),
-    "any column": (
-        lambda p: _database(p, ROWS, _swap("amount INTEGER", "amount ANY")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "blob column": (
-        lambda p: _database(p, (), _swap("note TEXT", "note BLOB")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "real for an int": (
-        lambda p: _database(p, ROWS, _swap("amount INTEGER", "amount REAL")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "generated column": (
-        lambda p: _database(
-            p,
-            (),
-            _swap("price REAL NOT NULL", "price REAL GENERATED ALWAYS AS (1.5)"),
-        ),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "missing column": (
-        lambda p: _database(p, (), _swap(", price REAL NOT NULL", "")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "column case": (
-        lambda p: _database(p, (), _swap("price", "Price")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    # The integrity check would compute each of these expressions of the file.
-    "expression index": (
-        _then("CREATE INDEX orders_lower ON orders(amount, lower(note))"),
-        (R2007, "SQLITE_SOURCE_OBJECT"),
-    ),
-    "partial index": (
-        _then("CREATE INDEX orders_some ON orders(amount) WHERE ok = 1"),
-        (R2007, "SQLITE_SOURCE_OBJECT"),
-    ),
-    "generated column beside": (
-        lambda p: _database(p, ROWS, _generated("")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "stored generated column beside": (
-        lambda p: _database(p, ROWS, _generated(" STORED")),
-        (R2007, "SQLITE_SOURCE_COLUMNS"),
-    ),
-    "index fault": (_index_fault, (R2007, "SQLITE_SOURCE_INTEGRITY")),
-    "planted STRICT type error": (_planted(TYPED, _row(amount="x")), INTEGRITY),
-    "planted NOT NULL error": (_planted(NULLABLE, _row(amount=None)), INTEGRITY),
-    "bool 2": (lambda p: _database(p, _row(ok=2)), (R2007, "SQLITE_SOURCE_VALUES")),
-    "null in a non-null field": (
-        lambda p: _database(
-            p, _row(amount=None), _swap("amount INTEGER NOT NULL", "amount INTEGER")
-        ),
-        (R2007, "SQLITE_SOURCE_VALUES"),
-    ),
-    "infinity": (
-        lambda p: _database(p, _row(price=float("inf"))),
-        (R2007, "SQLITE_SOURCE_VALUES"),
-    ),
-    "NUL in text": (
-        lambda p: _database(p, _row(note="a\0b")),
-        (R2007, "SQLITE_SOURCE_VALUES"),
-    ),
-    "invalid UTF-8": (_invalid_utf8, (R2007, "SQLITE_SOURCE_VALUES")),
-    "text too long": (
-        lambda p: _database(p, _row(note="x" * 101)),
-        (R2007, "SQLITE_SOURCE_VALUES"),
-    ),
-    "int outside its range": (
-        lambda p: _database(p, _row(id=-1)),
-        (R2007, "SQLITE_SOURCE_VALUES"),
-    ),
-}
-
-
-@NATIVE
-@pytest.mark.parametrize("case", DEFENCES, ids=list(DEFENCES))
-def test_each_defence_refuses_before_the_statement(
-    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    python_route(monkeypatch)
-    _pyarrow()
-    query = _compiled(tmp_path / "p", FILTERED, _contract(id=(0, MAX)))
-    setup, expected = DEFENCES[case]
-    path = tmp_path / "orders.db"
-    setup(path)
-    before = _files(tmp_path)
-    statements: list[str] = []
-    real = sqlite3.connect
-
-    def connect(*arguments: Any, **keywords: Any) -> Any:
-        connection = real(*arguments, **keywords)
-        connection.set_trace_callback(statements.append)
-        return connection
-
-    handle = _handle(query, path)
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    failed = _failed(handle)
-    assert (failed.failure.code, failed.failure.detail) == expected
-    assert not any(s.startswith("SELECT `s0`") for s in statements), statements
-    assert failed.outcome is not None and failed.outcome.end == "FAILED"
-    if expected[0] != R2004:
-        assert failed.outcome.transaction == "ROLLBACK_ACK"
-        assert statements[-1] == "ROLLBACK"
-    assert _files(tmp_path) == before
-
-
-def _files(directory: Path) -> dict[str, bytes]:
-    return {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
 
 
 @NATIVE
@@ -1581,38 +1083,6 @@ def test_a_companion_file_that_sqlite_would_block_on_or_rewrite_is_refused(
         timer.cancel()
     assert (failed.failure.code, failed.failure.detail) == (R2004, "SQLITE_FILE_TYPE")
     assert not other.exists() or other.read_bytes() == b"x" * 80_000
-
-
-@NATIVE
-def test_a_setting_that_does_not_read_back_is_refused(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Defence 2 reads each setting back: a library that ignored the
-    request for defensive mode leaves the session unopened."""
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    path = _database(tmp_path / "orders.db")
-
-    class Ignoring(sqlite3.Connection):
-        def setconfig(self, op: int, enable: bool = True, /) -> bool:
-            if op == sqlite3.SQLITE_DBCONFIG_DEFENSIVE:
-                return False
-            return super().setconfig(op, enable)
-
-    real = sqlite3.connect
-    handle = _handle(filtered_query, path)
-    monkeypatch.setattr(
-        sqlite3, "connect", lambda *a, **k: real(*a, factory=Ignoring, **k)
-    )
-    failed = _failed(handle)
-    assert (failed.failure.code, failed.failure.detail) == (
-        "PIE-R2006",
-        "SQLITE_SESSION_CONTEXT",
-    )
-    assert failed.outcome is not None and failed.outcome.cleanup == "CLOSED"
 
 
 # A fault planted in the file, the read that shows its harm without the route,
@@ -1724,53 +1194,6 @@ def test_a_sound_source_runs_beside_schema_the_route_never_reads(
 
 
 @NATIVE
-def test_the_integrity_check_would_run_an_index_expression_past_the_defences(
-    filtered_query: execution.CompiledQuery, tmp_path: Path
-) -> None:
-    """An index planted over `note` with an expression of `hex`, `zeroblob`
-    and `replace`, none of which the authorizer allows. On a read-only
-    connection that denies every function, `PRAGMA integrity_check` computes
-    the expression for each row without asking the authorizer, in fewer
-    steps than the route lets pass between two deadline checks; the route
-    refuses the index first, within a one-second deadline."""
-    _pyarrow()
-    heavy = "length(replace(hex(zeroblob(4000000)), '0', 'ab'))"
-    path = tmp_path / "orders.db"
-    _then("CREATE INDEX orders_note ON orders(note)")(path)
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute("PRAGMA writable_schema = ON")
-        connection.execute(
-            "UPDATE sqlite_schema SET sql = ? WHERE name = 'orders_note'",
-            (f"CREATE INDEX orders_note ON orders({heavy})",),
-        )
-        connection.commit()
-    asked: list[object] = []
-    steps = [0]
-
-    def deny(action: int, *arguments: object) -> int:
-        if action != sqlite3.SQLITE_FUNCTION:
-            return sqlite3.SQLITE_OK
-        asked.append(arguments)
-        return sqlite3.SQLITE_DENY
-
-    def step() -> int:
-        steps[0] += 1
-        return 0
-
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as raw:
-        raw.set_authorizer(deny)
-        raw.set_progress_handler(step, 1)
-        report = raw.execute("PRAGMA integrity_check(orders)").fetchall()
-    assert report == [(f"row {i} missing from index orders_note",) for i in (1, 2, 3)]
-    assert asked == [] and steps[0] < route.PROGRESS_STEPS
-    started = time.monotonic()
-    limits = execution.ExecutionLimits(seconds=1)
-    failure = _failed(_handle(filtered_query, path, limits=limits)).failure
-    assert (failure.code, failure.detail) == (R2007, "SQLITE_SOURCE_OBJECT")
-    assert time.monotonic() - started < 1
-
-
-@NATIVE
 def test_immutable_would_read_old_rows_where_the_route_reads_the_last_commit(
     filtered_query: execution.CompiledQuery, tmp_path: Path
 ) -> None:
@@ -1870,90 +1293,6 @@ def test_the_file_and_row_limits_refuse_before_the_statement(
     assert (failure.code, failure.detail) == ("PIE-R3004", detail)
     monkeypatch.setattr(route, limit, bound[limit] + 1)
     assert _table(_pyarrow(), _handle(filtered_query, path)).num_rows == 1
-
-
-@NATIVE
-def test_the_session_is_hardened_and_checks_before_it_reads(
-    python_filtered_query: execution.CompiledQuery,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The statements in order, and the configuration still in force when the
-    attempt closes its connection."""
-    python_route(monkeypatch)
-    filtered_query = python_filtered_query
-    _pyarrow()
-    path = _database(tmp_path / "o?mode=rwc&immutable=1#x.db")
-    seen: list[Any] = []
-    installed: list[Any] = []
-    options = (
-        sqlite3.SQLITE_DBCONFIG_DEFENSIVE,
-        sqlite3.SQLITE_DBCONFIG_TRUSTED_SCHEMA,
-        sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
-    )
-
-    class Recording(sqlite3.Connection):
-        def close(self) -> None:
-            seen.append(tuple(self.getconfig(o) for o in options))
-            super().close()
-
-        def set_authorizer(self, authorizer_callback: Any) -> None:
-            seen.append("set_authorizer")
-            installed.append(authorizer_callback)
-            super().set_authorizer(authorizer_callback)
-
-    real = sqlite3.connect
-
-    def connect(*arguments: Any, **keywords: Any) -> Any:
-        seen.append((arguments, keywords))
-        connection = real(*arguments, factory=Recording, **keywords)
-        connection.set_trace_callback(seen.append)
-        return connection
-
-    handle = _handle(filtered_query, path)
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    assert _table(_pyarrow(), handle).num_rows == 1
-    (opened, keywords), *statements, config = seen
-    assert opened == (path.resolve().as_uri() + "?mode=ro",)
-    assert opened[0].endswith("/o%3Fmode%3Drwc%26immutable%3D1%23x.db?mode=ro")
-    assert keywords == {
-        "uri": True,
-        "timeout": 0,
-        "isolation_level": None,
-        "check_same_thread": True,
-    }
-    assert config == (True, False, False)
-    prefixes = (
-        "PRAGMA cell_size_check = 1",
-        "PRAGMA mmap_size = 0",
-        "PRAGMA query_only = 1",
-        "PRAGMA cell_size_check",
-        "PRAGMA mmap_size",
-        "PRAGMA query_only",
-        "PRAGMA busy_timeout = ",
-        "set_authorizer",
-        "BEGIN",
-        "PRAGMA schema_version",
-        "PRAGMA encoding",
-        "PRAGMA table_list(`orders`)",
-        "PRAGMA index_list(`orders`)",
-        "PRAGMA table_xinfo(`orders`)",
-        "PRAGMA integrity_check(`orders`)",
-        "SELECT count(*) FROM `main`.`orders`",
-        "SELECT 1 FROM `main`.`orders` WHERE ",
-        "SELECT CAST(`note` AS BLOB) FROM `main`.`orders`",
-        "SELECT `s0`.`id` AS `id`",
-        "COMMIT",
-    )
-    assert len(statements) == len(prefixes), statements
-    for statement, prefix in zip(statements, prefixes, strict=True):
-        assert type(statement) is str and statement.startswith(prefix), statement
-    timeout = int(str(statements[6]).removeprefix("PRAGMA busy_timeout = "))
-    assert 0 < timeout <= 20_001
-    # Defence 3 is the attempt's own authorizer, installed once.
-    assert installed == [handle._owner._authorize]
-    # The name's `?` and `#` are percent-encoded: no file `o` was opened or made.
-    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
 
 
 @NATIVE

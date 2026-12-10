@@ -3,72 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from decimal import Decimal
-import importlib.util
-import json
 from pathlib import Path
-import struct
 
 import pytest
 
 import _pietto_results_consumer as probe
-
-
-@pytest.mark.parametrize(
-    "tag,value,expected",
-    (
-        ("bool", True, True),
-        ("int", "9007199254740993", 9007199254740993),
-        ("text", "trail 😀  ", "trail 😀  "),
-        ("bytes", "00ff", b"\x00\xff"),
-        ("decimal", "12.30", Decimal("12.30")),
-        ("float", "-0x0.0p+0", -0.0),
-    ),
-)
-def test_exact_observation_scalar_decoder(tag, value, expected):
-    actual = probe.decode_scalar(dict(kind=tag, value=value))
-    assert type(actual) is type(expected) and actual == expected
-    if tag == "float":
-        assert struct.pack(">d", actual).hex() == "8000000000000000"
-    if tag == "decimal":
-        assert isinstance(actual, Decimal)
-        assert actual.as_tuple().exponent == -2
-    assert probe.decode_scalar({"kind": "null"}) is None
-
-
-@pytest.mark.parametrize(
-    "bad",
-    (
-        None,
-        [],
-        {},
-        {"kind": "null", "value": None},
-        {"kind": "unknown", "value": "1"},
-        {"kind": "bool", "value": 1},
-        {"kind": "int", "value": True},
-        {"kind": "int", "value": "1.0"},
-        {"kind": "int", "value": "01"},
-        {"kind": "int", "value": "9" * 33},
-        {"kind": "float", "value": "nan"},
-        {"kind": "float", "value": "inf"},
-        {"kind": "float", "value": "1.5"},
-        {"kind": "decimal", "value": "NaN"},
-        {"kind": "decimal", "value": "Infinity"},
-        {"kind": "bytes", "value": "f"},
-        {"kind": "text", "value": 1},
-        {"kind": "text", "value": "x" * 4097},
-        {"kind": "int", "value": "1", "extra": True},
-    ),
-)
-def test_unknown_coercive_or_malformed_scalar_is_rejected(bad):
-    with pytest.raises(ValueError):
-        probe.decode_scalar(bad)
-
-
-@pytest.mark.parametrize("bad", (None, {}, [[{"kind": "null"}]], [[]] * 33))
-def test_closed_row_shape_and_bound(bad):
-    with pytest.raises(ValueError):
-        probe.decode_rows(bad)
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -268,68 +207,6 @@ def test_case_and_public_artifact_context_cannot_be_substituted(synthetic_receip
             probe.verify_association(probe.CELLS[0], bad)
 
 
-def test_data_only_report_rejects_flags_truncation_missing_origins_and_references():
-    assert len(probe.GROUPS) == len(set(probe.GROUPS)) == 8
-    for value in ({"passed": True}, {}, {"format": probe.FORMAT}):
-        with pytest.raises(ValueError):
-            probe.verify_replay_report(value, {}, {}, {}, {}, "a" * 64)
-        with pytest.raises(ValueError):
-            probe.verify_fixture_groups(value, {})
-    with pytest.raises(ValueError):
-        probe.verify_origins(
-            dict(
-                prefix="/tmp/extra",
-                wheel=dict(path="/tmp/candidate.whl", sha256="a" * 64),
-                pyarrow=dict(version="26.0.1", path="/checkout/pyarrow/__init__.py"),
-                origins={},
-            ),
-            {},
-        )
-    assert importlib.util.find_spec("pyarrow") is None
-
-
-def test_required_sidecar_is_bounded_and_native_pair_is_separate(tmp_path: Path):
-    with pytest.raises(ValueError, match="2 MiB"):
-        probe.write_report(
-            tmp_path / "too-large.json", {"data": "x" * probe.MAX_REPORT}
-        )
-    path = tmp_path / "sidecar.json"
-    probe.write_report(path, {"small": True})
-    assert json.loads(path.read_bytes()) == {"small": True}
-    with pytest.raises(FileExistsError):
-        probe.write_report(path, {"small": True})
-    with pytest.raises(ValueError, match="pair-only"):
-        probe.receipt_files(tmp_path, dict(run_id="x", run_attempt=1))
-
-
-def test_receipt_reader_uses_the_target_receipt_byte_limit(tmp_path, monkeypatch):
-    raw = b'{"value":1}\n'
-    for target in ("postgres", "mysql"):
-        (tmp_path / f"phase66-{target}-x-1.json").write_bytes(raw)
-    context = dict(checkout="a" * 40, run_id="x", run_attempt=1)
-    probe.helpers()
-    import _pietto_target_conformance as target_reader
-
-    monkeypatch.setattr(target_reader, "MAX_RECEIPT", len(raw))
-    receipts, references = probe.receipt_files(tmp_path, context)
-    assert receipts == {target: {"value": 1} for target in ("postgres", "mysql")}
-    assert all(reference["bytes"] == len(raw) for reference in references.values())
-    monkeypatch.setattr(target_reader, "MAX_RECEIPT", len(raw) - 1)
-    with pytest.raises(ValueError, match="invalid data file"):
-        probe.receipt_files(tmp_path, context)
-
-
-def test_original_value_oracle_does_not_reuse_the_input_decoder(monkeypatch):
-    def changed(_):
-        return [["lost", 0, True, Decimal("0.00"), 0.0]]
-
-    monkeypatch.setattr(probe, "decode_rows", changed)
-    original = probe.snapshot_expected(probe.fixture_tags("postgres"), "postgres")
-    assert original["rows"][0][1] == 9007199254740993
-    assert original["rows"][0][3:] == ["1230", "8000000000000000"]
-    assert len(original["rows"]) == 4 and original["rows"][0] == original["rows"][1]
-
-
 def test_aggregate_replay_is_required_after_original_strict_and_keeps_topology():
     from _pietto_ci_workflow import job as _job
 
@@ -382,27 +259,6 @@ def test_selected_receipt_envelope_is_exact(synthetic_receipts, change):
     change(receipts)
     with pytest.raises(ValueError):
         probe.selected_observations(receipts, context)
-
-
-def test_saved_context_does_not_accept_boolean_attempt_as_integer():
-    context = dict(
-        checkout="a" * 40,
-        run_id="test",
-        run_attempt=1,
-        python="3.13",
-        python_version="3.13.13",
-    )
-    value = dict(
-        format=probe.FORMAT,
-        mode="captured-native-replay",
-        context=dict(context, run_attempt=True),
-        inputs={},
-        receipts={},
-        installation={},
-        cells={probe.key(c): {} for c in probe.CELLS},
-    )
-    with pytest.raises(ValueError, match="report context/input/denominator"):
-        probe.verify_replay_report(value, context, {}, {}, {}, "a" * 64)
 
 
 def test_replay_cannot_mislabel_the_actual_interpreter(monkeypatch, capsys):

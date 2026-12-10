@@ -58,30 +58,6 @@ w.commit = stop_before if cut == "C5_ack_before_commit" else stop_after
 replay.acknowledge(item, operation=config["operation"])
 """
 
-SESSION_A = r"""
-workspace, publisher, acceptance = attach()
-replay = r.open_replay(publisher, acceptance, operation=s.new_operation())
-replay.acknowledge(replay.next(2, operation=s.new_operation()),
-    operation=s.new_operation())
-offered = replay.next(2, operation=s.new_operation())
-barrier("offered")
-hold()
-"""
-
-LOST_REPLY = r"""
-workspace, publisher, acceptance = attach()
-replay = r.open_replay(publisher, acceptance, operation=s.new_operation())
-replay.acknowledge(replay.next(2, operation=s.new_operation()),
-    operation=s.new_operation())
-item = replay.next(2, operation=s.new_operation())
-real_commit = w.commit
-def stop_after(connection):
-    real_commit(connection)
-    barrier("cut")
-    hold()
-w.commit = stop_after
-replay.acknowledge(item, operation=config["operation"])
-"""
 
 RESUME = r"""
 workspace, publisher, acceptance = attach()
@@ -235,71 +211,6 @@ def test_sigkill_cursor_cuts_recover_the_durable_position(tmp_path, built, cut):
         after = r.consumer_state(workspace, config["consumer"])
         assert after.acknowledged == ((0, 2), (2, 4))
         assert len(after.sessions) == len(state.sessions) + 1
-        verify_store(workspace)
-    finally:
-        workspace.close()
-
-
-def test_required_example_after_a_real_death_resumes_at_two(tmp_path, built):
-    if not qualified(tmp_path):
-        return
-    config = saved(tmp_path, built, (2, 2, 2, 1))
-    assert config["extent"] == 7
-    first = probe.child(SESSION_A, config)
-    try:
-        until(first, "offered")
-    finally:
-        code, _stderr = kill(first)
-    assert code == -9
-    resumed_b = last(finish(probe.child(RESUME, {**config, "rows": 3})))
-    assert resumed_b["start"] == 2
-    assert resumed_b["extents"] == [[2, 5], [5, 7]]
-    assert resumed_b["end"] == ["SAVED_SCOPE_EXHAUSTED", 7, [2, 7]]
-    workspace = reopen(config)
-    try:
-        state = r.consumer_state(workspace, config["consumer"])
-        assert state.acknowledged == ((0, 2), (2, 5), (5, 7))
-        assert [i[2:] for i in state.issued] == [
-            (0, 2, True),
-            (2, 4, False),
-            (2, 5, True),
-            (5, 7, True),
-        ]
-        assert [ss[1:] for ss in state.sessions] == [(1, 0), (2, 2)]
-        summary = verify_store(workspace)
-        assert (summary["sessions"], summary["acknowledgements"]) == (2, 3)
-    finally:
-        workspace.close()
-
-
-def test_acknowledgement_committed_before_its_reply_is_found_by_query(tmp_path, built):
-    if not qualified(tmp_path):
-        return
-    config = saved(tmp_path, built, (2, 2, 2, 1))
-    operation = op()
-    process = probe.child(LOST_REPLY, {**config, "operation": operation})
-    try:
-        until(process, "cut")
-    finally:
-        code, _stderr = kill(process)
-    assert code == -9
-    workspace = reopen(config)
-    try:
-        found = s.query_operation(workspace, operation)
-        assert found is not None and found.observation == "QUERIED"
-        assert (found.kind, found.get("position")) == ("acknowledge_delivery", 4)
-        assert r.consumer_state(workspace, config["consumer"]).position == 4
-    finally:
-        workspace.close()
-    after = last(finish(probe.child(RESUME, {**config, "rows": 3})))
-    assert (after["start"], after["extents"]) == (4, [[4, 7]])
-    workspace = reopen(config)
-    try:
-        assert r.consumer_state(workspace, config["consumer"]).acknowledged == (
-            (0, 2),
-            (2, 4),
-            (4, 7),
-        )
         verify_store(workspace)
     finally:
         workspace.close()

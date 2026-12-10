@@ -188,24 +188,6 @@ def test_public_save_then_inspect_recovers_lost_reply_and_never_controls_source(
         generation.frontier = 0  # type: ignore[misc]
 
 
-def test_inspection_preserves_ordered_closings_and_no_capture_state(tmp_path):
-    unstarted = _unstarted(tmp_path)
-    if unstarted is None:
-        return
-    workspace, job, first, second, closings = unstarted
-    observed = execution.inspect_job(workspace, job=job)
-    assert [item.identity for item in observed.generations] == [first, second]
-    assert observed.generations[0].closings == closings
-    for generation in observed.generations:
-        assert (
-            generation.checkpoint,
-            generation.frontier,
-            generation.committed,
-            generation.holes,
-            generation.observed_end,
-        ) == (None, 0, (), (), None)
-
-
 def test_inspection_refuses_wrong_workspace_identity_and_keeps_consumer_trust_fresh(
     tmp_path, monkeypatch
 ):

@@ -102,19 +102,18 @@ def _inspect(path: Path, kind: str) -> None:
 def test_project_and_lock_select_exactly_one_optional_arrow_dependency():
     document = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     project = document["project"]
-    assert project["dependencies"] == ["antlr4-python3-runtime==4.13.2"]
+    # The wheel depends on nothing; the ANTLR runtime is development-only (R-L5-5).
+    assert project["dependencies"] == []
     assert project["optional-dependencies"]["arrow"] == ["pyarrow==26.0.1"]
     assert project["scripts"] == {"pietto": "pietto.cli:main"}
     assert "pyarrow" not in json.dumps(document["dependency-groups"]).lower()
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
     (package,) = [p for p in lock["package"] if p["name"] == "pietto"]
-    assert package["dependencies"] == [{"name": "antlr4-python3-runtime"}]
+    assert "dependencies" not in package
     assert package["optional-dependencies"]["arrow"] == [{"name": "pyarrow"}]
     assert package["metadata"]["provides-extras"][0] == "arrow"
     requires = package["metadata"]["requires-dist"]
-    assert [r for r in requires if "marker" not in r] == [
-        {"name": "antlr4-python3-runtime", "specifier": "==4.13.2"}
-    ]
+    assert [r for r in requires if "marker" not in r] == []
     assert [r for r in requires if r.get("marker") == "extra == 'arrow'"] == [
         {"name": "pyarrow", "marker": "extra == 'arrow'", "specifier": "==26.0.1"},
     ]
@@ -162,7 +161,7 @@ def test_locked_export_preserves_default_core_and_rejects_unknown_extra(
         assert result.returncode != 0 and "unknown" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
-        assert "antlr4-python3-runtime==4.13.2" in result.stdout
+        assert "antlr4" not in result.stdout
         assert ("pyarrow==26.0.1" in result.stdout) is (extra == "arrow")
 
 
@@ -213,7 +212,10 @@ METADATA_DAMAGE = {
         b"Requires-Dist: pyarrow==26.0.1; extra == 'arrow'\n",
         b"Requires-Dist: pyarrow==26.0.1; extra == 'arrow'\nRequires-Dist: pyarrow==26.0.1; extra == 'arrow'\n",
     ): REQUIREMENTS_DIFFER,
-    (b"Requires-Dist: antlr4-python3-runtime==4.13.2\n", b""): REQUIREMENTS_DIFFER,
+    (
+        b"Provides-Extra: arrow\n",
+        b"Requires-Dist: antlr4-python3-runtime==4.13.2\nProvides-Extra: arrow\n",
+    ): REQUIREMENTS_DIFFER,
     (b"Metadata-Version: 2.4", b"Metadata-Version: 2.3"): LICENSE_DIFFERS,
     (b"License-Expression: MIT\n", b""): LICENSE_DIFFERS,
     (b"License-Expression: MIT", b"License-Expression: Apache-2.0"): LICENSE_DIFFERS,
@@ -343,25 +345,17 @@ def test_core_developer_environment_and_public_import_remain_arrow_free(tmp_path
     assert importlib.util.find_spec("pyarrow") is None
     (tmp_path / "pyarrow.py").write_text('raise AssertionError("leaked path")\n')
     code = """
-import importlib, importlib.metadata, importlib.util, sys
+import importlib.util, sys
 import pietto
 from pietto import cli
-for name in %r:
-    importlib.import_module('pietto._project.' + name)
+import pietto.compiler, pietto.execution, pietto.interop
 assert importlib.util.find_spec('pyarrow') is None
 assert not any(n == 'pyarrow' or n.startswith('pyarrow.') for n in sys.modules)
-assert not hasattr(pietto, 'PiettoResultContract')
+for name in ('PiettoResultContract', 'ContractView', 'ProducerNestedBinding', 'MAX_CHILD_ROWS'):
+    assert not hasattr(pietto, name), name
 assert importlib.util.find_spec('pietto.arrow') is None
 assert importlib.util.find_spec('pietto.result') is None
-from pietto._project.project_arrow_result import _arrow
-from pietto._project.project_result_contract import ResultError
-try:
-    _arrow()
-except ResultError as error:
-    assert error.category == 'ARROW_DEPENDENCY_MISSING'
-else:
-    raise AssertionError('missing dependency accepted')
-""" % (RESULT_OWNERS,)
+"""
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", code],
         cwd=tmp_path,

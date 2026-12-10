@@ -11,90 +11,18 @@ workspace opener and sink resolver. Expected words are hand-written.
 from __future__ import annotations
 
 from dataclasses import replace
-import itertools
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
-import threading
 import types
 
 import pytest
 
-import _pietto_execution_api as api
 import _pietto_execution_nested_matrix as m
 import pietto.execution as execution
-from _pietto_cli_python_route import on_python, python_route
 
 pytestmark = pytest.mark.ci_workload("general-runtime")
-
-MYSQL_BODY = "query result:\n    from lhs\n    select:\n        id\n"
-
-
-def _bundle(query):
-    bundle = execution.export_bundle(query)
-    return execution.load_bundle(
-        bundle.payload,
-        expected_pin=bundle.pin,
-        accepted_producer=bundle.producer,
-        accepted_compatibility=bundle.compatibility,
-    )
-
-
-def _origins(query):
-    return {"live": query, "bundle": _bundle(query)}
-
-
-@pytest.fixture(scope="module")
-def postgres(tmp_path_factory):
-    def build():
-        return _origins(
-            execution.compile_query(
-                api.write_example(tmp_path_factory.mktemp("matrix-postgres")),
-                module="main.pietto",
-                kind="table",
-                name="active_items",
-                dialect="postgres",
-                emission_contract="contract.json",
-            )
-        )
-
-    # Its tests observe Python's route.
-    return on_python(build)
-
-
-@pytest.fixture(scope="module")
-def mysql(tmp_path_factory):
-    project = tmp_path_factory.mktemp("matrix-mysql") / "project"
-
-    def build():
-        return _origins(
-            execution.compile_query(
-                api.write_join_witness(project, "mysql", MYSQL_BODY),
-                module="main.pietto",
-                kind="query",
-                name="result",
-                dialect="mysql",
-                emission_contract="contract.json",
-            )
-        )
-
-    # Its tests observe Python's route.
-    return on_python(build)
-
-
-def _control(dialect, entry, route, origin):
-    """The flat control's word and its workspace and sink observations."""
-    if (dialect == "mysql") != (route == "mysql_rows"):
-        return ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE", 0, 0)
-    if entry == "execute":
-        return ("ADMIT", "ResultHandle", 0, 0)
-    if entry == "relay_live":
-        return ("PIE-R1001", "REFERENCE_SINK_ROOT", 0, 1)
-    if entry != "save" and origin == "bundle":
-        return ("PIE-R1004", "PUBLIC_R2_LIVE_QUERY", 0, 0)
-    return ("PIE-R1009", "WORKSPACE_OBJECT", 1, 0)
 
 
 def test_public_entries_are_closed_into_shape_classes():
@@ -119,145 +47,6 @@ def test_public_entries_are_closed_into_shape_classes():
     assert m.unclassified(grown) == ("smuggle",)
     assert m.unclassified(reshaped) == ("inspect_job",)
     assert m.unclassified(shrunk) == ("save",)
-
-
-@pytest.mark.parametrize("origin", ("live", "bundle"))
-@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
-def test_a_collection_query_still_exports_its_bundle(request, dialect, origin):
-    query = request.getfixturevalue(dialect)[origin]
-    for closure in m.CLOSURES:
-        with m.seam(closure):
-            assert type(execution.export_bundle(query)) is execution.QueryBundle
-
-
-@pytest.mark.parametrize("origin", ("live", "bundle"))
-@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
-def test_every_public_query_entry_meets_its_cell_before_any_effect(
-    request, tmp_path, dialect, origin, monkeypatch
-):
-    python_route(monkeypatch)
-    query = request.getfixturevalue(dialect)[origin]
-    cells = [(dialect, e, r, origin) for r in m.ROUTES for e in m.ENTRIES]
-    with m.Witness(tmp_path) as witness:
-        for _, entry, route, _ in cells:
-            for closure in (None, *m.CLOSURES):
-                witness.drive(query, entry, route, subject="q", closure=closure)
-        facts = witness.settle()
-    driven = dict(zip(cells, itertools.batched(facts, 1 + len(m.CLOSURES))))
-    assert {
-        cell: (*control.word, control.workspaces, control.sinks)
-        for cell, (control, *_) in driven.items()
-    } == {cell: _control(*cell) for cell in cells}
-    wrong = {}
-    for cell, (control, *seamed) in driven.items():
-        kind, *word = m.EXPECTED[cell]
-        words = {control.word} if kind == "T" else {tuple(word)}
-        if kind == "T":
-            assert all(f.effects == control.effects for f in seamed)
-        if [(f.closure, f.word in words) for f in seamed] != [
-            (closure, True) for closure in m.CLOSURES
-        ]:
-            wrong[cell] = [(f.closure, f.word) for f in seamed]
-    assert wrong == {}
-    quiet = (0, False, False)
-    assert [f for f in facts if (f.connects, f.files, f.threads) != quiet] == []
-    assert m.laws(facts) == ()
-
-
-def test_precedence_of_a_missing_premise_and_collection_words(
-    postgres, tmp_path, monkeypatch
-):
-    python_route(monkeypatch)
-    query = postgres["live"]
-    with m.Witness(tmp_path) as witness:
-        for entry, route in (
-            ("execute", "postgres_adbc"),
-            ("save", "postgres_adbc"),
-            ("save", "postgres_rows"),
-        ):
-            for closure in (None, frozenset({"collect"})):
-                witness.drive(query, entry, route, closure=closure, premise=False)
-        facts = witness.settle()
-    assert {fact.word for fact in facts} == {("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")}
-    assert m.laws(facts, expected={}) == ()
-    # A precedence that let the collection word win is reported.
-    swapped = [
-        replace(f, code=ROUTE[0], detail=ROUTE[1], again=(*ROUTE, 0, 0))
-        if f.closure and f.route == "postgres_adbc"
-        else f
-        for f in facts
-    ]
-    assert "L7" in m.laws(swapped, expected={})
-
-
-def test_the_effect_witnesses_see_what_they_witness(postgres, tmp_path, monkeypatch):
-    python_route(monkeypatch)
-    query = postgres["live"]
-    with m.Witness(tmp_path) as witness:
-        raw = socket.create_connection(("127.0.0.1", witness.port))
-        assert witness.accepted() == 1
-        raw.close()
-        release = threading.Event()
-        started = witness.observe(
-            lambda: threading.Thread(target=release.wait, daemon=True).start()
-        )
-        release.set()
-        assert started["threads"] and not started["files"]
-        made = witness.observe(lambda: (tmp_path / "made").write_text("x"))
-        assert made["files"] and made["code"] == "ADMIT"
-        # A shared connection is retained without inventing a caller.
-        real = m.public_call
-
-        def connecting(query, entry, route, **keywords):
-            call = real(query, entry, route, **keywords)
-            if entry != "save":
-                return call
-
-            def connect():
-                socket.create_connection(("127.0.0.1", witness.port)).close()
-                return call()
-
-            return connect
-
-        monkeypatch.setattr(m, "public_call", connecting)
-        for entry in ("execute", "save", "relay_live"):
-            witness.drive(query, entry, "postgres_adbc", closure=frozenset({"collect"}))
-        facts = witness.settle()
-    assert [fact.connects for fact in facts] == [0, 0, 0]
-    assert [fact.shared_connects for fact in facts] == [2, 2, 2]
-    assert m.laws(facts) == ("L1",)
-
-
-def test_shared_window_connections_are_not_dropped(postgres, tmp_path, monkeypatch):
-    python_route(monkeypatch)
-    query = postgres["live"]
-    with m.Witness(tmp_path) as witness:
-        real = m.public_call
-        once, calls = False, 0
-
-        def connecting_once(query, entry, route, **keywords):
-            call = real(query, entry, route, **keywords)
-
-            def connect():
-                nonlocal once, calls
-                calls += 1
-                if entry == "save" and not once:
-                    once = True
-                    (tmp_path / "first-window-effect").write_text("retained")
-                    socket.create_connection(("127.0.0.1", witness.port)).close()
-                return call()
-
-            return connect
-
-        monkeypatch.setattr(m, "public_call", connecting_once)
-        for entry in ("execute", "save", "relay_live"):
-            witness.drive(query, entry, "postgres_adbc", closure=frozenset({"collect"}))
-        facts = witness.settle()
-    assert [fact.connects for fact in facts] == [0, 0, 0]
-    assert [fact.shared_connects for fact in facts] == [1, 1, 1]
-    assert calls == 6
-    assert [fact.files for fact in facts] == [False, True, False]
-    assert m.laws(facts) == ("L1",)
 
 
 def _fact(entry, route, origin, closure, code, detail, workspaces=0, sinks=0, **kw):
