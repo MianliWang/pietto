@@ -9,3 +9,8 @@ rust/crates/pyvalue/src/unicode_tables.rs whitespace=-blank-at-eof
 # Inputs whose trailing whitespace is content: an empty last field, a line of spaces.
 rust/crates/pietto-observe/tests/fixtures/plan_schema.dump whitespace=-trailing-space
 rust/crates/pietto-syntax/tests/recovery.rs whitespace=-trailing-space
+LICENSES/DuckDB-2.0.1/miniz-LICENSE -text whitespace=cr-at-eol
+# Upstream bytes kept as retrieved (LICENSES/SOURCES.md).
+LICENSES/Rust-1.100.0-COPYRIGHT-library.html whitespace=-trailing-space
+LICENSES/DuckDB-2.0.1/httplib-LICENSE whitespace=-blank-at-eof
+LICENSES/DuckDB-2.0.1/parquet-format-NOTICE whitespace=-blank-at-eof

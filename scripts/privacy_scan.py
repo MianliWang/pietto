@@ -59,6 +59,15 @@ ALLOWED = frozenset(
     {
         "docs/spec/phase64-slice8-row-equivalence-distinct-quotient-grain-origin-v1.md",
         "docs/spec/validation-consolidation-c01-v1.md",
+        # Upstream licence texts that name their authors (the native wheels' notices): byte
+        # copies whose SHA-256 LICENSES/SOURCES.md records, and the generated crate list
+        # (scripts/gen_native_notices.py --check).
+        "LICENSES/DuckDB-2.0.1/pdqsort-LICENSE",
+        "LICENSES/DuckDB-2.0.1/thrift-LICENSE",
+        "LICENSES/DuckDB-2.0.1/vergesort-LICENSE",
+        "LICENSES/DuckDB-2.0.1/yyjson-LICENSE",
+        "LICENSES/Rust-1.100.0-COPYRIGHT-library.html",
+        "LICENSES/Rust-crates.txt",
         "rust/crates/pietto-project-core/tests/fixtures/module_facts.jsonl",
         "rust/crates/pietto-project-core/tests/fixtures/relation_graph.jsonl",
         # Upstream crates.io bytes that name the crate's authors. The entry exempts every

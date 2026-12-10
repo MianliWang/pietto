@@ -108,6 +108,68 @@ these dependencies bundle or statically link further native libraries:
 
 Wheels for other platforms were not inspected for bundled native libraries.
 
+## Native wheels
+
+From 0.3.0 Pietto ships one wheel per platform, each
+`pietto-<version>-cp312-abi3-<tag>.whl`: Linux x86-64 and aarch64
+(`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), macOS arm64
+(`macosx_11_0_arm64`) and Windows x86-64 (`win_amd64`). Besides the Python
+sources, each holds one extension module, `pietto/_native.abi3.so`
+(`pietto/_native.pyd` on Windows), compiled from Pietto's Rust crates under
+`rust/`, which are covered by [LICENSE](LICENSE). The extension also contains
+the third-party material below. Every license text named in this section is
+in each of the four wheels' `.dist-info/licenses/`, and
+`tools/native/release/check_wheel.py` checks that before a release. The C++
+runtime rows say which platform each applies to.
+
+| Material | How it is in the extension | License | License text |
+| --- | --- | --- | --- |
+| Rust crates from crates.io, and the `duckdb` crate vendored in `rust/vendor/duckdb` | The crates that `pietto-native` links on the four targets; build scripts and procedural macros run only at build time and are not listed. `scripts/gen_native_notices.py` generates the list from `rust/Cargo.lock`, with each crate's license expression, the targets that link it and its license files. `ring` includes code from BoringSSL; its license files cover it. | Per crate; each is MIT, Apache-2.0, BSD, ISC, Unicode or Zlib, or offers one of them | `LICENSES/Rust-crates.txt`. It marks the crates whose package has no license file: for Apache-2.0 the text is `LICENSES/Apache-2.0.txt`, and the vendored `duckdb` crate is MIT, from the same project as `libduckdb-sys`, whose license file it lists |
+| The Rust standard library, Rust 1.100.0 | `std`, `core` and `alloc` and the crates they depend on, in every Rust binary | MIT OR Apache-2.0, and its dependencies' licenses | `LICENSES/Rust-1.100.0-COPYRIGHT-library.html`, the notices file that the Rust toolchain ships as `share/doc/rust/COPYRIGHT-library.html` |
+| SQLite 3.53.1 | Compiled from the amalgamation that `libsqlite3-sys` 0.38.0 bundles | Public domain | No text is required |
+| DuckDB v2.0.1 (commit `8d78114e90a53823803660bf821f6073ac87da8c`), with the `core_functions`, `icu`, `json` and `parquet` extensions | Compiled from the `duckdb.tar.gz` that `libduckdb-sys` 1.20001.0 ships, which carries no license file; the texts below are the upstream files at that commit, or the line ranges of its sources that `LICENSES/SOURCES.md` names | MIT | `LICENSES/DuckDB-2.0.1/duckdb-LICENSE` |
+| libstdc++ and the GCC runtime (Linux wheels) | The extension loads the system's `libstdc++.so.6` and `libgcc_s.so.1`. The manylinux image's GCC toolset (GCC 14.2.1) links into it the parts of libstdc++ newer than that system library, and GCC's start-up objects | GPL-3.0-or-later WITH GCC-exception-3.1; the exception lets code compiled with GCC and linked with its runtime be distributed under any terms | `LICENSES/GPL-3.0-or-later.txt`, `LICENSES/GCC-exception-3.1.txt` |
+| libc++ (macOS wheel) | The extension loads the system's `libc++`; templates from its headers are compiled into it | Apache-2.0 WITH LLVM-exception; the exception waives the attribution terms for code compiled from it | `LICENSES/Apache-2.0.txt`, `LICENSES/LLVM-exception.txt` |
+| The static MSVC runtime (Windows wheel) | Linked statically (`+crt-static`): the Universal C Runtime, the Visual C++ runtime and the C++ standard library | Microsoft's license terms for the distributable code of Visual Studio | No text is required, and none is included |
+
+DuckDB bundles code from these projects. Where a project offers a choice of
+licenses, Pietto takes the one named first.
+
+| Project | Part of DuckDB | License | License text |
+| --- | --- | --- | --- |
+| concurrentqueue (Cameron Desrochers) | core | BSD-2-Clause (of BSD-2-Clause OR BSL-1.0); `lightweightsemaphore.h` Zlib | `LICENSES/DuckDB-2.0.1/concurrentqueue-LICENSE` |
+| fast_float | core | MIT | `LICENSES/DuckDB-2.0.1/fast_float-LICENSE` |
+| fastpforlib (Daniel Lemire) | core | Apache-2.0 | `LICENSES/DuckDB-2.0.1/fastpforlib-LICENSE` |
+| {fmt} 6.1.2 | core | MIT, with an exception for object code | `LICENSES/DuckDB-2.0.1/fmt-LICENSE` |
+| FSST | core | MIT | `LICENSES/DuckDB-2.0.1/fsst-LICENSE` |
+| cpp-httplib 0.53.1 | core | MIT | `LICENSES/DuckDB-2.0.1/httplib-LICENSE` |
+| HyperLogLog, with Redis' `hyperloglog.c` and SDS 2.0 | core | MIT; the Redis parts BSD-3-Clause | `LICENSES/DuckDB-2.0.1/hyperloglog-LICENSE`, `LICENSES/DuckDB-2.0.1/hyperloglog-redis-notice.txt`, `LICENSES/DuckDB-2.0.1/hyperloglog-sds-notice.txt` |
+| jaro_winkler (Max Bachmann) | core | MIT | `LICENSES/DuckDB-2.0.1/jaro_winkler-LICENSE` |
+| Mbed TLS 3.6.7 | core | Apache-2.0 (of Apache-2.0 OR GPL-2.0-or-later) | `LICENSES/DuckDB-2.0.1/mbedtls-LICENSE` |
+| miniz 2.0.8 | core | MIT | `LICENSES/DuckDB-2.0.1/miniz-LICENSE` |
+| PCG (Melissa O'Neill) | core | MIT (of Apache-2.0 OR MIT; the copy holds the MIT text) | `LICENSES/DuckDB-2.0.1/pcg-LICENSE` |
+| pdqsort (Orson Peters) | core | Zlib | `LICENSES/DuckDB-2.0.1/pdqsort-LICENSE` |
+| RE2 | core | BSD-3-Clause; `util/rune.cc` and `util/utf.h` under Lucent Technologies' notice | `LICENSES/DuckDB-2.0.1/re2-LICENSE`, `LICENSES/DuckDB-2.0.1/re2-rune-lucent-notice.txt` |
+| ska_sort (Malte Skarupke) | core | BSL-1.0 | `LICENSES/DuckDB-2.0.1/ska_sort-LICENSE` (it names the Boost license) |
+| skiplist (Paul Ross) | core | MIT | `LICENSES/DuckDB-2.0.1/skiplist-LICENSE` |
+| t-digest | core | Apache-2.0, with a NOTICES file | `LICENSES/DuckDB-2.0.1/tdigest-LICENSE`, `LICENSES/DuckDB-2.0.1/tdigest-NOTICES` |
+| utf8proc 2.9.0 | core | MIT, and the Unicode data license | `LICENSES/DuckDB-2.0.1/utf8proc-LICENSE` |
+| vergesort (Morwenn) | core | MIT; parts from pdqsort Zlib | `LICENSES/DuckDB-2.0.1/vergesort-LICENSE` |
+| yyjson 0.9.0 | core, `json` | MIT | `LICENSES/DuckDB-2.0.1/yyjson-LICENSE` |
+| Zstandard 1.5.6 | core | BSD-3-Clause (of BSD-3-Clause OR GPL-2.0-only); `dict/divsufsort.cpp` MIT (Yuta Mori) | `LICENSES/DuckDB-2.0.1/zstd-LICENSE`, `LICENSES/DuckDB-2.0.1/zstd-divsufsort-notice.txt` |
+| ALP and ALPRD compression | core | MIT | `LICENSES/DuckDB-2.0.1/alp-LICENSE` |
+| Merge sort tree (salesforce.com) | core | MIT | `LICENSES/DuckDB-2.0.1/merge-sort-tree-notice.txt` |
+| robin-hood-hashing fragments (Martin Ankerl) | core | MIT; DuckDB keeps the copyright line and the upstream link | `LICENSES/DuckDB-2.0.1/robin-hood-notice.txt` |
+| nanoarrow and the ADBC headers (Apache Arrow) | core | Apache-2.0; DuckDB keeps no NOTICE file for them | `LICENSES/Apache-2.0.txt` |
+| MD5 (Colin Plumb) | core | Public domain | No text is required |
+| Apache Thrift C++ runtime | `parquet` | Apache-2.0, with its NOTICE file | `LICENSES/DuckDB-2.0.1/thrift-LICENSE`, `LICENSES/DuckDB-2.0.1/thrift-NOTICE` |
+| Apache Parquet format, code generated from `parquet.thrift` | `parquet` | Apache-2.0, with its NOTICE file | `LICENSES/DuckDB-2.0.1/parquet-LICENSE`, `LICENSES/DuckDB-2.0.1/parquet-format-NOTICE` |
+| Brotli 1.1.0 | `parquet` | MIT | `LICENSES/DuckDB-2.0.1/brotli-LICENSE` |
+| LZ4 1.9.4 | `parquet` | BSD-2-Clause | `LICENSES/DuckDB-2.0.1/lz4-LICENSE` |
+| Snappy | `parquet` | BSD-3-Clause | `LICENSES/DuckDB-2.0.1/snappy-LICENSE` |
+| Collation data from Unicode CLDR release-48 and the UCD 17.0.0 | `icu` | Unicode-3.0 | `LICENSES/DuckDB-2.0.1/cldr-release-48-LICENSE`, `LICENSES/DuckDB-2.0.1/unicode-license.txt` |
+| Time-zone data from ICU's `icu-data` (tz 2026f) | `icu` | Unicode-3.0; the IANA tz data is public domain | `LICENSES/DuckDB-2.0.1/icu-data-LICENSE` |
+
 ## GitHub source archive
 
 The archive of a tagged release contains the whole repository tree: everything

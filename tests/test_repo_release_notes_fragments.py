@@ -4,8 +4,9 @@ Each slice writes its notes as docs/release-notes.d/<phase>-<slice>-<topic>.md;
 the release commit assembles them into docs/release-notes.md (see
 docs/development.md, Lean Gate v3). scripts/release_notes.py checks and
 assembles them, and both commands run on a temporary copy. The release commit
-also uses scripts/release_prep.py, and scripts/publish_release.py tags and
-publishes it; their tests below are their self-tests.
+also uses scripts/release_prep.py, scripts/publish_release.py tags and
+publishes it, and scripts/rebuild_release_wheel.py rebuilds its Linux x86-64
+wheel on the host; their tests below are their self-tests.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import os
 import re
 import subprocess
 import sys
-import tarfile
+import tomllib
 import urllib.request
 import warnings
 import zipfile
@@ -30,7 +31,7 @@ from unittest import mock
 
 import pytest
 
-from scripts import publish_release, release_notes, release_prep
+from scripts import publish_release, rebuild_release_wheel, release_notes, release_prep
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # Built so that the bare-code law does not read this file as one.
@@ -120,7 +121,7 @@ def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
             "76-s10-tenth.md": "### Tenth\n\n- Ten.\n",
             "76-s02-zeta.md": "### Zeta\n\n- Z.\n",
             "76-s02-alpha.md": "### Alpha\n\n- A.\n\n#### Detail\n\n- D.\n",
-            "native/90-l01-native.md": "### Native\n\n- Waits for 0.3.0.\n",
+            "native/90-l01-native.md": "### Native\n\n- Native only.\n",
         },
     )
     argv = ["--root", str(root), "assemble", "--version", "0.1.11"]
@@ -137,6 +138,8 @@ def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
         "\n"
         "### Tenth\n\n- Ten.\n"
         "\n"
+        "### Native\n\n- Native only.\n"
+        "\n"
         "### Phase100\n\n- Later.\n"
         "\n"
         "## Earlier public alpha release notes — 0.1.10\n"
@@ -146,7 +149,21 @@ def test_assemble_writes_one_section_in_order_and_deletes_the_fragments(
         "- Earlier.\n"
     )
     assert _names(root) == ["README.md", "native"]
-    assert (root / "docs/release-notes.d/native/90-l01-native.md").is_file()
+    assert not any((root / "docs/release-notes.d/native").iterdir())
+
+
+def test_check_and_assemble_refuse_a_native_fragment_named_as_another(
+    tmp_path: Path,
+) -> None:
+    root = _tree(
+        tmp_path, {"76-s01-x.md": "### X\n", "native/76-s01-x.md": "### Native X\n"}
+    )
+    problem = "native/76-s01-x.md: 76-s01-x.md is outside native/ too"
+
+    assert release_notes.check(root) == [problem]
+    assert release_notes.assemble(root, "0.1.11", "Title") == [problem]
+    assert (root / "docs/release-notes.d/native/76-s01-x.md").is_file()
+    assert (root / "docs/release-notes.d/76-s01-x.md").is_file()
 
 
 def test_assemble_follows_the_archive_pointer_and_refuses_an_archived_version(
@@ -545,13 +562,14 @@ PYPI_REAL = "pypi" + "-L8zG9uB0pW1kR2fM3aH4vC5qX6lS7gN8bI9wD0rY"
 GH_VARIABLE, PYPI_VARIABLE = publish_release.TOKEN_VARIABLES
 CRLF = {GH_VARIABLE: f"{GH}\r\n", PYPI_VARIABLE: f" {PYPI}\r\n"}
 REAL = {GH_VARIABLE: f"{PAT}\n", PYPI_VARIABLE: f"{PYPI_REAL}\n"}
-SDIST = {"pietto-7.8.9.tar.gz": b"s"}
+WHEEL_NAME = "pietto-7.8.9-cp313-abi3-win_amd64.whl"
+WHEELS = {WHEEL_NAME: b"s"}
 ASSETS = {
-    **SDIST,
-    "SHA256SUMS": f"{hashlib.sha256(b's').hexdigest()}  pietto-7.8.9.tar.gz\n".encode(),
+    **WHEELS,
+    "SHA256SUMS": f"{hashlib.sha256(b's').hexdigest()}  {WHEEL_NAME}\n".encode(),
 }
-ECHO_UV = (1, "Uploading pietto-7.8.9.tar.gz\n", f"error: token ending {PYPI[-7:]}\n")
-QUIET_UV = (1, "Uploading pietto-7.8.9.tar.gz\n", "error: rejected\n")
+ECHO_UV = (1, f"Uploading {WHEEL_NAME}\n", f"error: token ending {PYPI[-7:]}\n")
+QUIET_UV = (1, f"Uploading {WHEEL_NAME}\n", "error: rejected\n")
 
 
 def _fragments(*tokens: str) -> set[str]:
@@ -624,6 +642,32 @@ def _jobs(url, run_id: object = 7, windows: int = 7, release: int = 13):
     ).encode()
 
 
+def _zip(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+ARTIFACT_ZIP = _zip(ASSETS)
+ARTIFACT = {
+    "name": f"release-wheels-{COMMIT}",
+    "expired": False,
+    "archive_download_url": "https://api.github.com/repos/MianliWang/pietto/actions/artifacts/11/zip",
+    "digest": f"sha256:{hashlib.sha256(ARTIFACT_ZIP).hexdigest()}",
+}
+
+
+def _artifacts(url, artifacts: list[dict] | None = None, content: bytes = ARTIFACT_ZIP):
+    """The release-wheel run's artifacts, and the zip of release-wheels-<commit>."""
+    if url.endswith("/runs/11/artifacts?per_page=100"):
+        listed = [ARTIFACT] if artifacts is None else artifacts
+        return 200, json.dumps({"artifacts": listed}).encode()
+    assert url == ARTIFACT["archive_download_url"], url
+    return 200, content
+
+
 def _github(
     url,
     token=None,
@@ -638,6 +682,8 @@ def _github(
         return _runs(url, run_id)
     if url.endswith("/jobs?per_page=100"):
         return _jobs(url, run_id)
+    if "/artifacts" in url:
+        return _artifacts(url)
     if method == "POST":
         return 201, json.dumps(
             {"upload_url": "https://uploads.github.com/u{?name}", "id": 9}
@@ -717,7 +763,7 @@ def _run(
 
     def fake_preflight(*arguments):
         note_environment("preflight")
-        return "T — 7.8.9", SDIST, []
+        return "T — 7.8.9", WHEELS, []
 
     def recorded_http(
         url, token=None, method="GET", body=None, content_type="application/json"
@@ -757,6 +803,8 @@ def _run(
                 "7.8.9",
                 "--dist-dir",
                 str(work),
+                "--gate2-wheel",
+                str(work / "gate2.whl"),
                 "--out",
                 str(work / "sums"),
                 "--ci-jobs",
@@ -887,7 +935,7 @@ def test_publish_release_strips_the_tokens_and_hides_an_exception_message(
             {
                 "uv_output": (
                     1,
-                    "Uploading pietto-7.8.9.tar.gz to https://upload.pypi.org/legacy/\n",
+                    f"Uploading {WHEEL_NAME} to https://upload.pypi.org/legacy/\n",
                     "error: 403 Forbidden\n",
                 )
             },
@@ -990,8 +1038,9 @@ def test_publish_release_checks_natural_ci_then_the_windows_and_release_runs() -
         return (_runs if "/actions/runs?" in url else _jobs)(url)
 
     with mock.patch.object(publish_release, "http", http):
-        lines = publish_release.check_ci(COMMIT, 21, GH)
+        lines, run = publish_release.check_ci(COMMIT, 21, GH)
 
+    assert run == 11
     assert lines == (
         "natural CI run 7 attempt 1: 21/21 jobs succeeded\n"
         "Windows run 8 attempt 1: 7/7 jobs succeeded\n"
@@ -1187,6 +1236,86 @@ def test_publish_release_needs_every_listed_job_successful(
     assert str(stopped.value) == stop
 
 
+def _altered(name: str, content: bytes) -> bytes:
+    return _zip(ASSETS | {name: content})
+
+
+@pytest.mark.parametrize(
+    ("artifacts", "content", "stop"),
+    [
+        pytest.param(
+            [],
+            ARTIFACT_ZIP,
+            "release-wheel run 11: artifacts [], need one unexpired release-wheels-",
+            id="no artifact",
+        ),
+        pytest.param(
+            [ARTIFACT | {"expired": True}],
+            ARTIFACT_ZIP,
+            f"release-wheel run 11: artifacts [('release-wheels-{COMMIT}', True)]",
+            id="an expired artifact",
+        ),
+        pytest.param(
+            [ARTIFACT | {"name": "release-wheels-2222"}],
+            ARTIFACT_ZIP,
+            "release-wheel run 11: artifacts [('release-wheels-2222', False)]",
+            id="another commit's artifact",
+        ),
+        pytest.param(
+            [ARTIFACT],
+            _altered(WHEEL_NAME, b"t"),
+            f"artifact release-wheels-{COMMIT}: HTTP 200, sha256 ",
+            id="a zip that is not the one GitHub recorded",
+        ),
+    ]
+    + [
+        pytest.param(
+            [ARTIFACT | {"digest": f"sha256:{hashlib.sha256(altered).hexdigest()}"}],
+            altered,
+            f"artifact release-wheels-{COMMIT} differs from --dist-dir: {names}",
+            id=label,
+        )
+        for label, altered, names in (
+            ("a wheel's sha altered", _altered(WHEEL_NAME, b"t"), [WHEEL_NAME]),
+            (
+                "a SHA256SUMS line altered",
+                _altered("SHA256SUMS", ASSETS["SHA256SUMS"].replace(b"  ", b" *")),
+                ["SHA256SUMS"],
+            ),
+            (
+                "an sdist beside the wheels",
+                _altered("pietto-7.8.9.tar.gz", b"s"),
+                ["pietto-7.8.9.tar.gz"],
+            ),
+            (
+                "no SHA256SUMS",
+                _zip({WHEEL_NAME: b"s"}),
+                ["SHA256SUMS"],
+            ),
+        )
+    ],
+)
+def test_publish_release_fetches_the_release_wheel_artifact_by_run_id(
+    artifacts: list[dict], content: bytes, stop: str
+) -> None:
+    def http(url, token=None, *rest, altered: bool = True):
+        assert token == GH
+        return _artifacts(url, artifacts, content) if altered else _artifacts(url)
+
+    with mock.patch.object(
+        publish_release, "http", functools.partial(http, altered=False)
+    ):
+        assert publish_release.check_artifact(COMMIT, 11, GH, ASSETS) == (
+            f"release-wheel run 11 artifact release-wheels-{COMMIT}: 2 files equal to --dist-dir\n"
+        )
+    with (
+        mock.patch.object(publish_release, "http", http),
+        pytest.raises(publish_release.Stop) as stopped,
+    ):
+        publish_release.check_artifact(COMMIT, 11, GH, ASSETS)
+    assert str(stopped.value).startswith(stop), stopped.value
+
+
 class _Response(io.BytesIO):
     status = 200
 
@@ -1223,52 +1352,69 @@ def test_publish_release_sends_the_github_token_only_to_github(
         assert not request.has_header("Authorization")
 
 
-# A commit that publish_release.py binds archives to, and archives in uv_build's shape.
+# A commit that publish_release.py binds wheels to, and wheels in maturin's shape.
 BLOBS = {
     "pyproject.toml": b'[project]\nname = "pietto"\nversion = "7.8.9"\nreadme = "README.md"\n'
-    b'license-files = ["LICENSE"]\nkeywords = ["sql", "dsl"]\ndependencies = ["a==1"]\n\n'
+    b'requires-python = ">=3.13"\nlicense-files = ["LICENSE"]\nkeywords = ["sql", "dsl"]\n'
+    b'dependencies = ["a==1"]\n\n'
     b'[project.optional-dependencies]\nx = ["b==2", "a==1"]\n\n'
     b'[project.scripts]\npietto = "pietto.cli:main"\n',
     "README.md": b"r\n",
     "LICENSE": b"l\n",
-    "src/pietto/cli.py": b'_FALLBACK_VERSION = "7.8.9"\n',
+    "src/pietto/cli.py": b"import sys\n",
+    publish_release.RUST_VERSION: b'pub const _FALLBACK_VERSION: &str = "7.8.9";\n',
 }
 INFO = "pietto-7.8.9.dist-info/"
 LICENSE = f"{INFO}licenses/LICENSE"
-ENTRY_POINTS = b"[console_scripts]\npietto = pietto.cli:main\n\n"
-TAGS = b"Wheel-Version: 1.0\nGenerator: uv 0.13.8\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+ENTRY_POINTS = b"[console_scripts]\npietto=pietto.cli:main\n\n"
 HEAD = b"Metadata-Version: 2.4\nName: pietto\nVersion: 7.8.9\nRequires-Dist: a==1\n"
 EXTRA_X = b"Requires-Dist: b==2 ; extra == 'x'\nRequires-Dist: a==1 ; extra == 'x'\nProvides-Extra: x\n"
 METADATA = (
-    HEAD + EXTRA_X + b"\n" + BLOBS["README.md"]
-)  # headers, a blank line, README.md
+    HEAD + EXTRA_X + b"\n" + BLOBS["README.md"] + b"\n"
+)  # headers, a blank line, README.md and the line end maturin adds
+X86 = "manylinux_2_28_x86_64"
+ABI = "cp313-abi3"
+MARKER = b"0123456789abcdef" * 4
 
 
-def _show(path: str) -> bytes:
+def _tags(platform: str) -> bytes:
+    return (
+        b"Wheel-Version: 1.0\nGenerator: maturin (1.16.0)\nRoot-Is-Purelib: false\n"
+        + f"Tag: cp313-abi3-{platform}\n".encode()
+    )
+
+
+def _show(path: str, blobs: dict[str, bytes] = BLOBS) -> bytes:
     path = path.removeprefix(
         "./"
     )  # git reads rev:./path from the work tree's root, as -C repo sets it
-    if path not in BLOBS:
+    if path not in blobs:
         raise publish_release.Stop(f"no {path}")
-    return BLOBS[path]
+    return blobs[path]
 
 
 def _wheel(
     *extra: tuple[str, bytes],
+    platform: str = X86,
     without: str = "",
     metadata: bytes = METADATA,
     license: bytes = BLOBS["LICENSE"],
     entry_points: bytes = ENTRY_POINTS,
-    wheel_file: bytes = TAGS,
+    wheel_file: bytes | None = None,
     record: bytes | None = None,
+    cli: bytes = BLOBS["src/pietto/cli.py"],
+    marker: bytes = MARKER,
+    date_time: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0),
 ) -> bytes:
-    """uv_build's shape; its RECORD lists each file member as written, unless record replaces it."""
+    """maturin's shape for platform; its RECORD lists each file member as written, unless record replaces it."""
+    extension = "_native.pyd" if platform == "win_amd64" else "_native.abi3.so"
     members = [
-        ("pietto/", b""),
-        ("pietto/cli.py", BLOBS["src/pietto/cli.py"]),
+        ("pietto/cli.py", cli),
+        (f"pietto/{extension}", b"\x7fELF"),
+        ("pietto/_native.marker", marker),
         (f"{INFO}METADATA", metadata),
+        (f"{INFO}WHEEL", wheel_file or _tags(platform)),
         (f"{INFO}entry_points.txt", entry_points),
-        (f"{INFO}WHEEL", wheel_file),
         (LICENSE, license),
         *extra,
     ]
@@ -1296,140 +1442,51 @@ def _wheel(
             *members,
             (f"{INFO}RECORD", record or f"{written}{INFO}RECORD,,\n".encode()),
         ]:
-            archive.writestr(name, content)
+            archive.writestr(zipfile.ZipInfo(name, date_time), content)
     return buffer.getvalue()
 
 
-def _member(
-    name: str, kind: bytes = tarfile.REGTYPE, target: str = ""
-) -> tarfile.TarInfo:
-    info = tarfile.TarInfo(name)
-    info.type, info.linkname = kind, target
-    info.size = len(BLOBS["README.md"]) if kind == tarfile.REGTYPE else 0
-    return info
-
-
-def _sdist(
-    changes: dict[str, bytes | None] | None = None, *extra: tarfile.TarInfo
-) -> bytes:
-    """uv_build's shape: directory entries, PKG-INFO, a reformatted pyproject.toml and its .orig."""
-    files = {
-        "PKG-INFO": METADATA,
-        "pyproject.toml": b'[project]\nname = "pietto"\nversion = "7.8.9"\nreadme = "README.md"\n'
-        b'license-files = [\n    "LICENSE",\n]\nkeywords = [\n    "sql",\n    "dsl",\n]\n'
-        b'dependencies = [\n    "a==1",\n]\n\n[project.optional-dependencies]\nx = [\n    "b==2",\n    "a==1",\n]\n\n'
-        b'[project.scripts]\npietto = "pietto.cli:main"\n',
-        "pyproject.toml.orig": BLOBS["pyproject.toml"],
-        "README.md": BLOBS["README.md"],
-        "LICENSE": BLOBS["LICENSE"],
-        "src/pietto/cli.py": BLOBS["src/pietto/cli.py"],
-    } | (changes or {})
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for directory in (
-            "pietto-7.8.9",
-            "pietto-7.8.9/src",
-            "pietto-7.8.9/src/pietto",
-        ):
-            archive.addfile(_member(directory, tarfile.DIRTYPE))
-        for path, content in files.items():
-            if content is not None:
-                info = tarfile.TarInfo(f"pietto-7.8.9/{path}")
-                info.size = len(content)
-                archive.addfile(info, io.BytesIO(content))
-        for info in extra:
-            archive.addfile(
-                info, io.BytesIO(BLOBS["README.md"]) if info.isfile() else None
-            )
-    return buffer.getvalue()
-
-
-ORIG = [
-    "sdist pyproject.toml.orig is missing or differs from the commit's pyproject.toml"
-]
-LACKS = ["sdist lacks src/pietto/cli.py"]
-CLI = "pietto-7.8.9/src/pietto/cli.py"
+W = f"wheel {X86}"
+WHEEL_MESSAGE = (
+    f"{W} WHEEL is not Root-Is-Purelib: false with the one Tag cp313-abi3-{X86}"
+)
 BINDING_CASES = [
-    ("uv_build's shape", _wheel(), _sdist(), []),
-    (
-        "an .orig that is not the commit's pyproject.toml",
-        _wheel(),
-        _sdist({"pyproject.toml.orig": b"other"}),
-        ORIG,
-    ),
-    ("no .orig", _wheel(), _sdist({"pyproject.toml.orig": None}), ORIG),
-    (
-        "a file outside the commit",
-        _wheel(),
-        _sdist({"notes.txt": b"n"}),
-        ["sdist notes.txt differs from the commit"],
-    ),
-    (
-        "an sdist without a tracked file",
-        _wheel(),
-        _sdist({"src/pietto/cli.py": None}),
-        LACKS,
-    ),
+    ("maturin's shape", _wheel(), []),
     (
         "a wheel without a tracked file",
         _wheel(without="pietto/cli.py"),
-        _sdist(),
-        [
-            "wheel directory member pietto/ has content or no file member under it",
-            "wheel lacks src/pietto/cli.py",
-        ],
+        [f"{W} lacks src/pietto/cli.py"],
     ),
     (
-        "a symlink in place of a source file",
-        _wheel(),
-        _sdist(
-            {"src/pietto/cli.py": None}, _member(CLI, tarfile.SYMTYPE, "/etc/passwd")
-        ),
-        [f"sdist member {CLI} is not a regular file or directory", *LACKS],
+        "a file outside the commit",
+        _wheel(("pietto/notes.txt", b"n")),
+        [f"{W} pietto/notes.txt differs from the commit"],
     ),
     (
-        "a hard link in place of a source file",
-        _wheel(),
-        _sdist(
-            {"src/pietto/cli.py": None},
-            _member(CLI, tarfile.LNKTYPE, "pietto-7.8.9/pyproject.toml"),
-        ),
-        [f"sdist member {CLI} is not a regular file or directory", *LACKS],
+        "a wheel without its extension",
+        _wheel(without="pietto/_native.abi3.so"),
+        [f"{W} lacks pietto/_native.abi3.so"],
     ),
     (
-        "an extra symlink",
-        _wheel(),
-        _sdist(
-            {}, _member("pietto-7.8.9/src/pietto/evil.py", tarfile.SYMTYPE, "../../x")
-        ),
-        [
-            "sdist member pietto-7.8.9/src/pietto/evil.py is not a regular file or directory"
-        ],
+        "a Windows extension in a Linux wheel",
+        _wheel(("pietto/_native.pyd", b"MZ")),
+        [f"{W} pietto/_native.pyd differs from the commit"],
     ),
     (
-        "a pyproject.toml with another build backend",
-        _wheel(),
-        _sdist({"pyproject.toml": b'[build-system]\nrequires = ["evil"]\n'}),
-        ["sdist pyproject.toml does not parse to the commit's pyproject.toml"],
+        "a wheel without its implementation marker",
+        _wheel(without="pietto/_native.marker"),
+        [f"{W} lacks pietto/_native.marker"],
     ),
     (
-        "no rewritten pyproject.toml",
-        _wheel(),
-        _sdist({"pyproject.toml": None}),
-        ["sdist lacks pyproject.toml"],
-    ),
-    (
-        "a commit file outside pietto-7.8.9/",
-        _wheel(),
-        _sdist({}, _member("README.md")),
-        ["sdist member README.md is outside pietto-7.8.9/"],
+        "a marker that is not a code identity",
+        _wheel(marker=MARKER.upper()),
+        [f"{W} pietto/_native.marker is not a code identity"],
     ),
     (
         "an unknown dist-info member",
         _wheel(("pietto-7.8.9.dist-info/evil.pth", b"import os\n")),
-        _sdist(),
         [
-            "wheel member pietto-7.8.9.dist-info/evil.pth is neither under pietto/ nor a known dist-info member"
+            f"{W} member pietto-7.8.9.dist-info/evil.pth is neither under pietto/ nor a known dist-info member"
         ],
     ),
     (
@@ -1440,160 +1497,187 @@ BINDING_CASES = [
                 b"[console_scripts]\nx = os:system\n",
             )
         ),
-        _sdist(),
         [
-            "wheel has duplicate members",
-            "wheel entry_points.txt differs from the commit's pyproject.toml scripts",
-            "wheel RECORD does not list each file member's sha256 and size",
+            f"{W} has duplicate members",
+            f"{W} entry_points.txt differs from the commit's pyproject.toml scripts",
+            f"{W} RECORD does not list each file member's sha256 and size",
         ],
     ),
     (
-        "a wheel description from another README",
-        _wheel(metadata=HEAD + EXTRA_X + b"\nother\n"),
-        _sdist(),
-        ["wheel METADATA description is not the commit's README.md"],
+        "a description from another README",
+        _wheel(metadata=HEAD + EXTRA_X + b"\nother\n\n"),
+        [f"{W} METADATA description is not the commit's README.md"],
     ),
     (
-        "a PKG-INFO description from another README",
-        _wheel(),
-        _sdist({"PKG-INFO": HEAD + EXTRA_X + b"\nother\n"}),
-        ["sdist PKG-INFO description is not the commit's README.md"],
+        "a description without maturin's line end",
+        _wheel(metadata=HEAD + EXTRA_X + b"\n" + BLOBS["README.md"]),
+        [f"{W} METADATA description is not the commit's README.md"],
     ),
     (
-        "a wheel with another Requires-Dist",
-        _wheel(metadata=HEAD + b"Requires-Dist: evil==1\n" + EXTRA_X + b"\nr\n"),
-        _sdist(),
-        ["wheel METADATA Requires-Dist differs from the commit's pyproject.toml"],
+        "another version",
+        _wheel(metadata=METADATA.replace(b"7.8.9", b"7.8.8")),
+        [f"{W} METADATA has another Version"],
     ),
     (
-        "a wheel without one extra's Requires-Dist",
+        "another Requires-Dist",
+        _wheel(metadata=HEAD + b"Requires-Dist: evil==1\n" + EXTRA_X + b"\nr\n\n"),
+        [f"{W} METADATA Requires-Dist differs from the commit's pyproject.toml"],
+    ),
+    (
+        "no Provides-Extra",
         _wheel(
-            metadata=HEAD
-            + EXTRA_X.replace(b"Requires-Dist: a==1 ; extra == 'x'\n", b"")
-            + b"\nr\n"
+            metadata=HEAD + EXTRA_X.replace(b"Provides-Extra: x\n", b"") + b"\nr\n\n"
         ),
-        _sdist(),
-        ["wheel METADATA Requires-Dist differs from the commit's pyproject.toml"],
-    ),
-    (
-        "a wheel without its Provides-Extra",
-        _wheel(metadata=HEAD + EXTRA_X.replace(b"Provides-Extra: x\n", b"") + b"\nr\n"),
-        _sdist(),
-        ["wheel METADATA Provides-Extra differs from the commit's pyproject.toml"],
-    ),
-    # The sdist once had to hold only src/pietto, PKG-INFO and pyproject.toml.
-    (
-        "an sdist without the readme",
-        _wheel(),
-        _sdist({"README.md": None}),
-        ["sdist lacks README.md"],
-    ),
-    (
-        "an sdist without a license file",
-        _wheel(),
-        _sdist({"LICENSE": None}),
-        ["sdist lacks LICENSE"],
+        [f"{W} METADATA Provides-Extra differs from the commit's pyproject.toml"],
     ),
     (
         "a wheel without a license file",
         _wheel(without=LICENSE),
-        _sdist(),
-        [f"wheel lacks {LICENSE}"],
+        [f"{W} lacks {LICENSE}"],
     ),
     (
         "a wheel license file that is not the commit's",
         _wheel(license=b"other\n"),
-        _sdist(),
-        [f"wheel {LICENSE} differs from the commit"],
-    ),
-    # A ./ member is a second name for a commit file (git show reads rev:./x as x).
-    (
-        "an sdist member named through ./",
-        _wheel(),
-        _sdist({}, _member("pietto-7.8.9/./README.md")),
-        ["sdist member pietto-7.8.9/./README.md has an empty, . or .. path component"],
+        [f"{W} {LICENSE} differs from the commit"],
     ),
     (
-        "a wheel member named through ./",
+        "a member named through ./",
         _wheel(("pietto/./cli.py", BLOBS["src/pietto/cli.py"])),
-        _sdist(),
-        ["wheel member pietto/./cli.py has an empty, . or .. path component"],
+        [f"{W} member pietto/./cli.py has an empty, . or .. path component"],
     ),
     (
-        "a wheel member named through ..",
+        "a member named through ..",
         _wheel(("pietto/../cli.py", BLOBS["src/pietto/cli.py"])),
-        _sdist(),
-        ["wheel member pietto/../cli.py has an empty, . or .. path component"],
-    ),
-    (
-        "an sdist member with an empty path component",
-        _wheel(),
-        _sdist({}, _member("pietto-7.8.9/src//pietto/cli.py")),
-        [
-            "sdist member pietto-7.8.9/src//pietto/cli.py has an empty, . or .. path component"
-        ],
+        [f"{W} member pietto/../cli.py has an empty, . or .. path component"],
     ),
     # odd() drops a trailing / and the content check skips directory members.
     (
-        "a wheel directory member with content",
+        "a directory member with content",
         _wheel(("pietto/cli.py/", b"x = 2\n")),
-        _sdist(),
-        [
-            "wheel directory member pietto/cli.py/ has content or no file member under it"
-        ],
+        [f"{W} directory member pietto/cli.py/ has content or no file member under it"],
     ),
     (
-        "an empty wheel directory member without a file under it",
+        "an empty directory member without a file under it",
         _wheel(("pietto/b/", b"")),
-        _sdist(),
-        ["wheel directory member pietto/b/ has content or no file member under it"],
+        [f"{W} directory member pietto/b/ has content or no file member under it"],
     ),
-    # The generated dist-info members were allowed by name only.
     (
         "an extra console script",
         _wheel(
-            entry_points=ENTRY_POINTS.replace(b"\n\n", b"\npip = pietto.cli:main\n\n")
+            entry_points=ENTRY_POINTS.replace(b"\n\n", b"\npip=pietto.cli:main\n\n")
         ),
-        _sdist(),
-        ["wheel entry_points.txt differs from the commit's pyproject.toml scripts"],
+        [f"{W} entry_points.txt differs from the commit's pyproject.toml scripts"],
     ),
     (
-        "a wheel tagged for one platform",
-        _wheel(wheel_file=TAGS.replace(b"py3-none-any", b"py3-none-linux_x86_64")),
-        _sdist(),
-        ["wheel WHEEL is not Root-Is-Purelib: true with the one Tag py3-none-any"],
+        "a wheel tagged for another platform",
+        _wheel(wheel_file=_tags("manylinux_2_28_aarch64")),
+        [WHEEL_MESSAGE],
     ),
     (
-        "a wheel that is not purelib",
-        _wheel(wheel_file=TAGS.replace(b": true", b": false")),
-        _sdist(),
-        ["wheel WHEEL is not Root-Is-Purelib: true with the one Tag py3-none-any"],
+        "the pure wheel's tag",
+        _wheel(wheel_file=_tags("x").replace(b"cp313-abi3-x", b"py3-none-any")),
+        [WHEEL_MESSAGE],
+    ),
+    (
+        "a purelib wheel",
+        _wheel(wheel_file=_tags(X86).replace(b": false", b": true")),
+        [WHEEL_MESSAGE],
     ),
     (
         "a RECORD that is not the members'",
         _wheel(record=f"pietto/cli.py,sha256=x,6\n{INFO}RECORD,,\n".encode()),
-        _sdist(),
-        ["wheel RECORD does not list each file member's sha256 and size"],
+        [f"{W} RECORD does not list each file member's sha256 and size"],
     ),
 ]
 
 
 @pytest.mark.parametrize(
-    ("wheel", "sdist", "expected"),
-    [
-        pytest.param(wheel, sdist, expected, id=name)
-        for name, wheel, sdist, expected in BINDING_CASES
-    ],
+    ("wheel", "expected"),
+    [pytest.param(wheel, expected, id=name) for name, wheel, expected in BINDING_CASES],
 )
-def test_publish_release_binds_both_archives_to_the_commit(
-    wheel: bytes, sdist: bytes, expected: list[str]
+def test_publish_release_binds_each_wheel_to_the_commit(
+    wheel: bytes, expected: list[str]
 ) -> None:
     assert (
         publish_release.binding_problems(
-            _show, wheel, sdist, "7.8.9", ["src/pietto/cli.py"]
+            _show, wheel, ABI, X86, "7.8.9", ["src/pietto/cli.py"]
         )
         == expected
     )
+
+
+def test_publish_release_binds_the_windows_wheel_to_its_own_extension() -> None:
+    def problems(wheel: bytes) -> list[str]:
+        return publish_release.binding_problems(
+            _show, wheel, ABI, "win_amd64", "7.8.9", ["src/pietto/cli.py"]
+        )
+
+    assert problems(_wheel(platform="win_amd64")) == []
+    assert problems(
+        _wheel(("pietto/_native.abi3.so", b"\x7fELF"), platform="win_amd64")
+    ) == ["wheel win_amd64 pietto/_native.abi3.so differs from the commit"]
+
+
+def test_publish_release_knows_the_license_members_from_license_files() -> None:
+    blobs = BLOBS | {
+        "pyproject.toml": BLOBS["pyproject.toml"].replace(
+            b'["LICENSE"]', b'["LICENSE", "LICENSES/D/x.txt"]'
+        ),
+        "LICENSES/D/x.txt": b"x\n",
+    }
+    directories = ("licenses/LICENSES/", "licenses/LICENSES/D/")
+    wheel = _wheel(
+        (f"{INFO}licenses/", b""),
+        *((f"{INFO}{d}", b"") for d in directories),
+        (f"{INFO}licenses/LICENSES/D/x.txt", b"x\n"),
+    )
+
+    def problems(show) -> list[str]:
+        return publish_release.binding_problems(
+            show, wheel, ABI, X86, "7.8.9", ["src/pietto/cli.py"]
+        )
+
+    assert problems(functools.partial(_show, blobs=blobs)) == []
+    assert problems(_show) == [
+        f"{W} member {INFO}{name} is neither under pietto/ nor a known dist-info member"
+        for name in (*directories, "licenses/LICENSES/D/x.txt")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("release", "expected"),
+    [
+        pytest.param(
+            _wheel(date_time=(2026, 12, 9, 12, 0, 0)),
+            [],
+            id="only the time stamps differ",
+        ),
+        pytest.param(
+            _wheel(cli=b"import os\n"),
+            [
+                f"{W} pietto/cli.py differs from Gate 2's wheel",
+                f"{W} {INFO}RECORD differs from Gate 2's wheel",
+            ],
+            id="a member's content",
+        ),
+        pytest.param(
+            _wheel(("pietto/x.py", b"")),
+            [f"{W} member list is not Gate 2's wheel's; in one only: ['pietto/x.py']"],
+            id="an extra member",
+        ),
+        pytest.param(
+            _wheel(without="pietto/cli.py"),
+            [
+                f"{W} member list is not Gate 2's wheel's; in one only: ['pietto/cli.py']"
+            ],
+            id="a missing member",
+        ),
+    ],
+)
+def test_publish_release_reads_the_linux_wheel_against_gate2s_by_members_and_contents(
+    release: bytes, expected: list[str]
+) -> None:
+    assert publish_release.gate2_problems(release, _wheel()) == expected
 
 
 # The preflight's git grep -E patterns, read here by Python re: these are the same in both dialects.
@@ -1676,7 +1760,8 @@ def _environment(**extra: str) -> dict[str, str]:
 def _release_ready(
     tmp_path: Path, extra: dict[str, bytes] | None = None
 ) -> tuple[Path, str, str, Path]:
-    """A repository whose HEAD is release 7.8.9, its commit and tree, and the release's dist directory."""
+    """A repository whose HEAD is release 7.8.9, its commit and tree, and the release's dist
+    directory as the release-wheel run's artifact holds it; Gate 2's wheel is tmp_path/gate2.whl."""
     repo, dist = tmp_path / "repo", tmp_path / "dist"
     files = {
         **BLOBS,
@@ -1709,8 +1794,14 @@ def _release_ready(
         text=True,
     ).stdout.split()
     dist.mkdir()
-    (dist / "pietto-7.8.9-py3-none-any.whl").write_bytes(_wheel())
-    (dist / "pietto-7.8.9.tar.gz").write_bytes(_sdist())
+    wheels = {
+        f"pietto-7.8.9-cp313-abi3-{p}.whl": _wheel(platform=p)
+        for p in publish_release.PLATFORMS
+    }
+    for name, content in wheels.items():
+        (dist / name).write_bytes(content)
+    (dist / "SHA256SUMS").write_bytes(publish_release.sums_of(wheels))
+    (tmp_path / "gate2.whl").write_bytes(_wheel(date_time=(2026, 12, 9, 12, 0, 0)))
     return repo, commit, tree, dist
 
 
@@ -1729,6 +1820,8 @@ def _publish(
         "7.8.9",
         "--dist-dir",
         dist,
+        "--gate2-wheel",
+        tmp_path / "gate2.whl",
         "--out",
         tmp_path / "sums",
         "--ci-jobs",
@@ -1750,13 +1843,16 @@ def test_publish_release_dry_run_of_a_release_ready_commit(tmp_path: Path) -> No
 
     result = _publish(tmp_path, repo, tree, dist)
 
-    names = ("pietto-7.8.9-py3-none-any.whl", "pietto-7.8.9.tar.gz")
+    names = sorted(
+        f"pietto-7.8.9-cp313-abi3-{p}.whl" for p in publish_release.PLATFORMS
+    )
     sums = "".join(
         f"{hashlib.sha256((dist / name).read_bytes()).hexdigest()}  {name}\n"
         for name in names
     )
     assert (result.returncode, result.stderr) == (0, "")
     assert (tmp_path / "sums/SHA256SUMS").read_text(encoding="utf-8") == sums
+    assert (dist / "SHA256SUMS").read_text(encoding="utf-8") == sums
     assert result.stdout.startswith(
         f"DRY RUN: pietto 7.8.9 from {commit} (Gate 2 tree {tree})\n"
     )
@@ -1781,10 +1877,229 @@ def test_publish_release_dry_run_reports_each_preflight_problem(tmp_path: Path) 
     assert result.returncode == 1
     assert result.stderr.splitlines() == [
         f"PREFLIGHT the tree of {commit[:12]} is {tree}, not the Gate 2 tree {'2' * 40}",
-        "PREFLIGHT fragments not assembled: ['81-p14-x.md']",
+        "PREFLIGHT fragments not assembled: ['81-p14-x.md', 'native']",
         "PREFLIGHT docs/x.md:1:- LEAD: fill matches LEAD:|#ANCHOR|REHEARSAL-PLACEHOLDER",
     ]
     assert (tmp_path / "sums/SHA256SUMS").is_file()
+
+
+def _alter(tmp_path: Path, dist: Path, mutant: str) -> None:
+    if mutant == "sha":
+        sums = (dist / "SHA256SUMS").read_bytes()
+        (dist / "SHA256SUMS").write_bytes(b"0" * 64 + sums[64:])
+    elif mutant == "sdist":
+        (dist / "pietto-7.8.9.tar.gz").write_bytes(b"s")
+    elif mutant == "gate2":
+        (tmp_path / "gate2.whl").write_bytes(_wheel(cli=b"import os\n"))
+
+
+@pytest.mark.parametrize(
+    ("mutant", "extra", "stderr"),
+    [
+        pytest.param(
+            "sha",
+            {},
+            "PREFLIGHT SHA256SUMS is not the wheels' sha256; lines in one only: ['0000000000",
+            id="a sha altered",
+        ),
+        pytest.param(
+            "sdist",
+            {},
+            "STOP {dist} must hold exactly ['pietto-7.8.9-cp313-abi3-macosx_11_0_arm64.whl', "
+            "'pietto-7.8.9-cp313-abi3-manylinux_2_28_aarch64.whl', "
+            "'pietto-7.8.9-cp313-abi3-manylinux_2_28_x86_64.whl', "
+            "'pietto-7.8.9-cp313-abi3-win_amd64.whl'] and SHA256SUMS, holds [",
+            id="an sdist present",
+        ),
+        pytest.param(
+            "",
+            {"pyproject.toml": BLOBS["pyproject.toml"].replace(b">=3.13", b">=3.12")},
+            "STOP {dist} must hold exactly ['pietto-7.8.9-cp312-abi3-macosx_11_0_arm64.whl', ",
+            id="wheels whose abi3 floor is not requires-python",
+        ),
+        pytest.param(
+            "",
+            {
+                "pyproject.toml": BLOBS["pyproject.toml"].replace(
+                    b'">=3.13"', b'">=3.13,<4"'
+                )
+            },
+            "STOP requires-python '>=3.13,<4' at ",
+            id="a requires-python that is not >=3.N",
+        ),
+        pytest.param(
+            "",
+            {
+                publish_release.RUST_VERSION: b'pub const _FALLBACK_VERSION: &str = "7.8.8";\n'
+            },
+            f"PREFLIGHT {publish_release.RUST_VERSION} fallback version differs\n",
+            id="a Rust version mismatch",
+        ),
+        pytest.param(
+            "",
+            {"src/pietto/cli.py": b'_FALLBACK_VERSION = "7.8.8"\n'},
+            "PREFLIGHT wheel macosx_11_0_arm64 pietto/cli.py differs from the commit\n",
+            id="cli.py no longer owns the version",
+        ),
+        pytest.param(
+            "gate2",
+            {},
+            "PREFLIGHT wheel manylinux_2_28_x86_64 pietto/cli.py differs from Gate 2's wheel\n",
+            id="a release wheel that is not Gate 2's",
+        ),
+    ],
+)
+def test_publish_release_dry_run_refuses_each_release_mutant(
+    tmp_path: Path, mutant: str, extra: dict[str, bytes], stderr: str
+) -> None:
+    repo, _, tree, dist = _release_ready(tmp_path, extra)
+    _alter(tmp_path, dist, mutant)
+
+    result = _publish(tmp_path, repo, tree, dist)
+
+    assert result.returncode == 1
+    assert result.stderr.startswith(stderr.format(dist=dist)), result.stderr
+
+
+# rebuild_release_wheel.py runs only with a fake container runner here.
+QUALIFIED = rebuild_release_wheel.QUALIFIED_IMAGE
+X86_WHEEL = f"pietto-7.8.9-cp313-abi3-{X86}.whl"
+
+
+def _rebuild(
+    tmp_path: Path,
+    built: list[tuple[str, bytes]],
+    *,
+    image: str = QUALIFIED,
+    execute: bool = True,
+) -> tuple[int, str, list[tuple[str, ...]]]:
+    """main() on a release-ready repository whose workflow pins image; the fake runner's
+    n-th build writes built[n - 1] (a name and its bytes) into the build's /out."""
+    workflow = f"jobs:\n  wheel:\n    image: {image}\n".encode()
+    repo, commit, _, dist = _release_ready(
+        tmp_path,
+        {
+            publish_release.RELEASE_WORKFLOW: workflow,
+            rebuild_release_wheel.BUILD: b"#!/bin/bash\n",
+        },
+    )
+    calls: list[tuple[str, ...]] = []
+
+    def docker(*args: str) -> int:
+        calls.append(args)
+        if args[0] == "run":
+            volumes = [args[i + 1] for i, a in enumerate(args) if a == "-v"]
+            source = Path(volumes[0].removesuffix(":/io:ro"))
+            out = Path(volumes[1].removesuffix(":/out"))
+            assert (source / rebuild_release_wheel.BUILD).is_file()
+            name, content = built[sum(c[0] == "run" for c in calls) - 1]
+            (out / name).write_bytes(content)
+        return 0
+
+    captured = io.StringIO()
+    with (
+        mock.patch.object(rebuild_release_wheel, "docker", docker),
+        contextlib.redirect_stdout(captured),
+        contextlib.redirect_stderr(captured),
+        mock.patch.dict(os.environ, _environment(), clear=True),
+    ):
+        code = rebuild_release_wheel.main(
+            [
+                "--repo",
+                str(repo),
+                "--commit",
+                commit,
+                "--ci-wheel",
+                str(dist / X86_WHEEL),
+                "--work",
+                str(tmp_path / "work"),
+                *(["--execute"] if execute else []),
+            ]
+        )
+    return code, captured.getvalue(), calls
+
+
+def test_rebuild_release_wheel_reads_the_release_workflow() -> None:
+    assert rebuild_release_wheel.RELEASE_WORKFLOW == publish_release.RELEASE_WORKFLOW
+
+
+def test_rebuild_release_wheel_builds_twice_in_the_qualified_image(
+    tmp_path: Path,
+) -> None:
+    ci = _wheel(platform=X86)
+    code, output, calls = _rebuild(tmp_path, [(X86_WHEEL, ci)] * 2)
+
+    assert code == 0, output
+    assert [c[0] for c in calls] == ["pull", "run", "run"]
+    assert calls[0] == ("pull", QUALIFIED)
+    epoch = next(a for a in calls[1] if a.startswith("SOURCE_DATE_EPOCH="))
+    assert epoch.removeprefix("SOURCE_DATE_EPOCH=").isdigit()
+    for n, call in enumerate(calls[1:], 1):
+        assert call[-3:] == (QUALIFIED, "bash", f"/io/{rebuild_release_wheel.BUILD}")
+        assert f"{tmp_path / 'work' / f'src-{n}'}:/io:ro" in call
+    assert output.count("equal to CI's") == 2 and "NOT" not in output
+
+
+@pytest.mark.parametrize(
+    ("built", "expected"),
+    [
+        pytest.param(
+            [(X86_WHEEL, _wheel()), (X86_WHEEL, _wheel(cli=b"import os\n"))],
+            "build 2: ",
+            id="the second build differs",
+        ),
+        pytest.param(
+            [(X86_WHEEL, _wheel(date_time=(2026, 12, 9, 12, 0, 0)))] * 2,
+            "build 1: ",
+            id="both builds differ from CI's",
+        ),
+        pytest.param(
+            [(X86_WHEEL.replace("7.8.9", "7.8.8"), _wheel())] * 2,
+            "build 1: ",
+            id="a wheel of another name",
+        ),
+    ],
+)
+def test_rebuild_release_wheel_needs_both_builds_equal_to_cis(
+    tmp_path: Path, built: list[tuple[str, bytes]], expected: str
+) -> None:
+    code, output, _ = _rebuild(tmp_path, built)
+
+    assert code == 1
+    assert [line for line in output.splitlines() if "NOT equal" in line][0].startswith(
+        expected
+    ), output
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        pytest.param(QUALIFIED[:-1] + "0", id="a foreign digest"),
+        pytest.param(
+            f"{QUALIFIED}\n    other: {QUALIFIED[:-1]}0", id="a second digest"
+        ),
+    ],
+)
+def test_rebuild_release_wheel_refuses_a_digest_that_was_not_qualified(
+    tmp_path: Path, image: str
+) -> None:
+    code, output, calls = _rebuild(tmp_path, [], image=image)
+
+    assert (code, calls) == (1, [])
+    assert output.startswith(
+        f"STOP {publish_release.RELEASE_WORKFLOW} at "
+    ) and output.rstrip().endswith(f"not the qualified {QUALIFIED}"), output
+    assert not (tmp_path / "work").exists()
+
+
+def test_rebuild_release_wheel_dry_run_runs_no_container(tmp_path: Path) -> None:
+    code, output, calls = _rebuild(tmp_path, [], execute=False)
+
+    assert (code, calls) == (0, [])
+    assert not (tmp_path / "work").exists()
+    assert output.startswith(f"DRY RUN: {QUALIFIED} rebuilds ")
+    assert f"  - docker pull {QUALIFIED}\n" in output
+    assert output.count(f"{QUALIFIED} bash /io/{rebuild_release_wheel.BUILD}") == 2
 
 
 def test_publish_release_refuses_execute_in_ci_before_any_action(
@@ -1843,6 +2158,25 @@ def test_release_prep_bump_writes_nothing_while_one_version_owner_is_missing(
     assert {
         path: (tmp_path / path).read_text(encoding="utf-8") for path in texts
     } == texts
+
+
+def test_release_prep_bump_finds_each_version_owner_once_in_the_repository() -> None:
+    # A text that moves off a version owner makes the release commit's bump refuse.
+    project = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    version = tomllib.loads(project)["project"]["version"]
+    counts = {
+        (path, pattern): (REPO_ROOT / path)
+        .read_text(encoding="utf-8")
+        .count(pattern.format(o=version))
+        for path, pattern, _ in release_prep.EXACT
+    }
+
+    assert counts == dict.fromkeys(counts, 1)
+    # The version owner that publish_release.py's preflight reads is one that bump moves.
+    assert (
+        publish_release.RUST_VERSION,
+        'pub const _FALLBACK_VERSION: &str = "{o}";',
+    ) in counts
 
 
 def test_release_prep_fill_refuses_a_part_that_holds_the_preflight_placeholder(

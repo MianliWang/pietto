@@ -244,19 +244,17 @@ def migrate(root: Path, version: str) -> int:
 EXACT = (
     ("pyproject.toml", 'version = "{o}"', 'version = "{n}"'),
     ("pyproject.toml", "/tree/v{o}/docs", "/tree/v{n}/docs"),
-    ("src/pietto/cli.py", '_FALLBACK_VERSION = "{o}"', '_FALLBACK_VERSION = "{n}"'),
+    (
+        "rust/crates/pietto-cli-core/src/cli.rs",
+        'pub const _FALLBACK_VERSION: &str = "{o}";',
+        'pub const _FALLBACK_VERSION: &str = "{n}";',
+    ),
     ("uv.lock", 'name = "pietto"\nversion = "{o}"', 'name = "pietto"\nversion = "{n}"'),
     (
         "THIRD_PARTY_NOTICES.md",
-        "For the {o} release candidate",
-        "For the {n} release candidate",
+        "`v{o}` source tar.gz",
+        "`v{n}` source tar.gz",
     ),
-    (
-        "THIRD_PARTY_NOTICES.md",
-        "`pietto-{o}-py3-none-any.whl` and `pietto-{o}.tar.gz`",
-        "`pietto-{n}-py3-none-any.whl` and `pietto-{n}.tar.gz`",
-    ),
-    ("THIRD_PARTY_NOTICES.md", "`v{o}` source tar.gz", "`v{n}` source tar.gz"),
     (
         "README.md",
         "![Package version {o}](https://img.shields.io/badge/package-{o}-",

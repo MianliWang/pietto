@@ -67,6 +67,13 @@ class SavedRead:
     def close(self) -> None:
         raise NotImplementedError
 
+    # The extension's class has these; for type checkers only (_native_class copies public functions).
+    def __enter__(self) -> SavedRead:
+        raise NotImplementedError
+
+    def __exit__(self, kind, error, traceback) -> None:
+        raise NotImplementedError
+
 
 def open_saved_read(
     workspace: WorkspaceRef,

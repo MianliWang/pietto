@@ -1,22 +1,28 @@
-"""Publish a pietto release: annotated tag, GitHub pre-release with the wheel,
-sdist and SHA256SUMS, PyPI upload, then byte checks of both channels.
+"""Publish a pietto release: annotated tag, GitHub pre-release with the four
+wheels and SHA256SUMS, PyPI upload, then byte checks of both channels.
 
 --commit must be a commit whose tree is --tree, the tree that Gate 2 passed on.
+--dist-dir holds what the release-wheel run on the commit kept, exactly:
+`gh run download RUN --name release-wheels-<commit> --dir DIR` gives the four
+abi3 wheels, cp3N-abi3 for the commit's requires-python >=3.N, and the compare
+job's SHA256SUMS, and no sdist (SW-03 B).
+--gate2-wheel is the Linux x86-64 wheel that Gate 2 installed: the release's
+must have its member list and each member's content (PL.135 (3), SW-04 A′).
 
-Dry run by default. A dry run reads only local Git objects and --dist-dir,
-writes SHA256SUMS into the new directory --out, prints every action it would
-take, reads no credential and opens no network connection.
+Dry run by default. A dry run reads only local Git objects, --dist-dir and
+--gate2-wheel, writes SHA256SUMS into the new directory --out, prints every
+action it would take, reads no credential and opens no network connection.
 
 --execute is refused before anything else where the environment variable CI or
 GITHUB_ACTIONS is set: CI runs only the dry run and the self-tests. Otherwise
 it performs the actions in this order, stopping at the first failure:
 remote state, natural CI of the commit, its Windows run and its release-wheel
-run, tag, GitHub pre-release, PyPI upload, channel checks. The Windows workflow,
-which also holds the native 3.13 context from topology 6, runs on no push
-(topology 5, PL.140), nor does the release-wheel workflow (PL.141 (3)): the
-operator dispatches each on main once main is the commit, and --execute needs
-that one run of each green, all its jobs successful, and every other run of
-that workflow on the commit, a daily one, green on attempt 1. It
+run, that run's artifact fetched by the run's id, tag, GitHub pre-release,
+PyPI upload, channel checks. The Windows and release-wheel workflows run on no
+push (topology 5, PL.140; PL.141 (3)): the operator dispatches each on main once
+main is the commit, and --execute needs each dispatched run green, all its jobs
+successful, every other run of that workflow on the commit, a daily one, green on
+attempt 1, and the artifact's bytes equal to --dist-dir's. It
 reads the tokens only from the environment variables
 PIETTO_RELEASE_GH_TOKEN and PIETTO_PYPI_TOKEN and never prints them; set them
 in the command line that runs it, never with `set -x`. Each token is stripped of
@@ -43,7 +49,7 @@ audit is CLEAN, every checklist item passed, and the wheel install smoke of
 --dist-dir passed.
 
 usage: python3 -I -B scripts/publish_release.py --repo ROOT --commit SHA --tree TREE
-           --version X --dist-dir DIR --out DIR --ci-jobs N [--execute]
+           --version X --dist-dir DIR --gate2-wheel WHEEL --out DIR --ci-jobs N [--execute]
 """
 
 from __future__ import annotations
@@ -56,12 +62,11 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
 import tomllib
 import urllib.error
@@ -103,25 +108,20 @@ STALE = {
 GITHUB_HOSTS = {"api.github.com", "uploads.github.com"}
 PUBLIC_PREFIXES = ("github_pat_", "ghp_", "pypi-")
 PYPI_UPLOAD = "https://upload.pypi.org/legacy/"
-# The dist-info members that uv_build writes for pyproject.toml's license-files. Any other
-# member (a .pth) is refused, so a release that adds a license file adds it here too. binding_problems()
-# checks the content of each.
-DIST_INFO = {
-    "",
-    "METADATA",
-    "WHEEL",
-    "RECORD",
-    "entry_points.txt",
-    "licenses/",
-    "licenses/LICENSE",
-    "licenses/THIRD_PARTY_NOTICES.md",
-    "licenses/LICENSES/",
-    "licenses/LICENSES/SOURCES.md",
-    "licenses/LICENSES/ANTLR-4.13.2.txt",
-    "licenses/LICENSES/ANTLR-4.13.2-Python3-template-header.txt",
-    "licenses/LICENSES/PostgreSQL-18.6.txt",
-    "licenses/LICENSES/pgvector-0.8.6.txt",
-}
+# The wheel tag's platform part of each released wheel, in SHA256SUMS order; Gate 2 installs the third.
+PLATFORMS = (
+    "macosx_11_0_arm64",
+    "manylinux_2_28_aarch64",
+    "manylinux_2_28_x86_64",
+    "win_amd64",
+)
+GATE2_PLATFORM = "manylinux_2_28_x86_64"
+# The version owner that the native module reports (R-L5-7); src/pietto/cli.py no longer owns it.
+RUST_VERSION = "rust/crates/pietto-cli-core/src/cli.rs"
+# The dist-info members that maturin writes besides pyproject.toml's license-files, which it
+# writes under licenses/. Any other member (a .pth) is refused. binding_problems() checks
+# the content of each.
+DIST_INFO = {"", "METADATA", "WHEEL", "RECORD", "entry_points.txt"}
 
 
 class Stop(Exception):
@@ -178,9 +178,9 @@ def slug(text: str) -> str:
 
 
 def preflight(
-    repo: Path, commit: str, tree: str, version: str, dist: Path
+    repo: Path, commit: str, tree: str, version: str, dist: Path, gate2: Path
 ) -> tuple[str, dict[str, bytes], list[str]]:
-    """Local checks only. Returns (release-notes heading, artifact bytes, problems)."""
+    """Local checks only. Returns (release-notes heading, the wheels' bytes, problems)."""
     problems: list[str] = []
     show = lambda path: git(repo, "show", f"{commit}:{path}", binary=True)  # noqa: E731
     if (actual := git(repo, "rev-parse", f"{commit}^{{tree}}").strip()) != tree:
@@ -192,8 +192,8 @@ def preflight(
         problems.append(
             f"pyproject.toml at {commit[:12]} says {project['project']['version']}"
         )
-    if f'_FALLBACK_VERSION = "{version}"'.encode() not in show("src/pietto/cli.py"):
-        problems.append("src/pietto/cli.py fallback version differs")
+    if f'_FALLBACK_VERSION: &str = "{version}";'.encode() not in show(RUST_VERSION):
+        problems.append(f"{RUST_VERSION} fallback version differs")
     notes = show("docs/release-notes.md").decode()
     titles = re.findall(rf"^## (.* — {re.escape(version)})$", notes, re.MULTILINE)
     if len(titles) != 1:
@@ -205,7 +205,7 @@ def preflight(
         for p in git(
             repo, "ls-tree", "--name-only", f"{commit}:docs/release-notes.d"
         ).split()
-        if p not in ("README.md", "native")  # native/ waits for 0.3.0
+        if p != "README.md"
     ]
     if left:
         problems.append(f"fragments not assembled: {left}")
@@ -245,26 +245,35 @@ def preflight(
         == 0
     ):
         problems.append(f"local tag v{version} already exists")
-    wheel_name, sdist_name = (
-        f"pietto-{version}-py3-none-any.whl",
-        f"pietto-{version}.tar.gz",
-    )
-    # `uv build` also writes a `.gitignore` into its output directory.
-    names = (
-        sorted(p.name for p in dist.iterdir() if p.name != ".gitignore")
-        if dist.is_dir()
-        else []
-    )
-    if names != sorted([wheel_name, sdist_name]):
+    # The abi3 floor that maturin tags (pyo3's abi3-py3N) must be the commit's requires-python.
+    requires = project["project"].get("requires-python", "")
+    if (floor := re.fullmatch(r">=3\.(\d+)", requires)) is None:
+        raise Stop(f"requires-python {requires!r} at {commit[:12]} is not >=3.N")
+    abi = f"cp3{floor[1]}-abi3"
+    wheels = {f"pietto-{version}-{abi}-{p}.whl": p for p in PLATFORMS}
+    names = sorted(p.name for p in dist.iterdir()) if dist.is_dir() else []
+    if names != sorted([*wheels, "SHA256SUMS"]):
         raise Stop(
-            f"{dist} must hold exactly {wheel_name} and {sdist_name}, holds {names}"
+            f"{dist} must hold exactly {sorted(wheels)} and SHA256SUMS, holds {names}"
         )
-    data = {name: (dist / name).read_bytes() for name in names}
+    data = {name: (dist / name).read_bytes() for name in wheels}
+    listed, computed = (dist / "SHA256SUMS").read_bytes(), sums_of(data)
+    if listed != computed:
+        problems.append(
+            "SHA256SUMS is not the wheels' sha256; lines in one only: "
+            f"{sorted(set(listed.decode(errors='replace').splitlines()) ^ set(computed.decode().splitlines()))}"
+        )
     tracked = git(
         repo, "ls-tree", "-r", "-z", "--name-only", commit, "src/pietto"
     ).split("\0")[:-1]
+    for name, platform in wheels.items():
+        problems.extend(
+            binding_problems(show, data[name], abi, platform, version, tracked)
+        )
     problems.extend(
-        binding_problems(show, data[wheel_name], data[sdist_name], version, tracked)
+        gate2_problems(
+            data[f"pietto-{version}-{abi}-{GATE2_PLATFORM}.whl"], gate2.read_bytes()
+        )
     )
     return (titles[0] if len(titles) == 1 else ""), data, problems
 
@@ -275,44 +284,56 @@ def odd(name: str) -> bool:
 
 
 def binding_problems(
-    show, wheel: bytes, sdist: bytes, version: str, tracked: list[str]
+    show, wheel: bytes, abi: str, platform: str, version: str, tracked: list[str]
 ) -> list[str]:
     """Every packaged file must be the commit's blob, byte for byte, and every
-    file in tracked (the commit's src/pietto) must be in both archives; so must
-    the commit's license-files (in the wheel under dist-info/licenses/) and,
-    in the sdist, its readme.
+    file in tracked (the commit's src/pietto) must be in the wheel; so must the
+    commit's license-files (under dist-info/licenses/). The native module and
+    the implementation marker that build.rs writes are the only members under
+    pietto/ that the commit does not hold: the one extension the platform
+    loads, and a 64-digit lowercase hex code identity.
 
     No member name has an empty, . or .. component. The wheel has no duplicate
-    member and, outside pietto/, only the DIST_INFO members; each directory
-    member is empty and holds a file member. Its entry_points.txt has exactly
-    the commit's pyproject.toml scripts, its WHEEL says Root-Is-Purelib: true
-    and the one Tag py3-none-any, and its RECORD lists each file member's
-    sha256 and size, with an empty row for itself. The sdist holds only
-    directories and regular files under pietto-<version>/. PKG-INFO is generated;
-    it and the wheel METADATA must carry the commit's README.md and dependencies.
-    uv_build rewrites pyproject.toml, which must still parse to the commit's
-    pyproject.toml, and keeps the original as pyproject.toml.orig, which must be
-    the commit's blob.
+    member and, outside pietto/, only the DIST_INFO members and the
+    license-files with their directories; each directory member is empty and
+    holds a file member. Its entry_points.txt has exactly the commit's
+    pyproject.toml scripts, its WHEEL says Root-Is-Purelib: false and the one
+    Tag <abi>-<platform>, and its RECORD lists each file
+    member's sha256 and size, with an empty row for itself. Its METADATA must
+    carry the commit's README.md and dependencies.
     """
     problems: list[str] = []
+    label = f"wheel {platform}"
     project = tomllib.loads(show("pyproject.toml").decode())["project"]
-    # shortcut: readme and license-files as the literal paths that pietto's pyproject.toml gives; a readme
-    # table or a license-files glob would need resolving here.
+    # shortcut: license-files as the literal paths that pietto's pyproject.toml gives; a license-files glob
+    # would need resolving here.
     licenses = project.get("license-files", [])
+    known = DIST_INFO | {
+        name
+        for path in licenses
+        for name in (
+            f"licenses/{path}",
+            *(f"{d}/" for d in PurePosixPath(f"licenses/{path}").parents[:-1]),
+        )
+    }
     info = f"pietto-{version}.dist-info/"
+    native = {
+        "pietto/_native.pyd" if platform == "win_amd64" else "pietto/_native.abi3.so",
+        "pietto/_native.marker",
+    }
     with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
         names = archive.namelist()
         files = [name for name in names if not name.endswith("/")]
         meta = archive.read(f"{info}METADATA")
         if f"\nVersion: {version}\n" not in meta.decode():
-            problems.append("wheel METADATA has another Version")
-        problems.extend(metadata_problems("wheel METADATA", meta, show))
+            problems.append(f"{label} METADATA has another Version")
+        problems.extend(metadata_problems(f"{label} METADATA", meta, show))
         if len(names) != len(set(names)):
-            problems.append("wheel has duplicate members")
+            problems.append(f"{label} has duplicate members")
         for name in names:
             if odd(name):
                 problems.append(
-                    f"wheel member {name} has an empty, . or .. path component"
+                    f"{label} member {name} has an empty, . or .. path component"
                 )
             elif name.endswith("/") and (
                 archive.getinfo(name).file_size
@@ -320,29 +341,35 @@ def binding_problems(
             ):
                 # odd() drops the slash and the content check skips it: pietto/cli.py/ would pass both.
                 problems.append(
-                    f"wheel directory member {name} has content or no file member under it"
+                    f"{label} directory member {name} has content or no file member under it"
                 )
+            elif name == "pietto/_native.marker":
+                if not re.fullmatch(rb"[0-9a-f]{64}", archive.read(name)):
+                    problems.append(f"{label} {name} is not a code identity")
+            elif name in native:
+                pass  # the extension: CI's replicas and SW-04 C vouch for its bytes
             elif name.startswith("pietto/"):
                 if not name.endswith("/") and archive.read(name) != _blob(
                     show, f"src/{name}"
                 ):
-                    problems.append(f"wheel {name} differs from the commit")
-            elif not (name.startswith(info) and name.removeprefix(info) in DIST_INFO):
+                    problems.append(f"{label} {name} differs from the commit")
+            elif not (name.startswith(info) and name.removeprefix(info) in known):
                 problems.append(
-                    f"wheel member {name} is neither under pietto/ nor a known dist-info member"
+                    f"{label} member {name} is neither under pietto/ nor a known dist-info member"
                 )
             elif (
                 (path := name.removeprefix(f"{info}licenses/")) != name
                 and not name.endswith("/")
                 and archive.read(name) != _blob(show, path)
             ):
-                problems.append(f"wheel {name} differs from the commit")
+                problems.append(f"{label} {name} differs from the commit")
         problems.extend(
-            f"wheel lacks {path}"
+            f"{label} lacks {path}"
             for path in sorted(set(tracked) - {f"src/{name}" for name in names})
         )
+        problems.extend(f"{label} lacks {name}" for name in sorted(native - set(names)))
         problems.extend(
-            f"wheel lacks {info}licenses/{path}"
+            f"{label} lacks {info}licenses/{path}"
             for path in licenses
             if f"{info}licenses/{path}" not in names
         )
@@ -358,18 +385,18 @@ def binding_problems(
             g: e for g, e in groups.items() if e
         }:
             problems.append(
-                "wheel entry_points.txt differs from the commit's pyproject.toml scripts"
+                f"{label} entry_points.txt differs from the commit's pyproject.toml scripts"
             )
         fields = [
             line.partition(": ")[::2]
             for line in archive.read(f"{info}WHEEL").decode().splitlines()
         ]
         if sorted(f for f in fields if f[0] in ("Root-Is-Purelib", "Tag")) != [
-            ("Root-Is-Purelib", "true"),
-            ("Tag", "py3-none-any"),
+            ("Root-Is-Purelib", "false"),
+            ("Tag", f"{abi}-{platform}"),
         ]:
             problems.append(
-                "wheel WHEEL is not Root-Is-Purelib: true with the one Tag py3-none-any"
+                f"{label} WHEEL is not Root-Is-Purelib: false with the one Tag {abi}-{platform}"
             )
         rows = [[f"{info}RECORD", "", ""]]
         for name in files:
@@ -385,67 +412,48 @@ def binding_problems(
             csv.reader(archive.read(f"{info}RECORD").decode().splitlines())
         ) != sorted(rows):
             problems.append(
-                "wheel RECORD does not list each file member's sha256 and size"
+                f"{label} RECORD does not list each file member's sha256 and size"
             )
-    original = False
-    seen = set()
-    with tarfile.open(fileobj=io.BytesIO(sdist), mode="r:gz") as archive:
-        prefix = f"pietto-{version}/"
-        for member in archive.getmembers():
-            if odd(member.name):
-                problems.append(
-                    f"sdist member {member.name} has an empty, . or .. path component"
-                )
-                continue
-            if member.name != prefix[:-1] and not member.name.startswith(prefix):
-                problems.append(f"sdist member {member.name} is outside {prefix}")
-                continue
-            if not member.isfile():
-                if not member.isdir():
-                    problems.append(
-                        f"sdist member {member.name} is not a regular file or directory"
-                    )
-                continue
-            path = member.name.removeprefix(prefix)
-            seen.add(path)
-            content = archive.extractfile(member).read()
-            if path == "PKG-INFO":
-                if f"\nVersion: {version}\n" not in content.decode():
-                    problems.append("sdist PKG-INFO has another Version")
-                problems.extend(metadata_problems("sdist PKG-INFO", content, show))
-            elif path == "pyproject.toml.orig":
-                original = content == _blob(show, "pyproject.toml")
-            elif path == "pyproject.toml":
-                if tomllib.loads(content.decode()) != tomllib.loads(
-                    show("pyproject.toml").decode()
-                ):
-                    problems.append(
-                        "sdist pyproject.toml does not parse to the commit's pyproject.toml"
-                    )
-            elif content != _blob(show, path):
-                problems.append(f"sdist {path} differs from the commit")
-    required = {*tracked, project["readme"], *licenses, "PKG-INFO", "pyproject.toml"}
-    problems.extend(f"sdist lacks {path}" for path in sorted(required - seen))
-    if not original:
-        problems.append(
-            "sdist pyproject.toml.orig is missing or differs from the commit's pyproject.toml"
-        )
     return problems
+
+
+def gate2_problems(release: bytes, gate2: bytes) -> list[str]:
+    """PL.135 (3)'s byte reading of SW-04 A′: the release's Linux x86-64 wheel has
+    the member list of the wheel that Gate 2 installed, in order, and each member's
+    content; only the zip's own fields, such as the time stamps that follow the
+    commit time, may differ."""
+    label = f"wheel {GATE2_PLATFORM}"
+    with (
+        zipfile.ZipFile(io.BytesIO(release)) as ours,
+        zipfile.ZipFile(io.BytesIO(gate2)) as theirs,
+    ):
+        names = ours.namelist()
+        if names != theirs.namelist():
+            return [
+                f"{label} member list is not Gate 2's wheel's; in one only: "
+                f"{sorted(set(names) ^ set(theirs.namelist()))}"
+            ]
+        return [
+            f"{label} {name} differs from Gate 2's wheel"
+            for name in names
+            if ours.read(name) != theirs.read(name)
+        ]
 
 
 def metadata_problems(label: str, meta: bytes, show) -> list[str]:
     """PyPI's page shows the first upload's metadata: its body must be the
-    commit's README.md byte for byte, and its Requires-Dist and Provides-Extra
-    lines must be the commit's pyproject.toml dependencies and extras."""
+    commit's README.md byte for byte and the line end that maturin adds, and its
+    Requires-Dist and Provides-Extra lines must be the commit's pyproject.toml
+    dependencies and extras."""
     head, _, body = meta.partition(b"\n\n")
     problems = (
         []
-        if body == _blob(show, "README.md")
+        if body == (_blob(show, "README.md") or b"") + b"\n"
         else [f"{label} description is not the commit's README.md"]
     )
     project = tomllib.loads(show("pyproject.toml").decode())["project"]
     extras = project.get("optional-dependencies", {})
-    # shortcut: uv_build's spelling of each requirement, compared verbatim; a requirement with spaces or a
+    # shortcut: maturin's spelling of each requirement, compared verbatim; a requirement with spaces or a
     # marker in pyproject.toml would need packaging's normalization here.
     want = [
         *project.get("dependencies", []),
@@ -470,9 +478,14 @@ def _blob(show, path: str) -> bytes | None:
         return None
 
 
+def sums_of(data: dict[str, bytes]) -> bytes:
+    """sha256sum's lines, sorted by name as the compare job's `sha256sum *.whl` lists them."""
+    return "".join(f"{sha256(data[name])}  {name}\n" for name in sorted(data)).encode()
+
+
 def write_sums(out: Path, data: dict[str, bytes]) -> bytes:
     out.mkdir(parents=True, exist_ok=False)
-    sums = "".join(f"{sha256(data[name])}  {name}\n" for name in sorted(data)).encode()
+    sums = sums_of(data)
     (out / "SHA256SUMS").write_bytes(sums)
     return sums
 
@@ -524,9 +537,10 @@ def must(status_body: tuple[int, bytes], *ok: int) -> dict:
     return json.loads(body) if body and status < 300 else {}
 
 
-def check_ci(commit: str, jobs: int, token: str) -> str:
+def check_ci(commit: str, jobs: int, token: str) -> tuple[str, int]:
     """The lines to print (they quote the server's run ids) when the natural CI of
-    commit and the Windows and release-wheel runs dispatched on it passed."""
+    commit and the Windows and release-wheel runs dispatched on it passed, and the
+    release-wheel run's id."""
     lines = ""
     for label, event, query, path, count in (
         ("natural CI", "push", "&event=push", ".github/workflows/ci.yml", jobs),
@@ -569,7 +583,43 @@ def check_ci(commit: str, jobs: int, token: str) -> str:
                 f"{label} run {run['id']}: {len(done)} of {listed['total_count']} jobs succeeded, need {count}/{count}"
             )
         lines += f"{label} run {run['id']} attempt {run['run_attempt']}: {count}/{count} jobs succeeded\n"
-    return lines
+    return lines, run["id"]  # the loop's last run: the release-wheel one
+
+
+def check_artifact(commit: str, run: int, token: str, files: dict[str, bytes]) -> str:
+    """The line to print when the release-wheel run's artifact release-wheels-<commit>,
+    fetched by the run's id, is the zip whose sha256 GitHub recorded and holds exactly
+    files (--dist-dir's wheels and SHA256SUMS), byte for byte."""
+    name = f"release-wheels-{commit}"
+    listed = must(
+        http(
+            f"{API}/repos/{OWNER_REPO}/actions/runs/{run}/artifacts?per_page=100",
+            token,
+        ),
+        200,
+    )["artifacts"]
+    found = [a for a in listed if a["name"] == name and not a["expired"]]
+    if len(found) != 1:
+        raise Stop(
+            f"release-wheel run {run}: artifacts {[(a['name'], a['expired']) for a in listed]}, need one unexpired {name}"
+        )
+    (artifact,) = found
+    # The token stays with api.github.com: the redirect to the signed blob URL drops it.
+    status, content = http(artifact["archive_download_url"], token)
+    if status != 200 or artifact["digest"] != f"sha256:{sha256(content)}":
+        raise Stop(
+            f"artifact {name}: HTTP {status}, sha256 {sha256(content)}, GitHub recorded {artifact['digest']}"
+        )
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        names = archive.namelist()
+        differ = sorted(
+            n
+            for n in {*names, *files}
+            if n not in names or n not in files or archive.read(n) != files[n]
+        )
+        if differ or len(names) != len(files):
+            raise Stop(f"artifact {name} differs from --dist-dir: {differ}")
+    return f"release-wheel run {run} artifact {name}: {len(files)} files equal to --dist-dir\n"
 
 
 def main(argv: list[str]) -> int:
@@ -579,6 +629,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--tree", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--dist-dir", type=Path, required=True)
+    parser.add_argument("--gate2-wheel", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ci-jobs", type=int, required=True)
     parser.add_argument("--execute", action="store_true")
@@ -596,7 +647,7 @@ def main(argv: list[str]) -> int:
             secrets = read_tokens(os.environ)
         commit = git(args.repo, "rev-parse", f"{args.commit}^{{commit}}").strip()
         title, data, problems = preflight(
-            args.repo, commit, args.tree, version, args.dist_dir
+            args.repo, commit, args.tree, version, args.dist_dir, args.gate2_wheel
         )
         sums = write_sums(args.out, data)
     except (Stop, FileExistsError) as error:
@@ -626,7 +677,7 @@ def main(argv: list[str]) -> int:
     notes_url = f"https://github.com/{OWNER_REPO}/blob/{tag}/docs/release-notes.md#{slug(title)}"
     body = (
         f"pietto {version} public alpha.\n\nRelease notes: {notes_url}\n\n"
-        "The wheel and sdist are the files on PyPI. Check downloaded files with "
+        "The wheels are the files on PyPI. Check downloaded files with "
         "`sha256sum --ignore-missing -c SHA256SUMS`.\n"
     )
     release = {
@@ -643,6 +694,7 @@ def main(argv: list[str]) -> int:
         f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&event=push&branch=main: CI {args.ci_jobs}/{args.ci_jobs} success",
         f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&branch=main: every Windows run success, one dispatched, its {WINDOWS_JOBS}/{WINDOWS_JOBS} jobs success",
         f"GET {API}/repos/{OWNER_REPO}/actions/runs?head_sha={commit}&branch=main: every release-wheel run success, one dispatched, its {RELEASE_JOBS}/{RELEASE_JOBS} jobs success",
+        f"GET {API}/repos/{OWNER_REPO}/actions/runs/<that run>/artifacts: release-wheels-{commit}, its sha256 GitHub's digest, its {len(assets)} files equal to --dist-dir's",
         f"GET {API}/repos/{OWNER_REPO}/releases/tags/{tag}: must be 404",
         f"GET {PYPI_JSON.format(version=version)}: must be 404",
         f"git -c user.name='{NAME}' -c user.email={EMAIL} tag -a {tag} -m 'pietto {version}' {commit}",
@@ -654,7 +706,7 @@ def main(argv: list[str]) -> int:
         ),
         "PATCH the release: draft false, prerelease true; download each asset and compare sha256",
         f"UV_PUBLISH_TOKEN=<env> uv publish --trusted-publishing never --publish-url {PYPI_UPLOAD} --check-url https://pypi.org/simple/ {' '.join(sorted(data))}",
-        f"GET {PYPI_JSON.format(version=version)} until both files are listed; compare digests; download each file and compare sha256",
+        f"GET {PYPI_JSON.format(version=version)} until all {len(data)} files are listed; compare digests; download each file and compare sha256",
     ]
     if not run:
         print("\nwould do, in order:")
@@ -675,7 +727,10 @@ def main(argv: list[str]) -> int:
         )
         if remote.split() != [commit, "refs/heads/main"]:
             raise Stop(f"remote is not main = {commit} without {tag}: {remote.split()}")
-        print(shown(check_ci(commit, args.ci_jobs, gh), secrets), end="")
+        lines, release_run = check_ci(commit, args.ci_jobs, gh)
+        print(shown(lines, secrets), end="")
+        # Equal files (SHA256SUMS included), so the ones published are the run's.
+        print(shown(check_artifact(commit, release_run, gh, assets), secrets), end="")
         must(http(f"{API}/repos/{OWNER_REPO}/releases/tags/{tag}", gh), 404)
         must(http(PYPI_JSON.format(version=version)), 404)
         git(
@@ -745,7 +800,7 @@ def main(argv: list[str]) -> int:
                 )
         print(
             shown(
-                f"GitHub pre-release {published['html_url']}: 3 assets byte-equal\n",
+                f"GitHub pre-release {published['html_url']}: {len(assets)} assets byte-equal\n",
                 secrets,
             ),
             end="",
@@ -778,7 +833,7 @@ def main(argv: list[str]) -> int:
                 break
             time.sleep(15)
         else:
-            raise Stop("PyPI did not list both files within 5 minutes")
+            raise Stop(f"PyPI did not list all {len(data)} files within 5 minutes")
         if found := pypi_problems(document, data):
             raise Stop(found[0])
         for item in document["urls"]:
@@ -787,7 +842,7 @@ def main(argv: list[str]) -> int:
                 raise Stop(
                     f"PyPI file {item['filename']}: HTTP {status}, sha256 {sha256(content)}"
                 )
-        print(f"PyPI {version}: both files listed and downloaded byte-equal")
+        print(f"PyPI {version}: all {len(data)} files listed and downloaded byte-equal")
     except Stop as error:
         print(f"STOP {shown(str(error), secrets)[:500]}", file=sys.stderr)
         return 1

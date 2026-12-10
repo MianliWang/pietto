@@ -146,8 +146,11 @@ def adbc_drivers():
     (pa,) = pinned_modules(
         ADBC_DRIVERS, "POSTGRES_ADBC_DRIVER_PROFILE", required_origins=ADBC_ORIGINS
     )
-    filename = importlib.util.find_spec(ADBC_ORIGINS[0][2]).origin
-    library = Path(filename).resolve().parent / "libadbc_driver_postgresql.so"
+    # pinned_modules found this origin; a later lookup that does not is the same refusal.
+    found = importlib.util.find_spec(ADBC_ORIGINS[0][2])
+    if found is None or type(found.origin) is not str:
+        raise ExecutionError("EXECUTION_DEPENDENCY_MISSING")
+    library = Path(found.origin).resolve().parent / "libadbc_driver_postgresql.so"
     if not library.is_file() or library.resolve().parent != library.parent:
         raise ExecutionError("POSTGRES_ADBC_DRIVER_LIBRARY")
     return pa, library

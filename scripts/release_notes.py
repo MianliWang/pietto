@@ -10,8 +10,10 @@ ordered by phase, slice and topic, above the previous release in
 docs/release-notes.md, or after its pointer to the archive of the releases
 before the freeze when it holds none, then deletes the fragments.
 
-The native-only fragments in ``native/`` wait there for 0.3.0: ``check``
-checks them too, and ``assemble`` leaves them.
+The native-only fragments in ``native/`` are fragments too, since the switch
+release 0.2.4 ships the native build (PL.152): ``check`` checks them and
+refuses a name that is in both directories, and ``assemble`` takes them in the
+same order as the others.
 """
 
 from __future__ import annotations
@@ -27,7 +29,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAGMENTS = Path("docs/release-notes.d")
-# shortcut: assemble never takes native/; at 0.3.0, move its fragments up first.
 NATIVE = "native"
 NOTES = Path("docs/release-notes.md")
 # The notes of 0.1.2 to 0.2.2, moved verbatim before the freeze (P09).
@@ -59,10 +60,11 @@ LINE_LINK = re.compile(
 )
 
 
-def fragments(root: Path, directory: Path = FRAGMENTS) -> list[Path]:
-    """The well-named fragments of ``directory``, in assembly order."""
+def fragments(root: Path) -> list[Path]:
+    """The well-named fragments of ``FRAGMENTS`` and its ``native/``, in assembly order."""
     named = (
         (match, path)
+        for directory in (FRAGMENTS, FRAGMENTS / NATIVE)
         for path in (root / directory).glob("*.md")
         if (match := NAME.fullmatch(path.name)) is not None
     )
@@ -82,6 +84,8 @@ def check(root: Path) -> list[str]:
         if NAME.fullmatch(path.name) is None or not path.is_file():
             problems.append(f"{name}: not named <phase>-<slice>-<topic>.md")
             continue
+        if path.parent == native and (directory / path.name).exists():
+            problems.append(f"{name}: {path.name} is outside native/ too")
         text = path.read_text(encoding="utf-8")
         problems.extend(f"{name}: {problem}" for problem in _problems(text))
     return problems
@@ -377,7 +381,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     count = len(fragments(args.root))
     if args.command == "check":
-        count += len(fragments(args.root, FRAGMENTS / NATIVE))
         problems = check(args.root)
     else:
         problems = assemble(args.root, args.version, args.title)

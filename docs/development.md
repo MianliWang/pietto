@@ -85,13 +85,16 @@ documentation commit moves them back to `main`.
 (link migration, the version bump, the notes' hand-written parts, the anchor
 audit of the notes and their archive, and the join-differential manifest
 digest). `scripts/publish_release.py`
-binds the wheel and sdist to the Gate 2 tree and by default only does a dry
-run, which reads local Git objects and writes `SHA256SUMS`. Only `--execute`
+binds the four wheels of the release-wheel run on the release commit (no sdist)
+to the Gate 2 tree, checks them against that run's `SHA256SUMS`, and requires
+its Linux x86-64 wheel to have the member list and file contents of the wheel
+Gate 2 installed; by default it only does a dry run, which reads local Git
+objects and those files and writes `SHA256SUMS`. Only `--execute`
 tags and publishes; it reads its two tokens from the environment, never prints
 them, and is refused where `CI` or `GITHUB_ACTIONS` is set. It stops at the
 first failure and undoes nothing: a stop after the tag push can leave the tag
-on the remote, the GitHub release a draft or public, and PyPI without one or
-both files. A rerun then stops at its remote check, so the operator finishes
+on the remote, the GitHub release a draft or public, and PyPI without some of
+the wheels. A rerun then stops at its remote check, so the operator finishes
 the release by hand. Before it tags, `--execute` checks three green runs on the
 release commit. Natural CI is the one `push` run of `ci.yml` on `main`, attempt 1,
 with exactly `--ci-jobs` jobs, all successful (43 from CI topology 6). The
@@ -105,10 +108,15 @@ Windows run on that commit, such as a daily run while it was `main`'s head,
 completed and green on attempt 1. From L4 the release wheels' workflow,
 `rust-release.yml`, runs on no push either (PL.141 (3)): the operator
 dispatches it on `main` too (`gh workflow run rust-release.yml --ref main`),
-and `--execute` holds it to the same rule with all 13 jobs successful. A
-failed Windows or release-wheel run, daily or dispatched, is kept and
-repaired in a child commit, as a failed natural CI is; it is not dispatched
-again on the same commit. CI runs only their tests, in
+and `--execute` holds it to the same rule with all 13 jobs successful, then
+fetches that run's `release-wheels-<commit>` artifact by the run's id and
+requires its bytes, the digest GitHub recorded, to hold exactly the files of
+`--dist-dir`. A failed Windows or release-wheel run, daily or dispatched, is
+kept and repaired in a child commit, as a failed natural CI is; it is not
+dispatched again on the same commit. `scripts/rebuild_release_wheel.py` lets
+the lead rebuild the Linux x86-64 wheel twice on the host in the image the
+workflow pins, which must be the digest whose SQLite build was qualified, and
+requires both builds byte-equal to CI's. CI runs only their tests, in
 `tests/test_repo_release_notes_fragments.py`, which read no credential and use
 no network.
 

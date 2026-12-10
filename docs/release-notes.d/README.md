@@ -28,6 +28,6 @@ documentation links from specific fragments to the new
 `docs/release-notes.md` section, then runs `assemble`, which puts
 `## T — X` above the previous release in `docs/release-notes.md`, or after
 its pointer to the archive for `0.2.3`, follows it with the fragments
-ordered by phase, slice and topic, and deletes them, leaving `native/`; that
+ordered by phase, slice and topic, those in `native/` too, and deletes them; that
 commit then writes the section's status, highlights, upgrading and known
 limitations. See [Lean Gate v3](../development.md#lean-gate-v3).

@@ -190,6 +190,27 @@ class ResultBatch:
     def __init__(self, *arguments, **keywords):
         raise TypeError("ResultBatch objects are returned by a ResultHandle")
 
+    # The extension's class has these; for type checkers only (_native_class copies public functions).
+    @property
+    def num_rows(self) -> int:
+        raise NotImplementedError
+
+    @property
+    def closed(self) -> bool:
+        raise NotImplementedError
+
+    def __arrow_c_schema__(self) -> object:
+        raise NotImplementedError
+
+    def __arrow_c_array__(self, requested_schema=None) -> tuple[object, object]:
+        raise NotImplementedError
+
+    def __enter__(self) -> ResultBatch:
+        raise NotImplementedError
+
+    def __exit__(self, kind, error, traceback) -> None:
+        raise NotImplementedError
+
     def close(self) -> None:
         raise NotImplementedError
 
@@ -207,6 +228,38 @@ class ResultHandle:
 
     def __init__(self, *arguments, **keywords):
         raise TypeError("ResultHandle objects are created by execute()")
+
+    # The extension's class has these; for type checkers only (_native_class copies public functions).
+    @property
+    def attempt(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def route(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def closed(self) -> bool:
+        raise NotImplementedError
+
+    @property
+    def outcome(self) -> Outcome:
+        raise NotImplementedError
+
+    def __arrow_c_schema__(self) -> object:
+        raise NotImplementedError
+
+    def __enter__(self) -> ResultHandle:
+        raise NotImplementedError
+
+    def __iter__(self) -> ResultHandle:
+        raise NotImplementedError
+
+    def __next__(self) -> ResultBatch:
+        raise NotImplementedError
+
+    def __exit__(self, kind, error, traceback) -> None:
+        raise NotImplementedError
 
     def close(self) -> None:
         """Close the attempt; idempotent. Before the end this stops early."""

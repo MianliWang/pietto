@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pietto.execution._workspace import WorkspaceRef, _native
+
+if TYPE_CHECKING:
+    from pietto.execution._handle import ResultBatch
 
 __all__ = ["VerifiedExport", "verified_export"]
 
@@ -23,6 +26,19 @@ class VerifiedExport:
     _offset: int = 0
     _closed: bool = False
     _held: Any = field(default=None, repr=False, compare=False)
+
+    # The extension's class has these; for type checkers only (_native_class copies public functions).
+    def __iter__(self) -> VerifiedExport:
+        raise NotImplementedError
+
+    def __next__(self) -> ResultBatch:
+        raise NotImplementedError
+
+    def __enter__(self) -> VerifiedExport:
+        raise NotImplementedError
+
+    def __exit__(self, kind, error, traceback) -> None:
+        raise NotImplementedError
 
     def close(self) -> None:
         raise NotImplementedError

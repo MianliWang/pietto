@@ -1395,4 +1395,4 @@ def test_parse_source_diagnostics_are_the_public_records() -> None:
     )
     assert refused == parse_source("query q:\n    from t\udc80\n")
     with pytest.raises(TypeError):
-        found < found  # noqa: B015
+        found < found  # noqa: B015  # pyright: ignore[reportOperatorIssue]
