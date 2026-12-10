@@ -17,19 +17,13 @@ import importlib.metadata
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
-import threading
 import tomllib
-from types import SimpleNamespace
 
 import pytest
 
-import _pietto_execution_capture_probe as s12
 import _pietto_release_consumer as consumer
-import _pietto_execution_runtime_probe as s17
-from _pietto_execution_jobs_probe import compiled_template, qualified
 from _pietto_repo_package import REPO_ROOT, metadata_bytes as _metadata_bytes, smoke
 from _pietto_repo_arrow import (
     EXTRAS_DIFFER,
@@ -37,13 +31,6 @@ from _pietto_repo_arrow import (
     _artifact,
     _inspect,
 )
-from pietto._project import project_execution as ex
-from pietto._project import project_arrow_result as arrow
-from pietto._project import project_execution_mysql_native as mysql
-from pietto._project import project_execution_postgres as postgres
-from pietto._project import project_execution_postgres_adbc_native as adbc
-from pietto._project import project_job_runtime as rt
-from pietto._project.project_job_workspace import JobStoreError
 from pietto import _extras as extras
 
 # The selections chosen by the S18 dispatch, stated independently of pyproject.
@@ -65,7 +52,8 @@ EXTRAS = {
     "interop-matplotlib": ["matplotlib==3.11.2"],
 }
 ROUTES = ("execute-postgres", "execute-mysql", "execute-postgres-adbc")
-CORE = {"antlr4-python3-runtime==4.13.2"}
+# The wheel depends on nothing; the ANTLR runtime is development-only (R-L5-5).
+CORE: set[str] = set()
 ARROW = CORE | {"pyarrow==26.0.1"}
 POSTGRES = ARROW | {
     "psycopg==3.3.9",
@@ -103,14 +91,14 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
     document = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     project = document["project"]
     assert (project["name"], project["requires-python"]) == ("pietto", ">=3.12")
-    assert project["dependencies"] == ["antlr4-python3-runtime==4.13.2"]
+    assert project["dependencies"] == []
     assert project["optional-dependencies"] == EXTRAS
     assert project["scripts"] == {"pietto": "pietto.cli:main"}
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
     packages = {p["name"]: p for p in lock["package"]}
     package = packages["pietto"]
     assert package["version"] == project["version"]
-    assert package["dependencies"] == [{"name": "antlr4-python3-runtime"}]
+    assert "dependencies" not in package
     assert package["optional-dependencies"] == {
         "arrow": [{"name": "pyarrow"}],
         "execute-mysql": [{"name": "mysql-connector-python"}, {"name": "pyarrow"}],
@@ -463,7 +451,7 @@ def test_pinned_modules_returns_exactly_the_selected_modules(monkeypatch):
         {"dist-a": "1.0", "dist-b": "2.0", "dist-c": "3.0"},
         {"pkg_a": a, "pkg_c.sub.mod": e},
     )
-    assert ex.pinned_modules(PINS, "VERSION_CODE") == [a, e]
+    assert extras.pinned_modules(PINS, "VERSION_CODE") == [a, e]
 
 
 @pytest.mark.parametrize(
@@ -494,8 +482,8 @@ def test_absent_or_other_version_is_a_named_refusal(
             "pkg_c.sub.mod": failure if failure is not None else object(),
         },
     )
-    with pytest.raises(ex.ExecutionError, match="^" + code + "$"):
-        ex.pinned_modules(PINS, "VERSION_CODE")
+    with pytest.raises(extras.ExecutionError, match="^" + code + "$"):
+        extras.pinned_modules(PINS, "VERSION_CODE")
 
 
 @pytest.mark.parametrize("owners", ((), ("3.1",), ("3.0", "2.9")))
@@ -511,8 +499,8 @@ def test_a_module_not_recorded_by_exactly_its_pin_is_the_version_refusal(
         {"pkg_a": object(), "pkg_c.sub.mod": object()},
         owners={"dist-c": owners},
     )
-    with pytest.raises(ex.ExecutionError, match="^VERSION_CODE$"):
-        ex.pinned_modules(PINS, "VERSION_CODE")
+    with pytest.raises(extras.ExecutionError, match="^VERSION_CODE$"):
+        extras.pinned_modules(PINS, "VERSION_CODE")
 
 
 def test_every_distribution_is_checked_before_any_import(monkeypatch):
@@ -523,8 +511,8 @@ def test_every_distribution_is_checked_before_any_import(monkeypatch):
         {"dist-a": "1.0", "dist-c": "3.0"},
         {"pkg_a": ImportError("requested binary implementation unavailable")},
     )
-    with pytest.raises(ex.ExecutionError, match="^EXECUTION_DEPENDENCY_MISSING$"):
-        ex.pinned_modules(PINS, "VERSION_CODE")
+    with pytest.raises(extras.ExecutionError, match="^EXECUTION_DEPENDENCY_MISSING$"):
+        extras.pinned_modules(PINS, "VERSION_CODE")
 
 
 @pytest.mark.parametrize(
@@ -546,7 +534,7 @@ def test_broken_transitive_or_native_import_is_never_called_missing(
         {"pkg_a": object(), "pkg_c.sub.mod": failure},
     )
     with pytest.raises(type(failure)) as raised:
-        ex.pinned_modules(PINS, "VERSION_CODE")
+        extras.pinned_modules(PINS, "VERSION_CODE")
     assert raised.value is failure
 
 
@@ -559,11 +547,23 @@ def _pins(requirements):
     return out
 
 
+def _rust_drivers(name):
+    """The `DRIVERS` pins a row route of pietto-exec checks, as (distribution,
+    version, module or None): the route's own selection after the switch."""
+    path = REPO_ROOT / "rust/crates/pietto-exec/src/_project" / name
+    found = re.search(
+        r"pub const DRIVERS: [^=]*= &\[(.*?)\];", path.read_text("utf-8"), re.S
+    )
+    assert found is not None, name
+    pin = r'\(\s*"([^"]+)",\s*"([^"]+)",\s*(?:Some\("([^"]+)"\)|None),?\s*\)'
+    return tuple((d, v, m or None) for d, v, m in re.findall(pin, found[1]))
+
+
 def test_each_route_checks_exactly_its_declared_selection():
     declared = {extra: _pins(EXTRAS[extra]) for extra in ROUTES}
     pins = {
-        "execute-postgres": postgres.DRIVERS,
-        "execute-mysql": mysql.DRIVERS,
+        "execute-postgres": _rust_drivers("project_execution_postgres.rs"),
+        "execute-mysql": _rust_drivers("project_execution_mysql_native.rs"),
         "execute-postgres-adbc": extras.ADBC_DRIVERS,
     }
     checked = {extra: {d: v for d, v, _m in pin} for extra, pin in pins.items()}
@@ -573,7 +573,7 @@ def test_each_route_checks_exactly_its_declared_selection():
         "psycopg-binary": "3.3.9",
     }
     assert declared["execute-postgres"] == {"pyarrow": "26.0.1", "psycopg": "3.3.9"}
-    assert arrow.PYARROW == (
+    assert extras.PYARROW == (
         "pyarrow",
         declared["execute-postgres"]["pyarrow"],
         "pyarrow",
@@ -594,239 +594,18 @@ def test_each_route_checks_exactly_its_declared_selection():
     }
 
 
-class _PGconn:
-    """An implementation class from a file psycopg-binary does not record."""
-
-
-def test_postgres_rows_refuses_a_non_selected_libpq_implementation(monkeypatch):
-    """Not the binary implementation, or one that only says it is binary."""
-    monkeypatch.delenv("PSYCOPG_IMPL", raising=False)
-    for impl in ("python", "c", "binary"):
-        fake = SimpleNamespace(pq=SimpleNamespace(__impl__=impl, PGconn=_PGconn))
-        monkeypatch.setattr(postgres, "pinned_modules", lambda pins, code, **_: [fake])
-        with pytest.raises(ex.ExecutionError, match="^POSTGRES_DRIVER_LIBRARY$"):
-            postgres.drivers()
-
-
-def test_ambient_psycopg_implementation_override_is_refused(tmp_path: Path):
-    """PSYCOPG_IMPL would silently load a system libpq instead of the pinned
-    one; it is refused before psycopg is imported, so the pure Python
-    implementation never searches for a system libpq."""
+def test_shipped_modules_import_no_driver_or_arrow(tmp_path: Path):
+    """Importing every module the wheel ships (the execution glue's saved,
+    metadata and route modules included) loads no database driver and no
+    PyArrow: a route loads them only when it runs."""
     code = """
-import sys
-from pietto._project import project_execution_postgres as p
-try:
-    p.drivers()
-except Exception as error:
-    print(type(error).__name__, str(error), "psycopg" in sys.modules)
-else:
-    print("ACCEPTED")
-"""
-    for impl in ("python", "c"):
-        result = subprocess.run(
-            [sys.executable, "-I", "-c", code],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PSYCOPG_IMPL": impl},
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.split() == [
-            "ExecutionError",
-            "POSTGRES_DRIVER_LIBRARY",
-            "False",
-        ]
-
-
-@pytest.fixture(scope="module")
-def built(tmp_path_factory):
-    return compiled_template(tmp_path_factory.mktemp("s18") / "small", entry="bundle")
-
-
-@pytest.fixture
-def setup(tmp_path, built, monkeypatch):
-    if not qualified(tmp_path):
-        yield None
-        return
-    s17.arrow_free(monkeypatch)
-    template, compiled = built
-    workspace, job, publisher, binding, record, generation = s17.store(
-        tmp_path / "workspace", template
-    )
-    publisher.close()
-    x = s17.setup_namespace(
-        workspace=workspace,
-        job=job,
-        binding=binding,
-        record=record,
-        generation=generation,
-        built=compiled,
-        template=template,
-        root=tmp_path,
-        runtimes=[],
-    )
-    yield x
-    for runtime in x.runtimes:
-        runtime.close(timeout=30)
-    workspace.close()
-
-
-def _application(workspace):
-    """Every application row (the SQLite schema and settings are not rows)."""
-    connection = workspace.use()
-    tables = [
-        r[0]
-        for r in connection.execute(
-            "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
-        )
-    ]
-    return {
-        t: sorted(map(repr, connection.execute('SELECT * FROM "' + t + '"')))
-        for t in tables
-    }
-
-
-def _source(route):
-    access = ex.PostgresAccess(
-        "127.0.0.1", 9, "phase66", "pietto_query", "pw", "disable"
-    )
-    return rt.NativeSource(
-        route,
-        access,
-        ("public", "pg_catalog"),
-        ex.ExecutionLimits(batch_rows=2, seconds=600),
-    )
-
-
-@pytest.mark.parametrize("mode", ("CAPTURE", "RELAY", "RECOVER"))
-def test_runtime_refuses_an_unavailable_selected_route_before_admission(
-    setup, monkeypatch, mode
-):
-    x = setup
-    if x is None:
-        return
-    calls = []
-
-    def absent():
-        calls.append("postgres_adbc")
-        raise ex.ExecutionError("EXECUTION_DEPENDENCY_MISSING")
-
-    def forbidden():
-        raise AssertionError("another route's driver was loaded")
-
-    monkeypatch.setattr(adbc, "drivers", absent)
-    monkeypatch.setattr(postgres, "drivers", forbidden)
-    monkeypatch.setattr(mysql, "drivers", forbidden)
-    runtime = s17.open_runtime(x)
-    x.runtimes.append(runtime)
-    before = _application(x.workspace)
-    threads = {t.ident for t in threading.enumerate()}
-    unit = s17.unit(x, mode, source=_source("postgres_adbc"))
-    with pytest.raises(ex.ExecutionError, match="^EXECUTION_DEPENDENCY_MISSING$"):
-        runtime.submit(unit)
-    assert calls == ["postgres_adbc"]
-    assert runtime._records == {} and not runtime._queue
-    assert {t.ident for t in threading.enumerate()} <= threads
-    assert _application(x.workspace) == before
-    assert before["admission"] == []
-
-
-def test_runtime_unknown_route_and_broken_library_are_distinct(setup, monkeypatch):
-    x = setup
-    if x is None:
-        return
-    runtime = s17.open_runtime(x)
-    x.runtimes.append(runtime)
-    before = _application(x.workspace)
-    with pytest.raises(JobStoreError, match="^RUNTIME_ROUTE$"):
-        runtime.submit(s17.unit(x, "CAPTURE", source=_source("postgres_native")))
-    broken = ImportError("libpq.so.5: cannot open shared object file")
-
-    def failing():
-        raise broken
-
-    monkeypatch.setattr(postgres, "drivers", failing)
-    with pytest.raises(ImportError) as raised:
-        runtime.submit(s17.unit(x, "CAPTURE", source=_source("postgres_rows")))
-    assert raised.value is broken
-    assert runtime._records == {} and _application(x.workspace) == before
-
-
-def test_saved_units_never_load_a_route_driver(setup, monkeypatch):
-    x = setup
-    if x is None:
-        return
-    loaded = []
-    for module in (postgres, mysql, adbc):
-        monkeypatch.setattr(module, "drivers", lambda m=module: loaded.append(m))
-    runtime = s17.open_runtime(x)
-    x.runtimes.append(runtime)
-    handles = [
-        runtime.submit(s17.unit(x, mode, checkpoint="ckp-" + "0" * 32))
-        for mode in ("REPLAY", "PUBLISH")
-    ]
-    for handle in handles:
-        assert runtime.wait(handle, 60).terminal is not None
-    assert loaded == []
-
-
-def test_direct_owner_refuses_before_any_connection(built, monkeypatch):
-    template, _compiled = built
-    from pietto._project.project_execution_template import bind_values
-
-    binding = bind_values(template, tuple(zip(template.slots, (1,), strict=True)))
-    owner = s12.pg_owner(binding)
-    attempts = []
-
-    def connect(self, *args, **kwargs):
-        attempts.append(args)
-        raise AssertionError("a connection was attempted")
-
-    def absent():
-        raise ex.ExecutionError("EXECUTION_DEPENDENCY_MISSING")
-
-    monkeypatch.setattr(socket.socket, "connect", connect)
-    monkeypatch.setattr(postgres, "drivers", absent)
-    for key in tuple(os.environ):
-        if key.startswith("PG") or key in ex.AMBIENT_TLS:
-            monkeypatch.delenv(key)
-    with pytest.raises(ex.ExecutionError, match="^EXECUTION_DEPENDENCY_MISSING$"):
-        owner.open()
-    assert attempts == [] and owner._connection is None
-    outcome = owner.outcome
-    assert (outcome.source, outcome.delivery) == ("FAILED", "FAILED")
-    assert outcome.primary is not None and outcome.primary.kind == "ExecutionError"
-
-
-def test_saved_and_metadata_owners_import_no_driver_or_arrow(tmp_path: Path):
-    owners = (
-        "project_job_workspace",
-        "project_job_store",
-        "project_job_chunks",
-        "project_job_capture",
-        "project_job_replay",
-        "project_job_extraction",
-        "project_job_delivery",
-        "project_job_sink",
-        "project_job_publication",
-        "project_job_runtime",
-        "project_job_collection",
-        "project_execution",
-        "project_execution_postgres",
-        "project_execution_postgres_adbc",
-        "project_execution_postgres_adbc_native",
-        "project_execution_mysql",
-        "project_execution_mysql_native",
-        "project_compiled_loading",
-        "project_compiled_build",
-    )
-    code = """
-import importlib, sys
-for name in %r:
-    importlib.import_module("pietto._project." + name)
+import importlib, pkgutil, sys
+import pietto
+for module in pkgutil.walk_packages(pietto.__path__, "pietto."):
+    importlib.import_module(module.name)
 loaded = sorted(n for n in sys.modules if n.split(".")[0] in %r)
 assert loaded == [], loaded
-""" % (owners, DRIVER_MODULES)
+""" % (DRIVER_MODULES,)
     result = subprocess.run(
         [sys.executable, "-I", "-c", code],
         cwd=tmp_path,

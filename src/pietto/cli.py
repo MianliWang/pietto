@@ -13,7 +13,7 @@ import io
 import os
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import IO
@@ -115,18 +115,22 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
 def _serve_lsp() -> int:
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
-    # shortcut: the extension serves a stdin that reads descriptor 0 only; lane l5lsp's entry
-    # serves a replaced sys.stdin through its stream object.
-    if not _reads_descriptor_zero(stdin):
-        raise OSError(errno.EBADF, "pietto lsp reads standard input's descriptor 0")
-    return _native.serve_lsp(stdout, _package_version())
+    return _native.serve_lsp(stdout, _package_version(), stdin, _read_stdin)
 
 
-def _reads_descriptor_zero(stdin: IO[bytes]) -> bool:
+def _read_stdin(
+    descriptor: int, size: Callable[[], int], put: Callable[[bytes | None], None]
+) -> None:
+    """The extension's `pietto lsp` reader, on a daemon thread as serve's: it
+    reads each size the extension asks until it asks none, and an exception
+    ends the input. Here, not in the extension, so no Rust frame is on the
+    thread when it wakes in `os.read` while the interpreter exits."""
+
     try:
-        return stdin.fileno() == 0
+        while count := size():
+            put(os.read(descriptor, count))
     except Exception:
-        return False
+        put(None)
 
 
 def _cli_error_message(error: Exception, path: Path | None) -> str:

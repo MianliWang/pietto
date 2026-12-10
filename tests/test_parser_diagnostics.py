@@ -1360,3 +1360,39 @@ def test_an_asof_join_out_of_order_is_a_join_clause_out_of_order(before: str) ->
         "PIE-P1000",
         "Clause `join` is out of order or repeated; " + _ORDER,
     )
+
+
+def test_parse_source_diagnostics_are_the_public_records() -> None:
+    """R-L5-2: ``parse_source(source).diagnostics`` stays public with 0.2.3's
+    records (fields, ``repr``, equality, hash, no ordering); the rest of the
+    result does not. A lone surrogate in the source reaches the message."""
+    warned = parse_source(
+        "query q:\n    from t\n    select:\n        x  -- y\n", path="m.pietto"
+    )
+    refused = parse_source("query q:\n    from t\udc80\n")
+
+    assert type(warned.diagnostics) is tuple and not hasattr(warned, "ast")
+    assert [repr(found) for found in warned.diagnostics + refused.diagnostics] == [
+        "Diagnostic(code='PIE-P1009', severity=<Severity.WARNING: 'warning'>, "
+        "message='`--` is not a comment in Pietto: it is two minus signs, so "
+        "`a -- b` is `a - (-b)`; start a comment with `#`, or write `- -b` for "
+        "the minus signs', location=SourceLocation(path='m.pietto', line=4, "
+        "column=12, end_line=4, end_column=14), suggestion=None)",
+        "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, "
+        "message=\"Unexpected '\\udc80'; expected '(' or end of line. Names use "
+        'ASCII letters, digits and `_`.", location=SourceLocation(path=None, '
+        "line=2, column=11, end_line=None, end_column=None), suggestion=None)",
+    ]
+    (found,) = warned.diagnostics
+    assert found == parser_api.Diagnostic(
+        "PIE-P1009",
+        parser_api.Severity.WARNING,
+        found.message,
+        parser_api.SourceLocation("m.pietto", 4, 12, 4, 14),
+    )
+    assert hash(found) == hash(
+        ("PIE-P1009", "warning", found.message, found.location, None)
+    )
+    assert refused == parse_source("query q:\n    from t\udc80\n")
+    with pytest.raises(TypeError):
+        found < found  # noqa: B015

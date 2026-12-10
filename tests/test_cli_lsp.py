@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 
 from pietto import cli
 
@@ -178,6 +179,77 @@ def test_formatting_over_a_process() -> None:
         },
         {"jsonrpc": "2.0", "id": 99, "result": None},
     ]
+
+
+def test_main_serves_a_stdin_its_caller_replaced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`main(["lsp"])` in process reads the descriptor of the stdin its
+    caller set, whichever it is, as a process reads descriptor 0: a session,
+    an end of input before shutdown, a refused header and a read that fails;
+    a stdin with no descriptor raises before anything is served. Each case
+    ends at its reader's last read, so no read outlives its stream."""
+    session = frame(INIT) + frame(notify("initialized")) + frame(SHUTDOWN)
+    refused = "pietto lsp: invalid message header; stopping\n"
+    data = tmp_path / "stdin"
+    for written, mode, code, ids, stderr in (
+        (session, "rb", 0, [0, 99], ""),
+        (frame(INIT), "rb", 1, [0], ""),
+        (b"Content-Length: x\r\n\r\n{}", "rb", 1, [], refused),
+        (session, "ab", 1, [], refused),  # os.read of a write-only descriptor
+    ):
+        data.write_bytes(written)
+        out = io.BytesIO()
+        with data.open(mode) as stream:
+            monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stream))
+            monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(out))
+            assert cli.main(["lsp"]) == code
+            sys.stdout.flush()
+        assert [message.get("id") for message in frames(out.getvalue())] == ids
+        assert capsys.readouterr().err == stderr
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(session)))
+    with pytest.raises(io.UnsupportedOperation):
+        cli.main(["lsp"])
+
+
+def test_main_raises_what_its_caller_stdout_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Only an OSError or a ValueError from the stdout a caller set closes
+    the output. Another Exception is an error inside Pietto: it is reported,
+    and the error answer's own write raises it from `main`. A BaseException
+    that is no Exception passes every handler."""
+
+    class Stop(BaseException):
+        pass
+
+    class Raising(io.RawIOBase):
+        def __init__(self, error: BaseException) -> None:
+            self.error = error
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, data: object) -> int:
+            raise self.error
+
+    data = tmp_path / "stdin"
+    data.write_bytes(frame(INIT))
+    for error, stderr in (
+        (RuntimeError("no"), "pietto lsp: internal error; continuing\n"),
+        (Stop("no"), ""),
+    ):
+        with data.open("rb") as stream:
+            monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stream))
+            monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(Raising(error)))
+            with pytest.raises(type(error), match="^no$"):
+                cli.main(["lsp"])
+        err = capsys.readouterr().err
+        assert err.startswith(stderr) and (err == "") == (stderr == "")
 
 
 def formatting(request_id: int, uri: object, **options: object) -> Message:

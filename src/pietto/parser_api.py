@@ -1,11 +1,66 @@
-"""Parsing: ``parse_source(source)`` and its ``.diagnostics`` (R-L5-2)."""
+"""Parsing: ``parse_source(source)`` and the ``.diagnostics`` of its result
+(R-L5-2).
+
+The parse is the native extension's. This module holds the records of
+0.2.3's ``pietto.errors`` that a result's diagnostics are, with the same
+fields, ``repr``, equality and hash.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
 
-def parse_source(source: str, *, path: object = None) -> object:
-    """Parse ``source``; the result's ``diagnostics`` are the public surface."""
+from pietto import _native
 
-    # shortcut: lane l5parseapi's native entry and glue replace this module; until then a
-    # parse is refused rather than run by a Python implementation.
-    raise NotImplementedError("pietto.parser_api.parse_source awaits lane l5parseapi")
+
+class Severity(StrEnum):
+    """Severity levels exposed by parser diagnostics."""
+
+    ERROR = "error"
+    WARNING = "warning"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceLocation:
+    """A one-based source location with optional half-open end coordinates."""
+
+    path: str | None
+    line: int
+    column: int
+    end_line: int | None = None
+    end_column: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Diagnostic:
+    """A structured, user-facing parser diagnostic."""
+
+    code: str
+    severity: Severity
+    message: str
+    location: SourceLocation
+    suggestion: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ParseResult:
+    """The structured diagnostics of a parse attempt."""
+
+    diagnostics: tuple[Diagnostic, ...]
+
+
+def parse_source(source: str, *, path: str | Path | None = None) -> ParseResult:
+    """Parse modern source; diagnostics come by line, column and code."""
+
+    return ParseResult(
+        tuple(
+            Diagnostic(
+                code, Severity(severity), message, SourceLocation(*location), suggestion
+            )
+            for code, severity, message, *location, suggestion in _native.parse_source(
+                source, None if path is None else str(path)
+            )
+        )
+    )

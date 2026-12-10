@@ -132,43 +132,42 @@ from pietto.execution import (
     ResultHandle, SQLiteFileInput, UnclosedHandleWarning, compile_query,
     create_reference_sink, execute, export_bundle, load_bundle,
 )
+missing = None
 try:
     pe.create_workspace
 except ModuleNotFoundError as error:
     missing = error.name
-sys.platform = "win32"
-try:
-    create_reference_sink(sys.argv[1], namespace="ns", epoch=1, retention_seconds=60)
-except RequestRejected as error:
-    refusal = [error.failure.code, error.failure.cause]
-print(json.dumps({"workspace": missing, "refusal": refusal}))
+print(json.dumps(missing))
 """
 
 
-def test_without_fcntl_the_documented_names_import_and_the_sink_refuses(tmp_path):
+def test_without_fcntl_the_documented_names_import():
     """Without `fcntl`, which Windows CPython lacks, the names that
-    docs/execution.md lists as fcntl-free import, a workspace name raises
-    ModuleNotFoundError for `fcntl`, and `create_reference_sink` refuses as on
-    Windows with PIE-R1009 instead of failing on a missing `fcntl`. Linux
-    stands in for Windows by hiding `fcntl` and setting `sys.platform`."""
+    docs/execution.md lists as fcntl-free import and a workspace name raises
+    ModuleNotFoundError for `fcntl`. Linux stands in for Windows by hiding
+    `fcntl` from the installed package."""
     result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            NO_FCNTL_CHILD,
-            str(tmp_path / "sink"),
-        ],
+        [sys.executable, "-I", "-B", "-c", NO_FCNTL_CHILD],
         capture_output=True,
         text=True,
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {
-        "workspace": "fcntl",
-        "refusal": ["PIE-R1009", "JobStoreError"],
-    }
+    assert json.loads(result.stdout) == "fcntl"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="the extension refuses a sink root by its target"
+)
+def test_on_windows_the_reference_sink_refuses(tmp_path):
+    """On Windows, where `fcntl` is absent, `create_reference_sink` refuses
+    with PIE-R1009 instead of failing on the missing module."""
+    with pytest.raises(execution.RequestRejected) as refused:
+        execution.create_reference_sink(
+            tmp_path / "sink", namespace="ns", epoch=1, retention_seconds=60
+        )
+    failure = refused.value.failure
+    assert (failure.code, failure.cause) == ("PIE-R1009", "JobStoreError")
 
 
 @pytest.mark.parametrize(

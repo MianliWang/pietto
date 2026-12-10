@@ -19,6 +19,7 @@ uses the sandbox's corpus tool.
 from __future__ import annotations
 
 import concurrent.futures
+import subprocess
 import sys
 
 import pytest
@@ -383,3 +384,30 @@ def test_the_install_check_wants_the_build_s_identity_and_only_the_glue(
     assert reply(returncode=1, stderr=f"Traceback\n{missing}\n") == [
         f"install: {missing}"
     ]
+
+
+def test_a_child_on_the_checkout_runs_the_install_or_fails() -> None:
+    """R-L5-10: a test child runs the installed package, never other code.
+
+    A child that puts the checkout's ``src`` first on its path gets either the
+    install itself (an editable one) or an import failure: the checkout's glue
+    needs the extension, which only the install has.
+    """
+    import pietto
+
+    child = (
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "try:\n"
+        "    import pietto.cli\n"
+        "except ImportError:\n"
+        "    print('fails')\n"
+        "else:\n"
+        "    print(pietto.__file__)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", child, str(ab.ROOT / "src")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout.strip() in ("fails", pietto.__file__)

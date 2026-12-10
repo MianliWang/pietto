@@ -29,8 +29,6 @@ def test_pyright_gate_targets_handwritten_production_source() -> None:
 
     assert config == {
         "include": ["src/pietto"],
-        "exclude": ["src/pietto/generated"],
-        "ignore": ["src/pietto/generated"],
         "extraPaths": ["src"],
         "venvPath": ".",
         "venv": ".venv",
@@ -44,11 +42,78 @@ def test_pylance_ignores_only_generated_antlr_diagnostics() -> None:
     settings = json.loads(_read(".vscode/settings.json"))
 
     assert settings == {
-        "python.analysis.exclude": ["src/pietto/generated/**"],
-        "python.analysis.ignore": ["src/pietto/generated/**"],
+        "python.analysis.exclude": ["tools/parser_oracle/**"],
+        "python.analysis.ignore": ["tools/parser_oracle/**"],
     }
     assert "python.analysis.typeCheckingMode" not in settings
     assert "python.analysis.diagnosticSeverityOverrides" not in settings
+
+
+def test_the_extension_catalog_stays_metadata_in_what_ships() -> None:
+    """The catalog names no database client and cannot reach one: the shipped
+    Python names no extension or client, the package exports no catalog type,
+    and no crate the catalog's owners build on links a database client."""
+    import tomllib
+
+    import pietto
+
+    for path in sorted((REPO_ROOT / "src/pietto").rglob("*.py")):
+        text = path.read_text(encoding="utf-8").lower()
+        for forbidden in (
+            "create extension",
+            "pg_extension",
+            "server_version",
+            "psycopg",
+            "asyncpg",
+            "extension_catalog",
+            "pgvector",
+            "pg_trgm",
+            "postgis",
+            "timescaledb",
+        ):
+            assert forbidden not in text, (forbidden, path)
+    for name in (
+        "ExtensionCatalog",
+        "PostgreSQLExtensionCatalog",
+        "ExtensionCatalogMetadata",
+        "ExtensionCatalogTarget",
+        "ExtensionCatalogTypeReference",
+        "PostgreSQLCallableIdentity",
+        "ExtensionCatalogEntryEvidence",
+        "ExtensionScalarFunctionCatalogEntry",
+    ):
+        assert not hasattr(pietto, name)
+    crates = REPO_ROOT / "rust/crates"
+    clients = {
+        "pietto-drivers",
+        "pietto-adbc",
+        "pietto-exec",
+        "pietto-execution",
+        "pietto-jobs",
+        "postgres-protocol",
+        "rusqlite",
+        "duckdb",
+        "adbc_core",
+        "adbc_ffi",
+    }
+    pending = ["pietto-semantic", "pietto-observe", "pietto-capability", "pietto-plan"]
+    reached: set[str] = set()
+    while pending:
+        crate = pending.pop()
+        if crate in reached:
+            continue
+        reached.add(crate)
+        manifest = tomllib.loads((crates / crate / "Cargo.toml").read_text("utf-8"))
+        tables = [manifest.get("dependencies", {})] + [
+            target.get("dependencies", {})
+            for target in manifest.get("target", {}).values()
+        ]
+        dependencies = {name for table in tables for name in table}
+        assert not dependencies & clients, (crate, dependencies & clients)
+        pending.extend(
+            name for name in dependencies if (crates / name / "Cargo.toml").is_file()
+        )
+    assert "pietto-semantic" in reached and len(reached) > 4
 
 
 def test_official_examples_and_source_fixtures_use_pietto_suffix() -> None:

@@ -143,10 +143,7 @@ def test_psec_007_production_dependencies_and_secret_ignores_remain_minimal() ->
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     dependencies = project["project"]["dependencies"]
 
-    assert len(dependencies) == 1
-    assert dependencies[0].startswith("antlr4-python3-runtime")
-    for removed in ("pydantic", "rich", "sqlglot", "typer"):
-        assert not any(requirement.startswith(removed) for requirement in dependencies)
+    assert dependencies == []
 
     ignored = set(Path(".gitignore").read_text(encoding="utf-8").splitlines())
     assert {".env", ".env.*"} <= ignored
