@@ -872,8 +872,9 @@ def test_fmt_keeps_a_package_target_as_written(
 ) -> None:
     formatted = text + "\n" + _query("pos(amount)")
     path = tmp_path / "b.pietto"
-    path.write_text(text + _query("pos(amount)"))
+    # Bytes, not text: Windows' text mode would write CRLF, which fmt keeps.
+    path.write_bytes((text + _query("pos(amount)")).encode())
     assert cli.main(["fmt", str(path)]) == 0
     assert capsys.readouterr().out == formatted
-    path.write_text(formatted)
+    path.write_bytes(formatted.encode())
     assert cli.main(["fmt", "--check", str(path)]) == 0
