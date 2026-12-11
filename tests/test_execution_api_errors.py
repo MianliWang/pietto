@@ -13,6 +13,7 @@ import shutil
 import pytest
 
 import _pietto_execution_api as api
+import _pietto_execution_jobs_probe as workspace_probe
 import _pietto_project_package as package_tree
 import pietto.execution as execution
 from pietto.compiler import compile_sql
@@ -126,6 +127,29 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
         getattr(twin, name) for name in facts
     ]
     bundle = execution.export_bundle(twin)
+
+    def refused(route):
+        with pytest.raises(execution.RequestRejected) as refusal:
+            route()
+        assert refusal.value.failure == errors.failure(
+            "PIE-R1004", "PACKAGE_ROOT_ENTRY"
+        )
+        assert refusal.value.__cause__ is None and refusal.value.__context__ is None
+
+    refused(lambda: execution.export_bundle(query))
+    blocked = main + b"\nquery bad:\n    from nosuch\n    select:\n        id\n"
+    tree(blocked)
+    emission = compile_sql(project, **arguments)
+    assert emission.status == "BLOCKED"
+    with pytest.raises(execution.CompileRejected) as rejected:
+        execution.compile_query(project, **arguments)
+    assert (rejected.value.status, rejected.value.emission) == (
+        "BLOCKED",
+        emission.document,
+    )
+    # The four routes below take a workspace, which only qualified storage opens.
+    if not workspace_probe.qualified(tmp_path):
+        pytest.skip("qualified local storage is unavailable")
     workspace = execution.create_workspace(
         tmp_path / "workspace", budget_bytes=64 * 1024 * 1024
     )
@@ -157,7 +181,6 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
         "sink_budget_bytes": 1,
     }
     for route in (
-        lambda: execution.export_bundle(query),
         lambda: execution.save(workspace, query, **request),
         lambda: execution.save_recoverable(workspace, query, **recoverable),
         lambda: execution.recover(
@@ -175,23 +198,9 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
         ),
         lambda: execution.relay_live(workspace, query, **request, **sink),
     ):
-        with pytest.raises(execution.RequestRejected) as refused:
-            route()
-        assert refused.value.failure == errors.failure(
-            "PIE-R1004", "PACKAGE_ROOT_ENTRY"
-        )
-        assert refused.value.__cause__ is None and refused.value.__context__ is None
+        refused(route)
     assert state() == stored
     assert not (tmp_path / "sink").exists()
-    tree(main + b"\nquery bad:\n    from nosuch\n    select:\n        id\n")
-    emission = compile_sql(project, **arguments)
-    assert emission.status == "BLOCKED"
-    with pytest.raises(execution.CompileRejected) as rejected:
-        execution.compile_query(project, **arguments)
-    assert (rejected.value.status, rejected.value.emission) == (
-        "BLOCKED",
-        emission.document,
-    )
 
 
 def test_public_surface_is_exactly_these_names():
