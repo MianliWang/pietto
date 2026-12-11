@@ -131,7 +131,7 @@ engine-oracle = [
     "duckdb==2.0.1",
 ]
 target-conformance = [
-    "psycopg[binary]==3.3.9",
+    "psycopg[binary]==3.3.10",
     "mysql-connector-python==26.10.0",
 ]
 dev = [
