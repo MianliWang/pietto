@@ -9,10 +9,9 @@ their own ([SQLite single files](#sqlite-single-files),
 [DuckDB local path](#duckdb-local-path)), and
 [Platforms and qualification](#platforms-and-qualification) gathers what the
 other pages claim for each platform.
-It describes `0.2.4`, whose
-[release notes](release-notes.md#the-native-switch-public-alpha-release-notes--024)
-give each change, and the package compilation on `main` that no release
-has yet. Each row was recorded by running one
+It describes `0.2.5`, whose
+[release notes](release-notes.md#the-package-compilation-public-alpha-release-notes--025)
+give each change. Each row was recorded by running one
 plain example of the family through these commands, with a project emission
 contract that declares every premise
 ([project SQL emission](project-package.md#project-sql-emission)). A cell
@@ -117,7 +116,8 @@ Also observed:
   package's tables, queries and modules as an explicit-module project does;
   `pietto lsp` checks its package tree, and `compile_query` and `execute()`
   run a root package's query, while bundles, saved results and jobs, relay and
-  R2 refuse it with PIE-R1004 `PACKAGE_ROOT_ENTRY`
+  R2 refuse it with PIE-R1004 `PACKAGE_ROOT_ENTRY` (a DuckDB or SQLite query's
+  `export_bundle` keeps its route's detail)
   ([Compiling a package-root project](project-package.md#compiling-a-package-root-project)).
 
 ## SQLite single files
@@ -343,7 +343,7 @@ claims, and this page stays a hand-kept snapshot.
 - From `0.2.4` every row describes the native build, the only
   implementation that a release ships. It gives the bytes that `0.2.3`'s
   Python implementation gives, but for the differences that the
-  [release notes](release-notes.md) of `0.2.4` list
+  [release notes](release-notes.md) of `0.2.4` and `0.2.5` list
   ([Native validation](development.md#native-validation)).
 - CPython 3.14 is claimed only in the compiler and CLI row, and not in
   `0.2.2`; its extras, its

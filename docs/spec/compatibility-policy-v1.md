@@ -145,7 +145,7 @@ after a LEFT JOIN or MySQL's two branches of a FULL JOIN
 ([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
 A compile-time optimizer's
 rewrite comes only behind an option that a caller enables explicitly, and
-no release through `0.2.4` has such an option.
+no release through `0.2.5` has such an option.
 
 ## Correctness and fail-open repairs
 
@@ -167,7 +167,7 @@ From `0.2.4`, these Python names are public:
 - `pietto.parser_api.parse_source(source)`, with the `.diagnostics` of its
   result.
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
-  function of `0.2.4` returns them.
+  function of `0.2.4` or `0.2.5` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter` ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
@@ -202,7 +202,7 @@ have these classes:
 | --- | --- | --- |
 | P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.sql-emission.batch.v1`, `pietto.project-relation-columns.v1`; `pietto.project-explain.v1` until `0.2.5`, which retired it (no command writes it) |
 | B, bound | Bound to the installed code and never misread: an artifact is refused when its format version differs or, for bundles and saved jobs, when the code that made it differs, as [bundles and saved jobs](#bundles-and-saved-jobs) states with its restart condition; a record embedded in a bundle or saved job is checked through the bundle or job that carries it; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v1`, `pietto.compiled-execution.v1`, `pietto.compiled-execution.v2`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
-| I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` and `pietto.package-inspection.v1` are conformance aids, not contracts. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
+| I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` is a conformance aid, not a contract; `pietto.package-inspection.v1`, one too, retired in `0.2.5`. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
 
 An identifier that only the repository's tests, scripts or CI name gets no
 class.

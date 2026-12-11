@@ -102,7 +102,8 @@ thread-safety claim.
   From `0.2.5` a query of a package-root project (`schema_version = 4`)
   compiles as one of an explicit-module project, and `execute()` runs it;
   `export_bundle`, `save`, `save_recoverable`, `recover` and `relay_live`
-  refuse it with PIE-R1004 `PACKAGE_ROOT_ENTRY` before any effect.
+  refuse it with PIE-R1004 `PACKAGE_ROOT_ENTRY` before any effect (a DuckDB or
+  SQLite query's `export_bundle` keeps its route's detail).
 - A single file is compiled with the CLI, `pietto emit-sql FILE --dialect ...`.
 - `pietto.sql.emit_postgres_sql`, which took IR input and had no MySQL
   counterpart, was retired in `0.2.4`

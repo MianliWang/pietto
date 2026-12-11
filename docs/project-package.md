@@ -750,49 +750,20 @@ planner remain accepted and produce no rejection.
 This is a private package foundation, not a package manager. It adds no version
 ranges, solver, remote or registry access, installation, lockfile, public
 package graph, public diagnostic code, recovery behavior, database behavior, or
-public package API. The private inspection boundary below remains internal.
+public package API.
 
-The eighth private boundary derives one package inspection and one canonical
-byte payload from an exact load-plan result. Successful inspections preserve
-the complete declaration-order DFS postorder, the root as the final entry,
-typed assets in manifest order, every dependency occurrence with multiplicity,
-authored and resolved logical paths, exact coordinates, verified package
-digests, dependency pins, and owner-bound target positions. Rejected and error
-inspections preserve ordered project errors, parser diagnostics, and canonical
-blocker diagnostics, including cycle chains, complete conflict reasons, and
-both diamond incoming authorities without selecting a winner.
-
-The retained plan-result authority derives both the structured inspection and
-its `pietto.package-inspection.v1` canonical bytes, so callers cannot supply or
-graft either product. Projection and serialization consume only already-loaded
-private carriers: they do not read files, traverse dependencies, inspect the
-host, or include canonical host paths, filesystem identities, raw manifests,
-raw module sources, or ASTs. This package inspection remains distinct from the
-existing private module inspection. Public exposure remains Phase 58 work.
-
-Package inspection projects the authority-derived value into explicit immutable
-tagged records and evaluates them through a total, data-only pure boundary. That
-evaluator is the one production owner of the frozen canonical bytes: accepted
-documents reproduce `pietto.package-inspection.v1` byte-for-byte, while
-malformed documents return a closed normalized status and structural
-coordinates without echoing supplied content. Python object-identity admission
-remains outside the portable contract.
-
-Frozen package differential vectors retain literal expected bytes and rejection
-outcomes for successful graphs, ordered errors and diagnostics, cycles,
-conflicts, diamonds, malformed scalars, and structural corruption. Cross-process
-and supported-interpreter checks make the boundary ready for an independent
-implementation without adding one here.
+The private package inspection that this foundation once derived from a
+load-plan result, its `pietto.package-inspection.v1` canonical bytes, its
+pure evaluator and its frozen differential vectors retired in `0.2.5` with
+the package explain document, their only consumer.
 
 The settled Phase 55 local package foundation is one explicit compiler-only
 chain: schema-v3 activation -> structural manifest -> exact identity and typed
 assets -> trusted loading and D1 content identity -> exact local dependency
-plan -> deterministic rejection -> private inspection -> portable pure
-evaluation and differential compatibility. Later ownership remains separate:
-Phase 58 owns public package inspection and explain; Phase 59 owns richer local
-package graph, provenance, and lineage. The current roadmap assigns reusable
-local semantic assets to Phase 74, remote assets and trust to Phase 84,
-and dependency solving and lockfiles to Phase 85.
+plan -> deterministic rejection. Later ownership remains separate: Phase 59
+owns richer local package graph, provenance, and lineage. The current roadmap
+assigns reusable local semantic assets to Phase 74, remote assets and trust to
+Phase 84, and dependency solving and lockfiles to Phase 85.
 Phase 67 owns result interchange and Phase 68 owns explicit execution.
 
 ## Inspection and portable boundaries
@@ -802,10 +773,6 @@ without host-path or authority leakage. The portable pure boundary and
 differential vectors protect deterministic representation, exact construction,
 and anti-graft behavior. They are retained current invariants even though some
 test owners still have historical Phase names.
-
-Private package inspection is a separate schema-v3 product over package loading
-and rejection authority. Its package-specific pure evaluator does not merge
-with or alter the module inspection format or differential corpus.
 
 ## Evidence-path compatibility
 
@@ -1539,7 +1506,7 @@ also offers an automatic source archive of the v0.2.4 repository tag,
 `SHA256SUMS`. Earlier releases keep their own
 files and `SHA256SUMS` on their GitHub pre-releases.
 
-Version `0.2.4` rejects bundles and saved jobs produced by `0.2.3` or earlier
+Version `0.2.5` rejects bundles and saved jobs produced by `0.2.4` or earlier
 by code identity; Pietto neither migrates nor rewrites those bytes, so retained
 state needs its matching old environment (see
 [execution](execution.md#known-limitations)). The Pietto extension for VS Code
@@ -1559,8 +1526,8 @@ or its baseline fingerprint and refuses `0.1.10`.
 
 `0.1.11` changed compiled version marks once, from
 `(7, 1, 7, 1)` to `(8, 1, 8, 1)`, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2`,
-`0.2.3` and `0.2.4` keep them. Keep an exact `pietto==0.2.3` environment for
-retained `0.2.3` bundles and saved jobs. The new environment refuses incompatible
+`0.2.3`, `0.2.4` and `0.2.5` keep them. Keep an exact `pietto==0.2.4`
+environment for retained `0.2.4` bundles and saved jobs. The new environment refuses incompatible
 records with a typed
 failure and does not migrate or rewrite them. Recompile from original
 source, contracts and parameters to create new records in that environment.
@@ -1579,7 +1546,7 @@ published `0.1.10` adds `26.0.0`); it changes
 available dependencies, not the public Python API or CLI. Phase67 result
 modules remain private under `pietto._project`; Phase69 exposes the three
 execution routes and saved-result APIs under `pietto.execution`, whose
-[guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.4` and `requires-python`
+[guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.5` and `requires-python`
 is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-release and PyPI listing determine
 distribution availability once the accepted files are available.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`

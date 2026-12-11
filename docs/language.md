@@ -6864,7 +6864,7 @@ names declared before it: a read of one declared after it is PIE-S2330
 Window references are query-block-local, forward/backward capable, and single-base;
 duplicates, dangling references, cycles, and repeated inherited components
 fail closed. Named declarations and uses preserve relation-local occurrence
-identity in private IR, Project semantic provenance, and package inspection.
+identity in private IR and Project semantic provenance.
 MySQL may preserve reachable source order; PostgreSQL uses stable base-first
 ordering; exact inline fallback is used when native inheritance is not
 representable. Unsupported target shapes fail closed without erasing semantic
