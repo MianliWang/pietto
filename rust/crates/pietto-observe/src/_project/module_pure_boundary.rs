@@ -503,6 +503,32 @@ fn keyed(entry: &(&'static str, &'static [&'static str])) -> LedgerKey {
     (entry.0, entry.1.to_vec())
 }
 
+thread_local! {
+    static TUPLES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ledger tuples validation has put into sets on this thread so far: the work count that
+/// tests compare at two document sizes (X1).
+#[must_use]
+pub fn ledger_tuples_hashed() -> usize {
+    TUPLES_HASHED.get()
+}
+
+fn hashed(tuples: usize) {
+    TUPLES_HASHED.set(TUPLES_HASHED.get() + tuples);
+}
+
+/// The frame's ledger under `key` as a set, extended by the tuples pushed since its last read: a
+/// ledger only grows while its frame is open (X1: a set rebuilt per record was quadratic).
+fn ledger_set<'f>(frame: &'f mut PureFrame<'_>, key: LedgerKey) -> &'f HashSet<Tokens> {
+    let collected = frame.grouped_tuples.get(&key).map_or(&[][..], Vec::as_slice);
+    let (read, set) = frame.ledger_sets.entry(key).or_default();
+    hashed(collected.len() - *read);
+    set.extend(collected[*read..].iter().cloned());
+    *read = collected.len();
+    set
+}
+
 fn validate_fields(record: &ProjectPureRecord, specification: &PureKindSpec, record_position: usize) -> Step<()> {
     #[cfg(test)]
     forge_tests::VALIDATED.set(forge_tests::VALIDATED.get() + 1);
@@ -1089,8 +1115,9 @@ fn validate_scope_rules<'a>(
                 };
                 if rule.rule == PureScopeKind::LedgerMatchUnlessLedger {
                     let excuse = LedgerView::excuse(rule);
-                    let excused: HashSet<&Tokens> = stack[ledger_frame].grouped(&excuse.key()).iter().collect();
-                    if excuse.candidates(record, None)?.iter().any(|candidate| excused.contains(candidate)) {
+                    let candidates = excuse.candidates(record, None)?;
+                    let excused = ledger_set(&mut stack[ledger_frame], excuse.key());
+                    if candidates.iter().any(|candidate| excused.contains(candidate)) {
                         continue;
                     }
                 }
@@ -1103,14 +1130,8 @@ fn validate_scope_rules<'a>(
                 }
                 let view = LedgerView::of(rule);
                 let candidates = view.candidates(record, owner_record)?;
-                let ledger_key = view.key();
-                let frame = &mut stack[ledger_frame];
-                let collected = frame.grouped_tuples.get(&ledger_key).map_or(&[][..], Vec::as_slice);
-                let cached = frame.ledger_sets.entry(ledger_key).or_insert_with(|| (usize::MAX, HashSet::new()));
-                if cached.0 != collected.len() {
-                    *cached = (collected.len(), collected.iter().cloned().collect());
-                }
-                if !candidates.iter().any(|candidate| cached.1.contains(candidate)) {
+                let ledger = ledger_set(&mut stack[ledger_frame], view.key());
+                if !candidates.iter().any(|candidate| ledger.contains(candidate)) {
                     return scope_relation(position);
                 }
             }
@@ -1121,8 +1142,9 @@ fn validate_scope_rules<'a>(
                     return scope_relation(position);
                 };
                 let view = LedgerView::of(rule);
-                let near: HashSet<&Tokens> = stack[ledger_frame].grouped(&view.key()).iter().collect();
-                if view.candidates(record, None)?.iter().any(|candidate| near.contains(candidate)) {
+                let candidates = view.candidates(record, None)?;
+                let near = ledger_set(&mut stack[ledger_frame], view.key());
+                if candidates.iter().any(|candidate| near.contains(candidate)) {
                     continue;
                 }
                 let far = keyed(&rule.subset[0]);
@@ -1374,8 +1396,14 @@ fn close_frame(frame: &PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) 
             return at(ProjectPureStatus::ChildCountMismatch, position);
         }
     }
+    // One set per ledger, not per deferred check (X1: per check was quadratic).
+    let mut ledgers: HashMap<&LedgerKey, HashSet<&Tokens>> = HashMap::new();
     for (ledger_key, candidates, excluded) in &frame.deferred {
-        let ledger: HashSet<&Tokens> = frame.grouped(ledger_key).iter().collect();
+        let ledger = ledgers.entry(ledger_key).or_insert_with(|| {
+            let tuples = frame.grouped(ledger_key);
+            hashed(tuples.len());
+            tuples.iter().collect()
+        });
         if candidates.iter().any(|candidate| ledger.contains(candidate)) == *excluded {
             return scope_relation(position);
         }

@@ -648,12 +648,26 @@ impl ProjectIRRelationalPropertyStage {
                     _ => None,
                 })
         };
+        // Indexed by producer and by occurrence, in plan order (X1: a scan per node was quadratic).
+        let mut produced: HashMap<usize, Vec<usize>> = HashMap::new();
+        for output in &plan.structural_stage.outputs {
+            let output_key = Arc::as_ptr(output) as usize;
+            produced
+                .entry(node_key(&output.producer))
+                .or_default()
+                .push(output_key);
+        }
+        let mut occurring: HashMap<usize, Vec<&Arc<ProjectIRRelationRowOutput>>> = HashMap::new();
+        for row in rows() {
+            occurring
+                .entry(Arc::as_ptr(&row.occurrence) as usize)
+                .or_default()
+                .push(row);
+        }
+        read_entries(plan.structural_stage.outputs.len() + rows().count());
         let expected: Vec<_> = (order.iter())
-            .flat_map(|node| {
-                (plan.structural_stage.outputs.iter())
-                    .filter(move |output| Arc::ptr_eq(&output.producer, node))
-            })
-            .flat_map(|output| rows().filter(move |row| Arc::ptr_eq(&row.occurrence, output)))
+            .flat_map(|node| produced.get(&node_key(node)).into_iter().flatten())
+            .flat_map(|output| occurring.get(output).into_iter().flatten().copied())
             .collect();
         if self.outputs.len() != expected.len()
             || self.outputs.iter().zip(&expected).any(|(item, output)| {
@@ -672,90 +686,125 @@ impl ProjectIRRelationalPropertyStage {
     }
 }
 
+thread_local! {
+    static ENTRIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The plan entries relational stages have read on this thread so far to find each node's own:
+/// the work count that tests compare at two project sizes (X1).
+#[must_use]
+pub fn plan_entries_read() -> usize {
+    ENTRIES_READ.get()
+}
+
+fn read_entries(entries: usize) {
+    ENTRIES_READ.set(ENTRIES_READ.get() + entries);
+}
+
+fn node_key(node: &Arc<ProjectIRPlanNodeOccurrence>) -> usize {
+    Arc::as_ptr(node) as usize
+}
+
+type OutputRef = Arc<crate::_project::project_ir::ProjectIROutputValueRef>;
+
+/// Each plan node's row outputs, logical operators and incoming flow and cross-edge outputs,
+/// gathered in one pass per stage (X1: a scan of the whole plan per node made the stage
+/// quadratic). Each list keeps plan order, so every "exactly one" check sees what a scan saw.
+#[derive(Default)]
+struct NodeEntries {
+    rows: HashMap<usize, Vec<Arc<ProjectIRRelationRowOutput>>>,
+    operators: HashMap<usize, Vec<Arc<ProjectIRLogicalOperatorOccurrence>>>,
+    flows: HashMap<usize, Vec<OutputRef>>,
+    edges: HashMap<usize, Vec<OutputRef>>,
+}
+
+impl NodeEntries {
+    fn of(verification: &ProjectIRVerificationResult) -> Self {
+        let plan = &verification.stage.project_plan;
+        let mut entries = Self::default();
+        for fragment in plan.concrete_fragments() {
+            let outputs = &fragment.property_stage.outputs;
+            let operators = &fragment.logical_stage.operators;
+            read_entries(outputs.len() + operators.len());
+            for output in outputs {
+                if let ProjectIRCurrentOutput::ProjectIRRelationRowOutput(output) = output {
+                    let node = node_key(&output.occurrence.producer);
+                    entries.rows.entry(node).or_default().push(output.clone());
+                }
+            }
+            for operator in operators {
+                let node = node_key(&operator.node);
+                entries
+                    .operators
+                    .entry(node)
+                    .or_default()
+                    .push(operator.clone());
+            }
+        }
+        read_entries(plan.structural_stage.uses.len() + plan.cross_relation_edges.len());
+        for use_ in &plan.structural_stage.uses {
+            if let ProjectIRStructuralUseOccurrence::ProjectIROperatorFlowUseOccurrence(flow) = use_
+            {
+                let node = node_key(&flow.slot.consumer);
+                entries
+                    .flows
+                    .entry(node)
+                    .or_default()
+                    .push(flow.output.r#ref.clone());
+            }
+        }
+        for edge in &plan.cross_relation_edges {
+            let node = node_key(&edge.input_slot.consumer);
+            entries
+                .edges
+                .entry(node)
+                .or_default()
+                .push(edge.r#use.output.r#ref.clone());
+        }
+        entries
+    }
+}
+
 /// py: `_project/project_ir_relational_properties.py:335`
-pub fn _row_output(
-    verification: &ProjectIRVerificationResult,
+fn _row_output(
+    entries: &NodeEntries,
     node: &Arc<ProjectIRPlanNodeOccurrence>,
 ) -> Arc<ProjectIRRelationRowOutput> {
-    let matches: Vec<_> = verification
-        .stage
-        .project_plan
-        .concrete_fragments()
-        .iter()
-        .flat_map(|fragment| fragment.property_stage.outputs.clone())
-        .filter_map(|output| match output {
-            ProjectIRCurrentOutput::ProjectIRRelationRowOutput(output)
-                if Arc::ptr_eq(&output.occurrence.producer, node) =>
-            {
-                Some(output)
-            }
-            _ => None,
-        })
-        .collect();
-    if matches.len() != 1 {
-        panic!("ValueError: Concrete operator requires one exact row output.");
+    match entries.rows.get(&node_key(node)).map(Vec::as_slice) {
+        Some([output]) => output.clone(),
+        _ => panic!("ValueError: Concrete operator requires one exact row output."),
     }
-    matches[0].clone()
 }
 
 /// py: `_project/project_ir_relational_properties.py:350`
-pub fn _operator(
-    verification: &ProjectIRVerificationResult,
+fn _operator(
+    entries: &NodeEntries,
     node: &Arc<ProjectIRPlanNodeOccurrence>,
 ) -> Arc<ProjectIRLogicalOperatorOccurrence> {
-    let matches: Vec<_> = verification
-        .stage
-        .project_plan
-        .concrete_fragments()
-        .iter()
-        .flat_map(|fragment| fragment.logical_stage.operators.clone())
-        .filter(|operator| Arc::ptr_eq(&operator.node, node))
-        .collect();
-    if matches.len() != 1 {
-        panic!("ValueError: Concrete output requires one exact logical operator.");
+    match entries.operators.get(&node_key(node)).map(Vec::as_slice) {
+        Some([operator]) => operator.clone(),
+        _ => panic!("ValueError: Concrete output requires one exact logical operator."),
     }
-    matches[0].clone()
 }
 
 /// py: `_project/project_ir_relational_properties.py:364` (`built` is keyed by output ref)
-pub fn _incoming(
-    verification: &ProjectIRVerificationResult,
+fn _incoming(
+    entries: &NodeEntries,
     node: &Arc<ProjectIRPlanNodeOccurrence>,
-    built: &HashMap<
-        Arc<crate::_project::project_ir::ProjectIROutputValueRef>,
-        Arc<ProjectIROutputRelationalProperties>,
-    >,
+    built: &HashMap<OutputRef, Arc<ProjectIROutputRelationalProperties>>,
 ) -> Option<Arc<ProjectIROutputRelationalProperties>> {
-    let plan = &verification.stage.project_plan;
-    let flows: Vec<_> = plan
-        .structural_stage
-        .uses
-        .iter()
-        .filter_map(|use_| match use_ {
-            ProjectIRStructuralUseOccurrence::ProjectIROperatorFlowUseOccurrence(flow)
-                if Arc::ptr_eq(&flow.slot.consumer, node) =>
-            {
-                Some(flow)
-            }
-            _ => None,
-        })
-        .collect();
-    if !flows.is_empty() {
+    let node = node_key(node);
+    if let Some(flows) = entries.flows.get(&node) {
         if flows.len() != 1 {
             panic!("ValueError: Unary operator requires one exact incoming flow.");
         }
-        return built.get(&flows[0].output.r#ref).cloned();
+        return built.get(&flows[0]).cloned();
     }
-    let edges: Vec<_> = plan
-        .cross_relation_edges
-        .iter()
-        .filter(|edge| Arc::ptr_eq(&edge.input_slot.consumer, node))
-        .collect();
-    if !edges.is_empty() {
+    if let Some(edges) = entries.edges.get(&node) {
         if edges.len() != 1 {
             panic!("ValueError: Derived input requires one exact cross edge.");
         }
-        return built.get(&edges[0].r#use.output.r#ref).cloned();
+        return built.get(&edges[0]).cloned();
     }
     None
 }
@@ -1880,14 +1929,15 @@ pub fn build_project_ir_relational_property_stage(
         panic!("ValueError: Relational construction requires exact shared roots.");
     }
     let origin_set: Arc<dyn ProjectGrainOriginAuthority> = origins.clone();
+    let entries = NodeEntries::of(verification);
     let mut built = HashMap::new();
     let mut values = Vec::new();
     for node in &order {
-        let row_output = _row_output(verification, node);
+        let row_output = _row_output(&entries, node);
         let output = ProjectIRRelationalRowOutput::ProjectIRRelationRowOutput(row_output.clone());
-        let operator = _operator(verification, node);
+        let operator = _operator(&entries, node);
         let fields = _field_occurrences(&output);
-        let incoming = _incoming(verification, node, &built);
+        let incoming = _incoming(&entries, node, &built);
         let (classes, keys, fds, grain) = match &incoming {
             None => {
                 let classes = _singleton_classes(&output, &fields);
