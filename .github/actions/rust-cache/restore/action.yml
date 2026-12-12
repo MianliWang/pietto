@@ -5,8 +5,9 @@
 # Pietto's own crates, keyed by the rust/ tree on top of it. A key never decides
 # freshness: scripts/ci_rust_cache.py dates back only the rust/ files that the restored
 # layer holding their crate read, deletes the path crates' builds that cargo would no
-# longer take as fresh, and cargo rebuilds the rest. The keys and hits go to the job's
-# environment for ../save.
+# longer take as fresh, dates the Pietto builds left now (a third-party layer saved after
+# them would make cargo rebuild them all), and cargo rebuilds the rest. The keys and hits
+# go to the job's environment for ../save.
 name: Restore the Rust build cache
 description: Restore the third-party and Pietto build layers and date back unchanged rust/ files.
 inputs:

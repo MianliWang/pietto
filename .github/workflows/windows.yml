@@ -3,8 +3,12 @@ name: Windows
 # Natural CI's nine Windows jobs until topology 5 (PL.140), which took them
 # off every push: they run each day on main's head and, by workflow_dispatch,
 # on each release commit, which the release script requires green. From
-# topology 7 (SW-05) they install the Windows wheel that the first job builds,
-# on the build cache that ci.yml's pushes save (this workflow saves none).
+# topology 7 (SW-05) they install the Windows wheel that the first job builds.
+# From topology 8 (PL.160, the owner's M1) macOS's native jobs join them:
+# ci.yml's wheel, A/B and four test shards on macos-arm64, each a copy of
+# ci.yml's job but for its matrix, and the Linux wheel and A/B whose outcomes the
+# macOS A/B reads. Every build job restores the build cache as ci.yml's jobs do
+# and saves its own layers as a push does.
 on:
   schedule:
     - cron: "17 9 * * *"
@@ -63,6 +67,8 @@ jobs:
           overwrite: false
           include-hidden-files: false
           retention-days: 1
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
 
   windows_thirteen:
     name: Windows 3.13 / ${{ matrix.shard }}
@@ -193,3 +199,356 @@ jobs:
       - name: Smoke test installed package
         if: matrix.shard == 'sql-g-and-semantic'
         run: uv run python scripts/package_smoke.py --native-wheel "$RUNNER_TEMP"/wheel/*.whl
+
+  native_wheel_linux:
+    name: Native / wheel linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # The release recipe's image (rust-release.yml): its compiler enters the bundled SQLite's
+      # identity, so the jobs that install this wheel get the qualified build (PL.148 (4)).
+      IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.15"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      # The image names the build: cargo's fingerprints hold no C or C++ compiler.
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
+        with:
+          name: wheel-${{ env.IMAGE }}
+      - name: Build the native wheel by the release recipe in its pinned container
+        run: |
+          # The restored build leaves the checkout, which the recipe copies whole, to be the
+          # container's target directory, and goes back for the save, owned by the runner's
+          # user; cargo's registry is the container's too.
+          mkdir -p rust/target "$HOME/.cargo/registry" "$RUNNER_TEMP/wheel"
+          mv rust/target "$RUNNER_TEMP/target"
+          # A fixed SOURCE_DATE_EPOCH, never the commit's time: cc's build scripts rerun when it
+          # changes (GCC's __DATE__), which would rebuild DuckDB and SQLite on every push.
+          docker run --rm -e SOURCE_DATE_EPOCH=946684800 -e HOST_UID="$(id -u)" \
+            -v "$PWD:/io:ro" -v "$RUNNER_TEMP/wheel:/out" \
+            -v "$RUNNER_TEMP/target:/build/target" -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+            "$IMAGE" bash -c 'bash /io/tools/native/release/build-manylinux.sh && chown -R "$HOST_UID" /build/target'
+          mv "$RUNNER_TEMP/target" rust/target
+      - name: Smoke the native wheel in a clean environment
+        run: |
+          uv venv --python "$pythonLocation/bin/python" "$RUNNER_TEMP/smoke"
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$wheel"; done
+          # The extension, and its identity the build's: the marker's digest (R-W9-52).
+          "$RUNNER_TEMP/smoke/bin/python" -I -c "import pathlib; from pietto import _native; marker = pathlib.Path(_native.__file__).with_name('_native.marker'); assert _native.code_identity() == marker.read_text(encoding='ascii')"
+          "$RUNNER_TEMP/smoke/bin/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
+      - name: Upload the native wheel for the A/B and Python jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          retention-days: 1
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
+
+  native_ab_linux:
+    name: Native / A/B linux-x86_64
+    needs: native_wheel_linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.15"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Download the native wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-linux-x86_64
+          path: ${{ runner.temp }}/wheel
+          digest-mismatch: error
+      - name: Install the native wheel in a clean CPython 3.13.13 environment
+        run: |
+          # The stored 0.2.3 outcomes are CPython 3.13.13's (argparse's text changed in 3.13.14).
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python"
+          uv python install --no-bin 3.13.13
+          uv venv --python "$(uv python find --system --managed-python 3.13.13)" "$RUNNER_TEMP/ab-venv"
+          # With the engine of the duckdb_arrow route, whose exec cells the comparison runs.
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/ab-venv/bin/python" "$wheel[execute-duckdb]"; done
+      - name: Compare the native wheel with the stored 0.2.3 outcomes on the conformance subset
+        run: python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/ab-venv/bin/python" --work "$RUNNER_TEMP/ab" --ci-subset --exec --jobs 4 --outcomes "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json"
+      - name: Upload the outcomes for the other platforms' comparison
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ab-outcomes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ab-outcomes/ab-outcomes.json
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          retention-days: 1
+
+  native_wheel:
+    name: Native / wheel ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - macos-arm64
+        include:
+          - platform: macos-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.15"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
+        with:
+          name: wheel
+      - name: Build the native wheel
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r ci/maturin-requirements.txt
+          maturin build --release --locked --interpreter python --out "$RUNNER_TEMP/wheel"
+      - name: Smoke the native wheel in a clean environment
+        env:
+          BIN: ${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}
+        run: |
+          uv venv --python python "$RUNNER_TEMP/smoke"
+          # uv takes the environment's directory on every platform (an interpreter path
+          # would need Windows' .exe).
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/smoke" "$wheel"; done
+          # The extension, and its identity the build's: the marker's digest (R-W9-52).
+          "$RUNNER_TEMP/smoke/$BIN/python" -I -c "import pathlib; from pietto import _native; marker = pathlib.Path(_native.__file__).with_name('_native.marker'); assert _native.code_identity() == marker.read_text(encoding='ascii')"
+          "$RUNNER_TEMP/smoke/$BIN/pietto" emit-sql --dialect postgres examples/queries/active_user_emails.pietto
+      - name: Upload the native wheel for its comparison job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          retention-days: 1
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save
+
+  native_ab:
+    name: Native / A/B ${{ matrix.platform }}
+    # Each platform's comparison reads this run's Linux outcomes, so the comparison, not
+    # the build, waits for the Linux A/B job.
+    needs: [native_wheel, native_ab_linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - macos-arm64
+        include:
+          - platform: macos-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.15"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.19"
+          enable-cache: false
+          prune-cache: true
+      - name: Download the native wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/wheel
+          digest-mismatch: error
+      - name: Download this run's Linux outcomes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ab-outcomes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ab-outcomes
+          digest-mismatch: error
+      - name: Fetch 0.2.3's pure wheel and its runtime from the package index, checked by sha256
+        # The oracle on macOS and Windows, where 0.2.3's own output is not Linux's: the two
+        # files that rust-release.yml's installs job fetches.
+        if: runner.os != 'Linux'
+        run: |
+          mkdir "$RUNNER_TEMP/reference" && cd "$RUNNER_TEMP/reference"
+          curl -fsSLO https://files.pythonhosted.org/packages/92/a5/3544b11319a8f3b0d6b56bd2c0f476dc3c71d0577183d7d2a4507d16de86/pietto-0.2.3-py3-none-any.whl
+          curl -fsSLO https://files.pythonhosted.org/packages/89/03/a851e84fcbb85214dc637b6378121ef9a0dd61b4c65264675d8a5c9b1ae7/antlr4_python3_runtime-4.13.2-py3-none-any.whl
+          printf '%s  %s\n' \
+            5c2da5bfd50b3164414a39a789ebc3f6853bf15558187a8f11da9e07c3ff6ac2 pietto-0.2.3-py3-none-any.whl \
+            fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8 antlr4_python3_runtime-4.13.2-py3-none-any.whl \
+            | sha256sum -c -
+      - name: Compare the native wheel on the conformance subset
+        env:
+          BIN: ${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}
+          # A Windows drive path is not a plain file URI, so Windows leaves out the lsp cells.
+          NO_LSP: ${{ runner.os == 'Windows' && '--no-lsp' || '' }}
+          # The exec cells' fifo and symbolic-link inputs are not yet measured on Windows.
+          EXEC: ${{ runner.os != 'Windows' && '--exec' || '' }}
+        run: |
+          # The stored 0.2.3 outcomes are CPython 3.13.13's (argparse's text changed in 3.13.14).
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python"
+          uv python install --no-bin 3.13.13
+          uv venv --python "$(uv python find --system --managed-python 3.13.13)" "$RUNNER_TEMP/ab-venv"
+          for wheel in "$RUNNER_TEMP"/wheel/*.whl; do uv pip install --python "$RUNNER_TEMP/ab-venv" "$wheel[execute-duckdb]"; done
+          # aarch64 compares with this run's Linux outcomes. macOS and Windows compare with
+          # 0.2.3 in a second clean environment on this runner (its CRLF, paths and code page
+          # on Windows, its batch output on macOS); macOS' exec cells, which need the
+          # execute-duckdb extra that 0.2.3's install leaves out, keep Linux's.
+          if [ "$RUNNER_OS" != Linux ]; then
+            uv venv --python "$(uv python find --system --managed-python 3.13.13)" "$RUNNER_TEMP/ref-venv"
+            uv pip install --python "$RUNNER_TEMP/ref-venv" --no-deps "$RUNNER_TEMP"/reference/*.whl
+            set -- --reference "$RUNNER_TEMP/ref-venv/$BIN/python"
+          fi
+          python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/ab-venv/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP $EXEC --against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json" "$@"
+
+  native_tests:
+    name: Native / tests ${{ matrix.platform }} ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - macos-arm64
+        # By the linux-x86_64 test times of L3's main run 47929226006: pietto-exec 5.7
+        # minutes, pietto-execution 5.6, pietto-jobs 4.7 and the other crates 1.6.
+        shard:
+          - exec
+          - execution
+          - jobs
+          - rest
+        include:
+          - platform: macos-arm64
+            os: macos-15
+          # Each shard's slowest test binaries run beside its others (scripts/ci_rust_tests.py):
+          # in main's runs before lane cispeed, pietto-exec's integration 2.7-4.5 minutes,
+          # pietto-execution's checked_oracle, integration and compile_oracle 1.9-4.5 each,
+          # pietto-jobs' workspace_oracle 4.7-7.4.
+          - shard: exec
+            packages: -p pietto-exec
+            alone: --alone integration
+            cache: tests-exec
+          - shard: execution
+            packages: -p pietto-execution
+            alone: --alone checked_oracle --alone compile_oracle --alone integration
+            cache: tests-execution
+          - shard: jobs
+            # A shard of its own since lane cispeed: in the rest shard, its chain (pietto-exec,
+            # pietto-jobs, its unit tests) ended linux-x86_64's build, and workspace_oracle and
+            # its unit tests, heavy on Linux only, the test run: 29 minutes, the other shards
+            # at most 22. As the exec and execution shards, it builds by its own package
+            # selection, so its dependencies leave out the test seams that only the other
+            # crates' dev-dependencies turn on.
+            packages: -p pietto-jobs
+            alone: --alone workspace_oracle
+            cache: tests-jobs
+          - shard: rest
+            # Not pietto-native, whose library says test = false, which the script's --lib
+            # would override: it has no test, and its build is the wheel jobs'. Its cache takes
+            # a new name, since the selection no longer holds pietto-jobs or pietto-native.
+            packages: --workspace --exclude pietto-exec --exclude pietto-execution --exclude pietto-jobs --exclude pietto-native
+            cache: tests-rest-2
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Full debuginfo and incremental state outgrow a hosted runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      # The oracle tests of pietto-exec, pietto-execution and pietto-jobs run several
+      # times faster optimized; debug assertions and overflow checks stay on.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Restore the build cache
+        uses: ./.github/actions/rust-cache/restore
+        with:
+          name: ${{ matrix.cache }}
+      # Linux x86-64 admits the job store on a qualified file system, but the runner's
+      # root ext4 is mounted nobarrier, which the storage profile refuses; as in
+      # Qualified 3.13, the tests' temporary directory gets an ext4 of its own.
+      - name: Mount an ext4 filesystem of the job's own for its temporary directory
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          truncate -s 4G "$RUNNER_TEMP/ext4.img"
+          mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" "$RUNNER_TEMP/ext4.img"
+          mkdir -m 700 "$RUNNER_TEMP/ext4"
+          sudo mount -t ext4 -o loop,rw "$RUNNER_TEMP/ext4.img" "$RUNNER_TEMP/ext4"
+          chmod 700 "$RUNNER_TEMP/ext4"
+          mkdir -m 700 "$RUNNER_TEMP/ext4/tmp"
+          findmnt --target "$RUNNER_TEMP/ext4/tmp" --output TARGET,SOURCE,FSTYPE,OPTIONS
+          echo "TMPDIR=$RUNNER_TEMP/ext4/tmp" >> "$GITHUB_ENV"
+      - name: Test the shard
+        # From rust/ so that rust/.cargo/config.toml applies; no wheel needed. One build, then
+        # the --alone binaries beside the shard's other tests, unit tests and doc tests.
+        working-directory: rust
+        env:
+          PY: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: |
+          "$PY" -I ../scripts/ci_rust_tests.py ${{ matrix.alone }} -- --locked ${{ matrix.packages }}
+      - name: Test the PostgreSQL ADBC owner on a scripted server
+        # postgres_scripted's cases that load the driver are ignored without
+        # PIETTO_ADBC_LIBRARY: here the execute-postgres-adbc extra's driver, by hash. The
+        # package is the step above's, so cargo reuses its build.
+        if: matrix.platform == 'linux-x86_64' && matrix.shard == 'exec'
+        working-directory: rust
+        run: |
+          python3 -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary :all: --target "$RUNNER_TEMP/adbc" -r ../ci/adbc-postgresql-requirements.txt
+          PIETTO_ADBC_LIBRARY="$RUNNER_TEMP/adbc/adbc_driver_postgresql/libadbc_driver_postgresql.so" cargo test --locked -p pietto-exec --test integration -- --include-ignored postgres_scripted::
+      - name: Save the build cache
+        uses: ./.github/actions/rust-cache/save

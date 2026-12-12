@@ -1,19 +1,24 @@
 # Saves the layers that ../restore did not hit exactly, by the keys it put in the job's
 # environment: the Pietto layer first, then the third-party layer without Pietto's builds.
-# Only a push saves (main's, or a rust-ci/** rehearsal's); a pull request only restores,
-# so no cache holds a build of code that has not been pushed. No release or Gate 2 build
-# restores a cache.
+# A third-party layer that it hit is looked up once more at the job's end: GitHub evicts
+# the least recently used cache first, and the run's jobs all restore within its first
+# minutes, so a push's evictions take the Pietto layers it supersedes before any
+# third-party layer that the run used.
+# A pull request only restores, so no cache holds a build of code that has not been
+# pushed; a push (main's, or a rust-ci/** rehearsal's) saves, and so do windows.yml's daily
+# and dispatched runs, the only ones that build macOS from topology 8. No release or
+# Gate 2 build restores a cache.
 name: Save the Rust build cache
-description: On a push, save the Pietto build layer of this rust/ tree and, on a new key, the third-party layer.
+description: Unless on a pull request, save the Pietto build layer of this rust/ tree and, on a new key, the third-party layer.
 runs:
   using: composite
   steps:
     - name: Record the rust/ tree the Pietto layer read
-      if: github.event_name == 'push' && env.RUST_CACHE_OWN_HIT != 'true'
+      if: github.event_name != 'pull_request' && env.RUST_CACHE_OWN_HIT != 'true'
       shell: bash
       run: git ls-files --stage -z -- rust > rust/target/rust-cache-own.manifest
     - name: Save the Pietto layer
-      if: github.event_name == 'push' && env.RUST_CACHE_OWN_HIT != 'true'
+      if: github.event_name != 'pull_request' && env.RUST_CACHE_OWN_HIT != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -24,14 +29,14 @@ runs:
           rust/target/rust-cache-own.manifest
         key: ${{ env.RUST_CACHE_OWN_KEY }}
     - name: Keep only the third-party build and record the rust/ tree it read
-      if: github.event_name == 'push' && env.RUST_CACHE_DEPS_HIT != 'true'
+      if: github.event_name != 'pull_request' && env.RUST_CACHE_DEPS_HIT != 'true'
       shell: bash
       run: |
         rm -rf rust/target/*/build/pietto-* rust/target/*/build/pyvalue rust/target/*/*/build/pietto-* rust/target/*/*/build/pyvalue rust/target/rust-cache-own.manifest
         rm -rf rust/target/tmp  # the tests' scratch (CARGO_TARGET_TMPDIR), never a build
         git ls-files --stage -z -- rust > rust/target/rust-cache-deps.manifest
     - name: Save the third-party layer
-      if: github.event_name == 'push' && env.RUST_CACHE_DEPS_HIT != 'true'
+      if: github.event_name != 'pull_request' && env.RUST_CACHE_DEPS_HIT != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -39,3 +44,13 @@ runs:
           ~/.cargo/registry/cache
           rust/target
         key: ${{ env.RUST_CACHE_DEPS_KEY }}
+    - name: Mark the third-party layer used last
+      if: github.event_name != 'pull_request' && env.RUST_CACHE_DEPS_HIT == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          rust/target
+        key: ${{ env.RUST_CACHE_DEPS_KEY }}
+        lookup-only: true

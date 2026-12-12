@@ -27,10 +27,11 @@ MAX_HEALTH_BYTES = 1024 * 1024
 # push's workflow health holds their summaries. From topology 7 (SW-05) each
 # installs the run's Linux wheel, and topology 4's native 3.13 context retires.
 PYTHONS = ("3.13", "3.14")
-# Natural CI's native platforms, in ci.yml's matrix order, and each platform's
-# test shards (PL.153 (4)).
-NATIVE_PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64")
-NATIVE_SHARDS = ("exec", "execution", "rest")
+# Natural CI's native platforms on a push, in ci.yml's matrix order, and each
+# platform's test shards (PL.153 (4)); from topology 8 (PL.158 (1), PL.160) macOS's
+# native jobs run in windows.yml, each day and on each release commit.
+NATIVE_PLATFORMS = ("linux-x86_64", "linux-aarch64", "windows-x86_64")
+NATIVE_SHARDS = ("exec", "execution", "jobs", "rest")
 # The native jobs that need no job and that no job needs.
 NATIVE_ALONE = (
     "Native / Rust lint",
@@ -45,8 +46,8 @@ MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
 # (PL.108); it needs no job and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
 # One hosted job per runtime shard and Python: with this ceiling a run holds at
-# most 40 jobs at once, the 21 that wait for the Linux wheel and its A/B job beside
-# the 18 other native jobs that start with it, the account's 40 concurrent jobs.
+# most 39 jobs at once, the 21 that wait for the Linux wheel and its A/B job beside
+# the 17 other native jobs that start with it, within the account's 40 concurrent jobs.
 MAX_RUNTIME_SHARDS = 7
 KINDS = ("shared-acquisition", "general-runtime")
 

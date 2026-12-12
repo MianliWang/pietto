@@ -1243,11 +1243,11 @@ def test_cost_needs_the_qualified_job_as_a_path_of_its_own():
         ({"Target mysql": 7, wheel: 3}, 660),
         ({wheel: 9}, 720),
         ({lint: 12}, 720),
-        ({"Native / tests macos-arm64 exec": 13}, 780),
+        ({"Native / tests windows-x86_64 exec": 13}, 780),
         # The other platforms' wheels build at once; their A/B jobs wait for every one
         # of them and for the Linux A/B job, which waits for the Linux wheel.
-        ({"Native / A/B linux-x86_64": 9, "Native / wheel macos-arm64": 3}, 660),
-        ({"Native / wheel windows-x86_64": 12, "Native / A/B macos-arm64": 2}, 840),
+        ({"Native / A/B linux-x86_64": 9, "Native / wheel linux-aarch64": 3}, 660),
+        ({"Native / wheel windows-x86_64": 12, "Native / A/B linux-aarch64": 2}, 840),
     ):
         jobs = [job(name, minutes.get(name, 1)) for name in names]
         cost = w.run_cost(run, [*jobs, job(w.QUALIFIED_JOB, 0)], ci.POLICY)

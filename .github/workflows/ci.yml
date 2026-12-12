@@ -1212,13 +1212,10 @@ jobs:
       matrix:
         platform:
           - linux-aarch64
-          - macos-arm64
           - windows-x86_64
         include:
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
-          - platform: macos-arm64
-            os: macos-15
           - platform: windows-x86_64
             os: windows-2025
     runs-on: ${{ matrix.os }}
@@ -1284,13 +1281,10 @@ jobs:
       matrix:
         platform:
           - linux-aarch64
-          - macos-arm64
           - windows-x86_64
         include:
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
-          - platform: macos-arm64
-            os: macos-15
           - platform: windows-x86_64
             os: windows-2025
     runs-on: ${{ matrix.os }}
@@ -1369,29 +1363,49 @@ jobs:
         platform:
           - linux-x86_64
           - linux-aarch64
-          - macos-arm64
           - windows-x86_64
         # By the linux-x86_64 test times of L3's main run 47929226006: pietto-exec 5.7
         # minutes, pietto-execution 5.6, pietto-jobs 4.7 and the other crates 1.6.
         shard:
           - exec
           - execution
+          - jobs
           - rest
         include:
           - platform: linux-x86_64
             os: ubuntu-24.04
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
-          - platform: macos-arm64
-            os: macos-15
           - platform: windows-x86_64
             os: windows-2025
+          # Each shard's slowest test binaries run beside its others (scripts/ci_rust_tests.py):
+          # in main's runs before lane cispeed, pietto-exec's integration 2.7-4.5 minutes,
+          # pietto-execution's checked_oracle, integration and compile_oracle 1.9-4.5 each,
+          # pietto-jobs' workspace_oracle 4.7-7.4.
           - shard: exec
             packages: -p pietto-exec
+            alone: --alone integration
+            cache: tests-exec
           - shard: execution
             packages: -p pietto-execution
+            alone: --alone checked_oracle --alone compile_oracle --alone integration
+            cache: tests-execution
+          - shard: jobs
+            # A shard of its own since lane cispeed: in the rest shard, its chain (pietto-exec,
+            # pietto-jobs, its unit tests) ended linux-x86_64's build, and workspace_oracle and
+            # its unit tests, heavy on Linux only, the test run: 29 minutes, the other shards
+            # at most 22. As the exec and execution shards, it builds by its own package
+            # selection, so its dependencies leave out the test seams that only the other
+            # crates' dev-dependencies turn on.
+            packages: -p pietto-jobs
+            alone: --alone workspace_oracle
+            cache: tests-jobs
           - shard: rest
-            packages: --workspace --exclude pietto-exec --exclude pietto-execution
+            # Not pietto-native, whose library says test = false, which the script's --lib
+            # would override: it has no test, and its build is the wheel jobs'. Its cache takes
+            # a new name, since the selection no longer holds pietto-jobs or pietto-native.
+            packages: --workspace --exclude pietto-exec --exclude pietto-execution --exclude pietto-jobs --exclude pietto-native
+            cache: tests-rest-2
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -1414,7 +1428,7 @@ jobs:
       - name: Restore the build cache
         uses: ./.github/actions/rust-cache/restore
         with:
-          name: tests-${{ matrix.shard }}
+          name: ${{ matrix.cache }}
       # Linux x86-64 admits the job store on a qualified file system, but the runner's
       # root ext4 is mounted nobarrier, which the storage profile refuses; as in
       # Qualified 3.13, the tests' temporary directory gets an ext4 of its own.
@@ -1430,9 +1444,13 @@ jobs:
           findmnt --target "$RUNNER_TEMP/ext4/tmp" --output TARGET,SOURCE,FSTYPE,OPTIONS
           echo "TMPDIR=$RUNNER_TEMP/ext4/tmp" >> "$GITHUB_ENV"
       - name: Test the shard
-        # From rust/ so that rust/.cargo/config.toml applies; no wheel needed.
+        # From rust/ so that rust/.cargo/config.toml applies; no wheel needed. One build, then
+        # the --alone binaries beside the shard's other tests, unit tests and doc tests.
         working-directory: rust
-        run: cargo test --locked ${{ matrix.packages }} --no-fail-fast
+        env:
+          PY: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: |
+          "$PY" -I ../scripts/ci_rust_tests.py ${{ matrix.alone }} -- --locked ${{ matrix.packages }}
       - name: Test the PostgreSQL ADBC owner on a scripted server
         # postgres_scripted's cases that load the driver are ignored without
         # PIETTO_ADBC_LIBRARY: here the execute-postgres-adbc extra's driver, by hash. The

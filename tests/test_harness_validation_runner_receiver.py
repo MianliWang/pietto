@@ -567,7 +567,7 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                 *{
                     f"Native / {job} {platform}"
                     for job in ("wheel", "A/B")
-                    for platform in ("linux-aarch64", "macos-arm64", "windows-x86_64")
+                    for platform in ("linux-aarch64", "windows-x86_64")
                 },
                 "Native / wheel linux-x86_64",
                 *{
@@ -575,10 +575,9 @@ def _natural_ci_job_names() -> tuple[str, ...]:
                     for platform in (
                         "linux-x86_64",
                         "linux-aarch64",
-                        "macos-arm64",
                         "windows-x86_64",
                     )
-                    for shard in ("exec", "execution", "rest")
+                    for shard in ("exec", "execution", "jobs", "rest")
                 },
             }
         )

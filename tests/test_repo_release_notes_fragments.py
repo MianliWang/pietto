@@ -635,7 +635,7 @@ def _runs(
     return 200, json.dumps({"workflow_runs": runs}).encode()
 
 
-def _jobs(url, run_id: object = 7, windows: int = 7, release: int = 13):
+def _jobs(url, run_id: object = 7, windows: int = 15, release: int = 13):
     count = windows if "/runs/8/" in url else release if "/runs/11/" in url else 21
     return 200, json.dumps(
         {"total_count": count, "jobs": [{"conclusion": "success"}] * count}
@@ -1043,7 +1043,7 @@ def test_publish_release_checks_natural_ci_then_the_windows_and_release_runs() -
     assert run == 11
     assert lines == (
         "natural CI run 7 attempt 1: 21/21 jobs succeeded\n"
-        "Windows run 8 attempt 1: 7/7 jobs succeeded\n"
+        "Windows run 8 attempt 1: 15/15 jobs succeeded\n"
         "release wheels run 11 attempt 1: 13/13 jobs succeeded\n"
     )
     assert [url.split("/actions/")[1] for url in urls] == [
@@ -1062,62 +1062,62 @@ def test_publish_release_checks_natural_ci_then_the_windows_and_release_runs() -
         pytest.param([], 10, "Windows of 111111111111: []", id="no run"),
         pytest.param(
             [DAILY_RUN],
-            7,
+            15,
             "Windows of 111111111111: [(6, 'schedule', 1, 'completed', 'success')]",
             id="a daily run but no dispatched one",
         ),
         pytest.param(
             [WINDOWS_RUN | {"path": ".github/workflows/ci.yml"}],
-            7,
+            15,
             "Windows of 111111111111: []",
             id="another workflow's run",
         ),
         pytest.param(
             [WINDOWS_RUN | {"conclusion": "failure"}],
-            7,
+            15,
             "Windows of 111111111111: [(8, 'workflow_dispatch', 1, 'completed', 'failure')]",
             id="a failed run",
         ),
         pytest.param(
             [DAILY_RUN | {"conclusion": "failure"}, WINDOWS_RUN],
-            7,
+            15,
             "Windows of 111111111111: [(6, 'schedule', 1, 'completed', 'failure'), (8, ",
             id="a failed daily run before a green dispatch",
         ),
         pytest.param(
             [DAILY_RUN | {"status": "in_progress", "conclusion": None}, WINDOWS_RUN],
-            7,
+            15,
             "Windows of 111111111111: [(6, 'schedule', 1, 'in_progress', None), (8, ",
             id="a daily run still going beside a green dispatch",
         ),
         pytest.param(
             [DAILY_RUN | {"run_attempt": 2}, WINDOWS_RUN],
-            7,
+            15,
             "Windows of 111111111111: [(6, 'schedule', 2, 'completed', 'success'), (8, ",
             id="a rerun daily run beside a green dispatch",
         ),
         pytest.param(
             [WINDOWS_RUN | {"status": "in_progress", "conclusion": None}],
-            7,
+            15,
             "Windows of 111111111111: [(8, 'workflow_dispatch', 1, 'in_progress', None)]",
             id="a run still going",
         ),
         pytest.param(
             [WINDOWS_RUN | {"run_attempt": 2}],
-            7,
+            15,
             "Windows of 111111111111: [(8, 'workflow_dispatch', 2, 'completed', 'success')]",
             id="a rerun",
         ),
         pytest.param(
             [WINDOWS_RUN, WINDOWS_RUN | {"id": 9}],
-            7,
+            15,
             "Windows of 111111111111: [(8, 'workflow_dispatch', 1, 'completed', 'success'), (9, ",
             id="a second dispatch",
         ),
         pytest.param(
             [WINDOWS_RUN],
-            6,
-            "Windows run 8: 6 of 6 jobs succeeded, need 7/7",
+            14,
+            "Windows run 8: 14 of 14 jobs succeeded, need 15/15",
             id="a job short",
         ),
     ],
@@ -1207,7 +1207,7 @@ def test_publish_release_needs_one_dispatched_release_wheel_run_and_every_one_gr
             id="natural CI",
         ),
         pytest.param(
-            8, 7, "Windows run 8: 6 of 7 jobs succeeded, need 7/7", id="Windows"
+            8, 15, "Windows run 8: 14 of 15 jobs succeeded, need 15/15", id="Windows"
         ),
         pytest.param(
             11,

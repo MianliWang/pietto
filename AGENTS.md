@@ -135,8 +135,8 @@ commands, diagnostics, and commit messages in English.
   dispatch. Publication/Git infrastructure needs a depth-one validation.
 - Natural CI owns final Python 3.13 and 3.14 coverage in two workflows, each
   Python job on a wheel built from the commit: `ci.yml` on each push, and
-  `windows.yml`, with its own Windows wheel, each day and on each release
-  commit; no runner report stands in for either.
+  `windows.yml`, with its own Windows wheel and macOS's native jobs, each day
+  and on each release commit; no runner report stands in for either.
 
 ## Decisions and authority
 

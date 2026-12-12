@@ -97,14 +97,14 @@ on the remote, the GitHub release a draft or public, and PyPI without some of
 the wheels. A rerun then stops at its remote check, so the operator finishes
 the release by hand. Before it tags, `--execute` checks three green runs on the
 release commit. Natural CI is the one `push` run of `ci.yml` on `main`, attempt 1,
-with exactly `--ci-jobs` jobs, all successful (45 from CI topology 7,
-PL.153 (4)). The Windows workflow, which from topology 7 holds only the
-Windows jobs, on a Windows wheel of its own (PL.153 (4)), runs on no push
-(PL.140), so once `main` is the release
+with exactly `--ci-jobs` jobs, all successful (43 from CI topology 8,
+PL.158 (1) and PL.160). The Windows workflow, which from topology 7 holds the
+Windows jobs, on a Windows wheel of its own (PL.153 (4)), and from topology 8
+also macOS's native jobs, runs on no push (PL.140), so once `main` is the release
 commit and its natural CI is green, the operator dispatches it on `main`
 (`gh workflow run windows.yml --ref main`), which triggers CI under the
 release's authorization; `--execute` then needs its one `workflow_dispatch`
-run on that commit, attempt 1, with all 7 jobs successful, and every other
+run on that commit, attempt 1, with all 15 jobs successful, and every other
 Windows run on that commit, such as a daily run while it was `main`'s head,
 completed and green on attempt 1. From L4 the release wheels' workflow,
 `rust-release.yml`, runs on no push either (PL.141 (3)): the operator
@@ -177,7 +177,8 @@ package-smoke audits locally only when their owned risk surfaces change, and
 the other [native checks](#native-validation) when their input closure changes.
 Natural CI remains the final independent Python 3.13 and 3.14 coverage owner:
 `.github/workflows/ci.yml` on each push and pull request, and, from CI topology 5
-(PL.140), its Windows jobs, seven from topology 7 (PL.153 (4)), in
+(PL.140), its Windows jobs, seven from topology 7 (PL.153 (4)), and from
+topology 8 macOS's six native jobs with the Linux wheel and A/B they read, in
 `.github/workflows/windows.yml`, which runs each day on `main`'s head and on
 each release commit. From the `0.2.4` switch every Python job of both runs a
 wheel built from the commit.
@@ -427,19 +428,29 @@ whenever a candidate's tree differs in that closure from its base, the
 published `main` it builds on; a base that does not resolve counts as a
 difference, and a candidate that changes nothing in it runs none of them.
 Natural CI runs every native check but the privacy scan, plus every crate's
-tests on four platforms in three shards each (`pietto-exec`, `pietto-execution`
-and the rest), built at `opt-level` 1, with the DuckDB feature's two test
-targets and DuckDB unit tests on Linux in a job of their own, and the parity
-harness and the in-tree comparison on each platform's wheel, with its exec
-cells but on Windows. Its native jobs build on a two-layer cache,
+tests on four platforms in four shards each (`pietto-exec`, `pietto-execution`,
+`pietto-jobs` and the rest but `pietto-native`, which has no test), built at
+`opt-level` 1,
+with the DuckDB feature's two test targets and DuckDB unit tests on Linux in a
+job of their own, and the parity harness and the in-tree comparison on each
+platform's wheel, with its exec cells but on Windows. A shard builds once, and
+`scripts/ci_rust_tests.py` runs its slowest test binaries beside its other
+tests, unit tests and doc tests. Its native jobs build on a two-layer cache,
 `.github/actions/rust-cache` (PL.153 (4)): the third-party crates' build,
 keyed by the job, the runner, the month, the toolchain, `rust/Cargo.lock`,
 `rust/Cargo.toml`, `rust/.cargo/config.toml` and `rust/vendor/`, and Pietto's
 crates' build, keyed by the `rust/` tree on top of it. A key never decides
 freshness: `scripts/ci_rust_cache.py` dates back the `rust/` files that the
 restored layer holding their crate built, and deletes each path crate's build
-whose sources are newer, so that cargo rebuilds them. Only a push saves; a
-pull request only restores, and no release or Gate 2 build reads a cache.
+whose sources are newer, so that cargo rebuilds them; it then dates every
+Pietto build it keeps to one instant, now, so that a third-party layer saved
+again after an eviction does not make cargo rebuild them. Every run but a pull
+request's saves: a push, and `windows.yml`'s daily and dispatched runs, the
+only ones that build macOS; a pull request only restores, and no release or
+Gate 2 build reads a cache. Each saving run looks the third-party layer it hit
+up again when its job ends, so that GitHub's evictions, least recently used
+first, take the Pietto layers the run supersedes before a third-party layer it
+still uses.
 The Linux wheel that natural CI's Linux jobs install, `Qualified 3.13` and
 the Linux comparison among them, is built by the release recipe in the
 release's pinned image, so that its bundled SQLite is the qualified build

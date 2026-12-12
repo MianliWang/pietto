@@ -18,6 +18,15 @@ outside rust/, which is never dated back, so it reruns on every checkout anyway)
 build left was rebuilt from the files it lists or read only files dated back, so the next
 save's manifest is true of it.
 
+cargo also rebuilds a crate whose dependency's build is newer than its own, and a
+third-party layer can be newer than the Pietto layer restored over it: one evicted is saved
+again by the next push, whose Pietto key, hit, is never saved again, so each later run would
+rebuild every Pietto crate until rust/ changed (lane cispeed: four jobs of each push after
+b16e2234c, the Linux wheel's among them). So each file of every Pietto build left is dated
+now, at one instant: the files it lists are older (dated back, or its build was deleted),
+the third-party builds under it are older and of the same key, and a build that cargo makes
+in this run is newer, so what depends on it still rebuilds.
+
 Usage: ci_rust_cache.py DEPS_MANIFEST OWN_MANIFEST  (an empty or missing manifest, a layer
 not restored, dates none of its files back). Runs from the repository root, with the
 runner's Python.
@@ -30,6 +39,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 OLD = 946684800  # 2000-01-01T00:00:00Z
 
@@ -75,10 +85,10 @@ def stale(unit: str) -> bool:
     return not infos
 
 
-def prune() -> int:
-    units = [
+def builds(top: str) -> list[str]:
+    """The build directories of the path crates under rust/<top>/."""
+    return [
         unit
-        for top in ("crates", "vendor")
         for manifest in glob.glob(os.path.join("rust", top, "*", "Cargo.toml"))
         for layout in ("*", os.path.join("*", "*"))
         for unit in glob.glob(
@@ -92,16 +102,32 @@ def prune() -> int:
             )
         )
     ]
-    dropped = [unit for unit in units if stale(unit)]
+
+
+def prune() -> int:
+    dropped = [
+        unit for top in ("crates", "vendor") for unit in builds(top) if stale(unit)
+    ]
     for unit in dropped:
         shutil.rmtree(unit)
     return len(dropped)
+
+
+def date_now() -> int:
+    kept = builds("crates")
+    now = time.time()
+    for unit in kept:
+        for root, _dirs, files in os.walk(unit):
+            for name in files:
+                os.utime(os.path.join(root, name), (now, now))
+    return len(kept)
 
 
 def main(deps: str, own: str) -> None:
     dated, tracked = date_back(deps, own)
     print(f"dated back {dated} of {tracked} tracked rust/ files")
     print(f"deleted {prune()} stale builds of path crates")
+    print(f"dated {date_now()} builds of Pietto's crates now")
 
 
 if __name__ == "__main__":
