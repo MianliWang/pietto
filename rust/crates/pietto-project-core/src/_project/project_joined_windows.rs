@@ -1710,7 +1710,7 @@ pub fn _analyze_site(
             _Computation::AggregateWindowComputation(analysis)
         }
     };
-    // A frame offset is checked as in a single file (PIE-S2104).
+    // A frame offset and a count literal are checked as in a single file (PIE-S2104).
     let refused = _window_literal_range_diagnostics(
         ast,
         expression,
@@ -1718,7 +1718,6 @@ pub fn _analyze_site(
         None,
         &lets,
         &BTreeSet::new(),
-        false,
     );
     if !refused.is_empty() {
         diagnostics.extend(refused);
@@ -1727,7 +1726,7 @@ pub fn _analyze_site(
             resolutions,
             None,
             Some(unsupported(
-                "window frame offset is not a nonnegative Int literal",
+                "window frame offset or count that no target emits",
             )),
             diagnostics,
         );

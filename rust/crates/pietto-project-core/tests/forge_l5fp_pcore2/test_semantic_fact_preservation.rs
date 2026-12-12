@@ -3512,11 +3512,12 @@ fn a_concrete_relation_waiting_on_a_cycle_member_is_built_from_its_own_input() {
     }
 }
 
-/// fzp2-l5: a window structural literal beyond i64 (`ntile`'s buckets, `lag`'s offset,
-/// `nth_value`'s position) keeps its exact Python int through the preserved analysis; a
-/// saturated or dropped value made the distribution payload check panic.
+/// fzp2-l5: a window structural literal (`ntile`'s buckets, `lag`'s offset, `nth_value`'s
+/// position) keeps its exact Python int through the preserved analysis; a saturated or dropped
+/// value beyond i64 made the distribution payload check panic. Such a value is now refused at
+/// each call as in a single file (PIE-S2104), without a panic; i64's largest is preserved.
 #[test]
-fn window_structural_literals_beyond_i64_are_preserved_exactly() {
+fn window_structural_literals_are_preserved_exactly_or_refused_beyond_i64() {
     use pietto_project_core::_project::module_semantic_fact_preservation::_WindowAnalysis;
     let digits = [
         "9223372036854775807",
@@ -3531,6 +3532,32 @@ fn window_structural_literals_beyond_i64_are_preserved_exactly() {
         );
         let (_, semantic) = project("big-window-literals", &query(&body)).semantic();
         let relation = self::relation(&semantic, "result");
+        if literal != "9223372036854775807" {
+            let refused: Vec<_> = (relation.window_outputs.iter())
+                .map(|output| {
+                    assert!(matches!(
+                        output.analysis,
+                        Some(_WindowAnalysis::WindowExpressionUnsupported(_))
+                    ));
+                    let [item] = &output.diagnostics[..] else {
+                        panic!("one diagnostic for {literal}")
+                    };
+                    (
+                        item.code.clone(),
+                        item.message.as_str().expect("UTF-8").to_owned(),
+                    )
+                })
+                .collect();
+            let refusal = |name| {
+                let message = format!(
+                    "Invalid arguments for function {name}: integer literal must not exceed 9223372036854775807"
+                );
+                ("PIE-S2104".to_owned(), message)
+            };
+            let want = [refusal("ntile"), refusal("lag"), refusal("nth_value")];
+            assert_eq!(refused, want, "{literal}");
+            continue;
+        }
         assert_eq!(
             relation.state.status,
             ProjectRelationRowSchemaStatus::Concrete,

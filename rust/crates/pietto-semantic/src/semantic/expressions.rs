@@ -1954,7 +1954,6 @@ pub fn type_relation_expressions(
                         Some(&input_schema),
                         let_map.unwrap_or(&EMPTY_LETS),
                         &erroneous_lets,
-                        single_file,
                     ));
                     if result.kind == WindowResultAvailabilityKind::Concrete
                         && let Some(value_type) = &result.value_type
@@ -2061,7 +2060,6 @@ pub fn type_relation_expressions(
                         Some(&input_schema),
                         let_map.unwrap_or(&EMPTY_LETS),
                         &erroneous_lets,
-                        single_file,
                     ));
                     if result.kind == WindowResultAvailabilityKind::Concrete
                         && let Some(value_type) = &result.value_type
@@ -2498,7 +2496,8 @@ fn literal_int(ast: &Ast, expression: Expr) -> Option<(Option<i128>, bool)> {
     }
 }
 
-/// py: `semantic/expressions.py:1962`
+/// py: `semantic/expressions.py:1962`, with `counts` always set: a project refuses a count
+/// literal beyond signed 64 bits as a single file does.
 #[must_use]
 pub fn _window_literal_range_diagnostics(
     ast: &Ast,
@@ -2507,7 +2506,6 @@ pub fn _window_literal_range_diagnostics(
     input_schema: Option<&RowSchema>,
     let_expressions: &NameExprs,
     erroneous_lets: &BTreeSet<String>,
-    counts: bool,
 ) -> Diags {
     let empty = RowSchema::default();
     let input_schema = input_schema.unwrap_or(&empty);
@@ -2546,14 +2544,10 @@ pub fn _window_literal_range_diagnostics(
             unit.value().to_ascii_uppercase()
         ));
     }
-    let position = if counts {
-        _WINDOW_COUNT_POSITIONS
-            .iter()
-            .find(|(function, _)| function == name)
-            .map(|&(_, position)| position)
-    } else {
-        None
-    };
+    let position = _WINDOW_COUNT_POSITIONS
+        .iter()
+        .find(|(function, _)| function == name)
+        .map(|&(_, position)| position);
     let call = ast.get(window.call);
     if let Some(position) = position
         && let Some(&count) = call.arguments.get(position)

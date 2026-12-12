@@ -1,7 +1,8 @@
 //! fzp2-l5: `ntile`, `lag`, `lead` and `nth_value` structural literals at and beyond i64 in a
-//! project, `emit-sql --project . --all --format text`. MySQL renders the literal's exact
-//! Python int, as 0.2.3 does (it saturated at i64::MAX before); PostgreSQL refuses each one
-//! outside int4 (BLOCKED, on stderr).
+//! project, `emit-sql --project . --all --format text`. At i64::MAX MySQL renders the literal's
+//! exact Python int, as 0.2.3 does (it saturated before), and PostgreSQL refuses each one outside
+//! int4 (BLOCKED, on stderr). Beyond i64 the project refuses each call before any emission, as a
+//! single file does (PIE-S2104; 0.2.5 rendered it on MySQL).
 
 use std::path::PathBuf;
 
@@ -83,7 +84,18 @@ fn window_structural_literals_render_exactly_or_refuse() {
             let found = run_project_emit_sql_at(&argv, 80, pietto_argparse::Version::ANCHOR)
                 .expect("no UnicodeEncodeError");
             let stdout = std::str::from_utf8(&found.stdout).expect("UTF-8");
-            if family == "mysql" {
+            if case > 0 {
+                // A refused document's text goes to stderr.
+                let stderr = found.stderr.as_str().expect("UTF-8");
+                assert_eq!((found.exit_code, stdout), (1, ""), "{literal}: {stderr}");
+                for name in ["ntile", "lag", "lead", "nth_value"] {
+                    let refusal = format!(
+                        "PIE-S2104 error: Invalid arguments for function {name}: integer literal \
+                         must not exceed 9223372036854775807"
+                    );
+                    assert!(stderr.contains(&refusal), "{refusal} missing: {stderr}");
+                }
+            } else if family == "mysql" {
                 assert_eq!(found.exit_code, 0, "{literal}: {stdout}");
                 for call in [
                     format!("NTILE({literal})"),

@@ -339,3 +339,84 @@ fn test_real_project_lineage_and_private_inspection_retain_authorship() {
         )
     );
 }
+
+/// Native (owner, 2026-12-11): an explicit-module project refuses an `ntile` count, a `lag` or
+/// `lead` offset or an `nth_value` position literal above 9223372036854775807 as a single file
+/// does, with the file's PIE-S2104 at the call after a frame offset's own, in a selected, named,
+/// QUALIFY and joined window; 9223372036854775807 itself passes. These are the file's diagnostics
+/// of the source; 0.2.5's project check passed them.
+#[test]
+fn a_window_count_literal_beyond_signed64_is_refused_as_in_a_single_file() {
+    let source = [
+        "shape Row:",
+        "    id: Int",
+        "    n: Int | None",
+        "source rows: Row = postgres.table(\"rows\")",
+        "query q:",
+        "    from rows",
+        "    let ordered = window(order by id)",
+        "    select:",
+        "        id",
+        "        a = ntile(BIG) window ordered",
+        "        b = lag(n, BIG) window(order by id)",
+        "        c = lead(n, BIG, 0) window(order by id)",
+        "        d = nth_value(n, BIG) window(order by id rows between BIG preceding and current row)",
+        "        e = ntile(9223372036854775807) window(order by id)",
+        "query r:",
+        "    from rows",
+        "    select:",
+        "        id",
+        "    qualify coalesce(lag(n, BIG) window(order by id), 0) > 1",
+        "query pairs:",
+        "    from rows",
+        "    select:",
+        "        id",
+        "        n",
+        "query j:",
+        "    from rows",
+        "    let x = pairs",
+        "    inner join x on rows.id == x.id",
+        "    select:",
+        "        id = rows.id",
+        "        f = ntile(BIG) window(order by rows.id)",
+        "query k:",
+        "    from rows",
+        "    let x = pairs",
+        "    inner join x on rows.id == x.id",
+        "    select:",
+        "        id = rows.id",
+        "    qualify lag(x.n, BIG) window(order by rows.id) == 1",
+        "",
+    ]
+    .join("\n")
+    .replace("BIG", "9223372036854775808");
+    let count = |name: &str, line: i64, column: i64, end_column: i64| {
+        let message = format!(
+            "Invalid arguments for function {name}: integer literal must not exceed 9223372036854775807"
+        );
+        (message, at((line, column, line, end_column)))
+    };
+    let frame = "Invalid window frame for function nth_value: ROWS offsets must be nonnegative integer literals up to 9223372036854775807";
+    let (_, completed) = Project::new("window-counts", &[("main.pietto", &source)]).completed();
+    assert!(!completed.ok);
+    let found: Vec<_> = (completed.diagnostics.iter())
+        .map(|item| {
+            assert_eq!(item.code, "PIE-S2104");
+            let message = item.message.as_str().expect("UTF-8").to_owned();
+            (message, (*item.location).clone())
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            count("ntile", 10, 13, 39),
+            count("lag", 11, 13, 40),
+            count("lead", 12, 13, 44),
+            (frame.to_owned(), at((13, 13, 13, 46))),
+            count("nth_value", 13, 13, 46),
+            count("lag", 19, 22, 49),
+            count("ntile", 31, 13, 39),
+            count("lag", 38, 13, 42),
+        ]
+    );
+}

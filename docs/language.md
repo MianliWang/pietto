@@ -6786,10 +6786,11 @@ effective frame even when source omits one. A `GROUPS` frame requires an
 window, named windows included, and in a QUALIFY window, single-file and
 project checks require each ROWS, GROUPS or RANGE offset to be, once `let`
 names are inlined, a nonnegative `Int` literal up to 9223372036854775807
-(PIE-S2104), since no target emits another offset; single-file checks also
-refuse a literal `ntile` count, `lag`/`lead` offset or `nth_value` position
-above that value (PIE-S2104), and PostgreSQL emission also requires those
-three to fit signed `int32` (PIE-B1000). The
+(PIE-S2104), since no target emits another offset; both also refuse a
+literal `ntile` count, `lag`/`lead` offset or `nth_value` position above that
+value (PIE-S2104), and PostgreSQL emission also requires those three to fit
+signed `int32` (PIE-B1000 in a single file, PIE-B1002
+`postgres_window_structural_argument_out_of_int32_range` in a project). The
 result of `lag`, `lead`, `first_value`, `last_value` and `nth_value` has the
 type of its value,
 or of the `lag`/`lead` default when the value is `None`, an enum's included,

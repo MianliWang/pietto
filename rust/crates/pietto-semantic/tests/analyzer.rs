@@ -554,3 +554,50 @@ fn an_over_limit_expression_that_reads_no_let_is_not_refused() {
         assert!(got.is_empty(), "project={project}: {got:?}");
     }
 }
+
+/// A window count literal above 9223372036854775807 is refused in a project's namespace as in a
+/// single file (owner, 2026-12-11; 0.2.5 refused it only in a single file): the same PIE-S2104
+/// at the call, after a frame offset's own.
+#[test]
+fn a_window_count_literal_beyond_signed64_is_refused_in_a_project_as_in_a_single_file() {
+    let source = "shape Row:\n    id: Int\n    n: Int | None\nsource rows: Row = postgres.table(\"rows\")\n\
+         query q:\n    from rows\n    select:\n        id\n        \
+         a = ntile(9223372036854775808) window(order by id)\n        \
+         b = nth_value(n, 9223372036854775808) window(order by id rows between \
+         9223372036854775808 preceding and current row)\n";
+    let found = |project: bool| {
+        let file = pyvalue::PyStr::from("witness.pietto");
+        let parsed = pietto_syntax::parser_api::parse_source(
+            source,
+            Some(pietto_diag::errors::StrOrPath::Str(&file)),
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut ast = parsed.nodes;
+        let script: Id<Script> = parsed.ast.expect("a script");
+        let result = if project {
+            z::analyze_project_namespace(&mut ast, script)
+        } else {
+            z::analyze(&mut ast, script, None)
+        };
+        (result.diagnostics.iter())
+            .map(|d| {
+                let message = d.message.as_str().expect("UTF-8").to_owned();
+                (d.code.clone(), message, d.location.line, d.location.column)
+            })
+            .collect::<Vec<_>>()
+    };
+    let count = |name: &str, line| {
+        let message = format!(
+            "Invalid arguments for function {name}: integer literal must not exceed 9223372036854775807"
+        );
+        ("PIE-S2104".to_owned(), message, line, 13)
+    };
+    let frame = "Invalid window frame for function nth_value: ROWS offsets must be nonnegative integer literals up to 9223372036854775807";
+    let want = [
+        count("ntile", 9),
+        ("PIE-S2104".to_owned(), frame.to_owned(), 10, 13),
+        count("nth_value", 10),
+    ];
+    assert_eq!(found(false), want);
+    assert_eq!(found(true), want);
+}

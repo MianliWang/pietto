@@ -7751,7 +7751,7 @@ pub fn _window_output_facts(
         } else if quiet {
             analysis = _quiet_let_reading_window(&analysis, &mut diagnostics);
         } else if let Some(supported) = supported_window_analysis(&analysis) {
-            // A frame offset is checked as in a single file (PIE-S2104).
+            // A frame offset and a count literal are checked as in a single file (PIE-S2104).
             use pietto_semantic::py::WindowExpressionAnalysisOrAggregateWindowAnalysisEtcddcd29 as Checked;
             let checked = match &analysis {
                 _WindowAnalysis::WindowExpressionAnalysis(analysis) => {
@@ -7772,7 +7772,6 @@ pub fn _window_output_facts(
                 Some(&semantic_input),
                 let_expressions.as_ref().unwrap_or(&no_lets),
                 &BTreeSet::new(),
-                false,
             );
             if !refused.is_empty() {
                 diagnostics.extend(refused);
@@ -7780,7 +7779,7 @@ pub fn _window_output_facts(
                     ast,
                     Arc::clone(&supported.semantic_fact().occurrence),
                     expression,
-                    "window frame offset is not a nonnegative Int literal",
+                    "window frame offset or count that no target emits",
                 );
             }
         }

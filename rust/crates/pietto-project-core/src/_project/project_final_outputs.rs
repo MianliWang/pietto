@@ -8182,7 +8182,7 @@ pub fn _hidden_no_join_window(
             Analysis::WindowComputationUnsupported(_) => None,
         };
         if let Some(wide) = wide {
-            // A frame offset is checked as in a single file (PIE-S2104).
+            // A frame offset and a count literal are checked as in a single file (PIE-S2104).
             let refused = pietto_semantic::semantic::expressions::_window_literal_range_diagnostics(
                 ast,
                 expression,
@@ -8190,11 +8190,10 @@ pub fn _hidden_no_join_window(
                 Some(&scope.row_schema),
                 &let_scope.binding_expressions,
                 &std::collections::BTreeSet::new(),
-                false,
             );
             if !refused.is_empty() {
                 diagnostics.extend(refused);
-                analysis = unsupported("window frame offset is not a nonnegative Int literal");
+                analysis = unsupported("window frame offset or count that no target emits");
             }
         }
     }

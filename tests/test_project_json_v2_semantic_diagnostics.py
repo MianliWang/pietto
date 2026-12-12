@@ -440,7 +440,6 @@ _LEGACY_FLAT_SINGLE_FILE_SQL_LIMITS = (
     + "    select:\n        id\n        lo\n        big = a18\n"
     "query windows:\n    from src\n    select:\n        id\n"
     "        p = lag(s) window(order by id)\n"
-    "        b = lag(n, 9223372036854775808) window(order by id)\n"
     "query ordered:\n    from src\n    select:\n        id\n    order by:\n        -1\n"
     "query plain:\n    from src\n    select:\n        a = id + t\n"
 )
@@ -487,6 +486,17 @@ _LEGACY_FLAT_FRAME_OFFSETS = _FLAT_HEAD + (
     "query ranked:\n    from src\n    select:\n        id\n"
     "    qualify first_value(n) window(order by id rows between 0 preceding "
     'and "x" following) > 1\n'
+)
+_LEGACY_FLAT_WINDOW_COUNTS = _FLAT_HEAD + (
+    "query q:\n    from src\n    let ordered = window(order by id)\n"
+    "    select:\n        id\n"
+    "        a = ntile(9223372036854775808) window ordered\n"
+    "        b = lag(n, 9223372036854775808) window(order by id)\n"
+    "        c = lead(n, 9223372036854775808, 0) window(order by id)\n"
+    "        d = nth_value(n, 9223372036854775808) window(order by id)\n"
+    "        e = ntile(9223372036854775807) window(order by id)\n"
+    "query ranked:\n    from src\n    select:\n        id\n"
+    "    qualify ntile(9223372036854775808) window(order by id) > 1\n"
 )
 _LEGACY_FLAT_LET_EXTREMA = _FLAT_HEAD + (
     "query extrema:\n    from src\n    let w = n\n    let e = id + t\n"
@@ -541,7 +551,7 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
         ),
         (
             _LEGACY_FLAT_SINGLE_FILE_SQL_LIMITS,
-            [("PIE-S2105", ("main.pietto", 52, 13, 52, 19), _PLUS_TEXT)],
+            [("PIE-S2105", ("main.pietto", 51, 13, 51, 19), _PLUS_TEXT)],
         ),
         (
             _LEGACY_FLAT_GROUPED_LET,
@@ -616,6 +626,24 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
             ],
         ),
         (
+            _LEGACY_FLAT_WINDOW_COUNTS,
+            [
+                (
+                    "PIE-S2104",
+                    ("main.pietto", line, 13, line, end),
+                    f"Invalid arguments for function {name}: integer literal "
+                    "must not exceed 9223372036854775807",
+                )
+                for line, end, name in (
+                    (11, 39, "ntile"),
+                    (12, 40, "lag"),
+                    (13, 44, "lead"),
+                    (14, 46, "nth_value"),
+                    (20, 39, "ntile"),
+                )
+            ],
+        ),
+        (
             _FLOAT_ROUND_DIGITS,
             [
                 (
@@ -639,6 +667,7 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
         "let_extrema_read",
         "let_extrema_temporal",
         "frame_offsets",
+        "window_counts",
         "float_round_digits",
     ),
 )
@@ -653,16 +682,17 @@ def test_a_legacy_flat_check_refuses_what_an_explicit_module_check_refuses(
     in the current syntax: windows over JOIN binding fields, a computed `let:`
     group key and its maximum, and windows over relations that read them
     pass, and so do the forms that only single-file SQL refuses (a selected
-    `let:` name, the let inline limit, window count literal ranges,
+    `let:` name, the let inline limit,
     a constant ORDER BY key, a window over an alias of an enum, and connector
     table names that are not one string `<table>` or `<schema>.<table>`),
     except an ORDER BY key written as a constant in a relation without JOIN
     inputs, which an explicit-module check refuses (PIE-S2380); a connector
     argument of another type or count, a let/output conflict, a
     window value of no concrete type, a default of another type, a `round`
-    of a `Float` with digits and a frame
-    offset that is not a nonnegative Int literal up to signed64, of a selected
-    or a QUALIFY window, are refused in both modes. A `min` or `max` of a
+    of a `Float` with digits, and a frame
+    offset that is not a nonnegative Int literal up to signed64 or a count
+    literal above it, of a selected, named or QUALIFY window, are refused in
+    both modes. A `min` or `max` of a
     `let:` name of an `Int`, `Float`, `Decimal`, `Date` or `Timestamp` value
     without GROUP BY, which a single file takes too (PL.48 (3)), passes both,
     and a relation that reads it, and a window over its output, are typed in
@@ -688,7 +718,7 @@ _EXPLICIT_MODULE_REFUSALS = {
     _LEGACY_FLAT_SINGLE_FILE_SQL_LIMITS: [
         (
             "PIE-S2380",
-            ("main.pietto", 48, 9, 48, 11),
+            ("main.pietto", 47, 9, 47, 11),
             "Constant ORDER BY key: a target reads a bare constant key as a "
             "column position or rejects it",
         )
