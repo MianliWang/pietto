@@ -92,6 +92,15 @@ text format, and opens no database or network connection. The 64 MiB batch
 limit bounds the returned bytes, not peak memory. This interface makes no
 thread-safety claim.
 
+As currently built, and not as a promise of this interface, each call
+prepares the whole project before it emits: it reads, parses and checks
+every selected module and builds the inputs of its plans, whichever owner
+it then emits. So N `compile_sql` calls prepare the project N times, and one
+`compile_all_sql` call prepares it once for every owner that its selectors
+match. The selectors are an exact AND filter; narrowing them shortens the
+emission, not the preparation. Both the preparation and the emission of
+each owner take longer as the project grows.
+
 ## Related Entries
 
 - `pietto.execution.compile_query` compiles one query into a `CompiledQuery`

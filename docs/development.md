@@ -69,6 +69,10 @@ changes the same notes edits the fragment. The release commit runs
 puts `## T — X` above the previous release in `docs/release-notes.md`, follows
 it with the fragments ordered by phase, slice and topic, and deletes them; it
 then writes the section's status, highlights, upgrading and known limitations.
+It also adds the release's breaking changes and upgrading steps to
+[`docs/upgrading.md`](upgrading.md), each with the release that made it, and
+reviews the page's mentions of the old version, which
+`scripts/release_prep.py bump` lists with the others.
 The notes of `0.1.2` to `0.2.2`, published before the Phase82 freeze, are
 archived verbatim, with every heading and anchor, in
 [`docs/release-notes-archive.md`](release-notes-archive.md), which no release

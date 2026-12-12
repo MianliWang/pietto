@@ -591,7 +591,8 @@ source-ordered local catalog. Imports, aliases, exports, and re-exports retain
 exact declaration kind, owner, target, occurrence, and source order.
 
 Module source uses Python-style lists with an explicit kind on every item.
-For example, a module may import and re-export all six admitted kinds:
+For example, a module may import and re-export all eight admitted kinds,
+`def` and `relationship` among them since `0.1.10`:
 
 ```pietto
 from "models.pietto" import (
@@ -601,6 +602,8 @@ from "models.pietto" import (
     source users,
     table active_users,
     query report as ImportedReport,
+    def is_active,
+    relationship SameUser,
 )
 export (
     type UserId,
@@ -609,6 +612,8 @@ export (
     source users,
     table active_users,
     query ImportedReport,
+    def is_active,
+    relationship SameUser,
 )
 ```
 
@@ -649,6 +654,13 @@ only after completion, such as a query with a JOIN read by `any(...)`, is not
 yet taken (`Unavailable row argument for relationship R parameter p`), while
 the same condition written out is. It does not
 create a public link object, infer a FROM input or grant a foreign-key promise.
+
+Put the declarations that several modules share, their shapes, sources,
+`def`s and relationships among them, in a module that those modules import,
+and import each under the kind it is exported as. Never put them in a hub
+module that imports those modules: a module cannot import from a module that
+imports it (PIE-S2703), and a copy declared in each module is a declaration
+of its own, with an identity of its own.
 
 The module graph preserves complete import evidence separately from canonical
 edges. Cycles, missing targets, collisions, blocked resolution, diamonds, and
@@ -913,6 +925,18 @@ prints for the same arguments, and `emission.status` is its `status`.
 selectors. Only a wrong Python argument type raises `TypeError`; rejected
 values, absent selectors, BLOCKED and the batch limit are returned documents.
 
+Each call prepares the whole project before it emits: it reads and checks
+every selected module, whichever owner it then emits. So several
+`compile_sql(...)` calls prepare the project once each, while one
+`compile_all_sql(...)` call prepares it once for every owner that its
+selectors match and returns each owner's single-owner document as an item.
+The selectors are an exact AND filter: `module` alone takes every table and
+query of that module, `module` with `kind="query"` its queries, and `name`
+alone the owners of that name in every module; narrowing them shortens the
+emission, not the preparation, and no selector names an arbitrary set of
+owners. This is how the current release works, not a promise
+([Resources And Scope](spec/python-compile-api-v1.md#resources-and-scope)).
+
 ### Emission contract values
 
 The contract `target` is `{"family": "postgres", "release": "18.6"}`,
@@ -1023,6 +1047,65 @@ The README example on MySQL declares
   ]
 }
 ```
+
+#### Writing a contract for an existing database
+
+Pietto writes no contract, and the compiler never connects to a database,
+so a contract for an existing database is written by hand. Its members come
+from three places:
+
+- **The project and the target.** Each entry's `selector` and `scan`, the
+  fields' `ordinal`s and `name`s in shape order, each `nullable`, which
+  follows the field, each `domain` kind, a `Decimal(p, s)` field's
+  `precision` and `scale`, and a `Text` domain's `encoding`, `collation`
+  and `padding`, which are the target's values in the table above. The
+  premise values are those of the premise table.
+- **The database's DDL.** The `relation`'s namespace and name and each
+  field's `column`; on PostgreSQL and MySQL the contract is the only
+  authority for these names, so a source may read a table other than the
+  one its connector string names, while a SQLite or DuckDB relation repeats
+  its connector's name. Also an `Int` column's width, which picks its
+  `storage` and bounds its `int_range`, and a MySQL `my_varchar`'s
+  `length`.
+- **Your promises, which no DDL states.** Every premise is a fact about the
+  database that the compiler cannot see: `row_domain_matches` promises
+  that every stored row fits its fields as declared, with no NULL behind a
+  non-null field, only finite `Float` values and no `Int` outside its
+  `int_range`, and `client_encoding`, `operator_environment`,
+  `identifier_case` and `parameter_protocol` promise the session that runs
+  the SQL. An `int_range` or `max_characters` narrower than the column
+  allows is a promise too; on SQLite a narrowed `int_range` is the evidence
+  that admits `sum` and arithmetic
+  ([SQLite project mode](spec/sqlite-project-v1.md#emission-contract-values)).
+
+Each target makes the `Text` `collation` hold in its own way. SQLite
+project SQL writes `COLLATE BINARY` at each `Text` comparison, key and
+`count_distinct` argument, so a column's declared collation does not matter
+there, and DuckDB SQL writes no `COLLATE` and compares bytes under the
+default collation that the `duckdb_arrow` route's session reads back.
+PostgreSQL and MySQL SQL write `COLLATE "C"` or `COLLATE utf8mb4_0900_bin`
+only after a `Text` value that the SQL itself writes, such as a literal or a
+parameter, so a comparison with one follows the contract; a comparison of
+two columns, a JOIN's `on` included, an `order by`, `group by` or window key
+and a `count_distinct` argument follow the columns' declared collation.
+Declare each `Text` column `COLLATE "C"` on PostgreSQL, as the
+[execution example](execution.md#example) does, and
+`COLLATE utf8mb4_0900_bin` on MySQL. `postgres_rows` and `postgres_adbc`
+refuse a column of a source relation whose collation is not pg_catalog's
+`default`, `C` or `POSIX` with `PIE-R2007`, and R2's guarded and refined
+execution one whose collation is not `C`; a `default` column orders by the
+database's default collation. `mysql_rows` checks no table column's
+collation, only the `collation_connection` that a view keeps
+([MySQL rows](execution.md#mysql-rows)), so under MySQL 8.4's default
+`utf8mb4_0900_ai_ci` `'a'` and `'A'` are one group.
+
+The emitter names what a contract lacks. A source that the statement reads
+and the contract does not describe is BLOCKED with `PIE-B1001`
+`source_mapping_missing`, an entry that leaves out a shape field with
+`complete_ordered_source_schema_required`, whose related locations are the
+fields left out, and a missing premise with a suggestion that gives the
+JSON to add, such as
+`add {"key":"row_domain_matches","scope":"source","value":true} to the source's "premises"`.
 
 ### Emission rules
 
@@ -1533,6 +1616,36 @@ also offers an automatic source archive of the v0.2.5 repository tag,
 `SHA256SUMS`. Earlier releases keep their own
 files and `SHA256SUMS` on their GitHub pre-releases.
 
+Offline or behind a restricted network, the core package installs from its
+one wheel, since it needs no other distribution: check the wheel as above
+and install it with, for example,
+`pip install --no-index pietto-0.2.5-cp313-abi3-manylinux_2_28_x86_64.whl`.
+The four wheels are 36 MB to 44 MB. An extra also needs its pinned
+packages: download them with the wheel on a machine that reaches PyPI, for
+the target's platform and interpreter, and install from that directory on
+the target:
+
+```bash
+pip download "pietto[arrow]==0.2.5" --only-binary=:all: --python-version 3.13 \
+    --implementation cp --platform manylinux_2_28_x86_64 \
+    --platform manylinux_2_17_x86_64 -d wheelhouse
+pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.5"
+```
+
+The `--platform` options name the target's platform tags: on Linux x86-64
+the two above, whose second some of the extras' packages need, and the same
+two with `aarch64` on Linux aarch64; on Windows `win_amd64`; on macOS the
+target's own version, such as `macosx_14_0_arm64`, since the pinned
+PyArrow's macOS wheel needs macOS 12.0 or later. Keep the version pinned,
+so that a target without a `0.2.5` wheel fails instead of getting `0.2.3`.
+There is no sdist, so pip never builds Pietto from source; a build from a
+checkout of the release tag
+([install from a checkout](../README.md#install-from-a-checkout)) is not a
+supported install path, and offline it needs the Rust crates fetched in
+advance.
+
+[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.5`, each
+item with the release that made it.
 Version `0.2.5` rejects bundles and saved jobs produced by `0.2.4` or earlier
 by code identity; Pietto neither migrates nor rewrites those bytes, so retained
 state needs its matching old environment (see

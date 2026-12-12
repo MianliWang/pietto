@@ -34,6 +34,9 @@ contracts are frozen, a release may carry breaking changes: it lists them at
 the top of its
 [release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md),
 and compiled bundles and saved jobs are not migrated between versions.
+[Upgrading](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md)
+lists the changes since `0.2.2` in one place, each with the release that
+made it.
 `0.2.4` dropped CPython 3.12 and removed the names that only the Python
 implementation gave a meaning, `parse_source(...).ast`, `pietto.semantic`,
 `pietto.ir`, `pietto.sql.emit_postgres_sql`, `pietto.generated` and
@@ -56,9 +59,10 @@ states.
 
 Pietto needs CPython 3.13 or later on Linux x86-64 or aarch64 with glibc
 2.28 or later, macOS arm64 11.0 or later or Windows x86-64, the platforms
-with a wheel. Elsewhere, on Python 3.12, musl Linux, macOS x86-64 or Windows
-arm64 among them, an installer silently picks `0.2.3`, the last release with
-a pure wheel. Pin the version you want, as in `pip install "pietto==0.2.5"`,
+with a wheel. Elsewhere an installer on Python 3.12 or later silently picks
+`0.2.3`, the last release with a pure wheel, as it does on Python 3.12, musl
+Linux, macOS x86-64 or Windows arm64; on Python 3.11 or older it installs
+nothing. Pin the version you want, as in `pip install "pietto==0.2.5"`,
 so that such an install fails instead; on Python 3.12 pip then reports no
 matching distribution without naming the cause, where uv names the Python
 requirement. Install it from
@@ -482,6 +486,7 @@ still ahead.
 - [Python interoperability](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)
 - [Editor support](https://github.com/MianliWang/pietto/blob/main/docs/editor-lsp.md)
 - [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
+- [Upgrading](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md)
 - [Roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md)
 - [Development](https://github.com/MianliWang/pietto/blob/main/docs/development.md)
 
