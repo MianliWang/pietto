@@ -765,7 +765,9 @@ These separately numbered owners are `TENTATIVE / OWNER ONLY` and authorize no
 implementation. Of 98–106 (owner, 2026-11-07), only 98 and 99 are open as
 limited directions, for check and compile only and with no database
 credentials; 95 (writes), 97 (streams) and 106 (a web UI) stay out unless
-`AGENTS.md` changes.
+`AGENTS.md` changes. 105 is also open, as a direction planned on paper: the
+dbt and then Cube to Pietto migration tool, after the export line, with its
+own Gate 1 and no implementation before it (PL.161 (2)).
 
 | Tentative phase | Owner |
 | ---: | --- |
