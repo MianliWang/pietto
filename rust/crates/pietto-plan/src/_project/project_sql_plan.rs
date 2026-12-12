@@ -239,7 +239,7 @@ pub fn _require_roots(
     }
     // These checks inspect retained graph products; they do not resolve semantics.
     root.__post_init__()?;
-    bundle.__post_init__()?;
+    check_analysis_bundle(bundle)?;
     if !root.owners.iter().any(|o| Arc::ptr_eq(o, selected)) {
         return Err(Raised::value_error(
             "ProjectSQLPlan selected owner is foreign or absent.",
@@ -255,6 +255,27 @@ pub fn _require_roots(
     }
     _one(&root.find_owner(selected), "selected entry")
 }
+
+/// The analysis bundle's complete check (`bundle.__post_init__()`, which re-derives the whole
+/// project's combined topology and reachability), run at most once for this exact bundle inside one
+/// verification scope (PL.50 Q6 A): `_require_roots` runs it for every plan, inspection and
+/// emission step, and an emission batch runs it once for all its owners.
+///
+/// # Errors
+/// The check's `ValueError`.
+pub fn check_analysis_bundle(
+    bundle: &std::sync::Arc<pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockAnalysisBundle>,
+) -> Result<(), Raised> {
+    use pietto_project_base::_project::project_verification_scope::{Subject, once};
+    let subject: Subject = bundle.clone();
+    once(ANALYSIS_BUNDLE_CHECK, &[subject], || {
+        Ok(bundle.__post_init__()?)
+    })
+}
+
+/// The memoized check of [`check_analysis_bundle`].
+pub const ANALYSIS_BUNDLE_CHECK: &str =
+    "project_query_block_ir_verification.ProjectIRQueryBlockAnalysisBundle.__post_init__";
 
 /// py: `_project/project_sql_plan.py:265`
 pub fn _closure(

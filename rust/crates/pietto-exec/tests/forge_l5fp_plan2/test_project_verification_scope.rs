@@ -940,7 +940,7 @@ fn test_memo_hits_never_hide_a_failure() {
 
 /// `DECORATED`'s `entry` rows outside `OWNER_ONLY` (`result_schema`, `verify_native`): module and
 /// function.
-const ENTRIES: [(&str, &str); 29] = [
+const ENTRIES: [(&str, &str); 30] = [
     ("project_compiled_lowering", "emit_compiled"),
     ("project_execution", "compiled_output"),
     ("project_execution", "prepare_compiled_execution"),
@@ -968,6 +968,7 @@ const ENTRIES: [(&str, &str); 29] = [
     ("project_result_output", "prepare_output"),
     ("project_result_output", "verify_output"),
     ("project_sql_emission_cli", "_emit_batch_owner"),
+    ("project_sql_emission_cli", "_run_project_emit_sql_batch"),
     ("project_sql_emission_cli", "_run_project_emit_sql_single"),
     (
         "project_sql_emission_inspection",
@@ -975,8 +976,8 @@ const ENTRIES: [(&str, &str); 29] = [
     ),
 ];
 
-/// `MEMOIZED`: the eight memoized checks.
-const MEMOIZED: [&str; 8] = [
+/// `MEMOIZED`: the eight memoized checks, and the analysis bundle's (X1).
+const MEMOIZED: [&str; 9] = [
     "model._verify_compiled_input",
     "project_query_block_ir_verification._verify_compiled_query_block_ir",
     "project_sql_plan_verification._verify_compiled_sql_plan",
@@ -985,6 +986,7 @@ const MEMOIZED: [&str; 8] = [
     "project_guard_preparation._verify_scope",
     "project_guard_preparation._verify_preparation",
     "project_sql_plan_verification._verify_project_sql_plan",
+    pietto_plan::_project::project_sql_plan::ANALYSIS_BUNDLE_CHECK,
 ];
 
 /// An `entry` closure's type name without generic arguments and closure segments:
@@ -1012,7 +1014,7 @@ fn enclosing(closure: &str) -> (String, String) {
 /// runs, as the route's public call or nested in it (`audit.entries`: each `entry` call's
 /// closure type names its enclosing function). Every `once` call names a memoized check. Type-
 /// enforced: that no mark holds a job-layer object and that each memoized check refuses a foreign
-/// `object()` (`once` is reached only through the eight typed call sites; a failed check records
+/// `object()` (`once` is reached only through the nine typed call sites; a failed check records
 /// no mark: the scope module's `failed_check_records_no_mark`).
 #[test]
 fn test_every_scope_entry_is_reached_by_a_route() {

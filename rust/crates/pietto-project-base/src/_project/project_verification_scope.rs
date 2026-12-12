@@ -6,7 +6,8 @@
 //! only after the complete check returned normally; the scope keeps those arguments alive until it
 //! ends, so no identity is reused inside it. Marks are never results, never keyed by content,
 //! equality or pin, never persisted, and never shared across calls or threads. An execution
-//! owner's attempt (`boundary`) always starts a fresh scope.
+//! owner's attempt (`boundary`) always starts a fresh scope. A batch item (`item`) starts from a
+//! copy of its batch's marks and drops the marks it adds, so no item's subjects outlive it.
 //!
 //! Python's `_plain` (refusing generator and coroutine functions) has no Rust counterpart: a Rust
 //! closure runs to completion inside the scope.
@@ -64,6 +65,19 @@ pub fn entry<R>(function: impl FnOnce() -> R) -> R {
 /// the caller's is restored.
 pub fn boundary<R>(function: impl FnOnce() -> R) -> R {
     let _restore = replace_scope(Some(Marks::new()));
+    function()
+}
+
+/// A batch item: a scope that starts with a copy of the caller's marks, so the item relies on the
+/// checks its batch already passed, and whose own marks end with it; the caller's scope is
+/// restored. Without a caller's scope it is a fresh one.
+pub fn item<R>(function: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "forge-counters")]
+    audit::record(|a| a.entries.push(std::any::type_name_of_val(&function)));
+    let seeded = SCOPE
+        .with(|scope| scope.borrow().clone())
+        .unwrap_or_default();
+    let _restore = replace_scope(Some(seeded));
     function()
 }
 
@@ -188,6 +202,33 @@ mod tests {
         assert_eq!(runs.get(), 3);
         once("c", std::slice::from_ref(&subject), check).unwrap();
         once("c", std::slice::from_ref(&subject), check).unwrap();
+        assert_eq!(runs.get(), 5);
+        assert!(!in_scope());
+    }
+
+    #[test]
+    fn an_item_keeps_its_batchs_marks_and_drops_its_own() {
+        let runs = Cell::new(0);
+        let subject: Subject = Arc::new(1u8);
+        let check = || {
+            runs.set(runs.get() + 1);
+            Ok::<(), ()>(())
+        };
+        entry(|| {
+            once("batch", std::slice::from_ref(&subject), check).unwrap();
+            for _ in 0..2 {
+                item(|| {
+                    once("batch", std::slice::from_ref(&subject), check).unwrap();
+                    once("item", std::slice::from_ref(&subject), check).unwrap();
+                    once("item", std::slice::from_ref(&subject), check).unwrap();
+                });
+            }
+            assert_eq!(runs.get(), 3);
+            once("batch", std::slice::from_ref(&subject), check).unwrap();
+            once("item", std::slice::from_ref(&subject), check).unwrap();
+        });
+        assert_eq!(runs.get(), 4);
+        item(|| once("batch", std::slice::from_ref(&subject), check).unwrap());
         assert_eq!(runs.get(), 5);
         assert!(!in_scope());
     }

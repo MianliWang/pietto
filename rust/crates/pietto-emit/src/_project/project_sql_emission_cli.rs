@@ -33,7 +33,7 @@ use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
 use pietto_project::_project::check::{_parse_only_admitted, ProjectAdmission};
-use pietto_project_base::_project::project_verification_scope::entry;
+use pietto_project_base::_project::project_verification_scope::{entry, item};
 use pietto_project_core::_project::model::build_empty_project_semantic_result_at;
 use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
@@ -1411,14 +1411,15 @@ pub fn _batch_rejected(
 }
 
 /// py: `_project/project_sql_emission_cli.py:882`: one batch owner's status and document
-/// inside its own verification scope, so no owner's plan outlives its item.
+/// inside its own verification scope, so no owner's plan outlives its item; the scope starts from
+/// the batch's marks, so the batch checks its analysis bundle once for all its owners.
 pub fn _emit_batch_owner(
     context: &_EmissionContext,
     owner: &Arc<ProjectDeclarationOccurrence>,
     dialect: &str,
     policy: ProjectSQLLiteralPolicy,
 ) -> (String, Vec<u8>) {
-    entry(|| {
+    item(|| {
         let outcome = _emit_owner_at(
             EMIT_OWNER_FRAMES - 1,
             context,
@@ -1510,28 +1511,34 @@ pub fn _run_project_emit_sql_batch(
     let mut statuses = std::collections::BTreeSet::new();
     let mut item_bytes = 0;
     let string = |text: &str| Value::Str(PyStr::from(text));
-    for (index, owner) in owners.into_iter().enumerate() {
-        let module = Value::Str(module_path(&context.modules, owner).clone());
-        let (owner_status, document) = _emit_batch_owner(&context, owner, dialect, policy);
-        statuses.insert(owner_status);
-        let item = _BatchItem {
-            document,
-            owner: canonical(&object(vec![
-                ("kind", string(owner.identity.declaration_kind.value())),
-                ("module", module),
-                ("name", string(owner_name(&context.ast, owner))),
-            ]))
-            .map_err(_BatchStop::Unencodable)?,
-            path: canonical_bytes(&string(&format!("artifacts/{index:06}.json"))),
-        };
-        item_bytes += item.parts().iter().map(|part| part.len()).sum::<usize>()
-            + usize::from(!items.is_empty());
-        let status = _batch_status(&statuses);
-        if _batch_document(&status, &[], None)?.len() + item_bytes > max_batch_bytes() {
-            return Err(_BatchStop::Limit);
+    // One verification scope for the batch: each owner's item starts from its marks.
+    entry(|| -> Result<(), _BatchStop> {
+        // A failed check records no mark: each owner then fails it again as before.
+        let _ = pietto_plan::_project::project_sql_plan::check_analysis_bundle(&context.bundle);
+        for (index, owner) in owners.into_iter().enumerate() {
+            let module = Value::Str(module_path(&context.modules, owner).clone());
+            let (owner_status, document) = _emit_batch_owner(&context, owner, dialect, policy);
+            statuses.insert(owner_status);
+            let item = _BatchItem {
+                document,
+                owner: canonical(&object(vec![
+                    ("kind", string(owner.identity.declaration_kind.value())),
+                    ("module", module),
+                    ("name", string(owner_name(&context.ast, owner))),
+                ]))
+                .map_err(_BatchStop::Unencodable)?,
+                path: canonical_bytes(&string(&format!("artifacts/{index:06}.json"))),
+            };
+            item_bytes += item.parts().iter().map(|part| part.len()).sum::<usize>()
+                + usize::from(!items.is_empty());
+            let status = _batch_status(&statuses);
+            if _batch_document(&status, &[], None)?.len() + item_bytes > max_batch_bytes() {
+                return Err(_BatchStop::Limit);
+            }
+            items.push(item);
         }
-        items.push(item);
-    }
+        Ok(())
+    })?;
     let status = _batch_status(&statuses);
     let data = _batch_document(&status, &items, None)?;
     let mut written = false;

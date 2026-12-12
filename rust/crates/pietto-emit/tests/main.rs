@@ -91,6 +91,8 @@ mod verification_mutants;
 mod verification_results;
 #[path = "window_laws_oracle.rs"]
 mod window_laws_oracle;
+#[path = "work_growth.rs"]
+mod work_growth;
 
 /// Every `tests/*.rs` file is a module here or a `[[test]]` target of its own, so a file added
 /// later cannot silently stop running.

@@ -37,7 +37,7 @@ sha2 = { version = "=0.11.1", default-features = false }
 pietto-plan = { path = "../pietto-plan", features = ["forge-counters"] }
 pietto-emit = { path = ".", features = ["forge-hooks"] }
 pietto-cli-text = { path = "../pietto-cli-text", features = ["forge-hooks"] }
-pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks", "forge-counters"] }
 pietto-syntax = { path = "../pietto-syntax" }
 
 [[test]]
