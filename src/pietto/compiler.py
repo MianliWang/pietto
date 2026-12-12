@@ -71,8 +71,8 @@ def compile_all_sql(
     name: str | None = None,
     literal_policy: str = "preserve",
 ) -> SqlEmission:
-    """Compile every public table and query that the given exact selectors
-    match, as ``emit-sql --project ... --all`` does."""
+    """Compile every module-level table and query, exported or not, that the
+    given exact selectors match, as ``emit-sql --project ... --all`` does."""
     selectors = {"module": module, "kind": kind, "name": name}
     return _emit(
         project,

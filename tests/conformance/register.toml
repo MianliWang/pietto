@@ -1898,6 +1898,20 @@ release = "next"
 reason = "PIE-S2103's hint for a call of a def or relationship that the module of the call cannot import: 0.1.9's text, X is a relationship of a.pietto, which a module cannot import: declare it in this module, which steered users into a second declaration, gives way to the reason and the remedy (PL.159): a declaring module that imports the module of the call says which imports this module, one whose path no Pietto string spells (the E0-linux cells) whose path no Pietto string spells, each followed by move it to a module that both import, and a name that the module already declares or imports gets the renamed import (a name this module already declares or imports: import it with from \"a.pietto\" import def pos as <name>, then call <name>(...)). Codes, locations, order and exit codes are unchanged; the message and the JSON suggestion change. Each cell's output with the old hint put back equals its anchor."
 
 [[row]]
+id = "RG-EXT-E3"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = [
+    "api.cli::h-056f361cc7af::harvest/065266e5b9be66c6::E0",
+    "api.cli::h-ace3103724a0::harvest/93b2c0e362516ed0::E0",
+    "exec.session::surface::surface/module/pietto.compiler::E0",
+]
+match = { count = 3, ids_sha256 = "8f158dc91825693a3b956b5fd506082e053263a4005225ec9eecf44ae429900c" }
+approved = { by = "lead", record = "PL.150 (2); lead 2026-12-12T11:02Z (external review E3, lane extdiag; 2 cells); revised in the batch audit's round 1 (3 cells, the pietto.compiler surface cell); lead 2026-12-12T13:36Z" }
+release = "next"
+reason = "emit-sql --project --all whose selectors match no owner: the emission_selector error said No public project owner matches the supplied selectors., although a batch emits every module-level owner, exported or not; it now says No project owner matches the supplied selectors. (and, when --module names a module of a dependency package, the single-owner message that names that package). Exit 2, INPUT_REJECTED and the error kind are unchanged. compile_all_sql's docstring, which the pietto.compiler surface cell lists, said Compile every public table and query and now says Compile every module-level table and query, exported or not. A CLI error text and a docstring, not a diagnostic's text, so the difference is recorded under PL.150 (2). Each cell's stdout with the old texts put back equals its anchor."
+
+[[row]]
 id = "RG-L2DEBTS-1"
 category = "R-REPAIR"
 between = "anchor~current"

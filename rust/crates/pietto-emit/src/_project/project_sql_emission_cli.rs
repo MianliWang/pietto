@@ -694,14 +694,8 @@ pub fn _emit_selected(
         )
     };
     if owners.is_empty() {
-        if let Some(package) = _dependency_package(context.package_compilation.as_deref(), module) {
-            return rejected(&pycat!(
-                module,
-                format!(
-                    " is a module of dependency package {}/{}@{}; emit-sql --project emits only the root package's tables and queries.",
-                    package.namespace, package.name, package.version
-                )
-            ));
+        if let Some(message) = _dependency_module(context.package_compilation.as_deref(), module) {
+            return rejected(&message);
         }
         return rejected(&_absent_owner(
             &context.ast,
@@ -1437,8 +1431,9 @@ pub fn _emit_batch_owner(
     })
 }
 
-/// py: `_project/project_sql_emission_cli.py:894`: emit every selector-matching public owner
-/// from one prepared project; `python` is the interpreter `_batch_output.supported()` asks about.
+/// py: `_project/project_sql_emission_cli.py:894`: emit every selector-matching module-level
+/// owner, exported or not, from one prepared project; `python` is the interpreter
+/// `_batch_output.supported()` asks about.
 pub fn _run_project_emit_sql_batch(
     project: &PyStr,
     module: Option<&PyStr>,
@@ -1502,7 +1497,11 @@ pub fn _run_project_emit_sql_batch(
     if owners.is_empty() {
         let error = input_error(
             "emission_selector",
-            "No public project owner matches the supplied selectors.",
+            module
+                .and_then(|module| {
+                    _dependency_module(context.package_compilation.as_deref(), module)
+                })
+                .unwrap_or_else(|| PyStr::from("No project owner matches the supplied selectors.")),
         );
         let outcome = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
         return failed(&outcome, false);
@@ -1558,6 +1557,22 @@ pub fn _run_project_emit_sql_batch(
         }
     }
     Ok(result(code, stdout.into_bytes(), stderr, written))
+}
+
+/// The selector error for `module` when it is a module of a dependency package, whose tables and
+/// queries no emission selects.
+fn _dependency_module(
+    compilation: Option<&ProjectPackageCompilation>,
+    module: &PyStr,
+) -> Option<PyStr> {
+    let package = _dependency_package(compilation, module)?;
+    Some(pycat!(
+        module,
+        format!(
+            " is a module of dependency package {}/{}@{}; emit-sql --project emits only the root package's tables and queries.",
+            package.namespace, package.name, package.version
+        )
+    ))
 }
 
 fn input_error(kind: &str, message: impl Into<PyStr>) -> Arc<InputError> {

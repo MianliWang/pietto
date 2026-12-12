@@ -41,8 +41,8 @@ pub fn compile_sql(
     )
 }
 
-/// py: `compiler.py:61` — compile every public table and query the given exact selectors match,
-/// as `emit-sql --project ... --all` does.
+/// py: `compiler.py:61` — compile every module-level table and query, exported or not, that the
+/// given exact selectors match, as `emit-sql --project ... --all` does.
 ///
 /// # Errors
 /// The `UnicodeEncodeError` Python raises to the caller (a batch owner whose module path is not

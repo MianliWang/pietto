@@ -2506,15 +2506,36 @@ def test_a_package_root_emits_only_its_root_package_tables_and_queries(
     selector = argv(root, "postgres")
     selector[selector.index("main.pietto")] = "deps/model/model.pietto"
     code, out, err = run(selector)
-    assert (code, err) == (2, "") and failure(out)["cli_errors"] == [
-        {
-            "kind": "emission_selector",
-            "message": "deps/model/model.pietto is a module of dependency package"
-            " example/model@1.0.0; emit-sql --project emits only the root"
-            " package's tables and queries.",
-            "path": None,
-        }
-    ]
+    dependency = {
+        "kind": "emission_selector",
+        "message": "deps/model/model.pietto is a module of dependency package"
+        " example/model@1.0.0; emit-sql --project emits only the root"
+        " package's tables and queries.",
+        "path": None,
+    }
+    assert (code, err) == (2, "") and failure(out)["cli_errors"] == [dependency]
+    # `--all` says the same of a dependency's module, and of a selection that
+    # matches nothing that no owner matches, exported or not.
+    for module, error in (
+        ("deps/model/model.pietto", dependency),
+        (
+            "nosuch.pietto",
+            {
+                "kind": "emission_selector",
+                "message": "No project owner matches the supplied selectors.",
+                "path": None,
+            },
+        ),
+    ):
+        code, out, err = run(batch_argv(root, "postgres", module=module))
+        document = batch_document(out)
+        assert (code, err, document["status"], document["items"]) == (
+            2,
+            "",
+            "INPUT_REJECTED",
+            [],
+        )
+        assert document["failure"]["cli_errors"] == [error]
     # An absent module's listing names only the root package's modules.
     selector[selector.index("deps/model/model.pietto")] = "nosuch.pietto"
     code, out, err = run(selector)
