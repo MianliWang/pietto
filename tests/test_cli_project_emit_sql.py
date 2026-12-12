@@ -883,8 +883,8 @@ def test_a_diagnostic_naming_a_path_that_is_not_utf8_shows_it_escaped(
         ("PIE-S2301", "Unknown relation: items", "b.pietto"),
         (
             "PIE-S2103",
-            "Unknown function: twice; twice is a def of m\\udcff/a.pietto, which"
-            " a module cannot import: declare it in this module",
+            "Unknown function: twice; twice is a def of m\\udcff/a.pietto, whose"
+            " path no Pietto string spells: move it to a module that both import",
             "b.pietto",
         ),
     ]

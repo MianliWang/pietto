@@ -7020,9 +7020,13 @@ built-in also in an importer that declares a callable `concat`. An importer
 need not import the parameter shapes to call it. A relationship that is not
 exported stays private to its module; calling it, or an exported one that is
 not imported, from another module is PIE-S2103 with the export and import to
-write; when only a module that imports the calling one declares it, or the
-calling module already declares or imports the name, PIE-S2103 says to
-declare it in the calling module, as before. A relationship import binding
+write; when only a module that imports the calling one declares it,
+PIE-S2103 says to move it to a module that both import, never to declare it
+again; when the calling module imports the name under a kind that the
+declaring module does not export, to write `relationship OrderCustomer` in
+that import, whose PIE-S2705 names the kind; and when it already declares or
+imports the name otherwise, to import it as
+`relationship OrderCustomer as <name>`. A relationship import binding
 that collides with a local declaration (a def or relationship included) or
 another import binding is PIE-S2706 (`; import relationship OrderCustomer as
 <name>`); a module's own def or relationship collides only with a def or

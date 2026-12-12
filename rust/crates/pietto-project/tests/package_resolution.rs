@@ -542,7 +542,8 @@ fn a_callable_hint_spells_an_own_def_and_skips_a_cyclic_declarer_unless_it_is_al
             &cyclic,
         ),
         [large(
-            "large is a def of c.pietto, which a module cannot import: declare it in this module"
+            "large is a def of c.pietto, which imports this module: move it to a module that both \
+             import"
         )]
     );
 }

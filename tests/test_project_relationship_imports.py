@@ -476,16 +476,24 @@ POS_QUERY = (
     .replace("left join buyer on OrderCustomer(orders, buyer)", "cross join buyer")
     .replace("        flag = OrderCustomer(orders, buyer)\n", "")
 )
-CANNOT_IMPORT = (
-    "Unknown function: OrderCustomer; OrderCustomer is a relationship of "
-    "a.pietto, which a module cannot import: declare it in this module"
+RENAMED = (
+    "Unknown function: OrderCustomer; OrderCustomer is a relationship exported "
+    "by a.pietto, a name this module already declares or imports: import it "
+    'with from "a.pietto" import relationship OrderCustomer as <name>, then call '
+    "<name>(...)"
+)
+POS_RENAMED = (
+    "Unknown function: pos; pos is a def exported by a.pietto, a name this "
+    'module already declares or imports: import it with from "a.pietto" import '
+    "def pos as <name>, then call <name>(...)"
 )
 
 
 @pytest.mark.parametrize(
     ("files", "expected"),
     (
-        # The only declaring module imports the module of the call.
+        # The only declaring module imports the module of the call, so an
+        # import back would close a cycle.
         (
             {
                 "a.pietto": MODELS + 'from "b.pietto" import source extra\n',
@@ -494,7 +502,17 @@ CANNOT_IMPORT = (
                 + 'export source extra\nsource extra: Order = postgres.table("x")\n'
                 + _query(where="orders.id > 0"),
             },
-            [("PIE-S2103", "b.pietto", 14, 24, CANNOT_IMPORT)],
+            [
+                (
+                    "PIE-S2103",
+                    "b.pietto",
+                    14,
+                    24,
+                    "Unknown function: OrderCustomer; OrderCustomer is a "
+                    "relationship of a.pietto, which imports this module: move it "
+                    "to a module that both import",
+                )
+            ],
         ),
         # The module of the call declares the name itself.
         (
@@ -504,7 +522,7 @@ CANNOT_IMPORT = (
                 + "shape OrderCustomer:\n    id: Int\n"
                 + _query(where="orders.id > 0"),
             },
-            [("PIE-S2103", "b.pietto", 7, 24, CANNOT_IMPORT)],
+            [("PIE-S2103", "b.pietto", 7, 24, RENAMED)],
         ),
         # ... or imports it.
         (
@@ -516,33 +534,129 @@ CANNOT_IMPORT = (
                 "c.pietto": "export shape OrderCustomer\n"
                 "shape OrderCustomer:\n    id: Int\n",
             },
-            [("PIE-S2103", "b.pietto", 6, 24, CANNOT_IMPORT)],
+            [("PIE-S2103", "b.pietto", 6, 24, RENAMED)],
         ),
         (
             {
                 "a.pietto": MODELS + POS,
                 "b.pietto": SOURCES_IMPORT + "shape pos:\n    id: Int\n" + POS_QUERY,
             },
+            [("PIE-S2103", "b.pietto", 8, 11, POS_RENAMED)],
+        ),
+        # An import of another kind that the declaring module exports too
+        # binds that declaration, so its kind stays.
+        (
+            {
+                "a.pietto": MODELS
+                + POS
+                + "export query pos\nquery pos:\n    from orders\n    select:\n"
+                "        id = orders.id\n",
+                "b.pietto": SOURCES_IMPORT.replace("\n", ", query pos\n") + POS_QUERY,
+            },
+            [("PIE-S2103", "b.pietto", 6, 11, POS_RENAMED)],
+        ),
+        # A qualified call after an import of another kind fixes the import
+        # first.
+        (
+            {
+                "a.pietto": MODELS,
+                "b.pietto": SOURCES_IMPORT.replace("\n", ", source OrderCustomer\n")
+                + _query("a.OrderCustomer"),
+            },
             [
+                (
+                    "PIE-S2705",
+                    "b.pietto",
+                    1,
+                    64,
+                    'Imported declaration has another kind: source OrderCustomer from "a.pietto"'
+                    " is a relationship; write relationship OrderCustomer",
+                ),
                 (
                     "PIE-S2103",
                     "b.pietto",
-                    8,
-                    11,
-                    "Unknown function: pos; pos is a def of a.pietto, which a "
-                    "module cannot import: declare it in this module",
-                )
+                    5,
+                    24,
+                    "Unknown function: a.OrderCustomer; OrderCustomer is a relationship "
+                    "exported by a.pietto, but this module imports it as a source: write "
+                    "relationship OrderCustomer, then call OrderCustomer(...)",
+                ),
             ],
         ),
     ),
 )
-def test_a_call_that_no_import_can_bind_is_told_to_declare_it_in_its_module(
+def test_a_call_that_no_plain_import_can_bind_is_told_its_remedy(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     files: dict[str, str],
     expected: list[tuple[str, str, int, int, str]],
 ) -> None:
     assert _check(tmp_path, capsys, files) == expected
+
+
+@pytest.mark.parametrize("kind", ("type", "enum", "shape", "source", "table", "query"))
+def test_a_relationship_imported_as_another_kind_is_told_its_kind(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """The import names the relationship's kind, and its call the import to
+    fix, never a second declaration."""
+
+    imports = SOURCES_IMPORT.replace("\n", f", {kind} OrderCustomer\n")
+    article = "an" if kind == "enum" else "a"
+    assert _check(
+        tmp_path, capsys, {"a.pietto": MODELS, "b.pietto": imports + _query()}
+    ) == [
+        (
+            "PIE-S2705",
+            "b.pietto",
+            1,
+            imports.index("OrderCustomer") + 1,
+            f'Imported declaration has another kind: {kind} OrderCustomer from "a.pietto"'
+            " is a relationship; write relationship OrderCustomer",
+        ),
+        (
+            "PIE-S2103",
+            "b.pietto",
+            5,
+            24,
+            "Unknown function: OrderCustomer; OrderCustomer is a relationship "
+            f"exported by a.pietto, but this module imports it as {article} {kind}: "
+            "write relationship OrderCustomer",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("exported", (True, False), ids=("exported", "private"))
+def test_a_def_imported_as_another_kind_is_told_its_kind(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], exported: bool
+) -> None:
+    """A def gets the relationship's texts, with ``def``."""
+
+    models = MODELS + (POS if exported else POS.removeprefix("export def pos\n"))
+    imports = SOURCES_IMPORT.replace("\n", ", query pos\n")
+    assert _check(
+        tmp_path, capsys, {"a.pietto": models, "b.pietto": imports + POS_QUERY}
+    ) == [
+        (
+            "PIE-S2705",
+            "b.pietto",
+            1,
+            imports.rindex("pos") + 1,
+            'Imported declaration has another kind: query pos from "a.pietto" is a def'
+            + ("; write def pos" if exported else ""),
+        ),
+        (
+            "PIE-S2103",
+            "b.pietto",
+            6,
+            11,
+            "Unknown function: pos; pos is a def "
+            + ("exported by" if exported else "declared but not exported by")
+            + " a.pietto, but this module imports it as a query: "
+            + ("" if exported else "export it there with export def pos, then ")
+            + "write def pos",
+        ),
+    ]
 
 
 MODEL = "deps/model"

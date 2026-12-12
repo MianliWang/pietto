@@ -1875,6 +1875,29 @@ reproducer = "tests/test_execution_api_postgres_rows.py::test_no_other_psycopg_i
 reason = "postgres_rows and psycopg. 0.2.3 connects through psycopg: it refuses an absent psycopg or psycopg-binary (PIE-R2001 EXECUTION_DEPENDENCY_MISSING), another installed version or a shadowing copy (PIE-R2002 EXECUTION_DRIVER_VERSION), and, before any connection value, every implementation but psycopg-binary's own: PSYCOPG_IMPL other than binary, a findable psycopg_c module (before psycopg is imported), or an imported psycopg whose implementation is not psycopg_binary's (PIE-R2002 POSTGRES_DRIVER_LIBRARY). The native build connects with its own compiled client: pietto[execute-postgres] installs PyArrow alone, and the route checks only PyArrow; it never checks, finds or imports psycopg, psycopg-binary or psycopg_c and does not read PSYCOPG_IMPL, so each of those cases goes on to connect (PIE-R2004 where nothing answers; without PyArrow PIE-R2001 EXECUTION_DEPENDENCY_MISSING first). psycopg makes no connection there, so the password never reaches psycopg, a copy or another libpq, the risk that 0.2.3's checks guard. No pack cell."
 
 [[row]]
+id = "RG-EXT-E11"
+category = "R-REPAIR"
+between = "anchor~current"
+cells = [
+    "project.check.check::carry-sugg-ff-check-json::carry/e835068599696db5::E0-linux",
+    "project.check.check::carry-sugg-ff-check-text::carry/e835068599696db5::E0-linux",
+    "project.check.check::json-tree::harvest-project/04dc98c5857197ad::E0",
+    "project.check.check::json-tree::harvest-project/40228fcdb4d1a11f::E0",
+    "project.check.check::text-tree::harvest-project/04dc98c5857197ad::E0",
+    "project.check.check::text-tree::harvest-project/40228fcdb4d1a11f::E0",
+    "project.explain::carry-sugg-ff-explain-json::carry/e835068599696db5::E0-linux",
+    "project.explain::carry-sugg-ff-explain-text::carry/e835068599696db5::E0-linux",
+    "project.explain::json-tree::harvest-project/04dc98c5857197ad::E0",
+    "project.explain::json-tree::harvest-project/40228fcdb4d1a11f::E0",
+    "project.explain::text-tree::harvest-project/04dc98c5857197ad::E0",
+    "project.explain::text-tree::harvest-project/40228fcdb4d1a11f::E0",
+]
+match = { count = 12, ids_sha256 = "7ba7220f79df7bf855ed5bbd95d9dd0e05e07db4aed00c838c68c9b34d4d8d09" }
+approved = { by = "lead", record = "PL.159; lead 2026-12-12T11:02Z (external review E11, lane extdiag)" }
+release = "next"
+reason = "PIE-S2103's hint for a call of a def or relationship that the module of the call cannot import: 0.1.9's text, X is a relationship of a.pietto, which a module cannot import: declare it in this module, which steered users into a second declaration, gives way to the reason and the remedy (PL.159): a declaring module that imports the module of the call says which imports this module, one whose path no Pietto string spells (the E0-linux cells) whose path no Pietto string spells, each followed by move it to a module that both import, and a name that the module already declares or imports gets the renamed import (a name this module already declares or imports: import it with from \"a.pietto\" import def pos as <name>, then call <name>(...)). Codes, locations, order and exit codes are unchanged; the message and the JSON suggestion change. Each cell's output with the old hint put back equals its anchor."
+
+[[row]]
 id = "RG-L2DEBTS-1"
 category = "R-REPAIR"
 between = "anchor~current"

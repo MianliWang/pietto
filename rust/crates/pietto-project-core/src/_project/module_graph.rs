@@ -1840,6 +1840,13 @@ pub fn _diagnostic_fact_from_binding_issues(
                     };
                 }
             }
+            if target_spans.is_empty()
+                && let Some(mismatch) = target_environment
+                    .and_then(|environment| environment.module.parsed_input.as_deref())
+                    .and_then(|target| _callable_kind(ast, target, exported_name, &imported))
+            {
+                message = mismatch;
+            }
             ("PIE-S2705", message, item.exported_name_span.clone())
         }
         BindingStatus::PrivateOrUnexportedDeclaration => (
@@ -2137,6 +2144,17 @@ pub fn _kind_mismatch(
         .iter()
         .map(|occurrence| occurrence.identity.declaration_kind)
         .collect();
+    _another_kind(&imported, &request.exported_name, &exported, &declared)
+}
+
+/// `Imported declaration has another kind`: the kinds that the target exports (`exported`) or
+/// declares (`declared`) under the imported name, and the kind to write when it exports only that.
+fn _another_kind(
+    imported: &str,
+    name: &str,
+    exported: &HashSet<ProjectSymbolKind>,
+    declared: &HashSet<ProjectSymbolKind>,
+) -> Option<String> {
     let kinds: Vec<ProjectSymbolKind> = ProjectSymbolKind::ALL
         .iter()
         .copied()
@@ -2150,9 +2168,53 @@ pub fn _kind_mismatch(
         _kinds_text(&kinds)
     );
     if kinds.len() == 1 && exported.contains(&kinds[0]) {
-        message += &format!("; write {} {}", kinds[0].value(), request.exported_name);
+        message += &format!("; write {} {name}", kinds[0].value());
     }
     Some(message)
+}
+
+/// [`_another_kind`] of a relation or type import of a def or relationship of `target`, which
+/// the binder's catalogs leave out (the callable view binds them), so it finds no entry.
+fn _callable_kind(
+    ast: &Ast,
+    target: &ProjectParsedInput,
+    name: &str,
+    imported: &str,
+) -> Option<String> {
+    use ProjectSymbolKind::{Def, Relationship};
+    let found = |found: [(ProjectSymbolKind, bool); 2]| -> HashSet<ProjectSymbolKind> {
+        found
+            .into_iter()
+            .filter_map(|(kind, found)| found.then_some(kind))
+            .collect()
+    };
+    let declared = found([
+        (
+            Def,
+            target
+                .scalar_callables
+                .iter()
+                .any(|item| ast.get(*item).name == name),
+        ),
+        (
+            Relationship,
+            ast.get(target.script)
+                .relationship_templates
+                .iter()
+                .any(|item| ast.get(*item).name == name),
+        ),
+    ]);
+    let exported = found([
+        (Def, target.exported_defs.iter().any(|item| item == name)),
+        (
+            Relationship,
+            target
+                .exported_relationships
+                .iter()
+                .any(|item| item == name),
+        ),
+    ]);
+    _another_kind(imported, name, &exported, &declared)
 }
 
 /// py: `_project/module_graph.py:2020`
@@ -2576,15 +2638,11 @@ pub fn _callable_import_hint(
         String::new()
     };
     let cyclic = _importers(ast, modules, path, compilation);
-    let candidates: Vec<&Arc<ProjectParsedInput>> = if _binds(ast, modules, path, called) {
-        Vec::new()
-    } else {
-        declaring
-            .iter()
-            .copied()
-            .filter(|module| !cyclic.contains(&module.path) && _spellable(&module.path))
-            .collect()
-    };
+    let candidates: Vec<&Arc<ProjectParsedInput>> = declaring
+        .iter()
+        .copied()
+        .filter(|module| !cyclic.contains(&module.path) && _spellable(&module.path))
+        .collect();
     let spell = |module: &Arc<ProjectParsedInput>| {
         spelled(compilation, path, &module.path).expect("a spellable module")
     };
@@ -2592,15 +2650,45 @@ pub fn _callable_import_hint(
         items.iter().map(|module| spell(module)).collect()
     };
     if candidates.is_empty() {
+        // Each declaring module imports the module of the call, so an import back would close a
+        // cycle (PIE-S2703), or has a path that no Pietto string spells.
+        let (cycles, unspelled): (Vec<_>, Vec<_>) = declaring
+            .iter()
+            .copied()
+            .partition(|module| _spellable(&module.path));
+        let mut whose: Vec<PyStr> = Vec::new();
+        if !cycles.is_empty() {
+            let verb = if cycles.len() == 1 {
+                "imports"
+            } else {
+                "import"
+            };
+            whose.push(pycat!(
+                _listed(&paths(&cycles)),
+                format!(", which {verb} this module")
+            ));
+        }
+        if !unspelled.is_empty() {
+            let noun = if unspelled.len() == 1 {
+                "path"
+            } else {
+                "paths"
+            };
+            whose.push(pycat!(
+                _listed(&paths(&unspelled)),
+                format!(", whose {noun} no Pietto string spells")
+            ));
+        }
         return Some(pycat!(
             format!("{called} is a {kind} of "),
-            _listed(&paths(&declaring)),
-            format!(", which a module cannot import: declare it in this module{then}")
+            PyStr::join(", and of ", &whose),
+            format!(": move it to a module that both import{then}")
         ));
     }
     let (mut verb, mut advice) = ("exported by", String::new());
-    let mut files: Vec<PyStr> = candidates
+    let mut targets: Vec<&Arc<ProjectParsedInput>> = candidates
         .iter()
+        .copied()
         .filter(|module| {
             let exported = if kind == "relationship" {
                 &module.exported_relationships
@@ -2609,31 +2697,116 @@ pub fn _callable_import_hint(
             };
             exported.iter().any(|item| item == called)
         })
-        .map(|module| spell(module))
         .collect();
-    if files.is_empty() {
+    if targets.is_empty() {
         verb = "declared but not exported by";
         advice = format!("export it there with export {kind} {called}, then ");
-        files = paths(&candidates);
+        targets = candidates;
     }
-    let imports: Vec<PyStr> = files
-        .iter()
-        .take(_IMPORT_HINT_LIMIT as usize)
-        .map(|item| {
-            pycat!(
-                "from ",
-                _copyable_path(item),
-                format!(" import {kind} {called}")
-            )
-        })
-        .collect();
+    let files = paths(&targets);
+    let head = pycat!(format!("{called} is a {kind} {verb} "), _listed(&files));
+    let imports = |alias: &str| -> Vec<PyStr> {
+        files
+            .iter()
+            .take(_IMPORT_HINT_LIMIT as usize)
+            .map(|item| {
+                pycat!(
+                    "from ",
+                    _copyable_path(item),
+                    format!(" import {kind} {called}{alias}")
+                )
+            })
+            .collect()
+    };
+    if _binds(ast, modules, path, called) {
+        // An import of the name under a kind that the target does not export is refused
+        // (PIE-S2705): fixing its kind binds the declaration.
+        if let Some(imported) =
+            _imported_kind(ast, modules, path, called, kind, &targets, compilation)
+        {
+            return Some(pycat!(
+                head,
+                format!(
+                    ", but this module imports it as {}: {advice}write {kind} {called}{then}",
+                    _kinds_text(&[imported])
+                )
+            ));
+        }
+        // A declaration or another import holds the name, so only a renamed import binds it
+        // (PIE-S2706).
+        return Some(pycat!(
+            head,
+            format!(", a name this module already declares or imports: {advice}import it with "),
+            PyStr::join(" or ", &imports(" as <name>")),
+            ", then call <name>(...)"
+        ));
+    }
     Some(pycat!(
-        format!("{called} is a {kind} {verb} "),
-        _listed(&files),
+        head,
         format!(": {advice}import it with "),
-        PyStr::join(" or ", &imports),
+        PyStr::join(" or ", &imports("")),
         then
     ))
+}
+
+/// The kind of the import of `called` from one of `targets` with which the module at `path`
+/// binds the name under another kind than `kind`, the def or relationship they declare, when
+/// that target does not export the import's kind under the name, so PIE-S2705 refuses it.
+fn _imported_kind(
+    ast: &Ast,
+    modules: &[Arc<ProjectParsedInput>],
+    path: Option<&PyStr>,
+    called: &str,
+    kind: &str,
+    targets: &[&Arc<ProjectParsedInput>],
+    compilation: Option<&ProjectPackageCompilation>,
+) -> Option<ProjectSymbolKind> {
+    let module = modules.iter().find(|module| Some(&module.path) == path)?;
+    ast.get(module.script)
+        .module_statements
+        .iter()
+        .find_map(|statement| {
+            let ModuleStatement::ImportStatement(id) = statement else {
+                return None;
+            };
+            let import = ast.get(*id);
+            let target = _import_target_path(compilation, &module.path, &import.target);
+            let target = targets
+                .iter()
+                .find(|item| item.path.as_str() == Some(target.as_str()))?;
+            // An import that the target exports binds that declaration, so only a renamed import
+            // binds the def or relationship then.
+            let exports = |imported: &str| {
+                ast.get(target.script)
+                    .module_statements
+                    .iter()
+                    .any(|statement| {
+                        let ModuleStatement::ExportStatement(id) = statement else {
+                            return false;
+                        };
+                        ast.get(*id).items.iter().any(|item| {
+                            let item = ast.get(*item);
+                            item.declaration_kind.value() == imported && item.local_name == called
+                        })
+                    })
+            };
+            import
+                .items
+                .iter()
+                .map(|item| ast.get(*item))
+                .find(|item| {
+                    item.exported_name == called
+                        && item
+                            .local_name
+                            .as_deref()
+                            .filter(|local| !local.is_empty())
+                            .unwrap_or(&item.exported_name)
+                            == called
+                        && item.declaration_kind.value() != kind
+                        && !exports(item.declaration_kind.value())
+                })
+                .map(|item| _eligible_export_kind(item.declaration_kind).1)
+        })
 }
 
 /// py: `_project/module_graph.py:2375`
