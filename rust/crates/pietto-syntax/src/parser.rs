@@ -72,6 +72,10 @@ pub struct Fail {
 /// [`Fail::site`] of a `(COMMA item)* COMMA? end` decision.
 pub const SITE_LIST: u16 = 1;
 
+/// What may follow a declaration of `script` without a sync: a declaration, a NEWLINE or
+/// the end.
+const SCRIPT_NEXT: TS = DECLARATION.union(TS::of(&[CONSTANT_NAME, NEWLINE, EOF]));
+
 pub struct P<'a> {
     pub t: &'a [Tok],
     pub pos: usize,
@@ -867,6 +871,11 @@ impl<'a> P<'a> {
             self.tok();
         }
     }
+    /// `COMMA? end`, the end of a comma list.
+    fn comma_end(&mut self, end: u16) -> R {
+        self.opt(COMMA);
+        self.expect(end)
+    }
     /// `NEWLINE*` before a block body's first item (`first` starts one), with ANTLR's
     /// sync: at the loop entry a single-token deletion, else a mismatch the body's own
     /// frame recovers from; at a loop back a report and a resync on what may follow.
@@ -929,22 +938,66 @@ impl<'a> P<'a> {
                 let Err(()) = next(p).map(|v| out.set(Some(v))) else {
                     return Ok(());
                 };
-                // What the rule's catch does with a failure in its own frame past its start.
-                if p.live()
-                    && !p.abort
-                    && p.stack.len() == depth
-                    && p.stack[depth - 1] == top
-                    && p.nodes[top as usize].start as usize != p.pos
-                    && let Some(f) = &p.fail
-                    && p.deletes(f)
-                    && p.learn_deletion(f.ctx, f.expected)
-                {
-                    p.fail = None;
-                }
+                p.catch_deletion(depth, top);
                 Err(())
             })?;
             if let Some(v) = out.get() {
                 return Ok(v);
+            }
+        }
+    }
+    /// What the catch of the rule whose own frame `top` is on top at `depth` does with a
+    /// failure in that frame past its start that the sync there deletes: learn the deletion,
+    /// as the rule has passed the decision.  A unit inside the rule makes the decision itself,
+    /// so the pass resumes at that unit, not at the rule's start.
+    fn catch_deletion(&mut self, depth: usize, top: u32) {
+        if self.live()
+            && !self.abort
+            && self.stack.len() == depth
+            && self.stack[depth - 1] == top
+            && self.nodes[top as usize].start as usize != self.pos
+            && let Some(f) = &self.fail
+            && self.deletes(f)
+            && self.learn_deletion(f.ctx, f.expected)
+        {
+            self.fail = None;
+        }
+    }
+    /// A comma list after its first item, in a rule whose own frame is on top: `COMMA item`
+    /// while `next` decides that one follows, then `tail`, the rest of the rule.  Each COMMA
+    /// with its item and what follows it is a place the H1 pass resumes at that makes the
+    /// rule catch's deletion decision ([`P::catch_deletion`]): a token after an item that the
+    /// rule's sync deletes (learnt, as the rule has passed the decision) parses that item
+    /// again, not the list from its start (n bad items in a list were quadratic).
+    fn list_rest(
+        &mut self,
+        next: impl Fn(&mut P<'a>) -> Result<bool, ()>,
+        item: impl Fn(&mut P<'a>) -> R,
+        tail: impl Fn(&mut P<'a>) -> R,
+    ) -> R {
+        if !next(self)? {
+            return tail(self);
+        }
+        let more = std::cell::Cell::new(false);
+        loop {
+            self.resuming(|p| {
+                more.set(false);
+                let (depth, top) = (p.stack.len(), *p.stack.last().unwrap());
+                p.tok();
+                let r = item(p).and_then(|()| {
+                    if next(p)? {
+                        more.set(true);
+                        return Ok(());
+                    }
+                    tail(p)
+                });
+                if r.is_err() {
+                    p.catch_deletion(depth, top);
+                }
+                r
+            })?;
+            if !more.get() {
+                return Ok(());
             }
         }
     }
@@ -1242,21 +1295,22 @@ impl<'a> P<'a> {
             }
             match t {
                 TYPE | ENUM | CONSTRAINT | DERIVE | SHAPE | SOURCE | TABLE | QUERY | DEF => {
-                    self.definition()?
+                    self.declaration(|p| p.definition())?
                 }
-                RELATIONSHIP => {
-                    self.choose(2, |p, k| {
+                RELATIONSHIP => self.declaration(|p| {
+                    p.choose(2, |p, k| {
                         if k == 0 {
                             p.relationship_definition()
                         } else {
                             p.relationship_template()
                         }
-                    })?;
-                }
-                IMPORT | FROM | EXPORT => self.module_statement()?,
-                CONSTANT_NAME => self.constant_definition()?,
+                    })
+                    .map(|_| ())
+                })?,
+                IMPORT | FROM | EXPORT => self.declaration(|p| p.module_statement())?,
+                CONSTANT_NAME => self.declaration(|p| p.constant_definition())?,
                 _ => {
-                    let expecting = DECLARATION.union(TS::of(&[CONSTANT_NAME, NEWLINE, EOF]));
+                    let expecting = SCRIPT_NEXT;
                     self.note(expecting);
                     if !self.live() || self.abort {
                         return self.mismatch();
@@ -1294,6 +1348,24 @@ impl<'a> P<'a> {
         self.expect(EOF)?;
         self.exit();
         Ok(())
+    }
+    /// A declaration of `script`, as a place the H1 pass resumes at.  An insertion taken on
+    /// trust at its end that the next token cannot follow (one the loop's sync reports) is
+    /// disproved here, as that sync would (each such declaration parsed the script again
+    /// from its start, quadratic).
+    fn declaration(&mut self, run: impl Fn(&mut P<'a>) -> R) -> R {
+        self.resuming(|p| {
+            run(p)?;
+            if p.live()
+                && !p.abort
+                && p.pending_ins.is_some_and(|(at, _)| at == p.pos)
+                && !SCRIPT_NEXT.has(p.la(1))
+                && p.pending_error()
+            {
+                return Err(());
+            }
+            Ok(())
+        })
     }
 
     fn definition(&mut self) -> R {
@@ -1445,12 +1517,11 @@ impl<'a> P<'a> {
         self.identifier()?;
         self.expect(LPAREN)?;
         self.relationship_parameter()?;
-        while self.list_next(NAME, RPAREN)? {
-            self.tok();
-            self.relationship_parameter()?;
-        }
-        self.opt(COMMA);
-        self.expect(RPAREN)?;
+        self.list_rest(
+            |p| p.list_next(NAME, RPAREN),
+            |p| p.relationship_parameter(),
+            |p| p.comma_end(RPAREN),
+        )?;
         self.expect(COLON)?;
         self.sync_block(EXPR.union(TS::of(&[NEWLINE])))?;
         if self.is(NEWLINE) {
@@ -1513,20 +1584,11 @@ impl<'a> P<'a> {
                     p.expect(LPAREN)?;
                 }
                 p.import_item(false)?;
-                while p.is(COMMA) && !(k == 2 && p.la(2) == RPAREN) {
-                    if k == 2 && !DECL_KINDS.has(p.la(2)) {
-                        // ANTLR decides `(COMMA item)* COMMA? RPAREN` on two tokens.
-                        let start = p.pos;
-                        return p.no_viable(start, start + 1, TS::of(&[COMMA, RPAREN]));
-                    }
-                    p.tok();
-                    p.import_item(false)?;
-                }
-                if k == 2 {
-                    p.opt(COMMA);
-                    p.expect(RPAREN)?;
-                }
-                p.expect(NEWLINE)
+                p.list_rest(
+                    |p| p.module_list_next(k),
+                    |p| p.import_item(false),
+                    |p| p.module_list_end(k),
+                )
             }
         })?;
         self.exit();
@@ -1537,6 +1599,28 @@ impl<'a> P<'a> {
     }
     fn export_body(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.module_body(RULE_exportBody))
+    }
+    /// Whether `COMMA item` follows in a one-line (`k` = 1) or parenthesized (2) import or
+    /// export list.
+    fn module_list_next(&mut self, k: usize) -> Result<bool, ()> {
+        if !self.is(COMMA) || (k == 2 && self.la(2) == RPAREN) {
+            return Ok(false);
+        }
+        if k == 2 && !DECL_KINDS.has(self.la(2)) {
+            // ANTLR decides `(COMMA item)* COMMA? RPAREN` on two tokens.
+            let start = self.pos;
+            return self
+                .no_viable(start, start + 1, TS::of(&[COMMA, RPAREN]))
+                .map(|()| false);
+        }
+        Ok(true)
+    }
+    /// The end of a one-line (`k` = 1) or parenthesized (2) import or export list.
+    fn module_list_end(&mut self, k: usize) -> R {
+        if k == 2 {
+            self.comma_end(RPAREN)?;
+        }
+        self.expect(NEWLINE)
     }
     /// importBody / exportBody: `NEWLINE* item (item | NEWLINE)*`.
     fn module_body(&mut self, rule: u16) -> R {
@@ -1650,20 +1734,11 @@ impl<'a> P<'a> {
                     p.expect(LPAREN)?;
                 }
                 p.export_item(false)?;
-                while p.is(COMMA) && !(k == 2 && p.la(2) == RPAREN) {
-                    if k == 2 && !DECL_KINDS.has(p.la(2)) {
-                        // ANTLR decides `(COMMA item)* COMMA? RPAREN` on two tokens.
-                        let start = p.pos;
-                        return p.no_viable(start, start + 1, TS::of(&[COMMA, RPAREN]));
-                    }
-                    p.tok();
-                    p.export_item(false)?;
-                }
-                if k == 2 {
-                    p.opt(COMMA);
-                    p.expect(RPAREN)?;
-                }
-                p.expect(NEWLINE)
+                p.list_rest(
+                    |p| p.module_list_next(k),
+                    |p| p.export_item(false),
+                    |p| p.module_list_end(k),
+                )
             }
         })?;
         self.exit();
@@ -1772,15 +1847,16 @@ impl<'a> P<'a> {
     fn type_arguments_hb(&mut self) -> R {
         self.enter(RULE_typeArguments);
         self.tok();
-        if !self.is(RPAREN) {
+        if self.is(RPAREN) {
+            self.tok();
+        } else {
             self.type_argument()?;
-            while self.list_next(EXPR, RPAREN)? {
-                self.tok();
-                self.type_argument()?;
-            }
-            self.opt(COMMA);
+            self.list_rest(
+                |p| p.list_next(EXPR, RPAREN),
+                |p| p.type_argument(),
+                |p| p.comma_end(RPAREN),
+            )?;
         }
-        self.expect(RPAREN)?;
         self.exit();
         Ok(())
     }
@@ -1856,17 +1932,23 @@ impl<'a> P<'a> {
     fn enum_line_hb(&mut self) -> R {
         self.enter(RULE_enumLine);
         self.identifier()?;
-        while self.is(COMMA) && self.la(2) != NEWLINE {
-            if !IDENT.has(self.la(2)) {
-                // ANTLR decides `(COMMA identifier)* COMMA? NEWLINE` on two tokens.
-                let start = self.pos;
-                return self.no_viable(start, start + 1, TS::of(&[COMMA, NEWLINE]));
-            }
-            self.tok();
-            self.identifier()?;
-        }
-        self.opt(COMMA);
-        self.expect(NEWLINE)?;
+        self.list_rest(
+            |p| {
+                if !p.is(COMMA) || p.la(2) == NEWLINE {
+                    return Ok(false);
+                }
+                if !IDENT.has(p.la(2)) {
+                    // ANTLR decides `(COMMA identifier)* COMMA? NEWLINE` on two tokens.
+                    let start = p.pos;
+                    return p
+                        .no_viable(start, start + 1, TS::of(&[COMMA, NEWLINE]))
+                        .map(|()| false);
+                }
+                Ok(true)
+            },
+            |p| p.identifier(),
+            |p| p.comma_end(NEWLINE),
+        )?;
         self.exit();
         Ok(())
     }
@@ -2113,40 +2195,39 @@ impl<'a> P<'a> {
         self.exit();
         Ok(())
     }
-    fn field_names(&mut self) -> R {
-        self.rule(move |p: &mut P<'a>| p.field_names_hb())
-    }
-    fn field_names_hb(&mut self) -> R {
-        self.field_name()?;
-        while self.is(COMMA) {
-            self.tok();
-            self.field_name()?;
-        }
-        Ok(())
-    }
     fn unique_definition(&mut self, rule: u16, word: u16) -> R {
         self.rule(move |p: &mut P<'a>| p.unique_definition_hb(rule, word))
     }
     fn unique_definition_hb(&mut self, rule: u16, word: u16) -> R {
         self.enter(rule);
-        if self.la(1) == word {
-            self.tok();
-            self.identifier()?;
-            self.expect(ON)?;
-            self.field_names()?;
-        } else {
+        let paren = self.la(1) != word;
+        if paren {
             self.identifier()?;
             self.expect(ASSIGN)?;
             self.expect(word)?;
             self.expect(LPAREN)?;
-            self.field_names()?;
-            self.expect(RPAREN)?;
-        }
-        if word == INDEX && self.is(WHEN) {
+        } else {
             self.tok();
-            self.expression()?;
+            self.identifier()?;
+            self.expect(ON)?;
         }
-        self.expect(NEWLINE)?;
+        // fieldNames: `fieldName (COMMA fieldName)*`, whose own method neither enters a
+        // frame nor recovers (a field name never fails but by an abort).
+        self.field_name()?;
+        self.list_rest(
+            |p| Ok(p.is(COMMA)),
+            |p| p.field_name(),
+            |p| {
+                if paren {
+                    p.expect(RPAREN)?;
+                }
+                if word == INDEX && p.is(WHEN) {
+                    p.tok();
+                    p.expression()?;
+                }
+                p.expect(NEWLINE)
+            },
+        )?;
         self.exit();
         Ok(())
     }
@@ -2347,13 +2428,15 @@ impl<'a> P<'a> {
                 }
                 p.expect(COMMA)?;
                 p.identifier()?;
-                while p.is(COMMA) {
-                    p.tok();
-                    p.identifier()?;
-                }
-                p.expect(NEWLINE)?;
-                p.newlines();
-                Ok(())
+                p.list_rest(
+                    |p| Ok(p.is(COMMA)),
+                    |p| p.identifier(),
+                    |p| {
+                        p.expect(NEWLINE)?;
+                        p.newlines();
+                        Ok(())
+                    },
+                )
             }
         })?;
         self.exit();
@@ -2814,12 +2897,11 @@ impl<'a> P<'a> {
     fn let_line_hb(&mut self) -> R {
         self.enter(RULE_letLine);
         self.let_binding()?;
-        while self.list_next(NAME, NEWLINE)? {
-            self.tok();
-            self.let_binding()?;
-        }
-        self.opt(COMMA);
-        self.expect(NEWLINE)?;
+        self.list_rest(
+            |p| p.list_next(NAME, NEWLINE),
+            |p| p.let_binding(),
+            |p| p.comma_end(NEWLINE),
+        )?;
         self.exit();
         Ok(())
     }
@@ -2929,12 +3011,11 @@ impl<'a> P<'a> {
     fn group_by_line_hb(&mut self) -> R {
         self.enter(RULE_groupByLine);
         self.group_by_item()?;
-        while self.list_next(NAME.union(TS::of(&[NUMBER])), NEWLINE)? {
-            self.tok();
-            self.group_by_item()?;
-        }
-        self.opt(COMMA);
-        self.expect(NEWLINE)?;
+        self.list_rest(
+            |p| p.list_next(NAME.union(TS::of(&[NUMBER])), NEWLINE),
+            |p| p.group_by_item(),
+            |p| p.comma_end(NEWLINE),
+        )?;
         self.exit();
         Ok(())
     }
@@ -3017,12 +3098,11 @@ impl<'a> P<'a> {
                 Ok(())
             } else {
                 p.select_item()?;
-                while p.list_next(EXPR, NEWLINE)? {
-                    p.tok();
-                    p.select_item()?;
-                }
-                p.opt(COMMA);
-                p.expect(NEWLINE)
+                p.list_rest(
+                    |p| p.list_next(EXPR, NEWLINE),
+                    |p| p.select_item(),
+                    |p| p.comma_end(NEWLINE),
+                )
             }
         })?;
         self.exit();
@@ -3411,12 +3491,11 @@ impl<'a> P<'a> {
     fn window_partition_line_hb(&mut self) -> R {
         self.enter(RULE_windowPartitionLine);
         self.window_partition_item()?;
-        while self.list_next(EXPR, NEWLINE)? {
-            self.tok();
-            self.window_partition_item()?;
-        }
-        self.opt(COMMA);
-        self.expect(NEWLINE)?;
+        self.list_rest(
+            |p| p.list_next(EXPR, NEWLINE),
+            |p| p.window_partition_item(),
+            |p| p.comma_end(NEWLINE),
+        )?;
         self.exit();
         Ok(())
     }
@@ -3510,12 +3589,11 @@ impl<'a> P<'a> {
     fn order_by_line_hb(&mut self) -> R {
         self.enter(RULE_orderByLine);
         self.order_item()?;
-        while self.list_next(EXPR, NEWLINE)? {
-            self.tok();
-            self.order_item()?;
-        }
-        self.opt(COMMA);
-        self.expect(NEWLINE)?;
+        self.list_rest(
+            |p| p.list_next(EXPR, NEWLINE),
+            |p| p.order_item(),
+            |p| p.comma_end(NEWLINE),
+        )?;
         self.exit();
         Ok(())
     }
@@ -3673,15 +3751,16 @@ impl<'a> P<'a> {
             self.expect(IN)?;
             if self.is(LPAREN) {
                 self.tok();
-                if !self.is(RPAREN) {
+                if self.is(RPAREN) {
+                    self.tok();
+                } else {
                     self.expr_q(q)?;
-                    while self.list_next(EXPR, RPAREN)? {
-                        self.tok();
-                        self.expr_q(q)?;
-                    }
-                    self.opt(COMMA);
+                    self.list_rest(
+                        |p| p.list_next(EXPR, RPAREN),
+                        |p| p.expr_q(q),
+                        |p| p.comma_end(RPAREN),
+                    )?;
                 }
-                self.expect(RPAREN)?;
             } else if self.is_in(IDENT) {
                 self.identifier()?;
             } else {
@@ -3975,11 +4054,13 @@ impl<'a> P<'a> {
                 if self.la(2) == RPAREN {
                     self.tok();
                 } else {
-                    while self.list_next(EXPR, RPAREN)? {
-                        self.tok();
-                        self.call_argument_tail()?;
-                    }
-                    self.opt(COMMA);
+                    self.list_rest(
+                        |p| p.list_next(EXPR, RPAREN),
+                        |p| p.call_argument_tail(),
+                        |p| p.comma_end(RPAREN),
+                    )?;
+                    self.exit();
+                    return Ok(());
                 }
             }
         }
@@ -4028,15 +4109,16 @@ impl<'a> P<'a> {
     fn call_suffix_hb(&mut self) -> R {
         self.enter(RULE_callSuffix);
         self.expect(LPAREN)?;
-        if !self.is(RPAREN) {
+        if self.is(RPAREN) {
+            self.tok();
+        } else {
             self.expression()?;
-            while self.list_next(EXPR, RPAREN)? {
-                self.tok();
-                self.call_argument_tail()?;
-            }
-            self.opt(COMMA);
+            self.list_rest(
+                |p| p.list_next(EXPR, RPAREN),
+                |p| p.call_argument_tail(),
+                |p| p.comma_end(RPAREN),
+            )?;
         }
-        self.expect(RPAREN)?;
         self.exit();
         Ok(())
     }
@@ -4046,15 +4128,16 @@ impl<'a> P<'a> {
     fn qualify_call_suffix_hb(&mut self) -> R {
         self.enter(RULE_qualifyCallSuffix);
         self.tok();
-        if !self.is(RPAREN) {
+        if self.is(RPAREN) {
+            self.tok();
+        } else {
             self.qexpression()?;
-            while self.list_next(EXPR, RPAREN)? {
-                self.tok();
-                self.qexpression()?;
-            }
-            self.opt(COMMA);
+            self.list_rest(
+                |p| p.list_next(EXPR, RPAREN),
+                |p| p.qexpression(),
+                |p| p.comma_end(RPAREN),
+            )?;
         }
-        self.expect(RPAREN)?;
         self.exit();
         Ok(())
     }

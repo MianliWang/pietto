@@ -831,6 +831,184 @@ fn list_body_lines_after_a_missing_newline_are_linear() {
 }
 
 #[test]
+fn comma_lists_after_a_bad_item_are_linear() {
+    // A token after each item that the list rule's sync deletes, a decision the rule has
+    // passed: each item parsed the list again from its start.
+    let head = "shape Row:\n    id: Int\nsource rows: Row = postgres.table(\"rows\")\n";
+    let order_by = |n: usize| {
+        format!(
+            "{head}query q:\n    from rows\n    select:\n        id\n    order by {}a\n",
+            "a b, ".repeat(n)
+        )
+    };
+    let group_by = |n: usize| {
+        format!(
+            "{head}query q:\n    from rows\n    group by {}a\n    select:\n        id\n",
+            "a b, ".repeat(n)
+        )
+    };
+    let partition_by = |n: usize| {
+        format!(
+            "{head}query q:\n    from rows\n    window w:\n        partition by {}id\n    select:\n        id\n",
+            "a b, ".repeat(n)
+        )
+    };
+    let in_list = |n: usize| {
+        format!(
+            "{head}query q:\n    from rows\n    where id in ({}1)\n    select:\n        id\n",
+            "1 2, ".repeat(n)
+        )
+    };
+    let import = |n: usize| {
+        format!(
+            "from \"m.pietto\" import ({}source a)\n{head}",
+            "source a b, ".repeat(n)
+        )
+    };
+    let export = |n: usize| format!("{head}export ({}source rows)\n", "source a b, ".repeat(n));
+    let lists: [&dyn Fn(usize) -> String; 15] = [
+        &order_by,
+        &group_by,
+        &partition_by,
+        &in_list,
+        &import,
+        &export,
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    select a, {}id\n",
+                "a b, ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    where f({}x)\n    select:\n        id\n",
+                "x x , ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    select:\n        v = x.f(1, {}1)\n",
+                "x = , ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    from rows\n    let:\n        {}x\n    select:\n        id\n",
+                "x = , ".repeat(n)
+            )
+        },
+        &|n| format!("enum E:\n    a, {}b\n", "x = , ".repeat(n)),
+        &|n| format!("shape S:\n    v: Decimal(1, {}2)\n", "1 2 , ".repeat(n)),
+        &|n| {
+            format!(
+                "{head}relationship r(a: Row, {}b: Row):\n    a.id == b.id\n",
+                "x x x , ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "shape Row:\n    id: Int\n    unique u on id, {}id\n",
+                "x = , ".repeat(n)
+            )
+        },
+        &|n| {
+            format!(
+                "{head}query q:\n    union all rows, {}rows\n",
+                "x x , ".repeat(n)
+            )
+        },
+    ];
+    for list in lists {
+        grows(list, 1000, 2.2);
+    }
+    // The oracle's diagnostics (0.2.3, CPython 3.13.13) at n = 20,000.
+    let item = "Unexpected 'b'; expected ',' or end of line.";
+    assert_eq!(first(&order_by(20_000)), (1, p1000(item, 8, 16)));
+    assert_eq!(first(&group_by(20_000)), (1, p1000(item, 6, 16)));
+    assert_eq!(first(&partition_by(20_000)), (1, p1000(item, 7, 24)));
+    assert_eq!(
+        first(&in_list(20_000)),
+        (1, p1000("Unexpected '2'; expected ')' or ','.", 6, 20))
+    );
+    let item = "Unexpected 'b'; expected ')' or ','.";
+    assert_eq!(first(&import(20_000)), (1, p1000(item, 1, 34)));
+    assert_eq!(first(&export(20_000)), (1, p1000(item, 4, 18)));
+}
+
+#[test]
+fn declarations_after_a_missing_end_are_linear() {
+    // Each `source` ends after its `=`, so the next line's `source` is its expression, and the
+    // name after that disproved the NEWLINE insertion at the script's sync: each pair of lines
+    // parsed the script again from its start.
+    let sources = |n: usize| {
+        let lines: String = (0..n).map(|i| format!("source s{i}: Row =\n")).collect();
+        format!("shape Row:\n    id: Int\n{lines}")
+    };
+    grows(sources, 1000, 2.2);
+    grows(
+        |n| {
+            format!(
+                "from \"a.pietto\" import (source a, {}x)\n",
+                "relationship r:\n".repeat(n)
+            )
+        },
+        1000,
+        2.2,
+    );
+    // The oracle's diagnostics (0.2.3, CPython 3.13.13) at n = 20,000.
+    assert_eq!(
+        first(&sources(20_000)),
+        (
+            20_000,
+            p1000(
+                "Unexpected end of line; expected an expression. A line break ends the clause unless it is inside parentheses.",
+                3,
+                17
+            )
+        )
+    );
+}
+
+#[test]
+fn blank_and_comment_lines_are_linear() {
+    // Blank and comment lines between and inside declarations; their diagnostics are pinned
+    // in tests/test_parser_resource_budgets.py.
+    let rows = "shape R:\n    a: Int\nsource r: R = postgres.table(\"r\")\n";
+    let query = format!("{rows}query q:\n    from r\n");
+    let cases = [
+        (String::new(), "type A = Int\n"),
+        (String::new(), "pietto 1\ntype A = Int\n"),
+        (String::new(), "foo\n"),
+        (
+            format!("{rows}relationship rel(a: R, b: R):\n"),
+            "    a.a == b.a\n",
+        ),
+        (
+            format!("{query}    let x = r\n    inner join x on x.a == r.a\n"),
+            "    select a\n",
+        ),
+        (
+            query.clone(),
+            "    let w = window(partition by a order by a)\n    select a\n",
+        ),
+        (format!("{rows}table t:\n    from r\n"), "    select a\n"),
+        (
+            format!("{query}    select a\n"),
+            "    order by a\n    limit 1\n",
+        ),
+        (
+            format!("{rows}query q:\n    let l:\n        capture c\n"),
+            "        from r\n        select a\n    from l\n    select a\n",
+        ),
+    ];
+    for (before, after) in &cases {
+        for line in ["\n", "# note\n"] {
+            grows(|n| format!("{before}{}{after}", line.repeat(n)), 1000, 2.2);
+        }
+    }
+}
+
+#[test]
 fn nested_decisions_are_read_once() {
     // A decision nested in another's alternatives: at most quadratic in the depth.
     for form in [
@@ -855,8 +1033,10 @@ fn first(source: &str) -> (usize, String) {
 }
 
 fn p1000(message: &str, line: u32, column: u32) -> String {
+    // Python's repr quotes with `"` only a string that holds a `'`.
+    let q = if message.contains('\'') { '"' } else { '\'' };
     format!(
-        "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message=\"{message}\", location=SourceLocation(path=None, line={line}, column={column}, end_line=None, end_column=None), suggestion=None)"
+        "Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message={q}{message}{q}, location=SourceLocation(path=None, line={line}, column={column}, end_line=None, end_column=None), suggestion=None)"
     )
 }
 

@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from antlr4.BufferedTokenStream import BufferedTokenStream
 
 import pietto.cli as cli
 from pietto.parser_api import parse_source
@@ -109,29 +108,19 @@ _UNKNOWN_FOO = "Unexpected 'foo'; expected a declaration, end of file or end of 
     ],
 )
 @pytest.mark.parametrize("line", ["\n", "# note\n"], ids=["blank", "comment"])
-def test_blank_and_comment_lines_cost_linear_parser_lookahead(
-    monkeypatch: pytest.MonkeyPatch,
+def test_blank_and_comment_lines_keep_parser_diagnostics(
     before: str,
     after: str,
     expected: list[tuple[str, int, int, str]],
     line: str,
 ) -> None:
-    consumed = 0
-    consume = BufferedTokenStream.consume
-
-    def counted(self: BufferedTokenStream) -> None:
-        nonlocal consumed
-        consumed += 1
-        consume(self)
-
-    monkeypatch.setattr(BufferedTokenStream, "consume", counted)
+    # The parser's work over these lines is bounded in pietto-syntax's tests/recovery.rs.
     result = parse_source(before + line * _BLANK_LINES + after)
 
     assert [
         (item.code, item.location.line, item.location.column, item.message)
         for item in result.diagnostics
     ] == expected
-    assert consumed <= 3 * _BLANK_LINES
 
 
 def test_check_text_source_budget_is_diagnostic_without_traceback(
