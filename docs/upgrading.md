@@ -1,8 +1,8 @@
-# Upgrading to 0.2.5
+# Upgrading to 0.2.6
 
-This page lists in one place what changes when you upgrade to `0.2.5` from
-`0.2.4`, `0.2.3` or `0.2.2`. Each item names the release that made the
-change, so skip the items of the releases you already run. It gathers the
+This page lists in one place what changes when you upgrade to `0.2.6` from
+`0.2.5`, `0.2.4`, `0.2.3` or `0.2.2`. Each item names the release that made
+the change, so skip the items of the releases you already run. It gathers the
 breaking changes and upgrading steps of the
 [release notes](release-notes.md), which stay the full record, each release
 against the one before it; the notes of releases before `0.2.3` are in the
@@ -16,8 +16,8 @@ platform, target and route supports.
 
 - **CPython 3.13 or later (`0.2.4`).** `0.2.4` dropped CPython 3.12, on
   which an installer silently keeps or picks `0.2.3`. Pin the version, as
-  in `pip install "pietto==0.2.5"`, so that an install on an interpreter or
-  platform without a `0.2.5` wheel fails instead
+  in `pip install "pietto==0.2.6"`, so that an install on an interpreter or
+  platform without a `0.2.6` wheel fails instead
   ([installing a release](project-package.md#installing-a-release)).
 - **Four native wheels and no sdist (`0.2.4`).** The wheels are for Linux
   x86-64 and aarch64 with glibc 2.28 or later, macOS arm64 11.0 or later
@@ -118,6 +118,12 @@ platform, target and route supports.
   after `fmt --project --write` changes a module, and every
   `[[dependencies]]` pin stays mandatory
   ([an optional root package pin](release-notes.md#an-optional-root-package-pin)).
+- **Window count literals in a project (`0.2.6`).** A project refuses an
+  `ntile` count, a `lag` or `lead` offset or an `nth_value` position
+  written as an `Int` literal above 9223372036854775807 with PIE-S2104, as
+  a single file does, and the error blocks every table and query of the
+  project; write the literal within the signed 64-bit range
+  ([window count literals](release-notes.md#window-count-literals-beyond-signed-64-bits-in-a-project)).
 
 ## Execution
 
@@ -132,18 +138,22 @@ platform, target and route supports.
 
 ## Scripts that compare outputs
 
-- **Expected outputs (`0.2.3` to `0.2.5`).** Update the expected
+- **Expected outputs (`0.2.3` to `0.2.6`).** Update the expected
   diagnostics, JSON and SQL of scripts that compare them exactly. `0.2.3`
   gave some refused programs other codes, details or locations, MySQL
   reader refusals PIE-R2007 or PIE-R3004, and LF line ends on Windows CLI
   stdout; after a syntax error, `0.2.4` can report other diagnostics with
-  the same codes; and `0.2.5` rewords several refusals
-  ([against 0.2.4](release-notes.md#breaking-changes-and-repairs-against-024)).
+  the same codes; `0.2.5` rewords several refusals
+  ([against 0.2.4](release-notes.md#breaking-changes-and-repairs-against-024));
+  and `0.2.6` rewords the import hints of PIE-S2103 and PIE-S2705 and the
+  error of an `--all` selection that matches no owner
+  ([against 0.2.5](release-notes.md#breaking-changes-and-repairs-against-025)).
   A release's notes list the differences known when it is made, and a
-  later release's notes list one found afterwards. The next release's
-  notes, still a
-  [fragment](release-notes.d/90-x01-platform-and-contract-pages.md), add
-  three: since `0.2.4`, `postgres_adbc` on Windows refuses with PIE-R2003
+  later release's notes list one found afterwards. `0.2.6`'s notes add
+  three ([the PostgreSQL routes on Windows](release-notes.md#the-postgresql-routes-refuse-on-windows-before-connecting),
+  [the `pietto lsp` traceback](release-notes.md#pietto-lsp-writes-no-traceback-after-an-internal-error),
+  [documentation corrections](release-notes.md#documentation-corrections)):
+  since `0.2.4`, `postgres_adbc` on Windows refuses with PIE-R2003
   where `0.2.3` gave PIE-R3999, and `pietto lsp` writes no traceback after
   an internal error; and `0.2.5` dropped more refusals of
   `explain --project` with the evaluation of `[capability_environment]`
@@ -159,10 +169,13 @@ platform, target and route supports.
 
 ## Staying on an older release
 
-`pip install "pietto==0.2.4"`, `"pietto==0.2.3"` or `"pietto==0.2.2"`,
-with an extra as in `pip install "pietto[execute-postgres]==0.2.4"`, keeps
-that release's behaviour; `0.2.3` is the last release for CPython 3.12.
-Each release's own lists: `0.2.5`'s
+`pip install "pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
+`"pietto==0.2.2"`, with an extra as in
+`pip install "pietto[execute-postgres]==0.2.5"`, keeps that release's
+behaviour; `0.2.3` is the last release for CPython 3.12. Each release's own
+lists: `0.2.6`'s
+[breaking changes](release-notes.md#breaking-changes-and-repairs-against-025)
+and [upgrading steps](release-notes.md#upgrading-from-025), `0.2.5`'s
 [breaking changes](release-notes.md#breaking-changes-and-repairs-against-024)
 and [upgrading steps](release-notes.md#upgrading-from-024), `0.2.4`'s
 [breaking changes](release-notes.md#breaking-changes-and-repairs-against-023)

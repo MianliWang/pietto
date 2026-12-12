@@ -6,6 +6,333 @@ Phase82 freeze, are in the [archive](release-notes-archive.md), unchanged,
 with every heading and anchor. [Upgrading](upgrading.md) lists the changes
 since `0.2.2` in one place, each with the release that made it.
 
+## The external review public alpha release notes — 0.2.6
+
+**Status:** These notes cover `0.2.6`, the release of the repairs that an
+external review of `0.2.5` asked for: corrected platform and contract
+pages, an upgrading page and fuller user guides, import hints that name the
+remedy (PL.159), a clearer error for an `--all` selection that matches no
+owner, parse recovery that stays linear on two more error shapes, and
+faster project preparation and batch emission; with them CI topology 8
+(PL.160), which no program observes, and project mode's refusal of window
+count literals beyond signed 64 bits (PL.158 (2)). It is released under the
+owner's pre-authorization of every `0.2.x` that carries Phase84, Phases 87
+to 89 or an out-of-phase batch already landed, under `0.2.5`'s conditions
+(PL.161 (8), P87-4). It is still a public alpha: the package keeps the
+`Development Status :: 2 - Pre-Alpha` classifier, and its GitHub release is
+a pre-release. Until the first stable release no release owes
+compatibility with an earlier one
+([compatibility policy](spec/compatibility-policy-v1.md#before-the-first-stable-release)):
+`0.2.3` stays the regression oracle, and each difference from `0.2.5` is
+listed below. Publication requires the four accepted wheels on GitHub and
+PyPI, `SHA256SUMS` on GitHub and the annotated `v0.2.6` tag; there is no
+sdist. `0.2.6` keeps `0.2.5`'s platforms: it requires CPython 3.13 or
+later, the compiler and CLI are qualified on CPython 3.13 and 3.14 for
+Linux x86-64 and are compile-only on Windows x86-64 with CPython 3.13,
+Linux aarch64 and macOS arm64 install and are not verified, and the
+[support matrix](spec/support-matrix-v1.md) states every cell.
+
+### Breaking changes and repairs against 0.2.5
+
+These changes against `0.2.5` can change what a program, a script or an
+environment that worked with `0.2.5` gets; no release before the first
+stable one owes compatibility (PL.150 (2)). To keep the behaviour of
+`0.2.5`, pin that exact version, for example `pip install "pietto==0.2.5"`,
+or `pip install "pietto[execute-postgres]==0.2.5"` with an extra.
+
+- **Window count literals beyond signed 64 bits in a project (a new
+  refusal).** A project refuses an `ntile` bucket count, a `lag` or `lead`
+  offset or an `nth_value` position written as an `Int` literal above
+  9223372036854775807 with PIE-S2104 at the call, as a single file does,
+  and the error blocks every table and query of the project; `0.2.5`'s
+  `check --project` passed such a literal, its PostgreSQL SQL was blocked
+  with PIE-B1002 and its MySQL SQL wrote a literal that MySQL rejects. See
+  [Window count literals beyond signed 64 bits in a project](#window-count-literals-beyond-signed-64-bits-in-a-project).
+- **Import hints.** The message and the JSON `suggestion` of PIE-S2103 for
+  a call of a def or relationship that the calling module cannot import no
+  longer say `declare it in this module`, and a relation or type import of
+  a def or relationship is PIE-S2705 `Imported declaration has another
+  kind`, where `0.2.5` said `Unknown imported declaration`; every program
+  checks as before, with the same codes, locations and order. See
+  [Import hints name the remedy, never a second declaration](#import-hints-name-the-remedy-never-a-second-declaration).
+- **The `--all` selector error.** `emit-sql --project --all` and
+  `compile_all_sql` whose selectors match no owner say
+  `No project owner matches the supplied selectors.`, no longer
+  `No public project owner ...`, and name the dependency package when
+  `--module` names one of its modules; the status, exit code and error kind
+  stay, and `compile_all_sql`'s docstring changes. See
+  [`--all` selectors that match no owner](#--all-selectors-that-match-no-owner).
+- **The documented refusals on Windows, and two differences from
+  `0.2.3`.** What `0.2.5` does with the PostgreSQL routes on Windows
+  does not change, but its pages said otherwise: both routes refuse an
+  attempt there before connecting, which the
+  [support matrix](spec/support-matrix-v1.md#interpreters-and-platforms)
+  now marks unsupported where it said not verified, and the PIE-R2003 row
+  of [diagnostics](spec/diagnostics.md) now also covers `postgres_adbc`'s
+  connection profile that the route cannot isolate. Two differences from
+  `0.2.3` since `0.2.4`, which `0.2.4`'s notes did not list, are listed
+  now: `postgres_adbc` on Windows refuses with PIE-R2003 where `0.2.3` gave
+  PIE-R3999, and `pietto lsp` writes no traceback after an internal error.
+  See [The PostgreSQL routes refuse on Windows before connecting](#the-postgresql-routes-refuse-on-windows-before-connecting),
+  [`pietto lsp` writes no traceback after an internal error](#pietto-lsp-writes-no-traceback-after-an-internal-error)
+  and [Documentation corrections](#documentation-corrections), which also
+  lists the refusals of `explain --project` that `0.2.5` retired beyond the
+  three its notes name.
+- **Compiled bundles and saved jobs** made under `0.2.5` or earlier are
+  refused, as with every release: `load_bundle` refuses such a bundle with
+  PIE-R1005, and every call given such a saved job but `inspect_job`
+  refuses it with PIE-R1009 `JOB_COMPATIBILITY`. Recompile from source, or
+  keep an exact `pietto==0.2.5` environment for them.
+- **Repairs of growth.** Parse recovery from a bad token after each item of
+  a comma list, or from a run of declarations that each end early, takes
+  time that grows with the input's length, where `0.2.5` took time that
+  grew with its square
+  ([parse recovery](#parse-recovery-no-longer-slows-quadratically-on-comma-lists-and-declarations));
+  project preparation no longer copies the syntax tree per relation or
+  searches the plan per node
+  ([project preparation](#project-preparation-no-longer-copies-the-syntax-tree-or-searches-the-plan-per-node)),
+  and a project emission checks the project's query-block analysis once
+  per call
+  ([project emission](#project-emission-checks-the-projects-query-block-analysis-once-per-call)).
+  Every diagnostic and every output stay byte for byte.
+
+### Highlights
+
+- **Faster projects.** On Linux x86-64 with pietto-cli-core's
+  standalone `pietto` binary (the installed command adds about 35 ms
+  per command),
+  `check --project` of one module with 960 small queries takes 0.29 s
+  instead of 2.6 s in `0.2.5`, and
+  `emit-sql --project ROOT --all` over 240 queries in eight modules 3.2 s
+  instead of 7.2 s, with byte-identical outputs. See
+  [project preparation](#project-preparation-no-longer-copies-the-syntax-tree-or-searches-the-plan-per-node)
+  and [project emission](#project-emission-checks-the-projects-query-block-analysis-once-per-call).
+- **Import hints that name the remedy.** A call that cannot bind an
+  imported def or relationship says why and what to write: move the
+  declaration to a module that both import, write the right kind in the
+  import, or import it under another name. See
+  [Import hints name the remedy, never a second declaration](#import-hints-name-the-remedy-never-a-second-declaration).
+- **One upgrading page.** [Upgrading](upgrading.md) lists the changes since
+  `0.2.2` in one place, each with the release that made it, and the
+  [project and package guide](project-package.md) covers offline and
+  restricted installs, one `compile_all_sql` call per batch, the importable
+  kinds and which emission contract members are the user's promises.
+- **Linear parse recovery.** Many repeated syntax errors in comma lists
+  and declarations no longer slow `check` and `pietto lsp`. See
+  [parse recovery](#parse-recovery-no-longer-slows-quadratically-on-comma-lists-and-declarations).
+
+### Upgrading from 0.2.5
+
+- **Projects with a window count literal above 9223372036854775807.**
+  Write the count within the signed 64-bit range; `0.2.5` blocked such a
+  query's PostgreSQL SQL, and MySQL rejects the MySQL SQL it wrote.
+- **Scripts that compare diagnostics.** Update the expected messages and
+  `suggestion` of PIE-S2103 and PIE-S2705 for imports of defs and
+  relationships, and the `--all` selector error.
+- **Platforms, interpreters and extras.** Unchanged from `0.2.5`.
+- **Bundles and saved jobs.** Export again from the projects with `0.2.6`;
+  restart every process that imported Pietto.
+
+### Window count literals beyond signed 64 bits in a project
+
+A project now refuses an `ntile` bucket count, a `lag` or `lead` offset or
+an `nth_value` position written as an `Int` literal above
+9223372036854775807, such as `ntile(9223372036854775808)`, as a single file
+does: `PIE-S2104` at the call, ``Invalid arguments for function ntile:
+integer literal must not exceed 9223372036854775807``, in a selected, named,
+QUALIFY or joined window and in projects of either schema version. `check`,
+`explain` and `emit-sql` of the project and the compile API report it, and,
+as any semantic error does, it blocks every table and query of the project,
+not only the one that holds the window. `0.2.5` accepted such a literal in a
+project: `check --project` passed, PostgreSQL SQL was blocked with
+`PIE-B1002`, and MySQL SQL wrote a literal that MySQL rejects when the query
+runs.
+
+### The PostgreSQL routes refuse on Windows before connecting
+
+Windows has no null device to name in libpq's file options, so both
+PostgreSQL routes refuse an attempt there before it connects, after the
+refused environment variables and the pins: `postgres_rows` with
+`AttemptFailed` PIE-R3999 `EXECUTION_NULL_DEVICE`, as `0.2.3` did, and
+`postgres_adbc` with PIE-R2003 `EXECUTION_AMBIENT_CONNECTION_PROFILE`, where
+`0.2.3` gave PIE-R3999 with the cause `FileNotFoundError`, a difference from
+`0.2.3` since `0.2.4` that its notes did not list. The pages that said these
+routes are not refused on Windows now state the refusals, the
+[support matrix](spec/support-matrix-v1.md#interpreters-and-platforms) marks
+both routes unsupported there, where it said not verified, and the PIE-R2003
+row of [diagnostics](spec/diagnostics.md) also covers a connection profile
+that the route cannot isolate. `mysql_rows` and `duckdb_arrow` are still not
+refused there, and nothing is claimed for them.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-R2003 | `postgres_adbc` on Windows, with no refused variable and the pinned driver | `0.2.3`: PIE-R3999, cause `FileNotFoundError`; `0.2.4` and `0.2.5`: PIE-R2003, documented as not refused | PIE-R2003, documented |
+| PIE-R3999 | `postgres_rows` on Windows, with no refused variable and pinned PyArrow | `EXECUTION_NULL_DEVICE`, documented as not refused | `EXECUTION_NULL_DEVICE`, documented |
+
+### `pietto lsp` writes no traceback after an internal error
+
+From `0.2.4`, after an error inside Pietto, the native server writes only
+`pietto lsp: internal error; continuing` to standard error, where `0.2.3`
+also wrote the Python traceback; the session, its replies and its
+diagnostics are unchanged.
+[LSP diagnostics v1](spec/lsp-diagnostics-v1.md#transport-and-lifecycle)
+now says so.
+
+### Documentation corrections
+
+- PIE-S2701 suggests no target for a dependency of a dependency, the
+  importing package's own `package:` spelling, a project-relative path in a
+  package module or a `..` target that leaves the package: it suggests only
+  paths that the importing module can write, in another spelling of the
+  target. `0.2.5`'s notes said that such a target got such suggestions.
+- `0.2.5` retired more refusals with the evaluation of
+  `[capability_environment]` than the three that its notes name.
+  `explain --project`, the only command that read a `schema_version = 4`
+  root through `0.2.4`, also refused with `config_schema` a profile
+  availability blocker, such as an ambiguous profile reference; a target
+  whose base profile is unresolved, is not a `base` profile or names
+  another database family or release; a target overlay listed twice,
+  unresolved, not an `overlay` profile, naming another family or release,
+  or repeating another overlay's extension identity; a blocked profile
+  composition, such as a cycle or a base chain with no root; and a target
+  selected twice. Every command now checks only the table's structure, and
+  restoring any of these refusals stays with the phase that restores the
+  evaluation ([roadmap](roadmap.md#package-compilation-pc)).
+- An error in any selected module of a project, one that no other module
+  imports included, blocks the emission of every table and query, unchanged;
+  [project SQL emission](project-package.md#project-sql-emission) now states
+  this and the `[sources].exclude` way around it.
+
+### Project preparation no longer copies the syntax tree or searches the plan per node
+
+Preparing a project (`pietto check --project`, `pietto emit-sql --project` and the Python
+compile API) no longer copies the whole syntax tree for each relation whose select list or
+`where` clause it types, nor for each expression it types alone: a copy now shares the tree
+until it adds a node. It also searched the whole project plan for each plan node's row output,
+operator and input when it derived relational properties, and the validation of each module's
+canonical inspection document rebuilt the set of a scope's recorded names for each record and
+each deferred reference it checked; both now build what they look up once. On Linux x86-64
+with pietto-cli-core's standalone `pietto` binary, `check --project` of one module with 960
+small queries takes 0.29 s instead of 2.6 s in 0.2.5, and of one module with 480 queries, 160
+of them grouped, 0.19 s instead of 1.7 s; the installed command adds about 35 ms per command.
+Every output is byte-identical.
+
+### Import hints name the remedy, never a second declaration
+
+A call of a def or relationship that the calling module cannot import got
+the hint of `0.1.9`, `...which a module cannot import: declare it in this
+module`, although modules import defs and relationships since `0.1.10`;
+a second declaration is another declaration, not the imported one.
+PIE-S2103 now says why the call does not bind and what to write, and
+PIE-S2705 names the kind of a def or relationship imported under a
+relation or type kind. Only messages and the JSON `suggestion` change:
+every program checks as before, with the same codes, locations and order
+([PIE-S2103, PIE-S2705](spec/diagnostics.md)). A def gets the same texts
+with `def`.
+
+| Code | Case | Before | After |
+| --- | --- | --- | --- |
+| PIE-S2705 | `from "a.pietto" import source OrderCustomer`, where `a.pietto` exports `relationship OrderCustomer` (any relation or type kind) | `Unknown imported declaration: source OrderCustomer from "a.pietto"` | `Imported declaration has another kind: source OrderCustomer from "a.pietto" is a relationship; write relationship OrderCustomer` |
+| PIE-S2103 | a call of `OrderCustomer` after that import | `...of a.pietto, which a module cannot import: declare it in this module` | `...exported by a.pietto, but this module imports it as a source: write relationship OrderCustomer` |
+| PIE-S2103 | a call whose only declaring module imports the calling one | `...of a.pietto, which a module cannot import: declare it in this module` | `...of a.pietto, which imports this module: move it to a module that both import` |
+| PIE-S2103 | a call whose only declaring module has a path that is not valid UTF-8 | `...which a module cannot import: declare it in this module` | `...whose path no Pietto string spells: move it to a module that both import` |
+| PIE-S2103 | a call of a name that the calling module declares, such as `shape OrderCustomer`, or imports otherwise | `...of a.pietto, which a module cannot import: declare it in this module` | `...exported by a.pietto, a name this module already declares or imports: import it with from "a.pietto" import relationship OrderCustomer as <name>, then call <name>(...)` |
+
+### `--all` selectors that match no owner
+
+`emit-sql --project --all`, and `compile_all_sql`, whose selectors match
+no owner said `No public project owner matches the supplied selectors.`,
+although a batch emits every module-level table and query, exported or
+not. It now says `No project owner matches the supplied selectors.`, and
+when `--module` names a module of a dependency package, it says what a
+single owner's selection says: `deps/model/model.pietto is a module of
+dependency package example/model@1.0.0; emit-sql --project emits only the
+root package's tables and queries.` Both stay `INPUT_REJECTED` (exit 2)
+with the error kind `emission_selector`. `compile_all_sql`'s docstring
+now says `every module-level table and query, exported or not` too.
+
+### Parse recovery no longer slows quadratically on comma lists and declarations
+
+Every command that parses Pietto source, `check` and `pietto lsp` among
+them, now recovers from two more shapes of syntax error in time that
+grows with their length, where `0.2.5` took time that grew with its
+square: a bad token after each item of a comma list, such as `a b, `
+repeated in an `order by`, `group by` or `partition by` line, a select
+or `let` line, an `in (...)` list, the arguments of a call or a type,
+the parameters of a relationship, an import or export list, an enum
+line, the fields of a `unique` or `index` declaration or a one-line set
+operation; and a run of declarations that each end early, such as many
+`source` lines that each end after their `=`. This lifts the known
+limitation of `0.2.5` on such repeated errors. The diagnostics do not
+change.
+
+### Project emission checks the project's query-block analysis once per call
+
+Emitting project SQL re-derived the whole project's combined query-block topology and
+reachability to check them before each plan, inspection and emission step of each owner, so in
+`pietto emit-sql --project ROOT --all` (and the Python compile API's `compile_all_sql`) that
+check grew faster than the square of the project. The check now runs once for these exact
+objects inside one call, as the other call-scoped verifications do: once for one owner's
+emission, and once for a whole batch, whose owners each keep their own verification scope
+otherwise. On Linux x86-64 with pietto-cli-core's standalone `pietto` binary,
+`emit-sql --project ROOT --all` over 240 queries in eight modules takes 3.2 s instead of 7.2 s
+in 0.2.5; the installed command adds about 35 ms per command. A batch still grows faster than
+linearly with the project: each owner's source maps still read every module. Every output is
+byte-identical.
+
+### Known limitations of 0.2.6
+
+- A batch's SQL emission, `emit-sql --project ROOT --all` and
+  `compile_all_sql`, still grows faster than linearly with the project:
+  each owner's source maps still read every module.
+- A single file counts a table that a `string_agg`'s internal `order by`
+  reads among the aggregate's inputs, so it accepts a fan-out that a
+  project refuses with PIE-S2333, such as
+  `string_agg(prod.name, ", ", order by lines.id)` over `lines` joined to
+  `prod` by `prod`'s key. The documented rule counts only the value's
+  inputs, and PL.161 (9) (EXT-2) has a later release refuse such a
+  fan-out in a single file too, with PIE-S2381.
+- No fan-out proof uses a GROUP BY key that fixes only part of a declared
+  composite unique key: such an aggregate is refused, with PIE-S2381 in a
+  single file and PIE-S2333 in a project, although each row is read at
+  most once in a group
+  ([joined aggregates](language.md#aggregates-and-grouping)).
+- A package-root project's queries compile and run on the direct routes
+  only: `export_bundle`, saved results and jobs, relay and R2 refuse them
+  with PIE-R1004 `PACKAGE_ROOT_ENTRY` (`export_bundle` of a DuckDB or
+  SQLite query keeps its route's detail). Only the root package's tables
+  and queries are emitted; no command computes a pin (a stale root pin's
+  error states the digest found) or shows the package graph; a diamond
+  in the package graph is refused, and remote packages, version ranges
+  and lockfiles are absent; `schema_version = 3` stays refused
+  everywhere ([what stays refused](project-package.md#what-stays-refused)).
+- Some refusals name too few readers, as in `0.2.5`: `fmt --project` on a
+  `schema_version = 3` root, `emit-sql --project` on schema 1 and the
+  shared schema 3 refusal
+  ([known limitations of 0.2.5](#known-limitations-of-025)).
+- The capability-portability report of `[capability_environment]` is gone
+  until a later phase restores it.
+- The check that refuses a SQLite file held by the calling process reads
+  `/proc/self/fd`; where it cannot, or when the file is opened after
+  Pietto's open, it is not seen: do not open these files with another
+  SQLite library in a process that runs Pietto calls on them
+  ([SQLite file route](execution.md#sqlite-file-route)).
+- A job lock that the process released stays held while a child process
+  that another thread started during the call that held it is alive and
+  has not replaced its image: briefly for a subprocess, but until it exits
+  for a forked worker such as `multiprocessing`'s fork start method on
+  Linux; until then every claim of that lock is refused as busy
+  (PIE-R1009).
+- Linux aarch64 and macOS arm64 are not verified; Windows stays
+  compile-only, and both PostgreSQL routes refuse there.
+- CPython 3.15 installs and nothing is verified there.
+- The [known limitations of 0.2.5](#known-limitations-of-025) that the
+  subsections above do not change still hold, but for its parse recovery
+  item, which
+  [parse recovery](#parse-recovery-no-longer-slows-quadratically-on-comma-lists-and-declarations)
+  lifts, and with them those of `0.2.4` and `0.2.3` that it carries
+  forward.
+
 ## The package compilation public alpha release notes — 0.2.5
 
 **Status:** These notes cover `0.2.5`, the release of package compilation:

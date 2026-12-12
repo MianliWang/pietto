@@ -1618,17 +1618,17 @@ files and `SHA256SUMS` on their GitHub pre-releases.
 Offline or behind a restricted network, the core package installs from its
 one wheel, since it needs no other distribution: check the wheel as above
 and install it with, for example,
-`pip install --no-index pietto-0.2.5-cp313-abi3-manylinux_2_28_x86_64.whl`.
+`pip install --no-index pietto-0.2.6-cp313-abi3-manylinux_2_28_x86_64.whl`.
 The four wheels are 36 MB to 44 MB. An extra also needs its pinned
 packages: download them with the wheel on a machine that reaches PyPI, for
 the target's platform and interpreter, and install from that directory on
 the target:
 
 ```bash
-pip download "pietto[arrow]==0.2.5" --only-binary=:all: --python-version 3.13 \
+pip download "pietto[arrow]==0.2.6" --only-binary=:all: --python-version 3.13 \
     --implementation cp --platform manylinux_2_28_x86_64 \
     --platform manylinux_2_17_x86_64 -d wheelhouse
-pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.5"
+pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.6"
 ```
 
 The `--platform` options name the target's platform tags: on Linux x86-64
@@ -1636,16 +1636,16 @@ the two above, whose second some of the extras' packages need, and the same
 two with `aarch64` on Linux aarch64; on Windows `win_amd64`; on macOS the
 target's own version, such as `macosx_14_0_arm64`, since the pinned
 PyArrow's macOS wheel needs macOS 12.0 or later. Keep the version pinned,
-so that a target without a `0.2.5` wheel fails instead of getting `0.2.3`.
+so that a target without a `0.2.6` wheel fails instead of getting `0.2.3`.
 There is no sdist, so pip never builds Pietto from source; a build from a
 checkout of the release tag
 ([install from a checkout](../README.md#install-from-a-checkout)) is not a
 supported install path, and offline it needs the Rust crates fetched in
 advance.
 
-[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.5`, each
+[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.6`, each
 item with the release that made it.
-Version `0.2.5` rejects bundles and saved jobs produced by `0.2.4` or earlier
+Version `0.2.6` rejects bundles and saved jobs produced by `0.2.5` or earlier
 by code identity; Pietto neither migrates nor rewrites those bytes, so retained
 state needs its matching old environment (see
 [execution](execution.md#known-limitations)). The Pietto extension for VS Code
@@ -1665,8 +1665,8 @@ or its baseline fingerprint and refuses `0.1.10`.
 
 `0.1.11` changed compiled version marks once, from
 `(7, 1, 7, 1)` to `(8, 1, 8, 1)`, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2`,
-`0.2.3`, `0.2.4` and `0.2.5` keep them. Keep an exact `pietto==0.2.4`
-environment for retained `0.2.4` bundles and saved jobs. The new environment refuses incompatible
+`0.2.3`, `0.2.4`, `0.2.5` and `0.2.6` keep them. Keep an exact `pietto==0.2.5`
+environment for retained `0.2.5` bundles and saved jobs. The new environment refuses incompatible
 records with a typed
 failure and does not migrate or rewrite them. Recompile from original
 source, contracts and parameters to create new records in that environment.
@@ -1685,7 +1685,7 @@ published `0.1.10` adds `26.0.0`); it changes
 available dependencies, not the public Python API or CLI. Phase67 result
 modules remain private under `pietto._project`; Phase69 exposes the three
 execution routes and saved-result APIs under `pietto.execution`, whose
-[guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.5` and `requires-python`
+[guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.6` and `requires-python`
 is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-release and PyPI listing determine
 distribution availability once the accepted files are available.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`

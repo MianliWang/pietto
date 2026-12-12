@@ -19,8 +19,8 @@ meant for a second target therefore needs sources of that family and, in a
 project, an emission contract of its own for that target; a contract whose
 target family is not `--dialect`'s fails with `emission_contract_schema`
 ("Emission contract target family conflicts with --dialect.").
-It describes `0.2.5`, whose
-[release notes](release-notes.md#the-package-compilation-public-alpha-release-notes--025)
+It describes `0.2.6`, whose
+[release notes](release-notes.md#the-external-review-public-alpha-release-notes--026)
 give each change. Each row was recorded by running one
 plain example of the family through these commands, with a project emission
 contract that declares every premise
@@ -363,7 +363,7 @@ claims, and this page stays a hand-kept snapshot.
 - From `0.2.4` every row describes the native build, the only
   implementation that a release ships. It gives the bytes that `0.2.3`'s
   Python implementation gives, but for the differences that the
-  [release notes](release-notes.md) of `0.2.4` and `0.2.5` list
+  [release notes](release-notes.md) of `0.2.4`, `0.2.5` and `0.2.6` list
   ([Native validation](development.md#native-validation)).
 - CPython 3.14 is claimed only in the compiler and CLI row, and not in
   `0.2.2`; its extras, its
