@@ -190,8 +190,9 @@ objects behind it, `pietto.semantic.analyze`, `pietto.ir.build_ir`,
 `ScriptIR` and the `.script`, `.model` and `.ir` that the path read, and
 `pietto.sql.emit_postgres_sql` itself; `pietto.generated` and
 `pietto.indentation`; and the limited tool contract of the VS Code
-extension's sync script, which held through `0.2.3` only. The extension
-reads the vocabulary file instead ([alpha surfaces](#alpha-surfaces)).
+extension's sync script, which held through `0.2.3` only. A sync script
+reads the vocabulary file instead ([alpha surfaces](#alpha-surfaces)); the
+extension's own script is ported to it at the extension's next sync.
 
 ## Schema identifiers
 

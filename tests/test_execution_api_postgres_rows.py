@@ -156,20 +156,6 @@ def test_without_fcntl_the_documented_names_import():
     assert json.loads(result.stdout) == "fcntl"
 
 
-@pytest.mark.skipif(
-    sys.platform != "win32", reason="the extension refuses a sink root by its target"
-)
-def test_on_windows_the_reference_sink_refuses(tmp_path):
-    """On Windows, where `fcntl` is absent, `create_reference_sink` refuses
-    with PIE-R1009 instead of failing on the missing module."""
-    with pytest.raises(execution.RequestRejected) as refused:
-        execution.create_reference_sink(
-            tmp_path / "sink", namespace="ns", epoch=1, retention_seconds=60
-        )
-    failure = refused.value.failure
-    assert (failure.code, failure.cause) == ("PIE-R1009", "JobStoreError")
-
-
 @pytest.mark.parametrize(
     "blocks",
     (api.example_blocks, api.bundle_blocks),

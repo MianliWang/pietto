@@ -135,11 +135,13 @@ and emits the `pietto.sql-emission.v1` artifact documented in the
 [Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md),
 or the `pietto.sql-emission.v2` document of a VERIFIED query with header
 parameters ([below](#emit-sql-result)). With `--all`, optional selectors form
-an exact AND filter over public top-level table and query owners in project
+an exact AND filter over the module-level table and query owners, exported
+or not and never a relation `let`, in project
 authority order. JSON stdout emits `pietto.sql-emission.batch.v1`: `{format, status,
 items, failure}`, where each item is `{owner, path, document}` and `document`
 is the complete unmodified v1/v2 single-owner document. `failure` is null for
-normal per-owner completion; a preparation or selector error has no items and
+normal per-owner completion; a preparation or selector error, such as a parse
+or semantic error in any selected module, has no items and
 carries that complete single-owner failure document. An output error also has
 no items and carries its single-owner failure document. The batch exit is
 0 only when every item is VERIFIED, 1 when one or more is BLOCKED and none is
@@ -156,10 +158,10 @@ Exceeding it returns INPUT_REJECTED, exit 2, empty `items` and the
 selectors to reduce the batch. Existing per-item limits are unchanged. This is
 an output-byte limit, not a process-memory limit.
 
-In batch mode `--output DIR` writes on Windows with CPython 3.12.4 or later
+In batch mode `--output DIR` writes on Windows
 and on Linux filesystems that support pinned directory descriptors and atomic
-no-replace installation. Other platforms, macOS and Windows with an earlier
-CPython among them, return INPUT_REJECTED / exit 2 with
+no-replace installation. Other platforms, macOS among them, return
+INPUT_REJECTED / exit 2 with
 `batch_output_platform` before creating DIR; batch stdout remains available.
 DIR must be a new, non-symlink path. The
 command creates it exclusively only when every item is VERIFIED, writes each `artifacts/000000.json` item with
@@ -1312,7 +1314,7 @@ and trust boundaries are summarized in `docs/project-package.md`.
 - [CLI JSON schema version 1](cli-json-v1.md)
 - [Pietto project configuration v1](pietto-config-v1.md)
 - [Current projects and packages](../project-package.md)
-- [Project Explain JSON v1](phase58-slice8-project-explain-json-v1.md)
+- [Project relation columns v1](project-relation-columns-v1.md)
 
 ### Additional project emission forms after 0.1.6
 

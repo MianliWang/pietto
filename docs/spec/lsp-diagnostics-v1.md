@@ -50,8 +50,9 @@ end a valid session; so does a body whose arrays and objects nest more than
 1000 deep, on every supported Python. Batch requests are rejected with
 `-32600`. An error
 inside Pietto does not end the session either: the server writes
-`pietto lsp: internal error; continuing` and the traceback to standard
-error. If the error stops the analysis of a document or root, or the storing
+`pietto lsp: internal error; continuing` to standard error (`0.2.3` also
+wrote the Python traceback; from `0.2.4` no traceback follows). If the error
+stops the analysis of a document or root, or the storing
 or publishing of its result, that document or root keeps no facts and clears
 every diagnostic set it had published, so none stays on a newer text, and
 the next document event analyses it again. A request that the error stops

@@ -34,6 +34,12 @@ contracts are frozen, a release may carry breaking changes: it lists them at
 the top of its
 [release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md),
 and compiled bundles and saved jobs are not migrated between versions.
+`0.2.4` dropped CPython 3.12 and removed the names that only the Python
+implementation gave a meaning, `parse_source(...).ast`, `pietto.semantic`,
+`pietto.ir`, `pietto.sql.emit_postgres_sql`, `pietto.generated` and
+`pietto.indentation`, which now raise `ModuleNotFoundError`, `ImportError` or
+`AttributeError`
+([the removed names](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md#the-python-implementation-is-retired)).
 From the freeze release `0.2.3`, the
 [compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md)
 states what a later `0.2.x` release may change and the
@@ -48,8 +54,14 @@ states.
 
 ## Install
 
-Pietto needs Python 3.13 or later; on Python 3.12 an installer picks
-`0.2.3`, the last release that runs there. Install it from
+Pietto needs CPython 3.13 or later on Linux x86-64 or aarch64 with glibc
+2.28 or later, macOS arm64 11.0 or later or Windows x86-64, the platforms
+with a wheel. Elsewhere, on Python 3.12, musl Linux, macOS x86-64 or Windows
+arm64 among them, an installer silently picks `0.2.3`, the last release with
+a pure wheel. Pin the version you want, as in `pip install "pietto==0.2.5"`,
+so that such an install fails instead; on Python 3.12 pip then reports no
+matching distribution without naming the cause, where uv names the Python
+requirement. Install it from
 [PyPI](https://pypi.org/project/pietto/) into a virtual environment (where
 `python` is not found, the interpreter is usually called `python3`):
 
@@ -70,9 +82,13 @@ x86-64. On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and
 CI runs their tests and smoke-tests the installed wheel, as it also does on
 3.14; `0.2.3` adds CPython 3.14 and this Windows support. Execution is
 not claimed on Windows: no route, saved result, job or extra is qualified
-there. The `sqlite_file` route refuses there (PIE-R2002), the workspace and
-saved-result names need `fcntl`, which Windows CPython lacks, and the other
-routes are not refused.
+there. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
+routes refuse an attempt before it connects, after the refused environment
+variables and the pins, since Windows has no null device to name in libpq's
+file options (`postgres_rows` PIE-R3999 `EXECUTION_NULL_DEVICE`,
+`postgres_adbc` PIE-R2003); the workspace and saved-result names need
+`fcntl`, which Windows CPython lacks, and `create_reference_sink` refuses
+(PIE-R1009); `mysql_rows` and `duckdb_arrow` are not refused.
 The version's
 [GitHub release](https://github.com/MianliWang/pietto/releases) attaches the
 four wheels with `SHA256SUMS`; there is no sdist
@@ -255,7 +271,7 @@ gives every rule and limit.
 - `emit-sql --project` compiles one table or query, or all of them with
   `--all`, against an emission contract (see Project SQL emission below).
   `--all --output DIR` writes files on supported Linux filesystems and, from
-  `0.2.3`, on Windows with CPython 3.12.4 or later; elsewhere, macOS
+  `0.2.3`, on Windows; elsewhere, macOS
   included, use batch stdout, a single `--output FILE` or
   `pietto.compiler.compile_all_sql(...)`.
 - `explain --project` lists the output columns of every table and query.

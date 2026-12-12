@@ -208,6 +208,54 @@ fn test_adbc_refuses_shared_tls_ambient_before_driver_loads() {
     assert!(text.contains("ADBC driver loaded"), "{text}");
 }
 
+/// Windows has no null character device to name in libpq's file options (`connection_uri`): there
+/// `connect` refuses `EXECUTION_AMBIENT_CONNECTION_PROFILE` after the ambient check and the driver
+/// lookup, before the driver opens a database. It runs in a child process with no environment (a
+/// hosted runner sets `PG*` variables, which the ambient check refuses first), and the child's
+/// lookup records that it was reached and answers a library that is never opened.
+#[cfg(windows)]
+#[test]
+fn test_windows_refuses_the_route_at_the_null_device() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOOKED_UP: AtomicBool = AtomicBool::new(false);
+    if std::env::var(CHILD).is_ok() {
+        DRIVER_LIBRARY
+            .set(|| {
+                LOOKED_UP.store(true, Ordering::SeqCst);
+                Ok(std::path::PathBuf::from("pietto-never-opened.dll"))
+            })
+            .expect("the child's only lookup");
+        let artifact = artifact(&fixture_outcome("bag/postgres"));
+        let a = access();
+        let request = prepare_adbc(
+            &artifact,
+            &a,
+            adbc_premise(&a, &artifact, &["public", "pg_catalog"]),
+        )
+        .expect("accepted");
+        let mut owner = PostgresADBCExecution::new(CompiledExecution::Plain(request))
+            .unwrap_or_else(|_| panic!("an owner"));
+        assert_py_err!(
+            connect(&mut owner),
+            ["ExecutionError"],
+            "^EXECUTION_AMBIENT_CONNECTION_PROFILE$"
+        );
+        assert!(
+            LOOKED_UP.load(Ordering::SeqCst),
+            "refused before the driver lookup"
+        );
+        return;
+    }
+    let path = "forge_l5fx_exec::test_execution_postgres_adbc::test_windows_refuses_the_route_at_the_null_device";
+    let output = child(path, "windows", &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// tests/test_execution_postgres_adbc.py::test_explicit_tls_files_cannot_fall_back_to_user_home
 ///
 /// The URI `connect` hands the driver (`connection_uri`, the part of `connect` after the ambient and

@@ -316,3 +316,33 @@ fn test_public_errors_carry_no_credential_or_chained_driver_exception() {
     assert!(!handle.__repr__().contains(PASSWORD));
     assert!(!query.__repr__().unwrap_or_default().contains(PASSWORD));
 }
+
+/// On Windows, where the job store has no `fcntl`, `create_reference_sink` refuses every root
+/// with PIE-R1009 (`JobStoreError`, `WORKSPACE_PATH`) before anything is written.
+#[cfg(windows)]
+#[test]
+fn test_on_windows_the_reference_sink_refuses() {
+    use pietto_execution::execution::_reference_sink::create_reference_sink;
+    use pietto_execution::py::Value;
+    let root = std::env::temp_dir().join(format!("pietto-sink-{}", std::process::id()));
+    let s = |text: &str| Value::Str(pyvalue::PyStr::from(text));
+    let refused = create_reference_sink(
+        &s(root.to_str().expect("UTF-8")),
+        &s("ns"),
+        &Value::Int(1_i64.into()),
+        &Value::Int(60_i64.into()),
+        &Value::Int(1_048_576_i64.into()),
+        &Value::Float(5.0),
+    )
+    .expect_err("refused");
+    let failure = &refused.failure;
+    assert_eq!(
+        (
+            failure.code.as_str(),
+            failure.detail.as_deref(),
+            failure.cause.as_deref()
+        ),
+        ("PIE-R1009", Some("WORKSPACE_PATH"), Some("JobStoreError"))
+    );
+    assert!(!root.exists());
+}

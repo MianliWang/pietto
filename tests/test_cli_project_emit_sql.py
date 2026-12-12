@@ -318,6 +318,32 @@ def test_project_batch_common_semantic_failure_and_text_keep_existing_streams(
     assert err.startswith("pietto.sql-emission.v1 BLOCKED\n")
 
 
+def test_an_unimported_broken_module_blocks_every_owner_until_excluded(
+    tmp_path: Path,
+) -> None:
+    """A semantic error in a selected module that no module imports blocks
+    every owner of the project, and `[sources].exclude` lifts it."""
+    root, _ = batch_project(tmp_path, "postgres")
+    (root / "scratch.pietto").write_text(
+        "query broken:\n    from missing_rows\n    select:\n        id\n",
+        encoding="utf-8",
+    )
+    code, out, err = run(argv(root, "postgres"))
+    assert (code, err) == (1, "")
+    document = failure(out)
+    assert document["status"] == "BLOCKED" and document["blockers"] == []
+    assert {item["location"]["path"] for item in document["diagnostics"]} == {
+        "scratch.pietto"
+    }
+    code, out, err = run(batch_argv(root, "postgres"))
+    batch = batch_document(out)
+    assert (code, err, batch["status"], batch["items"]) == (1, "", "BLOCKED", [])
+    assert batch["failure"]["diagnostics"] == document["diagnostics"]
+    (root / "pietto.toml").write_text(probe.CONFIG + 'exclude = ["scratch.pietto"]\n')
+    code, out, err = run(batch_argv(root, "postgres"))
+    assert (code, err, batch_document(out)["status"]) == (0, "", "VERIFIED")
+
+
 def test_project_batch_keeps_each_owner_outcome_when_one_is_blocked(
     tmp_path: Path,
 ) -> None:

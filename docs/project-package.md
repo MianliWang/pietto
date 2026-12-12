@@ -218,10 +218,12 @@ models/queries.pietto query customers_with_orders
 The JSON form is `pietto.project-relation-columns.v1`, defined with its
 failure states by the [relation columns contract](spec/project-relation-columns-v1.md).
 It reads the facts `check --project` computes and lists no columns while the
-project has an error: diagnostics and errors then go to stderr in the
-`check --project` style, with exit 1 for a source error and exit 2 for a
-root, configuration or file problem. A configuration that does not load, and
-a schema 1 or 3 project, fail with exit 2 in the same document, with the
+project has an error: with `--format text` diagnostics and errors then go to
+stderr in the `check --project` style, and with `--format json` they are the
+document's `diagnostics` and `cli_errors`, with exit 1 for a source error and
+exit 2 for a root, configuration or file problem. A configuration that does
+not load, and a schema 1 or 3 project, fail with exit 2 in the same document,
+with the
 errors `check --project` reports (schema 1 has a `config_schema` error of its
 own, naming `check --project` and the conversion to schema 2). On a package
 root the list holds the root package's tables and queries only, as
@@ -333,8 +335,11 @@ base_profile_name = "base"
 base_profile_release = "r1"
 ```
 
-The [capability environment contract](spec/phase58-slice11-project-capability-environment-authority-v1.md)
-defines profile facts, overlays and the other keys. A package may also declare
+[Configuration](spec/pietto-config-v1.md#capability-environment-table) lists
+profile facts, overlays and the other keys. Every command checks only their
+structure: the table appears in no output, a profile or target is not checked
+against another, and nothing that `check`, `emit-sql` or `explain` does
+depends on it. A package may also declare
 `[[dependencies]]` (`namespace`, `name`, `version`, `sha256`, and a `path` to
 the dependency's directory relative to the declaring package), each pinned by
 its own digest, which is required; the next section has an example.
@@ -798,6 +803,23 @@ same pinned-root trust rules as project sources; legacy-flat projects and
 [README example](../README.md#project-sql-emission)
 and the [Slice13 contract](spec/phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md).
 
+The project is checked as a whole before any owner is emitted, so one
+module's error stops every owner: a parse or semantic error in any selected
+module, one that no other module imports included, makes every table and
+query BLOCKED with every diagnostic of the project in order, and `--all` then
+returns that failure document with no items
+([project CLI JSON v2](spec/project-cli-json-v2.md#emit-sql-result)). A
+VERIFIED document carries every diagnostic of the project too, its warnings.
+`explain --project`, `compile_sql`, `compile_all_sql` and `compile_query`
+follow the same rule, and `fmt --project` refuses the whole run for a module
+that does not parse. A target's refusal is per owner instead: a PIE-B
+blocker blocks its owner and every owner whose SQL reads the refused
+relation, and the others stay VERIFIED; only `--all --output DIR`, which
+writes nothing unless every item is VERIFIED, needs them all. To emit while a
+module is broken, leave it out of the selection with `[sources].exclude`,
+together with every module that imports it, and drop its entries from the
+emission contract.
+
 A package-root project (`schema_version = 4`) is compiled with its whole
 package tree, as `check --project` checks it
 ([Compiling a package-root project](#compiling-a-package-root-project)), and
@@ -816,18 +838,19 @@ as one that names the configuration, a source or the contract is.
 `--format text`, the readable presentation goes to stdout and the file still
 holds the JSON document. Only a VERIFIED artifact is written.
 
-`--all` selects all public top-level tables and queries, or the exact AND
+`--all` selects all module-level tables and queries, exported or not, never
+a relation `let`, or the exact AND
 filter supplied by any of `--module`, `--kind`, and `--name`, in project
 authority order. With `--format json`, stdout is `pietto.sql-emission.batch.v1`;
 `--format text` concatenates the existing per-item text/error presentations.
 Every JSON item embeds
 the byte-identical single-owner v1/v2 document. Its `--output DIR` creates a
-new directory on Windows with CPython 3.12.4 or later and on supported Linux
+new directory on Windows and on supported Linux
 filesystems, writes numbered
 JSON artifacts atomically without replacing existing names, and writes the
 batch `manifest.json` last. On Windows it writes by path and resolves DIR's
 ancestors by path ([project CLI JSON v2](spec/project-cli-json-v2.md)). Other
-platforms, macOS and Windows with an earlier CPython among them, do not
+platforms, macOS among them, do not
 support `--output DIR`: they use batch
 stdout, or call `compile_all_sql(...)`
 of the [Python compile API](#getting-project-sql-from-python), which returns
@@ -1485,9 +1508,13 @@ x86-64. On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and
 CI runs their tests and smoke-tests the installed wheel, as it also does on
 3.14; `0.2.3` adds CPython 3.14 and this Windows support. Execution is
 not claimed on Windows: no route, saved result, job or extra is qualified
-there. The `sqlite_file` route refuses there (PIE-R2002), the workspace and
-saved-result names need `fcntl`, which Windows CPython lacks, and the other
-routes are not refused.
+there. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
+routes refuse an attempt before it connects, after the refused environment
+variables and the pins, since Windows has no null device to name in libpq's
+file options (`postgres_rows` PIE-R3999 `EXECUTION_NULL_DEVICE`,
+`postgres_adbc` PIE-R2003); the workspace and saved-result names need
+`fcntl`, which Windows CPython lacks, and `create_reference_sink` refuses
+(PIE-R1009); `mysql_rows` and `duckdb_arrow` are not refused.
 Other platforms and Python versions are not covered by this evidence
 ([platforms and qualification](capabilities.md#platforms-and-qualification)).
 

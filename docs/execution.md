@@ -118,8 +118,13 @@ integration host; `duckdb_arrow` is qualified on CPython 3.13.13
 (see the support matrix), and `sqlite_file` runs only on Linux x86-64 with
 the measured SQLite build. Execution is not claimed on Windows: no route,
 saved result, job or extra is qualified there. The `sqlite_file` route
-refuses there (PIE-R2002), the workspace and saved-result names need
-`fcntl`, which Windows CPython lacks, and the other routes are not refused.
+refuses there (PIE-R2002); the PostgreSQL routes refuse an attempt before it
+connects, after the refused environment variables and the pins, since
+Windows has no null device to name in libpq's file options (`postgres_rows`
+PIE-R3999 `EXECUTION_NULL_DEVICE`, `postgres_adbc` PIE-R2003, see
+[Errors](#errors)); the workspace and saved-result names need `fcntl`, which
+Windows CPython lacks, and `create_reference_sink` refuses (PIE-R1009);
+`mysql_rows` and `duckdb_arrow` are not refused.
 Running the CLI or `pietto.compiler` on Windows is no execution, job or
 database support. Saved-result workflows are local workspace APIs, and the
 reference sink is a local bounded endpoint. There is no CLI command that
@@ -933,8 +938,13 @@ two routes refuses a result for its width: `PIE-R1004` `LIMIT` for a result
 wider than one batch covers only the PostgreSQL and MySQL routes.
 When an attempt opens, refused environment variables run first; then the
 pinned driver and its selected implementation; then pinned PyArrow; all run
-before a connection. On `duckdb_arrow`, `execute()` has already checked
-PyArrow, and the attempt checks the pinned driver before its session. On
+before a connection. On Windows, which has no null device to name in
+libpq's file options, the PostgreSQL routes then fail the attempt before any
+connection: `postgres_rows` with `PIE-R3999` `EXECUTION_NULL_DEVICE`, and
+`postgres_adbc` with `PIE-R2003` `EXECUTION_AMBIENT_CONNECTION_PROFILE`, a
+connection profile that the route cannot isolate. On `duckdb_arrow`,
+`execute()` has already checked PyArrow, and the attempt checks the pinned
+driver before its session. On
 `sqlite_file` the attempt checks pinned PyArrow, then the file, before it
 opens the file.
 `pyarrow.schema(result)` can instead raise `HandleMisuse`
@@ -2100,7 +2110,7 @@ or a successful semantic check alone establishes none of those premises.
   `sslmode="disable"` case; other interpreters, platforms, server
   versions and setups are not covered by it.
 - The workspace and saved-result names of `pietto.execution` are Linux-only:
-  their modules import the POSIX `fcntl` module, which Windows CPython does not
+  reading one imports the POSIX `fcntl` module, which Windows CPython does not
   have. On Windows, reading any of them, from `create_workspace`, `save` and
   `open_saved_read` to `verified_export`, `recover` and `inspect_job`, raises
   `ModuleNotFoundError` for `fcntl`, and so does

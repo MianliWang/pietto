@@ -6302,6 +6302,15 @@ neighbours stated above. The style page's example, whose `amount` is non-null,
 is not T1; since `0.2.2` (MC G8) MySQL emits it, and levels above it, as the
 chains of levels stated above.
 
+A known limitation: no proof uses a group key that fixes part of a declared
+composite key. With `line_key = unique(order_id, product_id)` on
+`lines`, a query over `lines` with
+`inner join prod on prod.id == lines.product_id`, grouped by
+`lines.order_id`, reads each product at most once in a group, yet
+`string_agg(prod.name, ", ", order by prod.name)` or `count(prod.name)`
+there is refused, with PIE-S2381 in a single file and PIE-S2333 in a
+project; use the two-level route above.
+
 GROUP BY accepts fields and `let` names that rename fields. The grouping
 extensions ROLLUP, CUBE and GROUPING SETS are not available:
 `group by rollup(a)` and `group by cube(a)` are PIE-P1000 at the `(`, whose

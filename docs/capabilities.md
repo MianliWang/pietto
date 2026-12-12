@@ -4,11 +4,21 @@ This page shows, for each feature family, whether `check` accepts it and
 `emit-sql` emits it in a single file (`check FILE`, `emit-sql FILE --dialect
 ...`) and in an explicit-module project (`schema_version = 2`,
 `check --project ROOT`, `emit-sql --project ROOT`), for PostgreSQL and MySQL;
-SQLite single files and the limited DuckDB path of projects have sections of
-their own ([SQLite single files](#sqlite-single-files),
+SQLite single files and projects and the limited DuckDB path of projects
+have sections of their own ([SQLite single files](#sqlite-single-files),
+whose *Projects* item gives SQLite projects,
 [DuckDB local path](#duckdb-local-path)), and
 [Platforms and qualification](#platforms-and-qualification) gathers what the
 other pages claim for each platform.
+Each source names its database family (`postgres.table`, `mysql.table`,
+`sqlite.table` or `duckdb.arrow`), and a target emits only sources of its
+own family: single-file `emit-sql` refuses another family's source with
+PIE-B1000 (a single file knows no `duckdb.arrow`), and a project's emission
+is BLOCKED with PIE-B1001 `source_family_mismatch`. A program
+meant for a second target therefore needs sources of that family and, in a
+project, an emission contract of its own for that target; a contract whose
+target family is not `--dialect`'s fails with `emission_contract_schema`
+("Emission contract target family conflicts with --dialect.").
 It describes `0.2.5`, whose
 [release notes](release-notes.md#the-package-compilation-public-alpha-release-notes--025)
 give each change. Each row was recorded by running one
@@ -151,7 +161,8 @@ refused alike for every target.
 
 - **Projects.** `emit-sql --project ... --dialect sqlite`, `compile_sql` and
   `compile_all_sql` write SQLite SQL for a statement that reads one
-  `sqlite.table` source, in the forms that the table above admits, with query
+  `sqlite.table` source or joins such sources, in the forms that the table
+  above admits, with query
   header parameters, `COLLATE BINARY` at each `Text` comparison, key and
   `count_distinct` argument, and `sum` of an `Int` field whose contract
   `int_range` lies on one side of zero; a mixed-sign range is PIE-B1004
@@ -175,7 +186,13 @@ refused alike for every target.
   `sqlite_join_not_admitted`
   ([SQLite projects](language.md#sqlite-projects), alpha). PostgreSQL, MySQL
   and DuckDB emission refuse such a source with PIE-B1001
-  `source_family_mismatch`.
+  `source_family_mismatch`. A source's shape holds only `Int`, `Text`,
+  `Bool` and `Float` fields: a `Decimal`, `Date`, `Timestamp` or `UUID`
+  field, read or not, blocks every statement that reads the source with
+  PIE-B1003 `sqlite_field_type_not_admitted`. Give the SQLite source a shape
+  that leaves such a column out; the table may still have it, since a
+  contract names only the columns of its shape
+  ([SQL](spec/sqlite-project-v1.md#sql)).
 - **Execution and result reading.** `compile_query(dialect="sqlite")`
   compiles such a project query, and the `sqlite_file` route runs it
   read-only over one caller's file of `STRICT` tables, only on Linux x86-64
@@ -205,6 +222,9 @@ An explicit-module project can compile one limited query over
 `compile_sql` or `compile_query`, and run it in process over the Arrow tables
 that the program supplies with `execute(route="duckdb_arrow")`
 ([DuckDB Arrow route](spec/duckdb-arrow-route-v1.md)), since `0.2.0`.
+The DuckDB SQL serves only that route: it reads the tables
+`temp.main."pietto_arrow_<i>"` that the route builds from the inputs, so it
+does not run against a DuckDB database of your own.
 
 The path is an alpha, read-only executor of one query over Arrow tables:
 `duckdb.arrow` sources joined by `inner` and `left` JOINs on equalities of
@@ -329,12 +349,12 @@ claims, and this page stays a hand-kept snapshot.
 | Capability | Linux x86-64 | Windows x86-64 | macOS | Stated in |
 | --- | --- | --- | --- | --- |
 | Compiler and CLI: `check`, `emit-sql`, `fmt` and `explain` of single files and projects, with PostgreSQL and MySQL SQL | qualified: CPython 3.13 and 3.14, 3.14 not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Install](../README.md#install), [Installing a release](project-package.md#installing-a-release) |
-| `emit-sql --project ROOT --all --output DIR` | qualified on supported Linux filesystems | supported on CPython 3.12.4 or later: written by path into owner-only directories (with no access list on a volume that keeps none, such as FAT32 or exFAT), with DIR's ancestors resolved by path; not in `0.2.2` | not claimed: not supported; batch stdout, one `--output FILE` or `compile_all_sql(...)` instead | [Project SQL emission](project-package.md#project-sql-emission), [What works now](../README.md#what-works-now), [project CLI JSON v2](spec/project-cli-json-v2.md) |
+| `emit-sql --project ROOT --all --output DIR` | qualified on supported Linux filesystems | supported: written by path into owner-only directories (with no access list on a volume that keeps none, such as FAT32 or exFAT), with DIR's ancestors resolved by path; not in `0.2.2` | not claimed: not supported; batch stdout, one `--output FILE` or `compile_all_sql(...)` instead | [Project SQL emission](project-package.md#project-sql-emission), [What works now](../README.md#what-works-now), [project CLI JSON v2](spec/project-cli-json-v2.md) |
 | Python compile API: `compile_sql`, `compile_all_sql` (alpha) | supported; not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Python compile API](spec/python-compile-api-v1.md), [Install](../README.md#install), the [CI workflow](../.github/workflows/ci.yml) |
 | `pietto lsp` (alpha) | supported; not in `0.2.2` | supported, not in `0.2.2`; the extension's `windows-latest` job runs its integration tests against PyPI's `0.2.2` wheel | not claimed | [Editor support](editor-lsp.md), [Install](../README.md#install), [Phase81 scope](roadmap.md#phase81-scope), the [CI workflow](../.github/workflows/ci.yml) |
 | SQLite SQL text and goldens (`emit-sql FILE --dialect sqlite`) | CI-tested | CI-tested | not claimed | [SQLite single files](#sqlite-single-files) |
 | SQLite SQL text, as qualified by running it in process in the tests | qualified only on release `3.53.1` with the source id and the 46 compile options that `QUALIFIED_SQLITE_BUILD` in `rust/crates/pietto-sql/src/sql/sqlite.rs` records, under CPython 3.13.13; every other build, the SQLite of setup-python's interpreters in hosted CI included, is not qualified; natural CI's `Qualified 3.13` job also runs the native cells on uv's CPython 3.13.13 | not claimed: not qualified | not claimed: not qualified | [SQLite single files](#sqlite-single-files), [SQLite target validation](development.md#sqlite-target-validation) |
-| PostgreSQL and MySQL execution: `postgres_rows`, `postgres_adbc` and `mysql_rows`, with the workspace and saved-result calls (alpha) | qualified: CPython 3.13.13 with the lock's exact artifacts on the qualified integration host, PostgreSQL 18.6 and MySQL 8.4.12; the workspace and saved-result calls also need the job store's exact SQLite build and ext4 mounted read-write | not claimed: not qualified, and not refused; the workspace and saved-result names raise `ModuleNotFoundError` for `fcntl` when read | not claimed: the workspace and saved-result calls are Linux-only | [Support matrix](execution.md#support-matrix), [Known limitations](execution.md#known-limitations), row 3 of [Validation runner acceptance](spec/validation-runner-acceptance-v1.md) |
+| PostgreSQL and MySQL execution: `postgres_rows`, `postgres_adbc` and `mysql_rows`, with the workspace and saved-result calls (alpha) | qualified: CPython 3.13.13 with the lock's exact artifacts on the qualified integration host, PostgreSQL 18.6 and MySQL 8.4.12; the workspace and saved-result calls also need the job store's exact SQLite build and ext4 mounted read-write | not claimed: `postgres_rows` and `postgres_adbc` refuse an attempt before it connects (PIE-R3999 `EXECUTION_NULL_DEVICE`, PIE-R2003), and `mysql_rows` is not qualified and not refused; the workspace and saved-result names raise `ModuleNotFoundError` for `fcntl` when read, and `create_reference_sink` refuses (PIE-R1009) | not claimed: the workspace and saved-result calls are Linux-only | [Support matrix](execution.md#support-matrix), [Known limitations](execution.md#known-limitations), row 3 of [Validation runner acceptance](spec/validation-runner-acceptance-v1.md) |
 | `sqlite_file` route with the `arrow` extra (alpha) | runs only on release `3.53.1` with the measured source id and compile options, on x86-64; qualified in process under CPython 3.13.13 | not claimed: refused | not claimed: refused | [SQLite file route](execution.md#sqlite-file-route), [SQLite target validation](development.md#sqlite-target-validation) |
 | DuckDB emission (`--dialect duckdb`) | CI-tested | CI-tested | not claimed | [DuckDB local path](#duckdb-local-path) |
 | `duckdb_arrow` route with the `execute-duckdb` extra (alpha) | qualified: CPython 3.13.13 with DuckDB `2.0.1` built into the wheel (`0.2.3`: `duckdb==2.0.1`, the published `0.2.2`: `2.0.0`) and `pyarrow==26.0.1`, glibc 2.28 or later; CI runs the request checks and seven real queries | not claimed: not qualified | not claimed: not qualified | [Support matrix](execution.md#support-matrix), [DuckDB native qualification](development.md#duckdb-native-qualification) |

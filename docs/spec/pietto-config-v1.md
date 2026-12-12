@@ -133,8 +133,13 @@ string or a value outside the listed ones is `config_schema`:
 - A target overlay: `namespace`, `name` and `release`, each a required
   nonblank string.
 
-What a profile and a target mean is the
-[capability environment contract](phase58-slice11-project-capability-environment-authority-v1.md)'s.
+From `0.2.5` every command checks only this structure. The table appears in
+no output; a profile or target is not checked against another, such as a
+target's base profile against the profiles declared; and nothing that
+`check`, `emit-sql` or `explain` does depends on it. `0.2.4` and earlier
+evaluated it in `explain --project` only, a capability-portability report
+that `0.2.5` retired with the refusals that only it made
+([roadmap](../roadmap.md#package-compilation-pc)).
 
 ## Non-Executable Contract
 
