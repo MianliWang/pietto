@@ -722,3 +722,60 @@ keep the evidence behind these lessons.
   that job cold too, in 46.93 minutes. The first push of a landing that
   changes `Cargo.lock` builds cold, and a job's limit comes from its
   measured cold build.
+
+## Package compilation (PC and PC2)
+
+The [completion audit](../package-compilation/completion-audit.md) keeps
+the evidence behind these lessons.
+
+- **PC-1 — Write a byte-compared test's inputs as bytes.** PC's test
+  `test_fmt_keeps_a_package_target_as_written` wrote its sources with
+  `write_text`, which writes Windows line endings on Windows, and `fmt`
+  keeps a source's line endings, so the test failed only there. No
+  Windows run came between PC's landing and the `0.2.5` release commit,
+  so the `windows.yml` run dispatched on the release commit found it, and
+  the tag went to a repair child. A test that compares bytes writes its
+  inputs as bytes, as the other `fmt` tests do.
+- **PC-2 — Check a test's storage class before it opens a workspace.**
+  PC2.02's test of the direct routes opened a job workspace on any
+  storage. Development runs on unqualified storage had failed it the
+  same way since 2026-12-10, and the failure was filed as environmental;
+  the host's Gate 2 passed it, but `main`'s runtime partitions on hosted
+  storage refuse such a workspace, so PC2's natural CI failed it in the
+  partition that ran it on each runtime and in three aggregate jobs. A
+  failure that appears only off qualified storage is a missing
+  storage-class gate when CI runs the test there: a test that needs a
+  storage class checks it after the checks that need no workspace and
+  before it opens one.
+- **PC-3 — A file that applies a class joins its qualified list in the
+  same commit.** The repair child's first draft applied the storage class
+  in a file that `ci.yml`'s `Qualified 3.13` job did not list, as
+  `tests/test_ci_workflow.py` requires every such file to be; the release
+  batch's audit rated it high. Running that test beside any test that
+  gains a class finds it before an audit.
+- **PC-4 — A readiness wait ends in a stated failure, never a
+  fall-through.** In PC2's first Gate 2 a server's container passed its
+  readiness check inside the container while the port that Docker
+  published for it on the host refused every connection for the whole
+  wait, as another slot's containers were created and removed; the wait
+  fell through silently, and the test failed on the refused connection.
+  The sandbox's server scripts now replace a container whose port never
+  accepts a connection and fail with that reason after three.
+- **PC-5 — Keep the lead's worktrees and agents out of the sandbox while
+  a Gate 2 runs.** During PC2's first Gate 2 the lead started the release
+  commit's preparation in a worktree under the Stage 2 sandbox, whose
+  launcher fails a run when a process other than a Teach client works
+  there during its quiet checks: the check reads each process's working
+  directory. The lead stopped the work within a minute, removed the
+  worktree and started again outside the sandbox; the run's preflight
+  record was empty. When stopping a run's processes, name them by id: a
+  pattern on the command line matched the lead's own shell once.
+- **PC-6 — Check every release condition by script, not by memory.**
+  PL.153 (3) and `AGENTS.md` require the lead's two local rebuilds of
+  the Linux x86-64 wheel by `scripts/rebuild_release_wheel.py`, each
+  byte-equal to CI's wheel. No script checks that they ran: the release
+  script's preflight does not ask for them, and the lead's steps for
+  `0.2.5` replayed those of `0.2.4`, so both publications went out
+  without them, and only the review of `0.2.5`'s records found the gap.
+  A condition that only a person remembers gets skipped; each release
+  condition gets a check that the release script runs.

@@ -601,6 +601,13 @@ PC and PC2 leave these to later owners:
 | Remote packages, under a project-relative directory or a package-qualified path | Phase84 | Phase84's Gate 1 |
 | Persistent cache keys over packages | tentative Phase91 | Phase91's Gate 1 |
 
+PC and PC2 closed with their
+[completion audit](package-compilation/completion-audit.md) after
+`0.2.5`'s publication. Its handoff keeps the owners and latest points
+above, gives S5 to a release after `0.2.5` and the ten-slowest profile to
+Phase84's midpoint, and lists on paper the public surfaces to keep,
+reshape or retire before the first stable release.
+
 ### Tests and maintenance
 
 Batch 2 (M11–M16), one maintenance batch after the `v0.2.1` tag that
