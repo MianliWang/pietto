@@ -610,6 +610,42 @@ notes never select tests. Scheduler/topology/resource-policy changes still need
 existing evidence and separate authority. [C01](spec/validation-consolidation-c01-v1.md)
 bootstraps this procedure without rewriting closed Phase67/S03 history.
 
+## Performance observations
+
+`tests/_pietto_harness_performance.py` holds three explicit observations,
+none of them a test or a CI gate: the compile-time benchmark (`compile`), the
+startup observation (`startup`) and the ten-node profile (`profile`). Its
+docstring is their method and validity rule; timings are never assertions.
+An installed release is observed through a product root whose `src` links to
+the installation's `site-packages`, so two releases run on one interpreter:
+
+```bash
+mkdir REL && ln -s "$VENV/lib/python3.13/site-packages" REL/src
+PYTHONHASHSEED=0 python tests/_pietto_harness_performance.py startup --directory OUT --product-root REL --wheel WHEEL
+python tests/_pietto_harness_performance.py compare BASE/report.json OUT/report.json
+```
+
+The native startup baseline, taken on 2026-12-12 with the `startup` command
+of this file on Linux x86-64 (WSL2, 32 CPUs), CPython 3.13.13,
+`PYTHONHASHSEED=0`, one warmup and five timed passes, the two releases one
+after the other and every pass ending at a one-minute load of 3.1 to 3.26
+(both reports valid): the `0.2.3` pure-Python wheel against the `0.2.5`
+release wheel `pietto-0.2.5-cp313-abi3-manylinux_2_28_x86_64.whl`
+(43,613,141 bytes, SHA-256 `afc59662ff1db6ebf8d6d4e8a15b6732a605dc09c7319739674cca6580a78949`).
+Each command runs in a fresh interpreter; the time is the median from start
+to exit and the memory the peak resident set size.
+
+| Command | `0.2.3` | `0.2.5` |
+| --- | ---: | ---: |
+| `pietto --version` | 179 ms, 37.9 MiB | 38 ms, 30.9 MiB |
+| `pietto check --project` | 456 ms, 58.0 MiB | 41 ms, 43.8 MiB |
+| `pietto emit-sql --project` (one owner) | 680 ms, 74.8 MiB | 47 ms, 53.9 MiB |
+| installed `pietto` package | 15,411,961 bytes | 112,757,642 bytes |
+
+About 20 ms of the native `--version` goes to `importlib.metadata`, which the
+CLI imports to look up its own version (measured alone in a fresh
+interpreter): recorded as the measured lever, not scheduled.
+
 ## SQLite target validation
 
 `tests/test_sql_sqlite_native.py` qualifies the SQL of

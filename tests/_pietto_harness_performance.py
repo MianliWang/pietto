@@ -1,6 +1,7 @@
-"""The compile-time benchmark and the ten-node profile (PL.50 Q9, PL.58).
+"""The compile-time benchmark, the startup observation and the ten-node profile
+(PL.50 Q9, PL.58).
 
-Two workloads, kept apart because they measure different things:
+Three workloads, kept apart because they measure different things:
 
 - **The compile-time benchmark** (``compile``) times the public
   ``pietto.compiler.compile_sql`` over the registered corpus of
@@ -22,6 +23,25 @@ Two workloads, kept apart because they measure different things:
   ``--product-root`` runs another checkout's ``src/pietto`` over the same
   corpus, which this file's own generator writes, so a base and a newer
   checkout compile the same bytes.
+- **The startup observation** (``startup``) runs the console script's
+  ``pietto.cli.main`` in a fresh interpreter for each of three commands,
+  ``--version``, ``check --project`` and one owner's ``emit-sql --project``
+  over the benchmark's first narrow PostgreSQL project, and reports each
+  command's median wall time from start to exit, the peak resident set size
+  of each command's process (``ru_maxrss`` from ``os.wait4``, in KiB; none
+  where the platform has no ``os.wait4``), each command's exit code and
+  output digest, and the bytes and files of the product's ``pietto``
+  package directory, ``__pycache__`` left out, with ``--wheel`` the bytes
+  and SHA-256 of a wheel. ``warmup`` untimed passes run first, then
+  ``repeats`` timed passes, each running every command once in a fixed
+  order; the validity rule and the load records are the benchmark's. The
+  children import ``pietto`` from ``PRODUCT_ROOT/src``, checked once before
+  any timing. An installed product is measured through a product root whose
+  ``src`` is a link to the installation's ``site-packages`` (on Windows a
+  directory junction), so a base and a newer release run on one
+  interpreter, which ``compare`` requires. The report records this file's
+  checkout under its own key; the environment's head, tree and dirty state
+  are null unless the product root is a checkout's root.
 - **The ten-node profile** (``profile``) is the bounded profile of step 4 of
   docs/development.md ("Phase-end acquisition consolidation"): nodes of a
   natural CI's health, each run alone, in a fresh process, under cProfile,
@@ -43,7 +63,8 @@ Timings are observations, never assertions: no command here passes or fails
 on a number. ``compare`` refuses two reports that are not the same
 measurement (format, workload, entry, seeds, units, corpus, workload digest,
 warmup, repeats, unit, clock, Python, implementation and hash seed; a
-profile's format and nodes), a void report and one run without a fixed
+startup report's commands; a profile's format and nodes), a void report and
+one run without a fixed
 ``PYTHONHASHSEED``, and then prints
 no ratio; otherwise it prints the medians side by side. Only valid reports of
 runs that alternate the base and the newer checkout in one session support
@@ -54,6 +75,7 @@ the entry points (tests/test_harness_performance.py). Run it explicitly, from
 the repository root::
 
     python tests/_pietto_harness_performance.py compile --directory OUT
+    python tests/_pietto_harness_performance.py startup --directory OUT --product-root ROOT
     python tests/_pietto_harness_performance.py profile --directory OUT --nodes-file NODES
     python tests/_pietto_harness_performance.py compare BASE.json OTHER.json
 """
@@ -283,6 +305,188 @@ def void_reasons(report: dict[str, Any]) -> list[str]:
     return reasons
 
 
+# ---- the startup observation ----
+
+STARTUP = "fresh-process-cli"
+# The console script's entry, as the installer writes it, with its program name.
+LAUNCHER = (
+    "import sys; from pietto.cli import main; sys.argv[0] = 'pietto'; sys.exit(main())"
+)
+STARTUP_UNIT: Unit = (
+    0,
+    "narrow",
+    "postgres",
+)  # the benchmark's first narrow PostgreSQL unit
+RSS_UNIT = "KiB"
+
+
+def startup_commands(project: Path) -> dict[str, list[str]]:
+    """The observed commands in their fixed order, over ``project``."""
+    return {
+        "version": ["--version"],
+        "check": ["check", "--project", str(project)],
+        "emit-sql": [
+            "emit-sql",
+            "--project",
+            str(project),
+            "--module",
+            "main.pietto",
+            "--kind",
+            "query",
+            "--name",
+            "q",
+            "--dialect",
+            "postgres",
+            "--emission-contract",
+            "contract.json",
+        ],
+    }
+
+
+def run_child(
+    argv: Sequence[str], env: dict[str, str], output: Path
+) -> tuple[int, int | None]:
+    """Run ``argv`` with its output in ``output``: its exit code and its peak
+    resident set size in KiB, or None where the platform has no ``os.wait4``."""
+    with output.open("wb") as sink:
+        child = subprocess.Popen(argv, env=env, stdout=sink, stderr=subprocess.STDOUT)
+        if not hasattr(os, "wait4"):
+            return child.wait(), None
+        _, status, usage = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+    # Linux reports KiB, macOS bytes.
+    rss = usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+    return child.returncode, rss
+
+
+def package_size(package: Path) -> tuple[int, int]:
+    """The bytes and files of ``package``, ``__pycache__`` directories left out."""
+    files = [
+        path
+        for path in package.rglob("*")
+        if path.is_file() and "__pycache__" not in path.relative_to(package).parts
+    ]
+    return sum(path.stat().st_size for path in files), len(files)
+
+
+def startup(
+    root: Path,
+    source: Path,
+    warmup: int = WARMUP,
+    repeats: int = REPEATS,
+    *,
+    run: Callable[
+        [Sequence[str], dict[str, str], Path], tuple[int, int | None]
+    ] = run_child,
+    python: str = sys.executable,
+    clock: Callable[[], int] = time.perf_counter_ns,
+    load: Callable[[], float | None] = _load_one,
+) -> dict[str, Any]:
+    """Observe the commands in fresh processes that import ``pietto`` from
+    ``source``, with the project and the outputs under ``root``."""
+    if type(warmup) is not int or warmup < 0:
+        raise ValueError("warmup must be a non-negative integer")
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("repeats must be a positive integer")
+    projects, workload_digest = write_projects(root / "projects", [STARTUP_UNIT])
+    commands = startup_commands(projects[STARTUP_UNIT])
+    env = {**_child_environment(), "PYTHONPATH": str(source)}
+    output = root / "output"
+    outputs: dict[str, tuple[int, str]] = {}
+    changes: list[str] = []
+    passes: list[list[int]] = []
+    rss: dict[str, list[int | None]] = {name: [] for name in commands}
+    version = ""
+    loads: list[list[float | None]] = []
+    started = _now()
+    for index in range(warmup + repeats):
+        before = load()
+        times = []
+        for name, arguments in commands.items():
+            start = clock()
+            code, peak = run([python, "-c", LAUNCHER, *arguments], env, output)
+            elapsed = clock() - start
+            data = output.read_bytes()
+            seen = (code, hashlib.sha256(data).hexdigest())
+            if index == 0 and name == "version":
+                version = data.decode("utf-8", "replace").strip()
+            first = outputs.setdefault(name, seen)
+            if seen != first:
+                changes.append(f"pass {index}: {name} {first} -> {seen}")
+            times.append(elapsed)
+            if index >= warmup:
+                rss[name].append(peak)
+        if index >= warmup:
+            passes.append(times)
+            loads.append([before, load()])
+    totals = [sum(times) for times in passes]
+    package_bytes, package_files = package_size(source / "pietto")
+    report = {
+        "format": FORMAT,
+        "kind": "startup",
+        "workload": STARTUP,
+        "launcher": LAUNCHER,
+        "commands": {
+            name: [
+                "PROJECT" if a == str(projects[STARTUP_UNIT]) else a for a in arguments
+            ]
+            for name, arguments in commands.items()
+        },
+        "unit_project": label(STARTUP_UNIT),
+        "workload_sha256": workload_digest,
+        "warmup": warmup,
+        "repeats": repeats,
+        "unit": UNIT,
+        "clock": CLOCK,
+        "pass_ns": totals,
+        "pass_seconds": [_seconds(total) for total in totals],
+        "median_pass_seconds": _seconds(statistics.median(totals)),
+        "command_median_seconds": {
+            name: _seconds(statistics.median(times[i] for times in passes))
+            for i, name in enumerate(commands)
+        },
+        "rss_unit": RSS_UNIT,
+        "command_max_rss": {
+            name: None if None in peaks else max(p for p in peaks if p is not None)
+            for name, peaks in rss.items()
+        },
+        "outputs": {name: list(value) for name, value in outputs.items()},
+        "outputs_stable": not changes,
+        "output_changes": changes,
+        "version_output": version,
+        "package_bytes": package_bytes,
+        "package_files": package_files,
+        "started": started,
+        "ended": _now(),
+        "pass_load": loads,
+    }
+    report["void"] = void_reasons(report)
+    return report
+
+
+def _imported_from(python: str, env: dict[str, str]) -> str:
+    """Where a fresh interpreter with ``env`` imports ``pietto`` from."""
+    done = subprocess.run(
+        [python, "-c", "import pietto; print(pietto.__file__)"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.stdout.strip() or done.stderr.strip()
+
+
+def _wheel(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    data = path.read_bytes()
+    return {
+        "name": path.name,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
 # ---- the ten-node profile ----
 
 TOP = 15  # rows of the most-called and self-time lists
@@ -491,9 +695,23 @@ def _git(checkout: Path, *args: str) -> str | None:
     return run.stdout.strip() if run.returncode == 0 else None
 
 
+def _revision(checkout: Path) -> dict[str, Any]:
+    """Head, tree and dirty state of the checkout rooted at ``checkout``; all
+    null for any other directory, so a repository that merely encloses a
+    product root is never reported as the measured product."""
+    top = _git(checkout, "rev-parse", "--show-toplevel")
+    if top is None or Path(top).resolve() != checkout.resolve():
+        return {"head": None, "tree": None, "dirty": None}
+    status = _git(checkout, "status", "--porcelain")
+    return {
+        "head": _git(checkout, "rev-parse", "HEAD"),
+        "tree": _git(checkout, "rev-parse", "HEAD^{tree}"),
+        "dirty": None if status is None else bool(status),
+    }
+
+
 def environment(checkout: Path) -> dict[str, Any]:
     """The facts that make two reports the same measurement, and the host."""
-    status = _git(checkout, "status", "--porcelain")
     return {
         "python": platform.python_version(),
         "implementation": platform.python_implementation(),
@@ -503,9 +721,7 @@ def environment(checkout: Path) -> dict[str, Any]:
         "cpus": os.cpu_count(),
         "pythonhashseed": os.environ.get("PYTHONHASHSEED"),
         "checkout": str(checkout),
-        "head": _git(checkout, "rev-parse", "HEAD"),
-        "tree": _git(checkout, "rev-parse", "HEAD^{tree}"),
-        "dirty": None if status is None else bool(status),
+        **_revision(checkout),
         "load_average": _load(),
     }
 
@@ -609,6 +825,18 @@ _SAME = {
         "unit",
         "clock",
     ),
+    "startup": (
+        "format",
+        "workload",
+        "launcher",
+        "commands",
+        "unit_project",
+        "workload_sha256",
+        "warmup",
+        "repeats",
+        "unit",
+        "clock",
+    ),
     "profile": ("format", "nodes"),
 }
 _SAME_ENVIRONMENT = ("python", "implementation", "pythonhashseed")
@@ -640,7 +868,23 @@ def compare(base: dict[str, Any], other: dict[str, Any]) -> tuple[list[str], lis
         "base:  " + str(base.get("environment", {}).get("head")),
         "other: " + str(other.get("environment", {}).get("head")),
     ]
-    if kind == "compile":
+    if kind == "startup":
+        for name, report in (("base", base), ("other", other)):
+            if not report.get("outputs_stable"):
+                problems.append(f"{name}: outputs changed between passes")
+            problems += [f"{name}: void: {why}" for why in void_reasons(report)]
+        for command, left in base["command_median_seconds"].items():
+            right = other.get("command_median_seconds", {}).get(command)
+            ratio = f" (x{right / left:.3f})" if left and right and not problems else ""
+            peaks = [r.get("command_max_rss", {}).get(command) for r in (base, other)]
+            lines.append(
+                f"{command}: {left} s -> {right} s{ratio};"
+                f" peak RSS {peaks[0]} -> {peaks[1]} {RSS_UNIT}"
+            )
+        lines.append(
+            f"package bytes: {base.get('package_bytes')} -> {other.get('package_bytes')}"
+        )
+    elif kind == "compile":
         for name, report in (("base", base), ("other", other)):
             if not report.get("outputs_stable"):
                 problems.append(f"{name}: outputs changed between passes")
@@ -718,6 +962,12 @@ def main(argv: list[str] | None = None) -> int:
     bench.add_argument("--warmup", type=_positive, default=WARMUP)
     bench.add_argument("--repeats", type=int, default=REPEATS)
     bench.add_argument("--product-root", type=Path, default=ROOT)
+    start = commands.add_parser("startup", help="the startup observation")
+    start.add_argument("--directory", type=Path, required=True)
+    start.add_argument("--warmup", type=_positive, default=WARMUP)
+    start.add_argument("--repeats", type=int, default=REPEATS)
+    start.add_argument("--product-root", type=Path, default=ROOT)
+    start.add_argument("--wheel", type=Path, help="the wheel the product came from")
     prof = commands.add_parser("profile", help="the ten-node profile")
     prof.add_argument("--directory", type=Path, required=True)
     prof.add_argument("--checkout", type=Path, default=ROOT)
@@ -755,6 +1005,30 @@ def main(argv: list[str] | None = None) -> int:
             f" repeats, {len(report['units'])} units, outputs stable:"
             f" {report['outputs_stable']}, statuses {report['statuses']},"
             f" void {report['void'] or 'no'}"
+        )
+        return 0 if report["outputs_stable"] else 1
+    if args.command == "startup":
+        product_root = args.product_root.resolve()
+        source = (product_root / "src").resolve()
+        env = {**_child_environment(), "PYTHONPATH": str(source)}
+        imported = _imported_from(sys.executable, env)
+        if not Path(imported).resolve().is_relative_to(source):
+            raise SystemExit(f"pietto came from {imported}, not {source}")
+        args.directory.mkdir()
+        report = startup(args.directory, source, args.warmup, args.repeats)
+        report["product"] = str(source / "pietto")
+        report["wheel"] = _wheel(args.wheel)
+        report["harness"] = str(Path(__file__).resolve())
+        report["harness_checkout"] = {"checkout": str(ROOT), **_revision(ROOT)}
+        report["environment"] = environment(product_root)
+        (args.directory / "report.json").write_text(
+            json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        print(
+            f"median seconds {report['command_median_seconds']} over {args.repeats}"
+            f" repeats, peak RSS {report['command_max_rss']} {RSS_UNIT}, package"
+            f" {report['package_bytes']} bytes, outputs stable:"
+            f" {report['outputs_stable']}, void {report['void'] or 'no'}"
         )
         return 0 if report["outputs_stable"] else 1
     if args.command == "profile":

@@ -20,6 +20,7 @@ import cProfile
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import pstats
 import subprocess
@@ -241,6 +242,135 @@ def test_compare_reads_only_reports_of_the_same_measurement() -> None:
             "other: run without a fixed PYTHONHASHSEED",
         ], seed
         assert not any("(x" in line for line in lines)
+
+
+def _fake_package(source: Path) -> None:
+    (source / "pietto" / "__pycache__").mkdir(parents=True)
+    (source / "pietto" / "__init__.py").write_bytes(b"x" * 10)
+    (source / "pietto" / "cli.py").write_bytes(b"x" * 5)
+    (source / "pietto" / "__pycache__" / "cli.pyc").write_bytes(b"x" * 99)
+
+
+def test_startup_runs_each_command_in_a_fresh_interpreter(tmp_path: Path) -> None:
+    """Each pass runs the three commands in order through the console
+    script's entry, importing ``pietto`` from the product's sources; warmup
+    passes stay out of the medians and the peaks, and a changed output is
+    reported. The package's bytes leave ``__pycache__`` out."""
+    source = tmp_path / "src"
+    _fake_package(source)
+    calls: list[tuple[list[str], str]] = []
+
+    def run(argv: Any, env: dict[str, str], output: Path) -> tuple[int, int | None]:
+        calls.append((list(argv), env["PYTHONPATH"]))
+        changed = len(calls) == 7  # the second timed pass's first command
+        output.write_bytes(b"changed" if changed else argv[3].encode())
+        return 0, 1000 + len(calls)
+
+    ticks = iter(range(0, 10_000, 5))
+    report = perf.startup(
+        tmp_path / "out",
+        source,
+        1,
+        2,
+        run=run,
+        python="PY",
+        clock=lambda: next(ticks),
+        load=lambda: 1.0,
+    )
+    names = ["version", "check", "emit-sql"]
+    assert len(calls) == 9 and {path for _, path in calls} == {str(source)}
+    for argv, _ in calls:
+        assert argv[:3] == ["PY", "-c", perf.LAUNCHER]
+    assert [argv[3] for argv, _ in calls[:3]] == ["--version", "check", "emit-sql"]
+    assert list(report["commands"]) == names
+    assert report["commands"]["check"] == ["check", "--project", "PROJECT"]
+    assert report["pass_ns"] == [15, 15] and report["void"] == []
+    assert report["command_max_rss"] == {
+        "version": 1007,
+        "check": 1008,
+        "emit-sql": 1009,
+    }
+    assert report["outputs_stable"] is False
+    assert report["output_changes"][0].startswith("pass 2: version")
+    assert (report["package_bytes"], report["package_files"]) == (15, 2)
+    assert report["version_output"] == "--version"
+
+
+def test_a_startup_child_reports_its_exit_code_and_peak_memory(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    code, peak = perf.run_child(
+        [sys.executable, "-c", "import sys; print('x'); sys.exit(3)"],
+        dict(os.environ),
+        output,
+    )
+    assert code == 3 and output.read_bytes().strip() == b"x"
+    if hasattr(os, "wait4"):
+        assert type(peak) is int and peak > 0
+    else:
+        assert peak is None
+
+
+def test_startup_observes_the_installed_product(tmp_path: Path) -> None:
+    """One real pass: every command exits 0 in a fresh interpreter that
+    imports the ``pietto`` these tests import."""
+    import pietto
+
+    source = Path(pietto.__file__).resolve().parent.parent
+    report = perf.startup(tmp_path, source, 0, 1)
+    assert {name: code for name, (code, _) in report["outputs"].items()} == {
+        "version": 0,
+        "check": 0,
+        "emit-sql": 0,
+    }
+    assert report["package_bytes"] > 0 and report["outputs_stable"]
+
+
+def test_only_a_checkouts_root_reports_a_revision(tmp_path: Path) -> None:
+    """A repository that merely encloses a product root is not the product."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    product = tmp_path / "product"
+    product.mkdir()
+    assert perf._revision(product) == {"head": None, "tree": None, "dirty": None}
+    assert perf._revision(tmp_path) == {"head": None, "tree": None, "dirty": False}
+
+
+def test_compare_reads_only_startup_reports_of_the_same_measurement() -> None:
+    base = {
+        "format": perf.FORMAT,
+        "kind": "startup",
+        "workload": perf.STARTUP,
+        "launcher": perf.LAUNCHER,
+        "commands": {"version": ["--version"]},
+        "unit_project": "narrow:0:postgres",
+        "workload_sha256": "w",
+        "warmup": 1,
+        "repeats": 3,
+        "unit": perf.UNIT,
+        "clock": perf.CLOCK,
+        "pass_ns": [1, 1, 1],
+        "pass_load": [[1.0, 1.0]] * 3,
+        "command_median_seconds": {"version": 0.2},
+        "command_max_rss": {"version": 9},
+        "outputs_stable": True,
+        "package_bytes": 7,
+        "environment": {
+            "python": "3.13.13",
+            "implementation": "CPython",
+            "pythonhashseed": "0",
+        },
+    }
+    faster = copy.deepcopy(base)
+    faster["command_median_seconds"]["version"] = 0.05
+    lines, problems = perf.compare(base, faster)
+    assert (
+        problems == []
+        and "version: 0.2 s -> 0.05 s (x0.250); peak RSS 9 -> 9 KiB" in lines
+    )
+    for key, value in (("commands", {}), ("launcher", "other"), ("pass_ns", [1, 1, 9])):
+        other = copy.deepcopy(base)
+        other[key] = value
+        lines, problems = perf.compare(base, other)
+        assert problems and not any("(x" in line for line in lines), key
 
 
 def test_compare_of_two_profiles_shows_verifier_runs_and_missing_bodies() -> None:
