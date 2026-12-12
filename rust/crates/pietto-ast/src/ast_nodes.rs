@@ -1737,11 +1737,44 @@ impl NodeKind {
     }
 }
 
-/// The arena that owns a tree's nodes; one per public call (blueprint 3.6).
+/// The arena that owns a tree's nodes; one per public call (blueprint 3.6). A clone shares the
+/// nodes until either arena pushes one: an arena only grows (each change pushes a node, whose
+/// inlined arguments are set as it is pushed), and most clones, the scratch arenas of type
+/// inference, push none, so cloning no longer copies the whole arena each time (X1).
 #[derive(Clone, Debug, Default)]
 pub struct Ast {
-    nodes: Vec<Node>,
-    inlined: BTreeMap<NodeId, Vec<InlinedArgument>>,
+    nodes: Arc<Vec<Node>>,
+    inlined: Arc<BTreeMap<NodeId, Vec<InlinedArgument>>>,
+}
+
+thread_local! {
+    static NODES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The nodes that arenas have copied on this thread so far, each shared arena's on its first push:
+/// the work count that tests compare at two input sizes (X1).
+#[must_use]
+pub fn nodes_copied() -> usize {
+    NODES_COPIED.get()
+}
+
+fn count_copied(nodes: usize) {
+    NODES_COPIED.set(NODES_COPIED.get() + nodes);
+}
+
+impl Ast {
+    /// The nodes, to push to: copied first while another arena shares them.
+    fn own_nodes(&mut self) -> &mut Vec<Node> {
+        if Arc::get_mut(&mut self.nodes).is_none() {
+            count_copied(self.nodes.len());
+        }
+        Arc::make_mut(&mut self.nodes)
+    }
+
+    /// The inlined arguments, to insert into: copied first while another arena shares them.
+    fn own_inlined(&mut self) -> &mut BTreeMap<NodeId, Vec<InlinedArgument>> {
+        Arc::make_mut(&mut self.inlined)
+    }
 }
 
 impl Ast {
@@ -1832,20 +1865,20 @@ impl Ast {
     /// When the arenas together hold `u32::MAX` nodes or more.
     pub fn append(&mut self, other: Self) -> u32 {
         let offset = u32::try_from(self.nodes.len()).expect("an AST arena holds under 2**32 nodes");
-        self.nodes.reserve(other.nodes.len());
-        for node in &other.nodes {
+        self.own_nodes().reserve(other.nodes.len());
+        for node in other.nodes.iter() {
             let node = node.map_fields(self, &mut |_, raw| raw.rebased(offset));
             self.push_node(node);
         }
-        for (raw, arguments) in other.inlined {
-            self.inlined.insert(raw.rebased(offset), arguments);
+        for (raw, arguments) in Arc::unwrap_or_clone(other.inlined) {
+            self.own_inlined().insert(raw.rebased(offset), arguments);
         }
         offset
     }
 
     pub(crate) fn push_node(&mut self, node: Node) -> NodeId {
         let index = u32::try_from(self.nodes.len()).expect("an AST arena holds under 2**32 nodes");
-        self.nodes.push(node);
+        self.own_nodes().push(node);
         NodeId(index)
     }
 
@@ -1903,12 +1936,12 @@ impl Ast {
         arguments.push(argument);
         let copy = self.node(expression.raw()).clone();
         let raw = self.push_node(copy);
-        self.inlined.insert(raw, arguments);
+        self.own_inlined().insert(raw, arguments);
         Expr::of(self, raw).expect("a copy of an expression is an expression")
     }
 
     pub(crate) fn set_inlined_arguments(&mut self, raw: NodeId, arguments: Vec<InlinedArgument>) {
-        self.inlined.insert(raw, arguments);
+        self.own_inlined().insert(raw, arguments);
     }
 
     pub(crate) fn inlined_arguments_raw(&self, raw: NodeId) -> &[InlinedArgument] {
