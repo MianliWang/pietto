@@ -32,18 +32,18 @@ available only from the explicit Python API described below.
 **Version 0.2.5, public alpha.** Pietto is pre-release. Until its public
 contracts are frozen, a release may carry breaking changes: it lists them at
 the top of its
-[release notes](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/release-notes.md),
+[release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md),
 and compiled bundles and saved jobs are not migrated between versions.
 From the freeze release `0.2.3`, the
-[compatibility policy](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/compatibility-policy-v1.md)
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md)
 states what a later `0.2.x` release may change and the
-[support matrix](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/support-matrix-v1.md)
+[support matrix](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md)
 what each platform, target and route supports; a bundle or saved job made
 by other code is still refused and never migrated, a bundle with
 `PIE-R1005` and a saved job with `PIE-R1009` by every call but
 `inspect_job`, provided every process that imported Pietto restarts after
 the installed code changes, as the policy's
-[bundles and saved jobs](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/compatibility-policy-v1.md#bundles-and-saved-jobs)
+[bundles and saved jobs](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md#bundles-and-saved-jobs)
 states.
 
 ## Install
@@ -76,7 +76,7 @@ routes are not refused.
 The version's
 [GitHub release](https://github.com/MianliWang/pietto/releases) attaches the
 four wheels with `SHA256SUMS`; there is no sdist
-([checking them](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/project-package.md#installing-a-release)).
+([checking them](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#installing-a-release)).
 
 The compiler and CLI need only the core package. The optional extras serve the
 Python APIs, and several combine in one install, for example typed Arrow
@@ -100,11 +100,11 @@ pip install "pietto[arrow,interop-pandas,interop-numpy]"
 | `pietto[arrow,interop-matplotlib]` | `pietto.interop.plot_line` and `plot_scatter` |
 
 Each extra pins exact versions
-([execution install](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/execution.md#install)),
+([execution install](https://github.com/MianliWang/pietto/blob/main/docs/execution.md#install)),
 and every execution extra includes the Arrow pin. An `interop-*` extra pins
 only its target library and installs no PyArrow, so install it beside
 `arrow`, as the table shows
-([Python interoperability](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/interop.md#installing)).
+([Python interoperability](https://github.com/MianliWang/pietto/blob/main/docs/interop.md#installing)).
 Installing an extra never selects a route, grants execution, opens a source or
 qualifies storage.
 
@@ -208,10 +208,10 @@ default) or `strict`; `pietto --help` lists every command.
 
 ## What works now
 
-[Capabilities by mode and target](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/capabilities.md)
+[Capabilities by mode and target](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md)
 shows, for each feature family, what `check` and `emit-sql` do in a single
 file and in a project, on PostgreSQL and on MySQL; the
-[language reference](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/language.md)
+[language reference](https://github.com/MianliWang/pietto/blob/main/docs/language.md)
 gives every rule and limit.
 
 **Single files** (`check FILE`, `emit-sql FILE`, `fmt`, `explain FILE`):
@@ -223,7 +223,7 @@ gives every rule and limit.
 - INNER, LEFT, RIGHT, FULL and CROSS JOINs, `asof left join` and
   `asof inner join`, `any(...)` and `not any(...)` filters, and reusable
   `relationship` predicates, within the
-  [single-file JOIN limits](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/language.md#single-file-joins).
+  [single-file JOIN limits](https://github.com/MianliWang/pietto/blob/main/docs/language.md#single-file-joins).
   An aggregate over JOIN rows must be one that `check` proves free of JOIN
   fan-out.
 - `pietto fmt` formats a file; `pietto explain FILE` prints the semantic
@@ -235,8 +235,8 @@ gives every rule and limit.
   that reads one `sqlite.table` source or joins such sources, which the
   read-only `sqlite_file` execution route, alpha, runs over a caller's file on
   Linux x86-64 with the measured build
-  ([SQLite single files](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/capabilities.md#sqlite-single-files),
-  [SQLite file route](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/execution.md#sqlite-file-route)).
+  ([SQLite single files](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md#sqlite-single-files),
+  [SQLite file route](https://github.com/MianliWang/pietto/blob/main/docs/execution.md#sqlite-file-route)).
   `0.2.0` and `0.2.1` carry only the single-file SQL; `0.2.2` adds
   project mode and the `sqlite_file` route over one source; `0.2.3` adds
   JOINs of sources, range-proved `Int` arithmetic and windows.
@@ -264,7 +264,7 @@ gives every rule and limit.
   and the pinned local packages it depends on as one set of modules, and
   emit, list and format only the root package's own; a module imports from a
   direct dependency with a `package:` target
-  ([compiling a package-root project](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/project-package.md#compiling-a-package-root-project)).
+  ([compiling a package-root project](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#compiling-a-package-root-project)).
 
 **PostgreSQL first, MySQL behind.** New forms reach PostgreSQL first; until a
 form reaches MySQL, it fails closed with a deterministic diagnostic.
@@ -287,7 +287,7 @@ form reaches MySQL, it fails closed with a deterministic diagnostic.
 
 **Editors and Python.** From the freeze release `0.2.3` these interfaces
 change only as the
-[compatibility policy](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/compatibility-policy-v1.md)
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md)
 allows, except the editor features, the DuckDB and SQLite routes and saved
 results, relay, jobs and R2, which stay alpha, each under its own clause.
 
@@ -295,11 +295,11 @@ results, relay, jobs and R2, which stay alpha, each under its own clause.
   and workspace symbols, links on import paths, formatting of the open buffer
   and completion of keywords, builtin names and the names a file writes; the
   Pietto extension for VS Code uses it
-  ([editor support](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/editor-lsp.md)).
+  ([editor support](https://github.com/MianliWang/pietto/blob/main/docs/editor-lsp.md)).
 - `pietto.compiler.compile_sql(...)` and `compile_all_sql(...)` return the
   `emit-sql --project ... --format json` document as bytes, without a
   subprocess
-  ([Python compile API](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/python-compile-api-v1.md)).
+  ([Python compile API](https://github.com/MianliWang/pietto/blob/main/docs/spec/python-compile-api-v1.md)).
 - `pietto.execution` runs a compiled project query through the
   `postgres_rows` or `postgres_adbc` route (PostgreSQL 18.6) or the
   `mysql_rows` route (MySQL 8.4.12), with explicit access and a deployment
@@ -307,7 +307,7 @@ results, relay, jobs and R2, which stay alpha, each under its own clause.
   state. It never accepts SQL text. It also offers local saved-result
   workflows (alpha); for these routes its qualified native profile is CPython
   3.13.13 on Linux x86-64
-  ([execution](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/execution.md)).
+  ([execution](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)).
 - A local analysis path on DuckDB (alpha): `execute(route="duckdb_arrow")`
   is a read-only executor of one query over Arrow tables that the
   program supplies, run in process on DuckDB `2.0.1` with the
@@ -326,23 +326,23 @@ results, relay, jobs and R2, which stay alpha, each under its own clause.
   measure more than 256 MiB together (read by the query or not), are
   refused. It is qualified
   only with CPython 3.13 on Linux x86-64 with glibc 2.28 or later
-  ([DuckDB local path](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/capabilities.md#duckdb-local-path)).
+  ([DuckDB local path](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md#duckdb-local-path)).
   `0.2.0` and `0.2.1` carry only the projection with one `Int` parameter
   comparison, over at most 65,536 rows and 16 MiB; the rest is Phase79's
   second slice, its first tier and its second tier, which `0.2.2` adds
-  ([roadmap](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/roadmap.md#third-dialect)).
+  ([roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md#third-dialect)).
 - `pietto.interop` turns one open `ResultBatch` into a pandas or
   Polars DataFrame, a NumPy array, a SciPy CSR array or a Matplotlib line or
   scatter on the caller's Axes, keeping values exactly in the types and null
   forms that the guide maps; every other field is refused
-  ([Python interoperability](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/interop.md)).
+  ([Python interoperability](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)).
 
 ## Project SQL emission
 
 `emit-sql --project` compiles a `table` or `query` of an explicit-module
 project into the versioned `pietto.sql-emission.v1` JSON artifact
 (`pietto.sql-emission.v2` for a VERIFIED query with header parameters, see
-[project CLI JSON v2](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/project-cli-json-v2.md#emit-sql-result))
+[project CLI JSON v2](https://github.com/MianliWang/pietto/blob/main/docs/spec/project-cli-json-v2.md#emit-sql-result))
 for one selected dialect. The physical relation and column names, storage types and
 value premises come from an emission contract that you write for your
 database; the compiler never connects to it.
@@ -435,59 +435,58 @@ needs named stages (a `WITH` clause), for example for `where`, `group by`, a
 JOIN or a set operation, also needs the statement premise
 `{"key": "identifier_case", "scope": "statement", "value": "quoted_exact"}`
 in `environment`.
-[Project SQL emission](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/project-package.md#project-sql-emission)
+[Project SQL emission](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#project-sql-emission)
 lists every premise with its PostgreSQL and MySQL values and the forms that
 project emission refuses, gives a MySQL contract and describes `--all`, and
 the
-[worked example](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/worked-example.md)
+[worked example](https://github.com/MianliWang/pietto/blob/main/docs/worked-example.md)
 builds a larger project step by step.
 
 ## Roadmap
 
-The [roadmap](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/roadmap.md)
+The [roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md)
 assigns future work to phases, and each phase sets its own scope when it
 starts; none of it is a promise or a date.
 
 | Release | Planned |
 | --- | --- |
 | later `0.2.x` | The work of Phases 84 to 89: remote assets and trust, dependency resolution, more adapters, catalog facts and the compile-time optimizer |
-| `0.3.0` | The next breaking release, once the work of Phases 84 to 89 has shipped in `0.2.x` releases |
 
 The editor support ships on its own extension versions; capability facts are
 still ahead.
 
 ## Documentation
 
-- [Language reference](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/language.md)
-- [Style](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/style.md)
-- [A worked example](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/worked-example.md)
-- [Capabilities by mode and target](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/capabilities.md)
-- [Project and package](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/project-package.md)
-- [Execution](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/execution.md)
-- [Python interoperability](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/interop.md)
-- [Editor support](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/editor-lsp.md)
-- [Release notes](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/release-notes.md)
-- [Roadmap](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/roadmap.md)
-- [Development](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/development.md)
+- [Language reference](https://github.com/MianliWang/pietto/blob/main/docs/language.md)
+- [Style](https://github.com/MianliWang/pietto/blob/main/docs/style.md)
+- [A worked example](https://github.com/MianliWang/pietto/blob/main/docs/worked-example.md)
+- [Capabilities by mode and target](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md)
+- [Project and package](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md)
+- [Execution](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)
+- [Python interoperability](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)
+- [Editor support](https://github.com/MianliWang/pietto/blob/main/docs/editor-lsp.md)
+- [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
+- [Roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md)
+- [Development](https://github.com/MianliWang/pietto/blob/main/docs/development.md)
 
 Public contracts, from the freeze release `0.2.3`, beside the language,
 project and package, execution, interoperability and editor guides above:
-[compatibility policy](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/compatibility-policy-v1.md),
-[support matrix](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/support-matrix-v1.md),
-[CLI JSON v1](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/cli-json-v1.md),
-[diagnostics](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/diagnostics.md),
-[project JSON v2](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/project-cli-json-v2.md),
-[semantic metadata artifact v1](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/semantic-metadata-artifact-v1.md),
-[configuration](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/pietto-config-v1.md),
-[golden fixtures](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/golden-fixture-policy-v1.md),
-[relation column view](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/project-relation-columns-v1.md),
-[Python compile API](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/python-compile-api-v1.md),
-[DuckDB Arrow route](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/duckdb-arrow-route-v1.md),
-[SQLite project mode](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/sqlite-project-v1.md),
-[LSP diagnostics v1](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/lsp-diagnostics-v1.md)
-and [LSP editor facts v1](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/lsp-editor-facts-v1.md);
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md),
+[support matrix](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md),
+[CLI JSON v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/cli-json-v1.md),
+[diagnostics](https://github.com/MianliWang/pietto/blob/main/docs/spec/diagnostics.md),
+[project JSON v2](https://github.com/MianliWang/pietto/blob/main/docs/spec/project-cli-json-v2.md),
+[semantic metadata artifact v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/semantic-metadata-artifact-v1.md),
+[configuration](https://github.com/MianliWang/pietto/blob/main/docs/spec/pietto-config-v1.md),
+[golden fixtures](https://github.com/MianliWang/pietto/blob/main/docs/spec/golden-fixture-policy-v1.md),
+[relation column view](https://github.com/MianliWang/pietto/blob/main/docs/spec/project-relation-columns-v1.md),
+[Python compile API](https://github.com/MianliWang/pietto/blob/main/docs/spec/python-compile-api-v1.md),
+[DuckDB Arrow route](https://github.com/MianliWang/pietto/blob/main/docs/spec/duckdb-arrow-route-v1.md),
+[SQLite project mode](https://github.com/MianliWang/pietto/blob/main/docs/spec/sqlite-project-v1.md),
+[LSP diagnostics v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/lsp-diagnostics-v1.md)
+and [LSP editor facts v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/lsp-editor-facts-v1.md);
 the compatibility policy lists the
-[surfaces that stay alpha](https://github.com/MianliWang/pietto/blob/v0.2.5/docs/spec/compatibility-policy-v1.md#alpha-surfaces).
+[surfaces that stay alpha](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md#alpha-surfaces).
 
 ## Install from a checkout
 
@@ -514,10 +513,10 @@ uv pip install --python /tmp/pietto-arrow/bin/python "$(ls ./dist/pietto-*-cp313
 ## License
 
 Pietto is released under the
-[MIT License](https://github.com/MianliWang/pietto/blob/v0.2.5/LICENSE).
+[MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
 Third-party material in the wheels and the source archive is listed
-in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/v0.2.5/THIRD_PARTY_NOTICES.md),
+in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
 with the original license texts in
-[LICENSES/](https://github.com/MianliWang/pietto/tree/v0.2.5/LICENSES).
+[LICENSES/](https://github.com/MianliWang/pietto/tree/main/LICENSES).
 The Pietto logo artwork in `docs/assets/brand/` is © Mianli Wang, all rights
 reserved, and is not covered by the MIT License that applies to the code.

@@ -127,9 +127,12 @@ before `0.2.4` (PL.98 (4), PL.127).
 Phase82 and Phase83 also used `0.2.x`, and no release is called `1.0`:
 Phase90, the Rust rewrite, planned to release as `0.3.0` (PL.51), released
 as `0.2.4`, which PL.152 (1) numbers so, on 2026-12-10 under PL.153 (1)
-(PL.155), and every release until the work of Phases 84–89 has shipped is
-a `0.2.x`, `0.3.0` being the release after it (PL.152 (2)). The extension
-follows its own version line.
+(PL.155). Every release after it is a `0.2.x` until the owner names the
+switch to `0.3.x` (PL.158 (3)); PL.152 (2) had made `0.3.0` the release
+after the work of Phases 84–89. `0.2.5`, which carries the
+package-compilation work package PC and its package-root completion PC2
+(PL.156 (2)), was published on 2026-12-11 (PL.157). The extension follows
+its own version line.
 
 `0.2.0` requires PostgreSQL and MySQL within the MySQL cadence below, one
 local analysis path (the limited DuckDB path of Phase79, not a complete third
@@ -478,14 +481,18 @@ switch in this section read so.
 On 2026-12-08 the owner also renumbered the releases (PL.152): the switch,
 planned as `0.3.0`, is `0.2.4`, and every release until the work of Phases
 84–89 has shipped is a `0.2.x`, the first releases of Phase87's field and
-of the optimizer of Phases 88 and 89 among them; `0.3.0` is the release
-after all of it, and what PL.143 (6) kept for `0.4.0`, Nullability v2 and
-the optimizer's default among it, waits for `0.3.0`, as the lead reads
-PL.152 (2). Where this page says `0.3.0` for the switch it reads `0.2.4`,
-a `0.2.x` for a release before the switch reads a release before `0.2.4`,
-a `0.3.x` reads a `0.2.x` after `0.2.4`, `0.4.0` reads `0.3.0`, and the
-last `0.2.x` release or wheel is `0.2.3`, which stays the regression
-reference.
+of the optimizer of Phases 88 and 89 among them. PL.152 (2) made `0.3.0`
+the release after all of it, but on 2026-12-11 the owner made every later
+release a `0.2.x` until the owner names the switch to `0.3.x`
+(PL.158 (3)), and what PL.143 (6) kept for `0.4.0`, Nullability v2 and the
+optimizer's default among it, has no version until the owner names one,
+as the lead reads PL.158 (3). Where this page says `0.3.0` for the switch
+it reads `0.2.4`; a `0.2.x` for a release before the switch reads a
+release before `0.2.4`; a `0.3.x` that PL.143 (6) or PL.150 names reads a
+`0.2.x` after `0.2.4`; `0.4.0`, and a `0.3.0` after the work of Phases
+84–89, read the next breaking release, which has no version until the
+owner names one (PL.158 (3)); and the last `0.2.x` release or wheel is
+`0.2.3`, which stays the regression reference.
 
 On 2026-11-29 the owner chose that the stage builds Rust in a sandbox off
 `main` by the flow of Google's `migrate-to-rust` skill (PL.112). There no

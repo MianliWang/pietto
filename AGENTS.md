@@ -193,8 +193,8 @@ paths, formatting, and ordinary hashes do not require new authority.
 
 ## Releases
 
-- Every release is a `0.2.x` until the work of Phases 84–89 has shipped;
-  `0.3.0` is the release after it (PL.152).
+- Every release is a `0.2.x` until the owner names the switch to `0.3.x`
+  (PL.158 (3)).
 - A release's approval names its scope, bytes and channel, and its version
   follows the owner's numbering rule; a change the owner did not make to any
   of them goes back to the owner (PL.154 (1)).

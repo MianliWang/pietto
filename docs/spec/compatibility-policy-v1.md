@@ -10,7 +10,7 @@ way ([The releases after `0.2.4`](#the-releases-after-024)).
 Its rules come from
 the owner's answers that the [decision record](../decisions.md) keeps as
 PL.99–PL.102, PL.105, PL.109, PL.117, PL.120, PL.127, PL.130, PL.134,
-PL.143 and PL.152, with the readings recorded beside them and the lead's rulings of
+PL.143, PL.152 and PL.158, with the readings recorded beside them and the lead's rulings of
 PL.131; [Before the first stable release](#before-the-first-stable-release)
 comes from PL.150 and governs where another section of this policy, or a
 freeze clause of a contract page that [Scope](#scope) names, differs.
@@ -266,8 +266,8 @@ the switch to the Rust implementation, carries only that switch and the
 breaking items it needs (PL.152 (1)), such as the retirements under
 [Python surface and module boundary](#python-surface-and-module-boundary),
 which its release notes list at the top; every other breaking item waits
-for `0.3.0`, the next breaking release
-([The releases after `0.2.4`](#the-releases-after-024)).
+for the next breaking release
+([The releases after `0.2.4`](#the-releases-after-024), PL.158 (3)).
 A deprecation is written only in the documentation.
 
 In the owner's words: "现在处于高速迭代状态，在1.0之前不承诺老版本兼容性。"
@@ -288,12 +288,13 @@ such a release aims at compatible changes, compatible openings of
 documented refusals and the repairs that
 [correctness and fail-open repairs](#correctness-and-fail-open-repairs)
 allow, and its release notes list each repair at the top and each other
-difference in one line. Every release until the work of Phases 84 to 89
-has shipped is a `0.2.x` release (PL.152 (2)), and that work may first
-ship in one of them, as additions that are off by default. The breaking
-items that PL.117 deferred, such as Nullability v2 and a default for the
-compile-time optimizer, wait for `0.3.0`, the release after that work
-(PL.143 (6), PL.152 (2)).
+difference in one line. Every release after `0.2.4` is a `0.2.x` release
+until the owner names the switch to `0.3.x` (PL.158 (3)), and the work of
+Phases 84 to 89 may first ship in one of them, as additions that are off
+by default (PL.152 (2)). The breaking items that PL.117 deferred, such as
+Nullability v2 and a default for the compile-time optimizer, wait for the
+next breaking release, which has no version until the owner names one
+(PL.143 (6), PL.158 (3)).
 
 ## Before the first stable release
 
@@ -357,8 +358,9 @@ before `1.0`.
   difference between them is a registered repair, a compatible addition or
   a compatible opening.
 - **After `0.2.4`.** `0.2.3`, the last release before `0.2.4`, stays the
-  regression reference of `0.2.4` and the releases after it until `0.3.0`
-  (PL.143 (6), PL.152 (2)). The implementation in the repository is their
+  regression reference of `0.2.4` and the releases after it until the next
+  breaking release
+  (PL.143 (6), PL.158 (3)). The implementation in the repository is their
   daily reference and `0.2.4` their anchor. Each difference of such a
   release from `0.2.3` on the reference interpreter is a repair, a
   difference that the release notes of `0.2.4` or of a later release list

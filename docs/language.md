@@ -846,7 +846,8 @@ and declare `email: Email | None` where the value may be None. The retired
 spellings `T not null` and `T nullable` are PIE-P1000 too, with a suggestion
 to write `T` or `T | None`. A field of a source without a shape keeps unknown
 nullability. These nullability rules, Nullability v1, freeze with `0.2.3`; a
-Nullability v2 is not part of `0.2.x`.
+Nullability v2 waits for the next breaking release, which has no version
+until the owner names one (PL.143 (6), PL.158 (3)).
 
 ```pietto
 type Age = Int:
