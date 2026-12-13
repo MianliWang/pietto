@@ -58,16 +58,6 @@ pub struct LoadedRootPackage {
     pub content_digest: String,
 }
 
-/// py: `_project/package_loader.py:91`: one integrity-verified root package whose modules did not
-/// all load. Its verified manifest still declares the dependencies; it is never planned. No load
-/// produces one now that no load parses (see the module comment).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VerifiedRootPackage {
-    pub located_root: Arc<LocatedRootPackage>,
-    pub catalog: Arc<TypedRootPackageAssetCatalog>,
-    pub content_digest: String,
-}
-
 /// py: `_project/package_loader.py:106`: one complete loaded package or private error and
 /// diagnostic facts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -75,8 +65,6 @@ pub struct PackageLoadResult {
     pub loaded_package: Option<Arc<LoadedRootPackage>>,
     pub errors: Vec<Error>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
-    /// Present only when loading failed after the content digest verified.
-    pub verified_package: Option<Arc<VerifiedRootPackage>>,
 }
 
 /// py: `_project/package_loader.py:126`
@@ -102,8 +90,6 @@ pub struct _PackageContentLoadResult {
     pub content: Option<Arc<_LoadedPackageContent>>,
     pub errors: Vec<Error>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
-    /// The catalog and digest of content that verified but did not parse.
-    pub verified: Option<(Arc<TypedRootPackageAssetCatalog>, String)>,
 }
 
 /// py: `_project/package_loader.py:175`: compute frozen D1 framing over exact package-local bytes
@@ -129,9 +115,7 @@ pub fn _compute_package_content_sha256(manifest_bytes: &[u8], assets: &[(&str, &
         .collect()
 }
 
-/// py: `_project/package_loader.py:210`: load and verify one exact located root package. Python
-/// also parses its modules; this load does not (see the module comment), so it never fails
-/// after the content digest verified and `verified_package` stays `None`.
+/// Load and verify a located root package without parsing modules.
 /// `frames` counts Python frames as in [`crate::_project::config`].
 #[must_use]
 pub fn _load_root_package_with(
@@ -153,18 +137,10 @@ pub fn _load_root_package_with(
         },
     );
     let Some(content) = content_result.content else {
-        let verified_package = content_result.verified.map(|(catalog, content_digest)| {
-            Arc::new(VerifiedRootPackage {
-                located_root: Arc::clone(located_root),
-                catalog,
-                content_digest,
-            })
-        });
         return PackageLoadResult {
             loaded_package: None,
             errors: content_result.errors,
             diagnostics: content_result.diagnostics,
-            verified_package,
         };
     };
 
@@ -184,7 +160,6 @@ pub fn _load_root_package_with(
         })),
         errors: Vec::new(),
         diagnostics: content_result.diagnostics,
-        verified_package: None,
     }
 }
 
@@ -221,13 +196,11 @@ fn content_result(
     content: Option<Arc<_LoadedPackageContent>>,
     errors: Vec<Error>,
     diagnostics: Vec<Arc<Diagnostic>>,
-    verified: Option<(Arc<TypedRootPackageAssetCatalog>, String)>,
 ) -> _PackageContentLoadResult {
     _PackageContentLoadResult {
         content,
         errors,
         diagnostics,
-        verified,
     }
 }
 
@@ -235,8 +208,7 @@ fn content_result(
 /// manifest authority; `digest_mismatch` gives, from the digest found, the message that names
 /// the pin its content digest is checked against.
 /// Verifies ([`_verify_package_content`]), then re-verifies the package root, as Python does
-/// after it parses. Nothing parses here (see the module comment), so `diagnostics` is empty and
-/// `verified` is `None`.
+/// after it parses. Nothing parses here (see the module comment), so `diagnostics` is empty.
 #[must_use]
 pub fn _load_package_content(
     pinned_root: &ProjectPinnedRoot,
@@ -253,16 +225,16 @@ pub fn _load_package_content(
         digest_mismatch,
     ) {
         Ok(verified) => verified,
-        Err(errors) => return content_result(None, errors, Vec::new(), None),
+        Err(errors) => return content_result(None, errors, Vec::new()),
     };
 
     if let Some(root_error) =
         _verify_package_root(pinned_root, package_root_path, package_root_state)
     {
-        return content_result(None, vec![root_error], Vec::new(), None);
+        return content_result(None, vec![root_error], Vec::new());
     }
 
-    content_result(Some(Arc::new(verified)), Vec::new(), Vec::new(), None)
+    content_result(Some(Arc::new(verified)), Vec::new(), Vec::new())
 }
 
 /// The verify half of `_load_package_content` (py: lines 345-440): the manifest, the typed

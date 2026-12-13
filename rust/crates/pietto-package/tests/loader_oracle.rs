@@ -115,14 +115,10 @@ fn render(result: &PackageLoadResult) -> Json {
             ),
         ])
     });
-    let verified = result.verified_package.as_ref().map_or(Json::Null, |v| {
-        arr([paths(&v.catalog.assets), text(Some(&v.content_digest))])
-    });
     obj(vec![
         ("errors", errors(&result.errors)),
         ("diagnostics", diagnostics),
         ("loaded", loaded),
-        ("verified", verified),
     ])
 }
 
@@ -190,7 +186,7 @@ const PARSED: &[&str] = &["syntax_error", "bad_utf8", "items", "nested"];
 /// `package_compilation::root_load_errors_are_rebased_onto_the_root_mount` shows.
 const REGISTERED_DIFFERENCES: &[&str] = &["wrong_pin"];
 
-/// The dump's `result` without the parsed `modules` of a loaded package.
+/// Omit both parse-only fields from the old loader result.
 fn unparsed(result: &Json) -> Json {
     let drop = |value: &Json, key: &str| match value {
         Json::Object(pairs) => Json::Object(
@@ -202,7 +198,7 @@ fn unparsed(result: &Json) -> Json {
         ),
         other => other.clone(),
     };
-    match result {
+    match &drop(result, "verified") {
         Json::Object(pairs) => Json::Object(
             pairs
                 .iter()

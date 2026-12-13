@@ -1,15 +1,12 @@
 //! A dependency's `source` (Phase84 J1): the https location grammar and its reasons, the key in
 //! manifest schemas 1 to 3, its decoded-TOML escapes, and the conflict text that shows it.
 
-use std::sync::Arc;
-
 use pietto_package::_project::package_load_plan::_build_package_load_plan_with;
 use pietto_package::_project::package_manifest::{
     _HTTPS_LOCATION_BYTE_LIMIT, _https_location_refusal, _normalize_package_manifest_at_path,
     HttpsLocationAuthor,
 };
 use pietto_package::_project::package_rejection::_diagnose_blocker;
-use pietto_package::py::LoadedRootPackageOrVerifiedRootPackage;
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 
 use crate::forge::{self, FRAMES, MANIFEST_PATH, Manifest};
@@ -287,10 +284,7 @@ fn conflict_message(tag: &str, sources: [Option<&str>; 2]) -> Option<String> {
         &Manifest::package(1).with_tail(entries.join("\n")).bytes(),
     );
     let root = forge::load_root(&project, "root", &root_digest);
-    let result = _build_package_load_plan_with(
-        &LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(Arc::clone(&root)),
-        FRAMES,
-    );
+    let result = _build_package_load_plan_with(&root, FRAMES);
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     result
         .blockers

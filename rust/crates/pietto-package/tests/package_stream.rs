@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pietto_package::_project::package_load_plan::{
-    _build_package_load_plan_with, _validate_dependency_occurrences, DeclaringPackage,
-    LoadedPackage, PackageDependencyOccurrence,
+    _build_package_load_plan_with, _validate_dependency_occurrences, LoadedPackage,
+    PackageDependencyOccurrence,
 };
 use pietto_package::_project::package_loader::{
     _compute_package_content_sha256, LoadedRootPackage, PACKAGE_CONTENT_DOMAIN,
@@ -16,7 +16,6 @@ use pietto_package::_project::package_loader::{
 use pietto_package::_project::package_stream::{
     _PACKAGE_STREAM_BYTE_LIMIT, _decode_package_stream, PackageStreamError, PackageStreamStage,
 };
-use pietto_package::py::LoadedRootPackageOrVerifiedRootPackage;
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use sha2::{Digest, Sha256};
 
@@ -83,8 +82,7 @@ fn root_declaring(project: &Path, pin: &str, extra: &[[&str; 5]]) -> Arc<LoadedR
 }
 
 fn first_occurrence(root: &Arc<LoadedRootPackage>) -> Arc<PackageDependencyOccurrence> {
-    let declaring =
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(Arc::clone(root)));
+    let declaring = LoadedPackage::LoadedRootPackage(Arc::clone(root));
     let validated = _validate_dependency_occurrences(&declaring);
     assert!(validated.ok(), "{:?}", validated.errors);
     Arc::clone(&validated.occurrences[0])
@@ -396,10 +394,7 @@ fn assert_decodes_as_it_loads(tag: &str, package: &Package) -> Vec<String> {
     let stream = package.stream();
     let root = root_declaring(&project, &sha256_hex(&stream), &[]);
     let occurrence = first_occurrence(&root);
-    let planned = _build_package_load_plan_with(
-        &LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(Arc::clone(&root)),
-        FRAMES,
-    );
+    let planned = _build_package_load_plan_with(&root, FRAMES);
     let decoded = _decode_package_stream(&occurrence, &stream, LOAD_FRAMES);
     match decoded {
         Ok(_) => assert!(planned.plan.is_some(), "{:?}", planned.errors),

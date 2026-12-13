@@ -23,13 +23,12 @@ use sha2::{Digest, Sha256};
 use crate::_project::discovery::_SELECTED_STATUS;
 use crate::_project::package_load_plan::{
     _build_package_load_plan_with, _dependency_prefix, _package_canonical_path, _package_catalog,
-    _package_coordinate, _package_project_path, DeclaringPackage, LoadedPackage, same_package,
+    _package_coordinate, _package_project_path, LoadedPackage, same_package,
 };
 use crate::_project::package_loader::{_error, _load_root_package_with};
 use crate::_project::package_locator::_locate_root_package;
 use crate::_project::package_manifest::_PACKAGE_MANIFEST_FILENAME;
 use crate::_project::package_rejection::{_coordinate_text, _diagnose_blocker, _occurrence_text};
-use crate::py::LoadedRootPackageOrVerifiedRootPackage;
 
 type Error = Arc<ProjectDiscoveryError>;
 
@@ -163,10 +162,7 @@ pub fn load_package_compilation(
             .collect());
     };
 
-    let plan_result = _build_package_load_plan_with(
-        &LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(Arc::clone(root)),
-        frames.saturating_sub(1),
-    );
+    let plan_result = _build_package_load_plan_with(root, frames.saturating_sub(1));
     let Some(plan) = &plan_result.plan else {
         let mount = plan_result.failed.as_ref().map_or(root_mount, |failed| {
             failed.occurrence.resolved_project_path.as_str()
@@ -187,22 +183,16 @@ pub fn load_package_compilation(
         return Err(errors);
     };
 
-    let same = |a: &LoadedPackage, b: &LoadedPackage| {
-        same_package(
-            &DeclaringPackage::LoadedPackage(a.clone()),
-            &DeclaringPackage::LoadedPackage(b.clone()),
-        )
-    };
     let mut packages = Vec::new();
     let mut coordinates = Vec::new();
     let mut modules: Vec<Module> = Vec::new();
     let mut refusals = Vec::new();
     for (position, entry) in plan.entries.iter().enumerate() {
-        let declaring = DeclaringPackage::LoadedPackage(entry.package.clone());
-        let coordinate = Arc::clone(_package_coordinate(&declaring));
-        let mount = _package_project_path(&declaring);
-        let canonical = _package_canonical_path(&declaring);
-        let catalog = _package_catalog(&declaring);
+        let declaring = &entry.package;
+        let coordinate = Arc::clone(_package_coordinate(declaring));
+        let mount = _package_project_path(declaring);
+        let canonical = _package_canonical_path(declaring);
+        let catalog = _package_catalog(declaring);
         // ProjectModuleIdentity is the authority on K; a mount that gives an asset no K refuses
         // its whole package.
         let keys = catalog
@@ -256,7 +246,7 @@ pub fn load_package_compilation(
             .map(|edge| {
                 plan.entries
                     .iter()
-                    .position(|target| same(&target.package, &edge.package))
+                    .position(|target| same_package(&target.package, &edge.package))
                     .expect("a planned dependency")
             })
             .collect();

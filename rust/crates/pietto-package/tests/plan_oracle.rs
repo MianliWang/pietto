@@ -2,8 +2,8 @@
 //! and its rejection diagnostics (`package_rejection._diagnose_blocker` for each blocker) against
 //! the oracle dump (`tools/pbase/dump_plan.py`): each case writes its packages, loads the root
 //! package, plans with the recorded frames and diagnoses the blockers. Python parses each module;
-//! no Rust load does since PC2.09, so the cases a parse decides ([`PARSED`]) are skipped, and the
-//! dump's package inspection, retired with the explain document, is not compared. The dump's
+//! no Rust load does since PC2.09. The vectors exclude the four parse-only cases
+//! and the comparison skips the retired package inspection document. The dump's
 //! generator retired, so the vectors are kept by hand; Phase85 moved its `diamond` case, a tree
 //! that now plans, to `package_compilation.rs`.
 #![cfg(unix)]
@@ -14,12 +14,11 @@ use std::sync::Arc;
 use pietto_diag::errors::Diagnostic;
 use pietto_package::_project::package_load_plan::{
     _build_package_load_plan_with, _coordinate_text, _package_coordinate, _package_project_path,
-    DeclaringPackage, DependencyLocatorKind, LoadedPackage, PackageDependencyOccurrence,
+    DependencyLocatorKind, LoadedPackage, PackageDependencyOccurrence,
 };
 use pietto_package::_project::package_loader::_load_root_package_with;
 use pietto_package::_project::package_locator::_locate_root_package;
 use pietto_package::_project::package_rejection::_diagnose_blocker;
-use pietto_package::py::LoadedRootPackageOrVerifiedRootPackage;
 use pietto_project_base::_project::path_trust::_pin_project_root;
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectRootPackageActivation};
 use pyvalue::json::{DumpsOptions, Key, Value as Json};
@@ -94,23 +93,16 @@ fn diagnostics(values: &[Arc<Diagnostic>]) -> Json {
     }))
 }
 
-fn package(p: &DeclaringPackage) -> Json {
+fn package(p: &LoadedPackage) -> Json {
     let kind = match p {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(_)) => "LoadedRootPackage",
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(_)) => {
-            "LoadedDependencyPackage"
-        }
-        DeclaringPackage::VerifiedRootPackage(_) => "VerifiedRootPackage",
+        LoadedPackage::LoadedRootPackage(_) => "LoadedRootPackage",
+        LoadedPackage::LoadedDependencyPackage(_) => "LoadedDependencyPackage",
     };
     arr([
         text(Some(kind)),
         text(Some(&_coordinate_text(_package_coordinate(p)))),
         text(Some(_package_project_path(p))),
     ])
-}
-
-fn loaded(p: &LoadedPackage) -> Json {
-    package(&DeclaringPackage::LoadedPackage(p.clone()))
 }
 
 fn occurrence(o: &PackageDependencyOccurrence) -> Json {
@@ -146,15 +138,6 @@ fn apply(base: &Path, ops: &[Json]) {
     }
 }
 
-/// The cases whose Python outcome a module parse decides (a dependency's or the root's module
-/// does not parse); no Rust load parses.
-const PARSED: &[&str] = &[
-    "dep_syntax",
-    "verified_root",
-    "verified_root_dep_error",
-    "verified_cycle",
-];
-
 #[test]
 fn plan_matches_the_oracle() {
     let data = std::fs::read_to_string(concat!(
@@ -185,9 +168,6 @@ fn plan_matches_the_oracle() {
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
-        if PARSED.contains(&s(get(&line, "name")).as_str()) {
-            continue;
-        }
         let case = base.join("c");
         std::fs::create_dir_all(&case).unwrap();
         apply(&case, items(get(&line, "ops")));
@@ -204,15 +184,7 @@ fn plan_matches_the_oracle() {
             .located_root
             .unwrap();
         let load = _load_root_package_with(&located, 990);
-        let root = match (&load.loaded_package, &load.verified_package) {
-            (Some(p), _) => Some(LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(
-                Arc::clone(p),
-            )),
-            (None, Some(v)) => Some(LoadedRootPackageOrVerifiedRootPackage::VerifiedRootPackage(
-                Arc::clone(v),
-            )),
-            _ => None,
-        };
+        let root = load.loaded_package;
         let plan = root.map_or(Json::Null, |root| {
             let Json::Int(frames) = get(&line, "frames") else {
                 panic!("frames")
@@ -242,12 +214,11 @@ fn plan_matches_the_oracle() {
                     result.plan.as_ref().map_or(Json::Null, |plan| {
                         arr(plan.entries.iter().map(|e| {
                             arr([
-                                loaded(&e.package),
+                                package(&e.package),
                                 num(e.position),
-                                arr(e
-                                    .dependencies
-                                    .iter()
-                                    .map(|d| arr([occurrence(&d.occurrence), loaded(&d.package)]))),
+                                arr(e.dependencies.iter().map(|d| {
+                                    arr([occurrence(&d.occurrence), package(&d.package)])
+                                })),
                             ])
                         }))
                     }),

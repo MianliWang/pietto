@@ -17,14 +17,13 @@ use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectDiscove
 
 use crate::_project::package_loader::{
     _LoadedPackageContent, _error, _load_package_content, _verify_package_root, LoadedRootPackage,
-    ManifestValidation, VerifiedRootPackage,
+    ManifestValidation,
 };
 use crate::_project::package_manifest::{
     _PACKAGE_MANIFEST_FILENAME, _is_strict_semver, _is_valid_content_digest_pin,
     _is_valid_dependency_path, _normalize_package_manifest_at_path, PackageCoordinate,
     PackageIdentity, PackageManifestDependency, TypedRootPackageAssetCatalog, ValidatedRootPackage,
 };
-use crate::py::LoadedRootPackageOrVerifiedRootPackage;
 
 type Error = Arc<ProjectDiscoveryError>;
 
@@ -67,7 +66,7 @@ impl Ord for PackageLoadPlanBlockerKind {
 /// py: `_project/package_load_plan.py:58`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PackageDependencyOccurrence {
-    pub declaring_package: DeclaringPackage,
+    pub declaring_package: LoadedPackage,
     pub declaration: Arc<PackageManifestDependency>,
     pub position: i64,
     pub coordinate: Arc<PackageCoordinate>,
@@ -125,23 +124,13 @@ pub enum LoadedPackage {
     LoadedDependencyPackage(Arc<LoadedDependencyPackage>),
 }
 
-/// py: `_project/package_load_plan.py:126`: a verified root that did not load still declares
-/// its dependencies.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DeclaringPackage {
-    LoadedPackage(LoadedPackage),
-    VerifiedRootPackage(Arc<VerifiedRootPackage>),
-}
-
 /// Python's `a is b` on two packages.
 #[must_use]
-pub fn same_package(left: &DeclaringPackage, right: &DeclaringPackage) -> bool {
-    use DeclaringPackage::{LoadedPackage as L, VerifiedRootPackage as V};
+pub fn same_package(left: &LoadedPackage, right: &LoadedPackage) -> bool {
     use LoadedPackage::{LoadedDependencyPackage as D, LoadedRootPackage as R};
     match (left, right) {
-        (L(R(l)), L(R(r))) => Arc::ptr_eq(l, r),
-        (L(D(l)), L(D(r))) => Arc::ptr_eq(l, r),
-        (V(l), V(r)) => Arc::ptr_eq(l, r),
+        (R(l), R(r)) => Arc::ptr_eq(l, r),
+        (D(l), D(r)) => Arc::ptr_eq(l, r),
         _ => false,
     }
 }
@@ -174,7 +163,7 @@ pub struct PackageLoadPlanBlocker {
     pub kind: PackageLoadPlanBlockerKind,
     pub occurrences: Vec<Arc<PackageDependencyOccurrence>>,
     pub location: Arc<LocatedDependencyPackage>,
-    pub packages: Vec<DeclaringPackage>,
+    pub packages: Vec<LoadedPackage>,
 }
 
 /// py: `_project/package_load_plan.py:169`
@@ -193,7 +182,7 @@ pub struct PackageLoadPlanResult {
 /// py: `_project/package_load_plan.py:184`
 #[derive(Debug, Clone)]
 pub struct _Frame {
-    pub package: DeclaringPackage,
+    pub package: LoadedPackage,
     pub key: ProjectPhysicalIdentity,
     pub occurrences: Vec<Arc<PackageDependencyOccurrence>>,
     pub incoming: Option<Arc<PackageDependencyOccurrence>>,
@@ -208,7 +197,7 @@ pub struct _Frame {
 /// occurrence in source order.
 #[must_use]
 pub fn _validate_dependency_occurrences(
-    declaring_package: &DeclaringPackage,
+    declaring_package: &LoadedPackage,
 ) -> PackageDependencyValidationResult {
     let catalog = _package_catalog(declaring_package);
     let declarations = &catalog.root_package.manifest.dependencies;
@@ -552,11 +541,9 @@ fn finish(
 }
 
 /// The dependency location of `package`, `None` for the root.
-fn dependency_location(package: &DeclaringPackage) -> Option<Arc<LocatedDependencyPackage>> {
+fn dependency_location(package: &LoadedPackage) -> Option<Arc<LocatedDependencyPackage>> {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
-            Some(Arc::clone(&p.location))
-        }
+        LoadedPackage::LoadedDependencyPackage(p) => Some(Arc::clone(&p.location)),
         _ => None,
     }
 }
@@ -574,22 +561,14 @@ fn failed(
 }
 
 /// py: `_project/package_load_plan.py:439`: iteratively build declaration-order DFS postorder or
-/// fail closed. A verified root that did not load yields no plan, only the failures of the
-/// dependencies it declares. Each dependency is loaded unparsed (see `package_loader`), once:
-/// every occurrence that shares it adds an edge (Phase85).
+/// fail closed. Each dependency is loaded unparsed, once.
+/// Every occurrence that shares it adds an edge (Phase85).
 #[must_use]
 pub fn _build_package_load_plan_with(
-    root_package: &LoadedRootPackageOrVerifiedRootPackage,
+    root_package: &Arc<LoadedRootPackage>,
     frames: u32,
 ) -> PackageLoadPlanResult {
-    let root = match root_package {
-        LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(package) => {
-            DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(Arc::clone(package)))
-        }
-        LoadedRootPackageOrVerifiedRootPackage::VerifiedRootPackage(package) => {
-            DeclaringPackage::VerifiedRootPackage(Arc::clone(package))
-        }
-    };
+    let root = LoadedPackage::LoadedRootPackage(Arc::clone(root_package));
     let blocked = |blocker, diagnostics: &[Arc<Diagnostic>]| {
         finish(None, Vec::new(), vec![blocker], diagnostics.to_vec())
     };
@@ -611,7 +590,7 @@ pub fn _build_package_load_plan_with(
         dependencies: Vec::new(),
         first_by_key: HashMap::new(),
     }];
-    let mut packages_by_key: HashMap<ProjectPhysicalIdentity, DeclaringPackage> =
+    let mut packages_by_key: HashMap<ProjectPhysicalIdentity, LoadedPackage> =
         HashMap::from([(root_key, root.clone())]);
     let mut identity_to_key: HashMap<PackageIdentity, ProjectPhysicalIdentity> = HashMap::from([(
         PackageIdentity::clone(&_package_coordinate(&root).identity),
@@ -629,12 +608,8 @@ pub fn _build_package_load_plan_with(
 
     while let Some(frame) = stack.last_mut() {
         if frame.next_position == frame.occurrences.len() {
-            let DeclaringPackage::LoadedPackage(package) = &frame.package else {
-                // A verified root is never planned; it is checked last below.
-                break;
-            };
             entries.push(Arc::new(PackageLoadPlanEntry {
-                package: package.clone(),
+                package: frame.package.clone(),
                 dependencies: std::mem::take(&mut frame.dependencies),
                 position: entries.len() as i64,
             }));
@@ -676,10 +651,7 @@ pub fn _build_package_load_plan_with(
             }
             // The root stays visiting, so an occurrence of it returned a cycle above: this
             // target is a loaded dependency.
-            let DeclaringPackage::LoadedPackage(package) = existing else {
-                unreachable!("a shared target is a loaded dependency");
-            };
-            let edge = _edge(&occurrence, package);
+            let edge = _edge(&occurrence, existing);
             stack.last_mut().expect("a frame").dependencies.push(edge);
             incoming_by_key
                 .get_mut(&key)
@@ -708,7 +680,7 @@ pub fn _build_package_load_plan_with(
         let Some(child) = loaded else {
             return failed(load_errors, diagnostics, Some(location));
         };
-        let child = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(child));
+        let child = LoadedPackage::LoadedDependencyPackage(child);
         let child_validation = _validate_dependency_occurrences(&child);
         if !child_validation.ok() {
             return failed(child_validation.errors, diagnostics, Some(location));
@@ -718,10 +690,7 @@ pub fn _build_package_load_plan_with(
         identity_to_key.insert(PackageIdentity::clone(&occurrence.coordinate.identity), key);
         incoming_by_key.insert(key, vec![Arc::clone(&occurrence)]);
         visiting_index.insert(key, stack.len());
-        let DeclaringPackage::LoadedPackage(child_package) = &child else {
-            unreachable!("a loaded dependency");
-        };
-        let edge = _edge(&occurrence, child_package);
+        let edge = _edge(&occurrence, &child);
         stack.last_mut().expect("a frame").dependencies.push(edge);
         stack.push(_Frame {
             package: child,
@@ -734,22 +703,17 @@ pub fn _build_package_load_plan_with(
         });
     }
 
-    let verified_root = matches!(root, DeclaringPackage::VerifiedRootPackage(_));
-    let checked = entries
-        .iter()
-        .map(|entry| DeclaringPackage::LoadedPackage(entry.package.clone()))
-        .chain(verified_root.then(|| root.clone()));
-    for package in checked {
-        if let Some(root_error) = _verify_loaded_package(&package) {
-            return failed(vec![root_error], diagnostics, dependency_location(&package));
+    for entry in &entries {
+        if let Some(root_error) = _verify_loaded_package(&entry.package) {
+            return failed(
+                vec![root_error],
+                diagnostics,
+                dependency_location(&entry.package),
+            );
         }
     }
-    let DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(root_package)) = root
-    else {
-        return finish(None, Vec::new(), Vec::new(), diagnostics);
-    };
     let plan = PackageLoadPlan {
-        root_package,
+        root_package: Arc::clone(root_package),
         entries,
     };
     finish(Some(Arc::new(plan)), Vec::new(), Vec::new(), diagnostics)
@@ -799,7 +763,7 @@ pub fn _conflict_blocker(
     accepted: &[Arc<PackageDependencyOccurrence>],
     current: &Arc<PackageDependencyOccurrence>,
     location: &Arc<LocatedDependencyPackage>,
-    existing: &DeclaringPackage,
+    existing: &LoadedPackage,
 ) -> Arc<PackageLoadPlanBlocker> {
     let occurrences: Vec<_> = accepted
         .iter()
@@ -820,7 +784,7 @@ pub fn _blocker(
     kind: PackageLoadPlanBlockerKind,
     occurrences: &[Arc<PackageDependencyOccurrence>],
     location: &Arc<LocatedDependencyPackage>,
-    packages: &[DeclaringPackage],
+    packages: &[LoadedPackage],
 ) -> Arc<PackageLoadPlanBlocker> {
     Arc::new(PackageLoadPlanBlocker {
         kind,
@@ -834,7 +798,7 @@ pub fn _blocker(
 #[must_use]
 pub fn _occurrence_matches_package(
     occurrence: &PackageDependencyOccurrence,
-    package: &DeclaringPackage,
+    package: &LoadedPackage,
 ) -> bool {
     *occurrence.coordinate == **_package_coordinate(package)
         && occurrence.content_digest_pin == _package_content_digest(package)
@@ -842,7 +806,7 @@ pub fn _occurrence_matches_package(
 
 /// py: `_project/package_load_plan.py:712`
 #[must_use]
-pub fn _verify_loaded_package(package: &DeclaringPackage) -> Option<Error> {
+pub fn _verify_loaded_package(package: &LoadedPackage) -> Option<Error> {
     _verify_package_root(
         _package_pinned_root(package),
         _package_canonical_path(package),
@@ -852,91 +816,67 @@ pub fn _verify_loaded_package(package: &DeclaringPackage) -> Option<Error> {
 
 /// py: `_project/package_load_plan.py:720`
 #[must_use]
-pub fn _package_catalog(package: &DeclaringPackage) -> &Arc<TypedRootPackageAssetCatalog> {
+pub fn _package_catalog(package: &LoadedPackage) -> &Arc<TypedRootPackageAssetCatalog> {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => &p.catalog,
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => p.catalog(),
-        DeclaringPackage::VerifiedRootPackage(p) => &p.catalog,
+        LoadedPackage::LoadedRootPackage(p) => &p.catalog,
+        LoadedPackage::LoadedDependencyPackage(p) => p.catalog(),
     }
 }
 
 /// py: `_project/package_load_plan.py:724`
 #[must_use]
-pub fn _package_coordinate(package: &DeclaringPackage) -> &Arc<PackageCoordinate> {
+pub fn _package_coordinate(package: &LoadedPackage) -> &Arc<PackageCoordinate> {
     &_package_catalog(package).root_package.coordinate
 }
 
 /// py: `_project/package_load_plan.py:728`
 #[must_use]
-pub fn _package_content_digest(package: &DeclaringPackage) -> &str {
+pub fn _package_content_digest(package: &LoadedPackage) -> &str {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => &p.content_digest,
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
-            p.content_digest()
-        }
-        DeclaringPackage::VerifiedRootPackage(p) => &p.content_digest,
+        LoadedPackage::LoadedRootPackage(p) => &p.content_digest,
+        LoadedPackage::LoadedDependencyPackage(p) => p.content_digest(),
     }
 }
 
 /// py: `_project/package_load_plan.py:732`
 #[must_use]
-pub fn _package_project_path(package: &DeclaringPackage) -> &str {
+pub fn _package_project_path(package: &LoadedPackage) -> &str {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => {
-            &p.located_root.activation.path
-        }
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
-            &p.location.occurrence.resolved_project_path
-        }
-        DeclaringPackage::VerifiedRootPackage(p) => &p.located_root.activation.path,
+        LoadedPackage::LoadedRootPackage(p) => &p.located_root.activation.path,
+        LoadedPackage::LoadedDependencyPackage(p) => &p.location.occurrence.resolved_project_path,
     }
 }
 
 /// py: `_project/package_load_plan.py:740`
 #[must_use]
-pub fn _package_pinned_root(package: &DeclaringPackage) -> &Arc<ProjectPinnedRoot> {
+pub fn _package_pinned_root(package: &LoadedPackage) -> &Arc<ProjectPinnedRoot> {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => {
-            &p.located_root.pinned_root
-        }
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
-            &p.location.pinned_root
-        }
-        DeclaringPackage::VerifiedRootPackage(p) => &p.located_root.pinned_root,
+        LoadedPackage::LoadedRootPackage(p) => &p.located_root.pinned_root,
+        LoadedPackage::LoadedDependencyPackage(p) => &p.location.pinned_root,
     }
 }
 
 /// py: `_project/package_load_plan.py:748`
 #[must_use]
-pub fn _package_canonical_path(package: &DeclaringPackage) -> &std::path::Path {
+pub fn _package_canonical_path(package: &LoadedPackage) -> &std::path::Path {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => {
-            &p.located_root.canonical_path
-        }
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
-            &p.location.canonical_path
-        }
-        DeclaringPackage::VerifiedRootPackage(p) => &p.located_root.canonical_path,
+        LoadedPackage::LoadedRootPackage(p) => &p.located_root.canonical_path,
+        LoadedPackage::LoadedDependencyPackage(p) => &p.location.canonical_path,
     }
 }
 
 /// py: `_project/package_load_plan.py:756`
 #[must_use]
-pub fn _package_directory_state(package: &DeclaringPackage) -> ProjectFilesystemState {
+pub fn _package_directory_state(package: &LoadedPackage) -> ProjectFilesystemState {
     match package {
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(p)) => {
-            p.located_root.directory_state
-        }
-        DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(p)) => {
-            p.location.directory_state
-        }
-        DeclaringPackage::VerifiedRootPackage(p) => p.located_root.directory_state,
+        LoadedPackage::LoadedRootPackage(p) => p.located_root.directory_state,
+        LoadedPackage::LoadedDependencyPackage(p) => p.location.directory_state,
     }
 }
 
 /// py: `_project/package_load_plan.py:764`
 #[must_use]
-pub fn _package_physical_identity(package: &DeclaringPackage) -> ProjectPhysicalIdentity {
+pub fn _package_physical_identity(package: &LoadedPackage) -> ProjectPhysicalIdentity {
     _package_directory_state(package).physical_identity
 }
 

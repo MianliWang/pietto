@@ -20,7 +20,7 @@ use pietto_package::_project::config::load_project_config;
 use pietto_package::_project::package_compilation::{load_package_compilation, rebased};
 use pietto_package::_project::package_load_plan::{
     _coordinate_text, _load_dependency_package, _locate_dependency_package, _package_project_path,
-    _validate_dependency_occurrences, DeclaringPackage, LoadedPackage, PackageDependencyOccurrence,
+    _validate_dependency_occurrences, LoadedPackage, PackageDependencyOccurrence,
 };
 use pietto_package::_project::package_loader::{_error, _load_root_package_with};
 use pietto_package::_project::package_locator::_locate_root_package;
@@ -293,7 +293,7 @@ fn join(path: &str, name: &str) -> String {
     }
 }
 
-fn occurrences(package: &DeclaringPackage) -> Result<Vec<Arc<PackageDependencyOccurrence>>, Stop> {
+fn occurrences(package: &LoadedPackage) -> Result<Vec<Arc<PackageDependencyOccurrence>>, Stop> {
     let validated = _validate_dependency_occurrences(package);
     if validated.ok() {
         Ok(validated.occurrences)
@@ -356,7 +356,7 @@ impl Walk<'_> {
         let root = _load_root_package_with(&located, FRAMES - 1)
             .loaded_package
             .ok_or(Stop::Judge)?;
-        let root = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(root));
+        let root = LoadedPackage::LoadedRootPackage(root);
         let mut visited = HashSet::from([_package_project_path(&root).to_owned()]);
         let entries = occurrences(&root)?;
         let mut direct = HashMap::new();
@@ -425,9 +425,7 @@ impl Walk<'_> {
             )?;
             let location = _locate_dependency_package(occurrence).map_err(|_| Stop::Judge)?;
             let (loaded, _, _) = _load_dependency_package(&location, FRAMES - 2);
-            let child = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(
-                loaded.ok_or(Stop::Judge)?,
-            ));
+            let child = LoadedPackage::LoadedDependencyPackage(loaded.ok_or(Stop::Judge)?);
             stack.push(Frame {
                 occurrences: occurrences(&child)?,
                 next: 0,

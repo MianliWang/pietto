@@ -8,14 +8,14 @@ use std::sync::Arc;
 use pietto_package::_project::config::load_project_config;
 use pietto_package::_project::package_compilation::load_package_compilation;
 use pietto_package::_project::package_load_plan::{
-    _build_package_load_plan_with, _package_coordinate, DeclaringPackage, LoadedPackage,
+    _build_package_load_plan_with, _package_coordinate, LoadedPackage,
 };
 use pietto_package::_project::package_loader::{
-    _compute_package_content_sha256, _load_root_package_with,
+    _compute_package_content_sha256, _load_root_package_with, LoadedRootPackage,
 };
 use pietto_package::_project::package_locator::_locate_root_package;
 use pietto_package::_project::package_rejection::_diagnose_blocker;
-use pietto_package::py::{LoadedRootPackageOrVerifiedRootPackage, StrOrPath};
+use pietto_package::py::StrOrPath;
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind as Kind;
 use pietto_project_core::_project::selected_input_index::ProjectSelectedInputIndex;
 
@@ -129,7 +129,7 @@ fn error(kind: Kind, message: &str, path: Option<&str>) -> (Kind, String, Option
 }
 
 /// The root of `project`'s activation, loaded.
-fn root(project: &Path) -> LoadedRootPackageOrVerifiedRootPackage {
+fn root(project: &Path) -> Arc<LoadedRootPackage> {
     let config = load_project_config(&StrOrPath::Path(project.to_path_buf()), FRAMES);
     let activation = config
         .config
@@ -140,7 +140,7 @@ fn root(project: &Path) -> LoadedRootPackageOrVerifiedRootPackage {
         .unwrap();
     let location = _locate_root_package(config.pinned_root.as_ref().unwrap(), &activation);
     let load = _load_root_package_with(location.located_root.as_ref().unwrap(), FRAMES);
-    LoadedRootPackageOrVerifiedRootPackage::LoadedRootPackage(load.loaded_package.unwrap())
+    load.loaded_package.unwrap()
 }
 
 /// util <- geo <- root (".", geo declared twice); geo and util nested under the root's
@@ -536,10 +536,7 @@ fn planned(project: &Path) -> Vec<(String, Vec<String>)> {
     let plan = result
         .plan
         .unwrap_or_else(|| panic!("a plan: {:?}", result.blockers));
-    let name = |package: &LoadedPackage| {
-        let package = DeclaringPackage::LoadedPackage(package.clone());
-        _package_coordinate(&package).identity.name.clone()
-    };
+    let name = |package: &LoadedPackage| _package_coordinate(package).identity.name.clone();
     plan.entries
         .iter()
         .map(|entry| {
