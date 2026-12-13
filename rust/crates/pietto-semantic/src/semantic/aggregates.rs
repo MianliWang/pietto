@@ -640,6 +640,37 @@ pub fn accepts_argument_form(
     )
 }
 
+/// Percentiles accept a field under another name. Follow only a chain of
+/// names, without expanding arbitrary expressions or revisiting a cycle.
+fn percentile_rename(
+    ast: &Ast,
+    function_name: &str,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+) -> Option<Expr> {
+    if !matches!(
+        function_name,
+        MEDIAN_AGGREGATE_NAME | QUANTILE_AGGREGATE_NAME
+    ) {
+        return None;
+    }
+    let lets = lets?;
+    let mut field = expression;
+    for _ in 0..=lets.len() {
+        if !ast.inlined_arguments(field).is_empty() {
+            return None;
+        }
+        if let Expr::NameExpr(id) = field
+            && let Some(&next) = lets.get(&ast.get(id).name)
+        {
+            field = next;
+        } else {
+            return (field != expression && is_direct_field_argument(field)).then_some(field);
+        }
+    }
+    None
+}
+
 /// py: `semantic/aggregates.py:627` — the argument with each `let:` name it
 /// reads by value written in place.
 pub fn effective_semantic_aggregate_argument_expression(
@@ -648,6 +679,9 @@ pub fn effective_semantic_aggregate_argument_expression(
     expression: Expr,
     let_expansions: Option<&IndexMap<String, Expr>>,
 ) -> Expr {
+    if let Some(field) = percentile_rename(ast, function_name, expression, let_expansions) {
+        return field;
+    }
     match let_expansions {
         Some(let_expansions)
             if aggregate_reads_let_values(ast, function_name, expression, Some(let_expansions)) =>
@@ -672,7 +706,7 @@ pub fn aggregate_reads_let_values(
     let_expansions: Option<&IndexMap<String, Expr>>,
 ) -> bool {
     if !LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES.contains(&function_name) {
-        return false;
+        return percentile_rename(ast, function_name, expression, let_expansions).is_some();
     }
     let Some(let_expansions) = let_expansions.filter(|m| !m.is_empty()) else {
         return false;
@@ -743,6 +777,7 @@ pub fn extremum_refuses_let(
     input_schema: &RowSchema,
 ) -> bool {
     extremum_reads_let(ast, function_name, expression, let_expansions, input_schema)
+        && percentile_rename(ast, function_name, expression, let_expansions).is_none()
         && !([MIN_AGGREGATE_NAME, MAX_AGGREGATE_NAME].contains(&function_name)
             && matches!(expression, Expr::NameExpr(_)))
 }

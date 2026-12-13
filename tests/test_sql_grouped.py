@@ -256,6 +256,46 @@ def test_an_aggregate_argument_is_a_field_or_a_lowered_row_expression(tmp_path, 
     ) in public(outcome)["sql"]
 
 
+@pytest.mark.parametrize("grouping", ["", "    group by key\n"])
+def test_percentiles_of_renamed_fields_read_the_same_value(tmp_path, grouping):
+    import _pietto_cli_public as cli
+
+    def sql(argument, bindings):
+        body = (
+            "query result:\n    from agg\n"
+            + bindings
+            + grouping
+            + f"    select middle = median({argument}), high = quantile({argument}, 0.9)\n"
+        )
+        source = (
+            probe.AGGREGATE_HEADER.format(target="postgres").replace(
+                "aggregate.locator.not.sql", "shop.agg"
+            )
+            + body
+        )
+        single = cli.emit_sql(tmp_path, source, "postgres", "--format", "json")
+        assert single.code == 0, single.out
+        project = emit_source(tmp_path, "postgres", body)
+        assert document(project)["status"] == "VERIFIED", project
+        decoded = public(project)
+        assert decoded["sql"].count("PERCENTILE_CONT") == 2
+        columns = decoded["columns"]
+        assert [item["label"] for item in columns] == ["middle", "high"]
+        return single.json["artifacts"][0]["sql"], columns
+
+    direct, original = sql("agg.value", "")
+    renamed, projected = sql("w", "    let v = agg.value\n    let w = v\n")
+    assert renamed == direct and direct.count("PERCENTILE_CONT") == 2
+    # A project preserves the row stages for v and w. Both aggregate
+    # inputs must come from the same projected port and retain their types.
+    for before, after in zip(original, projected, strict=True):
+        for key in ("logical_type", "representation", "nullable"):
+            assert before[key] == after[key]
+    inputs = [c["correspondence"]["aggregate_origin"]["inputs"] for c in projected]
+    assert inputs[0] == inputs[1]
+    assert [p["kind"] for p in inputs[0]] == ["stage_port"]
+
+
 # Phase77 S05: MySQL emits a Float statistic only in the one cell whose
 # primitive the raw qualification ran: one nullable DOUBLE field of one source,
 # the only item of a global aggregate with no other clause.

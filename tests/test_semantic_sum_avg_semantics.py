@@ -519,6 +519,17 @@ _LITERAL_Q = (
         ("    select:\n        x = quantile(amount, -0.5)\n", _LITERAL_Q),
         ("    select:\n        x = quantile(amount, score)\n", _LITERAL_Q),
         (
+            "    let w = amount\n    let q = 0.9\n    select x = quantile(w, q)\n",
+            _LITERAL_Q,
+        ),
+        (
+            "    let w = price\n    select x = median(w)\n",
+            (
+                "PIE-S2314",
+                "Aggregate function median expects Int or Float field argument, got Decimal",
+            ),
+        ),
+        (
             "    let q = 0.5\n    group by status\n    select:\n        status\n"
             "        x = quantile(amount, q)\n",
             _LITERAL_Q,
@@ -542,7 +553,7 @@ _LITERAL_Q = (
             )
             for body in (
                 "    select:\n        x = median(amount + 1)\n",
-                "    let w = amount\n    select:\n        x = median(w)\n",
+                "    let w = amount + 1\n    select:\n        x = median(w)\n",
             )
         ),
         (
@@ -562,6 +573,15 @@ def test_median_and_quantile_misuse_is_refused_with_a_hint(
     source = SOURCE_PREFIX + "table t:\n    from orders\n" + body
 
     assert _errors(tmp_path, source) == [expected]
+
+
+def test_percentile_renames_require_a_known_input_row(tmp_path: Path) -> None:
+    source = (
+        'source raw = postgres.table("raw")\n'
+        "query q:\n    from raw\n    let d = x\n"
+        "    select m = median(d), h = quantile(d, 0.9)\n"
+    )
+    assert _errors(tmp_path, source) == [("PIE-S2102", "Unknown field: d")] * 2
 
 
 def test_a_quantile_fraction_error_is_located_at_the_fraction(tmp_path: Path) -> None:

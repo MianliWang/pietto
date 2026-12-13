@@ -5866,8 +5866,12 @@ the 90th percentile; any other second argument is PIE-S2104, at that argument
 Float literal from 0.0 to 1.0, written in the call` for an Int literal, a
 signed literal, a field, a `let` name or an expression). Any other argument
 type, `Decimal`, `Date` and `Timestamp` included, is PIE-S2314 (`expects Int or
-Float field argument`); an expression or a `let` name is PIE-S2315 in a single
-file and in a project, as for `stddev`. `median` and `quantile` take the
+Float field argument`). In a single file or explicit module, a `let` chain
+may rename the value field. After `let v = orders.amount` and `let w = v`,
+`median(w)` and `quantile(w, 0.9)` read that same field. A computation,
+including `let w = amount + 1`, still gives PIE-S2315. To aggregate a
+computed value, project it as a field in an earlier query.
+`median` and `quantile` take the
 positions of the other non-window aggregates: an aliased select item, which
 HAVING reads by its alias (a direct call in HAVING is PIE-S2308); in a
 window they are PIE-S2103, as `stddev` is. Over JOIN rows they read the rows a
