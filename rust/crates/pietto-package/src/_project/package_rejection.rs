@@ -85,18 +85,6 @@ pub fn _diagnose_blocker(blocker: &Arc<PackageLoadPlanBlocker>) -> Arc<PackageRe
             );
             (reasons, message)
         }
-        PackageLoadPlanBlockerKind::Diamond => {
-            let target = match blocker.packages.first() {
-                Some(package) => _coordinate_text(_package_coordinate(package)),
-                None => _coordinate_text(&blocker.location.occurrence.coordinate),
-            };
-            let message = format!(
-                "Dependency diamond: {} converge on {target}; the no-winner policy rejects \
-                 deduplication.",
-                occurrences_text(blocker)
-            );
-            (Vec::new(), message)
-        }
     };
     Arc::new(PackageRejectionDiagnostic {
         blocker: Arc::clone(blocker),

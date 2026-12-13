@@ -4,7 +4,10 @@ project"): the README quick start split into a model package and a root
 package checks and emits through the CLI and the Python compile API on
 every dialect; M1, a package tree equals its schema-2 twin after the
 normalizer; M3, a dependency checks as its own island; M4, two runs and any
-manifest asset order compile alike.
+manifest asset order compile alike; Phase85's J2, a dependency that two
+packages declare is one package that every reader reads, alike after a
+relocation or a swap of the root's entries, and a stale pin of it is refused
+naming its declarer.
 
 The negative cases of package compilation live with their owners: the front
 half and the CLI contract in the check owner, cross-package semantics in the
@@ -20,7 +23,9 @@ import tomllib
 
 import pytest
 
+from _pietto_project_package import _TreePackage, _write_package_tree
 import _pietto_project_package_compilation as packages
+from pietto import execution
 from pietto.compiler import compile_all_sql, compile_sql
 
 
@@ -261,3 +266,209 @@ def test_m4_two_runs_and_any_manifest_asset_order_compile_alike(
                 for root in (first, second)
             )
             assert first_order != second_order, package.path
+
+
+# Phase85 (J2): the package page's tree with a queries package that declares
+# the model too, so the root at "." and deps/queries share it; the root reads
+# the model's sources and one of the queries package's queries.
+_IMPORTS = """from "package:example/model/shop.pietto" import (
+    source customers,
+    source orders,
+    relationship PlacedBy,
+)
+"""
+_ORDERS = (
+    _IMPORTS
+    + """
+# Each order with its customer's name.
+query order_customers:
+    from orders
+    inner join customers on orders.customer_id == customers.id
+    select:
+        order_id = orders.id
+        name = customers.name
+        amount = orders.amount
+
+export (
+    query order_customers,
+)
+"""
+)
+_REPORT = (
+    _IMPORTS
+    + """from "package:example/queries/queries.pietto" import (
+    query order_customers,
+)
+
+# Customers we can email who have not ordered yet.
+query customers_to_invite:
+    from customers
+    where:
+        email is not None
+        not any(PlacedBy(order, customers) for order in orders)
+    select:
+        id
+        name
+        email
+
+# The names on the orders that the queries package selects.
+query order_names:
+    from order_customers
+    select:
+        name
+"""
+)
+_QUERIES = "deps/queries"
+
+
+def _shared(*, swapped: bool = False) -> tuple[_TreePackage, ...]:
+    """The model, the queries package that declares it, and the root that
+    declares both, in that order or, ``swapped``, the other."""
+    model, root = packages.tree("postgres")
+    declared = (packages.MODEL, _QUERIES)
+    return (
+        model,
+        _TreePackage(
+            _QUERIES,
+            "queries",
+            (("queries.pietto", _ORDERS.encode()),),
+            (packages.MODEL,),
+        ),
+        replace(
+            root,
+            assets=(("report.pietto", _REPORT.encode()),),
+            dependencies=declared[::-1] if swapped else declared,
+        ),
+    )
+
+
+def _read(root: Path) -> list[tuple[int, str, str]]:
+    """What check, emit-sql (--all and each root owner), fmt --check and the
+    relation columns of explain make of the shared tree at ``root``."""
+    owners = packages.owners(_shared())
+    return [
+        packages.check(root),
+        packages.emit(root, "postgres", "--all"),
+        *(
+            packages.emit(
+                root, "postgres", "--module", m, "--kind", "query", "--name", n
+            )
+            for m, n in owners
+        ),
+        packages.run(["fmt", "--project", str(root), "--check"]),
+        packages.run(["explain", "--project", str(root), "--format", "json"]),
+    ]
+
+
+def test_a_dependency_two_packages_declare_is_one_package_that_every_reader_reads(
+    tmp_path: Path,
+) -> None:
+    tree, document = _shared(), packages.contract("postgres")
+    root = packages.write(tmp_path / "package", tree, document)
+    twin = packages.write_twin(tmp_path / "twin", tree, document)
+
+    checked, _, *owned, formatted, explained = _read(root)
+    code, out, err = checked
+    assert (code, err, json.loads(out)["cli_errors"]) == (0, "", [])
+    assert [item["path"] for item in json.loads(out)["inputs"]] == [
+        "deps/model/shop.pietto",
+        "deps/model/types.pietto",
+        _QUERIES + "/queries.pietto",
+        "report.pietto",
+    ]
+    # Each root owner's document equals its schema-2 twin's (M1; the twin's
+    # --all also selects the queries package's query), and compile_query
+    # compiles its SQL.
+    for (module, name), (code, out, err) in zip(packages.owners(tree), owned):
+        selectors = ("--module", module, "--kind", "query", "--name", name)
+        twin_code, twin_out, twin_err = packages.emit(twin, "postgres", *selectors)
+        assert (code, err, json.loads(out)["status"]) == (0, "", "VERIFIED"), name
+        assert (twin_code, twin_err) == (code, err), name
+        assert packages.normalized(out, tree) == packages.canonical(twin_out), name
+        query = execution.compile_query(
+            root,
+            module=module,
+            kind="query",
+            name=name,
+            dialect="postgres",
+            emission_contract=packages.CONTRACT,
+        )
+        assert json.loads(query.emission)["sql"] == json.loads(out)["sql"], name
+    assert formatted == (0, "", "")
+    code, out, err = explained
+    assert (code, err) == (0, "")
+    assert [(r["module"], r["name"]) for r in json.loads(out)["relations"]] == [
+        ("report.pietto", "customers_to_invite"),
+        ("report.pietto", "order_names"),
+    ]
+
+
+def test_a_shared_tree_reads_alike_after_a_relocation_or_a_swap(
+    tmp_path: Path,
+) -> None:
+    document = packages.contract("postgres")
+    first = packages.write(tmp_path / "first", _shared(), document)
+    moved = packages.write(tmp_path / "x y" / "deeper", _shared(), document)
+    swapped = packages.write(tmp_path / "swapped", _shared(swapped=True), document)
+    manifests = [
+        (root / "pietto-package.toml").read_bytes() for root in (first, swapped)
+    ]
+
+    read = _read(first)
+    assert manifests[0] != manifests[1]
+    assert read == _read(moved) == _read(swapped)
+    assert read[0][0] == 0
+
+
+_EX = "namespace='example', name="
+
+
+def _entry(declaring: str, position: int, path: str, resolved: str) -> str:
+    return (
+        f"{_EX}'{declaring}', version='1.0.0' --dependency[{position}] path='{path}'"
+        f" resolved='{resolved}'--> {_EX}'model', version='1.0.0'"
+    )
+
+
+@pytest.mark.parametrize("swapped", [False, True], ids=["model-first", "queries-first"])
+@pytest.mark.parametrize("stale", [".", _QUERIES], ids=["root", "queries"])
+def test_a_stale_pin_of_a_shared_dependency_is_refused_naming_its_declarer(
+    tmp_path: Path, stale: str, swapped: bool
+) -> None:
+    # Whichever entry the walk reaches first decides the refusal's kind: the
+    # stale one fails its own load, a fresh one leaves the stale one a conflict.
+    _write_package_tree(
+        tmp_path, *_shared(swapped=swapped), stale=(stale, packages.MODEL)
+    )
+    root_entry = _entry("shop", int(swapped), "deps/model", "deps/model")
+    queries_entry = _entry("queries", 0, "../model", "deps/model")
+    loaded_first = (stale == ".") != swapped
+    if loaded_first:
+        declarer = "shop" if stale == "." else "queries"
+        expected = (
+            "project_resource",
+            "In dependency package example/model@1.0.0: Package content digest does"
+            " not match the sha256 pinned by [[dependencies]] in"
+            f" example/{declarer}@1.0.0.",
+            "deps/model/pietto-package.toml",
+        )
+    else:
+        occurrences = (
+            (queries_entry, root_entry) if stale == "." else (root_entry, queries_entry)
+        )
+        expected = (
+            "project_path",
+            "Dependency conflict (incompatible content digest pins):"
+            f" {' | '.join(occurrences)}. No package winner was selected.",
+            "pietto-package.toml"
+            if stale == "."
+            else f"{_QUERIES}/pietto-package.toml",
+        )
+
+    code, out, err = packages.check(tmp_path)
+    document = json.loads(out)
+    assert (code, err, document["inputs"]) == (2, "", [])
+    assert [
+        (error["kind"], error["message"], error["path"])
+        for error in document["cli_errors"]
+    ] == [expected]

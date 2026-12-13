@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use pietto_package::_project::config::load_project_config;
 use pietto_package::_project::package_compilation::load_package_compilation;
-use pietto_package::_project::package_load_plan::_build_package_load_plan_with;
+use pietto_package::_project::package_load_plan::{
+    _build_package_load_plan_with, _package_coordinate, DeclaringPackage, LoadedPackage,
+};
 use pietto_package::_project::package_loader::{
     _compute_package_content_sha256, _load_root_package_with,
 };
@@ -37,6 +39,29 @@ fn package(
     assets: &[(&str, &[u8])],
     dependencies: &[(&str, &str, &str)],
 ) -> String {
+    let entries: Vec<String> = dependencies
+        .iter()
+        .map(|(dependency, sha256, authored)| entry(dependency, sha256, authored))
+        .collect();
+    package_with(project, path, name, assets, &entries)
+}
+
+/// One `[[dependencies]]` entry of namespace `example`, version 1.0.0.
+fn entry(name: &str, sha256: &str, authored: &str) -> String {
+    format!(
+        "\n[[dependencies]]\nnamespace = \"example\"\nname = \"{name}\"\n\
+         version = \"1.0.0\"\nsha256 = \"{sha256}\"\npath = \"{authored}\"\n"
+    )
+}
+
+/// [`package`] with its `[[dependencies]]` entries written as given.
+fn package_with(
+    project: &Path,
+    path: &str,
+    name: &str,
+    assets: &[(&str, &[u8])],
+    entries: &[String],
+) -> String {
     let mut manifest = format!(
         "schema_version = 1\nnamespace = \"example\"\nname = \"{name}\"\nversion = \"1.0.0\"\n"
     );
@@ -45,11 +70,8 @@ fn package(
             "\n[[assets]]\nkind = \"module_source\"\npath = \"{asset}\"\n"
         ));
     }
-    for (dependency, sha256, authored) in dependencies {
-        manifest.push_str(&format!(
-            "\n[[dependencies]]\nnamespace = \"example\"\nname = \"{dependency}\"\n\
-             version = \"1.0.0\"\nsha256 = \"{sha256}\"\npath = \"{authored}\"\n"
-        ));
+    for entry in entries {
+        manifest.push_str(entry);
     }
     let directory = project.join(path);
     std::fs::create_dir_all(&directory).unwrap();
@@ -422,7 +444,7 @@ fn blocker(project: &Path) -> (Kind, String, Option<String>) {
 }
 
 #[test]
-fn cycle_conflict_and_diamond_blockers_name_the_declaring_manifest() {
+fn cycle_and_conflict_blockers_name_the_declaring_manifest() {
     let project = scratch("cycle");
     let geo = package(
         &project,
@@ -477,38 +499,380 @@ fn cycle_conflict_and_diamond_blockers_name_the_declaring_manifest() {
     );
     assert!(message.starts_with("Dependency conflict ("), "{message}");
     std::fs::remove_dir_all(&project).unwrap();
+}
 
-    let project = scratch("diamond");
-    let shared = package(&project, "shared", "shared", &[ROW], &[]);
-    let a = package(
-        &project,
-        "a",
-        "a",
-        &[ROW],
-        &[("shared", &shared, "../shared")],
-    );
-    let b = package(
-        &project,
-        "b",
-        "b",
-        &[ROW],
-        &[("shared", &shared, "../shared")],
-    );
-    let root_digest = package(
-        &project,
-        "app",
-        "root",
-        &[ROW],
-        &[("a", &a, "../a"), ("b", &b, "../b")],
-    );
-    activate(&project, "app", "root", &root_digest);
-    let (kind, message, path) = blocker(&project);
+// Phase85: packages share a dependency that they declare at one coordinate, pin and resolved path.
+
+/// The layout of the plan vector `diamond` (retired with its generator): c, a -> c and b at their
+/// names, and the root at `root` declaring `root_entries` (names among a, b and c) in order; b's
+/// entries are `b_entries(project, c's pin)`.
+fn diamond(project: &Path, root_entries: &[&str], b_entries: impl Fn(&Path, &str) -> Vec<String>) {
+    let c = package(project, "c", "c", &[ROW], &[]);
+    let a = package(project, "a", "a", &[ROW], &[("c", &c, "../c")]);
+    let b = package_with(project, "b", "b", &[ROW], &b_entries(project, &c));
+    let entries: Vec<String> = root_entries
+        .iter()
+        .map(|name| {
+            let pin = match *name {
+                "a" => &a,
+                "b" => &b,
+                _ => &c,
+            };
+            entry(name, pin, &format!("../{name}"))
+        })
+        .collect();
+    let root = package_with(project, "root", "root", &[ROW], &entries);
+    activate(project, "root", "root", &root);
+}
+
+/// b's one entry for c, as a's.
+fn shares(_: &Path, c: &str) -> Vec<String> {
+    vec![entry("c", c, "../c")]
+}
+
+/// The plan of `project`: each entry's package name and its edges' target names, in order.
+fn planned(project: &Path) -> Vec<(String, Vec<String>)> {
+    let result = _build_package_load_plan_with(&root(project), FRAMES);
+    let plan = result
+        .plan
+        .unwrap_or_else(|| panic!("a plan: {:?}", result.blockers));
+    let name = |package: &LoadedPackage| {
+        let package = DeclaringPackage::LoadedPackage(package.clone());
+        _package_coordinate(&package).identity.name.clone()
+    };
+    plan.entries
+        .iter()
+        .map(|entry| {
+            let edges = entry.dependencies.iter().map(|edge| name(&edge.package));
+            (name(&entry.package), edges.collect())
+        })
+        .collect()
+}
+
+fn plan(entries: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+    entries
+        .iter()
+        .map(|(name, edges)| {
+            let edges = edges.iter().map(|edge| (*edge).to_owned());
+            ((*name).to_owned(), edges.collect())
+        })
+        .collect()
+}
+
+#[test]
+fn a_dependency_two_or_three_packages_declare_is_one_package_with_every_edge() {
+    // The plan vector `diamond`'s tree: one entry for c, an edge to it from a and from b.
+    let project = scratch("shared");
+    diamond(&project, &["a", "b"], shares);
     assert_eq!(
-        (kind, path.as_deref()),
-        (Kind::ProjectPath, Some("b/pietto-package.toml"))
+        planned(&project),
+        plan(&[
+            ("c", &[]),
+            ("a", &["c"]),
+            ("b", &["c"]),
+            ("root", &["a", "b"])
+        ])
     );
-    assert!(message.starts_with("Dependency diamond: "), "{message}");
+    // Each declarer's `dependencies` holds the compiled package's index.
+    let (compilation, _) = compile(&project).unwrap();
+    let dependencies: Vec<_> = compilation
+        .packages
+        .iter()
+        .map(|p| (p.name.as_str(), p.mount.as_str(), p.dependencies.clone()))
+        .collect();
+    assert_eq!(
+        dependencies,
+        [
+            ("c", "c", vec![]),
+            ("a", "a", vec![0]),
+            ("b", "b", vec![0]),
+            ("root", "root", vec![1, 2])
+        ]
+    );
+    // A third declarer, the root itself, under two orders; b's identical repeat under both.
+    diamond(&project, &["a", "b", "c"], shares);
+    assert_eq!(
+        planned(&project),
+        plan(&[
+            ("c", &[]),
+            ("a", &["c"]),
+            ("b", &["c"]),
+            ("root", &["a", "b", "c"])
+        ])
+    );
+    diamond(&project, &["c", "b", "a"], shares);
+    assert_eq!(
+        planned(&project),
+        plan(&[
+            ("c", &[]),
+            ("b", &["c"]),
+            ("a", &["c"]),
+            ("root", &["c", "b", "a"])
+        ])
+    );
+    let repeats = |_: &Path, c: &str| vec![entry("c", c, "../c"), entry("c", c, "../c")];
+    diamond(&project, &["a", "b"], repeats);
+    assert_eq!(
+        planned(&project),
+        plan(&[
+            ("c", &[]),
+            ("a", &["c"]),
+            ("b", &["c", "c"]),
+            ("root", &["a", "b"])
+        ])
+    );
+    diamond(&project, &["b", "a"], repeats);
+    assert_eq!(
+        planned(&project),
+        plan(&[
+            ("c", &[]),
+            ("b", &["c", "c"]),
+            ("a", &["c"]),
+            ("root", &["b", "a"])
+        ])
+    );
     std::fs::remove_dir_all(&project).unwrap();
+}
+
+/// `declaring`'s entry `position` for `name`, as a refusal names it.
+fn edge_text(declaring: &str, position: u32, path: &str, resolved: &str, name: &str) -> String {
+    format!(
+        "namespace='example', name='{declaring}', version='1.0.0' --dependency[{position}] \
+         path='{path}' resolved='{resolved}'--> namespace='example', name='{name}', \
+         version='1.0.0'"
+    )
+}
+
+/// The conflict refusal at `declaring`'s manifest: `reasons`, then each occurrence.
+fn conflict(
+    reasons: &str,
+    occurrences: &[String],
+    declaring: &str,
+) -> (Kind, String, Option<String>) {
+    let message = format!(
+        "Dependency conflict ({reasons}): {}. No package winner was selected.",
+        occurrences.join(" | ")
+    );
+    let path = format!("{declaring}/pietto-package.toml");
+    error(Kind::ProjectPath, &message, Some(&path))
+}
+
+const OCCURRENCES: &str = "non-identical dependency occurrences converge on one authority";
+
+#[test]
+fn an_entry_that_cannot_share_is_refused_under_either_root_order() {
+    let project = scratch("unshared");
+    let a = edge_text("a", 0, "../c", "c", "c");
+    let b = |position, path: &str| edge_text("b", position, path, "c", "c");
+    // Another version of c's directory, or another pin: a conflict, or that entry's own
+    // load failure when it comes first. Each names b.
+    let version = |_: &Path, c: &str| vec![entry("c", c, "../c").replace("1.0.0", "1.0.1")];
+    diamond(&project, &["a", "b"], version);
+    let newer = b(0, "../c").replace("name='c', version='1.0.0'", "name='c', version='1.0.1'");
+    assert_eq!(
+        blocker(&project),
+        conflict(
+            "one local package authority has incompatible coordinates",
+            &[a.clone(), newer],
+            "b"
+        )
+    );
+    diamond(&project, &["b", "a"], version);
+    assert_eq!(
+        errors(&project),
+        [error(
+            Kind::ConfigSchema,
+            "In dependency package example/c@1.0.1: Package dependency version must exactly \
+             match the loaded manifest version.",
+            Some("c/pietto-package.toml")
+        )]
+    );
+    let pin = |_: &Path, _: &str| vec![entry("c", PIN, "../c")];
+    diamond(&project, &["a", "b"], pin);
+    assert_eq!(
+        blocker(&project),
+        conflict(
+            "incompatible content digest pins",
+            &[a.clone(), b(0, "../c")],
+            "b"
+        )
+    );
+    diamond(&project, &["b", "a"], pin);
+    assert_eq!(
+        errors(&project),
+        [error(
+            Kind::ProjectResource,
+            "In dependency package example/c@1.0.0: Package content digest does not match the \
+             sha256 pinned by [[dependencies]] in example/b@1.0.0.",
+            Some("c/pietto-package.toml")
+        )]
+    );
+    // One identity in two directories (c2 holds c's bytes).
+    let copy = |project: &Path, c: &str| {
+        package(project, "c2", "c", &[ROW], &[]);
+        vec![entry("c", c, "../c2")]
+    };
+    let identity = "one identity resolves to incompatible local package authorities";
+    let b_copy = edge_text("b", 0, "../c2", "c2", "c");
+    diamond(&project, &["a", "b"], copy);
+    assert_eq!(
+        blocker(&project),
+        conflict(identity, &[a.clone(), b_copy.clone()], "b")
+    );
+    diamond(&project, &["b", "a"], copy);
+    assert_eq!(
+        blocker(&project),
+        conflict(identity, &[b_copy, a.clone()], "a")
+    );
+    // A declarer's second entry is judged against its first (plan.vectors' `repeat_spelling`,
+    // and Phase84's entries that differ only in `source`); the conflict lists every occurrence
+    // the package accepted, then the conflicting one.
+    let source = " source='https://pkgs.example/streams'";
+    for (second, text) in [
+        (entry("c", "{c}", "../x/../c"), b(1, "../x/../c")),
+        (
+            entry("c", "{c}", "../c") + "source = \"https://pkgs.example/streams\"\n",
+            b(1, "../c").replace("resolved='c'", &format!("resolved='c'{source}")),
+        ),
+        (entry("c", PIN, "../c"), b(1, "../c")),
+    ] {
+        let reasons = if second.contains(PIN) {
+            "incompatible content digest pins"
+        } else {
+            OCCURRENCES
+        };
+        let entries = |_: &Path, c: &str| vec![entry("c", c, "../c"), second.replace("{c}", c)];
+        diamond(&project, &["a", "b"], entries);
+        assert_eq!(
+            blocker(&project),
+            conflict(reasons, &[a.clone(), b(0, "../c"), text.clone()], "b")
+        );
+        diamond(&project, &["b", "a"], entries);
+        assert_eq!(
+            blocker(&project),
+            conflict(reasons, &[b(0, "../c"), text], "b")
+        );
+    }
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+#[test]
+fn one_directory_at_two_project_paths_is_refused_under_either_root_order() {
+    use pietto_project_base::_project::path_trust::{_lstat_state, ProjectFilesystemState, seam};
+    // A forged alias, as a bind mount gives: every state of directory c2 (c's bytes) reads as
+    // c's, so both paths are one physical package directory.
+    let project = scratch("alias");
+    let alias = |project: &Path, c: &str| {
+        package(project, "c2", "c", &[ROW], &[]);
+        vec![entry("c", c, "../c2")]
+    };
+    let a = edge_text("a", 0, "../c", "c", "c");
+    let b = edge_text("b", 0, "../c2", "c2", "c");
+    for (order, occurrences, declaring) in [
+        (["a", "b"], [a.clone(), b.clone()], "b"),
+        (["b", "a"], [b.clone(), a.clone()], "a"),
+    ] {
+        diamond(&project, &order, alias);
+        let c = _lstat_state(&project.join("c")).unwrap();
+        let c2 = _lstat_state(&project.join("c2")).unwrap().physical_identity;
+        let forge = move |state: ProjectFilesystemState| {
+            if state.physical_identity == c2 {
+                c
+            } else {
+                state
+            }
+        };
+        seam::LSTAT.set(Some(Box::new(move |_: &Path, state| Ok(forge(state)))));
+        seam::FSTAT.set(Some(Box::new(move |state| Ok(forge(state)))));
+        let refused = blocker(&project);
+        seam::reset();
+        assert_eq!(refused, conflict(OCCURRENCES, &occurrences, declaring));
+    }
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+/// Every order of `items`.
+fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
+    if items.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut orders = Vec::new();
+    for (at, &first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(at);
+        for tail in permutations(&rest) {
+            orders.push([vec![first], tail].concat());
+        }
+    }
+    orders
+}
+
+#[test]
+fn every_acyclic_shape_under_every_declaration_order_plans_as_its_model() {
+    // J1: each of the 64 sets of edges over root < a < b < c, under every order of each
+    // manifest's entries, plans as a declaration-order DFS that loads each package once: one
+    // entry per package the root reaches, in postorder, with every edge it declares. Every shape
+    // is accepted, so no order changes a verdict.
+    const NAMES: [&str; 4] = ["root", "a", "b", "c"];
+    fn model(
+        declared: &[Vec<usize>],
+        package: usize,
+        seen: &mut [bool; 4],
+    ) -> Vec<(String, Vec<String>)> {
+        let mut entries = Vec::new();
+        for &next in &declared[package] {
+            if !std::mem::replace(&mut seen[next], true) {
+                entries.extend(model(declared, next, seen));
+            }
+        }
+        let edges = declared[package].iter().map(|&next| NAMES[next].to_owned());
+        entries.push((NAMES[package].to_owned(), edges.collect()));
+        entries
+    }
+    let mut trees = 0;
+    for shape in 0..64_u32 {
+        let mut declared: Vec<Vec<usize>> = vec![Vec::new(); 4];
+        let pairs = (0..4).flat_map(|from| (from + 1..4).map(move |to| (from, to)));
+        for (bit, (from, to)) in pairs.enumerate() {
+            if shape >> bit & 1 == 1 {
+                declared[from].push(to);
+            }
+        }
+        let orders = declared.iter().fold(vec![Vec::new()], |orders, entries| {
+            let mut longer = Vec::new();
+            for prefix in &orders {
+                for order in permutations(entries) {
+                    longer.push([prefix.clone(), vec![order]].concat());
+                }
+            }
+            longer
+        });
+        for order in orders {
+            trees += 1;
+            let project = scratch(&format!("shape-{shape}-{trees}"));
+            let mut pins: Vec<String> = vec![String::new(); 4];
+            for package in (0..4).rev() {
+                let (path, up) = match package {
+                    0 => (".".to_owned(), "deps"),
+                    _ => (format!("deps/{}", NAMES[package]), ".."),
+                };
+                let entries: Vec<String> = order[package]
+                    .iter()
+                    .map(|&next| entry(NAMES[next], &pins[next], &format!("{up}/{}", NAMES[next])))
+                    .collect();
+                pins[package] = package_with(&project, &path, NAMES[package], &[ROW], &entries);
+            }
+            activate(&project, ".", "root", &pins[0]);
+            let mut seen = [true, false, false, false];
+            assert_eq!(
+                planned(&project),
+                model(&order, 0, &mut seen),
+                "shape {shape:06b}, order {order:?}"
+            );
+            std::fs::remove_dir_all(&project).unwrap();
+        }
+    }
+    assert_eq!(trees, 160);
 }
 
 #[test]
@@ -831,10 +1195,8 @@ fn a_dependency_module_over_the_size_limit_is_the_loaders_source_read_at_its_k()
 /// The occurrence text of `declaring`'s dependency `name` at `position`, authored as `path`.
 fn occurrence(declaring: &str, position: u32, path: &str, resolved: &str, name: &str) -> String {
     format!(
-        "Package dependency path does not resolve to a valid project path: \
-         namespace='example', name='{declaring}', version='1.0.0' --dependency[{position}] \
-         path='{path}' resolved='{resolved}'--> namespace='example', name='{name}', \
-         version='1.0.0'."
+        "Package dependency path does not resolve to a valid project path: {}.",
+        edge_text(declaring, position, path, resolved, name)
     )
 }
 

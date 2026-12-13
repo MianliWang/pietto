@@ -1463,7 +1463,7 @@ def test_project_check_never_imports_a_dependency_module_by_its_project_path(
         "dependency-manifest",
         "cycle",
         "conflict",
-        "diamond",
+        "conflict-shared",
         "one-path",
         "one-file",
         pytest.param(
@@ -1503,6 +1503,26 @@ def test_project_check_reports_a_refused_package_tree_as_cli_errors_only(
         "result": {"check": {"files_total": 0, "files_ok": 0, "files_with_errors": 0}},
     }
     assert (out, err) == ("", f"project error: {kind}: {message} (path: {path})\n")
+
+
+def test_project_check_shares_a_dependency_that_two_packages_declare(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Phase85: a and b declare shared at one coordinate, pin and resolved path,
+    # so it is one package, checked once (refused as a diamond before).
+    root = _shared_tree(tmp_path / "project")
+
+    json_code, document, text_code, out, err = _package_check(root, capsys)
+
+    assert json_code == text_code == 0
+    assert (document["cli_errors"], document["inputs"]) == (
+        [],
+        [
+            {"path": f"{name}/main.pietto", "kind": "source", "status": "parsed"}
+            for name in ("a", "app", "b", "shared")
+        ],
+    )
+    assert (out, err) == ("Project check OK: .\nFiles checked: 4\n", "")
 
 
 def test_project_check_keeps_refusing_a_schema_3_package_root(
@@ -1613,8 +1633,8 @@ def test_project_check_reads_a_package_roots_capability_environment_as_configura
 _EX = "namespace='example', name="
 # Each refused package tree's one CLI error at a project-relative path: the
 # loader's kind and message as check --project (and so explain --project)
-# reports them; a dependency cycle, conflict or diamond is project_path. Only a
-# root pin's mismatch states the digest found (PC2.08).
+# reports them; a dependency cycle or conflict is project_path. Only a root
+# pin's mismatch states the digest found (PC2.08).
 _REFUSED = {
     "stale-root-pin": (
         "project_resource",
@@ -1658,14 +1678,18 @@ _REFUSED = {
         " selected.",
         "app/pietto-package.toml",
     ),
-    "diamond": (
+    # b's second entry for the package a and b share: every occurrence the
+    # package accepted, then that one (Phase85).
+    "conflict-shared": (
         "project_path",
-        f"Dependency diamond: {_EX}'a', version='1.0.0' --dependency[0]"
-        f" path='../shared' resolved='shared'--> {_EX}'shared', version='1.0.0' |"
+        "Dependency conflict (non-identical dependency occurrences converge on one"
+        f" authority): {_EX}'a', version='1.0.0' --dependency[0] path='../shared'"
+        f" resolved='shared'--> {_EX}'shared', version='1.0.0' |"
         f" {_EX}'b', version='1.0.0' --dependency[0] path='../shared'"
-        f" resolved='shared'--> {_EX}'shared', version='1.0.0' converge on"
-        f" {_EX}'shared', version='1.0.0'; the no-winner policy rejects"
-        " deduplication.",
+        f" resolved='shared'--> {_EX}'shared', version='1.0.0' |"
+        f" {_EX}'b', version='1.0.0' --dependency[1] path='../x/../shared'"
+        f" resolved='shared'--> {_EX}'shared', version='1.0.0'. No package winner"
+        " was selected.",
         "b/pietto-package.toml",
     ),
     "one-path": (
@@ -1770,25 +1794,8 @@ def _refused_tree(root: Path, case: str) -> Path:
             ),
         )
         _activate(root, "app", "root", digest)
-    elif case == "diamond":
-        shared = _write_package(root, "shared", name="shared", assets=rows)
-        a, b = (
-            _write_package(
-                root,
-                name,
-                name=name,
-                assets=rows,
-                dependencies=(_dependency("shared", shared, "../shared"),),
-            )
-            for name in ("a", "b")
-        )
-        digest = _write_package(
-            root,
-            "app",
-            assets=rows,
-            dependencies=(_dependency("a", a, "../a"), _dependency("b", b, "../b")),
-        )
-        _activate(root, "app", "root", digest)
+    elif case == "conflict-shared":
+        _shared_tree(root, "../x/../shared")
     elif case == "dependency-path-drive":
         dep = _write_package(root, "c:dep", name="dep", assets=rows)
         digest = _write_package(
@@ -1821,6 +1828,35 @@ def _refused_tree(root: Path, case: str) -> Path:
             dependencies=(_dependency("geo", geo, "deps/geo"),),
         )
         _activate(root, ".", "root", digest)
+    return root
+
+
+def _shared_tree(root: Path, *also: str) -> Path:
+    """``app`` declares a and b, which both declare ``shared``, b also at each
+    path of ``also``."""
+
+    rows = (("main.pietto", _ROW),)
+    shared = _write_package(root, "shared", name="shared", assets=rows)
+    a, b = (
+        _write_package(
+            root,
+            name,
+            name=name,
+            assets=rows,
+            dependencies=tuple(
+                _dependency("shared", shared, path)
+                for path in ("../shared", *(also if name == "b" else ()))
+            ),
+        )
+        for name in ("a", "b")
+    )
+    digest = _write_package(
+        root,
+        "app",
+        assets=rows,
+        dependencies=(_dependency("a", a, "../a"), _dependency("b", b, "../b")),
+    )
+    _activate(root, "app", "root", digest)
     return root
 
 

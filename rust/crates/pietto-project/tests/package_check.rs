@@ -424,6 +424,39 @@ fn a_dependencys_collect_no_longer_hides_the_roots_own_error() {
     }
 }
 
+#[test]
+fn a_root_that_does_not_parse_reports_only_its_own_error_over_a_shared_dependency() {
+    // The corpus's tree harvest-project/120f92471068713e, the planner vector `verified_cycle`'s
+    // shared twin: a and b both declare c and the root's module does not parse. The package step
+    // shares c (Phase85; a diamond refusal before), so the root's parse error is all (exit 1).
+    let project = scratch("shared-parse");
+    let c = package(&project, "deps/c", "c", &[("c.pietto", MODEL)], &[]);
+    let declares_c = [("c", c.as_str(), "../c")];
+    let a = package(&project, "deps/a", "a", &[("a.pietto", MODEL)], &declares_c);
+    let b = package(&project, "deps/b", "b", &[("b.pietto", MODEL)], &declares_c);
+    let pin = package(
+        &project,
+        ".",
+        "root",
+        &[("main.pietto", b"shape :\n    id Int\n")],
+        &[("a", &a, "deps/a"), ("b", &b, "deps/b")],
+    );
+    activate(&project, ".", &pin);
+    let result = check(&mut Ast::new(), &project, ProjectAdmission::PackageRoot);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        located(&result),
+        [("PIE-P1000".to_owned(), "main.pietto".to_owned(), 1, 7)]
+    );
+    let compilation = result.package_compilation.as_ref().expect("a compilation");
+    let dependencies: Vec<_> = compilation
+        .packages
+        .iter()
+        .map(|package| package.dependencies.clone())
+        .collect();
+    assert_eq!(dependencies, [vec![], vec![0], vec![0], vec![1, 2]]);
+}
+
 // Relation columns on a schema-4 root (PC2): admitted as its package tree, the root package's
 // tables and queries are listed, a dependency package's are left out.
 

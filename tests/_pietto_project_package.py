@@ -47,10 +47,14 @@ class _TreePackage:
     version: str = "1.0.0"
 
 
-def _write_package_tree(project: Path, *packages: _TreePackage) -> dict[str, str]:
+def _write_package_tree(
+    project: Path, *packages: _TreePackage, stale: tuple[str, str] = ("", "")
+) -> dict[str, str]:
     """Write ``packages`` (each after its dependencies, the root last), every
-    dependency pinned to the digest written for it, and the schema-4
-    ``pietto.toml`` that activates the root; return each package's digest."""
+    dependency pinned to the digest written for it but the entry ``stale``
+    names, (declaring path, dependency path), which pins zeros, and the
+    schema-4 ``pietto.toml`` that activates the root; return each package's
+    digest."""
 
     written: dict[str, _TreePackage] = {}
     digests: dict[str, str] = {}
@@ -60,7 +64,9 @@ def _write_package_tree(project: Path, *packages: _TreePackage) -> dict[str, str
                 dependency.namespace,
                 dependency.name,
                 dependency.version,
-                digests[dependency.path],
+                "0" * 64
+                if (package.path, dependency.path) == stale
+                else digests[dependency.path],
                 posixpath.relpath(dependency.path, package.path),
             )
             for dependency in (written[path] for path in package.dependencies)

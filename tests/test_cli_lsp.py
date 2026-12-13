@@ -329,10 +329,12 @@ ROOT_MAIN = (
 )
 
 
-def package_root(root: Path, main: str = ROOT_MAIN) -> None:
+def package_root(root: Path, main: str = ROOT_MAIN, *, shared: bool = False) -> None:
     """A schema-4 root whose module imports its dependency's, pinned as
-    `_write_package_tree` pins them."""
+    `_write_package_tree` pins them; ``shared``, a second dependency declares
+    the model too, so the two share it (Phase85)."""
     root.mkdir()
+    middle = _TreePackage("deps/mid", "mid", dependencies=("deps/model",))
     _write_package_tree(
         root,
         _TreePackage(
@@ -348,20 +350,27 @@ def package_root(root: Path, main: str = ROOT_MAIN) -> None:
                 ),
             ),
         ),
-        _TreePackage(".", "shop", (("main.pietto", main.encode()),), ("deps/model",)),
+        *((middle,) if shared else ()),
+        _TreePackage(
+            ".",
+            "shop",
+            (("main.pietto", main.encode()),),
+            ("deps/model", *(("deps/mid",) if shared else ())),
+        ),
     )
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["one-edge", "shared"])
 def test_a_package_root_is_checked_as_its_package_tree_by_the_server(
-    tmp_path: Path,
+    tmp_path: Path, shared: bool
 ) -> None:
     # The server checks a schema-4 root as check --project does, as its package
     # tree: an unsaved buffer of a root module shows what that module reports
     # once saved, and nothing is published at pietto.toml.
     root, saved = tmp_path / "shop", tmp_path / "saved"
     unsaved = ROOT_MAIN.replace("        id\n", "        nope\n")
-    package_root(root)
-    package_root(saved, unsaved)
+    package_root(root, shared=shared)
+    package_root(saved, unsaved, shared=shared)
     assert cli.main(["check", "--project", str(root)]) == 0
     expected = cli_json("check", "--project", str(saved))["diagnostics"]
     assert expected

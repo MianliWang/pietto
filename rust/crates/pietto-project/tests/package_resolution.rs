@@ -795,6 +795,37 @@ fn a_package_target_names_a_module_of_a_direct_dependency_only() {
 }
 
 #[test]
+fn a_dependency_two_packages_declare_resolves_and_spells_alike_for_each() {
+    // Phase85: model at deps/model is one package that queries and the root both declare.
+    let compilation = named(
+        &compilation(&[
+            ("deps/model", &["shop.pietto"], &[]),
+            ("deps/queries", &["q.pietto"], &[0]),
+            (".", &["report.pietto"], &[0, 1]),
+        ]),
+        &[
+            ("example", "model"),
+            ("example", "queries"),
+            ("example", "shop"),
+        ],
+    );
+    for importer in ["deps/queries/q.pietto", "report.pietto"] {
+        assert_eq!(
+            compilation.resolve(importer, "package:example/model/shop.pietto"),
+            module("deps/model/shop.pietto"),
+            "{importer}"
+        );
+        assert_eq!(
+            compilation
+                .spell(importer, "deps/model/shop.pietto")
+                .as_deref(),
+            Some("package:example/model/shop.pietto"),
+            "{importer}"
+        );
+    }
+}
+
+#[test]
 fn a_package_target_two_dependencies_spell_is_ambiguous_and_names_both() {
     let compilation = named(
         &compilation(&[

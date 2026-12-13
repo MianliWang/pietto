@@ -3,7 +3,9 @@
 //! the oracle dump (`tools/pbase/dump_plan.py`): each case writes its packages, loads the root
 //! package, plans with the recorded frames and diagnoses the blockers. Python parses each module;
 //! no Rust load does since PC2.09, so the cases a parse decides ([`PARSED`]) are skipped, and the
-//! dump's package inspection, retired with the explain document, is not compared.
+//! dump's package inspection, retired with the explain document, is not compared. The dump's
+//! generator retired, so the vectors are kept by hand; Phase85 moved its `diamond` case, a tree
+//! that now plans, to `package_compilation.rs`.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};

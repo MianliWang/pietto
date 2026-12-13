@@ -42,8 +42,6 @@ pub enum PackageLoadPlanBlockerKind {
     Cycle,
     /// `CONFLICT`
     Conflict,
-    /// `DIAMOND`
-    Diamond,
 }
 impl PackageLoadPlanBlockerKind {
     #[must_use]
@@ -51,7 +49,6 @@ impl PackageLoadPlanBlockerKind {
         match self {
             Self::Cycle => "cycle",
             Self::Conflict => "conflict",
-            Self::Diamond => "diamond",
         }
     }
 }
@@ -575,7 +572,8 @@ fn failed(
 
 /// py: `_project/package_load_plan.py:439`: iteratively build declaration-order DFS postorder or
 /// fail closed. A verified root that did not load yields no plan, only the failures of the
-/// dependencies it declares. Each dependency is loaded unparsed (see `package_loader`).
+/// dependencies it declares. Each dependency is loaded unparsed (see `package_loader`), once:
+/// every occurrence that shares it adds an edge (Phase85).
 #[must_use]
 pub fn _build_package_load_plan_with(
     root_package: &LoadedRootPackageOrVerifiedRootPackage,
@@ -615,10 +613,11 @@ pub fn _build_package_load_plan_with(
         PackageIdentity::clone(&_package_coordinate(&root).identity),
         root_key,
     )]);
+    // Every accepted occurrence of each package, in walk order (the root has none).
     let mut incoming_by_key: HashMap<
         ProjectPhysicalIdentity,
-        Option<Arc<PackageDependencyOccurrence>>,
-    > = HashMap::from([(root_key, None)]);
+        Vec<Arc<PackageDependencyOccurrence>>,
+    > = HashMap::from([(root_key, Vec::new())]);
     let mut visiting_index: HashMap<ProjectPhysicalIdentity, usize> =
         HashMap::from([(root_key, 0)]);
     let mut entries: Vec<Arc<PackageLoadPlanEntry>> = Vec::new();
@@ -656,45 +655,34 @@ pub fn _build_package_load_plan_with(
                 let blocker = _cycle_blocker(&stack, cycle_index, &occurrence, &location);
                 return blocked(blocker, &diagnostics);
             }
-            let first_occurrence = incoming_by_key[&key].as_ref();
-            if !_occurrence_matches_package(&occurrence, existing) {
-                let blocker = _conflict_blocker(first_occurrence, &occurrence, &location, existing);
+            // Shared at an equal coordinate, pin and resolved path (the package's mount, which
+            // every accepted occurrence has); a declarer's repeat must also equal its own
+            // accepted occurrence, so no verdict depends on which declarer came first.
+            let accepted = &incoming_by_key[&key];
+            let shared = _occurrence_matches_package(&occurrence, existing)
+                && occurrence.resolved_project_path == _package_project_path(existing)
+                && accepted
+                    .iter()
+                    .filter(|own| {
+                        same_package(&own.declaring_package, &occurrence.declaring_package)
+                    })
+                    .all(|own| own.declaration == occurrence.declaration);
+            if !shared {
+                let blocker = _conflict_blocker(accepted, &occurrence, &location, existing);
                 return blocked(blocker, &diagnostics);
             }
-            if let Some(first) = first_occurrence
-                && same_package(&first.declaring_package, &occurrence.declaring_package)
-                && first.declaration == occurrence.declaration
-                && first.resolved_project_path == occurrence.resolved_project_path
-            {
-                // Only the root has no incoming occurrence (and it stays visiting, so a repeat
-                // of it returned a cycle above): this target is a loaded dependency.
-                let DeclaringPackage::LoadedPackage(package) = existing else {
-                    unreachable!("a repeated target is a loaded dependency");
-                };
-                let edge = _edge(&occurrence, package);
-                stack.last_mut().expect("a frame").dependencies.push(edge);
-                continue;
-            }
-            let blocker_kind = match first_occurrence {
-                Some(first)
-                    if !same_package(&first.declaring_package, &occurrence.declaring_package) =>
-                {
-                    PackageLoadPlanBlockerKind::Diamond
-                }
-                _ => PackageLoadPlanBlockerKind::Conflict,
+            // The root stays visiting, so an occurrence of it returned a cycle above: this
+            // target is a loaded dependency.
+            let DeclaringPackage::LoadedPackage(package) = existing else {
+                unreachable!("a shared target is a loaded dependency");
             };
-            let occurrences: Vec<_> = first_occurrence
-                .into_iter()
-                .cloned()
-                .chain([Arc::clone(&occurrence)])
-                .collect();
-            let blocker = _blocker(
-                blocker_kind,
-                &occurrences,
-                &location,
-                std::slice::from_ref(existing),
-            );
-            return blocked(blocker, &diagnostics);
+            let edge = _edge(&occurrence, package);
+            stack.last_mut().expect("a frame").dependencies.push(edge);
+            incoming_by_key
+                .get_mut(&key)
+                .expect("a loaded package")
+                .push(occurrence);
+            continue;
         }
 
         if let Some(&conflicting_key) = identity_to_key.get(&occurrence.coordinate.identity)
@@ -702,7 +690,7 @@ pub fn _build_package_load_plan_with(
         {
             let existing_package = &packages_by_key[&conflicting_key];
             let blocker = _conflict_blocker(
-                incoming_by_key[&conflicting_key].as_ref(),
+                &incoming_by_key[&conflicting_key],
                 &occurrence,
                 &location,
                 existing_package,
@@ -725,7 +713,7 @@ pub fn _build_package_load_plan_with(
 
         packages_by_key.insert(key, child.clone());
         identity_to_key.insert(PackageIdentity::clone(&occurrence.coordinate.identity), key);
-        incoming_by_key.insert(key, Some(Arc::clone(&occurrence)));
+        incoming_by_key.insert(key, vec![Arc::clone(&occurrence)]);
         visiting_index.insert(key, stack.len());
         let DeclaringPackage::LoadedPackage(child_package) = &child else {
             unreachable!("a loaded dependency");
@@ -800,16 +788,17 @@ pub fn _cycle_blocker(
     )
 }
 
-/// py: `_project/package_load_plan.py:674`
+/// py: `_project/package_load_plan.py:674`; the evidence is every occurrence the package
+/// accepted, in walk order, then the conflicting one.
 #[must_use]
 pub fn _conflict_blocker(
-    first: Option<&Arc<PackageDependencyOccurrence>>,
+    accepted: &[Arc<PackageDependencyOccurrence>],
     current: &Arc<PackageDependencyOccurrence>,
     location: &Arc<LocatedDependencyPackage>,
     existing: &DeclaringPackage,
 ) -> Arc<PackageLoadPlanBlocker> {
-    let occurrences: Vec<_> = first
-        .into_iter()
+    let occurrences: Vec<_> = accepted
+        .iter()
         .cloned()
         .chain([Arc::clone(current)])
         .collect();
