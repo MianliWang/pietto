@@ -372,6 +372,176 @@ fn refused_before_writing(
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_can_declare_a_and_its_nested_dependency_in_either_order() {
+    let (a, b) = chain();
+    let parent = dependency("a", &pin(&a.stream), "../vendor/a");
+    let nested = dependency("b", &pin(&b.stream), "../vendor/a/deps/b");
+    for entries in [format!("{parent}{nested}"), format!("{nested}{parent}")] {
+        let dir = scratch("root-nested-order");
+        project(&dir, &entries);
+        let local = streams(&dir, &[&a, &b]);
+        let from = local.to_str().unwrap();
+        assert_eq!(
+            fetch(&dir, &[&local]),
+            (
+                0,
+                format!(
+                    "placed acme/b@1.0.0 at vendor/a/deps/b from {from}\n\
+                 placed acme/a@1.0.0 at vendor/a from {from}\n"
+                ),
+                String::new()
+            )
+        );
+        for (path, part) in [("vendor/a", &a), ("vendor/a/deps/b", &b)] {
+            let mount = dir.join(path);
+            assert_eq!(
+                fs::read(mount.join("pietto-package.toml")).unwrap(),
+                part.manifest.as_bytes()
+            );
+            for (name, text) in &part.assets {
+                assert_eq!(fs::read(mount.join(name)).unwrap(), text.as_bytes());
+            }
+        }
+        assert_eq!(check_text(&dir), "");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    let missing = dependency("c", &"0".repeat(64), "../vendor/c");
+    refused(
+        "root-nested-rollback",
+        &format!("{nested}{parent}{missing}"),
+        &[&a, &b],
+        "pietto fetch: error: fetch_location: No --from location and no source holds the pinned stream of acme/c@1.0.0.\n",
+    );
+}
+
+#[test]
+fn a_preexisting_parent_never_becomes_a_write_target() {
+    let (a, b) = chain();
+    let parent = dependency("a", &pin(&a.stream), "../vendor/a");
+    let nested = dependency("b", &pin(&b.stream), "../vendor/a/deps/b");
+    let dir = scratch("root-parent-present");
+    project(&dir, &format!("{nested}{parent}"));
+    let mount = dir.join("vendor/a");
+    fs::create_dir_all(&mount).unwrap();
+    let before = listing(&dir);
+    let local = streams(&dir, &[&a, &b]);
+    let (code, stdout, stderr) = fetch(&dir, &[&local]);
+    assert_eq!((code, stdout.as_str()), (2, ""));
+    assert!(stderr.contains("config_read"));
+    assert_eq!(listing(&dir), before);
+    vendor(&mount, &a);
+    fs::remove_file(local.join(pin(&a.stream))).unwrap();
+    let (code, stdout, stderr) = fetch(&dir, &[&local]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert!(stdout.contains("present acme/a@1.0.0 at vendor/a"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_parent_changed_while_reading_its_stream_is_never_written_through() {
+    let (a, b) = chain();
+    let parent = dependency("a", &pin(&a.stream), "../vendor/a");
+    let nested = dependency("b", &pin(&b.stream), "../vendor/a/deps/b");
+    for change in ["directory", "link", "file", "manifest", "child"] {
+        let dir = scratch("root-parent-race");
+        project(&dir, &format!("{nested}{parent}"));
+        let mount = dir.join("vendor/a");
+        let moved = dir.join("moved");
+        let local = streams(&dir, &[&a, &b]);
+        let polls = Cell::new(0);
+        let interrupted = || {
+            if mount.join("deps/b/pietto-package.toml").exists() && polls.get() < 2 {
+                polls.set(polls.get() + 1);
+                // The second poll after placing b is in read_stream for a.
+                if polls.get() == 2 {
+                    match change {
+                        "file" => fs::write(mount.join("a.pietto"), b"external").unwrap(),
+                        "manifest" => {
+                            fs::write(mount.join("pietto-package.toml"), b"external").unwrap()
+                        }
+                        "child" => {
+                            fs::rename(mount.join("deps"), &moved).unwrap();
+                            fs::create_dir(mount.join("deps")).unwrap();
+                        }
+                        _ => {
+                            fs::rename(&mount, &moved).unwrap();
+                            if change == "link" {
+                                std::os::unix::fs::symlink(&moved, &mount).unwrap();
+                            } else {
+                                fs::create_dir(&mount).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let (code, stdout, stderr) =
+            fetch_with(&dir, &[local.to_str().unwrap()], &interrupted, LIMITS);
+        assert_eq!((polls.get(), code, stdout.as_str()), (2, 2, ""), "{change}");
+        assert!(
+            stderr.contains("Path vendor/a changed while fetch wrote it."),
+            "{change}: {stderr}"
+        );
+        for (file, kind) in [("pietto-package.toml", "manifest"), ("a.pietto", "file")] {
+            assert!(!moved.join(file).exists());
+            if kind == change {
+                assert_eq!(fs::read(mount.join(file)).unwrap(), b"external");
+            } else {
+                assert!(!mount.join(file).exists());
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_substituted_before_the_first_open_is_still_preexisting() {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = chain();
+    let parent = dependency("a", &pin(&a.stream), "../vendor/a");
+    let nested = dependency("b", &pin(&b.stream), "../vendor/a/deps/b");
+    let dir = scratch("root-first-open");
+    project(&dir, &format!("{nested}{parent}"));
+    let at_root = dir.clone();
+    fs::create_dir(dir.join("spare")).unwrap();
+    let original = fs::metadata(dir.join("spare")).unwrap();
+    AT.set(Some(Box::new(move |path| {
+        if path == "vendor/a" {
+            fs::rename(at_root.join(path), at_root.join("new-parent")).unwrap();
+            fs::rename(at_root.join("spare"), at_root.join(path)).unwrap();
+        }
+    })));
+    let local = streams(&dir, &[&a, &b]);
+    let outcome = fetch(&dir, &[&local]);
+    AT.set(None);
+    let mount = dir.join("vendor/a");
+    let after = fs::metadata(&mount).unwrap();
+    assert_eq!((original.dev(), original.ino()), (after.dev(), after.ino()));
+    assert!(outcome.1.is_empty());
+    assert!(
+        outcome
+            .2
+            .contains("Path vendor/a changed while fetch wrote it.")
+    );
+    assert!(!mount.join("deps").exists());
+    let result = (
+        outcome.0,
+        mount.join("pietto-package.toml").exists(),
+        mount.join("a.pietto").exists(),
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        result,
+        (2, false, false),
+        "the parent was a pre-existing directory"
+    );
+}
+
 #[test]
 fn a_root_mount_uses_only_the_roots_source_under_either_order() {
     let b = package("b", &[("b.pietto", "")], "");

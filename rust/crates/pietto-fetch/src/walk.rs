@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -134,11 +134,16 @@ struct Walk<'a> {
     limits: Limits,
     /// In creation order.
     created: Vec<Created>,
+    /// Indexes in `created` for directories made on the way to a mount, including
+    /// the mount itself, but never an asset directory or a pre-existing directory.
+    mount_dirs: HashMap<String, usize>,
     /// Each mount this run placed, to the location its stream came from.
     placed: HashMap<String, PyStr>,
     packages: usize,
     bytes: usize,
 }
+
+type RootMounts = HashMap<String, Arc<PackageDependencyOccurrence>>;
 
 struct Frame {
     occurrences: Vec<Arc<PackageDependencyOccurrence>>,
@@ -221,6 +226,7 @@ pub(crate) fn run(
         interrupted,
         limits,
         created: Vec::new(),
+        mount_dirs: HashMap::new(),
         placed: HashMap::new(),
         packages: 0,
         bytes: 0,
@@ -411,7 +417,12 @@ impl Walk<'_> {
                 return Err(Stop::Refused(over_limit("packages")));
             }
             let occurrence = own.unwrap_or(&occurrence);
-            self.place_if_absent(pinned_root, occurrence, own.is_none().then_some(&anchor))?;
+            self.place_if_absent(
+                pinned_root,
+                occurrence,
+                own.is_none().then_some(&anchor),
+                &direct,
+            )?;
             let location = _locate_dependency_package(occurrence).map_err(|_| Stop::Judge)?;
             let (loaded, _, _) = _load_dependency_package(&location, FRAMES - 2);
             let child = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(
@@ -434,6 +445,7 @@ impl Walk<'_> {
         pinned_root: &ProjectPinnedRoot,
         occurrence: &PackageDependencyOccurrence,
         anchor: Option<&String>,
+        direct: &RootMounts,
     ) -> Result<(), Stop> {
         let mount = &occurrence.resolved_project_path;
         let parts: Vec<&str> = mount
@@ -452,7 +464,18 @@ impl Walk<'_> {
             }
             existing += 1;
         }
-        if existing == parts.len() {
+        // A nested dependency may already have needed this root-declared directory
+        // as a parent. It then has no manifest yet. Never adopt a pre-existing mount.
+        let parent_only = cfg!(target_os = "linux")
+            && anchor.is_none()
+            && self.mount_dirs.contains_key(mount)
+            && !self.placed.contains_key(mount);
+        if parent_only {
+            if existing != parts.len() {
+                return Err(Stop::Refused(changed(mount)));
+            }
+            self.check_parent(mount, &directory, &[])?;
+        } else if existing == parts.len() {
             return Ok(());
         }
         let coordinate = _coordinate_text(&occurrence.coordinate);
@@ -503,8 +526,59 @@ impl Walk<'_> {
         if let Some(path) = clashing(&paths) {
             return Err(Stop::Refused(not_created(&join(mount, path))));
         }
-        if self.create(directory, &parts, existing, &decoded)? {
+        if parent_only {
+            // A stream read may wait on the network. Hold the original descriptor across
+            // that wait and re-open from the pinned root immediately before creating files.
+            let reopened = open_beneath(self.root.as_ref().expect("held root"), mount)
+                .map_err(|_| Stop::Refused(changed(mount)))?;
+            self.check_parent(mount, &reopened, &paths)?;
+            directory = reopened;
+        }
+        if self.create(directory, &parts, existing, &decoded, direct)? {
             self.placed.insert(mount.clone(), location);
+        }
+        Ok(())
+    }
+
+    /// Only this run's unchanged mount directories may already be here. Each new
+    /// top-level name must be disjoint from them, including the manifest. In
+    /// particular this does not let a parent place assets inside another package.
+    fn check_parent(&self, mount: &str, directory: &OwnedFd, assets: &[&str]) -> Result<(), Stop> {
+        let refusal = || Stop::Refused(changed(mount));
+        let ours = |path: &str, now: &Stat| {
+            self.mount_dirs
+                .get(path)
+                .and_then(|&index| self.created[index].stat.as_ref())
+                .is_some_and(|then| same(now, then))
+        };
+        if !ours(mount, &rustix::fs::fstat(directory).map_err(|_| refusal())?) {
+            return Err(refusal());
+        }
+        let mut children = HashSet::new();
+        for entry in rustix::fs::Dir::read_from(directory.as_fd()).map_err(|_| refusal())? {
+            let entry = entry.map_err(|_| refusal())?;
+            let name = entry.file_name().to_str().map_err(|_| refusal())?;
+            if name == "." || name == ".." {
+                continue;
+            }
+            let now = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| refusal())?;
+            if !ours(&join(mount, name), &now) || !children.insert(fold(name)) {
+                return Err(refusal());
+            }
+        }
+        if children.len()
+            != self
+                .mount_dirs
+                .keys()
+                .filter(|path| parent(path) == mount)
+                .count()
+            || children.contains(&fold(_PACKAGE_MANIFEST_FILENAME))
+            || assets
+                .iter()
+                .any(|path| children.contains(&fold(path.split('/').next().expect("asset"))))
+        {
+            return Err(refusal());
         }
         Ok(())
     }
@@ -601,12 +675,33 @@ impl Walk<'_> {
         parts: &[&str],
         existing: usize,
         decoded: &DecodedPackageStream<'_>,
+        direct: &RootMounts,
     ) -> Result<bool, Stop> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = direct;
         let mut path = parts[..existing].join("/");
         for (index, part) in parts.iter().enumerate().skip(existing) {
             path = join(&path, part);
+            // Only Linux can prove that the directory about to serve a second
+            // package was not substituted between mkdirat and the first open.
+            #[cfg(target_os = "linux")]
+            let watch = (index + 1 < parts.len() && direct.contains_key(&path))
+                .then(|| pietto_cli_core::_creation_watch(directory.as_fd()))
+                .transpose()
+                .map_err(|_| Stop::Refused(not_created(&path)))?;
             match self.make_directory(&directory, part, &path) {
-                Ok((next, _)) => directory = next,
+                Ok((next, _)) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(watch) = watch
+                        && pietto_cli_core::_verify_creation(watch.as_fd(), part.as_ref()).is_err()
+                    {
+                        // Cleanup must never remove a substituted directory.
+                        self.created.last_mut().expect("new directory").stat = None;
+                        return Err(Stop::Refused(changed(&path)));
+                    }
+                    self.mount_dirs.insert(path.clone(), self.created.len() - 1);
+                    directory = next;
+                }
                 Err(Made::Exists) if index + 1 == parts.len() => return Ok(false),
                 // An ancestor appeared meanwhile: create beneath it, still inside the root.
                 Err(Made::Exists) => {
@@ -779,6 +874,10 @@ fn at(_path: &str) {
     });
 }
 
+fn fold(path: &str) -> String {
+    path.to_lowercase().to_uppercase()
+}
+
 /// The first asset path, in catalog order, that the package cannot create beside its other
 /// paths: one of its directories is a file of the package (`pietto-package.toml` included), or
 /// it or one of its directories differs only by case from another of the package's paths. The
@@ -789,7 +888,6 @@ fn at(_path: &str) {
 // APFS and HFS+ also do, nor follow a file system's own table exactly. Adopt a fuller fold if a
 // published package needs one.
 fn clashing<'a>(paths: &[&'a str]) -> Option<&'a str> {
-    let fold = |path: &str| path.to_lowercase().to_uppercase();
     let mut files = HashMap::from([(fold(_PACKAGE_MANIFEST_FILENAME), _PACKAGE_MANIFEST_FILENAME)]);
     let mut directories = HashMap::new();
     for &path in paths {

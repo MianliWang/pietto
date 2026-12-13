@@ -697,6 +697,15 @@ shared dependency only other packages declare, the first entry reached
 supplies the sole `source` hint. Changing the order can change whether the
 stream is found. Every declarer's pin must still match the same bytes.
 
+If the root declares both a directory and a package beneath it, list the
+parent first for portability. Linux can also place the child first when
+the parent directory is missing. This needs inotify and `/proc/self/fd`
+to verify the creation of the parent. Only a directory created by this
+run and still containing its own unchanged child directories qualifies.
+The parent's assets must be separate from those directories. An existing
+parent is always verified as present, even when empty. Other platforms
+without this creation check cannot fill a parent after placing a child.
+
 When every package is in place, the project is loaded as `check --project`
 loads it, and only then does fetch print one line per package, each after
 its own dependencies, and exit 0:

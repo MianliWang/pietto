@@ -7,6 +7,11 @@
 pub mod cli;
 pub mod compiler;
 
+// Fetch and batch output use the same creation proof for directories that
+// will be opened again to add files later.
+#[cfg(target_os = "linux")]
+pub use pietto_cli_text::_batch_output::{_creation_watch, _verify_creation};
+
 #[cfg(test)]
 mod forge_tests;
 

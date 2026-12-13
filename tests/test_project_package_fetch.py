@@ -428,7 +428,9 @@ def test_https_fetch_places_the_missing_packages_as_vendored_by_hand(
 
 @LINUX
 @pytest.mark.parametrize("case", ["other_ca", "404", "302", "source"])
-def test_https_locations_in_order_and_their_refusals(tmp_path: Path, case: str) -> None:
+def test_https_locations_in_order_and_their_refusals(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root, streams, pins = _project(tmp_path)
     vendored = _listing(root)
     if case == "source":
@@ -453,6 +455,9 @@ def test_https_locations_in_order_and_their_refusals(tmp_path: Path, case: str) 
     with _https(tmp_path, answers) as base:
         location = f"{base}/streams"
         ca = TLS / ("other_ca.crt" if case == "other_ca" else "ca.crt")
+        # Ambient roots may neither override nor add to the explicit trust store.
+        ambient = TLS / ("ca.crt" if case == "other_ca" else "other_ca.crt")
+        monkeypatch.setenv("SSL_CERT_FILE", str(ambient))
         extra = ("--sources",) if case == "source" else ()
         got = _fetch(root, location, streams, "--ca-file", ca, *extra)
     error = "pietto fetch: error: fetch_transport: "

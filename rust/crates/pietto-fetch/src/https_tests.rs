@@ -46,6 +46,8 @@ pub(crate) enum Reply {
     Send(Vec<u8>, bool),
     /// Holds the connection after the handshake, sending nothing, until the client leaves.
     Silent,
+    /// The complete response arrives after SHORT, within one ordinary socket slice.
+    Late,
     /// Holds the TCP connection without a TLS byte until the client leaves.
     Mute,
     /// A partial handshake that makes progress within each socket timeout.
@@ -122,6 +124,11 @@ pub(crate) fn serve(certificate: &str, replies: Vec<Reply>) -> (u16, JoinHandle<
                     let _ = stream.flush();
                 }
                 Reply::Silent => until_closed(stream.sock),
+                Reply::Late => {
+                    std::thread::sleep(SHORT * 2);
+                    let _ = stream.write_all(&ok(b"late"));
+                    let _ = stream.flush();
+                }
                 Reply::Mute | Reply::SlowHandshake => unreachable!(),
             }
         }
@@ -430,6 +437,34 @@ fn a_truncated_response_is_an_incomplete_body_until_its_outcome_is_decided() {
 }
 
 #[test]
+fn the_announced_length_neither_allocates_the_body_nor_expands_a_read() {
+    // This cap is for the test only. A Vec sized from this header would overflow
+    // its capacity before the first body byte. EOF must just mean an incomplete body.
+    let length = isize::MAX as usize + 1;
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+    let mut input = head.as_bytes();
+    let mut read = |out: &mut [u8]| Ok(input.read(out).unwrap());
+    assert_eq!(response(&mut read, length), malformed("incomplete body"));
+
+    // Consume only the framed body, even when a later read could return more.
+    let mut reads = 0;
+    let mut read = |out: &mut [u8]| {
+        reads += 1;
+        let bytes: &[u8] = match reads {
+            1 => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na",
+            2 => {
+                assert_eq!(out.len(), 1);
+                b"b"
+            }
+            _ => panic!("read after the complete body"),
+        };
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    };
+    assert_eq!(response(&mut read, 16), Ok(Some(b"ab".to_vec())));
+}
+
+#[test]
 fn the_head_limits_hold_at_their_values() {
     let largest = head_of(HEAD_FIELDS, HEAD_BYTES);
     let ok = Ok(Some(b"abc".to_vec()));
@@ -673,9 +708,34 @@ fn every_connection_makes_a_full_handshake() {
 }
 
 #[test]
+fn an_expired_run_does_not_start_a_new_lookup() {
+    let (started, observed) = mpsc::channel();
+    let resolve: Resolve = Arc::new(move |_, _| {
+        let _ = started.send(());
+        Ok(Vec::new())
+    });
+    assert_eq!(
+        get("https://pkgs.example", "ca.crt", &resolve, Duration::ZERO),
+        Err(Failure::TimedOut)
+    );
+    drop(resolve);
+    // Disconnection proves the resolver has been dropped without a lookup, even
+    // if a background thread outlived the GET.
+    assert_eq!(
+        observed.recv_timeout(LONG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
 fn the_deadline_bounds_silence_and_slow_progress() {
     let never = Arc::new(never) as Resolve;
-    for reply in [Reply::Mute, Reply::Silent, Reply::SlowHandshake] {
+    for reply in [
+        Reply::Mute,
+        Reply::Silent,
+        Reply::SlowHandshake,
+        Reply::Late,
+    ] {
         let (port, server) = serve("server", vec![reply]);
         let got = get(
             &format!("https://127.0.0.1:{port}"),

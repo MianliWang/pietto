@@ -173,6 +173,9 @@ impl Get<'_> {
 
     /// GETs `<url>/<pin>`.
     pub(crate) fn get(&self, url: &Url, pin: &str) -> Got {
+        // An exhausted run may still use local streams. Do not start a DNS request
+        // for a later https location when there is no time left even to wait for it.
+        self.remaining()?;
         let socket = self.connect(url)?;
         let name = ServerName::try_from(url.host.clone())
             .expect("the location grammar accepts only server names");
