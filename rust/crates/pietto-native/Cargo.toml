@@ -48,6 +48,8 @@ pietto-exec = { path = "../pietto-exec" }
 pietto-interop = { path = "../pietto-interop" }
 # The shell's answer to pinned_modules (R-W9-36) is an exec `Raised`.
 pietto-plan = { path = "../pietto-plan" }
+# `pietto fetch` (Phase84): the one arm that runs pietto-fetch for `ShellEnd::Fetch`.
+pietto-fetch = { path = "../pietto-fetch" }
 arrow-array = { version = "=60.1.0", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "=60.1.0", default-features = false, features = ["ffi"] }
 

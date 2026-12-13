@@ -1,0 +1,27 @@
+[package]
+name = "pietto-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# `pietto fetch` (Phase84): the runtime crate that places pinned dependency packages beneath the
+# project root, reached only through the shell's `ShellEnd::Fetch` arm. The only crate that may
+# contact a network host for a package; compile crates cannot depend on it (crate graph rule 2).
+[dependencies]
+pietto-cli-core = { path = "../pietto-cli-core" }
+pietto-package = { path = "../pietto-package" }
+pietto-project-base = { path = "../pietto-project-base" }
+pietto-project-core = { path = "../pietto-project-core" }
+pyvalue = { path = "../pyvalue" }
+# The https transport (Phase84 S3): TLS 1.3 and 1.2 on ring, as the drivers lock them, and the
+# body's SHA-256 as it arrives.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = { version = "=0.11.1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# Descriptor-relative create-new writes beneath the pinned root.
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }

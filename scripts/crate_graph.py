@@ -92,6 +92,7 @@ ROLES = {
             "pietto-jobs",
             "pietto-execution",
             "pietto-interop",
+            "pietto-fetch",
         ),
         "runtime",
     ),

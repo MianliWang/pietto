@@ -1172,6 +1172,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pietto-fetch"
+version = "0.0.0"
+dependencies = [
+ "pietto-cli-core",
+ "pietto-package",
+ "pietto-project-base",
+ "pietto-project-core",
+ "pyvalue",
+ "rustix",
+ "rustls",
+ "sha2",
+]
+
+[[package]]
 name = "pietto-interop"
 version = "0.0.0"
 dependencies = [
@@ -1261,6 +1275,7 @@ dependencies = [
  "pietto-emit",
  "pietto-exec",
  "pietto-execution",
+ "pietto-fetch",
  "pietto-interop",
  "pietto-lsp",
  "pietto-plan",
