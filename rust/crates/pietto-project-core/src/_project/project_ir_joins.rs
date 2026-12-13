@@ -35,9 +35,9 @@ use crate::_project::project_ir_properties::{
     ProjectIRJoinRowOutput, ProjectIRPropertyAvailability, ProjectIRProvidedPropertySlot,
 };
 use crate::_project::project_ir_relational_properties::{
-    ProjectIROutputCandidateKey, ProjectIROutputFieldOccurrence, ProjectIROutputValueClass,
-    ProjectIROutputValueFD, ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalPropertyStage,
-    ProjectIRRelationalRowOutput, ProjectIRSupport,
+    ProjectIRFactProvenance, ProjectIROutputCandidateKey, ProjectIROutputFieldOccurrence,
+    ProjectIROutputValueClass, ProjectIROutputValueFD, ProjectIRProvidedIntrinsicGrain,
+    ProjectIRRelationalPropertyStage, ProjectIRRelationalRowOutput, ProjectIRSupport,
 };
 use crate::_project::project_relationship_uses::{
     ProjectJoinUseState, ProjectNonConcreteJoinUse, ProjectRelationJoinUseLedger,
@@ -220,7 +220,8 @@ pub fn _ordered_classes(values: &[ValueClass], universe: &[ValueClass]) -> Vec<V
         .collect()
 }
 
-/// py: `_project/project_ir_joins.py:203`
+/// py: `_project/project_ir_joins.py:203`. `single_match`: the JOIN keeps this side's keys
+/// alone, as its rows match at most once.
 pub fn _image_key(
     key: &Arc<ProjectIROutputCandidateKey>,
     images: &IndexMap<ValueClass, ValueClass>,
@@ -228,6 +229,7 @@ pub fn _image_key(
     output: &ProjectIRRelationalRowOutput,
     force_lax: bool,
     support: &ProjectIRSupport,
+    single_match: bool,
 ) -> Arc<ProjectIROutputCandidateKey> {
     let mapped: Vec<ValueClass> = key
         .determinants
@@ -250,6 +252,14 @@ pub fn _image_key(
         strength,
         supports,
         alternative: key.alternative,
+        // shortcut: a key the JOIN keeps alone rests on a single-match proof, which carries no
+        // marker before 88B's R2, so it is Unknown, and so is each pair built from this one
+        // image; give single-match proofs their marker with R2 in 88B.
+        provenance: if single_match {
+            ProjectIRFactProvenance::Unknown
+        } else {
+            key.provenance
+        },
     };
     image.__post_init__();
     Arc::new(image)
@@ -319,6 +329,7 @@ pub fn _image_fd(
         dependents,
         strength,
         supports,
+        provenance: fact.provenance,
     };
     image.__post_init__();
     Some(Arc::new(image))

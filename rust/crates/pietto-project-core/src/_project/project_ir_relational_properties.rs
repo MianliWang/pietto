@@ -75,6 +75,20 @@ impl ProjectIRSupport {
         }
     }
 }
+/// Where an output key's or value FD's claim, at its own `strength`, comes from, weakest first
+/// (Phase88 88A, PL.161 P88-2 A). A fact that two derivations give takes the stronger; one that
+/// rests on two facts, the weaker. Not compared (`py_eq!` leaves it out, as `alternative`) and
+/// printed nowhere: no record, inspection or output reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProjectIRFactProvenance {
+    /// An `Opaque` or untraced support, or one this marker does not reach yet.
+    Unknown,
+    /// Rests on an authored `unique(...)`, which the data may violate.
+    Declared,
+    /// Holds in every database state: a GROUP BY key, a DISTINCT output, an output of at most
+    /// one row (`limit` 0 or 1, `X except X`), and their images.
+    EveryState,
+}
 /// py: `_project/project_ir_relational_properties.py:54`. An additive private row output
 /// (a materialized JOIN input, a query-block or compiled row output) gives the algebra its
 /// occurrence and row fields.
@@ -299,6 +313,8 @@ pub struct ProjectIROutputCandidateKey {
     /// `_frontier`): past `JOIN_ALTERNATIVE_PAIRS` a JOIN does not pair it, and
     /// past `GROUPED_KEY_CHOICES` a grouping does not image it. Not compared.
     pub alternative: bool,
+    /// Where the key comes from. Not compared.
+    pub provenance: ProjectIRFactProvenance,
 }
 crate::_project::project_ir::py_eq!(ProjectIROutputCandidateKey; output, determinants, strength);
 impl ProjectIROutputCandidateKey {
@@ -319,8 +335,9 @@ impl ProjectIROutputCandidateKey {
         determinants: Vec<ValueClass>,
         strength: ProjectRowUniquenessStrength,
         supports: Vec<ProjectIRSupport>,
+        provenance: ProjectIRFactProvenance,
     ) -> Arc<Self> {
-        Self::make_alt(output, determinants, strength, supports, false)
+        Self::make_alt(output, determinants, strength, supports, false, provenance)
     }
     pub(crate) fn make_alt(
         output: &ProjectIRRelationalRowOutput,
@@ -328,6 +345,7 @@ impl ProjectIROutputCandidateKey {
         strength: ProjectRowUniquenessStrength,
         supports: Vec<ProjectIRSupport>,
         alternative: bool,
+        provenance: ProjectIRFactProvenance,
     ) -> Arc<Self> {
         let value = Self {
             output: output.clone(),
@@ -335,6 +353,7 @@ impl ProjectIROutputCandidateKey {
             strength,
             supports,
             alternative,
+            provenance,
         };
         value.__post_init__();
         Arc::new(value)
@@ -349,6 +368,8 @@ pub struct ProjectIROutputValueFD {
     pub dependents: Vec<ValueClass>,
     pub strength: ProjectRowUniquenessStrength,
     pub supports: Vec<ProjectIRSupport>,
+    /// Where the dependency comes from. Not compared.
+    pub provenance: ProjectIRFactProvenance,
 }
 crate::_project::project_ir::py_eq!(
     ProjectIROutputValueFD; output, determinants, dependents, strength
@@ -379,6 +400,7 @@ impl ProjectIROutputValueFD {
         dependents: Vec<ValueClass>,
         strength: ProjectRowUniquenessStrength,
         supports: Vec<ProjectIRSupport>,
+        provenance: ProjectIRFactProvenance,
     ) -> Arc<Self> {
         let value = Self {
             output: output.clone(),
@@ -386,6 +408,7 @@ impl ProjectIROutputValueFD {
             dependents,
             strength,
             supports,
+            provenance,
         };
         value.__post_init__();
         Arc::new(value)
@@ -1232,6 +1255,7 @@ pub fn grouped_key_classes(
                 ProjectRowUniquenessStrength::Strict,
                 supports.to_vec(),
                 true,
+                ProjectIRFactProvenance::EveryState,
             )
         })
         .collect();
@@ -1252,6 +1276,7 @@ pub fn grouped_key_classes(
                 key.strength,
                 supports.to_vec(),
                 true,
+                key.provenance,
             ));
         }
     }
@@ -1372,6 +1397,7 @@ pub fn _frontier_with(
                     key.strength,
                     supports,
                     merged[position].alternative && key.alternative,
+                    merged[position].provenance.max(key.provenance),
                 );
             }
         }
@@ -1442,6 +1468,7 @@ pub fn _key_fds(
                 dependents,
                 key.strength,
                 vec![ProjectIRSupport::Key(key.clone())],
+                key.provenance,
             ));
         }
     }
@@ -1473,6 +1500,7 @@ pub fn _key_fds(
                     .chain(&fact.supports)
                     .cloned()
                     .collect(),
+                existing.provenance.max(fact.provenance),
             ),
         };
         merged.insert(identity, value);
@@ -1549,6 +1577,7 @@ pub fn _image_keys_and_fds(
                 },
                 retained_support(ProjectIRSupport::Key(key.clone())),
                 key.alternative,
+                key.provenance,
             )
         })
         .collect();
@@ -1575,6 +1604,7 @@ pub fn _image_keys_and_fds(
                 dependents,
                 fact.strength,
                 retained_support(ProjectIRSupport::Fd(fact.clone())),
+                fact.provenance,
             )
         })
         .collect();
@@ -1794,6 +1824,7 @@ pub fn _source_seed(
                     .collect(),
                 key.identity.strength,
                 vec![ProjectIRSupport::CandidateKeyFact(key.clone())],
+                ProjectIRFactProvenance::Declared,
             )
         })
         .collect();
@@ -2685,6 +2716,7 @@ pub fn with_distinct_row_key(
         properties.value_classes.clone(),
         ProjectRowUniquenessStrength::Strict,
         vec![support],
+        ProjectIRFactProvenance::EveryState,
     );
     let mut keys = properties.keys.clone();
     keys.push(key);
@@ -2695,7 +2727,30 @@ pub fn with_distinct_row_key(
             .zip(&properties.keys)
             .all(|(left, right)| **left == **right && left.alternative == right.alternative)
     {
-        return properties.clone();
+        // The row key merged into an equal key: lift only that key's marker, keeping its
+        // supports, so nothing a plan records changes.
+        if keys
+            .iter()
+            .zip(&properties.keys)
+            .all(|(merged, old)| merged.provenance == old.provenance)
+        {
+            return properties.clone();
+        }
+        let lifted = ProjectIROutputRelationalProperties {
+            keys: (keys.iter().zip(&properties.keys))
+                .map(|(merged, old)| {
+                    if merged.provenance == old.provenance {
+                        return old.clone();
+                    }
+                    let mut key = (**old).clone();
+                    key.provenance = merged.provenance;
+                    Arc::new(key)
+                })
+                .collect(),
+            ..(**properties).clone()
+        };
+        lifted.__post_init__();
+        return Arc::new(lifted);
     }
     let replaced = ProjectIROutputRelationalProperties {
         keys,
@@ -2736,6 +2791,7 @@ pub fn with_fixed_classes(
                     key.strength,
                     supports,
                     key.alternative,
+                    key.provenance,
                 )
             })
         })
@@ -2797,6 +2853,7 @@ pub fn with_at_most_one_row(
         Vec::new(),
         ProjectRowUniquenessStrength::Strict,
         vec![support],
+        ProjectIRFactProvenance::EveryState,
     );
     let fds = _key_fds(
         output,

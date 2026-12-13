@@ -670,7 +670,8 @@ mod grain {
     use pietto_project_base::_project::project_compiled_schema::SchemaError;
     use pietto_project_core::_project::project_grain::ProjectGrainDependencyFact;
     use pietto_project_core::_project::project_ir_relational_properties::{
-        _frontier, ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties,
+        _frontier, ProjectIRFactProvenance, ProjectIROutputCandidateKey,
+        ProjectIROutputRelationalProperties,
     };
     use pietto_qbir::_project::project_query_block_ir::{
         CompiledBuiltOperators, CompiledIROperator, CompiledIRProperties, CompiledQueryBlockIR,
@@ -810,6 +811,7 @@ mod grain {
                 strength: left_key.strength,
                 supports: left_key.supports.clone(),
                 alternative: false,
+                provenance: ProjectIRFactProvenance::Unknown,
             });
             let mut relational = (**properties).clone();
             relational.keys = _frontier(&[left_key.clone(), wide]);

@@ -8794,8 +8794,8 @@ pub fn compiled_relational_properties(
     };
     use pietto_project_core::_project::project_ir_relational_properties::{
         _compile_output_fd_index, _field_occurrences, _frontier, _key_fds,
-        _projection_classes_from_sources, _singleton_classes, ProjectIROutputCandidateKey,
-        ProjectIROutputRelationalProperties, ProjectIROutputValueFD,
+        _projection_classes_from_sources, _singleton_classes, ProjectIRFactProvenance,
+        ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties, ProjectIROutputValueFD,
         ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput as Rel, ProjectIRSupport,
         distinct_output_grain, transfer_resolved_set_properties,
     };
@@ -8881,6 +8881,8 @@ pub fn compiled_relational_properties(
                 strength,
                 supports: vec![ProjectIRSupport::Opaque(Default::default())],
                 alternative: false,
+                // A compiled `unique(...)` record with an untraced support.
+                provenance: ProjectIRFactProvenance::Unknown,
             };
             key.__post_init__();
             keys.push(Arc::new(key));

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use pietto_project_core::_project::project_grain::ProjectGrainDependencyFact;
 use pietto_project_core::_project::project_ir_relational_properties::{
-    ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties as Relational,
-    ProjectIROutputValueFD, ProjectIRSupport,
+    ProjectIRFactProvenance, ProjectIROutputCandidateKey,
+    ProjectIROutputRelationalProperties as Relational, ProjectIROutputValueFD, ProjectIRSupport,
 };
 use pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode;
 use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
@@ -43,7 +43,8 @@ crate::forge_copy!(
         determinants,
         strength,
         supports,
-        alternative
+        alternative,
+        provenance
     },
 );
 
@@ -311,6 +312,7 @@ fn test_grouped_grain_and_fd_claims_need_original_premises() {
                     dependents: vec![properties.value_classes[2].clone()],
                     strength: ProjectRowUniquenessStrength::Strict,
                     supports: vec![ProjectIRSupport::GroupedContext(context.clone())],
+                    provenance: ProjectIRFactProvenance::Unknown,
                 };
                 invented.__post_init__();
                 let mut fds = properties.fds.clone();

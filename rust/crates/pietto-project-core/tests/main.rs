@@ -18,6 +18,8 @@ mod captures;
 mod compiled_input;
 #[path = "derive_compiled.rs"]
 mod derive_compiled;
+#[path = "fact_provenance.rs"]
+mod fact_provenance;
 #[path = "forge_l5fp_front1.rs"]
 mod forge_l5fp_front1;
 #[path = "forge_l5fp_front2.rs"]

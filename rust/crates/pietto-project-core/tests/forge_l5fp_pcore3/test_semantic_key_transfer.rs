@@ -22,11 +22,12 @@ use pietto_project_core::_project::project_ir_properties::{
     ProjectIRCurrentOutput, ProjectIRCurrentRowShape,
 };
 use pietto_project_core::_project::project_ir_relational_properties::{
-    _compile_output_fd_index, _key_fds, ProjectIRGrainDirectionStatus, ProjectIROutputCandidateKey,
-    ProjectIROutputDeterminationStatus, ProjectIROutputRelationalProperties,
-    ProjectIROutputValueClass, ProjectIROutputValueClassSet, ProjectIROutputValueFD,
-    ProjectIRRelationalPropertyStage, ProjectIRSupport, build_project_ir_relational_property_stage,
-    compare_project_ir_grain, strict_output_fd_closure, strictly_determines_output,
+    _compile_output_fd_index, _key_fds, ProjectIRFactProvenance, ProjectIRGrainDirectionStatus,
+    ProjectIROutputCandidateKey, ProjectIROutputDeterminationStatus,
+    ProjectIROutputRelationalProperties, ProjectIROutputValueClass, ProjectIROutputValueClassSet,
+    ProjectIROutputValueFD, ProjectIRRelationalPropertyStage, ProjectIRSupport,
+    build_project_ir_relational_property_stage, compare_project_ir_grain, strict_output_fd_closure,
+    strictly_determines_output,
 };
 use pietto_project_core::_project::project_ir_verification::{
     _derive_equivalence_assessments, ProjectIRVerificationIssue, ProjectIRVerificationIssueKind,
@@ -154,6 +155,7 @@ fn fd(
         dependents: dependents.iter().map(|item| (*item).clone()).collect(),
         strength,
         supports,
+        provenance: ProjectIRFactProvenance::Unknown,
     };
     value.__post_init__();
     Arc::new(value)
@@ -560,6 +562,7 @@ fn test_output_fd_merge_keeps_first_position_and_support_order() {
         strength: Strength::Strict,
         supports: vec![opaque()],
         alternative: false,
+        provenance: ProjectIRFactProvenance::Unknown,
     };
     key.__post_init__();
     let key = Arc::new(key);

@@ -15,6 +15,8 @@ mod authored;
 mod compiled_ir;
 #[path = "compiled_records.rs"]
 mod compiled_records;
+#[path = "fact_provenance.rs"]
+mod fact_provenance;
 #[path = "forge_l5fp_pcore1.rs"]
 mod forge_l5fp_pcore1;
 #[path = "forge_l5fp_plan2.rs"]

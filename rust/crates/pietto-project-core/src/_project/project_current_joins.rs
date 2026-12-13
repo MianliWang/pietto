@@ -795,13 +795,18 @@ pub fn resolved_join_properties(
         left.fields.len() as i64,
     );
     let classes: Vec<ValueClass> = left_classes.into_iter().chain(right_classes).collect();
-    let image_keys = |keys: &[Arc<ProjectIROutputCandidateKey>], images, force_lax| -> Vec<_> {
+    let image_keys = |keys: &[Arc<ProjectIROutputCandidateKey>], images, force_lax, single| {
         keys.iter()
-            .map(|key| _image_key(key, images, &classes, output, force_lax, witness))
-            .collect()
+            .map(|key| _image_key(key, images, &classes, output, force_lax, witness, single))
+            .collect::<Vec<_>>()
     };
-    let left_keys = image_keys(&left.keys, &left_images, left_nulling);
-    let right_keys = image_keys(&right.keys, &right_images, right_nulling);
+    let left_keys = image_keys(&left.keys, &left_images, left_nulling, forward_at_most_one);
+    let right_keys = image_keys(
+        &right.keys,
+        &right_images,
+        right_nulling,
+        reverse_at_most_one,
+    );
     // A NULL-extended side's key over no column (at most one row) holds for
     // its matched rows only, which no column tells apart: neither it nor an
     // FD over no column transfers.
@@ -853,6 +858,8 @@ pub fn resolved_join_properties(
                     witness.clone(),
                 ],
                 alternative,
+                // A pair holds where both of its keys hold.
+                provenance: lhs.provenance.min(rhs.provenance),
             };
             key.__post_init__();
             keys.push(Arc::new(key));
@@ -970,7 +977,7 @@ pub fn resolved_left_subset_properties(
     let keys: Vec<_> = left
         .keys
         .iter()
-        .map(|key| _image_key(key, &images, &classes, output, false, witness))
+        .map(|key| _image_key(key, &images, &classes, output, false, witness, false))
         .collect();
     let positions = _universe_positions(&classes);
     // Two left FDs whose dependents differ only in order image to one FD,
