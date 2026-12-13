@@ -133,6 +133,40 @@ table distinct_v:
     from others
     select distinct:
         v
+table dangerous:
+    from others
+    where id % v == 0
+    select:
+        v
+table through_dangerous:
+    from dangerous
+    select:
+        v
+table computed:
+    from others
+    select:
+        v = id % v
+table windowed:
+    from others
+    select:
+        v
+        n = row_number() window(order by id)
+    qualify n == 1
+table over_window:
+    from windowed
+    select:
+        v
+table combined:
+    union all r, ones
+table read_scalar:
+    from others
+    where v == scalar limited.v
+    select:
+        v
+table simple:
+    from r
+    select:
+        v
 table filtered:
     from others
     where id > 0 and v not in r
@@ -165,7 +199,26 @@ fn r1_certifies_only_proven_sites() {
         ("both of two", query("v not in r and id not in r"), [2, 2]),
         ("an inline literal", query("5 not in r"), [1, 0]),
         ("a source", query("v not in ones"), [1, 1]),
-        ("a site in r's body too", query("v not in filtered"), [2, 2]),
+        ("safe projection chain", query("v not in simple"), [1, 1]),
+        (
+            "only the inner site is safe",
+            query("v not in filtered"),
+            [1, 1],
+        ),
+        ("fallible filter", query("v not in dangerous"), [0, 0]),
+        (
+            "transitive filter",
+            query("v not in through_dangerous"),
+            [0, 0],
+        ),
+        ("fallible projection", query("v not in computed"), [0, 0]),
+        ("window with QUALIFY", query("v not in over_window"), [0, 0]),
+        ("set operation", query("v not in combined"), [0, 0]),
+        (
+            "scalar reading LIMIT",
+            query("v not in read_scalar"),
+            [0, 0],
+        ),
         ("under or", query("id > 0 or v not in r"), [0, 0]),
         ("under not", query("not (v in r)"), [0, 0]),
         ("in", query("v in r"), [0, 0]),
@@ -200,6 +253,37 @@ fn r1_certifies_only_proven_sites() {
         rules,
         [ProjectSQLRewriteRule::R1, ProjectSQLRewriteRule::R3]
     );
+}
+
+#[test]
+fn r1_rechecks_negation_and_the_entire_producer() {
+    for condition in ["v in r", "v not in limited", "v not in through_dangerous"] {
+        let source = format!(
+            "{R1_HEAD}query result:\n    from rows\n    where {condition}\n    select:\n        id\n"
+        );
+        let roots = forge::roots("r1_recheck", &source);
+        let plan = roots.plan(forge::PRESERVE);
+        let filter = plan.filters.last().unwrap();
+        let E::ProjectSQLRelationMembership(site) =
+            &plan.expressions[usize::try_from(filter.predicate.position).unwrap()]
+        else {
+            panic!("expected a membership at {condition}")
+        };
+        let forged = rewrite(vec![ProjectSQLRewriteRecord {
+            rule: ProjectSQLRewriteRule::R1,
+            rule_set: ProjectSQLRewriteRuleSet::V1,
+            occurrences: vec![filter.predicate.clone(), filter.r#ref.clone()],
+            evidence: vec![
+                Evidence::Effect(site.value.clone(), Op::FieldRead),
+                Evidence::Plan(site.r#use.clone()),
+            ],
+        }]);
+        assert_eq!(
+            check_project_sql_rewrite(&roots.ast, &plan, &forged),
+            Err(No::Premise),
+            "{condition}"
+        );
+    }
 }
 
 #[test]

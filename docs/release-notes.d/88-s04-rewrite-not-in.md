@@ -9,9 +9,10 @@ FROM <block> AS e<n>)))`, in place of `(x NOT IN (SELECT ...))`. WHERE keeps
 the same rows ([rewrite rules](../language.md#rewrite-rules), R1's law). R1
 proves a test that is the WHERE's condition or one of its `and` conjuncts,
 whose `x` is a field read or a literal written inline (no placeholder), and
-whose `r` has no `capture` lines and neither has nor reads a LIMIT, a GROUP
-BY or aggregate, a window or QUALIFY, a DISTINCT or a set operation. Every
-other test keeps the default compile's form, with no error. A rewritten
+whose `r` is a source or a chain of single-input projections with only row
+lets and filters. All their expressions must be field reads or inline literals
+because the NULL guard can run before the outer scan. Every other test
+keeps the default compile's form. A rewritten
 statement's JSON document differs from the default's only in its `sql` and
 `ranges`, whose new roles are `not_in_match_open`, `not_in_match_equal`,
 `not_in_null_open`, `not_in_null_close`, `not_in_empty_open`, `not_in_close`,

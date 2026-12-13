@@ -7,8 +7,7 @@ use pietto_project_core::_project::project_ir_relational_properties::ProjectIRFa
 use crate::forge::{Roots, roots_main};
 
 /// A declared key, its images, the three every-state sources, a DISTINCT over an equal and over
-/// a wider key, and two JOINs: `pairs` matches many rows on each side, `matched` at most one
-/// `g` row per order.
+/// a wider key, and JOINs with many or at most one match in either direction.
 const SOURCE: &str = "shape Order:
     id: Int
     name: Text
@@ -69,6 +68,13 @@ query matched:
     select:
         id = orders.id
         n = g.n
+query reverse:
+    from orders
+    let g = by_name
+    inner join g on orders.id == g.n
+    select:
+        id = orders.id
+        name = g.name
 ";
 
 /// Each result key of relation `name` as (the field positions of its determinants, its marker).
@@ -104,4 +110,6 @@ fn result_keys_carry_where_they_come_from() {
     // A pair holds where both of its keys hold; a key that a single match keeps is Unknown.
     assert_eq!(keys(&roots, "pairs"), [declared(&[0, 1])]);
     assert_eq!(keys(&roots, "matched"), [(vec![0], M::Unknown)]);
+    // A violation of unique(id) can repeat g.name, even though by_name groups on it.
+    assert_eq!(keys(&roots, "reverse"), [(vec![1], M::Unknown)]);
 }

@@ -3,8 +3,8 @@
 For a seed, ``generate`` draws one case of the R1 profile: the rows of the
 sources ``t`` and ``u`` of the shape ``Row`` (``id: Int``, ``v: Int | None``)
 within the emission contract's domain, NULLs and empty sources included; a
-table ``r`` that reads ``v`` from ``u``, filtered or not, never limited,
-grouped or distinct; and a query ``q`` over ``t`` whose WHERE is an AND chain
+table ``r`` that reads ``v`` from ``u``, optionally filtered by a Boolean
+literal in effect catalog v1; and a query ``q`` over ``t`` whose WHERE is an AND chain
 of one or two ``x not in r`` tests, ``x`` a field read or an inline literal,
 beside comparisons and NULL tests. Each such test is a site that R1 proves
 (docs/language.md, Rewrite rules). ``generate_distinct`` draws one case of
@@ -119,7 +119,7 @@ def generate(seed: int) -> Case:
     """The case of ``seed``: deterministic and bounded."""
     rng = random.Random(f"r1:{seed}")
     k = rng.choice(DOMAIN)
-    r_where = rng.choice((None, None, f"id > {k}", "v is None", f"v != {k}"))
+    r_where = rng.choice((None, None, "True", "False"))
     sites = [
         f"{rng.choice(('v', 'v', str(rng.randrange(4))))} not in r"
         for _ in range(rng.choice((1, 1, 2)))

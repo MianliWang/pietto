@@ -218,6 +218,36 @@ fn the_default_emission_runs_first_and_keeps_its_document() {
 }
 
 #[test]
+#[should_panic(expected = "rewrite certificate refused (Premise)")]
+fn the_emitter_rejects_a_forged_certificate_before_rendering() {
+    use pietto_ast::ast_nodes::Ast;
+    use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
+    fn forge(
+        ast: &Ast,
+        plan: &ProjectSQLPlan,
+        rules: ProjectSQLRewriteRuleSet,
+    ) -> Arc<ProjectSQLRewrite> {
+        let mut rewrite = rewrite_project_sql_plan(ast, plan, rules);
+        let record = &mut Arc::get_mut(&mut rewrite).unwrap().records[0];
+        Arc::get_mut(record).unwrap().evidence.swap(0, 1);
+        rewrite
+    }
+    let context = context("forged", &contract(""));
+    let request = prepared(&context, ProjectSQLLiteralPolicy::PreserveLiterals);
+    let default = realize_project_sql(&context.ast, &request);
+    let _patch = pietto_emit::_project::forge_hooks::patch(
+        "emission.rewrite_project_sql_plan",
+        forge as fn(&Ast, &ProjectSQLPlan, ProjectSQLRewriteRuleSet) -> Arc<ProjectSQLRewrite>,
+    );
+    realize_project_sql_rewritten(
+        &context.ast,
+        &request,
+        default,
+        ProjectSQLRewriteRuleSet::V1,
+    );
+}
+
+#[test]
 fn a_rewritten_statement_past_a_limit_keeps_the_default() {
     let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
     let open = context("limit_open", &contract(""));

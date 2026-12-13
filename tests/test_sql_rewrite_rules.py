@@ -142,6 +142,29 @@ def test_every_other_site_keeps_the_default_bytes(
     assert emit(root, "v1") == off
 
 
+@pytest.mark.parametrize("where", ["v not in fallible", "id > 4 and v not in wrapped"])
+def test_r1_never_moves_a_fallible_read_before_the_outer_scan(
+    tmp_path: Path, where: str
+) -> None:
+    # With t empty and u = [(1, 0)], a separate NULL guard would raise 22012.
+    body = """table fallible:
+    from u
+    where id % v == 0
+    select:
+        v
+table wrapped:
+    from fallible
+    select:
+        v
+"""
+    protocol = statement("parameter_protocol", "postgres_extended")
+    root = write(tmp_path / "p", body + query(where), contract(protocol))
+    for policy in ("preserve", "bind-safe"):
+        off = emit(root, "off", policy)
+        assert AUTHORED in sql(off)
+        assert emit(root, "v1", policy) == off
+
+
 def test_bind_safe_rewrites_field_reads_and_keeps_placeholders(tmp_path: Path) -> None:
     protocol = statement("parameter_protocol", "postgres_extended")
     root = write(tmp_path / "p", query("v not in r and 5 not in r"), contract(protocol))
@@ -239,6 +262,13 @@ table grouped:
     select:
         v
         n = count()
+table other_grouped:
+    from t
+    group by:
+        v
+    select:
+        v
+        n = count()
 table distinct_v:
     from u
     select distinct:
@@ -331,6 +361,16 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
 @pytest.mark.parametrize(
     "body",
     [
+        # A FULL JOIN of (NULL, 2) with (NULL, 1) yields two (NULL, NULL) rows.
+        *(
+            distinct_query(
+                "grouped",
+                "a = grouped.v",
+                "b = d.v",
+                rest=f"    let d = other_grouped\n    {side} join d on grouped.n == d.n\n",
+            )
+            for side in ("left", "full")
+        ),
         # No key reaches the DISTINCT: a GLOBAL aggregate gets none yet.
         distinct_query("total", "n"),
         distinct_query("u", "n = count()"),
@@ -343,6 +383,8 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
         distinct_query("u", "id", "v"),
     ],
     ids=[
+        "left-nullable",
+        "full-nullable",
         "global",
         "global-same-block",
         "violated",

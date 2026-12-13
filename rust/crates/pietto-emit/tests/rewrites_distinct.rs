@@ -48,6 +48,13 @@ table by_v:
     select:
         v
         n = count()
+table by_v2:
+    from others
+    group by:
+        v
+    select:
+        v
+        n = count()
 table distinct_v:
     from rows
     select distinct:
@@ -82,6 +89,20 @@ table ids:
     from others
     select distinct:
         id
+query left_nullable:
+    from by_v
+    let d = by_v2
+    left join d on by_v.n == d.n
+    select distinct:
+        a = by_v.v
+        b = d.v
+query full_nullable:
+    from by_v
+    let d = by_v2
+    full join d on by_v.n == d.n
+    select distinct:
+        a = by_v.v
+        b = d.v
 query grouped:
     from by_v
     select distinct:
@@ -155,6 +176,8 @@ const CASES: &[(&str, bool)] = &[
     ("limit_one", true),
     ("limit_zero", true),
     ("lifted", true),
+    ("left_nullable", false),
+    ("full_nullable", false),
     ("global", false),
     ("violated", false),
     ("hidden", false),

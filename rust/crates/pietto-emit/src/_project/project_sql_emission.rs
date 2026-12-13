@@ -302,6 +302,17 @@ pub fn realize_project_sql_rewritten(
     let plan = request
         .plan()
         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    #[cfg(feature = "forge-hooks")]
+    let rewrite_project_sql_plan = {
+        use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
+        use pietto_plan::_project::project_sql_plan_rewrites::{
+            ProjectSQLRewrite, ProjectSQLRewriteRuleSet,
+        };
+        crate::_project::forge_hooks::hook::<
+            fn(&Ast, &ProjectSQLPlan, ProjectSQLRewriteRuleSet) -> Arc<ProjectSQLRewrite>,
+        >("emission.rewrite_project_sql_plan")
+        .unwrap_or(rewrite_project_sql_plan)
+    };
     let rewrite = rewrite_project_sql_plan(ast, &plan, rule_set);
     if rewrite.records.is_empty() {
         return default;

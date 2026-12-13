@@ -51,6 +51,13 @@ table by_v:
     select:
         v
         n = count()
+table by_v2:
+    from keyed
+    group by:
+        v
+    select:
+        v
+        n = count()
 table distinct_v:
     from rows
     select distinct:
@@ -132,6 +139,16 @@ const CASES: &[(&str, &str, usize)] = &[
         "a declared key a DISTINCT lifts (F2)",
         "from ids\nselect distinct:\n    id",
         1,
+    ),
+    (
+        "nullable LEFT JOIN pair",
+        "from by_v\nlet d = by_v2\nleft join d on by_v.n == d.n\nselect distinct:\n    a = by_v.v\n    b = d.v",
+        0,
+    ),
+    (
+        "nullable FULL JOIN pair",
+        "from by_v\nlet d = by_v2\nfull join d on by_v.n == d.n\nselect distinct:\n    a = by_v.v\n    b = d.v",
+        0,
     ),
     // No key reaches the DISTINCT: a GLOBAL aggregate gets none upstream.
     (

@@ -81,7 +81,7 @@ impl ProjectIRSupport {
 /// printed nowhere: no record, inspection or output reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProjectIRFactProvenance {
-    /// An `Opaque` or untraced support, or one this marker does not reach yet.
+    /// Untraced, e.g. a compiled uniqueness declaration or a key kept by a single match.
     Unknown,
     /// Rests on an authored `unique(...)`, which the data may violate.
     Declared,
