@@ -5187,13 +5187,42 @@ fn _argument_leaves<'a>(
     Ok((!missing).then_some(found))
 }
 
+/// A computed extremum needs one ordinary aggregation over an unjoined row.
+/// Match its own declaration, so a JOIN in another query or a producer does
+/// not affect it. A missing or shared aggregate value supplies no evidence.
+fn single_input_values(
+    records: &_CompiledRecords,
+) -> _Compiled<std::collections::HashSet<&Address>> {
+    use std::collections::HashSet;
+
+    let mut joined = HashSet::new();
+    for join in records.values().filter(|r| r.address.kind == "join") {
+        joined.insert(_compiled_address(join.get("owner")?)?);
+    }
+    let mut seen = HashSet::new();
+    let mut admitted = HashSet::new();
+    for aggregate in records.values().filter(|r| r.address.kind == "aggregate") {
+        let single = !joined.contains(_compiled_address(aggregate.get("owner")?)?);
+        for value in _compiled_tuple(aggregate.get("values")?)? {
+            let value = _compiled_address(value)?;
+            if seen.insert(value) && single {
+                admitted.insert(value);
+            } else {
+                admitted.remove(value);
+            }
+        }
+    }
+    Ok(admitted)
+}
+
 /// py: `_project/project_completed_semantics.py:3456`. Whether compile_query admits this
-/// aggregate argument: the semantic shape law (`is_supported_semantic_aggregate_argument_
-/// expression`) restated over the records, without building a source expression (PL.48 (1)).
+/// aggregate argument: the semantic projection law (`accepts_projection_argument`)
+/// restated over the records, without building a source expression (PL.48 (1)).
 pub fn _source_argument(
     records: &_CompiledRecords,
     function: &str,
     argument: &CompiledScalarFact,
+    single_input: bool,
 ) -> _Compiled<bool> {
     #[cfg(feature = "forge-hooks")]
     if let Some(replaced) = crate::_project::forge_hooks::hook::<
@@ -5220,7 +5249,8 @@ pub fn _source_argument(
     }
     let reads = |record: &&Arc<Record>| record.address.kind == "read";
     match function {
-        "sum" | "avg" => {
+        "min" | "max" if !single_input || address.kind != "operation" => Ok(false),
+        "sum" | "avg" | "min" | "max" => {
             let found = _argument_leaves(records, &address, &["+", "-"], &["+", "-", "*"], &[])?;
             let Some(found) = found.filter(|found| found.iter().any(reads)) else {
                 return Ok(false);
@@ -5832,6 +5862,7 @@ pub fn derive_compiled_semantics(
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
     }
     let ranked = _ranked_values(port, records, query, family)?;
+    let single_inputs = single_input_values(records)?;
     let (mysql_checked, mysql_sums, mysql_remainders, mysql_divisions, mut mysql_floats) =
         if family == "mysql" {
             port.mysql_compiled_cells(records, query)?
@@ -6338,7 +6369,12 @@ pub fn derive_compiled_semantics(
                         operands.len().min(1)
                     };
                     for position in 0..members {
-                        if !_source_argument(records, function, operand_fact(position)?)? {
+                        if !_source_argument(
+                            records,
+                            function,
+                            operand_fact(position)?,
+                            single_inputs.contains(&record.address),
+                        )? {
                             return _compiled_fail("COMPILED_AGGREGATE_ARGUMENT");
                         }
                     }
@@ -7614,6 +7650,7 @@ pub fn verify_compiled_semantics(
         "SEMANTIC_DOMAIN",
     )?;
     let ranked = _ranked_values(port, records, query, family)?;
+    let single_inputs = single_input_values(records)?;
     let (mysql_checked, mysql_sums, mysql_remainders, mysql_divisions, mut mysql_floats) =
         if family == "mysql" {
             port.mysql_compiled_cells(records, query)?
@@ -8173,7 +8210,12 @@ pub fn verify_compiled_semantics(
                     };
                     let mut sourced = true;
                     for member in &inputs[..members] {
-                        if !_source_argument(records, function, member)? {
+                        if !_source_argument(
+                            records,
+                            function,
+                            member,
+                            single_inputs.contains(&record.address),
+                        )? {
                             sourced = false;
                             break;
                         }

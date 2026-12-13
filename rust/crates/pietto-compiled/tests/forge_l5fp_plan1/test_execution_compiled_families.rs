@@ -2032,8 +2032,8 @@ mod argument_law {
     };
     use pietto_project_core::ports::{DescriptionCheck, PyValue};
     use pietto_semantic::semantic::aggregates::{
-        LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES, is_supported_semantic_aggregate_argument,
-        is_supported_semantic_aggregate_argument_expression,
+        LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES, accepts_projection_argument,
+        is_supported_semantic_aggregate_argument,
     };
     use pietto_semantic::semantic::model::{
         EffectiveNullability, ResolvedType, TypeKind, ValueType, ValueTypeKind,
@@ -2134,18 +2134,18 @@ mod argument_law {
         }
     }
 
-    /// `is_supported_semantic_aggregate_argument_expression`, with `t` expanded to `expansion`.
+    /// `accepts_projection_argument`, with `t` expanded to `expansion`.
     fn semantic(function: &str, form: &F, value_type: &ValueType, expansion: Option<&F>) -> bool {
         let mut ast = Ast::new();
         let expression = lower(&mut ast, form);
         let expansions = expansion.map(|e| IndexMap::from([("t".to_owned(), lower(&mut ast, e))]));
-        is_supported_semantic_aggregate_argument_expression(
+        accepts_projection_argument(
             &mut ast,
             function,
             expression,
             value_type,
             expansions.as_ref(),
-            false,
+            true,
         )
     }
 
@@ -2327,7 +2327,11 @@ mod argument_law {
             nulling: Vec::new(),
             nested: None,
         };
-        _source_argument(&records, function, &fact)
+        if matches!(function, "min" | "max") && fact.address.kind == "operation" {
+            // A joined projection cannot use the arithmetic form even with valid leaves.
+            assert!(!_source_argument(&records, function, &fact, false).unwrap());
+        }
+        _source_argument(&records, function, &fact, true)
             .unwrap_or_else(|e| panic!("{function} {form:?} let={let_} inner={inner:?}: {e:?}"))
     }
 

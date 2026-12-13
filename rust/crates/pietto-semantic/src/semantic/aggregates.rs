@@ -579,6 +579,38 @@ pub fn is_direct_field_argument(expression: Expr) -> bool {
     matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
 }
 
+/// Only a checked, single-input aggregate projection may take an arithmetic
+/// extremum. JOINs, windows and open rows keep their own argument rules.
+pub fn accepts_projection_argument(
+    ast: &mut Ast,
+    function_name: &str,
+    expression: Expr,
+    value_type: &ValueType,
+    let_expansions: Option<&IndexMap<String, Expr>>,
+    single_known_input: bool,
+) -> bool {
+    if single_known_input
+        && matches!(function_name, MIN_AGGREGATE_NAME | MAX_AGGREGATE_NAME)
+        && !is_direct_field_argument(expression)
+    {
+        let value = effective_semantic_aggregate_argument_expression(
+            ast,
+            function_name,
+            expression,
+            let_expansions,
+        );
+        return _is_supported_sum_avg_numeric_expression_shape(ast, value, value_type);
+    }
+    is_supported_semantic_aggregate_argument_expression(
+        ast,
+        function_name,
+        expression,
+        value_type,
+        let_expansions,
+        false,
+    )
+}
+
 /// py: `semantic/aggregates.py:564` — whether an aggregate accepts this
 /// argument expression; with `form_only`, whether it accepts its form.
 pub fn is_supported_semantic_aggregate_argument_expression(
@@ -705,7 +737,10 @@ pub fn aggregate_reads_let_values(
     expression: Expr,
     let_expansions: Option<&IndexMap<String, Expr>>,
 ) -> bool {
-    if !LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES.contains(&function_name) {
+    // Preserve the whole-name rule for extrema, including a bound constant.
+    let computed_extremum = matches!(function_name, MIN_AGGREGATE_NAME | MAX_AGGREGATE_NAME)
+        && matches!(expression, Expr::BinaryExpr(_) | Expr::UnaryExpr(_));
+    if !computed_extremum && !LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES.contains(&function_name) {
         return percentile_rename(ast, function_name, expression, let_expansions).is_some();
     }
     let Some(let_expansions) = let_expansions.filter(|m| !m.is_empty()) else {
@@ -779,7 +814,9 @@ pub fn extremum_refuses_let(
     extremum_reads_let(ast, function_name, expression, let_expansions, input_schema)
         && percentile_rename(ast, function_name, expression, let_expansions).is_none()
         && !([MIN_AGGREGATE_NAME, MAX_AGGREGATE_NAME].contains(&function_name)
-            && matches!(expression, Expr::NameExpr(_)))
+            && (matches!(expression, Expr::NameExpr(_))
+                || (!input_schema.joined
+                    && matches!(expression, Expr::BinaryExpr(_) | Expr::UnaryExpr(_)))))
 }
 
 /// The memo of `_expand_let_references`: `(name, let_stack) -> expansion`.

@@ -511,8 +511,8 @@ def test_cli_emits_decimal_product_sum_and_avg_arguments(
         ("value = count_distinct(lower(amount))", "PIE-S2315"),
         # Phase 39 Slice 3 accepts "value = count(amount + tax)" semantically.
         ("value = count(1)", "PIE-S2315"),
-        ("value = min(amount + tax)", "PIE-S2315"),
-        ("value = max(score * weight)", "PIE-S2315"),
+        ("value = min(amount % tax)", "PIE-S2315"),
+        ("value = max(abs(score))", "PIE-S2315"),
         ("value = sum(avg(amount))", "PIE-S2311"),
         ("value = sum(amount) if True else 1", "PIE-S2310"),
     ],

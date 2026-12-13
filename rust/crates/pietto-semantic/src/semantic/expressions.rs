@@ -38,12 +38,12 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use crate::_builtin_shadows::{ShadowScope, in_concat_file};
 use crate::semantic::aggregates::{
     INTERNAL_ORDER_ONLY, ORDERED_AGGREGATE_NAMES, ORDERED_VALUE_AGGREGATE_NAMES,
-    SEMANTIC_AGGREGATE_NAMES, accepts_argument_form, aggregate_argument_can_use_let_scope,
-    aggregate_composition_leaves, aggregate_reads_let_values, contains_semantic_aggregate,
-    count_distinct_tuple_diagnostic, extremum_reads_let, extremum_refuses_let,
-    generator_aggregate_result_value_type, has_unknown_field_reference, internal_order_diagnostic,
-    invalid_context_diagnostic, is_count_distinct_tuple, is_semantic_aggregate_call,
-    is_supported_semantic_aggregate_argument_expression, list_generator_of, ordered_value_result,
+    SEMANTIC_AGGREGATE_NAMES, accepts_argument_form, accepts_projection_argument,
+    aggregate_argument_can_use_let_scope, aggregate_composition_leaves, aggregate_reads_let_values,
+    contains_semantic_aggregate, count_distinct_tuple_diagnostic, extremum_reads_let,
+    extremum_refuses_let, generator_aggregate_result_value_type, has_unknown_field_reference,
+    internal_order_diagnostic, invalid_context_diagnostic, is_count_distinct_tuple,
+    is_semantic_aggregate_call, list_generator_of, ordered_value_result,
     quantile_fraction_diagnostic, semantic_aggregate_call_name,
     semantic_projection_aggregate_result_value_type,
 };
@@ -7014,10 +7014,8 @@ pub fn _call_argument_types(
     {
         let argument = call.arguments[0];
         let mut temporary_diagnostics: Diags = Vec::new();
-        // A `min` or `max` argument that reads a `let:` name is refused
-        // (PIE-S2315, `extremum_refuses_let`), or accepted as a whole one of
-        // a type they take, after the checks that its names with their binding
-        // types make, as for the value written in place.
+        // Check row bindings at their own types before validating the
+        // expanded argument shape and its projection or window context.
         let argument_bare_value_types =
             if aggregate_reads_let_values(ast, &function_name, argument, lets)
                 || extremum_reads_let(ast, &function_name, argument, lets, row_schema)
@@ -7096,7 +7094,7 @@ pub fn _call_argument_types(
                         .any(|owned| Arc::ptr_eq(diagnostic, owned))
                 })
             });
-        if is_supported_semantic_aggregate_argument_expression(ast, &function_name, argument, &argument_type, lets, false)
+        if accepts_projection_argument(ast, &function_name, argument, &argument_type, lets, !row_schema.is_unknown && !row_schema.joined)
             || has_unknown_field_reference(ast, argument, Some(&value_types.items))
             // A def argument in it that does not fit is unknown to the
             // aggregate, as such a field is, and its PIE-S2395 is its error.
@@ -7204,13 +7202,13 @@ pub fn _aggregate_value_type(
         extremum_refuses_let(ast, &function_name, argument, let_expansions, row_schema)
     };
     if refused
-        || !is_supported_semantic_aggregate_argument_expression(
+        || !accepts_projection_argument(
             ast,
             &function_name,
             argument,
             &argument_types[0],
             let_expansions,
-            false,
+            !window && !row_schema.is_unknown && !row_schema.joined,
         )
     {
         return None;

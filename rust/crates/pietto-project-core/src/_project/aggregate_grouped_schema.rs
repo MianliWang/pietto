@@ -2834,13 +2834,13 @@ pub fn _project_aggregate_argument_type_attempt(
     } else {
         argument
     };
-    if !agg::is_supported_semantic_aggregate_argument_expression(
+    if !agg::accepts_projection_argument(
         ast,
         function_name,
         checked,
         &argument_type,
         let_expansions,
-        false,
+        !input_schema.is_unknown,
     ) {
         return _failed_argument_type_attempt(if is_deferred_min_max {
             Reason::AggregateOrGroupedDeferred

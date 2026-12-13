@@ -522,10 +522,10 @@ pub fn _aggregate_projection_diagnostics(
     reported_errors: Option<&Reported>,
 ) -> (Vec<Arc<Diagnostic>>, BTreeSet<Id<SelectItem>>) {
     use crate::semantic::aggregates::{
-        aggregate_alias_required_diagnostic, contains_semantic_aggregate,
-        deferred_argument_expression_diagnostic, extremum_refuses_let, is_count_distinct_tuple,
-        is_semantic_aggregate_call, is_supported_semantic_aggregate_argument,
-        is_supported_semantic_aggregate_argument_expression, is_supported_semantic_aggregate_arity,
+        accepts_projection_argument, aggregate_alias_required_diagnostic,
+        contains_semantic_aggregate, deferred_argument_expression_diagnostic, extremum_refuses_let,
+        is_count_distinct_tuple, is_semantic_aggregate_call,
+        is_supported_semantic_aggregate_argument, is_supported_semantic_aggregate_arity,
         mixed_projection_diagnostic, nested_aggregate_diagnostic, nested_semantic_aggregate,
         quantile_fraction_diagnostic, semantic_aggregate_call_name,
         unknown_row_generator_diagnostic, wrong_argument_type_diagnostic, wrong_arity_diagnostic,
@@ -769,13 +769,13 @@ pub fn _aggregate_projection_diagnostics(
             // so it runs on a copy of the arena; give propagation `&mut Ast`
             // (and the JOIN input builder a cell) if this copy shows in profiles.
             if extremum_refuses_let(ast, &function_name, argument, let_expansions, input_schema)
-                || !is_supported_semantic_aggregate_argument_expression(
+                || !accepts_projection_argument(
                     &mut ast.clone(),
                     &function_name,
                     argument,
                     &argument_type,
                     let_expansions,
-                    false,
+                    !input_schema.is_unknown && !input_schema.joined,
                 )
             {
                 diagnostics.push(deferred_argument_expression_diagnostic(ast, call, true));

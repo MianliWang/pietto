@@ -26,7 +26,7 @@ SOURCE_PREFIX = (
             "    from orders\n"
             "    let gross = amount + tax\n"
             "    select:\n"
-            "        smallest = min(gross + 1)\n",
+            "        smallest = min(gross % 1)\n",
             "PIE-S2315",
         ),
         (

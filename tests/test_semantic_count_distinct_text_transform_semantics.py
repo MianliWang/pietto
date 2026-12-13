@@ -160,7 +160,7 @@ def test_satisfying_resolves_count_distinct_transform_projection_alias() -> None
             ),
         ),
         (
-            "value = min(amount + tax)",
+            "value = min(amount % tax)",
             (
                 "PIE-S2315",
                 "Aggregate function min requires a direct field argument; "
@@ -168,7 +168,7 @@ def test_satisfying_resolves_count_distinct_transform_projection_alias() -> None
             ),
         ),
         (
-            "value = max(score * score)",
+            "value = max(score / score)",
             (
                 "PIE-S2315",
                 "Aggregate function max requires a direct field argument; "

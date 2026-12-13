@@ -257,6 +257,48 @@ def test_an_aggregate_argument_is_a_field_or_a_lowered_row_expression(tmp_path, 
 
 
 @pytest.mark.parametrize("grouping", ["", "    group by key\n"])
+@pytest.mark.parametrize("target", TARGETS)
+def test_numeric_extrema_read_the_same_row_values(tmp_path, grouping, target):
+    import _pietto_cli_public as cli
+
+    def sql(low, high, bindings):
+        body = (
+            "query result:\n    from agg\n"
+            + bindings
+            + grouping
+            + f"    select low = min({low}), high = max({high})\n"
+        )
+        header = probe.AGGREGATE_HEADER.format(target=target).replace(
+            "aggregate.locator.not.sql", "shop.agg"
+        )
+        single = cli.emit_sql(tmp_path, header + body, target, "--format", "json")
+        assert single.code == 0, single.out
+        project = emit_source(tmp_path, target, body)
+        if target == "mysql":
+            assert document(project)["status"] == "BLOCKED", project
+            assert {b["code"] for b in document(project)["blockers"]} == {"PIE-B1002"}
+            return single.json["artifacts"][0]["sql"], []
+        assert document(project)["status"] == "VERIFIED", project
+        decoded = public(project)
+        assert "MIN(" in decoded["sql"] and "MAX(" in decoded["sql"]
+        return single.json["artifacts"][0]["sql"], decoded["columns"]
+
+    inline, columns = sql("value + 1", "agg.value * 2", "")
+    through, named = sql(
+        "v + 1", "doubled", "    let v = value\n    let doubled = agg.value * 2\n"
+    )
+    assert inline == through
+    assert "MIN(" in inline and "MAX(" in inline
+    if target == "mysql":
+        return
+    assert [c["label"] for c in columns] == ["low", "high"]
+    for left, right in zip(columns, named, strict=True):
+        for key in ("logical_type", "representation", "nullable"):
+            assert left[key] == right[key]
+        assert left["nullable"]
+
+
+@pytest.mark.parametrize("grouping", ["", "    group by key\n"])
 def test_percentiles_of_renamed_fields_read_the_same_value(tmp_path, grouping):
     import _pietto_cli_public as cli
 

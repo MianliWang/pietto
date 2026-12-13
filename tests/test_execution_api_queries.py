@@ -458,8 +458,10 @@ table active_items:
         tmp_path / "flat", body.replace("same(b, a)", "b.id == a.id")
     )
     nested, text = project_with(tmp_path / "nested", body)
-    expected = json.loads(compiled(flat).emission)
+    reference = compiled(flat)
     query = compiled(nested)
+    assert reference.emission is not None and query.emission is not None
+    expected = json.loads(reference.emission)
     actual = json.loads(query.emission)
     assert actual["sql"] == expected["sql"]
     # Both the inner field read and the call that bound it are authored

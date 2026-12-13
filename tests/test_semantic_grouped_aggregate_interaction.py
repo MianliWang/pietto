@@ -241,8 +241,8 @@ def test_computed_grouped_order_output_remains_deferred() -> None:
         # Phase 39 Slice 3 accepts "total = count(amount + tax)" semantically.
         ("total = count(1)", "PIE-S2315"),
         ("total = count_distinct(amount + tax)", "PIE-S2315"),
-        ("total = min(amount + tax)", "PIE-S2315"),
-        ("total = max(amount + tax)", "PIE-S2315"),
+        ("total = min(amount % tax)", "PIE-S2315"),
+        ("total = max(amount % tax)", "PIE-S2315"),
     ],
 )
 def test_grouped_deferred_aggregate_surfaces_remain_rejected(

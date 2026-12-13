@@ -314,7 +314,7 @@ _QUANTILE_FRACTION = (
             ],
         ),
         (
-            "    select m = max(qty + 1)\n",
+            "    select m = max(qty % 1)\n",
             [
                 (
                     "PIE-S2315",
@@ -1012,7 +1012,7 @@ _FAILING_TEST = "        n = sum(1 for o in group if o.label > 1)\n"
             + "        c = sum(nope)\n",
             ["PIE-S2102"],
         ),
-        (_LET_Q2 + _REFUSED_W.replace("w = count()", "m = min(q2 + 1)"), ["PIE-S2315"]),
+        (_LET_Q2 + _REFUSED_W.replace("w = count()", "m = min(q2 % 1)"), ["PIE-S2315"]),
         # A grouped `let` that renames the key's field, selected or projected,
         # which a file reads as that key (H3 (4)).
         (

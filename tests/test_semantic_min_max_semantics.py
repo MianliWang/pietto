@@ -165,7 +165,7 @@ def test_min_max_reject_unsupported_direct_field_argument_types(
             ),
         ),
         (
-            "value = min(amount + amount)",
+            "value = min(amount % amount)",
             (
                 "PIE-S2315",
                 "Aggregate function min requires a direct field argument; "
@@ -259,7 +259,7 @@ _TEXT_EXTREMUM = (
             "w = amount",
             "o = min(w + 1)",
             False,
-            [("PIE-S2315", 18, 13, f"Aggregate function min {_DIRECT_FIELD_ONLY}")],
+            [],
             id="arithmetic",
         ),
         pytest.param(
@@ -390,8 +390,8 @@ def test_single_file_grouped_window_input_reads_min_max_of_a_let_name_as_its_sch
     """A grouped single-file window reads the `min` of a `let` name as the
     output schema does: of a numeric or `Date` one accepted, as
     `min(amount)` is (PL.48 (3)), and of a `None` one refused, so a relation
-    reading it reports what it reports over `min(amount + 1)` written in
-    place. Before: PIE-S2102 for the name and for `w0`; then PIE-S2103 in
+    reading it also loses the window output. An inline numeric argument
+    and the corresponding binding yield the same schema. Before: PIE-S2102 for the name and for `w0`; then PIE-S2103 in
     place of the `w0` PIE-S2102; then the numeric and `Date` ones refused
     too."""
 
@@ -429,10 +429,7 @@ def test_single_file_grouped_window_input_reads_min_max_of_a_let_name_as_its_sch
         ("PIE-S2315", 21, 14, refused),
         ("PIE-S2102", 27, 49, "Unknown field: w0"),
     ]
-    assert diagnostics("", "amount + 1") == [
-        ("PIE-S2315", 20, 14, refused),
-        ("PIE-S2102", 26, 49, "Unknown field: w0"),
-    ]
+    assert diagnostics("", "amount + 1") == []
 
 
 def test_min_max_in_invalid_context_is_rejected() -> None:

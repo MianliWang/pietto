@@ -2,6 +2,10 @@
 //! rows (`stage2/prep/l5fp-plan1/record_replay.py` under the 0.2.3 oracle, compacted by
 //! `compact_replay.py` into `tests/fixtures/forge_l5fp_plan1/replay.json.gz`).
 //!
+//! For direct and let-expanded arithmetic extrema the source-law forgeries now use
+//! a remainder. A renamed product or sum is a valid expression on its own, but still
+//! fails export against the original statement and loading under the original pin.
+//!
 //! Each recorded case runs again in Rust, call by call:
 //! - `build_compiled(artifact)`: the artifact is emitted again from the recorded project (the owner
 //!   whose SQL is the oracle's), built, and its description, given the oracle's producer and
@@ -515,7 +519,7 @@ pub fn replay_hooked(
                     let pin = if flag(get(event, "pin_ok")) {
                         schema::content_pin(&raw).expect("pin")
                     } else {
-                        "0".repeat(64)
+                        text(get(&events[int(get(event, "base"))], "pin"))
                     };
                     if call == "load" {
                         let loaded = load_compiled(

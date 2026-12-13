@@ -118,8 +118,8 @@ def test_direct_aggregate_projections_remain_alias_required(
     [
         "value = count(1)",
         "value = count_distinct(amount + tax)",
-        "value = min(amount + tax)",
-        "value = max(amount + tax)",
+        "value = min(amount % tax)",
+        "value = max(amount % tax)",
     ],
 )
 def test_expression_widening_candidates_remain_deferred(

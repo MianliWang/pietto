@@ -246,8 +246,8 @@ def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
         "value = sum(amount / tax)",
         "value = sum(amount % tax)",
         "value = count(1)",
-        "value = min(amount + 1)",
-        "value = max(score * 2)",
+        "value = min(amount % 1)",
+        "value = max(score / 2)",
     ],
 )
 def test_unsupported_sum_avg_literal_and_expression_boundaries_fail_closed(

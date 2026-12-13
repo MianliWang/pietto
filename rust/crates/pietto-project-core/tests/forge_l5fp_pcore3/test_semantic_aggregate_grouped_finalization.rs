@@ -572,7 +572,7 @@ fn test_explicit_future_family_and_controlled_conflict_keep_distinct_reasons() {
     for (name, relation) in [
         (
             "fin_deferred",
-            "query candidate:\n    from users\n    select:\n        future = min(amount + tax)\n",
+            "query candidate:\n    from users\n    select:\n        future = min(amount % tax)\n",
         ),
         (
             "fin_deferred_let",

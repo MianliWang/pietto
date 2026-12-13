@@ -71,14 +71,14 @@ fn test_unsupported_expression_argument_json_output_does_not_write() {
         ("value = count_distinct(len(status))", "PIE-S2315"),
         ("value = count_distinct(lower(amount))", "PIE-S2315"),
         ("value = count(1)", "PIE-S2315"),
-        ("value = min(amount + tax)", "PIE-S2315"),
-        ("value = max(score * weight)", "PIE-S2315"),
+        ("value = min(amount / tax)", "PIE-S2315"),
+        ("value = max(score / weight)", "PIE-S2315"),
         ("value = sum(avg(amount))", "PIE-S2311"),
         ("value = sum(amount) if True else 1", "PIE-S2310"),
     ] {
         // A `/` of two Int values also warns that it truncates (PIE-S2106).
         let mut expected = vec![expected_code];
-        if projection.contains('/') {
+        if projection.contains("amount / tax") {
             expected.push("PIE-S2106");
         }
         let result = refused_json(
@@ -117,8 +117,8 @@ fn test_deferred_count_expression_forms_do_not_write_json_output() {
         ("value = count(1)", "PIE-S2315"),
         ("value = count(amount > 1)", "PIE-S2315"),
         ("value = count_if(active)", "PIE-S2103"),
-        ("value = min(amount + tax)", "PIE-S2315"),
-        ("value = max(amount + tax)", "PIE-S2315"),
+        ("value = min(amount % tax)", "PIE-S2315"),
+        ("value = max(amount % tax)", "PIE-S2315"),
         ("value = count(count())", "PIE-S2311"),
         ("value = count(amount) if True else 1", "PIE-S2310"),
     ] {

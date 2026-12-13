@@ -1554,6 +1554,10 @@ For example, `same_customer(a, b)` can be part of a second predicate that
 keeps each pair of orders in just one direction.
 
 ```pietto
+shape Order:
+    id: Int
+    customer_id: Int
+
 relationship same_customer(a: Order, b: Order):
     a.customer_id == b.customer_id
 
@@ -4842,8 +4846,9 @@ as it reads a `let` name that is its whole argument (PL.48 (1)). After
 `let d = qty * 2`, a single file and an EXPLICIT_MODULES project accept
 `sum(d + 1)`, as they accept `sum(qty * 2 + 1)`, and the single file's SQL
 on PostgreSQL and on MySQL is that of `sum(qty * 2 + 1)`. After
-`let d = qty`, `min(d + 1)` and `first(d + 1, order by id)` are PIE-S2315
-in both, as for a field, and so is `sum(d + 1)` after `let d = qty % 2`.
+`let d = qty` on a single known input, `min(d + 1)` also passes. Both modes
+report PIE-S2315 for `first(d + 1, order by id)` and for `sum(d + 1)`
+after `let d = qty % 2`.
 A project reads the `let` column of its row stage, also over JOIN rows,
 and a `schema_version = 1` project reads the name as its value in a
 relation without GROUP BY.
@@ -5665,17 +5670,26 @@ MySQL, which stays BLOCKED (PIE-B1003
 wider argument types are for grouped and whole-relation aggregates; an
 aggregate over a window keeps the `Int` domain (PIE-B1003 or PIE-B1004). A
 source range, free JSON declaration, renderer
-spelling, or database default rounding rule is not such proof. `min` and `max`
-retain their bounded direct-field surface; in EXPLICIT_MODULES projects they
-also accept one row `let` name, and the result keeps that value's proven range
-while admitting NULL. With JOIN inputs the argument reads the exact JOIN-side
+spelling, or database default rounding rule is not such proof.
+
+Over a single input of known shape, grouped and whole-relation projections
+can take the `min` or `max` of the same numeric row arithmetic as `sum` and
+`avg`. For example, `min(qty + 1)` and `max(price * qty)` compute the expression
+per row before taking the extreme. The argument needs a field after any
+local bindings expand. It can use signs, addition, subtraction and
+multiplication. Literal operands require an `Int` or `Float` result.
+The extreme is nullable. Windows, JOIN inputs and open rows retain their
+argument rules. SQL generation still checks target arithmetic and ranges.
+
+In EXPLICIT_MODULES projects `min` and `max` also accept one row `let` name.
+The result keeps the value's proven range while admitting NULL. With JOIN inputs the argument reads the exact JOIN-side
 fields of that value; `min` and `max` need no fan-out proof, over a field or a
 value that reads no joined field, such as `level = 3` or a header parameter. A single
 file accepts a `let` name of an `Int`, `Float`, `Decimal`, `Date` or
 `Timestamp` value as the whole argument of `min` or `max` too, as a project
 does, and inlines the value (PL.48 (3)): `max(w)` after `let w = qty * 2` is
-PostgreSQL's `MAX(("qty" * 2))`, although `max(qty * 2)` written in place
-stays PIE-S2315, `max(w)` with `w = 3` is accepted (PostgreSQL's
+PostgreSQL's `MAX(("qty" * 2))`, as is `max(qty * 2)` over one known input.
+`max(w)` with `w = 3` is accepted (PostgreSQL's
 `MAX(CAST(3 AS bigint))`), although `max(3)` is PIE-S2315, and `min(w)` after
 `let w = day if open else None` for a `Date` field `day` is
 `MIN((CASE WHEN "open" THEN "day" ELSE NULL END))`.
@@ -6198,8 +6212,8 @@ however often the argument reads it: `count(x)`, `count(x + 1)`,
 pass. A part of the argument whose type is known, such as a literal or a
 built-in call, is still checked as over a known row: `count(x + "a")`,
 `count(x % 2.5)`, `count(lower(x + 1))` and `count(len(x) + x)`, which no type
-of `x` makes typed, are PIE-S2315 at the call, as is a form the aggregate
-never takes, such as `min(x + 1)`. A `None` operand has no type and is not
+of `x` makes typed, are PIE-S2315 at the call, as is a form that requires a
+known input, such as `min(x + 1)`. A `None` operand has no type and is not
 checked, as the database types it from the other operand: `count(x + None)`
 passes; with a known numeric `x`, `count(x + None)` still reports PIE-S2315
 for the unsupported argument form.

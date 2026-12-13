@@ -204,6 +204,61 @@ def since(tmp_path_factory):
     return project
 
 
+@pytest.mark.parametrize("grouping", ["", "    group by key\n"])
+def test_numeric_extrema_compile_and_replay_over_one_input(tmp_path, grouping):
+    import _pietto_sql_emission as probe
+
+    item = probe.aggregate_fixture("postgres", "X_aggregate_grouped", "hidden")
+    header = probe.AGGREGATE_HEADER.format(target="postgres")
+    for bindings, low, high in (
+        ("    let a = value + 1\n    let b = agg.value * 2\n", "a", "b"),
+        ("", "value + 1", "agg.value * 2"),
+        ("    let d = value * 2\n", "d + 1", "d + 1"),
+    ):
+        body = (
+            "query result:\n    from agg\n"
+            + bindings
+            + grouping
+            + f"    select low = min({low}), high = max({high})\n"
+        )
+        _, emitted = probe.compile_case(tmp_path, header + body, item["contract"])
+        assert json.loads(emitted)["status"] == "VERIFIED"
+        query = compiled(tmp_path, kind="query", name="result")
+        assert query.emission == emitted
+        bundle = execution.export_bundle(query)
+        loaded = execution.load_bundle(
+            bundle.payload,
+            expected_pin=bundle.pin,
+            accepted_producer=bundle.producer,
+            accepted_compatibility=bundle.compatibility,
+        )
+        assert loaded.origin == "bundle" and loaded.slots == query.slots
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "    select low = min(value % value)\n",
+        "    select low = min(1 + 2)\n",
+        "    let d = value % 2\n    select low = min(d + 1)\n",
+        "    let other = agg\n"
+        "    inner join other on other.rid == agg.rid\n"
+        "    select low = max(agg.value + other.value)\n",
+    ],
+)
+def test_invalid_numeric_extrema_still_fail_before_execution(tmp_path, selection):
+    import _pietto_sql_emission as probe
+
+    item = probe.aggregate_fixture("postgres", "X_aggregate_grouped", "hidden")
+    source = probe.AGGREGATE_HEADER.format(target="postgres")
+    source += "query result:\n    from agg\n" + selection
+    _, emitted = probe.compile_case(tmp_path, source, item["contract"])
+    assert "PIE-S2315" in {d["code"] for d in json.loads(emitted)["diagnostics"]}
+    with pytest.raises(execution.CompileRejected) as refused:
+        compiled(tmp_path, kind="query", name="result")
+    assert refused.value.emission == emitted
+
+
 def test_a_parameterized_query_compiles_and_names_its_parameters(since):
     """The command emits the unbound v2 template; compiling it keeps the same
     bytes and names each declared parameter, and its bundle carries the same

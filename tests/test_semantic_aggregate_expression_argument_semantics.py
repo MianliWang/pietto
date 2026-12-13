@@ -41,6 +41,11 @@ DECIMAL_AMOUNT_PREFIX = (
     ),
     [
         ("value = sum(amount + tax)", "Int", "unknown", "Int"),
+        ("value = min(amount + tax)", "Int", "unknown", "Int"),
+        ("value = max(score * weight)", "Float", "unknown", "Float"),
+        ("value = max(-amount)", "Int", "non_null", "Int"),
+        ("value = min(price + discount)", "Decimal", "unknown", "Decimal"),
+        ("value = max(price + amount)", "Decimal", "unknown", "Decimal"),
         ("value = sum(+amount)", "Int", "non_null", "Int"),
         ("value = sum(-amount)", "Int", "non_null", "Int"),
         ("value = sum(amount * tax)", "Int", "unknown", "Int"),
@@ -85,7 +90,7 @@ DECIMAL_AMOUNT_PREFIX = (
         ),
     ],
 )
-def test_sum_avg_field_only_expression_arguments_are_semantically_accepted(
+def test_field_arithmetic_in_numeric_aggregates(
     projection: str,
     expected_argument_type: str,
     expected_argument_nullability: str,
@@ -153,8 +158,10 @@ def test_qualified_field_leaves_are_semantically_accepted() -> None:
         ("value = sum(price + score)", "sum"),
         ("value = count(1)", "count"),
         ("value = count_distinct(len(status))", "count_distinct"),
-        ("value = min(amount + tax)", "min"),
-        ("value = max(score * weight)", "max"),
+        ("value = min(1 + 2)", "min"),
+        ("value = max(amount % tax)", "max"),
+        ("value = min(amount % tax)", "min"),
+        ("value = max(abs(score))", "max"),
     ],
 )
 def test_unsupported_aggregate_expression_arguments_use_s2315(

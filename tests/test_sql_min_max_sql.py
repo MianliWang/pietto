@@ -306,7 +306,7 @@ def test_historical_count_sum_avg_sql_goldens_remain_byte_stable(
         ("unsupported_type", "        value = max(status)\n", "PIE-S2314"),
         (
             "expression_argument",
-            "        value = min(amount + amount)\n",
+            "        value = min(amount % amount)\n",
             "PIE-S2315",
         ),
     ],
@@ -373,9 +373,7 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
 ) -> None:
     """PL.48 (3): a single file accepts `min` and `max` of a whole `let` name
     of an `Int`, `Float`, `Decimal`, `Date` or `Timestamp` value, as a
-    project does, and inlines the value, although `min(amount + amount)`
-    written in place stays PIE-S2315 (above). Before: PIE-S2315 at each
-    call."""
+    project does, and inlines the value."""
 
     (artifact,) = _emitted(
         tmp_path,

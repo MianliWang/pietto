@@ -145,8 +145,8 @@ def test_decimal_int_division_remains_unknown_without_diagnostic() -> None:
         "value = sum(price + 1)",
         "value = sum(price + score)",
         "value = count_distinct(price + amount)",
-        "value = min(price + amount)",
-        "value = max(price + amount)",
+        "value = min(price + amount + 1)",
+        "value = max(price + amount + 1)",
     ],
 )
 def test_decimal_int_aggregate_boundaries_remain_fail_closed(

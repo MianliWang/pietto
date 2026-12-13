@@ -99,8 +99,8 @@ def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
     "projection",
     [
         "value = avg(amount / amount)",
-        "value = min(amount + amount)",
-        "value = max(amount + amount)",
+        "value = min(amount + 1)",
+        "value = max(amount + 1)",
     ],
 )
 def test_decimal_aggregate_expression_arguments_remain_deferred(
@@ -141,8 +141,8 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
     [
         ("value = sum(1 + 2)", "sum"),
         ("value = avg(1.5 * 2)", "avg"),
-        ("value = min(quantity + quantity)", "min"),
-        ("value = max(score + score)", "max"),
+        ("value = min(quantity % quantity)", "min"),
+        ("value = max(score / score)", "max"),
         ("value = count_distinct(len(status))", "count_distinct"),
     ],
 )

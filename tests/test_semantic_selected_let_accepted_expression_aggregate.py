@@ -196,8 +196,8 @@ def test_selected_let_direct_call_boundary_rejects_ordinary_hidden_qualified_ali
         ("count(amount > 1)", "PIE-S2315"),
         ('count(matches(status, "x"))', "PIE-S2315"),
         ("count_distinct(len(status))", "PIE-S2315"),
-        ("min(amount + tax)", "PIE-S2315"),
-        ("max(score * weight)", "PIE-S2315"),
+        ("min(amount % tax)", "PIE-S2315"),
+        ("max(abs(score))", "PIE-S2315"),
         ("sum(avg(amount))", "PIE-S2311"),
         ("sum(amount) + amount", "PIE-S2310"),
     ),
@@ -304,7 +304,7 @@ def test_valid_member_plus_invalid_expression_returns_no_partial_candidate(
         relation_kind="query",
         name="candidate",
         grouped=grouped,
-        select_lines=("valid = count()", "invalid = min(amount + tax)"),
+        select_lines=("valid = count()", "invalid = min(amount % tax)"),
     )
 
     assert _outcome(tmp_path, relations) == [("PIE-S2315", 26 if grouped else 23)]

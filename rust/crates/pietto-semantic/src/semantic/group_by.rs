@@ -897,13 +897,13 @@ pub fn _aggregate_output_field(
     aggregate_expression: Option<Id<CallExpr>>,
 ) -> (Option<Arc<RowField>>, Vec<Arc<Diagnostic>>, bool) {
     use crate::semantic::aggregates::{
-        COUNT_VALUE_TYPE, aggregate_alias_required_diagnostic,
+        COUNT_VALUE_TYPE, accepts_projection_argument, aggregate_alias_required_diagnostic,
         deferred_argument_expression_diagnostic, extremum_refuses_let, is_count_distinct_tuple,
         is_semantic_aggregate_call, is_supported_semantic_aggregate_argument,
-        is_supported_semantic_aggregate_argument_expression, is_supported_semantic_aggregate_arity,
-        nested_aggregate_diagnostic, nested_semantic_aggregate, quantile_fraction_diagnostic,
-        semantic_aggregate_call_name, semantic_projection_aggregate_result_value_type,
-        unknown_row_generator_diagnostic, wrong_argument_type_diagnostic, wrong_arity_diagnostic,
+        is_supported_semantic_aggregate_arity, nested_aggregate_diagnostic,
+        nested_semantic_aggregate, quantile_fraction_diagnostic, semantic_aggregate_call_name,
+        semantic_projection_aggregate_result_value_type, unknown_row_generator_diagnostic,
+        wrong_argument_type_diagnostic, wrong_arity_diagnostic,
     };
     use crate::semantic::expressions::_canonical_value_type;
 
@@ -1086,13 +1086,13 @@ pub fn _aggregate_output_field(
         }
         if (!let_extrema
             && extremum_refuses_let(ast, &function_name, argument, let_expansions, input_schema))
-            || !is_supported_semantic_aggregate_argument_expression(
+            || !accepts_projection_argument(
                 &mut ast.clone(),
                 &function_name,
                 argument,
                 &canonical,
                 let_expansions,
-                false,
+                !input_schema.is_unknown && !input_schema.joined,
             )
         {
             diagnostics.push(deferred_argument_expression_diagnostic(ast, call, true));
