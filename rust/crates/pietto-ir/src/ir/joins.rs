@@ -258,9 +258,19 @@ pub fn _facts_describe(
             || (clause.on_clause.is_none() && clause.kind != AuthoredJoinKind::Cross)
             || join.relationship.is_some()
             || !join.equalities.is_empty()
-            || join.latest.as_deref() != _asof_time(ast, *clause_id, item.ordinal).as_ref()
+            || clause.asof != join.latest.is_some()
         {
             return false;
+        }
+        if let Some(latest) = &join.latest {
+            let Some(time) = joined_time(ast, *clause_id, latest) else {
+                return false;
+            };
+            if latest.input != item.ordinal
+                || info.field_reads.get(&time).map(Arc::as_ref) != Some(latest.as_ref())
+            {
+                return false;
+            }
         }
     }
     let ordinals = 0..info.inputs.len() as i64;
@@ -269,29 +279,25 @@ pub fn _facts_describe(
         .all(|reference| ordinals.contains(&reference.input))
 }
 
-/// py: `ir/joins.py:226`: the joined field of an asof JOIN's final `>=` test, as written.
-pub fn _asof_time(ast: &Ast, clause: Id<JoinClause>, target: i64) -> Option<JoinFieldRef> {
+/// The joined field of the last time comparison, at its authored occurrence.
+fn joined_time(ast: &Ast, clause: Id<JoinClause>, latest: &JoinFieldRef) -> Option<Expr> {
     let clause = ast.get(clause);
-    if !clause.asof {
-        return None;
-    }
     let on = ast.get(clause.on_clause?).expression;
-    let last = *conjuncts(ast, on).last()?;
-    let Expr::ComparisonExpr(comparison) = last else {
+    let Expr::ComparisonExpr(comparison) = *conjuncts(ast, on).last()? else {
         return None;
     };
     let comparison = ast.get(comparison);
-    let Expr::DottedNameExpr(right) = comparison.right else {
+    let field = match comparison.operator.as_str() {
+        ">=" => comparison.right,
+        "<=" => comparison.left,
+        _ => return None,
+    };
+    let Expr::DottedNameExpr(id) = field else {
         return None;
     };
-    let parts = &ast.get(right).parts;
-    if comparison.operator != ">=" || parts.len() != 2 || parts[0] != clause.target_binding_name {
-        return None;
-    }
-    Some(JoinFieldRef {
-        input: target,
-        field: parts[1].clone(),
-    })
+    let parts = &ast.get(id).parts;
+    (parts.len() == 2 && parts[0] == clause.target_binding_name && parts[1] == latest.field)
+        .then_some(field)
 }
 
 fn join_kind(kind: AuthoredJoinKind) -> JoinKindIR {
@@ -313,15 +319,10 @@ pub fn _lower_join(
     lower_condition: &dyn Fn(Expr) -> Lowered<ExpressionIR>,
 ) -> Lowered<Arc<JoinIR>> {
     let mut latest = None;
-    if join.latest.is_some() {
-        let condition = join.condition.expect("an asof JOIN has a condition");
-        let last = *conjuncts(ast, condition)
-            .last()
-            .expect("a condition has a conjunct");
-        let Expr::ComparisonExpr(comparison) = last else {
-            panic!("AssertionError: an asof JOIN ends in a comparison");
-        };
-        match lower_condition(ast.get(comparison).right)? {
+    if let Some(reference) = &join.latest {
+        let time = joined_time(ast, join.clause, reference)
+            .ok_or_else(|| join_error(join.clause.raw(), "asof JOIN time field"))?;
+        match lower_condition(time)? {
             ExpressionIR::FieldRefIR(field) => latest = Some(field),
             _ => return Err(join_error(join.clause.raw(), "asof JOIN time field")),
         }

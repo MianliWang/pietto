@@ -2229,8 +2229,10 @@ query order_prices:
 
 - **Form.** The `on` is zero or more keys `EARLIER.k == NAME.k`, then one time
   test `EARLIER.t >= NAME.t`, joined with `and`, on one line and without
-  parentheses. Each test names the earlier input first, and the keys keep
-  their written order in the SQL. Both sides of the time test are `Date` or
+  parentheses. You may swap the fields of any one test or of several:
+  `price.product_id == orders.product_id` is the same key, and
+  `price.valid_from <= orders.ordered_at` is the same backward time test.
+  The keys keep their written order in the SQL. Both sides of the time test are `Date` or
   both are `Timestamp`, and a key is not a `Float`. A table without keys,
   such as one exchange rate per moment, has only the time test:
   `asof inner join rate on orders.ordered_at >= rate.valid_from`. Another

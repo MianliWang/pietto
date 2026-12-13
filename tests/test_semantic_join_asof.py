@@ -104,17 +104,21 @@ _REFUSED = {
         "PIE-S2336",
         _STRICT,
     ),
-    "reversed_time": (
-        "asof left join price on {KEY} and price.valid_from <= orders.ordered_at",
+    "repeated_reversed_key": (
+        "asof left join price on {KEY} and price.product_id == orders.product_id and {TIME}",
         "PIE-S2336",
-        "Write the earlier input first in each test: "
-        "`orders.ordered_at >= price.valid_from`.",
-    ),
-    "reversed_key": (
-        "asof left join price on price.product_id == orders.product_id and {TIME}",
-        "PIE-S2336",
-        "Write the earlier input first in each test: "
+        "Match each key once: remove the repeated "
         "`orders.product_id == price.product_id`.",
+    ),
+    "key_chained_to_time": (
+        "asof left join price on {KEY} and orders.week_start == price.valid_from <= orders.ordered_at",
+        "PIE-S2336",
+        _OTHER,
+    ),
+    "reversed_time_first": (
+        "asof left join price on price.valid_from <= orders.ordered_at and {KEY}",
+        "PIE-S2336",
+        "Write the keys first and the one time test last.",
     ),
     "forward_le": (
         "asof left join price on {KEY} and orders.ordered_at <= price.valid_from",
@@ -439,8 +443,19 @@ def test_the_unique_to_declare_is_one_the_shape_admits(
             "{KEY} and orders.amount >= price.amount_cents",
             "orders.amount >= price.amount_cents",
         ),
+        ("price.score == orders.amount and {TIME}", "price.score == orders.amount"),
+        (
+            "{KEY} and price.amount_cents <= orders.amount",
+            "price.amount_cents <= orders.amount",
+        ),
     ],
-    ids=["float_joined_key", "float_earlier_key", "int_time"],
+    ids=[
+        "float_joined_key",
+        "float_earlier_key",
+        "int_time",
+        "reversed_float",
+        "reversed_int_time",
+    ],
 )
 def test_a_type_refusal_of_an_asof_test_is_at_the_whole_test(
     tmp_path: Path, on: str, test: str
@@ -567,6 +582,39 @@ def _project_diagnostics(root: Path, source: str) -> list[tuple[str, str]]:
 def test_a_file_and_a_project_admit_the_asof_join_example(tmp_path: Path) -> None:
     assert _diagnostics(CANONICAL) == []
     assert _project_diagnostics(tmp_path / "p", CANONICAL) == []
+
+
+@pytest.mark.parametrize(
+    ("on", "let", "code"),
+    [
+        (
+            f"{KEY} and price.region == orders.region and price.valid_from <= orders.ordered_at",
+            "let price = prices3",
+            None,
+        ),
+        (
+            "price.product_id == orders.product_id and price.valid_on <= orders.ordered_on",
+            "let price = prices_on",
+            None,
+        ),
+        ("price.valid_from <= orders.ordered_at", "let price = rates", None),
+        (
+            "price.product_id == orders.product_id and price.valid_from <= orders.ordered_at",
+            "let price = prices3",
+            "PIE-S2386",
+        ),
+    ],
+    ids=["mixed_keys", "date", "no_keys", "missing_region"],
+)
+def test_reversed_asof_still_needs_the_whole_unique(
+    tmp_path: Path, on: str, let: str, code: str | None
+) -> None:
+    source = asof_query(f"asof left join price on {on}", let=let)
+    expected = [code] if code else []
+    assert [item[1] for item in _diagnostics(source)] == expected
+    assert [
+        item[0] for item in _project_diagnostics(tmp_path / "p", source)
+    ] == expected
 
 
 @pytest.mark.parametrize(

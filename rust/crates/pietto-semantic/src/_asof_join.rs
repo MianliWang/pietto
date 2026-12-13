@@ -179,7 +179,7 @@ pub fn asof_form(
                 left,
                 operator,
                 right,
-                reversed,
+                ..
             } if operator != "==" => {
                 let head = head.expect("a time test is a time candidate");
                 if index != head {
@@ -201,15 +201,10 @@ pub fn asof_form(
                         "Write `>=`: a row at the same moment matches; excluding it is not available; for the previous row of one input use `lag(...)`.".to_owned(),
                     );
                 }
-                if reversed {
-                    return refuse(
-                        at,
-                        format!(
-                            "Write the earlier input first in each test: `{} >= {}`.",
-                            _dotted(ast, left),
-                            _dotted(ast, right)
-                        ),
-                    );
+                // A chained comparison copies its middle operand. Reversing
+                // a test must not admit a chain in place of a written `and`.
+                if ast.get(left).span.occurrence != 0 || ast.get(right).span.occurrence != 0 {
+                    return refuse(at, _OTHER.to_owned());
                 }
                 if keys.last().is_some_and(|&last| last > index) {
                     return refuse(
@@ -219,22 +214,7 @@ pub fn asof_form(
                 }
                 time = Some((left, right));
             }
-            Kind::Test {
-                left,
-                right,
-                reversed,
-                ..
-            } => {
-                if reversed {
-                    return refuse(
-                        at,
-                        format!(
-                            "Write the earlier input first in each test: `{} == {}`.",
-                            _dotted(ast, left),
-                            _dotted(ast, right)
-                        ),
-                    );
-                }
+            Kind::Test { left, right, .. } => {
                 let pair = (_dotted(ast, left), _dotted(ast, right));
                 if seen.contains(&pair) {
                     return refuse(
@@ -650,11 +630,17 @@ pub fn _range(span: &Span) -> Range {
 /// py: `_asof_join.py:369`
 #[must_use]
 pub fn conjunct_span(ast: &Ast, test: &(Id<DottedNameExpr>, Id<DottedNameExpr>)) -> Span {
-    let (left, right) = (&ast.get(test.0).span, &ast.get(test.1).span);
+    // The pair is in input order, which can differ from source order.
+    let (a, b) = (&ast.get(test.0).span, &ast.get(test.1).span);
+    let (start, end) = if (a.line, a.column) <= (b.line, b.column) {
+        (a, b)
+    } else {
+        (b, a)
+    };
     Span {
-        end_line: right.end_line,
-        end_column: right.end_column,
-        ..left.clone()
+        end_line: end.end_line,
+        end_column: end.end_column,
+        ..start.clone()
     }
 }
 

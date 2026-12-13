@@ -11,7 +11,14 @@ from pathlib import Path
 import pytest
 
 import pietto.cli as cli
-from _pietto_semantic_join_asof import KEY, TIME, asof_query
+import _pietto_cli_public as cli_public
+from _pietto_semantic_join_asof import (
+    CANONICAL,
+    KEY,
+    TIME,
+    asof_query,
+    project_contract,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_INPUT = "tests/fixtures/postgres/join_mvp.pietto"
@@ -51,6 +58,56 @@ HAS_NO_BIG_ORDERS = (
     'NOT EXISTS (SELECT 1 FROM "shop"."orders" AS "o" '
     'WHERE ("customers"."id" = "o"."customer_id") AND ("o"."amount" > 100))'
 )
+
+
+@pytest.mark.parametrize("kind", ["left", "inner"])
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_swapped_asof_tests_keep_the_latest_matching_price(
+    tmp_path: Path, kind: str, dialect: str
+) -> None:
+    root = cli_public.project(tmp_path, {"contract.json": project_contract(dialect)})
+    for key in (KEY, "price.product_id == orders.product_id"):
+        for time in (TIME, "price.valid_from <= orders.ordered_at"):
+            source = (
+                CANONICAL.replace("postgres.table", f"{dialect}.table")
+                .replace("asof left", f"asof {kind}")
+                .replace(KEY, key)
+                .replace(TIME, time)
+            )
+            single = cli_public.emit_sql(
+                root, source, dialect, "--check-mode", "strict"
+            )
+            assert single.code == 0, single.err
+            assert _for(dialect, f"{kind.upper()} JOIN LATERAL") in single.text
+            assert (
+                _for(dialect, 'ORDER BY "price"."valid_from" DESC LIMIT 1')
+                in single.text
+            )
+
+            project = cli_public.run(
+                "emit-sql",
+                "--project",
+                root,
+                "--module",
+                "main.pietto",
+                "--kind",
+                "query",
+                "--name",
+                "order_prices",
+                "--dialect",
+                dialect,
+                "--emission-contract",
+                "contract.json",
+                "--format",
+                "json",
+            )
+            assert project.code == 0, project.out
+            sql = project.json["sql"]
+            assert f"{kind.upper()} JOIN" in sql
+            assert "NOT EXISTS" in sql
+            assert _for(dialect, '"m0"."product_id" = "e0"."product_id"') in sql
+            assert _for(dialect, '"m0"."ordered_at" >= "e0"."valid_from"') in sql
+            assert _for(dialect, '"e0"."valid_from" > "m1"."valid_from"') in sql
 
 
 def _golden_artifacts(dialect: str) -> dict[str, str]:
