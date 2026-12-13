@@ -443,6 +443,7 @@ fn instance(parts: &[Json]) -> Instance {
         "PostgresDeploymentPremise" => {
             Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
                 schemas: Value::None,
+                verify_keys: pietto_execution::py::Value::Bool(false),
             }))
         }
         "MySQLDeploymentPremise" => {
@@ -1089,6 +1090,7 @@ fn execution_matches_the_oracle() {
                     .__reduce_ex__(p),
                     "PostgresDeploymentPremise" => PostgresDeploymentPremise {
                         schemas: Value::None,
+                        verify_keys: pietto_execution::py::Value::Bool(false),
                     }
                     .__reduce_ex__(p),
                     "MySQLDeploymentPremise" => MySQLDeploymentPremise {
@@ -2125,6 +2127,7 @@ fn postgres_premise_schemas_match_the_oracle() {
         let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
             PostgresDeploymentPremise {
                 schemas: schemas.clone(),
+                verify_keys: pietto_execution::py::Value::Bool(false),
             },
         )));
         let result = _handle::execute(
@@ -2193,6 +2196,7 @@ fn postgres_deadline_timer_thread() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let limits = ExecutionLimits {
@@ -2930,6 +2934,7 @@ mod r2 {
                     })),
                     Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
                         schemas,
+                        verify_keys: pietto_execution::py::Value::Bool(false),
                     })),
                 )
             } else {

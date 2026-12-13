@@ -60,6 +60,7 @@ use crate::_project::project_guard_context::GuardOwner;
 use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
+use crate::_project::project_key_verification::{keys_to_verify, postgres_key_scan, verify_keys};
 use crate::_project::project_postgres_source_assurance::{
     SourceQualification, qualify_sources, verify_temporal_uuid_catalog,
 };
@@ -787,7 +788,26 @@ impl PostgresADBCExecution {
             self.enumeration = Some(Arc::new(enumeration));
         }
         self._verify()?;
+        self._verify_keys()?;
         self._delivery = "OPEN";
+        Ok(())
+    }
+
+    /// Phase87: `postgres_rows`' key scans (`PostgresExecution::_verify_keys`) on this route's
+    /// connection, each a control read of at most one row that `max_bytes` counts.
+    fn _verify_keys(&mut self) -> Result<(), OwnerError> {
+        if !verify_keys(&self.request) {
+            return Ok(());
+        }
+        for key in keys_to_verify(&self.request)? {
+            let sql = postgres_key_scan(&key)?;
+            self._checkpoint()?;
+            self._check_connection(false)?;
+            let (_, rows, _) = read_control(self, &sql, &[], &[], 1, false)?;
+            if !rows.is_empty() {
+                return Err(exec("POSTGRES_SOURCE_UNIQUE"));
+            }
+        }
         Ok(())
     }
 

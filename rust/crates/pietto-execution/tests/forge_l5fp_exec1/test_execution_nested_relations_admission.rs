@@ -160,6 +160,7 @@ fn premise(schema: &str) -> Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s(schema), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )))
 }
@@ -479,6 +480,7 @@ fn test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals() {
             Arc::new(public_access().private()),
             "postgres_rows",
             vec!["public".into(), "pg_catalog".into()],
+            false,
             Arc::new(PrivateLimits::default()),
             "stable",
             None,

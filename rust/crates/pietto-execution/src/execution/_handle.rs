@@ -1263,12 +1263,15 @@ pub fn execute(
         _ => None,
     };
     // Python hands `request_premise.schemas` on unchanged (D39-1): the owner's scope check
-    // refuses a non-tuple.
-    let schemas = crate::execution::_access::private_schemas(match premise {
-        Value::Object(Instance::PostgresDeploymentPremise(premise)) => &premise.schemas,
-        Value::Object(Instance::MySQLDeploymentPremise(premise)) => &premise.schemas,
+    // refuses a non-tuple, and a PostgreSQL `verify_keys` that is not exactly a `bool`.
+    let (schemas, verify_keys) = match premise {
+        Value::Object(Instance::PostgresDeploymentPremise(premise)) => premise.private(),
+        Value::Object(Instance::MySQLDeploymentPremise(premise)) => (
+            crate::execution::_access::private_schemas(&premise.schemas),
+            false,
+        ),
         _ => unreachable!("checked above"),
-    });
+    };
     let shared_limits = Arc::new(private_limits.clone());
     let isolation = isolation.text().unwrap_or_default();
     let refused = |error| crate::execution::_access::_overflowed(error, &private_limits, overflow);
@@ -1282,6 +1285,7 @@ pub fn execute(
                     access,
                     route,
                     schemas,
+                    verify_keys,
                     shared_limits,
                     isolation,
                     values,
@@ -1294,6 +1298,7 @@ pub fn execute(
                     template,
                     access,
                     schemas,
+                    verify_keys,
                     shared_limits,
                     isolation,
                     values,

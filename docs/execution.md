@@ -491,6 +491,11 @@ binds one more placeholder at each `now()` read, the generation's recorded
 statement time, and these count toward the `parameters` limit.
 
 Each R2 attempt takes the caller's values, access and deployment premise anew.
+`save`, `save_recoverable`, `recover` and `relay_live` take no premise with
+`verify_keys=True`: they refuse one with `PIE-R1002` (`PREMISE_VERIFY_KEYS`)
+at the premise's place among their argument checks, before they open a
+workspace, sink or connection, since no saved, relay or R2 record carries the
+check.
 `recover` also takes fresh caller-held scalar `expected_pin`,
 `accepted_producer` and `accepted_compatibility` inputs; `save_recoverable`
 uses the current live query's records. Neither call derives R2 authority,
@@ -741,7 +746,7 @@ and fresh trust, source, value and deployment inputs.
   path of a PEM file of the CAs you trust: with it, both PostgreSQL routes
   also verify the server's certificate chain and its name (see [PostgreSQL
   rows](#postgresql-rows)).
-- `PostgresDeploymentPremise(schemas)` is your operator's commitment: from before
+- `PostgresDeploymentPremise(schemas, *, verify_keys=False)` is your operator's commitment: from before
   source discovery until the last possible remote use, administrative paths keep
   the definitions and security of the relations in these schemas stable (row
   data may change). `schemas` is a tuple that covers the schema of every source
@@ -756,7 +761,13 @@ and fresh trust, source, value and deployment inputs.
   `generate_series` input, alone or beside a physical source, also records that
   the function's identity is fixed by its schema-qualified emission with
   explicit `pg_catalog.int8` casts and that no catalog check was made for it:
-  Pietto does not look the function up at run time.
+  Pietto does not look the function up at run time. With `verify_keys=True`
+  (keyword-only; exactly a `bool`, else `PIE-R1002`) an attempt of a statement
+  that joins sources and aggregates also checks the data of each source it
+  reads against the source's declared `unique(...)` keys as it opens, and
+  fails with `PIE-R2007` when two rows are equal under one (see
+  [Declared-key verification](#declared-key-verification)). Off, the default,
+  the attempt and the premise's `repr()` are as without the field.
 - `MySQLAccess(host, port, database, user, password, ca_file, account,
   roles="NONE")` is the explicit MySQL connection input. It redacts its
   password and cannot be pickled or copied. `ca_file` is required; Pietto
@@ -946,7 +957,12 @@ connection profile that the route cannot isolate. On `duckdb_arrow`,
 `execute()` has already checked PyArrow, and the attempt checks the pinned
 driver before its session. On
 `sqlite_file` the attempt checks pinned PyArrow, then the file, before it
-opens the file.
+opens the file. On the PostgreSQL routes with `verify_keys=True`, the
+declared-key checks are the last step of opening: after the session checks,
+the source qualification with its catalog checks, the collection preflight,
+the source admissions, the guards and a refinement's first preparation, and
+before the first statement or batch, so every refusal of those steps comes
+first ([Declared-key verification](#declared-key-verification)).
 `pyarrow.schema(result)` can instead raise `HandleMisuse`
 `PIE-R4004` when it cannot export the schema, without changing the attempt.
 
@@ -1429,6 +1445,100 @@ a collection with `PIE-R1004` `PUBLIC_R2_COLLECTION`, and `relay_live`, whose
 sink would take nested effects, refuses it with `PIE-R1004`
 `COLLECTION_ENTRY`.
 Nested IPC remains an internal checked transport, not a public IPC API.
+
+## Declared-key verification
+
+A `unique(...)` key in a shape is a trusted declaration: the compiler admits
+an aggregate over JOIN rows when the keys prove that the JOIN repeats no row
+the aggregate reads, and it never reads the data. A source that breaks such a
+key gives a wrong result without an error. On the PostgreSQL routes,
+`PostgresDeploymentPremise(schemas, verify_keys=True)` checks the declared
+keys against the data in each attempt that relies on them.
+
+- **When.** For a statement that joins sources and aggregates: the compiled
+  query holds a JOIN and an aggregate, or an aggregate window (`sum`,
+  `count`, `avg`, `min` or `max` with `window(...)`) over JOIN rows. Any other
+  statement is not checked. With `verify_keys=False`, the default, no attempt
+  sends a check, and statements, results, `Outcome`, errors and `repr()` are
+  as without the field.
+- **Which keys.** Every declared `unique(...)` key of each source relation
+  that the statement reads, also one that the statement does not use, as the
+  verified compiled query records it; never a key read from the database's
+  catalog. A key whose fields include all of another key's fields is covered
+  by that key's check, and a relation read twice is checked once. No key is
+  skipped.
+- **How.** One statement per key, in the compiled query's source order and
+  then its key order, on the attempt's own connection in its READ ONLY
+  transaction, as the last step of opening: `SELECT 1 FROM
+  "schema"."relation" WHERE ("k1" IS NOT NULL) AND ("k2" IS NOT NULL) GROUP
+  BY "k1" COLLATE "C", "k2" HAVING (count(*) > 1) LIMIT 1`, with `COLLATE
+  "C"` on `Text` fields only. The checks and the statement read one snapshot.
+  Equality is Pietto's `==`: a row with a NULL in the key takes no part,
+  `Text` compares by its bytes (`'a'` differs from `'A'` and from `'a '`), and
+  a `Float` `-0.0` equals `0.0`. PostgreSQL also groups `NaN` with `NaN`, so
+  two `NaN` rows are refused, values outside the `finite_float` domain that
+  the source already promises.
+- **Refusal.** The first key that finds two equal rows fails the attempt as
+  it opens with `PIE-R2007` (`POSTGRES_SOURCE_UNIQUE`), before any batch; the
+  error carries no value. A check that the 10 second statement limit ends is
+  `PIE-R3002`, one that the attempt's deadline ends `PIE-R3001`, and a server
+  error, such as a role without `SELECT` on a key column, `PIE-R3003`, as for
+  any statement. A check's one possible row counts under `max_bytes` with the
+  qualifying reads; there is no row cap. Row-level security applies to the
+  checks as to the statement.
+- **Cost.** A check reads every row of its relation, or every row that its
+  view gives. On PostgreSQL 18.6 with a container's default settings
+  (`shared_buffers` 128 MB, `work_mem` 4 MB, two parallel workers per
+  gather, JIT on), a check of a `Text` key, the slowest kind measured, read
+  about 3.5 million rows a second (16 million rows in 4.6 s; an `int8` key
+  in 2.4 s), so one check within the 10 second limit covers about 35 million
+  rows.
+- **Scope.** The observation lives in its attempt only: it is never cached,
+  saved or made compiled evidence, and `premise_compliance` stays
+  `NOT_INDEPENDENTLY_VERIFIED`. Nullability, domains and the other
+  declarations are not checked, and `save`, `save_recoverable`, `recover` and
+  `relay_live` refuse the field on (see [Saved-result API](#saved-result-api)).
+
+For example, `customers` declares `unique(cid)` but holds two rows with `cid`
+1, and `revenue` sums the orders of each region:
+
+```pietto
+shape Customer:
+    cid: Int
+    region: Text
+    c_cid = unique(cid)
+
+shape Order:
+    id: Int
+    cid: Int
+    amount: Int
+
+source customers: Customer = postgres.table("customers")
+
+source orders: Order = postgres.table("orders")
+
+query revenue:
+    from orders
+    let c = customers
+    inner join c on orders.cid == c.cid
+    group by:
+        c.region
+    select:
+        region = c.region
+        total = sum(orders.amount)
+```
+
+With the rows `(1, "north")`, `(1, "north")` and `(2, "south")` in
+`customers` and the orders `(10, 1, 5)` and `(11, 2, 7)`, the default attempt
+returns `north` with `total` 10, the order of customer 1 counted twice, and
+`south` with 7; with `verify_keys=True` the attempt is refused:
+
+```python
+premise = PostgresDeploymentPremise(schemas=("shop", "pg_catalog"), verify_keys=True)
+# Opening the attempt raises AttemptFailed: PIE-R2007, detail POSTGRES_SOURCE_UNIQUE.
+with execute(query, route="postgres_rows", access=access, premise=premise) as result:
+    batches = list(result)
+```
 
 ## Results
 

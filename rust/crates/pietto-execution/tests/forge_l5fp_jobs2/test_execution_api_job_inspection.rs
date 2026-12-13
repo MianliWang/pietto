@@ -125,6 +125,7 @@ fn test_public_save_then_inspect_recovers_lost_reply_and_never_controls_source()
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let operation = op();

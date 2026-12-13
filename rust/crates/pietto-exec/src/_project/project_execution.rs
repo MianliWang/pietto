@@ -180,6 +180,8 @@ pub struct PostgresDeploymentPremise {
     pub route: String,
     pub profile: String,
     pub basis: String,
+    /// The caller's `verify_keys` (Phase87): check the statement's declared keys as it opens.
+    pub verify_keys: bool,
 }
 impl PartialEq for PostgresDeploymentPremise {
     /// Python identity (`eq=False` or a plain class).
@@ -288,6 +290,8 @@ pub struct PostgresADBCDeploymentPremise {
     pub schemas: Vec<String>,
     pub route: String,
     pub basis: String,
+    /// The caller's `verify_keys` (Phase87): check the statement's declared keys as it opens.
+    pub verify_keys: bool,
 }
 impl PartialEq for PostgresADBCDeploymentPremise {
     /// Python identity (`eq=False` or a plain class).

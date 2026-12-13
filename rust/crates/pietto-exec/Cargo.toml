@@ -71,6 +71,10 @@ name = "pg_admissions_oracle"
 [[test]]
 name = "my_owner_oracle"
 
+# Phase87's declared-key verification (`verify_keys`).
+[[test]]
+name = "key_verification"
+
 # These set the process's working directory, so each keeps a process of its own.
 [[test]]
 name = "live_r2_oracle"

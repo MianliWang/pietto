@@ -23,6 +23,7 @@ pub mod project_guard_program;
 pub mod project_guard_rendering;
 pub mod project_guard_runtime;
 pub mod project_guard_verification;
+pub mod project_key_verification;
 pub mod project_mysql_view_source;
 pub mod project_mysql_view_source_verification;
 pub mod project_postgres_source_assurance;

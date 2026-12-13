@@ -50,6 +50,7 @@ use crate::_project::project_guard_context::{
 use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
+use crate::_project::project_key_verification::{keys_to_verify, postgres_key_scan, verify_keys};
 use crate::_project::project_postgres_source_assurance::{
     SQL, SourceQualification, qualify_sources, verify_temporal_uuid_catalog,
 };
@@ -1454,7 +1455,35 @@ impl PostgresExecution {
             self.enumeration = Some(Arc::new(enumeration));
         }
         self._remaining()?;
+        self._verify_keys()?;
         self._delivery = "OPEN";
+        Ok(())
+    }
+
+    /// Phase87: with the premise's `verify_keys` on, one scan of each key `keys_to_verify` gives,
+    /// in this attempt's READ ONLY transaction, each under a statement timeout of the time left
+    /// (at most 10 s, as the statement's), its row counted under `max_bytes` as the qualifying
+    /// reads are; a row back is `POSTGRES_SOURCE_UNIQUE`.
+    fn _verify_keys(&mut self) -> Result<(), OwnerError> {
+        if !verify_keys(&self.request) {
+            return Ok(());
+        }
+        for key in keys_to_verify(&self.request)? {
+            let sql = postgres_key_scan(&key)?;
+            self._checkpoint()?;
+            self._check_connection()?;
+            // This route has no deadline timer: the server ends a scan at the deadline.
+            self.set_statement_timeout(self._remaining()?)?;
+            let rows = self.control_statement(&sql, None, true)?;
+            let limit = self.request.limits.max_bytes;
+            for value in rows.iter().flatten() {
+                self._catalog_bytes += _size(&catalog_value(value), limit)? + 8;
+            }
+            self._check_profile_bytes(0)?;
+            if !rows.is_empty() {
+                return Err(exec("POSTGRES_SOURCE_UNIQUE"));
+            }
+        }
         Ok(())
     }
 

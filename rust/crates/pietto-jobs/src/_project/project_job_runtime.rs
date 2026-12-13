@@ -2969,6 +2969,7 @@ pub fn _owner(
                 schemas,
                 route: source.route.clone(),
                 basis,
+                verify_keys: false,
             }));
         }
         ("mysql_rows" | "postgres_adbc", _) | (_, Access::MySQLAccess(_)) => {}
@@ -2980,6 +2981,7 @@ pub fn _owner(
                 route: source.route.clone(),
                 profile: "finite_pg_v1".to_owned(),
                 basis,
+                verify_keys: false,
             }));
         }
     }

@@ -209,7 +209,10 @@ fn request(json: &Json) -> [Value; 7] {
                 ca_file: field("ca_file"),
             }))),
             object(Instance::PostgresDeploymentPremise(Arc::new(
-                PostgresDeploymentPremise { schemas: premise },
+                PostgresDeploymentPremise {
+                    schemas: premise,
+                    verify_keys: pietto_execution::py::Value::Bool(false),
+                },
             ))),
         )
     } else {

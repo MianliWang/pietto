@@ -547,6 +547,7 @@ fn premise(a: &Arc<PostgresAccess>, artifact: &Artifact) -> Arc<PostgresDeployme
         route: "postgres_rows".to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     })
 }
 

@@ -247,6 +247,7 @@ impl Quiet {
             Arc::new(self.access(user).private()),
             "postgres_rows",
             vec!["fixture".into(), "pg_catalog".into()],
+            false,
             Arc::new(Default::default()),
             "stable",
             match values {
@@ -313,6 +314,7 @@ fn premise(schemas: &[&str]) -> Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(schemas.iter().map(|n| s(n)).collect()),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )))
 }
@@ -1029,6 +1031,7 @@ fn test_repeated_calls_share_only_the_template() {
                 Arc::new(quiet.access(user).private()),
                 "postgres_rows",
                 vec!["fixture".into(), "pg_catalog".into()],
+                false,
                 Arc::new(Default::default()),
                 "stable",
                 Some(vec![py(value)]),
@@ -1506,6 +1509,7 @@ fn postgres_sources(quiet: &Quiet, query: &Arc<CompiledQuery>, schemas: &[&str])
         Arc::new(quiet.access("reader").private()),
         "postgres_rows",
         schemas.iter().map(|s| (*s).to_owned()).collect(),
+        false,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -1844,6 +1848,7 @@ fn test_a_parameterized_query_over_values_binds_without_io() {
         Arc::new(quiet.access("reader").private()),
         "postgres_rows",
         vec!["pg_catalog".into()],
+        false,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -4351,6 +4356,7 @@ impl Quiet {
             Arc::new(self.access("reader").private()),
             "postgres_rows",
             vec!["fixture".into(), "pg_catalog".into()],
+            false,
             Arc::new(Default::default()),
             "stable",
             match values {
@@ -5189,6 +5195,7 @@ fn adbc_parameters(
         &live(query),
         Arc::new(Quiet::new().access("reader").private()),
         vec!["fixture".into(), "pg_catalog".into()],
+        false,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -6085,6 +6092,7 @@ fn test_each_slot_is_one_literal_in_the_compiler_order() {
         Arc::new(quiet.access("reader").private()),
         "postgres_rows",
         vec!["fixture".into(), "pg_catalog".into()],
+        false,
         Arc::new(Default::default()),
         "stable",
         Some(vec![py(largest + 1), py(1), x(), py(7)]),

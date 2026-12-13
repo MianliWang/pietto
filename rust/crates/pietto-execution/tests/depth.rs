@@ -227,6 +227,7 @@ fn outcome(frames: usize, shape_name: &str, policy: &str, n: usize) -> (String, 
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("public"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let executed = match _handle::execute(

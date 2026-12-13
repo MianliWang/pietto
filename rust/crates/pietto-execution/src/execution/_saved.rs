@@ -248,12 +248,19 @@ pub fn _checked_request(
         }
         _ => return Err(_refuse("PIE-R1002", "PUBLIC_ACCESS_TYPE")),
     };
-    let schemas = match premise {
+    let (schemas, verify_keys) = match premise {
         Value::None => return Err(_refuse("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")),
-        Value::Object(Instance::PostgresDeploymentPremise(p)) if postgres => &p.schemas,
-        Value::Object(Instance::MySQLDeploymentPremise(p)) if !postgres => &p.schemas,
+        Value::Object(Instance::PostgresDeploymentPremise(p)) if postgres => {
+            (&p.schemas, Some(&p.verify_keys))
+        }
+        Value::Object(Instance::MySQLDeploymentPremise(p)) if !postgres => (&p.schemas, None),
         _ => return Err(_refuse("PIE-R1002", "PUBLIC_PREMISE_TYPE")),
     };
+    // Phase87: no saved, relay or R2 record carries a key check, so these calls take no premise
+    // that asks for one.
+    if verify_keys == Some(&Value::Bool(true)) {
+        return Err(_refuse("PIE-R1002", "PREMISE_VERIFY_KEYS"));
+    }
     let limits = match limits {
         Value::None => return Err(_refuse("PIE-R1001", "PUBLIC_LIMITS_REQUIRED")),
         Value::Object(Instance::ExecutionLimits(limits)) => limits,
@@ -318,7 +325,11 @@ pub fn _checked_request(
             .sources()
             .to_vec();
         let schemas = crate::execution::_access::_tuple(schemas)?;
-        let names: Vec<String> = schemas.iter().map(private_text).collect();
+        let mut names: Vec<String> = schemas.iter().map(private_text).collect();
+        if !matches!(verify_keys, None | Some(Value::Bool(_))) {
+            // Refused as on execute(): see `PostgresDeploymentPremise::private`.
+            names.clear();
+        }
         let basis = "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned();
         let (postgres_deployment, postgres_adbc_deployment, mysql_deployment) =
             match &private_access {
@@ -340,6 +351,7 @@ pub fn _checked_request(
                         schemas: names,
                         route: route.to_owned(),
                         basis,
+                        verify_keys: false,
                     })),
                     None,
                 ),
@@ -351,6 +363,7 @@ pub fn _checked_request(
                         route: route.to_owned(),
                         profile: "finite_pg_v1".to_owned(),
                         basis,
+                        verify_keys: false,
                     })),
                     None,
                     None,

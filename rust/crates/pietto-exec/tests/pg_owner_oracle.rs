@@ -515,6 +515,7 @@ fn r2_owner(
             schemas: schemas(artifact, true),
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys: false,
         };
         (None, Some(Arc::new(premise)))
     } else {
@@ -525,6 +526,7 @@ fn r2_owner(
             route: "postgres_rows".to_owned(),
             profile: "finite_pg_v1".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys: false,
         };
         (Some(Arc::new(premise)), None)
     };
@@ -720,6 +722,7 @@ fn guarded_owner(
             schemas: schemas(&prepared.artifact, r2()),
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys: false,
         })
     });
     let refinement = retained
@@ -807,6 +810,7 @@ fn run(
                         &template,
                         access.clone(),
                         schemas(artifact, false),
+                        false,
                         Arc::new(limits),
                         isolation,
                         None,
@@ -834,6 +838,7 @@ fn run(
                         access.clone(),
                         "postgres_rows",
                         schemas(artifact, false),
+                        false,
                         Arc::new(limits),
                         isolation,
                         None,

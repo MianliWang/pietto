@@ -499,6 +499,7 @@ pub fn pg_premise(
         route: route.to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     }
 }
 
@@ -513,6 +514,7 @@ pub fn adbc_premise(
         schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
         route: "postgres_adbc".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     }
 }
 

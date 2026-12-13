@@ -101,6 +101,7 @@ pub fn access(sslmode: &str, ca_file: Option<&str>) -> PostgresAccess {
 fn premise() -> PostgresDeploymentPremise {
     PostgresDeploymentPremise {
         schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
+        verify_keys: Value::Bool(false),
     }
 }
 
@@ -195,6 +196,7 @@ fn test_adbc_route_dispatches_one_private_owner_with_fresh_public_inputs() {
         &template(&query),
         Arc::new(private),
         vec!["fixture".into(), "pg_catalog".into()],
+        false,
         Arc::new(limits),
         "stable",
         None,
@@ -231,6 +233,7 @@ fn test_adbc_submits_each_parameter_with_its_type_at_the_driver() {
             &template,
             Arc::new(access("require", None).private()),
             vec!["fixture".into(), "pg_catalog".into()],
+            false,
             Arc::new(Default::default()),
             "stable",
             None,
@@ -380,6 +383,7 @@ fn test_adbc_ambient_refusal_precedes_private_owner_import() {
         &template(&query),
         Arc::new(access("disable", Some("ca.pem")).private()),
         vec!["fixture".into()],
+        false,
         Arc::new(Default::default()),
         "stable",
         Some(vec![py_int(1), py_int(2)]),
@@ -493,6 +497,7 @@ fn test_adbc_submits_a_typed_parameter_as_its_canonical_text() {
             &template(&query),
             Arc::new(access("require", None).private()),
             vec!["public".into(), "pg_catalog".into()],
+            false,
             Arc::new(Default::default()),
             "stable",
             None,

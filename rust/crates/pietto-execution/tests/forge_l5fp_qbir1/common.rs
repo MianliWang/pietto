@@ -314,6 +314,7 @@ impl Replay {
             "PostgresDeploymentPremise" => {
                 Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
                     schemas: f[0].clone(),
+                    verify_keys: pietto_execution::py::Value::Bool(false),
                 }))
             }
             "MySQLDeploymentPremise" => {

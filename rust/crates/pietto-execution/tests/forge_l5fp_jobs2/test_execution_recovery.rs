@@ -242,6 +242,7 @@ fn test_recover_refuses_its_other_inputs_first_whatever_the_restatement() {
     let narrow = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let wide = Value::Object(Instance::ExecutionLimits(Arc::new(ExecutionLimits {

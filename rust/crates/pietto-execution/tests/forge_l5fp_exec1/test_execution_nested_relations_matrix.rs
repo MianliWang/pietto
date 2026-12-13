@@ -137,6 +137,7 @@ fn public_call(
             Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
                 PostgresDeploymentPremise {
                     schemas: names(&["pg_catalog"]),
+                    verify_keys: pietto_execution::py::Value::Bool(false),
                 },
             ))),
         )

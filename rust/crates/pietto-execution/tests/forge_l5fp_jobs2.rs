@@ -104,6 +104,7 @@ fn premise() -> Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )))
 }

@@ -40,6 +40,8 @@ mod forge_l5fp_qbir1;
 mod forge_l5fx_jobs;
 #[path = "identity.rs"]
 mod identity;
+#[path = "key_verification.rs"]
+mod key_verification;
 
 /// Every `tests/*.rs` file is a module here or a `[[test]]` target of its own, so a file added
 /// later cannot silently stop running.

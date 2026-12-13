@@ -287,7 +287,7 @@ fn literal_values(template: &ExecutionTemplate) -> Result<Vec<PyValue>, Raised> 
 /// root once for the binding and the request. `values` None binds the template's own literals; a
 /// vector of another length is refused as the binder refuses it. `parameters` names a value for
 /// every header parameter (None: no header); every route binds them the same way. `supported` is
-/// `supported_compatibility()`.
+/// `supported_compatibility()`. `schemas` and `verify_keys` are the caller's premise.
 ///
 /// # Errors
 /// `named_values`', `bind_values`', `prepare_compiled_execution`'s, the owner's construction.
@@ -296,6 +296,7 @@ pub fn prepare_attempt(
     access: Arc<PostgresAccess>,
     route: &str,
     schemas: Vec<String>,
+    verify_keys: bool,
     limits: Arc<ExecutionLimits>,
     isolation: &str,
     values: Option<Vec<PyValue>>,
@@ -322,6 +323,7 @@ pub fn prepare_attempt(
             route: route.to_owned(),
             profile: "finite_pg_v1".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys,
         });
         let request = prepare_compiled_execution(
             &binding,
@@ -396,7 +398,7 @@ pub fn prepare_mysql_attempt(
 /// py: `_project/project_public_execution.py:212`
 /// One fresh, unopened PostgreSQL ADBC rows owner; no I/O. The shared PostgreSQL/OpenSSL
 /// ambient inputs are refused first; then the binding, output and result carrier are retained
-/// as on the other public routes (`prepare_attempt`'s `values` and `parameters`).
+/// as on the other public routes (`prepare_attempt`'s `values`, `parameters` and premise).
 ///
 /// # Errors
 /// `refuse_ambient`'s, `named_values`', `bind_values`', `prepare_compiled_execution`'s, the
@@ -405,6 +407,7 @@ pub fn prepare_postgres_adbc_attempt(
     template: &Arc<ExecutionTemplate>,
     access: Arc<PostgresAccess>,
     schemas: Vec<String>,
+    verify_keys: bool,
     limits: Arc<ExecutionLimits>,
     isolation: &str,
     values: Option<Vec<PyValue>>,
@@ -431,6 +434,7 @@ pub fn prepare_postgres_adbc_attempt(
             schemas,
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys,
         });
         let request = prepare_compiled_execution(
             &binding,

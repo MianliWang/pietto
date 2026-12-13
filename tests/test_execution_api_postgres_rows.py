@@ -659,7 +659,7 @@ def test_postgres_access_and_premise_refuse_field_assignment():
     )
     premise = execution.PostgresDeploymentPremise(schemas=("public",))
     names = ("host", "port", "database", "user", "password", "sslmode", "ca_file")
-    for value, fields in ((access, names), (premise, ("schemas",))):
+    for value, fields in ((access, names), (premise, ("schemas", "verify_keys"))):
         for name in fields:
             before = getattr(value, name)
             with pytest.raises(AttributeError):
@@ -667,3 +667,36 @@ def test_postgres_access_and_premise_refuse_field_assignment():
             with pytest.raises(AttributeError):
                 delattr(value, name)
             assert getattr(value, name) == before
+
+
+def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(query):
+    """Phase87: `verify_keys` is keyword-only and False by default, repr()
+    names it only when it is not False, and a value that is not exactly a bool
+    is refused with the premise's own word at the premise's place among the
+    values, before the access's; True prepares an attempt as before."""
+    schemas = ("fixture", "pg_catalog")
+    off = execution.PostgresDeploymentPremise(schemas=schemas)
+    assert off.verify_keys is False
+    assert repr(off) == "PostgresDeploymentPremise(schemas=('fixture', 'pg_catalog'))"
+    on = execution.PostgresDeploymentPremise(schemas, verify_keys=True)
+    assert repr(on) == (
+        "PostgresDeploymentPremise(schemas=('fixture', 'pg_catalog'), verify_keys=True)"
+    )
+    with pytest.raises(TypeError):
+        execution.PostgresDeploymentPremise(schemas, True)  # type: ignore[misc]
+    socket_host = access(host="/var/run/postgresql")
+    for value in (1, 0, None, "true"):
+        premise = execution.PostgresDeploymentPremise(schemas, verify_keys=value)
+        with pytest.raises(execution.RequestRejected) as refused:
+            execution.execute(
+                query, route="postgres_rows", access=socket_host, premise=premise
+            )
+        assert (refused.value.code, refused.value.detail) == (
+            "PIE-R1002",
+            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+        ), value
+    handle = execution.execute(
+        query, route="postgres_rows", access=access(), premise=on
+    )
+    assert handle.outcome.end == "NOT_STARTED"
+    handle.close()

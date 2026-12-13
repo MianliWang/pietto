@@ -258,9 +258,7 @@ impl Value {
                 Instance::ExecutionLimits(l) => l.__repr__()?,
                 #[cfg(unix)]
                 Instance::WorkspaceRef(w) => w.__repr__(),
-                Instance::PostgresDeploymentPremise(p) => {
-                    format!("PostgresDeploymentPremise(schemas={})", p.schemas.repr()?)
-                }
+                Instance::PostgresDeploymentPremise(p) => p.__repr__()?,
                 Instance::MySQLDeploymentPremise(p) => {
                     format!("MySQLDeploymentPremise(schemas={})", p.schemas.repr()?)
                 }

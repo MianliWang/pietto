@@ -69,6 +69,7 @@ fn test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry() {
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         route: "postgres_adbc".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     });
     let request = prepare_execution(
         &artifact,

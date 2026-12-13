@@ -203,6 +203,94 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
     assert not (tmp_path / "sink").exists()
 
 
+def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(tmp_path):
+    """Phase87: save, save_recoverable, recover and relay_live take no premise
+    with verify_keys=True: PIE-R1002 PREMISE_VERIFY_KEYS, unchained, at the
+    premise's place among their argument checks (after the access, before the
+    limits), before any workspace or sink effect; a verify_keys that is not a
+    bool gets the premise's own word, as on execute()."""
+    project = api.write_example(tmp_path / "project")
+    query = execution.compile_query(
+        project,
+        module="main.pietto",
+        kind="table",
+        name="active_items",
+        dialect="postgres",
+        emission_contract="contract.json",
+    )
+    bundle = execution.export_bundle(query)
+    if not workspace_probe.qualified(tmp_path):
+        pytest.skip("qualified local storage is unavailable")
+    workspace = execution.create_workspace(
+        tmp_path / "workspace", budget_bytes=64 * 1024 * 1024
+    )
+
+    def state():
+        paths = (tmp_path / "workspace").rglob("*")
+        return {p: p.read_bytes() if p.is_file() else None for p in paths}
+
+    stored = state()
+    sink = {
+        "sink_root": tmp_path / "sink",
+        "expected_sink_identity": "sink-" + "0" * 32,
+        "sink_namespace": "n",
+        "sink_epoch": 1,
+        "sink_retention": "r",
+        "sink_budget_bytes": 1,
+    }
+
+    def refused(verify_keys, **changes):
+        request = {
+            "operation": execution.new_operation(),
+            "route": "postgres_rows",
+            "access": execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD),
+            "premise": execution.PostgresDeploymentPremise(
+                ("fixture", "pg_catalog"), verify_keys=verify_keys
+            ),
+        }
+        recoverable = {
+            **request,
+            "source_requirements": (),
+            "limits": execution.ExecutionLimits(),
+        }
+        request.update(changes)
+        recoverable.update(changes)
+        details = []
+        for route in (
+            lambda: execution.save(workspace, query, **request),
+            lambda: execution.save_recoverable(workspace, query, **recoverable),
+            lambda: execution.recover(
+                workspace,
+                job="job-" + "5" * 32,
+                generation="gen-" + "6" * 32,
+                checkpoint=None,
+                query=query,
+                expected_pin=bundle.pin,
+                accepted_producer=bundle.producer,
+                accepted_compatibility=bundle.compatibility,
+                purpose="audit",
+                seconds=1,
+                **recoverable,
+            ),
+            lambda: execution.relay_live(workspace, query, **request, **sink),
+        ):
+            with pytest.raises(execution.RequestRejected) as refusal:
+                route()
+            assert refusal.value.__cause__ is None
+            assert refusal.value.__context__ is None
+            details.append((refusal.value.code, refusal.value.detail))
+        return set(details)
+
+    assert refused(True) == {("PIE-R1002", "PREMISE_VERIFY_KEYS")}
+    assert refused(True, limits={"seconds": 1}) == {
+        ("PIE-R1002", "PREMISE_VERIFY_KEYS")
+    }
+    assert refused(True, access=None) == {("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")}
+    assert refused(1) == {("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE")}
+    assert state() == stored
+    assert not (tmp_path / "sink").exists()
+
+
 def test_public_surface_is_exactly_these_names():
     """The supported exports; no private owner, coordinator, runtime or
     collect entry is part of them."""

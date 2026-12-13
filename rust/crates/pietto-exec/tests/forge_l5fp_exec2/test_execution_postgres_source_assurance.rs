@@ -431,6 +431,7 @@ fn zero_source_request(schemas: &[&str]) -> Arc<ExecutionRequest> {
             schemas: strings(schemas),
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys: false,
         }))
     ))
 }

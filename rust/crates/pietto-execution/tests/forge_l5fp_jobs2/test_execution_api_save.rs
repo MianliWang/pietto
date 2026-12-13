@@ -361,6 +361,7 @@ fn postgres_request(schemas: &[&str]) -> (Value, Value, Value) {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(std::sync::Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(schemas.iter().map(|name| s(name)).collect()),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     (s("postgres_rows"), access(None), premise)
@@ -628,6 +629,7 @@ fn test_public_save_runs_the_real_runtime_capture_path() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("public"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let operation = op();
@@ -915,6 +917,7 @@ fn test_adbc_save_cleanup_is_retained_until_explicit_retry() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("public"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let reply = save(

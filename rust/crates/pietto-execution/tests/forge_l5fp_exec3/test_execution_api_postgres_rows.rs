@@ -848,6 +848,7 @@ fn premise() -> pietto_execution::py::Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )))
 }
@@ -965,6 +966,7 @@ fn test_execute_binds_parameters_by_name_without_any_io() {
                 Arc::new(access.private()),
                 "postgres_rows",
                 vec!["fixture".to_owned(), "pg_catalog".to_owned()],
+                false,
                 Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
                 "stable",
                 None,
@@ -1180,6 +1182,7 @@ fn test_window_parameters_compile_and_bind_their_count_interval() {
             Arc::new(access.private()),
             "postgres_rows",
             vec!["fixture".to_owned(), "pg_catalog".to_owned()],
+            false,
             Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
             "stable",
             None,
@@ -1280,6 +1283,7 @@ fn terminal_owner() -> Real {
         Arc::new(access.private()),
         "postgres_rows",
         vec!["fixture".to_owned(), "pg_catalog".to_owned()],
+        false,
         Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
         "stable",
         None,
@@ -1419,7 +1423,10 @@ fn test_execute_refuses_each_invalid_input_before_any_io() {
     );
     let schemas = |names: Value| {
         Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
-            PostgresDeploymentPremise { schemas: names },
+            PostgresDeploymentPremise {
+                schemas: names,
+                verify_keys: pietto_execution::py::Value::Bool(false),
+            },
         )))
     };
     let tuple = |names: &[&str]| Value::Tuple(names.iter().map(|n| s(n)).collect());

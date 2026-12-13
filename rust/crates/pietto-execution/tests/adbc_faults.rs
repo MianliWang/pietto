@@ -184,6 +184,7 @@ fn adbc_faults_match_the_oracle() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![text("fixture"), text("pg_catalog")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let oracle = std::fs::read_to_string(path).expect("the oracle's lines");

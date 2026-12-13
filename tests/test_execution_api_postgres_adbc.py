@@ -85,6 +85,22 @@ def test_adbc_requires_the_existing_postgres_public_access_and_premise(query):
     )
 
 
+def test_adbc_refuses_a_verify_keys_that_is_not_a_bool(query):
+    """Phase87: as on postgres_rows, with the ADBC premise's own word."""
+    for value in (1, None):
+        premise = execution.PostgresDeploymentPremise(
+            ("fixture", "pg_catalog"), verify_keys=value
+        )
+        with pytest.raises(execution.RequestRejected) as refused:
+            execution.execute(
+                query, route="postgres_adbc", access=ACCESS, premise=premise
+            )
+        assert (refused.value.code, refused.value.detail) == (
+            "PIE-R1002",
+            "POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE",
+        ), value
+
+
 def test_adbc_bridge_does_not_reimport_after_a_legitimate_arrow_consumer(query):
     pyarrow = pytest.importorskip("pyarrow")
 

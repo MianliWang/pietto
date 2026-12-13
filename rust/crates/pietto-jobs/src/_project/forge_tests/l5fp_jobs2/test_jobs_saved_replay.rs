@@ -77,6 +77,7 @@ fn pg_owner(binding: &Arc<ExecutionBinding>, batch_rows: i64, database: &str) ->
         route: "postgres_rows".to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     });
     let limits = ex::ExecutionLimits {
         batch_rows,

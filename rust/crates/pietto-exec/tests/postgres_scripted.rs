@@ -37,7 +37,7 @@ use pietto_exec::_project::project_execution_postgres_adbc_native::{
 };
 use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
 use pietto_exec::_project::project_execution_template::{
-    bind_values, named_values, prepare_live_template,
+    ExecutionTemplate, bind_values, named_values, prepare_live_template,
 };
 use pietto_exec::_project::project_guard_context::{GuardContextFace, GuardOwner};
 use pietto_exec::_project::project_guard_preparation::prepare_guarded_output;
@@ -48,7 +48,10 @@ use pietto_exec::_project::project_guard_rendering::render_guard;
 use pietto_exec::_project::project_guard_runtime::{
     GuardRequest, GuardRun, ObservedGuardRequest, prepare_guarded_execution,
 };
-use pietto_exec::_project::project_postgres_source_assurance::{SourceQualification, sql_of};
+use pietto_exec::_project::project_postgres_source_assurance::{SQL, SourceQualification, sql_of};
+use pietto_exec::_project::project_public_execution::{
+    prepare_attempt, prepare_postgres_adbc_attempt,
+};
 use pietto_exec::_project::project_refinement::{
     RefinedQuery, TieRefinement, prepare_compiled_refinement, prepare_refinement,
 };
@@ -158,6 +161,7 @@ fn premise(a: &Arc<PostgresAccess>, artifact: &Artifact) -> Arc<PostgresADBCDepl
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         route: "postgres_adbc".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     })
 }
 
@@ -1878,4 +1882,220 @@ fn access_and_premise_mutation_after_acceptance_never_reach_the_server() {
             (Some("reader"), Some("db"), true)
         );
     }
+}
+
+// ---- Phase87 S1: `verify_keys`, the owners' statement order ----
+
+/// The key scan of [`keyed_template`]'s source: [`RELATION`]'s `unique(id)`.
+const KEY_SCAN: &str = "SELECT 1 FROM \"public\".\"phase66 parent only\" WHERE (\"id\" IS NOT NULL) GROUP BY \"id\" HAVING (count(*) > 1) LIMIT 1";
+const STATEMENT_TIMEOUT: &str = "SELECT pg_catalog.set_config('statement_timeout',$1,true)";
+
+/// Each catalog read's column types, which the `postgres_rows` owner checks on its replies
+/// (`project_postgres_source_assurance_verification::verify_native_reply`).
+const CATALOG_TYPES: &[(&str, &[u32])] = &[
+    ("resolve", &[INT8]),
+    (
+        "relation",
+        &[
+            INT8, TEXT, TEXT, TEXT, TEXT, INT8, BOOL, BOOL, TEXT, INT8, TEXT, INT8, BOOL,
+        ],
+    ),
+    ("attributes", &[INT4, TEXT, INT8, INT8, TEXT, TEXT]),
+    ("children", &[INT8, INT4, BOOL]),
+    ("rewrite", &[INT8, TEXT, TEXT, BOOL, TEXT, TEXT]),
+    (
+        "function",
+        &[
+            INT8, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INT8, TEXT, BOOL, TEXT, BOOL, TEXT, INT8,
+            BOOL,
+        ],
+    ),
+    (
+        "type",
+        &[
+            INT8, TEXT, TEXT, TEXT, INT8, INT8, INT8, INT8, INT8, INT8, BOOL,
+        ],
+    ),
+    ("collation", &[INT8, TEXT, TEXT, TEXT, BOOL, INT4, BOOL]),
+    ("role", &[INT8, TEXT, BOOL, BOOL, BOOL]),
+    ("members", &[INT8, INT8, INT8, BOOL, BOOL, BOOL]),
+];
+
+/// [`bag`]'s project with `unique(id)` declared and `result` counting its self-join's rows per
+/// `id`: a joined aggregation, so `verify_keys` checks the key.
+fn keyed_template() -> Arc<ExecutionTemplate> {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("postgres_scripted_keys");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let from = corpus("G_scan_row_domains/view_rows");
+        for file in ["contract.json", "pietto.toml"] {
+            std::fs::copy(from.join(file), dir.join(file)).expect("copy");
+        }
+        let main = "shape One:\n    id: Int\n    one_id = unique(id)\nsource rows: One = postgres.table(\"row.domain.locator.not.sql\")\nquery result:\n    from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = count()\n";
+        std::fs::write(dir.join("main.pietto"), main).expect("main");
+        dir
+    });
+    setup();
+    prepare_live_template(&artifact_in(dir), None, None, &supported()).expect("a template")
+}
+
+/// Open an owner, read every batch and close it: the rows read, or the raise.
+macro_rules! read_all {
+    ($owner:expr) => {{
+        let mut owner = $owner.expect("an owner");
+        let mut rows = 0;
+        let result = owner.open().and_then(|()| {
+            while let Some(batch) = owner.__next__()? {
+                rows += batch._batch.as_ref().map_or(0, |b| b.num_rows());
+            }
+            Ok(rows)
+        });
+        owner.close();
+        result.map_err(|e| raised(&e))
+    }};
+}
+
+/// One attempt of [`keyed_template`] on `route` with the switch `on`, as `execute()` prepares it,
+/// against a healthy session whose key scan finds two equal rows when `duplicate`: the rows read
+/// or the raise, and every statement the server saw.
+fn keyed_attempt(
+    route: &str,
+    on: bool,
+    duplicate: bool,
+) -> (Result<usize, (String, String)>, Vec<String>) {
+    let template = keyed_template();
+    let artifact = template.artifact.clone();
+    let adbc = route == "postgres_adbc";
+    let server = Server::start(
+        move |port| {
+            let mut w = if adbc {
+                world(&artifact, port)
+            } else {
+                let mut w = rows_world(&artifact, port);
+                for (sql, _, rows) in &mut w.answers {
+                    let kind =
+                        (CATALOG_TYPES.iter()).find(|(k, _)| sql_of(k) == Some(sql.as_str()));
+                    if let Some((_, types)) = kind {
+                        rows.cols = (types.iter().enumerate())
+                            .map(|(i, t)| (format!("c{i}"), *t))
+                            .collect();
+                    }
+                }
+                w
+            };
+            let sql = String::from_utf8(artifact.fields().rendered().sql.clone()).expect("UTF-8");
+            let found = if duplicate {
+                vec![vec![big(1)]]
+            } else {
+                Vec::new()
+            };
+            let counts = vec![vec![big(1), big(1)], vec![big(2), big(1)]];
+            w.answers.splice(
+                0..0,
+                [
+                    (KEY_SCAN.to_owned(), None, rows(1, found)),
+                    (sql, None, Rows::new(&[("i", INT8), ("n", INT8)], counts)),
+                ],
+            );
+            w
+        },
+        |_: &mut Session, _: &str, _: &[Option<String>]| None,
+    );
+    let a = access(server.port);
+    let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+    let supported = supported();
+    let got = if adbc {
+        read_all!(prepare_postgres_adbc_attempt(
+            &template,
+            a,
+            schemas,
+            on,
+            limits(),
+            "stable",
+            None,
+            None,
+            &supported
+        ))
+    } else {
+        read_all!(prepare_attempt(
+            &template,
+            a,
+            route,
+            schemas,
+            on,
+            limits(),
+            "stable",
+            None,
+            None,
+            &supported
+        ))
+    };
+    (got, server.sql())
+}
+
+/// Off, an attempt sends no scan, even over a duplicate. On, it sends `scan` (the key scan and
+/// what precedes it) as the last step of opening, after every qualifying read and before the
+/// statement, and otherwise the statements it sends off. A row back fails the attempt as it opens
+/// with `POSTGRES_SOURCE_UNIQUE`: after the scan the server sees no statement, only the owner's
+/// context read and its rollback.
+fn keyed_statement_order(route: &str, scan: &[&str]) {
+    let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let (off, off_sql) = keyed_attempt(route, false, true);
+    assert_eq!(off, Ok(2), "{off_sql:#?}");
+    assert!(!off_sql.iter().any(|s| s == KEY_SCAN), "{off_sql:#?}");
+
+    let (on, on_sql) = keyed_attempt(route, true, false);
+    assert_eq!(on, Ok(2), "{on_sql:#?}");
+    let at = on_sql.iter().position(|s| s == KEY_SCAN).expect("a scan");
+    let first = at + 1 - scan.len();
+    let sent: Vec<&str> = on_sql[first..=at].iter().map(String::as_str).collect();
+    assert_eq!(sent, scan, "{on_sql:#?}");
+    let mut without = on_sql.clone();
+    without.drain(first..=at);
+    assert_eq!(without, off_sql);
+    let catalog = |s: &String| SQL.iter().any(|(_, known)| *known == s.as_str());
+    assert!(on_sql[..first].iter().any(catalog), "{on_sql:#?}");
+    assert!(!on_sql[at..].iter().any(catalog), "{on_sql:#?}");
+    assert!(
+        on_sql.iter().position(|s| *s == statement) > Some(at),
+        "{on_sql:#?}"
+    );
+
+    let (refused, refused_sql) = keyed_attempt(route, true, true);
+    assert_eq!(
+        refused,
+        Err(exec("POSTGRES_SOURCE_UNIQUE")),
+        "{refused_sql:#?}"
+    );
+    assert_eq!(refused_sql[..=at], on_sql[..=at]);
+    let after: Vec<&str> = refused_sql[at + 1..].iter().map(String::as_str).collect();
+    assert!(after.contains(&"ROLLBACK"), "{after:#?}");
+    assert!(
+        (after.iter()).all(|s| [CONTEXT_SQL, "ROLLBACK", "DEALLOCATE ALL"].contains(s)),
+        "{after:#?}"
+    );
+}
+
+/// Phase87 S1 on the `postgres_rows` owner (pietto-drivers' client), whose statement timeout of
+/// the time left bounds each scan as it bounds the statement (the route has no deadline timer).
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn verify_keys_scans_last_as_a_postgres_rows_attempt_opens() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    keyed_statement_order("postgres_rows", &[STATEMENT_TIMEOUT, KEY_SCAN]);
+}
+
+/// Phase87 S1 on the `postgres_adbc` owner, whose deadline timer bounds each scan.
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn verify_keys_scans_last_as_a_postgres_adbc_attempt_opens() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    keyed_statement_order("postgres_adbc", &[KEY_SCAN]);
 }

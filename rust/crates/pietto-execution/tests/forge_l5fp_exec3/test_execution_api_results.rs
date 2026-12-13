@@ -202,6 +202,7 @@ fn test_the_schema_path_reuses_the_stored_output_and_arrow_owners() {
         }),
         "postgres_rows",
         vec!["fixture".to_owned(), "pg_catalog".to_owned()],
+        false,
         Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
         "stable",
         None,
