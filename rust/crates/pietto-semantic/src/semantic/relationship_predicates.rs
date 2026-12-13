@@ -18,7 +18,8 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredJoinKind, CallExpr, ComparisonExpr, DottedNameExpr, Expr, Id, NameExpr,
-    NameOrDotted, NodeId, NodeKind, Script, ShapeDef, Span, TypeDef, TypeExpr,
+    NameOrDotted, NodeId, NodeKind, RelationshipTemplate, Script, ShapeDef, Span, TypeDef,
+    TypeExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 use pyvalue::PyStr;
@@ -52,7 +53,8 @@ pub type RowResolver<'a> = &'a dyn Fn(&Ast, Id<NameExpr>) -> Vec<RowCandidate>;
 /// against its resolved shapes, without query rows.
 pub fn check_relationship_templates(
     ast: &Ast,
-    script: Id<Script>,
+    templates: &[Id<RelationshipTemplate>],
+    compositions: &crate::semantic::relationship_composition::Compositions,
     shape_candidates: &IndexMap<String, Vec<NodeId>>,
     type_resolutions: &IndexMap<Id<TypeExpr>, Arc<ResolvedType>>,
     type_expansions: &IndexMap<Id<TypeExpr>, Arc<ResolvedType>>,
@@ -60,7 +62,6 @@ pub fn check_relationship_templates(
 ) -> (Vec<Arc<RelationshipTemplateInfo>>, Vec<Arc<Diagnostic>>) {
     let mut checked = Vec::new();
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
-    let templates = &ast.get(script).relationship_templates;
     let mut buckets: HashMap<&str, usize> = HashMap::new();
     for &declaration in templates {
         *buckets
@@ -131,6 +132,15 @@ pub fn check_relationship_templates(
         if diagnostics.len() != start {
             continue;
         }
+        let declaration = match compositions.get(&declaration) {
+            None => declaration,
+            Some(Ok(expanded)) => *expanded,
+            Some(Err(error)) => {
+                diagnostics.push(error.clone());
+                continue;
+            }
+        };
+        let node = ast.get(declaration);
         let mut value_types: IndexMap<Expr, Arc<ValueType>> = IndexMap::new();
         if contains_semantic_aggregate(ast, node.body) {
             diagnostics.push(_diagnostic(
@@ -404,6 +414,10 @@ fn failure(
     expression.raw()
 }
 
+pub fn unchecked_relationship(name: &str) -> String {
+    format!("Relationship predicate {name} has no unambiguous checked declaration")
+}
+
 /// py: `semantic/relationship_predicates.py:295` — bind every predicate
 /// call; preserve the whole expression's value syntax.
 ///
@@ -532,11 +546,7 @@ pub fn bind_relationship_expression(
         }
         if candidates.len() != 1 {
             let start = diagnostics.len();
-            diagnostics.push(_diagnostic(
-                ast,
-                rebuilt,
-                format!("Relationship predicate {name} has no unambiguous checked declaration"),
-            ));
+            diagnostics.push(_diagnostic(ast, rebuilt, unchecked_relationship(&name)));
             return failure(&mut failures, &diagnostics, original_call, call, start);
         }
         let template = candidates[0].clone();
@@ -649,25 +659,7 @@ pub fn bind_relationship_expression(
                 occurrence: occurrences.get(),
                 ..call_span.clone()
             };
-            copy_imported(scope, ast, before, span.clone(), foreign_template);
-            let alias = ast.cast::<DottedNameExpr>(after).and_then(|read| {
-                let parts = &ast.get(read).parts;
-                aliases.get(&parts[0]).map(|alias| {
-                    std::iter::once(alias.clone())
-                        .chain(parts[1..].iter().cloned())
-                        .collect::<Vec<_>>()
-                })
-            });
-            let result = match alias {
-                Some(parts) => ast
-                    .push_checked(DottedNameExpr { span, parts })
-                    .unwrap_or_else(|error| panic!("replace() raised: {error}"))
-                    .raw(),
-                None => ast
-                    .replace_span(after, span)
-                    .unwrap_or_else(|error| panic!("replace() raised: {error}")),
-            };
-            _scalar_contracts(ast, before, result)
+            copy_body(ast, scope, before, after, span, &aliases, foreign_template)
         };
         let mut inner_observer = observe;
         let expanded = _rebuild(
@@ -713,6 +705,37 @@ pub fn bind_relationship_expression(
     );
     let rewritten = Expr::of(ast, rewritten).expect("an Expression rebuilds to one");
     (rewritten, uses, diagnostics, failures)
+}
+
+/// Both role-to-role and role-to-query copies retain scalar obligations.
+pub(super) fn copy_body(
+    ast: &mut Ast,
+    scope: &ShadowScope,
+    before: NodeId,
+    after: NodeId,
+    span: Span,
+    aliases: &HashMap<String, String>,
+    foreign_template: bool,
+) -> NodeId {
+    copy_imported(scope, ast, before, span.clone(), foreign_template);
+    let alias = ast.cast::<DottedNameExpr>(after).and_then(|read| {
+        let parts = &ast.get(read).parts;
+        aliases.get(&parts[0]).map(|alias| {
+            std::iter::once(alias.clone())
+                .chain(parts[1..].iter().cloned())
+                .collect::<Vec<_>>()
+        })
+    });
+    let result = match alias {
+        Some(parts) => ast
+            .push_checked(DottedNameExpr { span, parts })
+            .unwrap_or_else(|error| panic!("replace() raised: {error}"))
+            .raw(),
+        None => ast
+            .replace_span(after, span)
+            .unwrap_or_else(|error| panic!("replace() raised: {error}")),
+    };
+    _scalar_contracts(ast, before, result)
 }
 
 /// py: `semantic/relationship_predicates.py:524` — AST replacement must
@@ -773,6 +796,25 @@ pub fn deferred_row_calls(ast: &Ast, script: Id<Script>) -> BTreeSet<NodeId> {
         .map(|&template| ast.get(template).name.as_str())
         .collect();
     let mut deferred = BTreeSet::new();
+    for &template in &script.relationship_templates {
+        let node = ast.get(template);
+        let parameters: HashSet<_> = node
+            .parameters
+            .iter()
+            .map(|&id| &ast.get(id).name)
+            .collect();
+        for site in _tree_nodes(ast, node.body.raw()) {
+            if let Some(call) = ast.cast::<CallExpr>(site)
+                && let NameOrDotted::NameExpr(callee) = ast.get(call).callee
+                && names.contains(ast.get(callee).name.as_str())
+                && ast.get(call).arguments.iter().any(|arg| {
+                    matches!(arg, Expr::NameExpr(id) if parameters.contains(&ast.get(*id).name))
+                })
+            {
+                deferred.insert(site);
+            }
+        }
+    }
     for &definition in &script.definitions {
         let Some(definition) = TableDefOrQueryDef::of(definition) else {
             continue;

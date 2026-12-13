@@ -247,7 +247,7 @@ fn test_project_predicate_local_owners_require_exact_retained_membership() {
         ["local", "nested", "output"]
     );
     let catalog = Arc::new(ProjectRelationshipPredicateCatalog::new(
-        &ast,
+        &mut ast,
         Arc::clone(&semantic),
     ));
     assert_eq!(owners.len(), foreign_owners.len());

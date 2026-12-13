@@ -41,6 +41,7 @@ pub mod relation_cycles;
 pub mod relation_limits;
 pub mod relation_schemas;
 pub mod relations;
+pub mod relationship_composition;
 pub mod relationship_predicates;
 pub mod row_lookup;
 pub mod satisfying;

@@ -1521,6 +1521,37 @@ Callable collisions retain their existing namespaces and report ambiguity.
 In a project, a relationship one module exports is called in another that
 imports it (see [Modules and relationships](#modules-and-relationships)).
 
+A relationship can call another relationship with its own row parameters.
+For example, `same_customer(a, b)` can be part of a second predicate that
+keeps each pair of orders in just one direction.
+
+```pietto
+relationship same_customer(a: Order, b: Order):
+    a.customer_id == b.customer_id
+
+relationship customer_pair(a: Order, b: Order):
+    same_customer(a, b) and a.id < b.id
+```
+
+Calls can forward the same role twice, swap roles, or use a subset. Each
+argument must name a parameter of the calling relationship whose shape
+resolves to the same declaration as the corresponding inner parameter.
+Forward references within a module are allowed. An imported relationship
+keeps the names visible in its declaring module, including its own imports.
+The query binds the outer roles once. Each inner call expands at its
+written position, with the same null-extension and key-proof rules as the
+expanded condition. A scalar `def` with the same name still accepts scalar
+arguments such as `a.id`.
+
+Composition rejects cycles and limits both the call chain and the expanded
+body to 64 levels. Each composed body may have at most 1,000 nodes.
+Across the file or explicit-module project the compiler counts composed
+bodies and their uses after scalar inlining, charging repeated calls
+separately. It allows at most 100,000 nodes and 8 MiB of text, including
+row bindings, string literals, field names and scalar argument contracts, counting the
+longest row name at each site for each field read. Violations report
+PIE-S2604. Existing limits for scalar functions still apply.
+
 There is no public `link` or `relation` binding layer, no inferred FROM, and no
 implicit JOIN merely because a relationship is declared. A relationship is not
 a foreign key, synchronization rule, database write or promise that a match

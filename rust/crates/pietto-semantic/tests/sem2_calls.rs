@@ -1921,7 +1921,8 @@ fn replay(name: &str, doc: &Doc, args: &Value, out: &Value) -> (String, String) 
                     .collect();
             let (checked, diagnostics) = relationship_predicates::check_relationship_templates(
                 ast,
-                script,
+                &ast.get(script).relationship_templates,
+                &Default::default(),
                 &shapes,
                 &types_of(doc, get(args, "resolutions")),
                 &types_of(doc, get(args, "expansions")),

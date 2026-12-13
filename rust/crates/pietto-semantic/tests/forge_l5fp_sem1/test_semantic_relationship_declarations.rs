@@ -765,3 +765,42 @@ fn test_failed_predicate_same_name_and_span_keeps_both_occurrences() {
     assert!(failures[1].call == second && failures[1].expression == second);
     assert_failures_retain(&failures, &diagnostics);
 }
+
+#[test]
+fn test_composed_relationship_preserves_argument_order_and_required_occurrences() {
+    let text = [
+        SHAPE,
+        SOURCE,
+        "relationship ActiveParent(child: Customer, parent: Customer):\n    owns(parent, child) and (owns(child, parent) or owns(parent, parent))\n",
+        "relationship owns(x: Customer, y: Customer): y.parent_id == x.id\n",
+        OWNER,
+    ]
+    .concat();
+    let (ast, _, result) = forge::analyze(&text, PATH);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let query = ast.get(forge::last_query(
+        &ast,
+        result.script.expect("normalized script"),
+    ));
+    let [call] = result.model.relationship_calls.as_slice() else {
+        panic!("one outer call")
+    };
+    assert_eq!(call.arguments[0].occurrence, query.from_clause.raw());
+    assert_eq!(call.arguments[1].occurrence, query.join_clauses[0].raw());
+    let [required] = call.mandatory_equalities.as_slice() else {
+        panic!("only the first equality is mandatory")
+    };
+    let parts = |expression: Expr| match expression {
+        Expr::DottedNameExpr(id) => ast.get(id).parts.clone(),
+        _ => panic!("a field read"),
+    };
+    assert_eq!(parts(ast.get(*required).left), ["customers", "parent_id"]);
+    assert_eq!(parts(ast.get(*required).right), ["parent", "id"]);
+    let or = binary(&ast, binary(&ast, call.expanded).right);
+    assert_ne!(or.left, or.right);
+    let Expr::ComparisonExpr(repeated) = or.right else {
+        panic!("an equality")
+    };
+    assert_eq!(parts(ast.get(repeated).left), ["parent", "parent_id"]);
+    assert_eq!(parts(ast.get(repeated).right), ["parent", "id"]);
+}

@@ -39,9 +39,10 @@ use pietto_semantic::semantic::inline_functions::{_rebuild, _tree_nodes};
 use pietto_semantic::semantic::model::{
     EffectiveNullability, RelationshipCallInfo, RelationshipTemplateInfo, ResolvedType, RowSchema,
 };
+use pietto_semantic::semantic::relationship_composition::{Origins, Scope, compose};
 use pietto_semantic::semantic::relationship_predicates::{
     _scalar_contracts, RelationshipCallFailure, RowCandidate, bind_relationship_expression,
-    check_relationship_templates,
+    check_relationship_templates, unchecked_relationship,
 };
 
 use crate::_project::existence_values::{
@@ -219,13 +220,14 @@ fn is_relation_owner(
 pub struct ProjectRelationshipPredicateCatalog {
     pub semantic_result: Arc<ProjectSemanticResult>,
     pub templates: IndexMap<pyvalue::PyStr, Vec<Arc<RelationshipTemplateInfo>>>,
+    pub origins: Origins,
     /// Each relationship a module imports, by the name it binds: the
     /// declaring module's checked template, which no call re-checks, or None
     /// when that module reports why it has none.
     pub imported: IndexMap<pyvalue::PyStr, IndexMap<String, Option<Arc<RelationshipTemplateInfo>>>>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
     /// (module path, name) of each relationship that a failed import, a
-    /// duplicate or an import cycle alone stops: its calls only follow that
+    /// duplicate, failed composition or an import cycle stops: its calls only follow that
     /// reported error.
     pub followed: BTreeSet<(pyvalue::PyStr, String)>,
     /// Every module's parameter field types, for table and query row
@@ -238,7 +240,7 @@ pub struct ProjectRelationshipPredicateCatalog {
 }
 impl ProjectRelationshipPredicateCatalog {
     /// py: line 93 (`__post_init__`)
-    pub fn new(ast: &Ast, semantic_result: Arc<ProjectSemanticResult>) -> Self {
+    pub fn new(ast: &mut Ast, semantic_result: Arc<ProjectSemanticResult>) -> Self {
         let root = &semantic_result;
         let (Some(catalogs), Some(resolutions)) =
             (&root.module_catalogs, &root.module_type_source_resolutions)
@@ -251,10 +253,13 @@ impl ProjectRelationshipPredicateCatalog {
         let mut followed: BTreeSet<(pyvalue::PyStr, String)> = BTreeSet::new();
         let mut expansions: IndexMap<Id<TypeExpr>, Arc<ResolvedType>> = IndexMap::new();
         let mut field_nullability: IndexMap<Id<TypeExpr>, EffectiveNullability> = IndexMap::new();
+        let mut shapes = IndexMap::new();
+        let mut scripts = HashMap::new();
         for module in &root.modules {
             let Some(parsed) = &module.parsed_input else {
                 continue;
             };
+            scripts.insert(&module.path, parsed.script);
             let script = ast.get(parsed.script);
             if script.relationship_templates.is_empty() {
                 continue;
@@ -327,17 +332,60 @@ impl ProjectRelationshipPredicateCatalog {
                     }
                 }
             }
-            let (templates, errors) = check_relationship_templates(
-                ast,
-                parsed.script,
-                &shape_candidates,
-                &value_types,
-                &value_types,
-                &nullability,
-            );
-            checked.insert(module.path.clone(), templates.clone());
+            shapes.insert(parsed.script, shape_candidates);
             expansions.extend(value_types);
             field_nullability.extend(nullability);
+        }
+        let empty = IndexMap::new();
+        let scopes = root
+            .modules
+            .iter()
+            .filter_map(|module| {
+                let parsed = module.parsed_input.as_ref()?;
+                let imports = parsed
+                    .imported_relationships
+                    .iter()
+                    .filter_map(|(alias, path, name)| {
+                        Some((alias.as_str(), *scripts.get(path)?, name.as_str()))
+                    })
+                    .collect();
+                Some((
+                    parsed.script,
+                    Scope {
+                        shapes: shapes.get(&parsed.script).unwrap_or(&empty),
+                        imports,
+                    },
+                ))
+            })
+            .collect();
+        let mut origins = Origins::default();
+        let compositions = compose(
+            ast,
+            &scopes,
+            &expansions,
+            &expansions,
+            &field_nullability,
+            Some(&mut origins),
+        );
+        for module in &root.modules {
+            let Some(parsed) = &module.parsed_input else {
+                continue;
+            };
+            let Some(shape_candidates) = shapes.get(&parsed.script) else {
+                continue;
+            };
+            let script = ast.get(parsed.script);
+            let environment = &resolutions.find_module_path(&module.path)[0];
+            let (templates, errors) = check_relationship_templates(
+                ast,
+                &script.relationship_templates,
+                &compositions,
+                shape_candidates,
+                &expansions,
+                &expansions,
+                &field_nullability,
+            );
+            checked.insert(module.path.clone(), templates.clone());
             // A parameter shape name that a failed import, a duplicate or an
             // import cycle leaves unresolved has an error of its own.
             let blocked = &environment.blocked_type_names;
@@ -365,10 +413,16 @@ impl ProjectRelationshipPredicateCatalog {
             };
             for &template in &script.relationship_templates {
                 let node = ast.get(template);
+                let normalized = compositions.get(&template);
+                let declaration = normalized
+                    .and_then(|item| item.as_ref().ok())
+                    .copied()
+                    .unwrap_or(template);
                 if names[node.name.as_str()] == 1
-                    && !checked_ids.contains(&template.raw())
-                    && dropped.iter().any(|error| located(error, &node.span))
-                    && !kept.iter().any(|error| located(error, &node.span))
+                    && !checked_ids.contains(&declaration.raw())
+                    && (normalized.is_some()
+                        || (dropped.iter().any(|error| located(error, &node.span))
+                            && !kept.iter().any(|error| located(error, &node.span))))
                 {
                     followed.insert((module.path.clone(), node.name.clone()));
                 }
@@ -402,6 +456,7 @@ impl ProjectRelationshipPredicateCatalog {
         Self {
             semantic_result,
             templates: checked,
+            origins,
             imported,
             diagnostics,
             followed,
@@ -416,10 +471,7 @@ impl ProjectRelationshipPredicateCatalog {
         let location = &diagnostic.location;
         self.followed.iter().any(|(path, name)| {
             location.path.as_ref() == Some(path)
-                && diagnostic.message
-                    == format!(
-                        "Relationship predicate {name} has no unambiguous checked declaration"
-                    )
+                && diagnostic.message == unchecked_relationship(name)
         })
     }
 }
@@ -919,6 +971,7 @@ pub fn _bind_project_predicates(
     let semantic_definition = semantic_owner(definition);
     let mut results: Vec<Arc<ProjectRelationshipPredicateExpression>> = Vec::new();
     let mut ordinal: i64 = 0;
+    let mut replay_templates = HashMap::new();
     for (context, expression, visible) in contexts {
         let any_bindings = any_bindings_for_expression(ast, root, owner, expression);
         let any_scopes = any_argument_scopes(ast, expression, &any_bindings);
@@ -1012,7 +1065,7 @@ pub fn _bind_project_predicates(
                 any_images.push((before, after));
             }
         };
-        let (expanded, calls, diagnostics, failed_calls) = bind_relationship_expression(
+        let (expanded, mut calls, diagnostics, failed_calls) = bind_relationship_expression(
             ast,
             &pietto_semantic::_builtin_shadows::ShadowScope::current(),
             expression,
@@ -1030,6 +1083,18 @@ pub fn _bind_project_predicates(
             Some(&field_types.0),
             Some(&field_types.1),
         );
+        // Each no-JOIN replay owns its template records. Calls within that
+        // replay (including imported aliases) share one record per template,
+        // while the declaration, composed body and shapes stay canonical.
+        if input_schema.is_some() {
+            for call in &mut calls {
+                let call = Arc::make_mut(call);
+                let local = replay_templates
+                    .entry(Arc::as_ptr(&call.template))
+                    .or_insert_with(|| Arc::new((*call.template).clone()));
+                call.template = Arc::clone(local);
+            }
+        }
         ordinal += i64::try_from(calls.len()).expect("under 2**63 calls");
         let mut argument_bindings: Vec<Vec<ProjectPredicateArgumentBinding>> = Vec::new();
         for call in &calls {

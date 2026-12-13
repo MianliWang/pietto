@@ -91,8 +91,10 @@ use crate::semantic::relation_schemas::{
     propagate_relation_schemas, reads_relation_input,
 };
 use crate::semantic::relations::resolve_relation_inputs;
+use crate::semantic::relationship_composition::{Scope, compose};
 use crate::semantic::relationship_predicates::{
     RelationshipCallFailure, check_relationship_templates, parameter_row, row_mismatch,
+    unchecked_relationship,
 };
 use crate::semantic::row_lookup::{bare_field, qualified_field};
 use crate::semantic::satisfying::check_satisfying_clauses;
@@ -661,9 +663,28 @@ pub fn _analyze(
                 .push(definition.raw());
         }
     }
+    let compositions = if single_file && !ast.get(script).relationship_templates.is_empty() {
+        compose(
+            ast,
+            &IndexMap::from([(
+                script,
+                Scope {
+                    shapes: &shape_candidates,
+                    imports: Vec::new(),
+                },
+            )]),
+            &type_resolutions,
+            &type_expansions,
+            &type_nullability,
+            None,
+        )
+    } else {
+        HashMap::new()
+    };
     let (relationship_templates, template_diagnostics) = check_relationship_templates(
         ast,
-        script,
+        &ast.get(script).relationship_templates,
+        &compositions,
         &shape_candidates,
         &type_resolutions,
         &type_expansions,
@@ -693,7 +714,23 @@ pub fn _analyze(
         Some(trace) => collect_any_values(ast, script, trace),
         None => any_uses.to_vec(),
     };
-    diagnostics.extend(call_diagnostics);
+    // Keep the failed occurrences for downstream binding, but report a failed
+    // composition once at its declaration, even when it has many callers.
+    let checked: HashSet<_> = relationship_templates
+        .iter()
+        .map(|t| t.declaration)
+        .collect();
+    let blocked: HashSet<_> = compositions
+        .iter()
+        .filter(|(_, result)| !result.as_ref().is_ok_and(|id| checked.contains(id)))
+        .map(|(&template, _)| unchecked_relationship(&ast.get(template).name))
+        .collect();
+    diagnostics.extend(call_diagnostics.into_iter().filter(|diagnostic| {
+        !diagnostic
+            .message
+            .as_str()
+            .is_some_and(|message| blocked.contains(message))
+    }));
     // Predicate instantiation copies located cast targets; bind those exact nodes.
     let mut known_targets: HashSet<Id<TypeExpr>> = type_resolutions.keys().copied().collect();
     for target in _iter_cast_target_type_expressions(ast, script) {

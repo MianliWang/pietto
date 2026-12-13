@@ -443,3 +443,36 @@ def compiled_series(directory):
         dialect="postgres",
         emission_contract="contract.json",
     )
+
+
+def test_composed_relationship_keeps_sources_and_round_trips_its_bundle(tmp_path):
+    body = """relationship same(x: Item, y: Item): x.id == y.id
+relationship pair(a: Item, b: Item): same(b, a) and a.id > 1
+table active_items:
+    from items
+    let other = items
+    inner join other on pair(items, other)
+    select id = items.id, label = other.label
+"""
+    flat, _ = project_with(
+        tmp_path / "flat", body.replace("same(b, a)", "b.id == a.id")
+    )
+    nested, text = project_with(tmp_path / "nested", body)
+    expected = json.loads(compiled(flat).emission)
+    query = compiled(nested)
+    actual = json.loads(query.emission)
+    assert actual["sql"] == expected["sql"]
+    # Both the inner field read and the call that bound it are authored
+    # locations, even when the caller reverses the roles.
+    lines = text.splitlines()
+    sources = {
+        lines[location["line"] - 1][location["column"] - 1 : location["end_column"] - 1]
+        for part in actual["ranges"]
+        for origin in part["origins"]
+        for source in origin["sources"]
+        if source["kind"] == "relationship_predicate_body"
+        for location in [source["location"]]
+    }
+    assert {"x.id", "y.id", "same(b, a)"} <= sources
+    bundle = execution.export_bundle(query)
+    assert execution.export_bundle(load(bundle)) == bundle

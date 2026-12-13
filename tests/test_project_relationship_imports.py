@@ -904,3 +904,47 @@ def test_each_failed_cross_package_relationship_import_is_reported_at_its_item(
         (code, "b.pietto", line, column, message)
         for code, line, column, message in expected
     ]
+
+
+def test_composed_relationship_keeps_its_defining_scope(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert (
+        _check(
+            tmp_path,
+            capsys,
+            {
+                "a.pietto": MODELS,
+                "m.pietto": 'from "a.pietto" import relationship OrderCustomer as Buys\n'
+                "export relationship Buys\n",
+                "n.pietto": 'from "m.pietto" import relationship Buys\n'
+                "export relationship Buys\n",
+                "wrapper.pietto": 'from "a.pietto" import shape Order as O, shape Customer as C\n'
+                'from "n.pietto" import relationship Buys as buyer_of\n'
+                "export relationship Active\n"
+                'relationship Active(x: O, y: C): buyer_of(x, y) and y.status == "active"\n',
+                "b.pietto": SOURCES_IMPORT
+                + 'from "wrapper.pietto" import relationship Active\n'
+                + "shape Other:\n    id: Int\nrelationship buyer_of(x: Other): x.id == 0\n"
+                + _query("Active"),
+            },
+        )
+        == []
+    )
+
+
+def test_composed_package_relationship_compares_shape_identity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    imports = (
+        f'from "{MODEL_TARGET}" import relationship OrderCustomer, shape Customer\n'
+    )
+    wrapper = "relationship Match(x: Order, y: Customer): OrderCustomer(x, y)\n"
+    found = _check_packages(
+        tmp_path,
+        capsys,
+        _model({"a.pietto": MODELS}),
+        _root({"b.pietto": imports + SHAPES.split("shape Customer")[0] + wrapper}),
+    )
+    assert found[0][:3] == ("PIE-S2604", "b.pietto", 5)
+    assert "different shape identity" in found[0][-1]

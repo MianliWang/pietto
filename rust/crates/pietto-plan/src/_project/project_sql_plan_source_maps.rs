@@ -1283,7 +1283,13 @@ pub fn _predicate_source_routes(
         .iter()
         .map(|definition| definition.entry.owner().py_id())
         .collect();
-    for value in _predicate_expressions(&plan.scope.analysis_bundle.root())? {
+    use pietto_project_core::py::ProjectJoinConditionSetOrProjectJoinConditionCompletion as J;
+    let root = plan.scope.analysis_bundle.root();
+    let origins = match &root.completed.roots.join_conditions {
+        J::ProjectJoinConditionSet(set) => &set.predicates.origins,
+        J::ProjectJoinConditionCompletion(completion) => &completion.historical.predicates.origins,
+    };
+    for value in _predicate_expressions(&root)? {
         if !owners.contains(&value.owner.py_id()) {
             continue;
         }
@@ -1335,7 +1341,12 @@ pub fn _predicate_source_routes(
                             e,
                             evidence.clone(),
                         ));
-                        local.push(Route::new(K::PredicateBody, o, e, evidence));
+                        // Trace through each composed body to the retained AST.
+                        // The renamed role below still identifies the outer argument.
+                        let sources = origins.authored(o).unwrap_or(std::slice::from_ref(&o));
+                        for &source in sources {
+                            local.push(Route::new(K::PredicateBody, source, e, evidence.clone()));
+                        }
                         if let Some(dotted) = ast.cast::<pietto_ast::ast_nodes::DottedNameExpr>(o) {
                             let first = ast.get(dotted).parts.first().ok_or_else(|| {
                                 Raised::new("IndexError", "tuple index out of range")

@@ -918,3 +918,146 @@ def test_a_left_joined_query_row_keeps_its_nullability_and_identity() -> None:
     assert result.diagnostics == ()
     # A LEFT JOIN's row may be None, whatever the parameter shape says.
     assert dict(_project_nullability(CANONICAL, "result"))["region_id"] == "nullable"
+
+
+def test_relationship_composition_binds_each_occurrence_in_the_callers_order() -> None:
+    source = """shape Order:
+    id: Int
+    customer_id: Int
+    order_key = unique(id)
+source orders: Order = postgres.table("shop.orders")
+relationship pair(a: Order, b: Order): same(a, b) and earlier(b, a)
+relationship earlier(x: Order, y: Order): x.id < y.id
+relationship same(x: Order, y: Order): x.customer_id == y.customer_id
+query pairs:
+    from orders
+    let other = orders
+    inner join other on pair(orders, other)
+    select id = orders.id, other_id = other.id, self_pair = pair(other, other)
+"""
+    flat = source.replace(
+        "same(a, b) and earlier(b, a)", "a.customer_id == b.customer_id and b.id < a.id"
+    )
+    assert emitted_sql(source) == emitted_sql(flat)
+    assert _project_nullability(source, "pairs") == _project_nullability(flat, "pairs")
+
+
+def test_relationship_composition_keeps_scalar_and_row_calls_distinct() -> None:
+    source = """shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+def test(x: Int) -> Bool | None: return x > 0
+relationship test(x: Row): x.id < 10
+relationship valid(a: Row): test(a) and test(a.id)
+query q:
+    from rows
+    select accepted = valid(rows)
+"""
+    assert emitted_sql(source) == emitted_sql(source.replace("test(a)", "a.id < 10"))
+
+
+@pytest.mark.parametrize(
+    ("expression", "error"),
+    (
+        ("related(a)", "expected 2"),
+        ("related(a, a)", "different shape identity"),
+        ("related(a, b.id)", "row parameter"),
+        ("related(a, owners)", "row parameter"),
+        ("outer(a, b)", "cycle"),
+    ),
+)
+def test_relationship_composition_checks_unused_declarations(
+    expression: str, error: str
+) -> None:
+    source = _MODERN_PREDICATE_INPUTS + (
+        "relationship related(x: Item, y: Owner): ActiveOwner(x, y)\n"
+        f"relationship outer(a: Item, b: Owner): {expression}\n"
+    )
+    found = diagnostics(source)
+    assert found[0].code == "PIE-S2604"
+    assert error in found[0].message
+    assert found[0].location.line == len(source.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("count", "body", "limit"),
+    (
+        (65, "p{i}(a)", "64"),
+        (10, "p{i}(a) and p{i}(a)", "1000"),
+        (34, "not not p{i}(a)", "64"),
+    ),
+)
+def test_relationship_composition_is_bounded_before_copying(
+    count: int, body: str, limit: str
+) -> None:
+    source = "shape Row:\n    id: Int\nrelationship p0(a: Row): a.id > 0\n" + "".join(
+        f"relationship p{i + 1}(a: Row): {body.format(i=i)}\n" for i in range(count - 1)
+    )
+    found = diagnostics(source)
+    assert found[0].code == "PIE-S2604"
+    assert limit in found[0].message
+
+
+def test_composition_refuses_a_row_forwarded_through_a_scalar_def() -> None:
+    source = """shape Row:
+    id: Int
+def ident(x: Int) -> Int: return x
+relationship positive(a: Row): a.id > 0
+relationship invalid(a: Row): positive(ident(a))
+"""
+    (error,) = diagnostics(source)
+    assert error.code == "PIE-S2604"
+    assert "row parameter" in error.message
+
+
+@pytest.mark.parametrize(("count", "limit"), ((200, "100000"), (1, "8 MiB")))
+def test_composition_charges_repeated_calls_and_their_row_names(
+    count: int, limit: str
+) -> None:
+    # p7 has 511 nodes and 128 field reads. A single long alias can exhaust
+    # the text budget without approaching the cumulative node limit.
+    name = "rows" if count > 1 else "r" * 65537
+    source = (
+        "shape Row:\n    id: Int\n"
+        + f'source {name}: Row = postgres.table("rows")\n'
+        + "relationship p0(a: Row): a.id > 0\n"
+        + "".join(
+            f"relationship p{i + 1}(a: Row): p{i}(a) and p{i}(a)\n" for i in range(7)
+        )
+        + f"query q:\n    from {name}\n    select:\n"
+        + "".join(f"        value{i} = p7({name})\n" for i in range(count))
+    )
+    (error,) = diagnostics(source)
+    assert error.code == "PIE-S2604"
+    assert limit in error.message
+
+
+def test_composition_reports_inner_field_errors_once_in_the_declaring_scope() -> None:
+    source = """shape Row:
+    id: Int
+source rows: Row = postgres.table("rows")
+relationship pos(x: Row): x.missing < 10
+relationship valid(a: Row): pos(a) and pos(a)
+query q:
+    from rows
+    select accepted = valid(rows)
+"""
+    assert [(e.code, e.location.line, e.message) for e in diagnostics(source)] == [
+        ("PIE-S2604", 4, "Unknown relationship parameter field: x.missing"),
+        ("PIE-S2604", 5, "Cannot compose invalid relationship pos"),
+    ]
+
+
+def test_composition_charges_repeated_bindings_of_a_long_formal_name() -> None:
+    role = "r" * 65537
+    source = (
+        "shape Row:\n    id: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "relationship pos(a: Row): a.id > 0\n"
+        f"relationship valid({role}: Row): pos({role})\n"
+        "query q:\n    from rows\n    select:\n"
+        + "".join(f"        flag{i} = valid(rows)\n" for i in range(128))
+    )
+    (error,) = diagnostics(source)
+    assert error.code == "PIE-S2604"
+    assert "8 MiB" in error.message

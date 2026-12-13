@@ -10505,6 +10505,9 @@ pub fn _complete_joined_output(
 /// py: `_project/project_final_outputs.py:7146`
 pub fn _complete_no_join_output(
     ast: &mut Ast,
+    predicate_catalog: &Arc<
+        crate::_project::project_relationship_predicates::ProjectRelationshipPredicateCatalog,
+    >,
     completion: &std::sync::Arc<crate::_project::project_completion::ProjectCompletion>,
     base_entry: &crate::_project::project_completion::ProjectEffectiveOutputEntry,
     upstream_entry: &crate::_project::project_final_outputs::ProjectConcreteEffectiveOutputEntry,
@@ -10575,16 +10578,14 @@ pub fn _complete_no_join_output(
     let let_upstream = upstream!(crate::_project::let_scope_facts::_RelationDefinition);
     let schema_upstream = upstream!(crate::py::SourceDefOrTableDefEtcd9442d);
     let uses = &completion.verification.root.join_regions.uses;
-    let predicate_catalog = Arc::new(
-        crate::_project::project_relationship_predicates::ProjectRelationshipPredicateCatalog::new(
-            ast,
-            Arc::clone(&uses.semantic_result),
-        ),
-    );
+    assert!(Arc::ptr_eq(
+        &predicate_catalog.semantic_result,
+        &uses.semantic_result
+    ));
     let predicate_expressions =
         crate::_project::project_relationship_predicates::bind_project_no_join_relationship_predicates(
             ast,
-            &predicate_catalog,
+            predicate_catalog,
             &owner,
             Some(&uses.relational),
             Some(&input_schema),
@@ -11272,6 +11273,9 @@ pub fn _joined_consumer(
 /// py: `_project/project_final_outputs.py:7738`
 pub fn _promoted_scalar_producer(
     ast: &mut Ast,
+    predicate_catalog: &Arc<
+        crate::_project::project_relationship_predicates::ProjectRelationshipPredicateCatalog,
+    >,
     completion: &std::sync::Arc<crate::_project::project_completion::ProjectCompletion>,
     base_entry: &std::sync::Arc<
         crate::_project::project_completion::ProjectExistingEffectiveOutput,
@@ -11328,6 +11332,7 @@ pub fn _promoted_scalar_producer(
     }
     let replay = match _complete_no_join_output(
         ast,
+        predicate_catalog,
         completion,
         &ProjectEffectiveOutputEntry::ProjectExistingEffectiveOutput(Arc::clone(base_entry)),
         &upstream,
@@ -12536,6 +12541,13 @@ pub fn build_project_effective_output_completion(
             .uses
             .semantic_result,
     );
+    // A replay uses the same checked templates and their expansion budget.
+    let predicates = join_conditions.map(|set| Arc::clone(&set.predicates)).unwrap_or_else(|| {
+        Arc::new(crate::_project::project_relationship_predicates::ProjectRelationshipPredicateCatalog::new(
+            ast,
+            Arc::clone(&semantic_result),
+        ))
+    });
     let mut required_current: std::collections::HashSet<usize> = completion
         .owners
         .iter()
@@ -12680,6 +12692,7 @@ pub fn build_project_effective_output_completion(
             match upstream.concrete() {
                 Some(concrete) => finished(_complete_no_join_output(
                     ast,
+                    &predicates,
                     completion,
                     &base_entry,
                     &concrete,
@@ -12736,7 +12749,7 @@ pub fn build_project_effective_output_completion(
                     if keeps_base {
                         let promoted = if current_needed && dependencies.len() == 1 {
                             let upstream = built_by_owner[&id(&dependencies[0].target)].clone();
-                            _promoted_scalar_producer(ast, completion, existing, &upstream)
+                            _promoted_scalar_producer(ast, &predicates, completion, existing, &upstream)
                         } else {
                             None
                         };
