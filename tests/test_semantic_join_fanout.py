@@ -416,6 +416,15 @@ query ordered_from_value:
     select:
         rid = customers.region_id
         names = string_agg(customers.name, ", ", order by o.id)
+query delimiter_from_customer:
+    from customers
+    let r = regions
+    inner join r on customer_region(customers, r)
+    let sep = customers.name
+    group by customers.region_id
+    select:
+        rid = customers.region_id
+        labels = string_agg(r.label, sep, order by r.id)
 query ordered_closing_value:
     from customers
     let r = regions
@@ -574,6 +583,11 @@ _REFUSED = (
         _repeated("JOIN r", _match("customers")),
     ),
     (
+        "delimiter_from_customer",
+        "string_agg(r.label",
+        _repeated("JOIN r", _match("customers")),
+    ),
+    (
         "ordered_from_value",
         "string_agg(customers.name",
         _repeated("JOIN o", _match("o")),
@@ -643,6 +657,24 @@ def test_an_aggregate_that_reads_no_input_names_no_repeated_join(
     ]
 
 
+@pytest.mark.parametrize("function", ("first", "last"))
+def test_ordered_value_key_cannot_prove_the_value_is_not_repeated(
+    function: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = (
+        _FANOUT_SOURCE.split("query named_customers:")[0]
+        + "query q:\n    from customers\n    let r = regions\n"
+        "    inner join r on customer_region(customers, r)\n"
+        "    group by customers.region_id\n"
+        f"    select value = {function}(r.label, order by customers.id)\n"
+    )
+    assert [item.code for item in check(source).diagnostics] == ["PIE-S2381"]
+    assert [item[0] for item in _check(tmp_path, capsys, {"main.pietto": source})] == [
+        "PIE-S2333",
+        "PIE-S2334",
+    ]
+
+
 # Where both modes refuse an aggregate for fan-out, the single-file message is
 # the project's cause clause: the JOINs that repeat its rows and the inputs
 # whose keys the remedy matches; the project accepts the refusals in which
@@ -670,6 +702,7 @@ _SAME_REMEDY = (
     ("unique_keys_of_two", "JOIN r and JOIN k", _match("r", "k")),
     ("ordered_joined_value", "JOIN r", _match("customers")),
     ("ordered_from_value", "JOIN o", _match("o")),
+    ("delimiter_from_customer", "JOIN r", _match("customers")),
 )
 # The project proves RIGHT JOINs and JOINs to a query that the bounded
 # single-file rule deliberately leaves unproven; it carries the key of

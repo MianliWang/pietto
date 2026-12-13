@@ -797,10 +797,8 @@ pub fn _renamed_field(
     None
 }
 
-/// py: `semantic/join_fanout.py:594` — the inputs whose fields the
-/// arguments read, through `let:` names. Python also read the keys of an
-/// internal `order by`; the documented rule, as a project's, reads only the
-/// arguments (EXT-2 A).
+/// Only the aggregated value identifies the rows at risk of repetition.
+/// A delimiter or an internal ordering key can read a different input.
 pub fn _argument_inputs(
     ast: &Ast,
     call: Id<CallExpr>,
@@ -809,7 +807,13 @@ pub fn _argument_inputs(
 ) -> BTreeSet<i64> {
     let mut inputs = BTreeSet::new();
     let mut followed: HashSet<String> = HashSet::new();
-    let mut pending: Vec<Expr> = ast.get(call).arguments.clone();
+    let mut pending: Vec<Expr> = ast
+        .get(call)
+        .arguments
+        .first()
+        .copied()
+        .into_iter()
+        .collect();
     while let Some(node) = pending.pop() {
         if !matches!(node, Expr::NameExpr(_) | Expr::DottedNameExpr(_)) {
             pending.extend(child_expressions(ast, node));
