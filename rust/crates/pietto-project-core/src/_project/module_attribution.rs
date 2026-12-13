@@ -413,6 +413,18 @@ pub enum _ReferenceSite {
     SelectItem(Id<SelectItem>),
 }
 
+impl _ReferenceSite {
+    /// The site's arena node.
+    pub fn raw(&self) -> pietto_ast::ast_nodes::NodeId {
+        match self {
+            Self::TypeExpr(id) => id.raw(),
+            Self::SourceDef(id) => id.raw(),
+            Self::FromClause(id) => id.raw(),
+            Self::SelectItem(id) => id.raw(),
+        }
+    }
+}
+
 /// py: `_project/module_attribution.py:354`
 #[derive(Debug, Clone)]
 pub struct ProjectModuleReferenceAttribution {
@@ -941,9 +953,11 @@ pub struct ProjectModuleAttributionFactSet {
     pub row_lineages: Vec<Arc<ProjectModuleRelationLineage>>,
     pub _origins_by_target:
         IndexMap<Arc<ProjectNominalDeclarationIdentity>, Vec<Arc<ProjectModuleOriginPath>>>,
-    pub _provenance_by_reference: IndexMap<
-        Arc<ProjectModuleReferenceOccurrenceIdentity>,
-        Vec<Arc<ProjectModuleReferenceProvenance>>,
+    pub _provenance_by_reference: Arc<
+        IndexMap<
+            Arc<ProjectModuleReferenceOccurrenceIdentity>,
+            Vec<Arc<ProjectModuleReferenceProvenance>>,
+        >,
     >,
     pub _dependencies_by_reference: IndexMap<
         Arc<ProjectModuleReferenceOccurrenceIdentity>,
@@ -961,6 +975,30 @@ pub struct ProjectModuleAttributionFactSet {
     >,
     pub _row_lineages_by_owner:
         IndexMap<Arc<ProjectDeclarationOccurrenceIdentity>, Vec<Arc<ProjectModuleRelationLineage>>>,
+    // The source maps' lookups (pietto-plan `source_tables`), built once here instead of once per
+    // emitted owner's source map (X1: per owner they made a batch quadratic).
+    pub _declaration_occurrences:
+        Arc<IndexMap<Arc<ProjectDeclarationOccurrenceIdentity>, Arc<ProjectDeclarationOccurrence>>>,
+    pub _imports_by_identity: Arc<
+        IndexMap<
+            Arc<ProjectModuleImportOccurrenceIdentity>,
+            Vec<Arc<ProjectModuleImportAttribution>>,
+        >,
+    >,
+    pub _facades_by_identity: Arc<
+        IndexMap<
+            Arc<ProjectModuleFacadeOccurrenceIdentity>,
+            Vec<Arc<ProjectModuleFacadeAttribution>>,
+        >,
+    >,
+    pub _references_by_identity: Arc<
+        IndexMap<
+            Arc<ProjectModuleReferenceOccurrenceIdentity>,
+            Arc<ProjectModuleReferenceAttribution>,
+        >,
+    >,
+    pub _references_by_site:
+        Arc<IndexMap<pietto_ast::ast_nodes::NodeId, Vec<Arc<ProjectModuleReferenceAttribution>>>>,
 }
 py_eq!(
     ProjectModuleAttributionFactSet;
@@ -1001,9 +1039,33 @@ impl ProjectModuleAttributionFactSet {
         if !Arc::ptr_eq(&authority.binding_authority, &binding_authority) {
             panic!("ValueError: Attribution fact set must retain exact binding authority.");
         }
+        let mut declaration_occurrences = IndexMap::new();
+        for value in &declarations {
+            declaration_occurrences.insert(value.identity.clone(), value.occurrence.clone());
+        }
+        for catalog in &authority.catalogs.catalogs {
+            for occurrence in (catalog.lets.iter())
+                .chain(&catalog.table_functions)
+                .chain(&catalog.unnests)
+            {
+                declaration_occurrences
+                    .insert(_declaration_identity(occurrence), occurrence.clone());
+            }
+        }
         Arc::new(Self {
             _origins_by_target: _bucket(&origins, |item| item.target_occurrence.identity.clone()),
-            _provenance_by_reference: _bucket(&reference_provenance, |item| item.reference.clone()),
+            _provenance_by_reference: Arc::new(_bucket(&reference_provenance, |item| {
+                item.reference.clone()
+            })),
+            _declaration_occurrences: Arc::new(declaration_occurrences),
+            _imports_by_identity: Arc::new(_bucket(&imports, |item| item.identity.clone())),
+            _facades_by_identity: Arc::new(_bucket(&facades, |item| item.identity.clone())),
+            _references_by_identity: Arc::new(
+                (references.iter())
+                    .map(|item| (item.identity.clone(), item.clone()))
+                    .collect(),
+            ),
+            _references_by_site: Arc::new(_bucket(&references, |item| item.site.raw())),
             _dependencies_by_reference: _bucket(&dependencies, |item| item.reference.clone()),
             _source_origins_by_field: _bucket(&source_field_origins, |item| {
                 item.source_field.clone()

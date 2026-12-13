@@ -27,9 +27,8 @@ use pietto_ast::ast_nodes::{Ast, FieldValue, NodeId, NodeKind};
 use pietto_diag::errors::Diagnostic;
 use pietto_project_core::_project::model::{ProjectDeclarationOccurrenceIdentity, ProjectRowField};
 use pietto_project_core::_project::module_attribution::{
-    _ReferenceSite, _declaration_identity, ProjectModuleAccessHop, ProjectModuleFacadeAttribution,
-    ProjectModuleFacadeOccurrenceIdentity, ProjectModuleImportAttribution,
-    ProjectModuleImportOccurrenceIdentity, ProjectModuleOriginPath,
+    ProjectModuleAccessHop, ProjectModuleFacadeAttribution, ProjectModuleFacadeOccurrenceIdentity,
+    ProjectModuleImportAttribution, ProjectModuleImportOccurrenceIdentity, ProjectModuleOriginPath,
     ProjectModuleReferenceAttribution, ProjectModuleReferenceOccurrenceIdentity,
     ProjectModuleReferenceProvenance,
 };
@@ -695,23 +694,31 @@ pub struct _SourceTables {
     pub sources: IndexMap<Arc<ProjectSQLPlanRef>, Arc<ProjectSQLSourceBinding>>,
     pub windows: IndexMap<Arc<ProjectSQLPlanRef>, Arc<ProjectSQLWindow>>,
     pub declarations:
-        IndexMap<Arc<ProjectDeclarationOccurrenceIdentity>, Arc<ProjectDeclarationOccurrence>>,
-    pub imports: IndexMap<
-        Arc<ProjectModuleImportOccurrenceIdentity>,
-        Vec<Arc<ProjectModuleImportAttribution>>,
+        Arc<IndexMap<Arc<ProjectDeclarationOccurrenceIdentity>, Arc<ProjectDeclarationOccurrence>>>,
+    pub imports: Arc<
+        IndexMap<
+            Arc<ProjectModuleImportOccurrenceIdentity>,
+            Vec<Arc<ProjectModuleImportAttribution>>,
+        >,
     >,
-    pub exports: IndexMap<
-        Arc<ProjectModuleFacadeOccurrenceIdentity>,
-        Vec<Arc<ProjectModuleFacadeAttribution>>,
+    pub exports: Arc<
+        IndexMap<
+            Arc<ProjectModuleFacadeOccurrenceIdentity>,
+            Vec<Arc<ProjectModuleFacadeAttribution>>,
+        >,
     >,
-    pub references: IndexMap<
-        Arc<ProjectModuleReferenceOccurrenceIdentity>,
-        Arc<ProjectModuleReferenceAttribution>,
+    pub references: Arc<
+        IndexMap<
+            Arc<ProjectModuleReferenceOccurrenceIdentity>,
+            Arc<ProjectModuleReferenceAttribution>,
+        >,
     >,
-    pub references_by_node: IndexMap<NodeId, Vec<Arc<ProjectModuleReferenceAttribution>>>,
-    pub provenance: IndexMap<
-        Arc<ProjectModuleReferenceOccurrenceIdentity>,
-        Vec<Arc<ProjectModuleReferenceProvenance>>,
+    pub references_by_node: Arc<IndexMap<NodeId, Vec<Arc<ProjectModuleReferenceAttribution>>>>,
+    pub provenance: Arc<
+        IndexMap<
+            Arc<ProjectModuleReferenceOccurrenceIdentity>,
+            Vec<Arc<ProjectModuleReferenceProvenance>>,
+        >,
     >,
 }
 
@@ -792,15 +799,6 @@ fn owner_raw(owner: &TableDefOrQueryDef) -> NodeId {
     match owner {
         TableDefOrQueryDef::TableDef(id) => id.raw(),
         TableDefOrQueryDef::QueryDef(id) => id.raw(),
-    }
-}
-
-fn reference_site_raw(site: &_ReferenceSite) -> NodeId {
-    match site {
-        _ReferenceSite::TypeExpr(id) => id.raw(),
-        _ReferenceSite::SourceDef(id) => id.raw(),
-        _ReferenceSite::FromClause(id) => id.raw(),
-        _ReferenceSite::SelectItem(id) => id.raw(),
     }
 }
 
@@ -1595,21 +1593,7 @@ pub fn source_tables(
 ) -> Result<_SourceTables, Raised> {
     let root = plan.scope.analysis_bundle.root();
     let attribution = &root.base_plan.attribution;
-    let mut declarations = IndexMap::new();
-    for value in &attribution.declarations {
-        declarations.insert(value.identity.clone(), value.occurrence.clone());
-    }
-    for catalog in &attribution._authority.catalogs.catalogs {
-        for occurrence in catalog
-            .lets
-            .iter()
-            .chain(&catalog.table_functions)
-            .chain(&catalog.unnests)
-        {
-            declarations.insert(_declaration_identity(occurrence), occurrence.clone());
-        }
-    }
-    Ok(_SourceTables {
+    let tables = _SourceTables {
         composition_routes: _composition_source_routes(ast, plan)?,
         predicate_routes: _normalization_source_routes(ast, plan, members)?,
         members_by_node: _buckets(members.values().flatten().cloned(), |m| m.node),
@@ -1628,21 +1612,39 @@ pub fn source_tables(
             .iter()
             .map(|w| (w.r#ref.clone(), w.clone()))
             .collect(),
-        declarations,
-        imports: _buckets(attribution.imports.iter().cloned(), |v| v.identity.clone()),
-        exports: _buckets(attribution.facades.iter().cloned(), |v| v.identity.clone()),
-        references: attribution
-            .references
-            .iter()
-            .map(|v| (v.identity.clone(), v.clone()))
-            .collect(),
-        references_by_node: _buckets(attribution.references.iter().cloned(), |v| {
-            reference_site_raw(&v.site)
-        }),
-        provenance: _buckets(attribution.reference_provenance.iter().cloned(), |v| {
-            v.reference.clone()
-        }),
-    })
+        declarations: attribution._declaration_occurrences.clone(),
+        imports: attribution._imports_by_identity.clone(),
+        exports: attribution._facades_by_identity.clone(),
+        references: attribution._references_by_identity.clone(),
+        references_by_node: attribution._references_by_site.clone(),
+        provenance: attribution._provenance_by_reference.clone(),
+    };
+    // members_by_node is not counted: membership reads every module once per source map, and
+    // reusing it across one call's owners would be a memo, which D77.09 leaves to the owner.
+    index_entries(
+        tables.composition_routes.len()
+            + tables.predicate_routes.len()
+            + tables.uses.len()
+            + tables.sources.len()
+            + tables.windows.len(),
+    );
+    Ok(tables)
+}
+
+thread_local! {
+    static ENTRIES_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The entries `source_tables` has built from its plan on this thread so far; the attribution's
+/// lookups are the fact set's, built once per call, and the members are membership's: the work
+/// count that tests compare at two project sizes (X1).
+#[must_use]
+pub fn source_entries_indexed() -> usize {
+    ENTRIES_INDEXED.get()
+}
+
+fn index_entries(entries: usize) {
+    ENTRIES_INDEXED.set(ENTRIES_INDEXED.get() + entries);
 }
 
 /// py: `_project/project_sql_plan_source_maps.py:939`
@@ -1724,7 +1726,7 @@ pub fn access_sites(
 pub fn reference_sites(node: NodeId, tables: &_SourceTables) -> Result<Vec<Route>, Raised> {
     let mut out = Vec::new();
     for reference in tables.references_by_node.get(&node).into_iter().flatten() {
-        if reference_site_raw(&reference.site) != node {
+        if reference.site.raw() != node {
             return Err(Raised::value_error(
                 "Reference attribution does not own this AST occurrence.",
             ));
@@ -1744,7 +1746,7 @@ pub fn reference_sites(node: NodeId, tables: &_SourceTables) -> Result<Vec<Route
                         .references
                         .get(terminal)
                         .ok_or_else(|| key_error("terminal_reference"))?;
-                    let site = reference_site_raw(&terminal.site);
+                    let site = terminal.site.raw();
                     if site != node {
                         out.push(Route::new(
                             ProjectSQLSourceAssociationKind::TypeReference,

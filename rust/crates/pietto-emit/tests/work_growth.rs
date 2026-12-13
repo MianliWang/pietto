@@ -2,9 +2,12 @@
 //! project's combined topology and reachability, so running it for every plan, inspection and
 //! emission step of every owner made a batch grow with the square of the project. It runs once per
 //! verification scope (PL.50 Q6 A): once for one owner's emission and once for a whole batch.
+//! Each owner's source tables build only their plan's entries; the attribution's lookups are built
+//! once per call.
 
 use pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at;
 use pietto_plan::_project::project_sql_plan::ANALYSIS_BUNDLE_CHECK;
+use pietto_plan::_project::project_sql_plan_source_maps::source_entries_indexed;
 use pietto_project_base::_project::project_verification_scope::audit::{Audit, audited};
 use pyvalue::PyStr;
 use std::path::PathBuf;
@@ -98,4 +101,25 @@ fn the_analysis_bundle_is_checked_once_per_emission() {
         assert!(bundle_checks(&audit, true) >= 1, "{audit:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Each owner's source tables build only their plan's entries and share the attribution's lookups,
+/// built once per call with the fact set, so a batch over twice the modules (and owners) builds at
+/// most about twice the entries (built per owner, the lookups gave four times). Not counted: the
+/// members of every module, which membership still reads once per source map.
+#[test]
+fn source_tables_build_only_their_plans_entries() {
+    let indexed = |modules: usize| {
+        let root = project(modules);
+        let before = source_entries_indexed();
+        let (code, _) = emit(&root, &["--all"]);
+        assert_eq!(code, 0, "{modules} modules");
+        let _ = std::fs::remove_dir_all(&root);
+        source_entries_indexed() - before
+    };
+    let (small, big) = (indexed(4), indexed(8));
+    assert!(
+        small > 0 && big * 10 <= small * 22,
+        "{small} -> {big} entries indexed"
+    );
 }
