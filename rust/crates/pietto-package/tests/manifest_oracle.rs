@@ -3,18 +3,22 @@
 //! with the recorded frames (one frame fewer is "nested too deeply" for a measured deep case),
 //! `_validate_root_package_manifest` for four activations and the typed-asset catalog of each
 //! accepted root. `PIETTO_MANIFEST_VECTORS=<file>` runs a fuller dump instead of the fixture.
+//! The exact-syntax checks' probe removal is linear in the entry count.
 
 use pietto_package::_project::package_manifest::{
-    _is_strict_semver, _is_valid_asset_path, _is_valid_dependency_path, _is_valid_relative_path,
-    _normalize_package_manifest_at_path, _validate_root_package_manifest,
+    _allocate_aot_probe_keys, _is_strict_semver, _is_valid_asset_path, _is_valid_dependency_path,
+    _is_valid_relative_path, _normalize_package_manifest_at_path, _remove_aot_probes,
+    _remove_mapping_entry_probes, _validate_root_package_manifest,
     _validate_typed_root_package_assets, PackageManifest,
 };
 use pietto_project_core::_project::model::{ProjectDiscoveryError, ProjectRootPackageActivation};
 use pietto_semantic::semantic::extension_catalog::{
     _ExtensionCatalogLookupIdentity, ExtensionCatalogTypeReference,
 };
+use pietto_toml::value::{Table, Value};
 use pyvalue::json::{DumpsOptions, Key, Value as Json};
 use pyvalue::{PyInt, PyStr};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const ACTIVATIONS: [[&str; 5]; 4] = [
@@ -257,6 +261,45 @@ fn manifest_matches_the_oracle() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// No seam counts the removal's work, so this bounds a size: 2^17 probes cost about 2^34 map
+/// lookups when each entry is searched for every probe key (minutes even optimized) and about
+/// 2^17 in one pass over each entry's own keys (under a second unoptimized).
+#[test]
+fn probe_removal_is_linear_in_the_entry_count() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(remove_probes(1 << 17)).unwrap());
+    let kept = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("2^17 probes are removed in 30 s");
+    assert_eq!(kept, [true, true]);
+}
+
+/// Removes `count` probes, one per entry, through each removal; whether every entry kept
+/// exactly its own key.
+fn remove_probes(count: usize) -> [bool; 2] {
+    let probe_keys = _allocate_aot_probe_keys(&Table::new(), "assets", count);
+    let positions: BTreeSet<usize> = (0..count).collect();
+    let entries = || {
+        probe_keys.iter().map(|key| {
+            Table::from([
+                ("path".to_owned(), Value::Bool(false)),
+                (key.clone(), Value::Bool(true)),
+            ])
+        })
+    };
+    let only_path = |entry: &Table| entry.keys().eq(["path"]);
+    let mut tables: Vec<Table> = entries().collect();
+    let mut mappings: Vec<&mut Table> = tables.iter_mut().collect();
+    let nested = _remove_mapping_entry_probes(&mut mappings, &probe_keys, &positions)
+        && tables.iter().all(only_path);
+    drop(tables);
+    let mut aot = Value::Array(entries().map(Value::Table).collect());
+    let root = _remove_aot_probes(Some(&mut aot), &probe_keys, &positions)
+        && matches!(&aot, Value::Array(items)
+            if items.iter().all(|item| matches!(item, Value::Table(entry) if only_path(entry))));
+    [nested, root]
 }
 
 fn run() {

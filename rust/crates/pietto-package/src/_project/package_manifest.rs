@@ -5,7 +5,7 @@
 //! classes) are the Rust types. `frames` counts Python frames as in [`crate::_project::config`].
 #![allow(non_snake_case)] // Python's module constants that became functions keep their names
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_project_core::_project::model::{
@@ -2240,12 +2240,16 @@ pub fn _remove_aot_probes(
     if _aot_probe_positions(Some(value), probe_keys).as_ref() != Some(expected_positions) {
         return false;
     }
+    // One pass over each item's own keys, as Python does: a loop over every expected key per
+    // item is quadratic in the entry count.
+    let expected_keys: HashSet<&str> = expected_positions
+        .iter()
+        .map(|position| probe_keys[*position].as_str())
+        .collect();
     if let Value::Array(items) = value {
         for item in items {
             if let Value::Table(mapping) = item {
-                for position in expected_positions {
-                    mapping.shift_remove(probe_keys[*position].as_str());
-                }
+                mapping.retain(|item_key, _| !expected_keys.contains(item_key.as_str()));
             }
         }
     }

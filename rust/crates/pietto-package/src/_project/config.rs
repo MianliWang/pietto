@@ -9,7 +9,7 @@
 //! before the parse are not counted: they matter only below about 100 frames.
 #![allow(non_snake_case)] // Python's module constants that became functions keep their names
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -1428,10 +1428,11 @@ pub fn _remove_entry_probes(
     if _entry_probe_positions(entries, probe_keys).as_ref() != Some(expected_positions) {
         return false;
     }
+    // One pass over each entry's own keys: a loop over every probe key per entry is quadratic
+    // in the entry count.
+    let probes: HashSet<&str> = probe_keys.iter().map(String::as_str).collect();
     for entry in entries {
-        for probe_key in probe_keys {
-            entry.shift_remove(probe_key.as_str());
-        }
+        entry.retain(|key, _| !probes.contains(key.as_str()));
     }
     true
 }
