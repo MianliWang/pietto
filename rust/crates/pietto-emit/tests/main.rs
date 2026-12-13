@@ -28,6 +28,8 @@ mod compiled_stages;
 mod compiled_units;
 #[path = "contract_checks.rs"]
 mod contract_checks;
+#[path = "dbt_export.rs"]
+mod dbt_export;
 #[path = "duckdb_laws_oracle.rs"]
 mod duckdb_laws_oracle;
 #[path = "duckdb_sql.rs"]

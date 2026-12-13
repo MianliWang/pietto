@@ -2137,9 +2137,9 @@ cells = [
     "api.cli::unknown-command::cli/none::E0",
 ]
 match = { count = 20, ids_sha256 = "edf78fe2e13cb5ae542ed016418523bc2ea4c036a7a54b6bb7e006650315c68e" }
-approved = { by = "lead", record = "Phase84 S2; lead 2026-12-12T08:4xZ (ruling 2 on S2's corpus cells)" }
-authority = "Phase84 Gate 1 (Q1 = C), S2; docs/project-package.md (Fetching dependencies)"
-reason = "The main parser gains the fetch subcommand (pietto fetch, Phase84 S2): its choices and the usage line of each of its errors read {check,emit-sql,explain,migrate,fmt,lsp,fetch} where the reference release read {check,emit-sql,explain,migrate,fmt,lsp}, an invalid choice's message names fetch among the choices, and pietto --help also lists fetch with its help line; exit codes and every other byte as before. No compile cell moves."
+approved = { by = "lead", record = "Phase84 S2 and X03, PL.161 (1) and (2), combined review 2026-12-13" }
+authority = "Phase84 Gate 1 (Q1 = C), S2 and EQ2 A, X03. See docs/project-package.md and docs/spec/dbt-export-v1.md"
+reason = "The main parser adds fetch and export-dbt. Its usage and invalid choice messages list {check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt}. The top-level help includes both commands. Exit codes are unchanged."
 
 [[row]]
 id = "RG-PC-1"

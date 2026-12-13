@@ -4,6 +4,8 @@
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![allow(clippy::module_inception)] // a former root wraps its submodules in a module of its own name
 
+#[path = "export_dbt_entry.rs"]
+mod export_dbt_entry;
 #[path = "fetch_entry.rs"]
 mod fetch_entry;
 #[path = "fix_replays.rs"]

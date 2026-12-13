@@ -1,0 +1,109 @@
+models:
+  - name: "shop_paid_orders"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "table"
+          name: "paid_orders"
+          order_by: []
+    columns:
+      - name: "id"
+        quote: true
+        data_type: "bigint"
+      - name: "customer_id"
+        quote: true
+        data_type: "bigint"
+      - name: "amount"
+        quote: true
+        data_type: "numeric(12,2)"
+      - name: "placed_at"
+        quote: true
+        data_type: "timestamp without time zone"
+      - name: "placed_on"
+        quote: true
+        data_type: "date"
+      - name: "paid"
+        quote: true
+        data_type: "boolean"
+      - name: "weight"
+        quote: true
+        data_type: "double precision"
+      - name: "quantity"
+        quote: true
+        data_type: "integer"
+      - name: "priority"
+        quote: true
+        data_type: "smallint"
+  - name: "shop_spend_by_customer"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "query"
+          name: "spend_by_customer"
+          order_by: []
+    columns:
+      - name: "customer_id"
+        quote: true
+        data_type: "bigint"
+      - name: "orders_count"
+        quote: true
+        data_type: "bigint"
+      - name: "spent"
+        quote: true
+        data_type: "numeric(31,2)"
+  - name: "shop_recent_orders"
+    description: "Rows of the Pietto-verified SQL. Order by placed_at desc, then customer_name asc, then order_id asc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order, and which tied rows the LIMIT keeps is PostgreSQL's choice."
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "query"
+          name: "recent_orders"
+          order_by:
+            - column: "placed_at"
+              direction: "desc"
+              nulls: "first"
+            - column: "customer_name"
+              direction: "asc"
+              nulls: "last"
+            - column: "order_id"
+              direction: "asc"
+              nulls: "last"
+    columns:
+      - name: "order_id"
+        quote: true
+        data_type: "bigint"
+      - name: "customer_name"
+        quote: true
+        data_type: "text"
+      - name: "region"
+        quote: true
+        data_type: "text"
+      - name: "placed_at"
+        quote: true
+        data_type: "timestamp without time zone"
+  - name: "shop_tagged"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "query"
+          name: "tagged"
+          order_by: []
+    columns:
+      - name: "id"
+        quote: true
+        data_type: "bigint"
+      - name: "tag"
+        quote: true
+        data_type: "text"

@@ -261,6 +261,7 @@ in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
 [execution reference](../execution.md),
 [`pietto fetch`](../project-package.md#fetching-dependencies) with the package
 stream format and the manifest's `source` key, the
+[dbt export](dbt-export-v1.md#status), the
 [vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha) or the
 [rewrite rules option](../language.md#rewrite-rules). A change outside its
 clause is breaking.

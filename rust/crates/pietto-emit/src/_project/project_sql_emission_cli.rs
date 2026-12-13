@@ -666,7 +666,7 @@ pub fn emit_project_as_main(
 }
 
 /// `modules[owner.module_position].path`.
-fn module_path<'a>(
+pub(crate) fn module_path<'a>(
     modules: &'a [Arc<ProjectLogicalModule>],
     owner: &ProjectDeclarationOccurrence,
 ) -> &'a PyStr {
@@ -674,7 +674,7 @@ fn module_path<'a>(
 }
 
 /// `owner.definition.name`.
-fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence) -> &'a str {
+pub(crate) fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence) -> &'a str {
     occ_def_name(ast, &owner.definition).expect("an owner's definition has a name")
 }
 
@@ -805,7 +805,7 @@ pub fn _emission_failure(
 
 /// `_prepare_emission_context` of a `str` root: one the filesystem codec cannot encode raises
 /// `UnicodeEncodeError` in `check_project_parse_only`, a `ValueError` Python catches there.
-fn _prepared(
+pub(crate) fn _prepared(
     project: &PyStr,
     contract: &PyStr,
     frames: u32,
@@ -1704,7 +1704,7 @@ pub fn _run_project_emit_sql_batch(
 
 /// The selector error for `module` when it is a module of a dependency package, whose tables and
 /// queries no emission selects.
-fn _dependency_module(
+pub(crate) fn _dependency_module(
     compilation: Option<&ProjectPackageCompilation>,
     module: &PyStr,
 ) -> Option<PyStr> {
@@ -1805,7 +1805,7 @@ pub fn _protected_current(protected: &[(PathBuf, (u64, u128))]) -> bool {
         .all(|(path, expected)| identity(path).is_ok_and(|found| found == *expected))
 }
 
-const BATCH_PLATFORM: &str = "Safe batch directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; use stdout instead.";
+pub(crate) const BATCH_PLATFORM: &str = "Safe batch directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; use stdout instead.";
 
 /// Artifact `index`'s path in the batch directory: the manifest names it, the writer makes it.
 fn _artifact_path(index: usize) -> String {

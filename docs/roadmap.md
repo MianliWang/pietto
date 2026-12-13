@@ -657,7 +657,7 @@ before its owner's Gate 1 takes it.
 
 | Subject | Owner and latest point |
 | --- | --- |
-| Measure and metric definitions | unscheduled |
+| Measure and metric definitions, dbt semantic models (MetricFlow) among them | unscheduled |
 | Grouping extensions (ROLLUP, CUBE, GROUPING SETS) | the aggregation semantic owner, at a named use case (J8); refused at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
 | Automatic fan-out repair or reaggregation; a public aggregate state | the joined-aggregation and aggregation semantic owners, at the first Gate 1 that admits one or at a consumer; refused at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
 | PostgreSQL extension functions; the function/plugin SPI and user-written table functions | a Gate 1 with a named use case (D76.11); not supported at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
@@ -676,7 +676,8 @@ before its owner's Gate 1 takes it.
 | Nested `==`, ORDER BY and set-operation dedup, kept refused (D73.06) | the nested-value semantic owner, at the first Gate 1 that admits one |
 | Child-level recovery, R2 and nested sink effects | a later execution and recovery owner, after a durable coordinate, effect and ACK contract |
 | Decorrelation, automatic flatten, CSE and every other rewrite; the scalar-function effect catalog (D70.06) | Phase88; formal rewrite certification is the tentative Phase93 |
-| Cube and dbt export | Phase84 |
+| Cube export | Phase84, after the dbt line (PL.161 EQ1 B) |
+| dbt export beyond its alpha ([dbt export](spec/dbt-export-v1.md)): data tests, `ref()` between models, a key outside the output, `uuid` columns, MySQL and SQLite, JSON or a Python API, a macOS writer | the export owner, each with the trigger of Phase84's deferral rows; data tests return to the owner at Phase84's completion audit (PL.161 EQ4 A) |
 | Wildcard imports, `constraint` and `derive` exports, qualified calls | the module owner, until a Gate 1 admits one (D74.12) |
 | Conversions other than `Float(value)` and `Text(value)` of an `Int` | their later owner; unscheduled |
 | SQL-to-Pietto conversion | the tentative candidate 105 below |

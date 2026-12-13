@@ -259,6 +259,8 @@ included: it has no `--format json` mode and writes text only.
 So is `fetch --project ROOT`, which places a project's missing dependency
 packages and writes text only
 ([Fetching dependencies](../project-package.md#fetching-dependencies)).
+So is `export-dbt`, which writes a dbt package and one line of text and has
+no JSON mode ([dbt export](dbt-export-v1.md)).
 
 ## Exit Codes
 

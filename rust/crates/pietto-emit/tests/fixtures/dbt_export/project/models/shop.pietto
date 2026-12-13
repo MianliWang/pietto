@@ -1,0 +1,54 @@
+shape Customer:
+    id: Int
+    name: Text
+    region: Text | None
+
+shape Order:
+    id: Int
+    customer_id: Int
+    amount: Decimal(12, 2)
+    placed_at: Timestamp
+    placed_on: Date
+    paid: Bool
+    weight: Float | None
+    quantity: Int
+    priority: Int
+
+shape Audit:
+    id: Int
+    note: Text
+
+source customers: Customer = postgres.table("sales.customers")
+source orders: Order = postgres.table("sales.orders")
+source audits: Audit = postgres.table("sales.audits")
+
+table paid_orders:
+    from orders
+    where paid
+    select:
+        id
+        customer_id
+        amount
+        placed_at
+        placed_on
+        paid
+        weight
+        quantity
+        priority
+
+query spend_by_customer:
+    from orders
+    group by customer_id
+    select customer_id, orders_count = count(), spent = sum(amount)
+
+query recent_orders:
+    from orders
+    let customer = customers
+    inner join customer on orders.customer_id == customer.id
+    select order_id = orders.id, customer_name = customer.name, region = customer.region, placed_at
+    order by placed_at desc, customer.name, orders.id
+    limit 10
+
+query tagged:
+    from orders
+    select id, tag = "{{ not jinja }}"

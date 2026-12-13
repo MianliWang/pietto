@@ -1,0 +1,138 @@
+//! `pietto export-dbt`'s entry (Phase84 X03): its subparser's help and usage errors, its exit
+//! codes, and empty stdout on failure, through the `pietto` bin.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const USAGE: &str = "usage: pietto export-dbt [-h] --project ROOT --emission-contract FILE
+                         --prefix NAME --output DIR [--module LOGICAL_MODULE]
+                         [--kind {table,query}] [--name NAME]
+";
+
+fn bin(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_pietto"))
+        .args(args)
+        .env("COLUMNS", "80")
+        .output()
+        .expect("pietto runs");
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).expect("utf-8"),
+        String::from_utf8(out.stderr).expect("utf-8"),
+    )
+}
+
+/// pietto-emit's golden dbt export project.
+fn project() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../pietto-emit/tests/fixtures/dbt_export/project")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("export_dbt_entry_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+#[test]
+fn the_main_parser_lists_export_dbt_and_its_help_names_every_option() {
+    let (code, stdout, stderr) = bin(&["--help"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.contains("{check,emit-sql,explain,migrate,fmt,lsp,export-dbt}"));
+    assert!(stdout.contains("    export-dbt          write a dbt package of a PostgreSQL project's verified\n                        tables and queries\n"));
+    let help = format!(
+        "{USAGE}
+options:
+  -h, --help            show this help message and exit
+  --project ROOT        explicit Pietto project root
+  --emission-contract FILE
+                        project-relative PostgreSQL emission contract file
+  --prefix NAME         the dbt project's name, which prefixes every model and
+                        source
+  --output DIR          new directory to write the package to
+  --module LOGICAL_MODULE
+                        project-relative module path, e.g.
+                        models/queries.pietto
+  --kind {{table,query}}  declaration kind
+  --name NAME           declaration name
+"
+    );
+    assert_eq!(
+        bin(&["export-dbt", "--help"]),
+        (Some(0), help, String::new())
+    );
+}
+
+#[test]
+fn usage_errors_exit_2_on_stderr_only() {
+    let required = format!(
+        "{USAGE}pietto export-dbt: error: the following arguments are required: --project, --emission-contract, --prefix, --output\n"
+    );
+    assert_eq!(bin(&["export-dbt"]), (Some(2), String::new(), required));
+    let kind = format!(
+        "{USAGE}pietto export-dbt: error: argument --kind: invalid choice: 'view' (choose from table, query)\n"
+    );
+    let args = [
+        "export-dbt",
+        "--project",
+        "p",
+        "--emission-contract",
+        "c",
+        "--prefix",
+        "x",
+        "--output",
+        "o",
+        "--kind",
+        "view",
+    ];
+    assert_eq!(bin(&args), (Some(2), String::new(), kind));
+}
+
+#[test]
+fn an_export_prints_one_line_and_a_refusal_prints_nothing_on_stdout() {
+    let dir = scratch("runs");
+    let (project, out) = (project(), dir.join("out"));
+    let run = |prefix: &str, name: Option<&str>| {
+        let mut args = vec![
+            "export-dbt",
+            "--project",
+            project.to_str().expect("UTF-8"),
+            "--emission-contract",
+            "contract.json",
+            "--prefix",
+            prefix,
+            "--output",
+            out.to_str().expect("UTF-8"),
+        ];
+        args.extend(name.iter().flat_map(|name| ["--name", name]));
+        bin(&args)
+    };
+    if !pietto_cli_text::_batch_output::supported(pietto_argparse::Version::ANCHOR) {
+        let (code, stdout, stderr) = run("shop", None);
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert!(stderr.contains("error batch_output_platform: "), "{stderr}");
+        assert!(!out.exists());
+        return;
+    }
+    // The prefix's refusal (exit 2) comes first, then each model name's.
+    let refused = "pietto export-dbt: error: dbt_statement: query recent_orders in models/shop.pietto becomes model Shop_recent_orders, which is not a lowercase snake-case name.\n";
+    let (code, stdout, stderr) = run("Shop", Some("recent_orders"));
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert!(stderr.ends_with(refused), "{stderr}");
+    assert!(!out.exists());
+    let (code, stdout, stderr) = run("shop", Some("recent_orders"));
+    let line = format!(
+        "Wrote dbt package shop to {}: 1 model, 2 source tables.\n",
+        out.display()
+    );
+    assert_eq!((code, stdout, stderr), (Some(0), line, String::new()));
+    assert!(out.join("dbt_project.yml").is_file());
+    // An existing DIR is refused by the batch writer's rules: exit 2.
+    let (code, stdout, stderr) = run("shop", None);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert_eq!(
+        stderr,
+        "pietto.sql-emission.v1 INPUT_REJECTED\nerror output_path: Output directory must not already exist.\n"
+    );
+}

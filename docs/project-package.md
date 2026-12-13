@@ -1216,6 +1216,16 @@ emission, not the preparation, and no selector names an arbitrary set of
 owners. This is how the current release works, not a promise
 ([Resources And Scope](spec/python-compile-api-v1.md#resources-and-scope)).
 
+### Exporting a dbt package
+
+`pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME
+--output DIR` writes the selected tables and queries of a PostgreSQL project,
+each VERIFIED, as a new dbt package: one model per statement, whose SQL is its
+VERIFIED `sql`, with its source lineage and an enforced column contract,
+written all or nothing on Linux and Windows. It is alpha; the
+[dbt export page](spec/dbt-export-v1.md) gives its layout, mapping and
+refusals.
+
 ### Emission contract values
 
 The contract `target` is `{"family": "postgres", "release": "18.6"}`,
