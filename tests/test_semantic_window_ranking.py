@@ -15,7 +15,6 @@ import pytest
 from _pietto_cli_public import Run, check, emit_sql, project, run
 
 FUNCTIONS = ("rank", "dense_rank")
-LET_HINT = "; compute it in a `let` and name that `let` in the window"
 MATRIX = (
     ("query", False, False),
     ("query", True, False),
@@ -330,21 +329,12 @@ def test_wrong_rank_dense_rank_arity_uses_pie_s2104(
 @pytest.mark.parametrize(
     "partition", (("id",), ("id", "label"), ("rows.id",), ("id + 1",))
 )
-def test_ranking_partition_shapes_remain_unsupported(
+def test_ranking_field_and_computed_partition_shapes(
     tmp_path: Path, function_name: str, partition: tuple[str, ...]
 ) -> None:
     call = f"{function_name}()"
     source = _program(call=call, partition=partition)
-    if partition != ("id + 1",):
-        assert [item[0] for item in _accepted(tmp_path, source)] == ["ranking_value"]
-        return
-    message = (
-        f"Unsupported window computation for function {function_name}: "
-        f"window partition expression must be a direct field{LET_HINT}"
-    )
-    assert _diagnostics(check(tmp_path, source)) == [
-        _call_diagnostic("PIE-S2103", message, call)
-    ]
+    assert [item[0] for item in _accepted(tmp_path, source)] == ["ranking_value"]
 
 
 @pytest.mark.parametrize("function_name", FUNCTIONS)
@@ -385,19 +375,20 @@ def test_ranking_order_cardinality_and_direction_remain_unsupported(
 
 
 @pytest.mark.parametrize("function_name", FUNCTIONS)
-@pytest.mark.parametrize(
-    ("order", "hint"),
-    (("id + 1", LET_HINT), ("lower(label)", LET_HINT), ("1", "")),
-)
-def test_ranking_computed_order_fields_fail_closed(
-    tmp_path: Path, function_name: str, order: str, hint: str
+@pytest.mark.parametrize("order", ("id + 1", "lower(label)", "1"))
+def test_ranking_computed_order_fields_must_read_a_field(
+    tmp_path: Path, function_name: str, order: str
 ) -> None:
     call = f"{function_name}()"
+    source = _program(call=call, order=(order,))
+    if order != "1":
+        assert [item[0] for item in _accepted(tmp_path, source)] == ["ranking_value"]
+        return
     message = (
         f"Unsupported window computation for function {function_name}: "
-        f"window order expression must be a direct field{hint}"
+        "window order expression must be a direct field"
     )
-    result = check(tmp_path, _program(call=call, order=(order,)))
+    result = check(tmp_path, source)
     assert _diagnostics(result) == [_call_diagnostic("PIE-S2103", message, call)]
 
 

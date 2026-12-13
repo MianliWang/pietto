@@ -1929,7 +1929,8 @@ fn normalize_body(
     parameters: &[Id<QueryParameter>],
 ) -> NodeId {
     use pietto_semantic::semantic::modern_inputs::{
-        _lexical_any_scopes, later_let_reads, shadowed_input, unknown_let_input,
+        _lexical_any_scopes, later_let_reads, normalize_window_keys, shadowed_input,
+        unknown_let_input,
     };
     use pietto_semantic::semantic::relationship_predicates::_diagnostic;
 
@@ -2214,8 +2215,11 @@ fn normalize_body(
         }
     }
     if naming_declarations.is_empty() {
-        // Only windows: the check above leaves the body as written.
-        return definition.raw();
+        return normalize_window_keys(
+            ast,
+            definition.raw(),
+            Some(&mut |ast, before, after| any_trace.record(ast, before, after)),
+        );
     }
     let mut clause = body_view(ast, definition).let_clause;
     if !scalar_bindings.is_empty() {
@@ -2305,7 +2309,11 @@ fn normalize_body(
         Body::of(ast, rewritten).is_some(),
         "AssertionError: a rewritten body"
     );
-    rewritten
+    normalize_window_keys(
+        ast,
+        rewritten,
+        Some(&mut |ast, before, after| any_trace.record(ast, before, after)),
+    )
 }
 
 /// `replace(node, source_name=..., binding_name=...)`.
@@ -2364,10 +2372,11 @@ pub fn normalize_project_query_names(
         _tree_nodes(ast, source.script.raw())
             .into_iter()
             .any(|node| {
-                Body::of(ast, node).is_some_and(|body| {
-                    let view = body_view(ast, body);
-                    !view.naming_declarations.is_empty() || !view.named_windows.is_empty()
-                })
+                pietto_semantic::semantic::modern_inputs::has_computed_window_key(ast, node)
+                    || Body::of(ast, node).is_some_and(|body| {
+                        let view = body_view(ast, body);
+                        !view.naming_declarations.is_empty() || !view.named_windows.is_empty()
+                    })
             })
     });
     if !named {

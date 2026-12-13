@@ -1062,6 +1062,21 @@ def test_a_parameter_named_like_a_function_never_replaces_the_call(
     )
 
 
+def test_a_def_call_can_compute_inline_and_named_window_keys() -> None:
+    assert (
+        _errors(
+            SHAPES + DEFS + "query q:\n"
+            "    from rows\n"
+            "    let w = window(order by up(text))\n"
+            "    select:\n"
+            "        id\n"
+            "        r = row_number() window(partition by up(text) order by id)\n"
+            "        n = rank() window w\n"
+        )
+        == []
+    )
+
+
 REFUSED = {
     "window_call": (
         "query q:\n"
@@ -1080,26 +1095,6 @@ REFUSED = {
         "        r = lag(up(text)) window(\n"
         "            order by id)\n",
         (BODY_LINE + 4, 17, "a window computation", "up"),
-    ),
-    "partition_key": (
-        "query q:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        "        r = row_number() window(\n"
-        "            partition by up(text)\n"
-        "            order by id)\n",
-        (BODY_LINE + 5, 26, "a window computation", "up"),
-    ),
-    "named_window": (
-        "query q:\n"
-        "    from rows\n"
-        "    let w = window(\n"
-        "        order by up(text))\n"
-        "    select:\n"
-        "        id\n"
-        "        r = row_number() window w\n",
-        (BODY_LINE + 3, 18, "a window computation", "up"),
     ),
     "limit": (
         "table t:\n"
@@ -1123,6 +1118,16 @@ REFUSED = {
     "type_argument": (
         "shape S:\n    a: Decimal(abs(pos(9)), 2)\n",
         (BODY_LINE + 1, 20, "a type argument", "pos"),
+    ),
+    "grouped_window_key": (
+        "query q:\n"
+        "    from rows\n"
+        "    group by text\n"
+        "    select:\n"
+        "        text\n"
+        "        n = count()\n"
+        "        r = row_number() window(order by up(text))\n",
+        (BODY_LINE + 6, 42, "a window computation", "up"),
     ),
     "window_frame": (
         "query q:\n"

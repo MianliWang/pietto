@@ -179,7 +179,7 @@ def test_invalid_ntile_argument_uses_pie_s2104(tmp_path: Path, case: int) -> Non
 
 
 @pytest.mark.parametrize("case", range(12))
-def test_distribution_partition_shapes_remain_unsupported(
+def test_distribution_field_and_computed_partition_shapes(
     tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
@@ -192,7 +192,7 @@ def test_distribution_partition_shapes_remain_unsupported(
     source = _program(
         call=_distribution_call(function_name), partition=partitions[case // 3]
     )
-    assert _codes(tmp_path, source) == (["PIE-S2103"] if case // 3 == 2 else [])
+    assert _codes(tmp_path, source) == []
 
 
 @pytest.mark.parametrize("case", (*range(12), *range(15, 18)))
@@ -218,7 +218,7 @@ def test_distribution_order_cardinality_and_direction_remain_unsupported(
 
 
 @pytest.mark.parametrize("case", (0, 1, 2, *range(6, 18)))
-def test_distribution_computed_unknown_and_invalid_qualified_order_fields_fail_closed(
+def test_distribution_computed_order_fields_need_known_inputs(
     tmp_path: Path, case: int
 ) -> None:
     function_name = ("percent_rank", "cume_dist", "ntile")[case % 3]
@@ -230,9 +230,9 @@ def test_distribution_computed_unknown_and_invalid_qualified_order_fields_fail_c
         4: "rows.nested.observed_at",
         5: "lower(label)",
     }[scenario]
-    expected_code = "PIE-S2103" if scenario in {0, 5} else "PIE-S2102"
+    expected = [] if scenario in {0, 5} else ["PIE-S2102"]
     source = _program(call=_distribution_call(function_name), order=(order,))
-    assert _codes(tmp_path, source) == [expected_code]
+    assert _codes(tmp_path, source) == expected
 
 
 @pytest.mark.parametrize("case", range(6))

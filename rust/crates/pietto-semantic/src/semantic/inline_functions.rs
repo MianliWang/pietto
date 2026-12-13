@@ -1444,15 +1444,15 @@ pub fn _position_diagnostics(
     defined: &IndexMap<String, Id<FunctionDef>>,
 ) -> Vec<Arc<Diagnostic>> {
     let mut found = Vec::new();
-    let mut pending: Vec<(FieldValue, Option<&'static str>)> = roots
+    let mut pending: Vec<(FieldValue, Option<&'static str>, bool)> = roots
         .iter()
-        .map(|root| (FieldValue::Node(*root), None))
+        .map(|root| (FieldValue::Node(*root), None, false))
         .collect();
-    while let Some((value, position)) = pending.pop() {
+    while let Some((value, position, row_keys)) = pending.pop() {
         let raw = match value {
             FieldValue::Leaf => continue,
             FieldValue::Tuple(items) => {
-                pending.extend(items.into_iter().map(|item| (item, position)));
+                pending.extend(items.into_iter().map(|item| (item, position, row_keys)));
                 continue;
             }
             FieldValue::Node(raw) => raw,
@@ -1475,24 +1475,44 @@ pub fn _position_diagnostics(
             position = refused_position(NodeKind::TableFunctionFromClause);
         }
         let fields = ast.fields(raw);
-        let grouped = matches!(
+        let body = matches!(
             kind,
             NodeKind::TableDef | NodeKind::QueryDef | NodeKind::SelectBody
-        ) && fields
-            .iter()
-            .any(|(name, value)| *name == "group_by_clause" && !matches!(value, FieldValue::Leaf));
+        );
+        let grouped = body
+            && fields.iter().any(|(name, value)| {
+                *name == "group_by_clause" && !matches!(value, FieldValue::Leaf)
+            });
+        let joined = body
+            && fields.iter().any(|(name, value)| {
+                *name == "join_clauses"
+                    && matches!(value, FieldValue::Tuple(items) if !items.is_empty())
+            });
         for (name, child) in fields {
+            let row_keys = if body {
+                !joined
+                    && !grouped
+                    && matches!(name, "select_items" | "qualify_clause" | "named_windows")
+            } else {
+                row_keys
+            };
             if kind == NodeKind::CallExpr && name == "callee" {
                 continue;
             }
             let label = if kind == NodeKind::TableFunctionFromClause && name == "call" {
                 Some(_AS_TABLE_FUNCTION)
+            } else if row_keys
+                && kind == NodeKind::WindowSpec
+                && matches!(name, "partition_by" | "order_by")
+                && position == Some("in a window computation")
+            {
+                None
             } else if name == "order_by_clause" && grouped {
                 Some("in the ORDER BY of a grouped relation")
             } else {
                 position
             };
-            pending.push((child, label));
+            pending.push((child, label, row_keys));
         }
     }
     found

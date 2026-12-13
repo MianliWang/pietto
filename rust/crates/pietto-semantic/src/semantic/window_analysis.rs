@@ -683,6 +683,30 @@ pub fn _analyze_recognized_window_expression(
         None => let_value_types,
         Some(types) => Some(types),
     };
+    // Failed inline keys already report at their own expression. Never ask
+    // field resolution to diagnose a private binding as a source field.
+    if admission.is_none()
+        && let Some(lets) = key_lets
+        && !lets.is_empty()
+        && let Some(types) = window_bare_value_types
+        && let Some(name) = _window_name_reads(ast, source_expression, named_composition.as_ref())
+            .into_iter()
+            .map(|id| &ast.get(id).name)
+            .find(|name| {
+                name.starts_with(crate::semantic::modern_inputs::INLINE_WINDOW_KEY)
+                    && !types.contains_key(*name)
+            })
+    {
+        let reason = "window key type must be concrete";
+        let reported = let_expressions
+            .and_then(Lets::values)
+            .is_some_and(|values| values.erroneous.contains(name));
+        admission = Some(Arc::new(if reported {
+            _WindowComputationAdmissionFailure::silent(reason)
+        } else {
+            _WindowComputationAdmissionFailure::new(reason)
+        }));
+    }
     if semantic_aggregate_call_name(ast, Expr::CallExpr(source_call))
         .is_some_and(|name| _WINDOW_AGGREGATE_NAMES.contains(&name.as_str()))
         && allow_aggregate_windows

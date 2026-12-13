@@ -472,21 +472,16 @@ query inline_hidden:
 """,
     )
 
-    # Before: PIE-S2102 "Unknown field: k" at each read of `k`; then
-    # PIE-S2103 also at 19:13 (`plain`) and 67:9 (`hidden`), and without the
-    # `let` hint at 89:13 and 94:13 (`inline`, `inline_hidden`).
+    # The inline row keys are valid in SELECT and QUALIFY.
     assert cli.main(["check", "--project", str(root)]) == 1
     text = capsys.readouterr()
     assert text.out == ""
     order = "window order expression must be a direct field"
-    hint = "; compute it in a `let` and name that `let` in the window"
     assert text.err == (
         f"main.pietto:31:13 {_UNSUPPORTED_WINDOW} first_value: window partition "
         "expression must be a direct field\n"
         f"main.pietto:57:13 {_UNSUPPORTED_WINDOW} rank: {order}\n"
         f"main.pietto:81:9 {_UNSUPPORTED_WINDOW} row_number: {order}\n"
-        f"main.pietto:89:13 {_UNSUPPORTED_WINDOW} row_number: {order}{hint}\n"
-        f"main.pietto:94:13 {_UNSUPPORTED_WINDOW} row_number: {order}{hint}\n"
     )
 
 

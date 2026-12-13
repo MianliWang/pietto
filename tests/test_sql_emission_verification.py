@@ -147,6 +147,43 @@ def _column_by_label(sql: str) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("position", ("selected", "named", "qualify", "aggregate"))
+def test_row_window_keys_equal_explicit_let_staging(target, position):
+    """Ordering by the same key twice must preserve both occurrences."""
+
+    def sql(explicit):
+        body = (
+            "def shifted(n: Int) -> Int | None: return n + 1\n"
+            "query result:\n    from rows\n"
+        )
+        group, order = "not flag", "shifted(id)"
+        if explicit:
+            body += f"    let g = {group}\n    let k = {order}\n    let j = {order}\n"
+            group, order, again = "g", "k", "j"
+        else:
+            again = order
+        spec = f"window(partition by {group} order by {order} desc, id, {again})"
+        if position == "named":
+            body += f"    let spec = {spec}\n"
+            spec = "window spec"
+        body += "    select:\n        record_id = id\n"
+        if position == "qualify":
+            body += f"    qualify row_number() {spec} <= 2\n"
+        else:
+            call = "count(id)" if position == "aggregate" else "row_number()"
+            body += f"        w = {call} {spec}\n"
+        result = _build(_item(target, body, key=_int_key(target, -100, 100, width=16)))
+        if target == "mysql" and position == "aggregate":
+            assert _refusal(result) == [
+                ("PIE-B1003", "window_aggregate_approved_non_support_on_mysql")
+            ]
+            return None
+        return _sql(result)
+
+    assert sql(False) == sql(True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("extended_first", (False, True))
 def test_each_named_use_keeps_its_own_complete_window(target, extended_first):
     """Named output windows equal an independent inline control, in both orders."""

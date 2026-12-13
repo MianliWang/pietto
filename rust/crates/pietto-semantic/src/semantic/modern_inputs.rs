@@ -17,8 +17,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AstNode, AuthoredJoinKind, Definition, Expr, FromClause, Id, JoinClause,
-    LetBinding, LetClause, NameExpr, NamedWindowDeclaration, NodeId, NodeKind, QueryLetDeclaration,
-    QueryParameter, Script, ShapeDef, TypeExpr,
+    LetBinding, LetClause, NameExpr, NamedWindowDeclaration, NodeId, NodeKind, QueryDef,
+    QueryLetDeclaration, QueryParameter, Script, SelectBody, ShapeDef, TableDef, TypeExpr,
+    WindowSpec,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 
@@ -128,6 +129,182 @@ macro_rules! with_expression {
 fn checked<T: AstNode>(ast: &mut Ast, node: T) -> Id<T> {
     ast.push_checked(node)
         .unwrap_or_else(|error| panic!("{error}"))
+}
+
+// '$' cannot occur in a source identifier.
+pub(crate) const INLINE_WINDOW_KEY: &str = "$window";
+
+fn needs_key_binding(ast: &Ast, key: Expr) -> bool {
+    // A def may expand to a field. Its argument still has a type contract.
+    !ast.inlined_arguments(key).is_empty()
+        || !matches!(key, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+}
+
+pub fn has_computed_window_key(ast: &Ast, id: NodeId) -> bool {
+    ast.cast::<WindowSpec>(id).is_some_and(|spec| {
+        let spec = ast.get(spec);
+        spec.partition_by
+            .iter()
+            .any(|key| needs_key_binding(ast, *key))
+            || spec
+                .order_by
+                .iter()
+                .any(|item| needs_key_binding(ast, ast.get(*item).expression))
+    })
+}
+
+/// After names and def calls have been resolved, give each inline row key
+/// its own private binding at the authored expression's span. As with a
+/// source let, the single-file route expands its value and the project
+/// route materializes it before the window. Key order and duplicates stay
+/// on the spec, including an inherited one. No frame or value is rewritten.
+pub fn normalize_window_keys(
+    ast: &mut Ast,
+    owner: NodeId,
+    observer: Option<OccurrenceObserver<'_>>,
+) -> NodeId {
+    macro_rules! body {
+        ($ast:expr, $owner:expr, |$id:ident| $expr:expr) => {
+            if let Some($id) = $ast.cast::<TableDef>($owner) {
+                $expr
+            } else if let Some($id) = $ast.cast::<QueryDef>($owner) {
+                $expr
+            } else if let Some($id) = $ast.cast::<SelectBody>($owner) {
+                $expr
+            } else {
+                return $owner;
+            }
+        };
+    }
+    let clause = body!(ast, owner, |id| {
+        let node = ast.get(id);
+        if !node.join_clauses.is_empty() || node.group_by_clause.is_some() {
+            return owner;
+        }
+        if node.named_windows.is_empty()
+            && node.qualify_clause.is_none()
+            && !node.select_items.iter().any(|item| {
+                matches!(ast.get(*item).expression, Expr::WindowExpr(id)
+                if has_computed_window_key(ast, ast.get(id).spec.raw()))
+            })
+        {
+            return owner;
+        }
+        node.let_clause
+    });
+    let lets = clause
+        .into_iter()
+        .flat_map(|id| &ast.get(id).bindings)
+        .map(|id| {
+            let binding = ast.get(*id);
+            (binding.name.clone(), binding.expression)
+        })
+        .collect();
+    let mut bindings: Vec<Id<LetBinding>> = Vec::new();
+    _rebuild(
+        ast,
+        owner,
+        &mut |ast, before, after| {
+            if before == owner && !bindings.is_empty() {
+                let mut clause =
+                    clause
+                        .map(|id| ast.get(id).clone())
+                        .unwrap_or_else(|| LetClause {
+                            span: ast.get(bindings[0]).span.clone(),
+                            bindings: Vec::new(),
+                        });
+                clause.bindings.append(&mut bindings);
+                // SELECT precedes named windows in the AST. Interleave the
+                // keys and row lets in source order for typing and errors.
+                clause.bindings.sort_by_key(|id| position(ast, id.raw()));
+                let clause = checked(ast, clause);
+                return body!(ast, after, |id| {
+                    let mut node = ast.get(id).clone();
+                    node.let_clause = Some(clause);
+                    checked(ast, node).raw()
+                });
+            }
+            let Some(id) = ast.cast::<WindowSpec>(after) else {
+                return after;
+            };
+            let mut spec = ast.get(id).clone();
+            let start = bindings.len();
+            let mut bind = |ast: &mut Ast, expression: Expr| {
+                if !needs_key_binding(ast, expression)
+                    || !crate::semantic::window_input_analysis::is_key_value(
+                        ast,
+                        expression,
+                        &lets,
+                        &BTreeSet::new(),
+                    )
+                {
+                    return expression;
+                }
+                let name = format!("{INLINE_WINDOW_KEY}{}", bindings.len());
+                // An identity def returns its argument with that argument's
+                // span, while a failed contract reports at the outer call.
+                let span = ast.inlined_arguments(expression).last().map_or_else(
+                    || span(ast, expression.raw()).clone(),
+                    |arg| arg.call.clone(),
+                );
+                bindings.push(checked(
+                    ast,
+                    LetBinding {
+                        span: span.clone(),
+                        name: name.clone(),
+                        expression,
+                    },
+                ));
+                Expr::NameExpr(checked(ast, NameExpr { span, name }))
+            };
+            for key in &mut spec.partition_by {
+                *key = bind(ast, *key);
+            }
+            for item in &mut spec.order_by {
+                let key = ast.get(*item).expression;
+                let bound = bind(ast, key);
+                if bound != key {
+                    *item = with_expression!(ast, *item, bound);
+                }
+            }
+            if bindings.len() == start {
+                after
+            } else {
+                checked(ast, spec).raw()
+            }
+        },
+        observer,
+    )
+}
+
+pub fn normalize_script_window_keys(
+    ast: &mut Ast,
+    script: Id<Script>,
+    mut observer: Option<OccurrenceObserver<'_>>,
+) -> Id<Script> {
+    let mut node = ast.get(script).clone();
+    let relations = relations_by_name(ast, script);
+    for definition in &mut node.definitions {
+        let Some(body) = TableDefOrQueryDef::of(*definition) else {
+            continue;
+        };
+        // A missing or ambiguous input has no row in which to bind an
+        // expression. Keep the authored key for ordinary error recovery.
+        let input = of_owner!(ast, body, |b| b.from_clause);
+        if relations
+            .get(&ast.get(input).source_name)
+            .is_none_or(|items| items.len() != 1)
+        {
+            continue;
+        }
+        let owner = normalize_window_keys(ast, definition.raw(), lend(&mut observer));
+        *definition = Definition::of(ast, owner).expect("a relation");
+    }
+    if node.definitions == ast.get(script).definitions {
+        script
+    } else {
+        checked(ast, node)
+    }
 }
 
 fn position(ast: &Ast, raw: NodeId) -> (u32, u32) {

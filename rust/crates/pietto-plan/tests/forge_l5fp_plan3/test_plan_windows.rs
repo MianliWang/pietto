@@ -805,27 +805,33 @@ fn test_old_verified_ir_does_not_certify_new_hidden_binding_ledger() {
 
 /// tests/test_plan_windows.py::test_hidden_early_rejection_and_unresolved_attempts_preserve_kernel_outcome
 ///
-/// The `observe` stub is the `prepare_inputs` counter: the result is refused and preparation
-/// looks up exactly the inputs it reaches. No Rust seam: the kernel-only rerun
+/// The `observe` stub is the `prepare_inputs` counter: preparation looks up exactly
+/// the inputs it reaches on refused and admitted keys. No Rust seam: the kernel-only rerun
 /// (`analyze_window_computation` without `prepare_inputs`) whose equal diagnostics Python
 /// compares, and the attempt's `input_uses` presence (the attempt is not reachable from a
 /// refused result's Rust roots).
 #[test]
 fn test_hidden_early_rejection_and_unresolved_attempts_preserve_kernel_outcome() {
     let prefix = (HIDDEN_SOURCES[0].1.split("    qualify:").next()).expect("prefix");
-    for (body, lookups) in [
-        ("row_number(1) window(order by id) <= 3", 0),
-        ("row_number() window(order by missing) <= 3", 1),
+    for (body, accepted, lookups) in [
+        ("row_number(1) window(order by id) <= 3", false, 0),
+        ("row_number() window(order by missing) <= 3", false, 1),
+        (
+            "row_number() window(partition by 1 + 2 order by id) <= 3",
+            false,
+            1,
+        ),
         (
             "row_number() window(partition by id + 1 order by id) <= 3",
-            1,
+            true,
+            2,
         ),
     ] {
         let source = format!("{prefix}    qualify:\n        {body}\n");
         let before = calls();
         let mut ast = Ast::new();
         let completed = forge::completed(&mut ast, "hidden_early_rejection", &source);
-        assert!(!completed.ok, "{body}");
+        assert_eq!(completed.ok, accepted, "{body}");
         assert_eq!(since(&before, PREPARE), lookups, "{body}");
     }
 }

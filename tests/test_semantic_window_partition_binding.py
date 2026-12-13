@@ -251,9 +251,9 @@ def test_unknown_computed_and_invalid_qualified_local_order_fields_preserve_diag
 ) -> None:
     function_name = IDENTITIES[case % 6]
     order = ("missing", "wrong.observed_at", "id + 1")[case // 6]
-    expected = "PIE-S2103" if case // 6 == 2 else "PIE-S2102"
+    expected = [] if case // 6 == 2 else ["PIE-S2102"]
     source = _program(call=_call(function_name), partition=("id",), order=(order,))
-    assert [item.code for item in _checked(tmp_path, source)] == [expected]
+    assert [item.code for item in _checked(tmp_path, source)] == expected
 
 
 @pytest.mark.parametrize("case", range(12))

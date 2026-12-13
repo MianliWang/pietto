@@ -15,10 +15,6 @@ import pytest
 from _pietto_cli_public import Run, check, project, run
 
 UNKNOWN_FUNCTION = "PIE-S2103"
-UNSUPPORTED_WINDOW = (
-    "Unsupported window computation for function row_number: window {} expression"
-    " must be a direct field; compute it in a `let` and name that `let` in the window"
-)
 
 
 def _program(
@@ -281,24 +277,13 @@ def test_wrong_row_number_arity_uses_pie_s2104(tmp_path: Path, arguments: str) -
 
 
 @pytest.mark.parametrize(
-    ("partition", "message"),
-    (
-        (("id",), None),
-        (("id", "label"), None),
-        (("rows.id",), None),
-        (("id + 1",), UNSUPPORTED_WINDOW.format("partition")),
-    ),
+    "partition", (("id",), ("id", "label"), ("rows.id",), ("id + 1",))
 )
-def test_partition_shapes_remain_unsupported(
-    tmp_path: Path, partition: tuple[str, ...], message: str | None
+def test_field_and_computed_partition_shapes(
+    tmp_path: Path, partition: tuple[str, ...]
 ) -> None:
     source = _program(partition=partition)
-    if message is None:
-        assert [item[0] for item in _accepted(tmp_path, source)] == ["rn"]
-    else:
-        assert _diagnostics(check(tmp_path, source)) == [
-            (UNKNOWN_FUNCTION, message, 9, 14)
-        ]
+    assert [item[0] for item in _accepted(tmp_path, source)] == ["rn"]
 
 
 @pytest.mark.parametrize(
@@ -310,6 +295,8 @@ def test_partition_shapes_remain_unsupported(
         (("observed_at",), "asc"),
         (("observed_at",), "desc"),
         (("rows.observed_at",), "asc"),
+        (("id + 1",), "asc"),
+        (("lower(label)",), "desc"),
     ),
 )
 def test_local_order_cardinality_and_direction_remain_unsupported(
@@ -335,8 +322,6 @@ def test_local_order_cardinality_and_direction_remain_unsupported(
 @pytest.mark.parametrize(
     ("order", "diagnostic"),
     (
-        ("id + 1", (UNKNOWN_FUNCTION, UNSUPPORTED_WINDOW.format("order"), 9, 14)),
-        ("lower(label)", (UNKNOWN_FUNCTION, UNSUPPORTED_WINDOW.format("order"), 9, 14)),
         (
             "1",
             (
@@ -360,10 +345,66 @@ def test_local_order_cardinality_and_direction_remain_unsupported(
         ("rn", ("PIE-S2102", "Unknown field: rn", 11, 17)),
     ),
 )
-def test_computed_unknown_and_invalid_qualified_order_fields_fail_closed(
+def test_constant_unknown_and_invalid_qualified_order_fields_fail_closed(
     tmp_path: Path, order: str, diagnostic: tuple[str, str, int, int]
 ) -> None:
     assert _diagnostics(check(tmp_path, _program(order=(order,)))) == [diagnostic]
+
+
+@pytest.mark.parametrize(
+    ("key", "code", "text"),
+    (
+        ("missing + 1", "PIE-S2102", "Unknown field: missing"),
+        ("unknown_fn(id)", "PIE-S2103", "Unknown function: unknown_fn"),
+        (
+            "same(label)",
+            "PIE-S2395",
+            "Invalid argument for def same at position 1 (n): expected Int, got Text",
+        ),
+        (
+            "shifted(label)",
+            "PIE-S2395",
+            "Invalid argument for def shifted at position 1 (n): expected Int, got Text",
+        ),
+    ),
+)
+def test_inline_window_key_errors_report_the_authored_operand(
+    tmp_path: Path, key: str, code: str, text: str
+) -> None:
+    program = (
+        "def same(n: Int) -> Int: return n\n"
+        "def shifted(n: Int) -> Int | None: return n + 1\n" + _program(order=(key,))
+    )
+    root = project(tmp_path, {"main.pietto": program})
+    single = check(tmp_path, program)
+    explicit = run("check", "--project", str(root), "--format", "json")
+    assert _diagnostics(single) == _diagnostics(explicit) == [(code, text, 13, 17)]
+
+
+def test_bad_named_and_selected_keys_preserve_source_order(tmp_path: Path) -> None:
+    program = """shape Row:
+    id: Int
+source rows: Row = postgres.table("app.rows")
+query q:
+    from rows
+    let w = window(order by missing + 1)
+    let z = unknown + 1
+    select:
+        n = rank() window w
+        r = row_number() window(order by other + 1)
+"""
+    root = project(tmp_path, {"main.pietto": program})
+    single = check(tmp_path, program)
+    explicit = run("check", "--project", str(root), "--format", "json")
+    assert (
+        _diagnostics(single)
+        == _diagnostics(explicit)
+        == [
+            ("PIE-S2102", "Unknown field: missing", 6, 29),
+            ("PIE-S2102", "Unknown field: unknown", 7, 13),
+            ("PIE-S2102", "Unknown field: other", 10, 42),
+        ]
+    )
 
 
 @pytest.mark.parametrize("kind", ("table", "query"))

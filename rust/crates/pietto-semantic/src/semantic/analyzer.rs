@@ -79,7 +79,9 @@ use crate::semantic::model::{
     CheckMode, DecimalPrecisionScale, EffectiveNullability, LetScopeSemanticInfo, ResolvedType,
     RowField, RowSchema, SemanticModel, SemanticResult, TypeKind, ValueTypeKind,
 };
-use crate::semantic::modern_inputs::{bind_script_relationship_predicates, normalize_query_names};
+use crate::semantic::modern_inputs::{
+    bind_script_relationship_predicates, normalize_query_names, normalize_script_window_keys,
+};
 use crate::semantic::null_warnings::null_warnings;
 use crate::semantic::ordered_values::ordered_value_diagnostics;
 use crate::semantic::relation_cycles::{
@@ -370,9 +372,6 @@ pub fn _analyze_script(
         &IndexMap::new(),
         None,
     );
-    let existence_generators =
-        rebind_existence_generators(ast, before_inlining, script, &existence_generators);
-    let any_uses = collect_any_values(ast, script, &any_trace);
     if !inline_diagnostics.is_empty() {
         let dropped = drop_repeated_operand_diagnostics(ast, parsed, &inline_diagnostics);
         let diagnostics = name_uncallable_calls(ast, &dropped, !single_file, &[parsed]);
@@ -388,6 +387,10 @@ pub fn _analyze_script(
             script,
         );
     }
+    let script = normalize_script_window_keys(ast, script, Some(&mut recorder(&mut any_trace)));
+    let existence_generators =
+        rebind_existence_generators(ast, before_inlining, script, &existence_generators);
+    let any_uses = collect_any_values(ast, script, &any_trace);
     let Ok(result) = _analyze(
         ast,
         shadows,

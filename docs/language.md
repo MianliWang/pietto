@@ -4705,11 +4705,12 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   discarded occurrence retains its own scope and validation obligations.
 - Positions: a call is refused (PIE-S2397), in a def body as anywhere else,
   where the written form must be a literal, a field or a window call that
-  Pietto checks by a rule of its own: inside a window computation (a window
-  function's arguments, PARTITION BY, ORDER BY, frame or a named window), as
-  a table function or in its input, LIMIT, a VALUES row, a source connector,
-  a type argument, and the ORDER BY of a grouped relation; the message names
-  the innermost such position. A window
+  Pietto checks by a rule of its own. This includes the window function
+  itself, its arguments and the frame. A call can compute a row key in
+  PARTITION BY or ORDER BY, including in a named window. Other refusals
+  include a call as a table function or in its input, LIMIT, a VALUES row,
+  a source connector, a type argument and the ORDER BY of a grouped relation.
+  The message names the innermost such position. A window
   call may itself be an argument, as in a
   QUALIFY `top(row_number() window(order by id))`. Anywhere else the argument's type
   and nullability are checked wherever the expansion is typed. These
@@ -6787,31 +6788,26 @@ either order; a rank beside a `SMALLINT` or `INT` column is refused with
 PIE-B1002 `set_column_physical_representation_mismatch`. PostgreSQL's SQL is
 unchanged.
 Partition and resolved order items preserve source order, duplicates,
-qualification, and direction. Each item names an input field or a `let`: an
-expression written there reports PIE-S2103 (`window partition expression must
-be a direct field` or `window order expression must be a direct field`) at the
-window call, and a `def` call written there PIE-S2397. To order or partition
-by a computed value, bind it with `let` and name the binding; where that works
-and the expression reads an input field, the PIE-S2103 message ends with
-``; compute it in a `let` and name that `let` in the window``. A `let` name
-there stands for its value once its `let` names and `def` calls are expanded:
-a field, such as with `k = t`, is read as that field; a value computed from
-input fields with literals, operators, conditional expressions, casts and
-scalar or `def` calls, such as with `k = lower(t)`, `k = score != 3` or
-`k = shifted(score)`, is a key of that value, in a selected window, a named
-window and a QUALIFY window, an aggregate window included; and a value that
-reads no input field, such as with `k = 3`, `k = -3` or `k = 1 + 2`, which
-orders nothing, or that reads anything else, such as an `any(...)` or an
-aggregate, is PIE-S2103 at the window call. A single file writes a computed
+qualification, and direction. Over a single ungrouped input a window key can
+name an input field or a row `let`, or compute a value from input fields
+directly. For example, `row_number() window(partition by lower(category)
+order by score + 1 desc, id)` has the same keys as naming the two expressions
+with `let` and using those names. Selected windows, named windows, aggregate
+windows and windows in QUALIFY share this rule.
+
+A computed key can use literals, operators, conditional expressions, casts,
+scalar built-ins and scalar `def` calls. After expanding `let` names and `def`
+calls, a key that reads no input field, such as `3`, `-3` or `1 + 2`, or
+uses an aggregate or `any(...)`, is PIE-S2103 at the window call.
+A single file writes a computed
 key's value in the window specification (`PARTITION BY ("category" <> 'x')`);
 an EXPLICIT_MODULES project computes it in the stage before the window and
 orders or partitions by that column. A computed key that may be None is
 ordered as a nullable field key is. A grouped window, whose keys are GROUP BY
 keys and aggregates, and a window over JOIN inputs, in single files and
-projects, keep the field-only rule: a computed `let` key there is PIE-S2103,
-and an expression written there gets no hint. A computed key that reads a
-query parameter stays PIE-S2355. Single-file MySQL refuses a key that names a
-computed Text `let` (PIE-B1000, `MySQL does not support a computed Text window
+projects, keep the field-only rule. A computed key that reads a
+query parameter stays PIE-S2355. Single-file MySQL refuses a computed Text
+key (PIE-B1000, `MySQL does not support a computed Text window
 key`): MySQL could compare such a value under the connection collation rather
 than a column's. A two-database differential (PostgreSQL 18.6, MySQL 8.4.12)
 of the other computed keys, single file and project, matched the expected

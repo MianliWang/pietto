@@ -105,8 +105,27 @@ def test_postgres_exact_sql_bytes_for_all_identities(
     assert run.text == f"-- windows\n{sql};\n"
 
 
-# A window key may name a `let` computed from input fields, also through a
-# `def` call; the inline expression stays refused (PIE-S2103).
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_inline_window_keys_match_let_values_and_preserve_nullable_order(
+    tmp_path: Path, dialect: str
+) -> None:
+    header = _source_connector("postgresql" if dialect == "postgres" else "mysql")
+    header += (
+        "def shifted(n: Int) -> Int | None: return n + 1\n"
+        "query result:\n    from rows\n    let delta = amount + 1\n"
+    )
+    spec = "window(partition by shifted(id) order by delta + 1 desc, id)"
+    selected = "    select:\n        id\n        r = row_number() window w\n"
+    inline = header + f"    let w = {spec}\n" + selected
+    explicit = (
+        header + "    let p = shifted(id)\n    let k = delta + 1\n"
+        "    let w = window(partition by p order by k desc, id)\n" + selected
+    )
+    result = cli_public.emit_sql(tmp_path, inline, dialect)
+    control = cli_public.emit_sql(tmp_path, explicit, dialect)
+    assert control.code == 0, control.err
+    assert result == control
+    assert "PARTITION BY" in result.text and "DESC" in result.text
 
 
 def test_public_sql_has_no_mysql_emitter_and_package_has_no_version() -> None:
