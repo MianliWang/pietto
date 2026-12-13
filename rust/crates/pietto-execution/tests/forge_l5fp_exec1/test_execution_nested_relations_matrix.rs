@@ -120,6 +120,7 @@ fn public_call(
             Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
                 MySQLDeploymentPremise {
                     schemas: names(&[]),
+                    verify_keys: pietto_execution::py::Value::Bool(false),
                 },
             ))),
         )

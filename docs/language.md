@@ -874,8 +874,8 @@ otherwise the evidence remains lax and usable under standard equality.
 This does not claim catalog enforcement, DDL, or physical database UNIQUE
 behavior. The data is checked against declared keys only by an execution
 attempt of a statement that joins sources and aggregates: always on
-`sqlite_file` and `duckdb_arrow`, and on `postgres_rows` and `postgres_adbc`
-with the premise's `verify_keys=True`
+`sqlite_file` and `duckdb_arrow`, and on `postgres_rows`, `postgres_adbc` and
+`mysql_rows` with the premise's `verify_keys=True`
 ([Declared-key verification](execution.md#declared-key-verification)). A
 `unique(...)` key over a `Float` field means that
 no two rows are `==` equal, so a source holding both `-0.0` and `0.0` in that
@@ -2245,10 +2245,10 @@ query order_prices:
   of several tied rows: without such a unique the JOIN is refused
   (PIE-S2386), and the message names the unique to declare or the key to
   match. A table, a query or a `let NAME:` block is no such input
-  (PIE-S2386). The unique is a trusted declaration, checked at run time only
-  where a statement that also aggregates is executed with key checks
-  ([Types and shapes](#types-and-shapes)): on data that breaks it, a single
-  file returns one of the tied rows and a project returns each of them.
+  (PIE-S2386). The unique is a trusted declaration. A project that also
+  aggregates can check it at run time ([Types and shapes](#types-and-shapes)).
+  If the check runs, duplicate keys fail the attempt. Without the check, a
+  single file returns one of the tied rows and a project returns each of them.
 - **None.** A `None` key or time, on either side, matches nothing. A matched
   row whose other fields are `None` is still a match.
 - **Rows.** `asof left join` keeps every earlier row, with the joined fields
@@ -5975,8 +5975,8 @@ PIE-S2104 `Internal ORDER BY is only supported by string_agg, first and last`.
 
 `unique(...)` is a trusted declaration that Pietto checks against the data
 only in an execution attempt of a statement that joins sources and
-aggregates, on `sqlite_file`, `duckdb_arrow`, and the PostgreSQL routes with
-`verify_keys=True` ([Declared-key verification](execution.md#declared-key-verification)):
+aggregates, on `sqlite_file`, `duckdb_arrow`, and the PostgreSQL and MySQL
+routes with `verify_keys=True` ([Declared-key verification](execution.md#declared-key-verification)):
 elsewhere, over rows that break it, PostgreSQL returns the value of one of
 the tied rows, silently, as for an asof JOIN. `ARRAY_AGG` collects the group's values per item,
 so the memory of a `first` or `last` is linear in the group.

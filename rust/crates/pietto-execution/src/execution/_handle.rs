@@ -315,6 +315,11 @@ pub trait Owner: Send + Sync + std::fmt::Debug {
     fn attempt(&self) -> String;
     /// `composition.attempt_facts(owner)`.
     fn attempt_facts(&self) -> AttemptFacts;
+    /// Phase87: the attempt failed in a declared-key scan that its own statement bound ended
+    /// before the deadline (`mysql_rows`' `MAX_EXECUTION_TIME`), which is PIE-R3002.
+    fn statement_bound(&self) -> bool {
+        false
+    }
     /// `owner.open()`.
     ///
     /// # Errors
@@ -451,6 +456,10 @@ trait RouteAttempt: AttemptOwner + Send + 'static {
     fn exit(&mut self, error: Option<PlanRaised>);
     /// The owner's thread, once (see [`OwnerThread`]).
     fn take_timer(&mut self) -> Option<OwnerThread>;
+    /// [`Owner::statement_bound`].
+    fn statement_bound(&self) -> bool {
+        false
+    }
 }
 
 /// A class name for the owner's `&'static` failure kind: each distinct name is leaked once.
@@ -609,6 +618,9 @@ impl RouteAttempt for MySQLExecution {
             ended,
         })
     }
+    fn statement_bound(&self) -> bool {
+        self.key_scan_bound
+    }
 }
 
 /// A remote route's prepared owner (`composition.prepare_attempt`,
@@ -675,6 +687,9 @@ impl<E: RouteAttempt> Owner for RouteOwner<E> {
     }
     fn take_thread(&self) -> Option<OwnerThread> {
         self.owner().take_timer()
+    }
+    fn statement_bound(&self) -> bool {
+        self.owner().statement_bound()
     }
 }
 
@@ -984,6 +999,7 @@ impl ResultHandle {
                 facts.deadline,
                 facts.connected,
                 driver_error(&caught.module),
+                self._owner.statement_bound(),
             )
         };
         if refusal.code == "PIE-R3006"
@@ -1263,13 +1279,10 @@ pub fn execute(
         _ => None,
     };
     // Python hands `request_premise.schemas` on unchanged (D39-1): the owner's scope check
-    // refuses a non-tuple, and a PostgreSQL `verify_keys` that is not exactly a `bool`.
+    // refuses a non-tuple, and a `verify_keys` that is not exactly a `bool`.
     let (schemas, verify_keys) = match premise {
         Value::Object(Instance::PostgresDeploymentPremise(premise)) => premise.private(),
-        Value::Object(Instance::MySQLDeploymentPremise(premise)) => (
-            crate::execution::_access::private_schemas(&premise.schemas),
-            false,
-        ),
+        Value::Object(Instance::MySQLDeploymentPremise(premise)) => premise.private(),
         _ => unreachable!("checked above"),
     };
     let shared_limits = Arc::new(private_limits.clone());
@@ -1316,6 +1329,7 @@ pub fn execute(
             template,
             Arc::new(public.private()),
             schemas,
+            verify_keys,
             shared_limits,
             isolation,
             values,

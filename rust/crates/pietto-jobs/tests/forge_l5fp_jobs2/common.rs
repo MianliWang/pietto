@@ -360,6 +360,7 @@ pub fn open_owner(binding: &Arc<ExecutionBinding>, route: &str, password: &str) 
                 sources,
                 schemas: vec!["phase66".to_owned()],
                 basis,
+                verify_keys: false,
             });
             let request = prepare(Access::MySQLAccess(access), None, None, Some(premise));
             Owner::MySQL(MySQLExecution::new(request).expect("MySQLExecution"))

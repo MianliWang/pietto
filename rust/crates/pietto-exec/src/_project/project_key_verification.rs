@@ -49,6 +49,7 @@ pub fn verify_keys(request: &ExecutionRequest) -> bool {
         .as_ref()
         .is_some_and(|p| p.verify_keys)
         || (request.postgres_adbc_deployment.as_ref()).is_some_and(|p| p.verify_keys)
+        || (request.mysql_deployment.as_ref()).is_some_and(|p| p.verify_keys)
 }
 
 /// The keys an attempt of `request` checks, in compiled source order then each source's key order:
@@ -169,21 +170,56 @@ fn source_keys(
 /// # Errors
 /// `SourceAdmissionError` `SOURCE_IDENTIFIER` for an identifier the route cannot quote.
 pub fn postgres_key_scan(key: &RelationKey) -> Result<String, Raised> {
+    key_scan(key, "postgres", "SELECT 1", |field, column| {
+        if field.type_name == "Text" {
+            format!("{column} COLLATE \"C\"")
+        } else {
+            column
+        }
+    })
+}
+
+/// The MySQL scan of one key, as [`postgres_key_scan`]'s with the route's backquotes: `Text`
+/// compares by its bytes (`COLLATE utf8mb4_0900_bin`), and a `Float` field groups `-0.0` with
+/// `0.0` through `CASE` (a plain GROUP BY splits them beside a wide key or in a MEMORY temporary
+/// table: P87 S0 P1c). The server ends it after `remaining` seconds, at most 10 s
+/// (`MAX_EXECUTION_TIME`, never 0, which would set no limit), so it never runs on after its
+/// client has stopped reading (S0 P4b); `SQL_BIG_RESULT` sorts instead of filling a temporary
+/// table (S0 P2: 2.65 s against 175-232 s for 4M `Text` rows; the `CASE` holds either way).
+///
+/// # Errors
+/// As [`postgres_key_scan`]'s.
+pub fn mysql_key_scan(key: &RelationKey, remaining: f64) -> Result<String, Raised> {
+    let ms = (remaining * 1000.0).ceil().clamp(1.0, 10_000.0) as u64;
+    let head = format!("SELECT /*+ MAX_EXECUTION_TIME({ms}) */ SQL_BIG_RESULT 1");
+    key_scan(key, "mysql", &head, |field, column| {
+        match field.type_name.as_str() {
+            "Text" => format!("{column} COLLATE utf8mb4_0900_bin"),
+            "Float" => format!("CASE WHEN {column} = 0 THEN 0e0 ELSE {column} END"),
+            _ => column,
+        }
+    })
+}
+
+/// `{head} FROM <relation> WHERE (k IS NOT NULL) AND ... GROUP BY <group(k)>, ... HAVING
+/// (count(*) > 1) LIMIT 1`, each identifier quoted as `family` quotes it.
+fn key_scan(
+    key: &RelationKey,
+    family: &str,
+    head: &str,
+    group: impl Fn(&KeyField, String) -> String,
+) -> Result<String, Raised> {
     let quote = |value: &str| {
-        identifier(value, "postgres").map_err(|error| Raised::new("SourceAdmissionError", &error.0))
+        identifier(value, family).map_err(|error| Raised::new("SourceAdmissionError", &error.0))
     };
     let (mut tests, mut groups) = (Vec::new(), Vec::new());
     for field in &key.fields {
         let column = quote(&field.column)?;
         tests.push(format!("({column} IS NOT NULL)"));
-        groups.push(if field.type_name == "Text" {
-            format!("{column} COLLATE \"C\"")
-        } else {
-            column
-        });
+        groups.push(group(field, column));
     }
     Ok(format!(
-        "SELECT 1 FROM {}.{} WHERE {} GROUP BY {} HAVING (count(*) > 1) LIMIT 1",
+        "{head} FROM {}.{} WHERE {} GROUP BY {} HAVING (count(*) > 1) LIMIT 1",
         quote(&key.namespace)?,
         quote(&key.name)?,
         tests.join(" AND "),

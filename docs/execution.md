@@ -773,9 +773,15 @@ and fresh trust, source, value and deployment inputs.
   password and cannot be pickled or copied. `ca_file` is required; Pietto
   verifies both the certificate and server identity. `account` and `roles`
   are checked against the freshly observed session context.
-- `MySQLDeploymentPremise(schemas)` is the same operator commitment for the
-  query's MySQL sources. The schemas must cover every source and cannot name
-  `mysql`, `sys`, `information_schema` or `performance_schema`. A MySQL query
+- `MySQLDeploymentPremise(schemas, *, verify_keys=False)` is the same operator
+  commitment for the query's MySQL sources. The schemas must cover every source
+  and cannot name `mysql`, `sys`, `information_schema` or
+  `performance_schema`. `verify_keys` is as on the PostgreSQL premise: with
+  `verify_keys=True` an attempt of a statement that joins sources and
+  aggregates checks the data of each source it reads against its declared
+  `unique(...)` keys as it opens, and fails with `PIE-R2007` when two rows are
+  equal under one (see [Declared-key verification](#declared-key-verification)).
+  A MySQL query
   that reads no physical relation, because its only inputs are typed VALUES
   bodies, is BLOCKED by `compile_query` (`PIE-B1003`), and the MySQL route also
   refuses any compiled query that reads no physical relation before connecting
@@ -957,8 +963,8 @@ connection profile that the route cannot isolate. On `duckdb_arrow`,
 `execute()` has already checked PyArrow, and the attempt checks the pinned
 driver before its session. On
 `sqlite_file` the attempt checks pinned PyArrow, then the file, before it
-opens the file. On the PostgreSQL routes with `verify_keys=True`, the
-declared-key checks are the last step of opening: after the session checks,
+opens the file. On the PostgreSQL routes and `mysql_rows` with
+`verify_keys=True`, the declared-key checks are the last step of opening: after the session checks,
 the source qualification with its catalog checks, the collection preflight,
 the source admissions, the guards and a refinement's first preparation, and
 before the first statement or batch, so every refusal of those steps comes
@@ -1451,14 +1457,14 @@ Nested IPC remains an internal checked transport, not a public IPC API.
 A `unique(...)` key in a shape is a trusted declaration: the compiler admits
 an aggregate over JOIN rows when the keys prove that the JOIN repeats no row
 the aggregate reads, and it never reads the data. A source that breaks such a
-key gives a wrong result without an error. On the PostgreSQL routes,
-`PostgresDeploymentPremise(schemas, verify_keys=True)` checks the declared
-keys against the data in each attempt that relies on them.
+key gives a wrong result without an error. On the PostgreSQL routes and on
+`mysql_rows`, `PostgresDeploymentPremise(schemas, verify_keys=True)` and
+`MySQLDeploymentPremise(schemas, verify_keys=True)` check the declared keys
+against the data each time the following condition holds.
 
-- **When.** For a statement that joins sources and aggregates: the compiled
-  query holds a JOIN and an aggregate, or an aggregate window (`sum`,
-  `count`, `avg`, `min` or `max` with `window(...)`) over JOIN rows. Any other
-  statement is not checked. With `verify_keys=False`, the default, no attempt
+- **When.** The compiled query must contain a JOIN and at least one aggregate
+  or aggregate window (`sum`, `count`, `avg`, `min` or `max` with `window(...)`).
+  They may appear in different query blocks. With `verify_keys=False`, the default, no attempt
   sends a check, and statements, results, `Outcome`, errors and `repr()` are
   as without the field.
 - **Which keys.** Every declared `unique(...)` key of each source relation
@@ -1472,27 +1478,51 @@ keys against the data in each attempt that relies on them.
   transaction, as the last step of opening: `SELECT 1 FROM
   "schema"."relation" WHERE ("k1" IS NOT NULL) AND ("k2" IS NOT NULL) GROUP
   BY "k1" COLLATE "C", "k2" HAVING (count(*) > 1) LIMIT 1`, with `COLLATE
-  "C"` on `Text` fields only. The checks and the statement read one snapshot.
+  "C"` on `Text` fields only. On `mysql_rows` it is ``SELECT /*+
+  MAX_EXECUTION_TIME(n) */ SQL_BIG_RESULT 1 FROM `schema`.`relation` WHERE
+  (`k1` IS NOT NULL) AND (`k2` IS NOT NULL) GROUP BY `k1` COLLATE
+  utf8mb4_0900_bin, CASE WHEN `k2` = 0 THEN 0e0 ELSE `k2` END HAVING
+  (count(*) > 1) LIMIT 1``, with `COLLATE utf8mb4_0900_bin` on `Text` fields
+  and the `CASE` on `Float` fields, since MySQL can group `-0.0` apart from
+  `0.0` beside a wide key or in a `MEMORY` temporary table. `n` is the
+  attempt's time left in milliseconds, rounded up and at most 10,000, so the
+  server ends the check itself by the deadline or after 10 seconds, also when
+  the client has stopped reading; `SQL_BIG_RESULT` makes MySQL group by
+  sorting, which on a large relation is much faster than its default
+  temporary table. The checks and the statement read one snapshot.
   Equality is Pietto's `==`: a row with a NULL in the key takes no part,
   `Text` compares by its bytes (`'a'` differs from `'A'` and from `'a '`), and
   a `Float` `-0.0` equals `0.0`. PostgreSQL also groups `NaN` with `NaN`, so
   two `NaN` rows are refused, values outside the `finite_float` domain that
   the source already promises.
 - **Refusal.** The first key that finds two equal rows fails the attempt as
-  it opens with `PIE-R2007` (`POSTGRES_SOURCE_UNIQUE`), before any batch; the
-  error carries no value. A check that the 10 second statement limit ends is
-  `PIE-R3002`, one that the attempt's deadline ends `PIE-R3001`, and a server
-  error, such as a role without `SELECT` on a key column, `PIE-R3003`, as for
-  any statement. A check's one possible row counts under `max_bytes` with the
+  it opens with `PIE-R2007` (`POSTGRES_SOURCE_UNIQUE`, or
+  `MYSQL_SOURCE_UNIQUE` on `mysql_rows`), before any batch; the error carries
+  no value. A check that the 10 second statement limit ends is `PIE-R3002`,
+  one that the attempt's deadline ends `PIE-R3001`, and a server error, such
+  as a role without `SELECT` on a key column, `PIE-R3003`, as for any
+  statement. On `mysql_rows` a check that its own limit ends, with MySQL's
+  error 3024 or at the route's 10 second read wait, is `PIE-R3002` too, while
+  error 3024 of the statement itself stays `PIE-R3003`. A check's one possible row counts under `max_bytes` with the
   qualifying reads; there is no row cap. Row-level security applies to the
   checks as to the statement.
+- **Locks.** On `mysql_rows` under `serializable`, InnoDB holds a shared
+  lock on every row that a check reads until the attempt's transaction ends,
+  READ ONLY as it is, so a writer to those rows waits for the attempt, up to
+  its `innodb_lock_wait_timeout` (50 seconds by default). `stable` takes no
+  lock.
 - **Cost.** A check reads every row of its relation, or every row that its
   view gives. On PostgreSQL 18.6 with a container's default settings
   (`shared_buffers` 128 MB, `work_mem` 4 MB, two parallel workers per
   gather, JIT on), a check of a `Text` key, the slowest kind measured, read
   about 3.5 million rows a second (16 million rows in 4.6 s; an `int8` key
   in 2.4 s), so one check within the 10 second limit covers about 35 million
-  rows.
+  rows. On MySQL 8.4.12 with a container's default settings (InnoDB buffer
+  pool 128 MiB, `tmp_table_size` 16 MiB, `temptable_max_ram` 1.41 GiB,
+  `temptable_max_mmap` 0), a check of a `Text` key, again the slowest kind
+  measured, read about 1.4 million rows a second (8 million rows in 5.9 s; a
+  `bigint` key in 3.1 s), so one check within its 10 second limit covers
+  about 13 million rows.
 - **Scope.** The observation lives in its attempt only: it is never cached,
   saved or made compiled evidence, and `premise_compliance` stays
   `NOT_INDEPENDENTLY_VERIFIED`. Nullability, domains and the other

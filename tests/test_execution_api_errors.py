@@ -203,19 +203,53 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
     assert not (tmp_path / "sink").exists()
 
 
-def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(tmp_path):
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
+    tmp_path, dialect
+):
     """Phase87: save, save_recoverable, recover and relay_live take no premise
-    with verify_keys=True: PIE-R1002 PREMISE_VERIFY_KEYS, unchained, at the
-    premise's place among their argument checks (after the access, before the
-    limits), before any workspace or sink effect; a verify_keys that is not a
-    bool gets the premise's own word, as on execute()."""
-    project = api.write_example(tmp_path / "project")
+    with verify_keys=True, PostgreSQL's or MySQL's: PIE-R1002
+    PREMISE_VERIFY_KEYS, unchained, at the premise's place among their
+    argument checks (after the access, before the limits), before any
+    workspace or sink effect; a verify_keys that is not a bool gets the
+    premise's own word, as on execute()."""
+    if dialect == "postgres":
+        project = api.write_example(tmp_path / "project")
+        name = ("table", "active_items")
+        route, scope = "postgres_rows", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE"
+        access = execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD)
+
+        def premise(verify_keys):
+            return execution.PostgresDeploymentPremise(
+                ("fixture", "pg_catalog"), verify_keys=verify_keys
+            )
+
+    else:
+        import _pietto_sql_emission as probe
+
+        item = probe.fixture("mysql", "Q_query_parameters", "preserve")
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "pietto.toml").write_text(probe.CONFIG, encoding="utf-8")
+        (project / "main.pietto").write_text(item["source"], encoding="utf-8")
+        (project / "contract.json").write_text(item["contract"], encoding="utf-8")
+        name = ("query", "result")
+        route, scope = "mysql_rows", "MYSQL_DEPLOYMENT_PREMISE_SCOPE"
+        access = execution.MySQLAccess(
+            HOST, 3306, "app", "reader", PASSWORD, "/ca.pem", "reader"
+        )
+
+        def premise(verify_keys):
+            return execution.MySQLDeploymentPremise(
+                ("phase66",), verify_keys=verify_keys
+            )
+
     query = execution.compile_query(
         project,
         module="main.pietto",
-        kind="table",
-        name="active_items",
-        dialect="postgres",
+        kind=name[0],
+        name=name[1],
+        dialect=dialect,
         emission_contract="contract.json",
     )
     bundle = execution.export_bundle(query)
@@ -242,11 +276,9 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(tmp_path):
     def refused(verify_keys, **changes):
         request = {
             "operation": execution.new_operation(),
-            "route": "postgres_rows",
-            "access": execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD),
-            "premise": execution.PostgresDeploymentPremise(
-                ("fixture", "pg_catalog"), verify_keys=verify_keys
-            ),
+            "route": route,
+            "access": access,
+            "premise": premise(verify_keys),
         }
         recoverable = {
             **request,
@@ -286,7 +318,7 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(tmp_path):
         ("PIE-R1002", "PREMISE_VERIFY_KEYS")
     }
     assert refused(True, access=None) == {("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")}
-    assert refused(1) == {("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE")}
+    assert refused(1) == {("PIE-R1002", scope)}
     assert state() == stored
     assert not (tmp_path / "sink").exists()
 

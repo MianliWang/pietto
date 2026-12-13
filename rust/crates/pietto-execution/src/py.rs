@@ -259,9 +259,7 @@ impl Value {
                 #[cfg(unix)]
                 Instance::WorkspaceRef(w) => w.__repr__(),
                 Instance::PostgresDeploymentPremise(p) => p.__repr__()?,
-                Instance::MySQLDeploymentPremise(p) => {
-                    format!("MySQLDeploymentPremise(schemas={})", p.schemas.repr()?)
-                }
+                Instance::MySQLDeploymentPremise(p) => p.__repr__()?,
                 Instance::SQLiteFileInput(i) => format!("SQLiteFileInput(path={})", i.path.repr()?),
                 // The dataclass repr; `definition` is `repr=False`.
                 Instance::R2SourceInput(i) => {

@@ -53,6 +53,7 @@ use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
 use crate::_project::project_guard_verification::verify_native_guard;
+use crate::_project::project_key_verification::{keys_to_verify, mysql_key_scan, verify_keys};
 use crate::_project::project_mysql_view_source_verification::SourceObject;
 use crate::_project::project_refinement_enumeration::{
     Enumeration, PageRequest, RefinedExecutionRequest, RefinementState, refinement_state,
@@ -264,6 +265,8 @@ pub struct MySQLExecution {
     _public_metadata: Option<Vec<NativeMeta>>,
     pub actual_metadata: Option<Vec<Field>>,
     pub last_page: Option<Arc<PageRequest>>,
+    /// Phase87: a declared-key scan ended at its own bound before the deadline (PIE-R3002).
+    pub key_scan_bound: bool,
 }
 impl PartialEq for MySQLExecution {
     /// Python identity (`eq=False` or a plain class).
@@ -374,6 +377,7 @@ impl MySQLExecution {
             _public_metadata: None,
             actual_metadata: None,
             last_page: None,
+            key_scan_bound: false,
         })
     }
 
@@ -835,7 +839,33 @@ impl MySQLExecution {
             self.enumeration = Some(Arc::new(enumeration));
         }
         self._verify()?;
+        self._verify_keys()?;
         self._delivery = "OPEN";
+        Ok(())
+    }
+
+    /// Phase87: with the premise's `verify_keys` on, one scan of each key `keys_to_verify` gives,
+    /// in this attempt's READ ONLY transaction, each ended by the server at the time left (at most
+    /// 10 s), its row counted under `max_bytes` as the qualifying reads are; a row back is
+    /// `MYSQL_SOURCE_UNIQUE`. Error 3024 is that bound, or the read wait at the same 10 s: before
+    /// the deadline it sets `key_scan_bound`, after it `_remaining` records the deadline.
+    fn _verify_keys(&mut self) -> Result<(), MySQLError> {
+        if !verify_keys(&self.request) {
+            return Ok(());
+        }
+        for key in keys_to_verify(&self.request)? {
+            let sql = mysql_key_scan(&key, self._remaining()?)?;
+            let rows = match data_read(self, &sql, &[]) {
+                Ok((_, rows)) => rows,
+                Err(error) => {
+                    self.key_scan_bound = error.errno() == Some(3024) && self._remaining().is_ok();
+                    return Err(error);
+                }
+            };
+            if !rows.is_empty() {
+                return Err(exec("MYSQL_SOURCE_UNIQUE"));
+            }
+        }
         Ok(())
     }
 

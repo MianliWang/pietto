@@ -148,7 +148,10 @@ def test_mysql_access_and_premise_refuse_field_assignment():
     """An access or premise stays as constructed: assigning or deleting a field
     is refused, so an execution reaches the server and scope the caller named."""
     names = ("host", "port", "database", "user", "password", "ca_file", "account")
-    for value, fields in ((ACCESS, (*names, "roles")), (PREMISE, ("schemas",))):
+    for value, fields in (
+        (ACCESS, (*names, "roles")),
+        (PREMISE, ("schemas", "verify_keys")),
+    ):
         for name in fields:
             before = getattr(value, name)
             with pytest.raises(AttributeError):
@@ -156,3 +159,41 @@ def test_mysql_access_and_premise_refuse_field_assignment():
             with pytest.raises(AttributeError):
                 delattr(value, name)
             assert getattr(value, name) == before
+
+
+def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(parameterized):
+    """Phase87: `verify_keys` is keyword-only and False by default, repr()
+    names it only when it is not False, and a value that is not exactly a bool
+    is refused with the premise's own word before any connection; True
+    prepares an attempt as before."""
+    off = execution.MySQLDeploymentPremise(schemas=("phase66",))
+    assert off.verify_keys is False
+    assert repr(off) == "MySQLDeploymentPremise(schemas=('phase66',))"
+    on = execution.MySQLDeploymentPremise(("phase66",), verify_keys=True)
+    assert repr(on) == "MySQLDeploymentPremise(schemas=('phase66',), verify_keys=True)"
+    with pytest.raises(TypeError):
+        execution.MySQLDeploymentPremise(("phase66",), True)  # type: ignore[misc]
+    parameters = {"low": 1, "label": None}
+    for value in (1, 0, None, "true"):
+        premise = execution.MySQLDeploymentPremise(("phase66",), verify_keys=value)
+        with pytest.raises(execution.RequestRejected) as refused:
+            execution.execute(
+                parameterized,
+                route="mysql_rows",
+                access=ACCESS,
+                premise=premise,
+                parameters=parameters,
+            )
+        assert (refused.value.code, refused.value.detail) == (
+            "PIE-R1002",
+            "MYSQL_DEPLOYMENT_PREMISE_SCOPE",
+        ), value
+    handle = execution.execute(
+        parameterized,
+        route="mysql_rows",
+        access=ACCESS,
+        premise=on,
+        parameters=parameters,
+    )
+    assert handle.outcome.end == "NOT_STARTED"
+    handle.close()

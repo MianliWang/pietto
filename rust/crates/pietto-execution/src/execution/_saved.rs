@@ -251,14 +251,16 @@ pub fn _checked_request(
     let (schemas, verify_keys) = match premise {
         Value::None => return Err(_refuse("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")),
         Value::Object(Instance::PostgresDeploymentPremise(p)) if postgres => {
-            (&p.schemas, Some(&p.verify_keys))
+            (&p.schemas, &p.verify_keys)
         }
-        Value::Object(Instance::MySQLDeploymentPremise(p)) if !postgres => (&p.schemas, None),
+        Value::Object(Instance::MySQLDeploymentPremise(p)) if !postgres => {
+            (&p.schemas, &p.verify_keys)
+        }
         _ => return Err(_refuse("PIE-R1002", "PUBLIC_PREMISE_TYPE")),
     };
     // Phase87: no saved, relay or R2 record carries a key check, so these calls take no premise
     // that asks for one.
-    if verify_keys == Some(&Value::Bool(true)) {
+    if *verify_keys == Value::Bool(true) {
         return Err(_refuse("PIE-R1002", "PREMISE_VERIFY_KEYS"));
     }
     let limits = match limits {
@@ -326,8 +328,8 @@ pub fn _checked_request(
             .to_vec();
         let schemas = crate::execution::_access::_tuple(schemas)?;
         let mut names: Vec<String> = schemas.iter().map(private_text).collect();
-        if !matches!(verify_keys, None | Some(Value::Bool(_))) {
-            // Refused as on execute(): see `PostgresDeploymentPremise::private`.
+        if !matches!(verify_keys, Value::Bool(_)) {
+            // Refused as on execute(): see `premise_private`.
             names.clear();
         }
         let basis = "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned();
@@ -341,6 +343,7 @@ pub fn _checked_request(
                         sources,
                         schemas: names,
                         basis,
+                        verify_keys: false,
                     })),
                 ),
                 Access::PostgresAccess(a) if route == "postgres_adbc" => (

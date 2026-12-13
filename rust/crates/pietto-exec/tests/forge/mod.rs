@@ -528,6 +528,7 @@ pub fn mysql_premise(
         sources: artifact.fields().sources().to_vec(),
         schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     }
 }
 

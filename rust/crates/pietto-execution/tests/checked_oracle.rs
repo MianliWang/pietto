@@ -228,7 +228,10 @@ fn request(json: &Json) -> [Value; 7] {
                 roles: field("roles"),
             }))),
             object(Instance::MySQLDeploymentPremise(Arc::new(
-                MySQLDeploymentPremise { schemas: premise },
+                MySQLDeploymentPremise {
+                    schemas: premise,
+                    verify_keys: pietto_execution::py::Value::Bool(false),
+                },
             ))),
         )
     };

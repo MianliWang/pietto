@@ -129,30 +129,46 @@ pub struct PostgresDeploymentPremise {
     /// Keyword-only, default `False`.
     pub verify_keys: Value,
 }
+/// A deployment premise's dataclass `repr()`: while `verify_keys` is `False` the text before the
+/// field existed.
+fn premise_repr(
+    class: &str,
+    schemas: &Value,
+    verify_keys: &Value,
+) -> Result<String, pyvalue::PyError> {
+    let keys = match verify_keys {
+        Value::Bool(false) => String::new(),
+        other => format!(", verify_keys={}", other.repr()?),
+    };
+    Ok(format!("{class}(schemas={}{keys})", schemas.repr()?))
+}
+
+/// A deployment premise as the execute path hands it on: [`private_schemas`] and `verify_keys`. A
+/// `verify_keys` that is not exactly a `bool` gives no schemas, which the private verifier
+/// refuses with the route's `*_DEPLOYMENT_PREMISE_SCOPE` (PIE-R1002) at the premise's step,
+/// before any connection (P87-6: the premise's existing input word).
+fn premise_private(schemas: &Value, verify_keys: &Value) -> (Vec<String>, bool) {
+    match verify_keys {
+        Value::Bool(on) => (private_schemas(schemas), *on),
+        _ => (Vec::new(), false),
+    }
+}
+
 impl PostgresDeploymentPremise {
-    /// The dataclass `repr()`: while `verify_keys` is `False` the text before the field existed.
+    /// The dataclass `repr()` ([`premise_repr`]).
     ///
     /// # Errors
     /// What `repr()` of a field raises.
     pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
-        let keys = match &self.verify_keys {
-            Value::Bool(false) => String::new(),
-            other => format!(", verify_keys={}", other.repr()?),
-        };
-        Ok(format!(
-            "PostgresDeploymentPremise(schemas={}{keys})",
-            self.schemas.repr()?
-        ))
+        premise_repr(
+            "PostgresDeploymentPremise",
+            &self.schemas,
+            &self.verify_keys,
+        )
     }
-    /// The premise as the execute path hands it on: [`private_schemas`] and `verify_keys`. A
-    /// `verify_keys` that is not exactly a `bool` gives no schemas, which the private verifier
-    /// refuses with the route's `*_DEPLOYMENT_PREMISE_SCOPE` (PIE-R1002) at the premise's step,
-    /// before any connection (P87-6: the premise's existing input word).
+    /// [`premise_private`].
     pub(crate) fn private(&self) -> (Vec<String>, bool) {
-        match self.verify_keys {
-            Value::Bool(on) => (private_schemas(&self.schemas), on),
-            _ => (Vec::new(), false),
-        }
+        premise_private(&self.schemas, &self.verify_keys)
     }
     /// py: line 81
     pub fn __reduce_ex__(&self, _protocol: &Value) -> Result<Infallible, String> {
@@ -222,8 +238,21 @@ impl MySQLAccess {
 #[derive(Debug)]
 pub struct MySQLDeploymentPremise {
     pub schemas: Value,
+    /// Keyword-only, default `False`.
+    pub verify_keys: Value,
 }
 impl MySQLDeploymentPremise {
+    /// The dataclass `repr()` ([`premise_repr`]).
+    ///
+    /// # Errors
+    /// What `repr()` of a field raises.
+    pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
+        premise_repr("MySQLDeploymentPremise", &self.schemas, &self.verify_keys)
+    }
+    /// [`premise_private`].
+    pub(crate) fn private(&self) -> (Vec<String>, bool) {
+        premise_private(&self.schemas, &self.verify_keys)
+    }
     /// py: line 137
     pub fn __reduce_ex__(&self, _protocol: &Value) -> Result<Infallible, String> {
         Err(

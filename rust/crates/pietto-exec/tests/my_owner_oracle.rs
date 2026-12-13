@@ -417,6 +417,7 @@ fn r2_owner(
         sources: binding.artifact.fields().sources().to_vec(),
         schemas: schemas(artifact),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     };
     let execution = prepare_execution(
         &binding.artifact,
@@ -525,6 +526,7 @@ fn guarded_owner(
         sources: prepared.artifact.fields().sources().to_vec(),
         schemas: schemas(&prepared.artifact),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     };
     let request = prepare_guarded_execution(
         prepared,
@@ -586,6 +588,7 @@ fn run(
                     &template,
                     access.clone(),
                     schemas(artifact),
+                    false,
                     Arc::new(limits),
                     isolation,
                     None,

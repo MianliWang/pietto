@@ -449,6 +449,7 @@ fn instance(parts: &[Json]) -> Instance {
         "MySQLDeploymentPremise" => {
             Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
                 schemas: Value::None,
+                verify_keys: pietto_execution::py::Value::Bool(false),
             }))
         }
         "DuckDBArrowInput" => Instance::DuckDBArrowInput(Arc::new(DuckDBArrowInput {
@@ -973,8 +974,14 @@ fn execution_matches_the_oracle() {
                 }
                 for (k, want) in items(get(&line, "attempt")).iter().enumerate() {
                     let phase = if k % 2 == 0 { None } else { Some("read") };
-                    let got =
-                        errors::attempt_failure(&error, phase, k & 4 != 0, k & 2 != 0, k & 1 != 0);
+                    let got = errors::attempt_failure(
+                        &error,
+                        phase,
+                        k & 4 != 0,
+                        k & 2 != 0,
+                        k & 1 != 0,
+                        false,
+                    );
                     assert_eq!(short(&got), expected(want), "{at} attempt {k}");
                 }
             }
@@ -1095,6 +1102,7 @@ fn execution_matches_the_oracle() {
                     .__reduce_ex__(p),
                     "MySQLDeploymentPremise" => MySQLDeploymentPremise {
                         schemas: Value::None,
+                        verify_keys: pietto_execution::py::Value::Bool(false),
                     }
                     .__reduce_ex__(p),
                     "DuckDBArrowInput" => DuckDBArrowInput {
@@ -2949,7 +2957,10 @@ mod r2 {
                         account: f("account"),
                         roles: f("roles"),
                     })),
-                    Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise { schemas })),
+                    Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
+                        schemas,
+                        verify_keys: pietto_execution::py::Value::Bool(false),
+                    })),
                 )
             };
             let t = |k: &str| text(&string(get(line, k)));

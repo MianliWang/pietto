@@ -343,8 +343,8 @@ pub fn prepare_attempt(
 
 /// py: `_project/project_public_execution.py:171`
 /// One fresh, unopened MySQL rows owner; no I/O. The ambient TLS refusal precedes the owner; the
-/// public access shape is the private one here. `values`, `parameters` and `supported` are as
-/// `prepare_attempt`'s.
+/// public access shape is the private one here. `values`, `parameters`, `supported`, `schemas`
+/// and `verify_keys` are as `prepare_attempt`'s.
 ///
 /// # Errors
 /// `refuse_ambient`'s, `named_values`', `bind_values`', `prepare_compiled_execution`'s, the
@@ -353,6 +353,7 @@ pub fn prepare_mysql_attempt(
     template: &Arc<ExecutionTemplate>,
     access: Arc<MySQLAccess>,
     schemas: Vec<String>,
+    verify_keys: bool,
     limits: Arc<ExecutionLimits>,
     isolation: &str,
     values: Option<Vec<PyValue>>,
@@ -378,6 +379,7 @@ pub fn prepare_mysql_attempt(
             sources: binding.artifact.fields().sources().to_vec(),
             schemas,
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+            verify_keys,
         });
         let request = prepare_compiled_execution(
             &binding,

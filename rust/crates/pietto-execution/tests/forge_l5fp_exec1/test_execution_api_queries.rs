@@ -1249,6 +1249,7 @@ fn test_a_mysql_bundle_loads_and_prepares_its_selected_route() {
     call.premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: tuple(&[s("phase66")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let handle = call.run(&loaded).expect("a handle");
@@ -1258,6 +1259,7 @@ fn test_a_mysql_bundle_loads_and_prepares_its_selected_route() {
         &live(&loaded),
         Arc::new(access().private()),
         vec!["phase66".into()],
+        false,
         Arc::new(Default::default()),
         "stable",
         Some(vec![py(2)]),
@@ -1476,6 +1478,7 @@ fn mysql_sources(quiet: &Quiet, query: &Arc<CompiledQuery>) -> Vec<String> {
     call.premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: tuple(&[s("phase66")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let handle = call.run(query).expect("a handle");
@@ -1485,6 +1488,7 @@ fn mysql_sources(quiet: &Quiet, query: &Arc<CompiledQuery>) -> Vec<String> {
         &live(query),
         Arc::new(mysql_access(quiet).private()),
         vec!["phase66".into()],
+        false,
         Arc::new(Default::default()),
         "stable",
         None,

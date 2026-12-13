@@ -157,6 +157,8 @@ pub struct MySQLDeploymentPremise {
     pub sources: Vec<Arc<BoundSource>>,
     pub schemas: Vec<String>,
     pub basis: String,
+    /// The caller's `verify_keys` (Phase87): check the statement's declared keys as it opens.
+    pub verify_keys: bool,
 }
 impl PartialEq for MySQLDeploymentPremise {
     /// Python identity (`eq=False` or a plain class).

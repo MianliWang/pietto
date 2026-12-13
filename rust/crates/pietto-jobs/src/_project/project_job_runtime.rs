@@ -2960,6 +2960,7 @@ pub fn _owner(
                 sources,
                 schemas,
                 basis,
+                verify_keys: false,
             }));
         }
         ("postgres_adbc", Access::PostgresAccess(access)) => {

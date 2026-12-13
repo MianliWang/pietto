@@ -306,6 +306,7 @@ pub const _ATTEMPT: &[(&str, &str)] = &[
     ("SQLITE_FILE_ENCODING", "PIE-R2007"),
     ("POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE", "PIE-R2007"),
     ("MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION", "PIE-R2007"),
+    ("MYSQL_SOURCE_UNIQUE", "PIE-R2007"),
     ("EXECUTION_DEADLINE", "PIE-R3001"),
     ("EXECUTION_RESOURCE_LIMIT", "PIE-R3004"),
     ("POSTGRES_SOURCE_RESOURCE_LIMIT", "PIE-R3004"),
@@ -954,13 +955,15 @@ pub fn native_word(error: &Raised) -> Option<String> {
     Some(format!("SQLITE_ERRORCODE_{code}"))
 }
 
-/// py: `execution/_errors.py:511`
+/// py: `execution/_errors.py:511`. `bound`: the owner's own statement bound ended the failing
+/// statement (a `mysql_rows` key scan's error 3024), which is PIE-R3002 as PostgreSQL's 57014 is.
 pub fn attempt_failure(
     error: &Raised,
     phase: Option<&str>,
     deadline: bool,
     connected: bool,
     driver: bool,
+    bound: bool,
 ) -> Failure {
     let word = category_word(error);
     let state = sqlstate(error.sqlstate.as_deref());
@@ -989,7 +992,7 @@ pub fn attempt_failure(
                 "PIE-R3999"
             }
         }
-        None if state.as_deref() == Some("57014") => "PIE-R3002",
+        None if bound || state.as_deref() == Some("57014") => "PIE-R3002",
         None => "PIE-R3003",
     };
     let detail = word.or_else(|| native_word(error));

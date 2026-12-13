@@ -147,10 +147,27 @@ class MySQLDeploymentPremise:
     compiled query's own sources and requalifies them on every attempt; it
     does not verify the commitment.
 
+    ``verify_keys`` (keyword-only, default ``False``) checks the data against
+    the declared keys: with it ``True``, an execute() attempt of a statement
+    that joins sources and aggregates checks every declared ``unique(...)``
+    key of each source it reads under Pietto's ``==``, in its own READ ONLY
+    transaction as it opens, before any statement or batch; two equal rows
+    fail it with PIE-R2007 (``MYSQL_SOURCE_UNIQUE``). A value that is not
+    exactly a bool is PIE-R1002, and save(), save_recoverable(), recover()
+    and relay_live() refuse ``True`` (PIE-R1002 ``PREMISE_VERIFY_KEYS``).
+
     Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED
     """
 
     schemas: tuple[str, ...]
+    verify_keys: bool = field(default=False, kw_only=True)
+
+    def __repr__(self) -> str:
+        # While verify_keys is False the text stays what it was before the field existed.
+        keys = (
+            "" if self.verify_keys is False else f", verify_keys={self.verify_keys!r}"
+        )
+        return f"{type(self).__qualname__}(schemas={self.schemas!r}{keys})"
 
     def __reduce_ex__(self, protocol):
         raise TypeError(

@@ -475,6 +475,7 @@ fn test_live_relay_pairs_each_public_route_with_its_private_profile_before_sourc
     let mysql_premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: Value::Tuple(vec![s("phase66")]),
+            verify_keys: pietto_execution::py::Value::Bool(false),
         },
     )));
     let database = format!("l5fp_jobs2_relay_pairs_{}", std::process::id());

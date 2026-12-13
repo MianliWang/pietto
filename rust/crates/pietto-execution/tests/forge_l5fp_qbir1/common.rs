@@ -320,6 +320,7 @@ impl Replay {
             "MySQLDeploymentPremise" => {
                 Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
                     schemas: f[0].clone(),
+                    verify_keys: pietto_execution::py::Value::Bool(false),
                 }))
             }
             "ExecutionLimits" => Instance::ExecutionLimits(Arc::new(ExecutionLimits {

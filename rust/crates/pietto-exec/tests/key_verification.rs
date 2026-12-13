@@ -10,18 +10,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use pietto_drivers::Value as Native;
+use pietto_drivers::mysql::conn::{ConnectParams as MyParams, Connection as MyConnection};
 use pietto_drivers::postgres::conn::{ConnectParams, Connection, Cursor, SslMode};
 use pietto_exec::_project::project_execution::{
-    ExecutionLimits, ExecutionRequest, PIN_CHECK, PostgresAccess, PostgresDeploymentPremise,
-    request_state,
+    ExecutionLimits, ExecutionRequest, MySQLAccess, PIN_CHECK, PostgresAccess,
+    PostgresDeploymentPremise, request_state,
 };
 use pietto_exec::_project::project_execution_postgres_adbc_native::DRIVER_LIBRARY;
 use pietto_exec::_project::project_execution_template::ExecutionTemplate;
 use pietto_exec::_project::project_key_verification::{
-    KeyField, RelationKey, keys_to_verify, postgres_key_scan,
+    KeyField, RelationKey, keys_to_verify, mysql_key_scan, postgres_key_scan, verify_keys,
 };
 use pietto_exec::_project::project_public_execution::{
-    emit_live, live_template, prepare_attempt, prepare_postgres_adbc_attempt,
+    emit_live, live_template, prepare_attempt, prepare_mysql_attempt, prepare_postgres_adbc_attempt,
 };
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
 use pyvalue::PyStr;
@@ -104,16 +106,28 @@ fn supported() -> Vec<CompiledValue> {
     values
 }
 
-fn representation(ty: &str, nullable: bool) -> String {
-    let body = match ty {
-        "Float" => {
+fn representation(family: &str, ty: &str, nullable: bool) -> String {
+    let body = match (family, ty) {
+        ("postgres", "Float") => {
             r#""storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"}"#
         }
-        "Int" => {
+        ("postgres", "Int") => {
             r#""storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"}"#
         }
-        _ => {
+        ("postgres", _) => {
             r#""storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":64,"encoding":"UTF8","collation":"C","padding":"NO PAD"}"#
+        }
+        (_, "Float") => {
+            r#""storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"}"#
+        }
+        (_, "Int") => {
+            r#""storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9007199254740993","max":"9007199254740993"}"#
+        }
+        (_, "Text1000") => {
+            r#""storage":{"kind":"my_varchar","length":1000},"domain":{"kind":"text","max_characters":1000,"encoding":"utf8mb4","collation":"utf8mb4_0900_bin","padding":"NO PAD"}"#
+        }
+        _ => {
+            r#""storage":{"kind":"my_varchar","length":64},"domain":{"kind":"text","max_characters":64,"encoding":"utf8mb4","collation":"utf8mb4_0900_bin","padding":"NO PAD"}"#
         }
     };
     format!(r#"{{{body},"nullable":{nullable}}}"#)
@@ -121,11 +135,13 @@ fn representation(ty: &str, nullable: bool) -> String {
 
 /// A PostgreSQL project whose `result` query is `query` (its body lines), in its own directory.
 fn project(case: &str, query: &str) -> PathBuf {
-    project_in(case, SHAPES, SOURCES, "p87", query)
+    project_in("postgres", case, SHAPES, SOURCES, "p87", query)
 }
 
-/// [`project`] of `shapes` and one `postgres.table` source per entry of `sources` in `namespace`.
+/// [`project`] on `family` (`postgres` or `mysql`), of `shapes` and one `<family>.table` source
+/// per entry of `sources` in `namespace`.
 fn project_in(
+    family: &str,
     case: &str,
     shapes: &str,
     sources: &[Source],
@@ -143,7 +159,7 @@ fn project_in(
     for (source, shape, relation, _) in sources {
         let _ = writeln!(
             main,
-            "source {source}: {shape} = postgres.table(\"{relation}\")"
+            "source {source}: {shape} = {family}.table(\"{relation}\")"
         );
     }
     let _ = write!(main, "query result:\n{query}");
@@ -154,7 +170,7 @@ fn project_in(
                 .map(|(i, (name, ty, nullable))| {
                     format!(
                         r#"{{"ordinal":{i},"name":"{name}","column":"{name}","representation":{}}}"#,
-                        representation(ty, *nullable)
+                        representation(family, ty, *nullable)
                     )
                 })
                 .collect();
@@ -164,16 +180,26 @@ fn project_in(
             )
         })
         .collect();
+    let (release, encoding, identifiers) = if family == "postgres" {
+        ("18.6", "UTF8", "quoted_exact")
+    } else {
+        ("8.4.12", "utf8mb4", "lower_case_table_names=0")
+    };
     let contract = format!(
-        r#"{{"format":"pietto.emission-contract.v1","target":{{"family":"postgres","release":"18.6"}},"sources":[{}],"environment":[{{"key":"client_encoding","scope":"statement","value":"UTF8"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}},{{"key":"identifier_case","scope":"statement","value":"quoted_exact"}}]}}"#,
+        r#"{{"format":"pietto.emission-contract.v1","target":{{"family":"{family}","release":"{release}"}},"sources":[{}],"environment":[{{"key":"client_encoding","scope":"statement","value":"{encoding}"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}},{{"key":"identifier_case","scope":"statement","value":"{identifiers}"}}]}}"#,
         sources.join(",")
     );
     std::fs::write(dir.join("contract.json"), contract).expect("contract");
     dir
 }
 
-/// The live template `execute()` prepares for the project in `dir`.
+/// The live template `execute()` prepares for the PostgreSQL project in `dir`.
 fn template(dir: &Path) -> Arc<ExecutionTemplate> {
+    template_on("postgres", dir)
+}
+
+/// [`template`] of the `family` project in `dir`.
+fn template_on(family: &str, dir: &Path) -> Arc<ExecutionTemplate> {
     let _ = PIN_CHECK.set(|_, _, _| Ok(()));
     let s = |v: &str| PyStr::from(v);
     let (outcome, _, _) = emit_live(
@@ -181,7 +207,7 @@ fn template(dir: &Path) -> Arc<ExecutionTemplate> {
         &s("main.pietto"),
         "query",
         &s("result"),
-        "postgres",
+        family,
         &s("contract.json"),
         "preserve",
     )
@@ -221,7 +247,11 @@ fn request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
 
 /// Each checked key as `relation(column, ...)`, in the order the scans run.
 fn keys(case: &str, query: &str) -> Vec<String> {
-    let request = request(&project(case, query), true);
+    project_keys(&project(case, query))
+}
+
+fn project_keys(dir: &Path) -> Vec<String> {
+    let request = request(dir, true);
     (keys_to_verify(&request).expect("keys").iter())
         .map(|key| {
             let columns: Vec<&str> = key.fields.iter().map(|f| f.column.as_str()).collect();
@@ -256,6 +286,17 @@ fn a_joined_aggregation_checks_each_sources_declared_keys_through_their_frontier
     let twice =
         format!("{twice}{GROUP}    select:\n        r = orders.region\n        n = count()\n");
     assert_eq!(keys("self_join", &twice), ["orders(id)", "orders(code)"]);
+    // A self-join reuses one compiled source. Two independent source declarations
+    // can also name the same physical relation.
+    let shared = project_in(
+        "postgres",
+        "shared_relation",
+        SHAPES,
+        &[SOURCES[0], ("other", "Order", "orders", ORDER)],
+        "p87",
+        &twice.replace("let o2 = orders", "let o2 = other"),
+    );
+    assert_eq!(project_keys(&shared), ["orders(id)", "orders(code)"]);
     // A keyless source adds no scan.
     let notes = "    from notes\n    let c = customers\n    inner join c on notes.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n";
     assert_eq!(
@@ -299,6 +340,22 @@ fn only_a_join_with_an_aggregate_or_an_aggregate_window_triggers_the_check() {
         "    from orders\n{GROUP}    select:\n        r = orders.region\n        n = count()\n"
     );
     assert!(keys("aggregate_only", &grouped).is_empty());
+    // The trigger is statement-wide, even when the aggregate precedes the join.
+    let separate = "    let totals:
+        from orders
+        group by:
+            orders.cid
+        select:
+            cid = orders.cid
+            n = count()
+    from totals
+    let c = customers
+    inner join c on totals.cid == c.cid
+    select:
+        n = totals.n
+        nm = c.name
+";
+    assert_eq!(keys("separate_blocks", separate), both);
 }
 
 #[test]
@@ -387,6 +444,119 @@ fn the_switch_is_part_of_the_request_state() {
     );
 }
 
+/// The `mysql_rows` request `execute()` prepares for the MySQL project in `dir`.
+fn mysql_request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
+    let access = Arc::new(MySQLAccess {
+        host: "127.0.0.1".to_owned(),
+        port: 3306,
+        database: "p87".to_owned(),
+        user: "reader".to_owned(),
+        password: "unused".to_owned(),
+        ca_file: "/ca.pem".to_owned(),
+        account: "reader@%".to_owned(),
+        roles: "NONE".to_owned(),
+        verify_identity: true,
+        loopback_tls_exception: false,
+        transaction_observation: "performance_schema_own_transaction".to_owned(),
+    });
+    let owner = prepare_mysql_attempt(
+        &template_on("mysql", dir),
+        access,
+        vec!["p87".to_owned()],
+        verify_keys,
+        Arc::new(ExecutionLimits::default()),
+        "stable",
+        None,
+        None,
+        &supported(),
+    )
+    .unwrap_or_else(|_| panic!("{}: no owner", dir.display()));
+    owner.request.clone()
+}
+
+/// Phase87 S2: the MySQL scan of a key. Backquotes, `COLLATE utf8mb4_0900_bin` on `Text`, the
+/// `CASE` that groups `-0.0` with `0.0` on `Float`, the other fields as they are; the hint ends it
+/// at the time left in whole milliseconds, rounded up, at least 1 (0 would set no limit) and at
+/// most 10,000.
+#[test]
+fn the_mysql_scan_collates_text_normalizes_floats_and_ends_at_the_time_left() {
+    let field = |column: &str, type_name: &str| KeyField {
+        column: column.to_owned(),
+        type_name: type_name.to_owned(),
+    };
+    let key = RelationKey {
+        namespace: "sales `eu`".to_owned(),
+        name: "orders".to_owned(),
+        fields: vec![
+            field("tier", "Int"),
+            field("na`me", "Text"),
+            field("x", "Float"),
+        ],
+    };
+    assert_eq!(
+        mysql_key_scan(&key, 20.0).expect("a scan"),
+        "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `sales ``eu```.`orders` WHERE (`tier` IS NOT NULL) AND (`na``me` IS NOT NULL) AND (`x` IS NOT NULL) GROUP BY `tier`, `na``me` COLLATE utf8mb4_0900_bin, CASE WHEN `x` = 0 THEN 0e0 ELSE `x` END HAVING (count(*) > 1) LIMIT 1"
+    );
+    for (remaining, n) in [
+        (10.0, 10_000),
+        (9.9991, 10_000),
+        (2.5, 2_500),
+        (0.0012, 2),
+        (0.0004, 1),
+        (1e-9, 1),
+    ] {
+        let scan = mysql_key_scan(&key, remaining).expect("a scan");
+        let head = format!("SELECT /*+ MAX_EXECUTION_TIME({n}) */ SQL_BIG_RESULT 1 FROM ");
+        assert!(scan.starts_with(&head), "{remaining}: {scan}");
+    }
+    let bad = RelationKey {
+        name: "o".repeat(65),
+        ..key
+    };
+    let error = mysql_key_scan(&bad, 20.0).expect_err("refused");
+    assert_eq!(
+        (error.class, error.message.as_str()),
+        ("SourceAdmissionError", "SOURCE_IDENTIFIER")
+    );
+}
+
+/// Phase87 S2: the MySQL premise's switch turns the check on, and a MySQL request's records give
+/// the keys a PostgreSQL one's give, scanned in the same order.
+#[test]
+fn the_mysql_switch_scans_the_keys_of_the_same_records() {
+    let count =
+        format!("{JOIN}{GROUP}    select:\n        r = orders.region\n        n = count()\n");
+    let dir = project_in("mysql", "mysql_scans", SHAPES, SOURCES, "p87", &count);
+    assert!(!verify_keys(&mysql_request(&dir, false)));
+    let request = mysql_request(&dir, true);
+    assert!(verify_keys(&request));
+    let head = "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `p87`.";
+    let scans: Vec<String> = (keys_to_verify(&request).expect("keys").iter())
+        .map(|key| mysql_key_scan(key, 20.0).expect("a scan"))
+        .collect();
+    assert_eq!(
+        scans,
+        [
+            "`orders` WHERE (`id` IS NOT NULL) GROUP BY `id` HAVING (count(*) > 1) LIMIT 1",
+            "`orders` WHERE (`code` IS NOT NULL) GROUP BY `code` COLLATE utf8mb4_0900_bin HAVING (count(*) > 1) LIMIT 1",
+            "`customers` WHERE (`cid` IS NOT NULL) GROUP BY `cid` HAVING (count(*) > 1) LIMIT 1",
+            "`customers` WHERE (`tier` IS NOT NULL) AND (`name` IS NOT NULL) GROUP BY `tier`, `name` COLLATE utf8mb4_0900_bin HAVING (count(*) > 1) LIMIT 1",
+        ]
+        .map(|tail| format!("{head}{tail}"))
+    );
+    let readings = "    from readings\n    let c = customers\n    inner join c on readings.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n";
+    let dir = project_in("mysql", "mysql_float", SHAPES, SOURCES, "p87", readings);
+    let request = mysql_request(&dir, true);
+    let keys = keys_to_verify(&request).expect("keys");
+    let float = (keys.iter().find(|k| k.name == "readings")).expect("the Float key");
+    assert_eq!(
+        mysql_key_scan(float, 20.0).expect("a scan"),
+        format!(
+            "{head}`readings` WHERE (`v` IS NOT NULL) GROUP BY CASE WHEN `v` = 0 THEN 0e0 ELSE `v` END HAVING (count(*) > 1) LIMIT 1"
+        )
+    );
+}
+
 /// A typed cell of the live rows: what the server holds and what the in-process `==` compares.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Cell {
@@ -404,6 +574,14 @@ impl Cell {
             T(v) => format!("'{}'", v.replace('\'', "''")),
             F(v) => format!("'{v:?}'::float8"),
             N => "NULL".to_owned(),
+        }
+    }
+
+    /// [`Cell::sql`] for MySQL: a `Float` as an approximate-value literal (`-0e0`, `5e-324`).
+    fn my_sql(self) -> String {
+        match self {
+            F(v) => format!("{v:e}"),
+            other => other.sql(),
         }
     }
 }
@@ -454,7 +632,7 @@ fn duplicate(rows: &[Row], key: &RelationKey) -> bool {
     } else {
         key.name.as_str()
     };
-    let fields = (SOURCES.iter().find(|s| s.2 == key.name))
+    let fields = (SOURCES.iter().chain([&WIDE]).find(|s| s.2 == key.name))
         .expect("a source")
         .3;
     let positions: Vec<usize> = (key.fields.iter())
@@ -593,9 +771,7 @@ fn attempt(
 fn verdict(result: &Result<Vec<String>, String>) -> String {
     match result {
         Ok(_) => "pass".to_owned(),
-        Err(e) if e.starts_with("open ") && e.contains("\"POSTGRES_SOURCE_UNIQUE\"") => {
-            "unique".to_owned()
-        }
+        Err(e) if e.starts_with("open ") && e.contains("_SOURCE_UNIQUE\"") => "unique".to_owned(),
         Err(e) => e.clone(),
     }
 }
@@ -806,7 +982,14 @@ fn deadline(admin: &mut Connection, access: &Arc<PostgresAccess>) -> usize {
             .to_owned()],
     );
     let query = "    from big\n    let c = customers\n    inner join c on big.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n";
-    let template = template(&project_in("live_deadline", SHAPES, sources, "p87", query));
+    let template = template(&project_in(
+        "postgres",
+        "live_deadline",
+        SHAPES,
+        sources,
+        "p87",
+        query,
+    ));
     for route in ROUTES {
         let marker = format!("p87 deadline big {route} stable on");
         run(admin, &[format!("SELECT '{marker}'")]);
@@ -862,7 +1045,14 @@ fn closing_example(admin: &mut Connection, access: &Arc<PostgresAccess>) -> usiz
         .map(str::to_owned),
     );
     let query = "    from orders\n    let c = customers\n    inner join c on orders.cid == c.cid\n    group by:\n        c.region\n    select:\n        region = c.region\n        total = sum(orders.amount)\n";
-    let template = template(&project_in("live_closing", SHAPES, sources, "shop", query));
+    let template = template(&project_in(
+        "postgres",
+        "live_closing",
+        SHAPES,
+        sources,
+        "shop",
+        query,
+    ));
     for route in ROUTES {
         let mut verdicts = Vec::new();
         for (on, scans) in [(false, 0), (true, 1)] {
@@ -882,4 +1072,474 @@ fn closing_example(admin: &mut Connection, access: &Arc<PostgresAccess>) -> usiz
     }
     run(admin, &["DROP SCHEMA shop CASCADE".to_owned()]);
     ROUTES.len() * 2
+}
+
+// ---- Phase87 S2: the MySQL premise on a live MySQL 8.4.12 ----
+
+/// A `Float` key field beside a `VARCHAR(1000)`: the shape whose plain GROUP BY splits `-0.0`
+/// from `0.0` on MySQL's default plan (S0 P1c).
+const WIDE: Source = (
+    "wide",
+    "Wide",
+    "wide",
+    &[
+        ("cid", "Int", false),
+        ("w", "Text1000", false),
+        ("d", "Float", false),
+    ],
+);
+const WIDE_SHAPE: &str =
+    "\nshape Wide:\n    cid: Int\n    w: Text\n    d: Float\n    w_d = unique(w, d)\n";
+
+const MY_ORDER_COLUMNS: &str = "id BIGINT NOT NULL, region VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL, code VARCHAR(64) COLLATE utf8mb4_bin, cid BIGINT NOT NULL, amount BIGINT NOT NULL";
+/// The relations of `SOURCES` and [`WIDE`] in database `p87`. `code` is `utf8mb4_bin` (PAD
+/// SPACE: `'a'` equals `'a '` there) and `name` is `utf8mb4_0900_ai_ci` (`'ann'` equals `'ANN'`).
+const MY_TABLES: &[(&str, &str)] = &[
+    ("orders", MY_ORDER_COLUMNS),
+    (
+        "customers",
+        "cid BIGINT NOT NULL, name VARCHAR(64) COLLATE utf8mb4_0900_ai_ci NOT NULL, tier BIGINT",
+    ),
+    (
+        "notes",
+        "cid BIGINT NOT NULL, body VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL",
+    ),
+    ("orders archive", MY_ORDER_COLUMNS),
+    ("readings", "cid BIGINT NOT NULL, v DOUBLE NOT NULL"),
+    (
+        "wide",
+        "cid BIGINT NOT NULL, w VARCHAR(1000) COLLATE utf8mb4_0900_bin NOT NULL, d DOUBLE NOT NULL",
+    ),
+];
+const MY_VIEW: &str =
+    "CREATE VIEW p87.orders_v AS SELECT id, region, code, cid, amount FROM p87.orders";
+/// Beside `BASE`: keys that MySQL's own collation equals and `==` does not.
+const MY_BASE: &[Row] = &[
+    ("customers", &[I(40), T("ann"), I(2)]),
+    ("customers", &[I(50), T("ANN"), I(2)]),
+    ("wide", &[I(10), T("x"), F(0.0)]),
+    ("wide", &[I(20), T("y"), F(1.0)]),
+];
+/// The server settings under which a plain GROUP BY split `-0.0` from `0.0` (S0 P1c), set for
+/// every new session and for the admin's own.
+const SETTINGS: [(&str, &str); 3] = [
+    ("default", "OFF, TempTable"),
+    ("big_tables", "ON, TempTable"),
+    ("memory", "OFF, MEMORY"),
+];
+
+fn my_shapes() -> String {
+    format!("{SHAPES}{WIDE_SHAPE}")
+}
+
+fn my_sources() -> Vec<Source> {
+    SOURCES.iter().copied().chain([WIDE]).collect()
+}
+
+fn my_project(case: &str, query: &str) -> PathBuf {
+    project_in("mysql", case, &my_shapes(), &my_sources(), "p87", query)
+}
+
+fn my_admin(port: u16, root: &str, ca: &str) -> MyConnection {
+    let mut admin = MyConnection::new();
+    admin
+        .connect(&MyParams {
+            host: "127.0.0.1",
+            port,
+            database: "",
+            user: "root",
+            password: root,
+            connection_timeout: 10,
+            read_timeout: 120,
+            write_timeout: 10,
+            ssl_ca: ca,
+            verify_identity: false,
+        })
+        .expect("admin");
+    admin
+}
+
+/// Each statement on `admin`: the last one's rows, or its error's number.
+fn my_try(admin: &mut MyConnection, statements: &[&str]) -> Result<Vec<Vec<Native>>, Option<i32>> {
+    let mut rows = Vec::new();
+    for sql in statements {
+        let mut cursor = admin.cursor(None, None).expect("a cursor");
+        let result = cursor.execute(admin, sql, &[]).and_then(|()| {
+            if cursor.description().is_some() {
+                cursor.fetchall(admin)
+            } else {
+                Ok(Vec::new())
+            }
+        });
+        let _ = cursor.close(admin);
+        rows = result.map_err(|e| e.errno)?;
+    }
+    Ok(rows)
+}
+
+fn my_run(admin: &mut MyConnection, statements: &[&str]) -> Vec<Vec<Native>> {
+    my_try(admin, statements).unwrap_or_else(|e| panic!("{statements:?}: {e:?}"))
+}
+
+/// Database `p87` anew: the relations, the view, then `rows`.
+fn my_lay(admin: &mut MyConnection, rows: &[Row]) {
+    let mut statements = vec![
+        "DROP DATABASE IF EXISTS p87".to_owned(),
+        "CREATE DATABASE p87".to_owned(),
+    ];
+    for (table, columns) in MY_TABLES {
+        statements.push(format!(
+            "CREATE TABLE p87.`{table}` ({columns}) ENGINE=InnoDB"
+        ));
+    }
+    statements.push(MY_VIEW.to_owned());
+    for (table, row) in rows {
+        let values: Vec<String> = row.iter().map(|c| c.my_sql()).collect();
+        statements.push(format!(
+            "INSERT INTO p87.`{table}` VALUES ({})",
+            values.join(", ")
+        ));
+    }
+    my_run(
+        admin,
+        &statements.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+/// Every number equal to `id` written `N` (a run of digits that no letter, digit or `_` precedes).
+fn masked(text: &str, id: &str) -> String {
+    let (mut out, mut digits, mut word) = (String::new(), String::new(), false);
+    for c in text.chars().chain(['\0']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        out.push_str(if digits == id && !word { "N" } else { &digits });
+        word = c.is_alphanumeric() || c == '_';
+        digits.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The session's statements in the server's general log (`log_output=TABLE`), its id as `N`.
+fn my_log(admin: &mut MyConnection, session: Option<i64>) -> Vec<String> {
+    let Some(session) = session else {
+        return Vec::new();
+    };
+    let sql = format!(
+        "SELECT argument FROM mysql.general_log WHERE thread_id = {session} AND command_type IN ('Query', 'Prepare', 'Execute')"
+    );
+    (my_run(admin, &[sql.as_str()]).iter())
+        .map(|row| match &row[0] {
+            Native::Bytes(b) => masked(&String::from_utf8_lossy(b), &session.to_string()),
+            Native::Str(s) => masked(s.as_str().unwrap_or_default(), &session.to_string()),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// One `mysql_rows` attempt of `template` as `execute()` makes it, with the switch `on`: the rows
+/// or the failed step and error (as `drive!`), the data session's id, `key_scan_bound` and
+/// whether the attempt observed its deadline.
+fn my_attempt(
+    template: &Arc<ExecutionTemplate>,
+    access: &Arc<MySQLAccess>,
+    isolation: &str,
+    on: bool,
+    seconds: f64,
+) -> (Result<Vec<String>, String>, Option<i64>, bool, bool) {
+    let limits = Arc::new(ExecutionLimits {
+        seconds,
+        ..ExecutionLimits::default()
+    });
+    let mut owner = prepare_mysql_attempt(
+        template,
+        access.clone(),
+        vec!["p87".to_owned()],
+        on,
+        limits,
+        isolation,
+        None,
+        None,
+        &supported(),
+    )
+    .expect("an owner");
+    let mut batches = Vec::new();
+    let result = (owner.open().map_err(|e| format!("open {e:?}"))).and_then(|()| {
+        while let Some(batch) = owner.__next__().map_err(|e| format!("next {e:?}"))? {
+            batches.push(batch._batch.clone().expect("an open batch"));
+        }
+        Ok(())
+    });
+    let facts = (
+        owner.session_id,
+        owner.key_scan_bound,
+        owner.deadline_expired(),
+    );
+    owner.close();
+    (result.map(|()| rows(&batches)), facts.0, facts.1, facts.2)
+}
+
+const MY_SCAN: &str = "SELECT /*+ MAX_EXECUTION_TIME(";
+
+/// Phase87 S2 J1 and J2 on a live MySQL 8.4.12 (`mysql_rows`), under both isolation levels, with
+/// the switch off and on. The server comes from engine-slot: `PIETTO_MY_PORT`, `PIETTO_MY_ROOT`
+/// (root's password), `PIETTO_MY_PASSWORD` (account `pietto_q@%` with `SELECT, SHOW VIEW ON
+/// *.*`) and `PIETTO_MY_CA`, as `my_owner_oracle` takes them. Each case lays its rows anew and
+/// Pietto's `==` in process gives the verdict every attempt with the switch on must reach; off,
+/// every attempt passes with the rows it returns on. The server's general log (`log_output=TABLE`)
+/// shows each attempt's data session: off, no scan (J1); on, one scan per checked key, each
+/// relation once, and otherwise the statements it sends off. The `Float` cases run under each of
+/// [`SETTINGS`], and each `Float` key's scan also runs without `SQL_BIG_RESULT` on the admin
+/// connection, where the `CASE` alone must give the same verdict.
+#[test]
+#[ignore = "needs a MySQL server (engine-slot)"]
+fn live_mysql_cells() {
+    let _ = PIN_CHECK.set(|_, _, _| Ok(()));
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} unset"));
+    let port: u16 = var("PIETTO_MY_PORT").parse().expect("port");
+    let (root, password, ca) = (
+        var("PIETTO_MY_ROOT"),
+        var("PIETTO_MY_PASSWORD"),
+        var("PIETTO_MY_CA"),
+    );
+    let access = Arc::new(MySQLAccess {
+        host: "127.0.0.1".to_owned(),
+        port: i64::from(port),
+        database: "pietto".to_owned(),
+        user: "pietto_q".to_owned(),
+        password,
+        ca_file: ca.clone(),
+        account: "pietto_q@%".to_owned(),
+        roles: "NONE".to_owned(),
+        verify_identity: false,
+        loopback_tls_exception: true,
+        transaction_observation: "performance_schema_own_transaction".to_owned(),
+    });
+    let mut admin = my_admin(port, &root, &ca);
+    my_run(
+        &mut admin,
+        &[
+            "SET GLOBAL log_output = 'TABLE'",
+            "SET GLOBAL general_log = 'ON'",
+        ],
+    );
+    let count =
+        format!("{JOIN}{GROUP}    select:\n        r = orders.region\n        n = count()\n");
+    let rank = format!(
+        "{JOIN}    select:\n        i = orders.id\n        k = row_number() window(order by orders.id)\n"
+    );
+    let join_only = format!("{JOIN}    select:\n        i = orders.id\n        nm = c.name\n");
+    let aggregate_only = format!(
+        "    from orders\n{GROUP}    select:\n        r = orders.region\n        n = count()\n"
+    );
+    let self_join = format!(
+        "    from orders\n    let o2 = orders\n    inner join o2 on orders.cid == o2.cid\n{GROUP}    select:\n        r = orders.region\n        n = count()\n"
+    );
+    let by_name = |source: &str| {
+        format!(
+            "    from {source}\n    let c = customers\n    inner join c on {source}.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n"
+        )
+    };
+    let (readings, wide) = (by_name("readings"), by_name("wide"));
+    let view = "    from orders_v\n    let c = customers\n    inner join c on orders_v.cid == c.cid\n    group by:\n        orders_v.region\n    select:\n        r = orders_v.region\n        n = count()\n";
+    let near: &[Row] = &[
+        ("readings", &[I(30), F(5e-324)]),
+        ("readings", &[I(40), F(1.5000000000000002)]),
+        ("wide", &[I(30), T("x"), F(5e-324)]),
+        ("wide", &[I(40), T("y"), F(1.0000000000000002)]),
+    ];
+    let code_twice: &[Row] = &[("orders", &[I(6), T("east"), T("a"), I(10), I(4)])];
+    let name_twice: &[Row] = &[("customers", &[I(60), T("ann"), I(2)])];
+    let negative_zero: &[Row] = &[
+        ("readings", &[I(30), F(-0.0)]),
+        ("wide", &[I(30), T("x"), F(-0.0)]),
+    ];
+    let cases: Vec<(&str, &[Row], &[(&str, &str)], Vec<(&str, &str, &str)>)> = vec![
+        (
+            "distinct",
+            &[],
+            &SETTINGS[..1],
+            vec![
+                ("count", &count, "pass"),
+                ("self_join", &self_join, "pass"),
+                ("readings", &readings, "pass"),
+                ("wide", &wide, "pass"),
+                ("view", view, "pass"),
+            ],
+        ),
+        (
+            "code_twice",
+            code_twice,
+            &SETTINGS[..1],
+            vec![
+                ("count", &count, "unique"),
+                ("self_join", &self_join, "unique"),
+                ("view", view, "unique"),
+                ("rank", &rank, "pass"),
+                ("join_only", &join_only, "pass"),
+                ("aggregate_only", &aggregate_only, "pass"),
+            ],
+        ),
+        (
+            "name_twice",
+            name_twice,
+            &SETTINGS[..1],
+            vec![("count", &count, "unique")],
+        ),
+        (
+            "negative_zero",
+            negative_zero,
+            &SETTINGS[..],
+            vec![("readings", &readings, "unique"), ("wide", &wide, "unique")],
+        ),
+        (
+            "near",
+            near,
+            &SETTINGS[..],
+            vec![("readings", &readings, "pass"), ("wide", &wide, "pass")],
+        ),
+    ];
+    let mut cells = 0;
+    for (case, added, settings, queries) in &cases {
+        let data: Vec<Row> = (BASE.iter().chain(MY_BASE).chain(added.iter()))
+            .copied()
+            .collect();
+        my_lay(&mut admin, &data);
+        for (setting, values) in *settings {
+            let (big, engine) = values.split_once(", ").expect("two values");
+            let set = format!(
+                "SET GLOBAL big_tables = {big}, GLOBAL internal_tmp_mem_storage_engine = {engine}, SESSION big_tables = {big}, SESSION internal_tmp_mem_storage_engine = {engine}"
+            );
+            my_run(&mut admin, &[set.as_str()]);
+            for (name, query, want) in queries {
+                let dir = my_project(&format!("my_{case}_{name}"), query);
+                let template = template_on("mysql", &dir);
+                let keys = keys_to_verify(&mysql_request(&dir, true)).expect("keys");
+                let first = keys.iter().position(|k| duplicate(&data, k));
+                let reference = if first.is_some() { "unique" } else { "pass" };
+                assert_eq!(reference, *want, "{case} {name}: the in-process ==");
+                for key in keys
+                    .iter()
+                    .filter(|k| k.fields.iter().any(|f| f.type_name == "Float"))
+                {
+                    let plain = mysql_key_scan(key, 20.0)
+                        .expect("a scan")
+                        .replace(" SQL_BIG_RESULT", "");
+                    let found = !my_run(&mut admin, &[plain.as_str()]).is_empty();
+                    assert_eq!(found, duplicate(&data, key), "{case} {setting} {plain}");
+                }
+                let scans = first.map_or(keys.len(), |i| i + 1);
+                for isolation in ISOLATIONS {
+                    let marker = format!("p87 {case} {setting} {name} {isolation}");
+                    my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
+                    let (off, session, _, _) =
+                        my_attempt(&template, &access, isolation, false, 20.0);
+                    let off_log = my_log(&mut admin, session);
+                    my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
+                    let (on, session, bound, _) =
+                        my_attempt(&template, &access, isolation, true, 20.0);
+                    let on_log = my_log(&mut admin, session);
+                    println!("CELL {marker} off {} on {}", verdict(&off), verdict(&on));
+                    cells += 2;
+                    assert_eq!(verdict(&off), "pass", "{marker} off");
+                    assert_eq!(verdict(&on), *want, "{marker} on");
+                    assert!(!bound, "{marker}");
+                    if *want == "pass" {
+                        assert_eq!(on, off, "{marker}: the rows off and on");
+                    }
+                    assert!(
+                        !off_log.iter().any(|s| s.starts_with(MY_SCAN)),
+                        "{marker}: {off_log:#?}"
+                    );
+                    let sent: Vec<&String> =
+                        on_log.iter().filter(|s| s.starts_with(MY_SCAN)).collect();
+                    assert_eq!(sent.len(), scans, "{marker}: {on_log:#?}");
+                    if *want == "pass" {
+                        let without: Vec<&String> =
+                            on_log.iter().filter(|s| !s.starts_with(MY_SCAN)).collect();
+                        assert_eq!(without, off_log.iter().collect::<Vec<_>>(), "{marker}");
+                    }
+                }
+            }
+        }
+    }
+    my_run(
+        &mut admin,
+        &["SET GLOBAL big_tables = OFF, GLOBAL internal_tmp_mem_storage_engine = TempTable"],
+    );
+    cells += my_bounds(&mut admin, &access, port, &root, &ca);
+    println!("CELLS {cells}");
+}
+
+/// A scan that a writer's row lock holds (`serializable` reads take shared locks) ends at its own
+/// 10 second bound before a 30 second deadline (`key_scan_bound`: PIE-R3002), and at a 2 second
+/// deadline as the deadline (PIE-R3001); either way the server runs no statement of the attempt
+/// after it. A `serializable` attempt that has checked its keys holds a shared lock on every row
+/// it read until it ends, so a writer waits; `stable` takes none.
+fn my_bounds(
+    admin: &mut MyConnection,
+    access: &Arc<MySQLAccess>,
+    port: u16,
+    root: &str,
+    ca: &str,
+) -> usize {
+    let data: Vec<Row> = BASE.iter().chain(MY_BASE).copied().collect();
+    my_lay(admin, &data);
+    let readings = "    from readings\n    let c = customers\n    inner join c on readings.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n";
+    let template = template_on("mysql", &my_project("my_bounds", readings));
+    let mut writer = my_admin(port, root, ca);
+    my_run(
+        &mut writer,
+        &[
+            "START TRANSACTION",
+            "UPDATE p87.readings SET v = v WHERE cid = 10",
+        ],
+    );
+    let running = "SELECT ID FROM information_schema.PROCESSLIST WHERE USER = 'pietto_q' AND COMMAND NOT IN ('Sleep', 'Daemon')";
+    for (seconds, bound) in [(30.0, true), (2.0, false)] {
+        let started = std::time::Instant::now();
+        let (result, _, key_scan_bound, deadline) =
+            my_attempt(&template, access, "serializable", true, seconds);
+        let elapsed = started.elapsed().as_secs_f64();
+        let got = verdict(&result);
+        println!(
+            "CELL bound {seconds}s {got} bound={key_scan_bound} deadline={deadline} after {elapsed:.3}s"
+        );
+        assert!(got.starts_with("open "), "{got}");
+        assert_eq!((key_scan_bound, deadline), (bound, !bound), "{got}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let left = my_run(admin, &[running]);
+        assert!(left.is_empty(), "{seconds}: {left:?}");
+    }
+    my_run(&mut writer, &["ROLLBACK"]);
+    for (isolation, waits) in [("serializable", true), ("stable", false)] {
+        let mut owner = prepare_mysql_attempt(
+            &template,
+            access.clone(),
+            vec!["p87".to_owned()],
+            true,
+            Arc::new(ExecutionLimits::default()),
+            isolation,
+            None,
+            None,
+            &supported(),
+        )
+        .expect("an owner");
+        owner.open().expect("opened");
+        let update = my_try(
+            &mut writer,
+            &[
+                "SET SESSION innodb_lock_wait_timeout = 1",
+                "UPDATE p87.readings SET v = v WHERE cid = 10",
+            ],
+        );
+        owner.close();
+        println!("CELL locks {isolation} {update:?}");
+        assert_eq!(update.err(), waits.then_some(Some(1205)), "{isolation}");
+    }
+    4
 }

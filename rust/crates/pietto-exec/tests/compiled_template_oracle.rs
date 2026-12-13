@@ -454,6 +454,7 @@ fn execution(
                 sources: sources.clone(),
                 schemas: names.clone(),
                 basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+                verify_keys: false,
             })),
         ),
     };

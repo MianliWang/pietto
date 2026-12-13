@@ -9,8 +9,8 @@ use crate::guard_fixture;
 use crate::scripted;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use pietto_drivers::Value as Native;
 use pietto_drivers::mysql::conn::{ConnectParams, Connection};
@@ -30,10 +30,12 @@ use pietto_exec::_project::project_execution_mysql_native::{
 };
 use pietto_exec::_project::project_execution_postgres::{OwnerError, PostgresExecution};
 use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
+use pietto_exec::_project::project_execution_template::{ExecutionTemplate, prepare_live_template};
 use pietto_exec::_project::project_guard_preparation::prepare_guarded_output;
 use pietto_exec::_project::project_guard_program::statement_for;
 use pietto_exec::_project::project_guard_rendering::render_guard;
 use pietto_exec::_project::project_guard_runtime::prepare_guarded_execution;
+use pietto_exec::_project::project_public_execution::prepare_mysql_attempt;
 use pietto_exec::_project::project_refinement::{RefinedQuery, TieRefinement, prepare_refinement};
 use pietto_exec::_project::project_refinement_enumeration::prepare_refined_execution;
 use pietto_exec::_project::project_refinement_rendering::render;
@@ -42,6 +44,7 @@ use pietto_exec::py::{
     EmissionArtifactOrCompiledEmissionArtifact as Artifact, PostgresAccessOrMySQLAccess,
 };
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
 use scripted::mysql::{
     BINARY, Bin, Cmd, DOUBLE, Event, IN_TRANS, LONGLONG, NEWDECIMAL, NOT_NULL, READ_ONLY, Relation,
     Reply, Server, Session, TINY, UTF8MB4_BIN, VAR_STRING, World, binary_head, binary_row, col,
@@ -64,11 +67,20 @@ fn pins() {
 
 /// `refined(tmp_path, "mysql", case, variant).original`: the corpus project's first query.
 fn artifact(case: &str) -> Artifact {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    artifact_in(&corpus(case))
+}
+
+fn corpus(case: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/corpus/project")
         .join(case)
-        .join("mysql");
-    let Ok(context) = _prepare_emission_context(&dir, &"contract.json".into()) else {
+        .join("mysql")
+}
+
+/// The `result` query of the project in `dir`.
+fn artifact_in(dir: &Path) -> Artifact {
+    let case = dir.display();
+    let Ok(context) = _prepare_emission_context(dir, &"contract.json".into()) else {
         panic!("{case}: no emission context")
     };
     let Outcome::EmissionOutcome(outcome) = _emit_owner(
@@ -123,6 +135,7 @@ fn premise(access: &Arc<MySQLAccess>, artifact: &Artifact) -> Arc<MySQLDeploymen
         sources: artifact.fields().sources().to_vec(),
         schemas: vec!["phase66".to_owned()],
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify_keys: false,
     })
 }
 
@@ -1902,4 +1915,173 @@ fn mysql_finalizer_rechecks_original_epoch_after_primary() {
             assert!(owner.control_joined(), "{case}");
         }
     }
+}
+
+// ---- Phase87 S2: `verify_keys`, the owner's statement order ----
+
+fn supported() -> Vec<CompiledValue> {
+    let mut values: Vec<CompiledValue> = VERSIONS.iter().map(|v| CompiledValue::Int(*v)).collect();
+    values.push(CompiledValue::str(&"5c".repeat(32)));
+    values
+}
+
+/// [`bag`]'s source with `unique(id)` and `unique(text, ratio)` declared, and `result` counting
+/// its self-join's rows per `id`: a joined aggregation, so `verify_keys` checks both keys.
+fn keyed_template() -> Arc<ExecutionTemplate> {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mysql_scripted_keys");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let from = corpus("A_window_frame/rows");
+        for file in ["contract.json", "pietto.toml"] {
+            std::fs::copy(from.join(file), dir.join(file)).expect("copy");
+        }
+        let main = "shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n    row_id = unique(id)\n    row_text_ratio = unique(text, ratio)\nsource rows: Row = mysql.table(\"opaque.locator.not.sql\")\nquery result:\n    from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = count()\n";
+        std::fs::write(dir.join("main.pietto"), main).expect("main");
+        dir
+    });
+    pins();
+    prepare_live_template(&artifact_in(dir), None, None, &supported()).expect("a template")
+}
+
+/// [`keyed_template`]'s scans with the default limits' 20 s (the hint's 10 s cap), in key order.
+const KEY_SCANS: [&str; 2] = [
+    "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`order.id` IS NOT NULL) GROUP BY `order.id` HAVING (count(*) > 1) LIMIT 1",
+    "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`text ``\"é` IS NOT NULL) AND (`ratio value` IS NOT NULL) GROUP BY `text ``\"é` COLLATE utf8mb4_0900_bin, CASE WHEN `ratio value` = 0 THEN 0e0 ELSE `ratio value` END HAVING (count(*) > 1) LIMIT 1",
+];
+
+/// What the scripted server answers a key scan.
+#[derive(Clone, Copy)]
+enum Scan {
+    /// A row: two rows are equal under the key.
+    Found,
+    Clean,
+    /// Error 3024: the scan's own `MAX_EXECUTION_TIME` ended it.
+    Bound,
+}
+
+/// One attempt of [`keyed_template`] with the switch `on`, as `execute()` prepares it, against a
+/// healthy session that answers each key scan with `scan`: the rows read or the raise, the data
+/// connection's commands and the owner's `key_scan_bound`.
+fn keyed_attempt(on: bool, scan: Scan) -> (Result<usize, (String, String)>, Vec<Cmd>, bool) {
+    let template = keyed_template();
+    let mut w = world(&template.artifact);
+    w.result = vec![
+        col("i", LONGLONG, NOT_NULL, BINARY),
+        col("n", LONGLONG, NOT_NULL, BINARY),
+    ];
+    w.rows = vec![
+        vec![Bin::Int(1), Bin::Int(1)],
+        vec![Bin::Int(2), Bin::Int(1)],
+    ];
+    let server = Server::start(w, move |session: &mut Session, cmd: &Cmd| match cmd {
+        Cmd::Query(sql) if sql.starts_with("SELECT /*+ MAX_EXECUTION_TIME(") => {
+            let status = session.status();
+            Some(Reply::Packets(match scan {
+                Scan::Found => simple_result(&["1"], &[vec![Some("1".to_owned())]], status),
+                Scan::Clean => simple_result(&["1"], &[], status),
+                Scan::Bound => vec![err(
+                    3024,
+                    "HY000",
+                    "Query execution was interrupted, maximum statement execution time exceeded",
+                )],
+            }))
+        }
+        _ => None,
+    });
+    let mut owner = prepare_mysql_attempt(
+        &template,
+        access(server.port),
+        vec!["phase66".to_owned()],
+        on,
+        Arc::new(ExecutionLimits::default()),
+        "stable",
+        None,
+        None,
+        &supported(),
+    )
+    .expect("an owner");
+    let mut rows = 0;
+    let result = owner.open().and_then(|()| {
+        while let Some(batch) = owner.__next__()? {
+            rows += batch._batch.as_ref().map_or(0, |b| b.num_rows());
+        }
+        Ok(rows)
+    });
+    let bound = owner.key_scan_bound;
+    owner.close();
+    (result.map_err(|e| raised(&e)), server.commands(0), bound)
+}
+
+/// Phase87 S2 on the `mysql_rows` owner. Off, an attempt sends no scan, even over a duplicate.
+/// On, it sends each key's scan (`unique(id)`, then `unique(text, ratio)` with its `COLLATE` and
+/// `CASE`), each on its own cursor (a ping first), as the last step of opening: after every
+/// qualifying read and before the statement, and otherwise what it sends off. A row back fails
+/// the attempt as it opens with `MYSQL_SOURCE_UNIQUE`: after that scan the data connection sends
+/// no statement, only its rollback. The server's error 3024 (the scan's own bound) fails it too
+/// and leaves `key_scan_bound` set, which the public layer reports as PIE-R3002.
+#[test]
+fn verify_keys_scans_last_as_a_mysql_rows_attempt_opens() {
+    let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let scan = |c: &Cmd| matches!(c, Cmd::Query(sql) if sql.starts_with("SELECT /*+ "));
+    let prepared = |c: &Cmd| matches!(c, Cmd::Prepare(sql) if *sql == statement);
+
+    let (off, off_sent, bound) = keyed_attempt(false, Scan::Found);
+    assert_eq!((off, bound), (Ok(2), false), "{off_sent:#?}");
+    assert!(!off_sent.iter().any(scan), "{off_sent:#?}");
+
+    let (on, on_sent, bound) = keyed_attempt(true, Scan::Clean);
+    assert_eq!((on, bound), (Ok(2), false), "{on_sent:#?}");
+    let first = on_sent.iter().position(scan).expect("a scan") - 1;
+    let block: Vec<Cmd> = KEY_SCANS
+        .iter()
+        .flat_map(|sql| [Cmd::Ping, Cmd::Query((*sql).to_owned())])
+        .collect();
+    let last = first + block.len() - 1;
+    assert_eq!(on_sent[first..=last], block, "{on_sent:#?}");
+    let mut without = on_sent.clone();
+    without.drain(first..=last);
+    assert_eq!(without, off_sent);
+    let catalog = |c: &Cmd| matches!(c, Cmd::Query(sql) if sql.contains("information_schema") || sql.starts_with("SHOW CREATE "));
+    assert!(on_sent[..first].iter().any(catalog), "{on_sent:#?}");
+    assert!(!on_sent[last..].iter().any(catalog), "{on_sent:#?}");
+    assert!(
+        on_sent.iter().position(prepared) > Some(last),
+        "{on_sent:#?}"
+    );
+
+    let (refused, refused_sent, bound) = keyed_attempt(true, Scan::Found);
+    assert_eq!(
+        (refused, bound),
+        (Err(exec("MYSQL_SOURCE_UNIQUE")), false),
+        "{refused_sent:#?}"
+    );
+    assert_eq!(refused_sent[..first + 2], on_sent[..first + 2]);
+    let after = &refused_sent[first + 2..];
+    assert!(
+        after.contains(&Cmd::Query("ROLLBACK".to_owned())),
+        "{after:#?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|c| prepared(c) || scan(c) || matches!(c, Cmd::Execute(_))),
+        "{after:#?}"
+    );
+
+    let (ended, ended_sent, bound) = keyed_attempt(true, Scan::Bound);
+    assert_eq!(
+        (ended.map_err(|e| e.0), bound),
+        (Err("DatabaseError".to_owned()), true),
+        "{ended_sent:#?}"
+    );
+    assert_eq!(ended_sent[..first + 2], on_sent[..first + 2]);
+    assert!(
+        !ended_sent[first + 2..]
+            .iter()
+            .any(|c| prepared(c) || scan(c)),
+        "{ended_sent:#?}"
+    );
 }

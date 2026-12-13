@@ -183,7 +183,7 @@ fn test_a_mysql_source_reader_refusal_keeps_its_word() {
         );
         for (deadline, expected) in [(false, code), (true, "PIE-R3001")] {
             let refusal =
-                errors::attempt_failure(&raised, Some("admission"), deadline, true, false);
+                errors::attempt_failure(&raised, Some("admission"), deadline, true, false, false);
             let (_, entry) = errors::CODES
                 .iter()
                 .find(|(c, _)| *c == expected)
@@ -201,6 +201,46 @@ fn test_a_mysql_source_reader_refusal_keeps_its_word() {
             );
         }
     }
+}
+
+/// Phase87 S2: error 3024 of a `mysql_rows` key scan (its own `MAX_EXECUTION_TIME`, or the read
+/// wait at that 10 s) is PIE-R3002 with the server's SQLSTATE and the driver's class, as
+/// PostgreSQL's 57014 is, and PIE-R3001 once the deadline has passed; the same error of any other
+/// statement stays PIE-R3003. A key scan that finds two rows is PIE-R2007.
+#[test]
+fn test_a_mysql_key_scan_that_its_bound_ends_is_a_statement_timeout() {
+    let mut raised = Raised::new(
+        ("mysql.connector.errors", "DatabaseError"),
+        "3024 (HY000): Query execution was interrupted, maximum statement execution time exceeded",
+    );
+    raised.sqlstate = Some("HY000".to_owned());
+    for (deadline, bound, code) in [
+        (false, true, "PIE-R3002"),
+        (true, true, "PIE-R3001"),
+        (false, false, "PIE-R3003"),
+    ] {
+        let refusal =
+            errors::attempt_failure(&raised, Some("admission"), deadline, true, true, bound);
+        assert_eq!(
+            (
+                refusal.code.as_str(),
+                refusal.detail.as_deref(),
+                refusal.sqlstate.as_deref(),
+                refusal.cause.as_deref()
+            ),
+            (code, None, Some("HY000"), Some("DatabaseError")),
+            "deadline={deadline} bound={bound}"
+        );
+    }
+    let unique = Raised::new(
+        ("pietto._project.project_execution", "ExecutionError"),
+        "MYSQL_SOURCE_UNIQUE",
+    );
+    let refusal = errors::attempt_failure(&unique, Some("admission"), false, true, false, false);
+    assert_eq!(
+        (refusal.code.as_str(), refusal.detail.as_deref()),
+        ("PIE-R2007", Some("MYSQL_SOURCE_UNIQUE"))
+    );
 }
 
 /// tests/test_execution_api_errors.py::test_public_errors_carry_no_credential_or_chained_driver_exception

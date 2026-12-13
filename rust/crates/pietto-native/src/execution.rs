@@ -288,6 +288,7 @@ fn instance(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u8) -> PyResult<Optio
     } else if exact(obj, access, "MySQLDeploymentPremise")? {
         Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
             schemas: field("schemas")?,
+            verify_keys: field("verify_keys")?,
         }))
     } else if exact(obj, access, "DuckDBArrowInput")? {
         Instance::DuckDBArrowInput(Arc::new(DuckDBArrowInput {

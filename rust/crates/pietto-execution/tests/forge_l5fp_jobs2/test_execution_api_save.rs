@@ -528,6 +528,7 @@ fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
         Value::Object(Instance::MySQLDeploymentPremise(std::sync::Arc::new(
             MySQLDeploymentPremise {
                 schemas: Value::Tuple(vec![s("phase66")]),
+                verify_keys: pietto_execution::py::Value::Bool(false),
             },
         ))),
     );
@@ -1129,6 +1130,7 @@ fn a_package_root_query_reaches_no_saved_route() {
         let premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
             MySQLDeploymentPremise {
                 schemas: Value::Tuple(vec![s("phase66")]),
+                verify_keys: pietto_execution::py::Value::Bool(false),
             },
         )));
         save(
