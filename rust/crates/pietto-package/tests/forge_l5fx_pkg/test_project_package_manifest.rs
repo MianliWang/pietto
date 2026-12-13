@@ -77,7 +77,7 @@ fn test_normalizes_exact_v1_root_aots_and_logical_manifest_path() {
     let root_result = normalize(&activation("."), &Manifest::valid().bytes());
     let nested_result = normalize(&activation("packages/demo"), &Manifest::valid().bytes());
 
-    assert!(root_result.ok() && nested_result.ok());
+    assert!(root_result.manifest.is_some() && nested_result.manifest.is_some());
     assert_eq!(root_result.manifest_path, "pietto-package.toml");
     assert_eq!(
         nested_result.manifest_path,
@@ -177,7 +177,9 @@ fn test_occurrence_order_multiplicity_and_nonsemantic_text_are_preserved() {
         &base.clone().with_assets(&rotated).bytes(),
     );
 
-    assert!(first.ok() && equivalent.ok() && reordered.ok());
+    assert!(
+        first.manifest.is_some() && equivalent.manifest.is_some() && reordered.manifest.is_some()
+    );
     assert_eq!(first.manifest, equivalent.manifest);
     assert_eq!(hash_of(&first.manifest), hash_of(&equivalent.manifest));
     assert_ne!(first.manifest, reordered.manifest);
@@ -209,7 +211,7 @@ fn test_a_manifest_nested_too_deeply_is_a_resource_failure() {
 
         // parse
         let result = normalize(&activation, nested(5000).as_bytes());
-        assert!(!result.ok() && result.manifest.is_none());
+        assert!(result.manifest.is_none());
         assert_eq!(result.errors, too_deep);
 
         // header_probe
@@ -222,7 +224,7 @@ fn test_a_manifest_nested_too_deeply_is_a_resource_failure() {
             .expect("the full budget reads a 40-deep value");
         let frames = enough - 1;
         let result = outcome(frames);
-        assert!(!result.ok() && result.manifest.is_none());
+        assert!(result.manifest.is_none());
         assert_eq!(result.errors, too_deep);
         // `_normalize_package_manifest` -> `_at_path` -> the parse: two frames down.
         assert!(load_toml_text(&manifest, frames - 2).is_ok());
@@ -244,7 +246,9 @@ fn test_dependency_order_and_multiplicity_change_value_equality_and_hash() {
     let reordered = with(&forge::swapped(&[first, second, first], 0, 1));
     let dropped = with(&forge::drop_last(&[first, second, first]));
 
-    assert!(original.ok() && reordered.ok() && dropped.ok());
+    assert!(
+        original.manifest.is_some() && reordered.manifest.is_some() && dropped.manifest.is_some()
+    );
     assert_ne!(original.manifest, reordered.manifest);
     assert_ne!(original.manifest, dropped.manifest);
     assert_ne!(hash_of(&original.manifest), hash_of(&reordered.manifest));
@@ -403,7 +407,7 @@ fn test_slice4_accepts_matching_root_coordinate_and_declared_digest_pin() {
         &slice4_manifest("example", "demo", "1.2.3"),
     );
 
-    assert!(result.ok());
+    assert!(result.package.is_some());
     assert!(result.errors.is_empty());
     let package = result.package.as_ref().unwrap();
     let ValidatedRootPackage {
@@ -445,7 +449,7 @@ fn test_slice4_rejects_each_root_coordinate_mismatch() {
 
         let result = validate(&activation, &manifest);
 
-        assert!(!result.ok() && result.package.is_none());
+        assert!(result.package.is_none());
         let kinds: Vec<_> = result.errors.iter().map(|error| error.kind).collect();
         assert_eq!(kinds, [ProjectDiscoveryErrorKind::ConfigSchema]);
         assert_eq!(
@@ -471,7 +475,7 @@ fn test_slice4_reports_all_root_coordinate_mismatches_in_field_order() {
         &slice4_manifest("manifest-ns", "manifest-name", "1.2.3+manifest"),
     );
 
-    assert!(!result.ok() && result.package.is_none());
+    assert!(result.package.is_none());
     assert_eq!(
         messages(&result.errors),
         [
@@ -490,7 +494,7 @@ fn test_slice4_semantics_run_only_after_structural_normalization_succeeds() {
 
     let result = validate(&activation, b"\x80");
 
-    assert!(!normalized.ok() && !result.ok());
+    assert!(normalized.manifest.is_none() && result.package.is_none());
     assert!(result.package.is_none());
     assert_eq!(result.errors, normalized.errors);
 }
@@ -509,7 +513,7 @@ fn test_slice4_reports_complete_independent_root_semantic_errors() {
         &slice4_manifest("manifest-ns", "manifest-name", "1.2.3-01"),
     );
 
-    assert!(!result.ok() && result.package.is_none());
+    assert!(result.package.is_none());
     assert_eq!(
         messages(&result.errors),
         [
@@ -537,7 +541,7 @@ fn test_slice4_declared_digest_pin_requires_exact_lowercase_hex() {
             &slice4_manifest("example", "demo", "1.2.3"),
         );
 
-        assert!(!result.ok() && result.package.is_none());
+        assert!(result.package.is_none());
         assert_eq!(
             messages(&result.errors),
             [

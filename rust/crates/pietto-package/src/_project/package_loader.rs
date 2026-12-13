@@ -105,13 +105,6 @@ pub struct _PackageContentLoadResult {
     /// The catalog and digest of content that verified but did not parse.
     pub verified: Option<(Arc<TypedRootPackageAssetCatalog>, String)>,
 }
-impl _PackageContentLoadResult {
-    /// py: line 171
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.content.is_some()
-    }
-}
 
 /// py: `_project/package_loader.py:175`: compute frozen D1 framing over exact package-local bytes
 /// and paths.

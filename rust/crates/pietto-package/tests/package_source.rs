@@ -165,7 +165,7 @@ fn test_a_source_is_kept_in_schemas_1_to_3() {
         let bytes =
             manifest_with_entry_line(schema_version, "source = \"https://pkgs.example/streams\"");
         let result = _normalize_package_manifest_at_path(MANIFEST_PATH, &bytes, FRAMES);
-        assert!(result.ok(), "{:?}", result.errors);
+        assert!(result.manifest.is_some(), "{:?}", result.errors);
         let manifest = result.manifest.expect("a manifest");
         assert_eq!(
             manifest.dependencies[0].source.as_deref(),

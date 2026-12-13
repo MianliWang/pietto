@@ -1694,12 +1694,6 @@ pub fn _is_valid_pattern_segment(segment: &str) -> bool {
     !(segment.contains("**") && segment != "**")
 }
 
-/// py: `_project/config.py:1357`
-#[must_use]
-pub fn _is_exact_int(value: Option<&Value>) -> bool {
-    matches!(value, Some(Value::Int(_)))
-}
-
 /// py: `_project/config.py:1361`
 #[must_use]
 pub fn _is_windows_drive_path(value: &str) -> bool {

@@ -35,7 +35,7 @@ fn error(message: &str) -> Arc<ProjectDiscoveryError> {
 
 #[track_caller]
 fn assert_refused(result: &PackageTypedAssetValidationResult, messages: &[&str]) {
-    assert!(!result.ok() && result.catalog.is_none());
+    assert!(result.catalog.is_none());
     let expected: Vec<_> = messages.iter().map(|message| error(message)).collect();
     assert_eq!(result.errors, expected);
 }
@@ -144,7 +144,7 @@ fn test_catalog_and_result_require_canonical_construction() {
     let root = validated_root(&[("module_source", "a.pietto")]);
     let result = _validate_typed_root_package_assets(&root);
 
-    assert!(result.ok());
+    assert!(result.catalog.is_some());
     let catalog: &Arc<TypedRootPackageAssetCatalog> = result.catalog.as_ref().unwrap();
     assert!(Arc::ptr_eq(&catalog.root_package, &root));
     assert_py_err!(

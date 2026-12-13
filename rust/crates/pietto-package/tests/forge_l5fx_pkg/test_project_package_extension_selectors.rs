@@ -28,7 +28,7 @@ fn test_manifest_model_and_schema_compatibility_are_exact() {
     let normalize = |schema_version, requirements: Option<&[String]>| {
         let manifest = selector_manifest(schema_version, requirements, &[]).bytes();
         let result = _normalize_package_manifest(&activation, &manifest, FRAMES);
-        assert!(result.ok(), "{:?}", result.errors);
+        assert!(result.manifest.is_some(), "{:?}", result.errors);
         result.manifest.unwrap()
     };
     let v1 = normalize(1, None);

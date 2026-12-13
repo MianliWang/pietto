@@ -578,7 +578,7 @@ pub fn validated_root(
     manifest: &[u8],
 ) -> Arc<ValidatedRootPackage> {
     let result = _validate_root_package_manifest(activation, manifest, FRAMES);
-    assert!(result.ok(), "{:?}", result.errors);
+    assert!(result.package.is_some(), "{:?}", result.errors);
     result.package.expect("a validated root")
 }
 

@@ -701,13 +701,6 @@ pub struct PackageManifestNormalizationResult {
     pub manifest: Option<Arc<PackageManifest>>,
     pub errors: Vec<Arc<ProjectDiscoveryError>>,
 }
-impl PackageManifestNormalizationResult {
-    /// py: line 457: whether normalization produced one accepted manifest value.
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.manifest.is_some()
-    }
-}
 
 /// py: `_project/package_manifest.py:464`: one complete private validated-root-package result or
 /// error tuple.
@@ -717,13 +710,6 @@ pub struct PackageRootValidationResult {
     pub package: Option<Arc<ValidatedRootPackage>>,
     pub errors: Vec<Arc<ProjectDiscoveryError>>,
 }
-impl PackageRootValidationResult {
-    /// py: line 476: whether root package validation produced one complete value.
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.package.is_some()
-    }
-}
 
 /// py: `_project/package_manifest.py:483`: one complete private typed-asset catalog result or
 /// error tuple.
@@ -732,13 +718,6 @@ impl PackageRootValidationResult {
 pub struct PackageTypedAssetValidationResult {
     pub catalog: Option<Arc<TypedRootPackageAssetCatalog>>,
     pub errors: Vec<Arc<ProjectDiscoveryError>>,
-}
-impl PackageTypedAssetValidationResult {
-    /// py: line 495: whether typed-asset validation produced one complete catalog.
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.catalog.is_some()
-    }
 }
 
 fn discovery_error((kind, message, path): _ErrorSpec) -> Arc<ProjectDiscoveryError> {
@@ -2259,15 +2238,6 @@ pub fn _remove_aot_probes(
 /// `_toml_values_equivalent` on two documents.
 fn _toml_tables_equivalent(left: &Table, right: &Table, frames: u32) -> Checked<bool> {
     crate::_project::config::_toml_tables_equivalent(left, right, frames)
-}
-
-/// py: `_project/package_manifest.py:1884`: compare independently parsed TOML values without NaN
-/// non-reflexivity.
-///
-/// # Errors
-/// [`RecursionError`] when the frames run out.
-pub fn _toml_values_equivalent(left: &Value, right: &Value, frames: u32) -> Checked<bool> {
-    crate::_project::config::_toml_values_equivalent(left, right, frames)
 }
 
 /// py: `_project/package_manifest.py:1912`

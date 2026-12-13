@@ -28,7 +28,6 @@ pub enum ExtensionCatalogAvailabilityOwner {
     Project,
 }
 impl ExtensionCatalogAvailabilityOwner {
-    pub const ALL: &'static [Self] = &[Self::Compiler, Self::Project];
     #[must_use]
     pub fn value(self) -> &'static str {
         match self {
@@ -193,12 +192,6 @@ pub enum ExtensionCatalogSelectionOutcome {
     Conflict,
 }
 impl ExtensionCatalogSelectionOutcome {
-    pub const ALL: &'static [Self] = &[
-        Self::Undeclared,
-        Self::Selected,
-        Self::Ambiguous,
-        Self::Conflict,
-    ];
     #[must_use]
     pub fn value(self) -> &'static str {
         match self {

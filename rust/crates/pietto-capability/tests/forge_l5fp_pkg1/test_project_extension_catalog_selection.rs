@@ -60,7 +60,6 @@ fn test_declaration_owners_project_root_and_collection_invariants_are_exact() {
     let declarations = vec![Arc::new(compiler.clone()), Arc::new(declared.clone())];
     let availability = DeclaredExtensionCatalogAvailability::new(declarations.clone()).unwrap();
 
-    assert_eq!(Owner::ALL, [Owner::Compiler, Owner::Project]);
     exact_fields!(
         ExtensionCatalogAvailabilityDeclaration {
             owner,
