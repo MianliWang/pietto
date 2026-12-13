@@ -3,10 +3,12 @@
 // Test seam: dev-dependencies only (L5 forge ports).
 #[cfg(feature = "forge-hooks")]
 pub mod forge_hooks;
+pub mod project_cube_export;
 pub mod project_dbt_export;
 pub mod project_duckdb_contract;
 pub mod project_duckdb_emission;
 pub mod project_duckdb_sql;
+mod project_export;
 pub mod project_scalar_meaning;
 pub mod project_sql_emission;
 pub mod project_sql_emission_aggregation;

@@ -481,6 +481,7 @@ def test_cli_subcommands_and_compiler_wrappers_are_exact(
         "lsp",
         "fetch",
         "export-dbt",
+        "export-cube",
     ]
 
 

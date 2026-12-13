@@ -28,12 +28,16 @@ mod compiled_stages;
 mod compiled_units;
 #[path = "contract_checks.rs"]
 mod contract_checks;
+#[path = "cube_export.rs"]
+mod cube_export;
 #[path = "dbt_export.rs"]
 mod dbt_export;
 #[path = "duckdb_laws_oracle.rs"]
 mod duckdb_laws_oracle;
 #[path = "duckdb_sql.rs"]
 mod duckdb_sql;
+#[path = "export_cases.rs"]
+mod export_cases;
 #[path = "forge_l5fp_emit1.rs"]
 mod forge_l5fp_emit1;
 #[path = "forge_l5fp_emit2.rs"]

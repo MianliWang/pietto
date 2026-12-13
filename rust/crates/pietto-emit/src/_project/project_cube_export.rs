@@ -1,0 +1,554 @@
+//! PostgreSQL project export to a Cube YAML document on stdout.
+//! The only Cube expressions we introduce are qualified dimension columns.
+
+use std::sync::Arc;
+
+use super::project_sql_emission_ast::{field_premise_problems, resolved_representation_problem};
+use super::project_sql_emission_sets::NULLABILITY;
+use pietto_argparse::Version;
+use pietto_ast::ast_nodes::{Definition, Expr};
+use pietto_project_core::_project::model::ProjectResolvedTypeKind;
+use pietto_project_core::_project::module_package_compilation::_dependency_package;
+use pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputFieldOccurrence;
+use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OwnerDefinition;
+use pietto_semantic::semantic::source_connectors::identifier_valid;
+use pyvalue::PyStr;
+use pyvalue::json::Value;
+
+use super::project_export::{
+    Emitted, Report, Selected, collision, control, has, matches, member, model_description, select,
+    snake_case, string, unmatched,
+};
+use super::project_sql_emission_cli::{
+    _EmissionContext, _emission_failure, _prepared, ProjectEmitResult, module_path, owner_name,
+};
+use super::project_sql_emission_contract as contract;
+
+pub const INPUT: &str = "cube_input";
+pub const STATEMENT: &str = "cube_statement";
+
+pub struct ExportRequest<'a> {
+    pub project: &'a PyStr,
+    pub contract: &'a PyStr,
+    pub module: Option<&'a PyStr>,
+    pub kind: Option<&'a str>,
+    pub name: Option<&'a PyStr>,
+}
+
+struct Dimension {
+    name: String,
+    column: String,
+    storage: Option<String>,
+}
+
+struct Cube {
+    position: (i64, i64),
+    module: PyStr,
+    kind: String,
+    name: String,
+    sql: String,
+    dimensions: Vec<Dimension>,
+    source_issues: Vec<String>,
+    parameters: bool,
+    description: Option<String>,
+    order: Option<Vec<(String, String)>>,
+}
+
+fn storage(representation: &Value) -> String {
+    string(member(member(representation, "storage"), "kind")).to_owned()
+}
+
+fn dimension_type(storage: &str) -> Option<&'static str> {
+    match storage {
+        "pg_int2" | "pg_int4" | "pg_int8" | "pg_numeric" | "pg_float8" => Some("number"),
+        "pg_bool" => Some("boolean"),
+        "pg_text" | "pg_uuid" | "pg_date" | "pg_timestamp" => Some("string"),
+        _ => None,
+    }
+}
+
+fn statement(selected: Selected) -> Result<Cube, (String, String)> {
+    let model = match selected.emitted {
+        Emitted::Verified(model) => model,
+        Emitted::Failed { status, text } => return Err((status, text)),
+    };
+    let description = model_description(&model);
+    Ok(Cube {
+        position: selected.position,
+        module: selected.module,
+        kind: selected.kind,
+        name: selected.name,
+        sql: String::from_utf8(model.sql).expect("VERIFIED PostgreSQL SQL"),
+        dimensions: model
+            .columns
+            .into_iter()
+            .map(|(name, representation)| Dimension {
+                column: name.clone(),
+                name,
+                storage: (!has(&representation, "carrier")).then(|| storage(&representation)),
+            })
+            .collect(),
+        source_issues: Vec::new(),
+        parameters: model.parameters,
+        description,
+        order: model.order,
+    })
+}
+
+fn identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A source-only export has no SQL plan or ports. Read the same type evidence
+/// from the bound field and apply the query emitter's PostgreSQL storage law.
+fn represented(
+    context: &_EmissionContext,
+    field: &ProjectIROutputFieldOccurrence,
+    value: &Value,
+) -> bool {
+    let ast = &context.ast;
+    let logical = &field.evidence.resolved_type;
+    let types = context
+        .completed
+        .semantic_result
+        .module_type_source_resolutions
+        .as_ref();
+    let (resolution, _, decimal) = contract::_logical_evidence(ast, field, types);
+    let (Some(resolution), Some(declaration)) = (resolution, field.evidence.field_def) else {
+        return false;
+    };
+    let declared = ast.get(declaration).type_expr;
+    if logical.kind != ProjectResolvedTypeKind::Builtin
+        || resolution.reference.type_expr != declared
+        || resolution.canonical_kind != logical.kind
+        || resolution.canonical_name != logical.name
+    {
+        return false;
+    }
+    // The intrinsic Timestamp and UUID meanings require a direct builtin.
+    if matches!(logical.name.as_str(), "Timestamp" | "UUID")
+        && (resolution.direct_kind != ProjectResolvedTypeKind::Builtin
+            || !resolution.alias_chain.is_empty()
+            || !ast.get(declared).arguments.is_empty())
+    {
+        return false;
+    }
+    resolved_representation_problem(
+        &logical.name,
+        &NULLABILITY(field.effective_nullability),
+        value,
+        "postgres",
+        decimal.as_ref().map(|d| (d.precision, d.scale)),
+    )
+    .is_none()
+}
+
+/// Bind to the verified root even for a source-only project.
+fn sources(
+    context: &_EmissionContext,
+    request: &ExportRequest<'_>,
+    report: &mut Report,
+) -> Vec<Cube> {
+    let (document, _) = match contract::read_contract(&context.contract_bytes) {
+        Ok(doc) => doc,
+        Err(message) => {
+            report.rejected("emission_contract_schema", &message);
+            return Vec::new();
+        }
+    };
+    let mut errors = Vec::new();
+    let top = ["format", "target", "sources", "environment"];
+    let Some(doc) = contract::_object(&document, &top, None, &mut errors) else {
+        report.outcome(&_emission_failure(
+            "INPUT_REJECTED",
+            &context.diagnostics,
+            &errors,
+        ));
+        return Vec::new();
+    };
+    let target = contract::_object(
+        contract::member(doc, "target"),
+        &["family", "release"],
+        Some("target"),
+        &mut errors,
+    );
+    if !contract::is_str(
+        contract::member(doc, "format"),
+        "pietto.emission-contract.v1",
+    ) || !target.is_some_and(|target| {
+        contract::is_str(contract::member(target, "family"), "postgres")
+            && contract::is_str(contract::member(target, "release"), "18.6")
+    }) {
+        report.refuse(
+            INPUT,
+            &"Use an emission contract for PostgreSQL 18.6.".into(),
+        );
+        return Vec::new();
+    }
+    let binding = contract::bind_sources(
+        &context.ast,
+        &context.modules,
+        &context.bundle.root(),
+        None,
+        doc,
+        "relation_rows",
+        contract::_representation,
+        |ordinal, field, original| {
+            let value = contract::member(field, "representation");
+            (
+                ordinal,
+                Dimension {
+                    name: string(contract::member(field, "name")).to_owned(),
+                    column: string(contract::member(field, "column")).to_owned(),
+                    storage: Some(storage(value)),
+                },
+                represented(context, original, value),
+                value,
+            )
+        },
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        report.outcome(&_emission_failure(
+            "INPUT_REJECTED",
+            &context.diagnostics,
+            &errors,
+        ));
+        return Vec::new();
+    }
+    let mut premises = std::collections::HashMap::new();
+    for premise in &binding.premises {
+        if premises
+            .insert((premise.scope.key(), &premise.key), &premise.value)
+            .is_some_and(|other| other != &premise.value)
+        {
+            report.refuse(
+                INPUT,
+                &"The emission contract declares inconsistent premises for one scope.".into(),
+            );
+            return Vec::new();
+        }
+    }
+    let mut sources = binding.sources;
+    sources.sort_by_key(|s| (s.owner.module_position, s.owner.declaration_position));
+    let mut cubes = Vec::new();
+    for source in sources {
+        let owner = &source.owner;
+        let module = module_path(&context.modules, owner);
+        if _dependency_package(context.package_compilation.as_deref(), module).is_some()
+            || !matches(context, owner, request.module, request.kind, request.name)
+        {
+            continue;
+        }
+        let name = owner_name(&context.ast, owner).to_owned();
+        // Keep every selected source in the collision buckets. Report its structural
+        // problems at that source's position together with the other Cube checks.
+        let mut source_issues = Vec::new();
+        let mut refuse = |reason: &str| source_issues.push(reason.to_owned());
+        let OwnerDefinition::Definition(Definition::SourceDef(def)) = &owner.definition else {
+            unreachable!("a bound source is a source declaration")
+        };
+        if !matches!(context.ast.get(*def).connector, Expr::CallExpr(call)
+            if contract::connector_family(&context.ast, call) == Some("postgres"))
+        {
+            refuse(" does not use postgres.table.");
+        }
+        // bind_sources has checked each ordinal and its matching field identity.
+        // As for a source read by a statement, require the whole shape in order.
+        if !source
+            .fields
+            .iter()
+            .map(|(ordinal, _, _, _)| *ordinal)
+            .eq(0..source.shape_width)
+        {
+            refuse(" must map every field of its shape once, in shape order.");
+        }
+        if !identifier_valid(&source.namespace, "postgres", false, true)
+            || !identifier_valid(&source.name, "postgres", false, true)
+        {
+            refuse(" has a physical namespace or table name that PostgreSQL cannot represent.");
+        }
+        // bind_sources has already refused duplicate physical columns.
+        let field_premises: Vec<_> = binding.premises.iter().filter(|p| {
+            !matches!(p.key.as_str(), "read_only_object" | "row_domain_matches")
+                && matches!(&p.scope, contract::PremiseScope::Source(scope) if Arc::ptr_eq(scope, owner))
+        }).cloned().collect();
+        for (_, field, compatible, value) in &source.fields {
+            if !identifier_valid(&field.column, "postgres", false, false) {
+                refuse(&format!(
+                    " has a physical column for {} that PostgreSQL cannot represent.",
+                    field.name
+                ));
+            }
+            if !compatible {
+                refuse(&format!(
+                    " maps field {} to a PostgreSQL representation incompatible with its declaration.",
+                    field.name
+                ));
+            }
+            if !field_premises.is_empty()
+                && !field_premise_problems(&field_premises, &contract::canonical_bytes(value))
+                    .is_empty()
+            {
+                refuse(&format!(
+                    " declares a premise inconsistent with the domain of field {}.",
+                    field.name
+                ));
+            }
+        }
+        cubes.push(Cube {
+            source_issues,
+            position: (owner.module_position, owner.declaration_position),
+            module: module.clone(),
+            kind: "source".to_owned(),
+            name,
+            sql: format!(
+                "{}.{}",
+                identifier(&source.namespace),
+                identifier(&source.name)
+            ),
+            dimensions: source
+                .fields
+                .into_iter()
+                .map(|(_, field, _, _)| field)
+                .collect(),
+            parameters: false,
+            description: None,
+            order: Some(Vec::new()),
+        });
+    }
+    cubes
+}
+
+fn forbidden(value: &PyStr) -> Option<String> {
+    value
+        .code_points()
+        .find(|&p| control(p) || matches!(p, 0x7b | 0x7d | 0x5c | 0x60 | 0x24))
+        .map(|p| format!("U+{p:04X}"))
+}
+
+fn reserved(name: &str, dimension: bool) -> bool {
+    // Python hard keywords that pass snake_case, and names that Cube itself consumes.
+    const KEYWORDS: &[&str] = &[
+        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+        "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with",
+        "yield",
+    ];
+    KEYWORDS.contains(&name)
+        || if dimension {
+            matches!(name, "sql" | "sql_table")
+        } else {
+            name == "constructor"
+        }
+}
+
+impl Cube {
+    fn phrase(&self) -> PyStr {
+        let mut text = PyStr::from(format!("{} {} in ", self.kind, self.name));
+        text.push_pystr(&self.module);
+        text
+    }
+
+    fn refusals(&self, cubes: &[&Cube], report: &mut Report) {
+        let origin = if self.kind == "source" {
+            INPUT
+        } else {
+            STATEMENT
+        };
+        let mut refuse = |rest: &str| {
+            let mut text = self.phrase();
+            text.push_str(rest);
+            report.refuse(origin, &text);
+        };
+        for issue in &self.source_issues {
+            refuse(issue);
+        }
+        if self.parameters {
+            refuse(" reads query header parameters, which a Cube model cannot bind.");
+        }
+        if self.order.is_none() {
+            refuse(
+                " orders by a key that is not exactly one of its output columns, which a Cube model cannot name.",
+            );
+        }
+        for field in &self.dimensions {
+            match field.storage.as_deref() {
+                None => refuse(&format!(
+                    " has collect column {}, whose carrier only Pietto reassembles.",
+                    field.name
+                )),
+                Some(kind) if dimension_type(kind).is_none() && self.source_issues.is_empty() => {
+                    refuse(&format!(
+                        " has column {} of storage {kind}, which export-cube does not qualify.",
+                        field.name
+                    ))
+                }
+                _ => {}
+            }
+        }
+        let check = |what: &str, value: &PyStr| {
+            forbidden(value).map(|point| {
+                format!(": {what} contains {point}, which export-cube does not write.")
+            })
+        };
+        for problem in [
+            check("module path", &self.module),
+            check("name", &PyStr::from(self.name.as_str())),
+            check(
+                if self.kind == "source" {
+                    "sql_table"
+                } else {
+                    "SQL"
+                },
+                &PyStr::from(self.sql.as_str()),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            refuse(&problem);
+        }
+        for field in &self.dimensions {
+            if let Some(problem) = check(
+                &format!("dimension {}", field.name),
+                &PyStr::from(field.column.as_str()),
+            ) {
+                refuse(&problem);
+            }
+        }
+        let names = std::iter::once((self.name.as_str(), false)).chain(
+            self.dimensions
+                .iter()
+                .map(|field| (field.name.as_str(), true)),
+        );
+        for (name, dimension) in names {
+            let role = if dimension { "dimension" } else { "cube" };
+            if !snake_case(name) {
+                refuse(&format!(
+                    " has {role} name {name}, which is not a lowercase snake-case name."
+                ));
+            } else if reserved(name, dimension) {
+                refuse(&format!(" has reserved {role} name {name}."));
+            }
+            if dimension && self.name.len() + 2 + name.len() > 63 {
+                refuse(&format!(
+                    " has alias {}__{name}, which is longer than 63 bytes.",
+                    self.name
+                ));
+            }
+        }
+        let same = |other: &Cube| other.name == self.name;
+        if let Some(mut line) = collision(cubes.iter().copied(), self, same, Cube::phrase) {
+            line.push_str(&format!(" all become cube {}.", self.name));
+            let input = cubes
+                .iter()
+                .any(|other| same(other) && other.kind == "source");
+            report.refuse(if input { INPUT } else { STATEMENT }, &line);
+        }
+    }
+
+    fn write(&self, yaml: &mut String) {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let key = if self.kind == "source" {
+            "sql_table"
+        } else {
+            "sql"
+        };
+        yaml.push_str(&format!(
+            "  - name: {}\n    {key}: {}\n",
+            quote(&self.name),
+            quote(&self.sql)
+        ));
+        if let Some(text) = &self.description {
+            yaml.push_str(&format!("    description: {}\n", quote(text)));
+        }
+        yaml.push_str("    meta:\n      pietto:\n");
+        yaml.push_str(&format!(
+            "        module: {}\n        kind: {}\n        name: {}\n",
+            quote(self.module.as_str().expect("surrogates refused")),
+            quote(&self.kind),
+            quote(&self.name)
+        ));
+        let order = self.order.as_deref().expect("unmapped orders refused");
+        yaml.push_str(if order.is_empty() {
+            "        order_by: []\n"
+        } else {
+            "        order_by:\n"
+        });
+        for (label, direction) in order {
+            let nulls = if direction == "desc" { "first" } else { "last" };
+            yaml.push_str(&format!(
+                "          - column: {}\n            direction: {}\n            nulls: {}\n",
+                quote(label),
+                quote(direction),
+                quote(nulls)
+            ));
+        }
+        yaml.push_str(if self.dimensions.is_empty() {
+            "    dimensions: []\n"
+        } else {
+            "    dimensions:\n"
+        });
+        for field in &self.dimensions {
+            let kind = field
+                .storage
+                .as_deref()
+                .and_then(dimension_type)
+                .expect("unmapped storage refused");
+            let sql = format!("{{CUBE}}.{}", identifier(&field.column));
+            yaml.push_str(&format!(
+                "      - name: {}\n        sql: {}\n        type: {}\n",
+                quote(&field.name),
+                quote(&sql),
+                quote(kind)
+            ));
+        }
+    }
+}
+
+/// Validate the entire selection before creating any stdout bytes.
+pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<ProjectEmitResult> {
+    let mut report = Report::new("cube");
+    let context = match _prepared(request.project, request.contract, 1000 - 9) {
+        Ok(context) => context,
+        Err(common) => {
+            report.outcome(&common);
+            return report.result(Vec::new());
+        }
+    };
+    let sources = if request.kind.is_none_or(|kind| kind == "source") {
+        sources(&context, request, &mut report)
+    } else {
+        Vec::new()
+    };
+    let selected = select(&context, request.module, request.kind, request.name, None);
+    if report.exit == 0 && sources.is_empty() && selected.is_empty() {
+        unmatched(&mut report, &context, request.module);
+    }
+    // Contract-origin refusals precede statement outcomes. Each refused
+    // statement keeps its place among its neighbours, including BLOCKED ones.
+    let statements: Vec<_> = selected.into_iter().map(statement).collect();
+    let mut cubes: Vec<_> = sources
+        .iter()
+        .chain(statements.iter().filter_map(|item| item.as_ref().ok()))
+        .collect();
+    for source in &sources {
+        source.refusals(&cubes, &mut report);
+    }
+    for current in &statements {
+        match current {
+            Ok(cube) => cube.refusals(&cubes, &mut report),
+            Err((status, text)) => report.failed(status, text),
+        }
+    }
+    let mut stdout = String::new();
+    if report.exit == 0 {
+        cubes.sort_by_key(|cube| cube.position);
+        stdout.push_str("cubes:\n");
+        for cube in &cubes {
+            cube.write(&mut stdout);
+        }
+    }
+    report.result(stdout.into_bytes())
+}

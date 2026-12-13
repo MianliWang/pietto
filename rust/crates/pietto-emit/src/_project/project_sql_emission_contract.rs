@@ -35,6 +35,7 @@ use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerifica
 use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable;
 use pietto_project_core::_project::model::ProjectResolvedTypeKind;
 use pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence;
+use pietto_project_core::_project::module_carrier::ProjectLogicalModule;
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::_project::module_resolution::{
     ProjectResolvedModuleTypeReference, ProjectTypeSourceResolutionSet,
@@ -43,7 +44,9 @@ use pietto_project_core::_project::project_ir_relational_properties::ProjectIROu
 use pietto_project_core::_project::trusted_source::require_trusted_sources;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OwnerDefinition;
-use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockEntry;
+use pietto_qbir::_project::project_query_block_ir::{
+    ProjectIRQueryBlockEntry, ProjectIRQueryBlockSnapshot,
+};
 use pietto_semantic::semantic::analyzer::_decimal_precision_scale_fact;
 use pietto_semantic::semantic::capability_profiles::{
     CapabilityProfileTarget, CapabilityProfileTargetKind,
@@ -1432,6 +1435,8 @@ pub struct RawBinding<'d, F> {
     pub selector: &'d Value,
     pub namespace: String,
     pub name: String,
+    /// Field ordinals must cover this range in shape order for a complete mapping.
+    pub(super) shape_width: usize,
     pub fields: Vec<F>,
     pub position: usize,
 }
@@ -1455,10 +1460,34 @@ pub fn bind_contract<'d, F>(
     doc: &'d [(Key, Value)],
     scan: &str,
     representation: fn(&Value, &str, &mut Vec<Arc<InputError>>) -> bool,
+    field_of: impl FnMut(usize, &'d [(Key, Value)], &Arc<ProjectIROutputFieldOccurrence>) -> F,
+    errors: &mut Vec<Arc<InputError>>,
+) -> ContractBinding<'d, F> {
+    bind_sources(
+        ast,
+        &verification.completed.semantic_result.modules,
+        &verification.analysis_bundle.root(),
+        plan,
+        doc,
+        scan,
+        representation,
+        field_of,
+        errors,
+    )
+}
+
+/// A source-only export can bind a contract to the verified root without selecting a plan.
+pub(super) fn bind_sources<'d, F>(
+    ast: &Ast,
+    modules: &[Arc<ProjectLogicalModule>],
+    root: &ProjectIRQueryBlockSnapshot,
+    plan: Option<&ProjectSQLPlan>,
+    doc: &'d [(Key, Value)],
+    scan: &str,
+    representation: fn(&Value, &str, &mut Vec<Arc<InputError>>) -> bool,
     mut field_of: impl FnMut(usize, &'d [(Key, Value)], &Arc<ProjectIROutputFieldOccurrence>) -> F,
     errors: &mut Vec<Arc<InputError>>,
 ) -> ContractBinding<'d, F> {
-    let semantic = &verification.completed.semantic_result;
     let raw_sources: &[Value] = match member(doc, "sources") {
         Value::Array(items) if items.len() as i64 <= MAX_SOURCES => items,
         _ => {
@@ -1473,14 +1502,11 @@ pub fn bind_contract<'d, F>(
             &[]
         }
     };
-    let root = verification.analysis_bundle.root();
     let mut owners: IndexMap<(PyStr, String), Vec<Arc<ProjectDeclarationOccurrence>>> =
         IndexMap::new();
     for owner in &root.owners {
         if let OwnerDefinition::Definition(Definition::SourceDef(source)) = &owner.definition {
-            let module = semantic.modules[owner.module_position as usize]
-                .path
-                .clone();
+            let module = modules[owner.module_position as usize].path.clone();
             let name = ast.get(*source).name.to_string();
             owners
                 .entry((module, name))
@@ -1627,6 +1653,7 @@ pub fn bind_contract<'d, F>(
                 name: str_of(member(relation, "name"))
                     .unwrap_or_default()
                     .to_owned(),
+                shape_width: original.len(),
                 fields: bound_fields,
                 position,
             });
@@ -1835,12 +1862,19 @@ fn with_member(value: &Value, key: &str, new: Value) -> Value {
 
 /// py: `_project/project_sql_emission_contract.py:1025`
 pub fn source_family(ast: &Ast, source: &ProjectSQLSourceBinding) -> Option<&'static str> {
+    connector_family(ast, source.connector)
+}
+
+pub(super) fn connector_family(
+    ast: &Ast,
+    connector: Id<pietto_ast::ast_nodes::CallExpr>,
+) -> Option<&'static str> {
     let family = |name: &str| match name {
         "postgres.table" => Some("postgres"),
         "mysql.table" => Some("mysql"),
         _ => None,
     };
-    match ast.get(source.connector).callee {
+    match ast.get(connector).callee {
         NameOrDotted::NameExpr(id) => family(&ast.get(id).name),
         NameOrDotted::DottedNameExpr(id) => {
             let parts = &ast.get(id).parts;

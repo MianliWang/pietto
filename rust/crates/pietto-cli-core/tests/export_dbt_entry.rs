@@ -1,4 +1,4 @@
-//! `pietto export-dbt`'s entry (Phase84 X03): its subparser's help and usage errors, its exit
+//! The two export commands share selector arguments. Test their help, usage errors, exit
 //! codes, and empty stdout on failure, through the `pietto` bin.
 
 use std::path::{Path, PathBuf};
@@ -39,7 +39,9 @@ fn scratch(name: &str) -> PathBuf {
 fn the_main_parser_lists_export_dbt_and_its_help_names_every_option() {
     let (code, stdout, stderr) = bin(&["--help"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
-    assert!(stdout.contains("{check,emit-sql,explain,migrate,fmt,lsp,export-dbt}"));
+    assert!(
+        stdout.contains("{check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube}")
+    );
     assert!(stdout.contains("    export-dbt          write a dbt package of a PostgreSQL project's verified\n                        tables and queries\n"));
     let help = format!(
         "{USAGE}
@@ -135,4 +137,47 @@ fn an_export_prints_one_line_and_a_refusal_prints_nothing_on_stdout() {
         stderr,
         "pietto.sql-emission.v1 INPUT_REJECTED\nerror output_path: Output directory must not already exist.\n"
     );
+}
+
+#[test]
+fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
+    let (code, help, error) = bin(&["export-cube", "--help"]);
+    assert_eq!((code, error.as_str()), (Some(0), ""));
+    assert!(help.contains("--kind {source,table,query}"));
+    assert!(!help.contains("--prefix") && !help.contains("--output"));
+    let (code, body, error) = bin(&["export-cube"]);
+    assert_eq!((code, body.as_str()), (Some(2), ""));
+    assert!(
+        error.contains("required: --project, --emission-contract"),
+        "{error}"
+    );
+    let project = project();
+    let run = |kind: &str, name: &str| {
+        bin(&[
+            "export-cube",
+            "--project",
+            project.to_str().unwrap(),
+            "--emission-contract",
+            "contract.json",
+            "--module",
+            "models/shop.pietto",
+            "--kind",
+            kind,
+            "--name",
+            name,
+        ])
+    };
+    let (code, body, error) = run("source", "orders");
+    assert_eq!((code, error.as_str()), (Some(0), ""));
+    assert!(
+        body.starts_with("cubes:") && body.contains("sql_table:"),
+        "{body}"
+    );
+    assert_eq!(run("source", "orders").1, body);
+    let (code, body, error) = run("query", "tagged");
+    assert_eq!((code, body.as_str()), (Some(1), ""));
+    assert!(error.contains("cube_statement"), "{error}");
+    let (code, body, error) = run("source", "absent");
+    assert_eq!((code, body.as_str()), (Some(2), ""));
+    assert!(!error.is_empty());
 }

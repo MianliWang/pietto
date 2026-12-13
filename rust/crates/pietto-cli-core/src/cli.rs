@@ -436,8 +436,36 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             )
         }
         Some("export-dbt") => _run_export_dbt(&namespace),
+        Some("export-cube") => _run_export_cube(&namespace),
         _ => Ok(0),
     }
+}
+
+/// Export only after every selected cube has passed its checks.
+fn _run_export_cube(namespace: &Namespace) -> Out<i64> {
+    use pietto_emit::_project::project_cube_export::{ExportRequest, run_export_cube};
+
+    let required = |name: &str| ns_str(namespace, name).expect("export-cube requires its options");
+    let (project, contract) = (required("project"), required("emission_contract"));
+    let (module, name) = (ns_str(namespace, "module"), ns_str(namespace, "name"));
+    let kind = ns_str(namespace, "kind").map(|kind| choice(&kind));
+    let result = run_export_cube(
+        &ExportRequest {
+            project: &project,
+            contract: &contract,
+            module: module.as_ref(),
+            kind: kind.as_deref(),
+            name: name.as_ref(),
+        },
+        shell_python(),
+    );
+    if !result.stderr.is_empty() {
+        _write_stderr_py(&result.stderr);
+    }
+    if !result.stdout.is_empty() {
+        _write_stdout_bytes(&result.stdout)?;
+    }
+    Ok(result.exit_code)
 }
 
 /// `pietto export-dbt` (Phase84 X03): write the dbt package of a PostgreSQL project's VERIFIED
@@ -759,52 +787,65 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             .store_true()
             .help("also try each dependency's source; needs --ca-file"),
     );
-    let dbt = parser
-        .add_parser(
+    for (command, help) in [
+        (
             "export-dbt",
-            Some("write a dbt package of a PostgreSQL project's verified tables and queries"),
-        )
-        .expect("subparsers");
-    dbt.add_argument(
-        Arg::option(&["--project"])
-            .type_(PROJECT_ROOT_ARGUMENT)
-            .required()
-            .metavar("ROOT")
-            .help("explicit Pietto project root"),
-    );
-    dbt.add_argument(
-        Arg::option(&["--emission-contract"])
-            .required()
-            .metavar("FILE")
-            .help("project-relative PostgreSQL emission contract file"),
-    );
-    dbt.add_argument(
-        Arg::option(&["--prefix"])
-            .required()
-            .metavar("NAME")
-            .help("the dbt project's name, which prefixes every model and source"),
-    );
-    dbt.add_argument(
-        Arg::option(&["--output"])
-            .required()
-            .metavar("DIR")
-            .help("new directory to write the package to"),
-    );
-    dbt.add_argument(
-        Arg::option(&["--module"])
-            .metavar("LOGICAL_MODULE")
-            .help("project-relative module path, e.g. models/queries.pietto"),
-    );
-    dbt.add_argument(
-        Arg::option(&["--kind"])
-            .choices(&["table", "query"])
-            .help("declaration kind"),
-    );
-    dbt.add_argument(
-        Arg::option(&["--name"])
-            .metavar("NAME")
-            .help("declaration name"),
-    );
+            "write a dbt package of a PostgreSQL project's verified tables and queries",
+        ),
+        (
+            "export-cube",
+            "write Cube YAML for a PostgreSQL project's sources, verified tables and queries",
+        ),
+    ] {
+        let cube = command == "export-cube";
+        let export = parser.add_parser(command, Some(help)).expect("subparsers");
+        export.add_argument(
+            Arg::option(&["--project"])
+                .type_(PROJECT_ROOT_ARGUMENT)
+                .required()
+                .metavar("ROOT")
+                .help("explicit Pietto project root"),
+        );
+        export.add_argument(
+            Arg::option(&["--emission-contract"])
+                .required()
+                .metavar("FILE")
+                .help("project-relative PostgreSQL emission contract file"),
+        );
+        if !cube {
+            export.add_argument(
+                Arg::option(&["--prefix"])
+                    .required()
+                    .metavar("NAME")
+                    .help("the dbt project's name, which prefixes every model and source"),
+            );
+            export.add_argument(
+                Arg::option(&["--output"])
+                    .required()
+                    .metavar("DIR")
+                    .help("new directory to write the package to"),
+            );
+        }
+        export.add_argument(
+            Arg::option(&["--module"])
+                .metavar("LOGICAL_MODULE")
+                .help("project-relative module path, e.g. models/queries.pietto"),
+        );
+        export.add_argument(
+            Arg::option(&["--kind"])
+                .choices(if cube {
+                    &["source", "table", "query"]
+                } else {
+                    &["table", "query"]
+                })
+                .help("declaration kind"),
+        );
+        export.add_argument(
+            Arg::option(&["--name"])
+                .metavar("NAME")
+                .help("declaration name"),
+        );
+    }
     parser
 }
 
