@@ -6,6 +6,8 @@
 mod interop_oracle;
 #[path = "pyarrow_text.rs"]
 mod pyarrow_text;
+#[path = "scipy_coo.rs"]
+mod scipy_coo;
 
 /// Every `tests/*.rs` file is a module here or a `[[test]]` target of its own, so a file added
 /// later cannot silently stop running.

@@ -319,22 +319,84 @@ impl<'py> Shell<'py> {
         let class = sparse.getattr("csr_array")?;
         let matrix = class.call(((values, (rows, columns)),), Some(&keywords))?;
         let found = matrix.get_type();
-        _scipy::check_class(name, &found.name()?.to_string(), found.is(&class))?;
-        let int = sparse.py().import("builtins")?.getattr("int")?;
+        let class_name = found.name()?.to_string();
+        _scipy::check_class(name, &class_name, "csr_array", found.is(&class))?;
+        let parts = (["indices", "indptr"], _scipy::CSR_ARRAYS);
+        Self::sparse_parts(name, &matrix, schema, value, shape, parts)?;
+        let nnz: usize = matrix.getattr("nnz")?.extract()?;
+        let canonical =
+            nnz == schema.num_rows && matrix.getattr("has_canonical_format")?.is_truthy()?;
+        _scipy::check_canonical(name, nnz, || canonical, schema.num_rows)?;
+        Ok(matrix)
+    }
+
+    /// The comparison's shape and dtype checks of a sparse array: its shape, then the dtypes
+    /// of the two index arrays (`parts`: their attributes, then their names in a refusal) and of
+    /// its data.
+    fn sparse_parts(
+        name: &str,
+        matrix: &Bound<'py, PyAny>,
+        schema: &Schema,
+        value: usize,
+        shape: (usize, usize),
+        (attributes, arrays): ([&str; 2], [&str; 2]),
+    ) -> Result<(), InteropError<PyErr>> {
+        let int = matrix.py().import("builtins")?.getattr("int")?;
         let sizes = matrix.getattr("shape")?.try_iter()?;
         let sizes = sizes.map(|size| int.call1((size?,))?.extract::<i64>());
         let built = sizes.collect::<PyResult<Vec<_>>>()?;
         _scipy::check_shape(name, &built, shape)?;
         let mut found = [String::new(), String::new(), String::new()];
-        for (text, part) in found.iter_mut().zip(["indices", "indptr", "data"]) {
+        for (text, part) in found.iter_mut().zip([attributes[0], attributes[1], "data"]) {
             *text = matrix.getattr(part)?.getattr("dtype")?.str()?.to_string();
         }
         let value_type = &schema.fields[value].data_type;
-        _scipy::check_dtypes(name, [&found[0], &found[1], &found[2]], value_type)?;
+        _scipy::check_dtypes(name, arrays, [&found[0], &found[1], &found[2]], value_type)?;
+        Ok(())
+    }
+
+    /// `to_scipy_coo`'s `coo_array`: the records in the crate's row-major `order`, built with
+    /// `copy=True` and no summing call, compared, and only then marked canonical.
+    fn scipy_coo(
+        name: &str,
+        sparse: &Bound<'py, PyAny>,
+        data: &Bound<'py, PyAny>,
+        schema: &Schema,
+        (row, column, value): (usize, usize, usize),
+        shape: (usize, usize),
+        order: Vec<usize>,
+    ) -> Result<Bound<'py, PyAny>, InteropError<PyErr>> {
+        let py = sparse.py();
+        let order = PyList::new(py, order)?;
+        let ordered = |ordinal| numpy_of(data, ordinal)?.get_item(&order);
+        // The coordinates lie below 2**31 - 1, so int32 holds them exactly; SciPy would keep
+        // int64 coordinates as int64 indices.
+        let rows = ordered(row)?.call_method1("astype", ("int32",))?;
+        let columns = ordered(column)?.call_method1("astype", ("int32",))?;
+        let values = ordered(value)?;
+        let keywords = PyDict::new(py);
+        keywords.set_item("shape", shape)?;
+        // SciPy keeps the arrays it is given, and a value array can be a read-only view of the
+        // batch's buffer; the copies share no memory with the batch and are writable.
+        keywords.set_item("copy", true)?;
+        let class = sparse.getattr("coo_array")?;
+        let matrix = class.call(((values, (rows, columns)),), Some(&keywords))?;
+        let found = matrix.get_type();
+        let class_name = found.name()?.to_string();
+        _scipy::check_class(name, &class_name, "coo_array", found.is(&class))?;
+        let parts = (["row", "col"], _scipy::COO_ARRAYS);
+        Self::sparse_parts(name, &matrix, schema, value, shape, parts)?;
         let nnz: usize = matrix.getattr("nnz")?.extract()?;
-        let canonical =
-            nnz == schema.num_rows && matrix.getattr("has_canonical_format")?.is_truthy()?;
-        _scipy::check_canonical(name, nnz, || canonical, schema.num_rows)?;
+        // The order is read from the built coordinates, never from has_canonical_format.
+        let ordered = nnz == schema.num_rows && {
+            let built = |part: &str| -> PyResult<Vec<i64>> {
+                matrix.getattr(part)?.call_method0("tolist")?.extract()
+            };
+            _scipy::row_major(&built("row")?, &built("col")?)
+        };
+        _scipy::check_canonical(name, nnz, || ordered, schema.num_rows)?;
+        // Triplets leave it false; once true, sum_duplicates() leaves the arrays as they are.
+        matrix.setattr("has_canonical_format", true)?;
         Ok(matrix)
     }
 
@@ -425,6 +487,21 @@ impl<'py> Host for Shell<'py> {
                 value,
                 shape,
             } => Self::scipy(name, &module, &data, schema, (row, column, value), shape),
+            Conversion::ScipyCoo {
+                row,
+                column,
+                value,
+                shape,
+                order,
+            } => Self::scipy_coo(
+                name,
+                &module,
+                &data,
+                schema,
+                (row, column, value),
+                shape,
+                order,
+            ),
             Conversion::Line { x, y } => {
                 let lines = self.draw(&data, "plot", x, y)?;
                 Ok(single(&lines)?)
@@ -537,6 +614,23 @@ pub(crate) fn to_scipy_csr<'py>(
     let (row, column, value, shape) = (row?, column?, value?, shape?);
     call(py, batch, None, |shell, batch| {
         interop::to_scipy_csr(shell, batch, &row, &column, &value, &shape)
+    })
+}
+
+/// `pietto.interop.to_scipy_coo` (api.interop).
+#[pyfunction]
+pub(crate) fn to_scipy_coo<'py>(
+    py: Python<'py>,
+    batch: &Bound<'py, PyAny>,
+    row: &Bound<'py, PyAny>,
+    column: &Bound<'py, PyAny>,
+    value: &Bound<'py, PyAny>,
+    shape: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let [row, column, value, shape] = [row, column, value, shape].map(object);
+    let (row, column, value, shape) = (row?, column?, value?, shape?);
+    call(py, batch, None, |shell, batch| {
+        interop::to_scipy_coo(shell, batch, &row, &column, &value, &shape)
     })
 }
 

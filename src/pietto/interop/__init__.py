@@ -20,8 +20,9 @@ what docs/interop.md states, and a mismatch is refused with ``ValueError``; no
 value, and nothing in a Matplotlib artist, is compared. A refused call leaves
 the batch open and draws nothing.
 
-Its contract is frozen from 0.2.3 (docs/interop.md). Importing it loads no
-PyArrow, no target library and no ``pietto.execution``.
+Its contract is frozen from 0.2.3, and to_scipy_coo's from 0.2.7
+(docs/interop.md). Importing it loads no PyArrow, no target library and no
+``pietto.execution``.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ __all__ = [
     "to_numpy",
     "to_pandas",
     "to_polars",
+    "to_scipy_coo",
     "to_scipy_csr",
 ]
 
@@ -101,6 +103,24 @@ def to_scipy_csr(
     out-of-shape or repeated coordinate is refused.
     """
     return _native.to_scipy_csr(batch, row, column, value, shape)
+
+
+def to_scipy_coo(
+    batch: ResultBatch,
+    row: int,
+    column: int,
+    value: int,
+    shape: tuple[int, int],
+) -> scipy.sparse.coo_array:
+    """A canonical ``coo_array`` that stores one entry per record in row-major
+    order, explicit zeros included, from three distinct non-nullable fields:
+    Int row and column coordinates and an Int or Float value.
+
+    Each dimension of ``shape`` lies between 0 and 2**31 - 1; a negative,
+    out-of-shape or repeated coordinate is refused, never summed. The arrays
+    share no memory with the batch.
+    """
+    return _native.to_scipy_coo(batch, row, column, value, shape)
 
 
 def plot_line(

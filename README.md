@@ -116,7 +116,7 @@ pip install "pietto[arrow,interop-pandas,interop-numpy]"
 | `pietto[arrow,interop-pandas]` | `pietto.interop.to_pandas` |
 | `pietto[arrow,interop-polars]` | `pietto.interop.to_polars` |
 | `pietto[arrow,interop-numpy]` | `pietto.interop.to_numpy` |
-| `pietto[arrow,interop-scipy]` | `pietto.interop.to_scipy_csr` |
+| `pietto[arrow,interop-scipy]` | `pietto.interop.to_scipy_csr` and, from `0.2.7`, `to_scipy_coo` |
 | `pietto[arrow,interop-matplotlib]` | `pietto.interop.plot_line` and `plot_scatter` |
 
 Each extra pins exact versions
@@ -352,9 +352,9 @@ results, relay, jobs and R2, which stay alpha, each under its own clause.
   second slice, its first tier and its second tier, which `0.2.2` adds
   ([roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md#third-dialect)).
 - `pietto.interop` turns one open `ResultBatch` into a pandas or
-  Polars DataFrame, a NumPy array, a SciPy CSR array or a Matplotlib line or
-  scatter on the caller's Axes, keeping values exactly in the types and null
-  forms that the guide maps; every other field is refused
+  Polars DataFrame, a NumPy array, a SciPy CSR or, from `0.2.7`, COO array or
+  a Matplotlib line or scatter on the caller's Axes, keeping values exactly in
+  the types and null forms that the guide maps; every other field is refused
   ([Python interoperability](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)).
 
 ## Project SQL emission
@@ -470,7 +470,8 @@ starts; none of it is a promise or a date.
 
 | Release | Planned |
 | --- | --- |
-| later `0.2.x` | The work of Phases 84 to 89: packages fetched by pin from a folder or over HTTPS, export to dbt and Cube, exact sharing of dependencies, SciPy sparse COO output, run-time checks of declared keys and the compile-time optimizer's first rewrites; a dbt to Pietto migration tool is planned after the export |
+| `0.2.7` | SciPy sparse COO output: `pietto.interop.to_scipy_coo` (Phase86) |
+| later `0.2.x` | The work of Phases 84 to 89: packages fetched by pin from a folder or over HTTPS, export to dbt and Cube, exact sharing of dependencies, run-time checks of declared keys and the compile-time optimizer's first rewrites; a dbt to Pietto migration tool is planned after the export |
 
 The editor support ships on its own extension versions; capability facts are
 still ahead.

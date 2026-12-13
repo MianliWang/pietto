@@ -1951,6 +1951,16 @@ reason = "mysql_rows trusts only the caller's ca_file: 0.2.3's mysql-connector-p
 release = "next"
 
 [[row]]
+id = "RG-P86-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["exec.session::surface::surface/module/pietto.interop::E0"]
+match = { count = 1, ids_sha256 = "95fbdabcdbd16ba7c16f9dfc9a2fb872514524e52d7a34d741f9b927ed1c5af0" }
+approved = { by = "lead", record = "PL.161 (4), P86-1 = A; lead 2026-12-13T04:53:50Z" }
+authority = "PL.161 (4), P86-1 = A; docs/interop.md#scipy"
+reason = "pietto.interop gains to_scipy_coo (PL.161 (4), P86-1 = A): the module surface's __all__ lists it between to_polars and to_scipy_csr, the module docstring's freeze sentence adds that its contract is frozen from 0.2.7, and the cell gains the new name's description (its signature and docstring). Nothing else changes: the six other names keep their descriptions and the import still loads no watched module. The reference release 0.2.3 has no to_scipy_coo."
+
+[[row]]
 id = "RG-PC-1"
 category = "R-OPEN"
 between = "anchor~current"

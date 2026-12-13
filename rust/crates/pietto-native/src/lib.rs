@@ -35,9 +35,11 @@ mod _native {
     #[pymodule_export]
     use super::execution::{_result_batch, ResultBatch, ResultHandle, execute};
 
-    /// pietto.interop's six functions (api.interop, PL.138 (2)).
+    /// pietto.interop's seven functions (api.interop, PL.138 (2)).
     #[pymodule_export]
-    use super::interop::{plot_line, plot_scatter, to_numpy, to_pandas, to_polars, to_scipy_csr};
+    use super::interop::{
+        plot_line, plot_scatter, to_numpy, to_pandas, to_polars, to_scipy_coo, to_scipy_csr,
+    };
 
     /// pietto.execution's create_reference_sink (api.execution).
     #[pymodule_export]

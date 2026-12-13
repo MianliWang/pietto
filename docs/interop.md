@@ -1,7 +1,8 @@
 # Python interoperability
 
 `pietto.interop` turns one open `ResultBatch` into one pandas or Polars
-DataFrame, NumPy array, SciPy CSR array or Matplotlib artist on your own Axes.
+DataFrame, NumPy array, SciPy CSR or COO array or Matplotlib artist on your
+own Axes.
 It sits beside `pietto.compiler` and `pietto.execution`, which it leaves
 unchanged, and adds no Pietto syntax, CLI command or diagnostic code.
 
@@ -9,12 +10,14 @@ From `0.2.3` this contract is frozen within `0.2.x`: the six functions of
 [Calls](#calls) and what each returns, what each admits in
 [Field admission](#field-admission), the order of [Errors](#errors), and
 the five extras of
-[Installing](#installing) with their pins. A pin moves only after the cells
-that it covers are requalified, with the move in the release notes' upgrade
-section and no change of a function or of what it returns. A function added
-later may raise a `ValueError` for a value after that order, which the six
-keep. A field nested beyond one level is not supported: each function that
-reads it refuses it with a `ValueError` that names the field and the fix
+[Installing](#installing) with their pins. `0.2.7` adds a seventh function,
+`to_scipy_coo`, frozen in the same way from that release. A pin moves only
+after the cells that it covers are requalified, with the move in the release
+notes' upgrade section and no change of a function or of what it returns. A
+function added later may raise a `ValueError` for a value after that order,
+which the seven keep. A field nested beyond one level is not supported: each
+function that reads it refuses it with a `ValueError` that names the field
+and the fix
 `leave it out of the query` (F in [Refusals and fixes](#refusals-and-fixes)),
 and no Pietto query makes one, since collecting a collected field is
 PIE-S2803. `to_polars` refuses a `decimal256` field, alone or nested (E).
@@ -47,7 +50,7 @@ Each library has its own extra beside `arrow`; there is no combined extra.
 | `pietto[arrow,interop-pandas]` | `pandas==3.1.1` | `to_pandas` |
 | `pietto[arrow,interop-polars]` | `polars==2.1.0` (which pins `polars-runtime-32==2.1.0`) | `to_polars` |
 | `pietto[arrow,interop-numpy]` | `numpy==2.5.5` (the published `0.2.0` to `0.2.2` select `2.5.4`) | `to_numpy` |
-| `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr` |
+| `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr`, `to_scipy_coo` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
 
 Only these pins, with `pyarrow==26.0.1`, on CPython 3.13 on Linux
@@ -174,6 +177,7 @@ to_pandas(batch)
 to_polars(batch)
 to_numpy(batch, column)
 to_scipy_csr(batch, row, column, value, shape)
+to_scipy_coo(batch, row, column, value, shape)
 plot_line(batch, x, y, *, ax)
 plot_scatter(batch, x, y, *, ax)
 ```
@@ -197,9 +201,10 @@ Every call checks in this order and raises the first failure:
    `HandleMisuse` `PIE-R4002` for a closed batch, otherwise with `ValueError`
    or `ModuleNotFoundError`.
 2. `HandleMisuse` `PIE-R4002` for a closed batch, as any export of it.
-3. `ValueError` for an ordinal outside the batch, then, in `to_scipy_csr`,
-   fields that are not distinct, then a field the function does not admit
-   (its type, or a nullable field where a non-nullable one is needed), then,
+3. `ValueError` for an ordinal outside the batch, then, in `to_scipy_csr`
+   and `to_scipy_coo`, fields that are not distinct, then a field the
+   function does not admit (its type, or a nullable field where a
+   non-nullable one is needed), then,
    in `to_pandas` and `to_polars`, a field whose label an earlier field
    already has, whatever their types, then a SciPy shape, then values: SciPy
    coordinates and the Matplotlib integer range. A message about a field's
@@ -222,8 +227,12 @@ Every call checks in this order and raises the first failure:
    those are qualified.
    `to_pandas` compares the index, a `RangeIndex` of the batch's row count,
    and each column's dtype; `to_polars` each column's dtype; `to_numpy` the
-   array's dtype; and `to_scipy_csr` the array's type and shape, its index,
-   index-pointer and data dtypes, its entry count and its canonical order.
+   array's dtype; `to_scipy_csr` the array's type and shape, its index,
+   index-pointer and data dtypes, its entry count and its canonical order;
+   and `to_scipy_coo` the array's type and shape, its row, column and data
+   dtypes, its entry count and the row-major order of its coordinates, which
+   it reads from the built arrays, never from SciPy's
+   `has_canonical_format`.
    No function compares the converted values, coordinates, null positions,
    row order or labels with the batch, `to_polars` does not compare the row
    count and `to_numpy` does not compare the shape. `plot_line` and
@@ -240,7 +249,7 @@ one (`T | None`). A letter names the row of
 [Refusals and fixes](#refusals-and-fixes) that says why and what to write
 instead.
 
-| Field (Arrow type) | `to_pandas` | `to_polars` | `to_numpy` | `to_scipy_csr` | `plot_line`, `plot_scatter` |
+| Field (Arrow type) | `to_pandas` | `to_polars` | `to_numpy` | `to_scipy_csr`, `to_scipy_coo` | `plot_line`, `plot_scatter` |
 | --- | --- | --- | --- | --- | --- |
 | `Int` (int16, int32, int64) | yes; nullable too | yes; nullable too | yes; nullable: no (A) | yes; nullable: no (A) | yes, every value within ±2**53 (D); nullable too, a null as NaN |
 | `Float` (float64) | yes; nullable too | yes; nullable too | yes; nullable too, a null as NaN | as the value, not as a coordinate (B); nullable: no (A) | yes; nullable too, a null as NaN |
@@ -258,11 +267,11 @@ pandas and Polars admit nullable fields and keep each null where it is, a
 nested field's null container too, distinct from an empty list. `to_numpy`
 admits a nullable `Float` field and the plots a nullable `Int` or `Float`
 field, and give NaN for each null; a Pietto `Float` is never NaN, so a NaN
-stands only for a null. `to_numpy` for an `Int` or `Bool` field and
-`to_scipy_csr` read nullability from the schema, never from one batch's
-values, so two batches of one query get the same answer, even when a batch
-holds no null. Float values are finite by the result contract, so no function
-checks them. A batch with no rows returns the target's empty object with the
+stands only for a null. `to_numpy` for an `Int` or `Bool` field,
+`to_scipy_csr` and `to_scipy_coo` read nullability from the schema, never
+from one batch's values, so two batches of one query get the same answer,
+even when a batch holds no null. Float values are finite by the result
+contract, so no function checks them. A batch with no rows returns the target's empty object with the
 same types.
 
 ### Refusals and fixes
@@ -280,18 +289,19 @@ expression or `Float(...)` cannot be written there; the fix there is a
 
 | | Refused | Why | What to do instead |
 | --- | --- | --- | --- |
-| A | A nullable `Int` or `Bool` field in `to_numpy`; a nullable field in `to_scipy_csr` | A null would make an Int array float64 with NaN, losing `2**63 - 1`, and a Bool array an object array; a sparse array has no entry for a null, because a missing entry means 0. | Make the field non-nullable in the query: `level = coalesce(level, 0.0)`. The default has the field's type: `0.0` for a `Float`, `0` for an `Int`. A grouped `sum` is nullable too: for an `Int` field `v`, write `v = coalesce(sum(v), 0)`. |
-| B | `Text`, `Date`, `Timestamp`, `Decimal` up to precision 38, `UUID` or a nested field without a decimal256 child in `to_numpy`, `to_scipy_csr` or a plot; a `Float` coordinate in `to_scipy_csr` | These functions return or draw only exact numeric arrays: an Int, Bool or Float array for `to_numpy`, Int coordinates and Int or Float values for `to_scipy_csr`, and float64 values for a plot. | Convert the batch with `to_pandas` or `to_polars`, which keep the field's type, a `UUID` as its 16 bytes. |
-| C | `Bool` in `to_scipy_csr` or a plot | The same exact numeric arrays; a Bool is not an Int. | Make it an `Int` in the query: `ok = 1 if ok else 0`. |
+| A | A nullable `Int` or `Bool` field in `to_numpy`; a nullable field in `to_scipy_csr` or `to_scipy_coo` | A null would make an Int array float64 with NaN, losing `2**63 - 1`, and a Bool array an object array; a sparse array has no entry for a null, because a missing entry means 0. | Make the field non-nullable in the query: `level = coalesce(level, 0.0)`. The default has the field's type: `0.0` for a `Float`, `0` for an `Int`. A grouped `sum` is nullable too: for an `Int` field `v`, write `v = coalesce(sum(v), 0)`. |
+| B | `Text`, `Date`, `Timestamp`, `Decimal` up to precision 38, `UUID` or a nested field without a decimal256 child in `to_numpy`, `to_scipy_csr`, `to_scipy_coo` or a plot; a `Float` coordinate in `to_scipy_csr` or `to_scipy_coo` | These functions return or draw only exact numeric arrays: an Int, Bool or Float array for `to_numpy`, Int coordinates and Int or Float values for `to_scipy_csr` and `to_scipy_coo`, and float64 values for a plot. | Convert the batch with `to_pandas` or `to_polars`, which keep the field's type, a `UUID` as its 16 bytes. |
+| C | `Bool` in `to_scipy_csr`, `to_scipy_coo` or a plot | The same exact numeric arrays; a Bool is not an Int. | Make it an `Int` in the query: `ok = 1 if ok else 0`. |
 | D | An `Int` value beyond ±2**53 in a plot | A plot passes float64 values to Matplotlib, and float64 holds integers exactly only within ±2**53. | Convert the field in the query with `Float(n)` to accept the rounding, or filter such rows out with a `where`. |
 | E | `Decimal` above precision 38, alone or as a child of a nested field, in any function but `to_pandas` | Polars 2.1.0 cannot read decimal256 at any precision, so `to_polars` refuses it before it imports Polars; the other functions return or draw only numeric arrays. | Convert the batch with `to_pandas`, which keeps the exact type. |
 | F | Any other Arrow type, such as a deeper nesting | No function has a tested mapping for it. | Leave the field out of the query's select. |
 
 The other refusals name their fix too: give a repeated field label its own
 label in the query (`to_pandas`, `to_polars`); pass three distinct fields and
-a shape of at most 4096 in each dimension to `to_scipy_csr`; and for a
-coordinate that is negative, outside the shape or repeated, filter the record
-out with a `where`, pass a larger shape, or give each coordinate one record,
+a shape of at most 4096 in each dimension to `to_scipy_csr`, or of at most
+2147483647 (`2**31 - 1`) to `to_scipy_coo`; and for a coordinate that is
+negative, outside the shape or repeated, filter the record out with a
+`where`, pass a larger shape, or give each coordinate one record,
 for example by grouping the query by both coordinate fields and writing the
 `Int` value as `coalesce(sum(v), 0)`.
 
@@ -421,6 +431,43 @@ else, another type, shape, index or data dtype or entry count, or indices
 out of order, the call is refused with `ValueError`, never converted. A
 nullable field is refused, because a sparse array has no entry for a null: a
 missing entry means 0.
+
+`to_scipy_coo(batch, row, column, value, shape)` takes the same fields and
+returns a canonical `scipy.sparse.coo_array` for a shape whose dimensions
+can be far larger, such as user and item ids: each dimension lies between 0
+and 2147483647 (`2**31 - 1`), so int32 coordinates hold every coordinate, and
+no product of the dimensions is checked. The array's space follows the
+records, not the shape: one batch of at most 4,096 records gives arrays of
+that many entries.
+
+```python
+from pietto.interop import to_scipy_coo
+
+matrix = to_scipy_coo(batch, 0, 1, 2, (n_users, n_items))
+```
+
+Each record is one entry, stored as given, explicit zeros and a Float `-0.0`
+included, and the entries are in row-major order: by row, then by column.
+The row and column coordinates are int32 and the data has the value field's
+type, int16, int32, int64 or float64, so `matrix.nnz` is the batch's row
+count and the same records in any order give the same arrays. A negative,
+out-of-shape or repeated coordinate is refused, never summed, before SciPy
+is imported. The coordinates and data are copies that share no memory with
+the batch and can be written. Pietto checks the row-major order on the built
+coordinates and only then sets `has_canonical_format`, which SciPy leaves
+false for an array built from records; if SciPy builds anything else,
+another type, shape, coordinate or data dtype or entry count, or entries out
+of order, the call is refused with `ValueError`, never converted. A batch
+with no rows gives an array of the given shape with no entries. For a shape
+of at most 4096 in each dimension, `matrix.tocsr()` gives the arrays that
+`to_scipy_csr` returns; converting to CSR is your step, and it allocates
+`shape[0] + 1` index pointers.
+
+Each call sees one batch, so it refuses a coordinate repeated within that
+batch, but a coordinate repeated across batches is yours to handle: SciPy
+sums such entries when it adds the arrays or converts them. Group the query
+by both coordinate fields, writing an `Int` value as `coalesce(sum(v), 0)`,
+so that each coordinate has one record in the whole result.
 
 ## Matplotlib
 

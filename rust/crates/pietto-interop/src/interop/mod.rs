@@ -101,7 +101,61 @@ pub fn to_scipy_csr<H: Host>(
     value: &Object,
     shape: &Object,
 ) -> Outcome<H> {
-    let name = "to_scipy_csr";
+    let arguments = [batch, row, column, value, shape];
+    _sparse(
+        host,
+        "to_scipy_csr",
+        arguments,
+        _common::SHAPE_LIMIT,
+        |[row, column, value], shape, _| Conversion::ScipyCsr {
+            row,
+            column,
+            value,
+            shape,
+        },
+    )
+}
+
+/// A canonical `coo_array` that stores one entry per record in row-major order, explicit zeros
+/// included, from the fields `to_scipy_csr` admits. Each dimension of `shape` lies between 0
+/// and 2**31 - 1; a negative, out-of-shape or repeated coordinate is refused, never summed.
+///
+/// # Errors
+/// As [`_common`] orders them.
+pub fn to_scipy_coo<H: Host>(
+    host: &mut H,
+    batch: &Object,
+    row: &Object,
+    column: &Object,
+    value: &Object,
+    shape: &Object,
+) -> Outcome<H> {
+    let arguments = [batch, row, column, value, shape];
+    _sparse(
+        host,
+        "to_scipy_coo",
+        arguments,
+        _common::COO_SHAPE_LIMIT,
+        |[row, column, value], shape, [rows, columns]| Conversion::ScipyCoo {
+            row,
+            column,
+            value,
+            shape,
+            order: _scipy::order(rows, columns),
+        },
+    )
+}
+
+/// The checks of the two sparse functions in their order, each dimension of the shape within
+/// `limit`; `build` gets the row, column and value ordinals, the shape and the checked
+/// coordinates of each record.
+fn _sparse<H: Host>(
+    host: &mut H,
+    name: &str,
+    [batch, row, column, value, shape]: [&Object; 5],
+    limit: usize,
+    build: impl FnOnce([usize; 3], (usize, usize), [&[Option<i64>]; 2]) -> Conversion,
+) -> Outcome<H> {
     _common::check_batch(name, batch)?;
     let parameters = ["row", "column", "value"];
     let mut ordinals = Vec::with_capacity(3);
@@ -123,23 +177,13 @@ pub fn to_scipy_csr<H: Host>(
     ] {
         _common::admit_column(name, &schema, parameter, ordinal, kinds, &[])?;
     }
-    let shape = _common::check_shape_bounds(name, shape)?;
+    let shape = _common::check_shape_bounds(name, shape, limit)?;
     let rows = host.ints(&data, row);
     let columns = host.ints(&data, column);
-    _common::check_coordinates(name, &schema, row, column, shape, &rows, &columns)?;
+    _common::check_coordinates(name, &schema, row, column, shape, &rows, &columns, limit)?;
+    let conversion = build(fields, shape, [&rows, &columns]);
     let module = _common::target(host, name, "scipy.sparse")?;
-    host.convert(
-        name,
-        module,
-        data,
-        &schema,
-        Conversion::ScipyCsr {
-            row,
-            column,
-            value,
-            shape,
-        },
-    )
+    host.convert(name, module, data, &schema, conversion)
 }
 
 fn _plotted<H: Host>(

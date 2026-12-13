@@ -12,8 +12,12 @@ use pyvalue::{PyInt, PyStr, repr::repr_str};
 use crate::interop::{_pandas, _polars};
 use crate::pyarrow::{DataType, Field, Schema};
 
-/// D67.10's per-batch row ceiling also bounds each dimension of a SciPy shape.
+/// D67.10's per-batch row ceiling also bounds each dimension of a CSR shape, whose index
+/// pointers grow with it.
 pub const SHAPE_LIMIT: usize = 4096;
+/// Each dimension of a COO shape, whose space follows the records: int32's largest value, so
+/// int32 coordinates hold every coordinate (P86-Q1 A; SciPy turns to int64 indices above it).
+pub const COO_SHAPE_LIMIT: usize = 2_147_483_647;
 /// Every integer of this magnitude or less is exact in float64.
 pub const ENVELOPE: i64 = 1 << 53;
 /// These two convert whole batches, so a fix for a refused field can name them.
@@ -98,6 +102,16 @@ pub enum Conversion {
         column: usize,
         value: usize,
         shape: (usize, usize),
+    },
+    /// `sparse.coo_array((values, (rows, columns)), shape=shape, copy=True)` of the records in
+    /// `order` (row-major, [`super::_scipy::order`]), int32 coordinates; the shell checks the
+    /// built order with [`super::_scipy::row_major`] before it sets `has_canonical_format`.
+    ScipyCoo {
+        row: usize,
+        column: usize,
+        value: usize,
+        shape: (usize, usize),
+        order: Vec<usize>,
     },
     /// `ax.plot` of the two fields as float64.
     Line { x: usize, y: usize },
@@ -501,18 +515,19 @@ pub fn admit_column<E>(
 /// The shape as two sizes.
 ///
 /// # Errors
-/// `ValueError` for a dimension outside 0..=4096.
+/// `ValueError` for a dimension outside 0..=limit.
 pub fn check_shape_bounds<E>(
     name: &str,
     shape: (&PyInt, &PyInt),
+    limit: usize,
 ) -> Result<(usize, usize), InteropError<E>> {
     let mut sizes = [0; 2];
     for (index, size) in [shape.0, shape.1].into_iter().enumerate() {
         match small(size) {
-            Some(value) if value <= SHAPE_LIMIT => sizes[index] = value,
+            Some(value) if value <= limit => sizes[index] = value,
             _ => {
                 return Err(InteropError::Value(format!(
-                    "{name}: shape[{index}] is {}; each dimension must lie between 0 and {SHAPE_LIMIT}",
+                    "{name}: shape[{index}] is {}; each dimension must lie between 0 and {limit}",
                     int_text(size)?
                 )));
             }
@@ -533,7 +548,9 @@ fn negative<E>(value: Option<i64>) -> Result<bool, InteropError<E>> {
 }
 
 /// # Errors
-/// `ValueError` for the first record with a negative, out-of-shape or repeated coordinate.
+/// `ValueError` for the first record with a negative, out-of-shape or repeated coordinate; the
+/// out-of-shape fix names `limit`, the bound of each dimension.
+#[allow(clippy::too_many_arguments)]
 pub fn check_coordinates<E>(
     name: &str,
     schema: &Schema,
@@ -542,6 +559,7 @@ pub fn check_coordinates<E>(
     shape: (usize, usize),
     rows: &[Option<i64>],
     columns: &[Option<i64>],
+    limit: usize,
 ) -> Result<(), InteropError<E>> {
     let mut first: HashMap<(i64, i64), usize> = HashMap::new();
     let fields = format!(
@@ -562,7 +580,7 @@ pub fn check_coordinates<E>(
         if r >= shape.0 as i64 || c >= shape.1 as i64 {
             return Err(InteropError::Value(format!(
                 "{name}: record {record} has the coordinate {coordinate} in {fields}, outside the \
-                 shape ({}, {}); pass a shape that holds it, at most {SHAPE_LIMIT} in each \
+                 shape ({}, {}); pass a shape that holds it, at most {limit} in each \
                  dimension, or filter the record out with a where in the query",
                 shape.0, shape.1
             )));

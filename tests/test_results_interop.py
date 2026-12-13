@@ -31,6 +31,8 @@ SIGNATURES = {
     "to_numpy": "(batch: 'ResultBatch', column: 'int') -> 'numpy.ndarray'",
     "to_pandas": "(batch: 'ResultBatch') -> 'pandas.DataFrame'",
     "to_polars": "(batch: 'ResultBatch') -> 'polars.DataFrame'",
+    "to_scipy_coo": "(batch: 'ResultBatch', row: 'int', column: 'int',"
+    " value: 'int', shape: 'tuple[int, int]') -> 'scipy.sparse.coo_array'",
     "to_scipy_csr": "(batch: 'ResultBatch', row: 'int', column: 'int',"
     " value: 'int', shape: 'tuple[int, int]') -> 'scipy.sparse.csr_array'",
 }
@@ -81,7 +83,7 @@ def test_a_fresh_import_loads_no_arrow_target_or_execution_owner() -> None:
     assert [m for m in loaded if m.startswith("pietto.execution")] == []
 
 
-def test_the_six_adapters_keep_their_names_and_signatures() -> None:
+def test_the_seven_functions_keep_their_names_and_signatures() -> None:
     assert interop.__all__ == sorted(SIGNATURES)
     assert {
         name: str(inspect.signature(getattr(interop, name))) for name in SIGNATURES
@@ -97,6 +99,10 @@ def test_the_six_adapters_keep_their_names_and_signatures() -> None:
         (
             lambda: adapters.to_scipy_csr(1, 0.0, 1, 2, None),
             "to_scipy_csr: batch must be",
+        ),
+        (
+            lambda: adapters.to_scipy_coo(1, 0.0, 1, 2, None),
+            "to_scipy_coo: batch must be",
         ),
         (lambda: adapters.plot_line([], "0", 1, ax=None), "plot_line: batch must be a"),
         (lambda: adapters.plot_scatter("", 0, 1, ax=None), "plot_scatter: batch must"),

@@ -62,6 +62,7 @@ TARGET = {
     "to_polars": "polars",
     "to_numpy": "numpy",
     "to_scipy_csr": "scipy",
+    "to_scipy_coo": "scipy",
     "plot_line": "matplotlib",
     "plot_scatter": "matplotlib",
 }
@@ -1127,6 +1128,7 @@ def common_cases(cell, fx):
         "to_polars": (lambda: interop.to_polars(numeric), numeric),
         "to_numpy": (lambda: interop.to_numpy(numeric, 0), numeric),
         "to_scipy_csr": (lambda: interop.to_scipy_csr(sparse, 4, 5, 0, (3, 5)), sparse),
+        "to_scipy_coo": (lambda: interop.to_scipy_coo(sparse, 4, 5, 0, (3, 5)), sparse),
         "plot_line": (lambda: interop.plot_line(numeric, 0, 1, ax=ax), numeric),
         "plot_scatter": (lambda: interop.plot_scatter(numeric, 5, 1, ax=ax), numeric),
     }
@@ -1162,21 +1164,9 @@ def common_cases(cell, fx):
         sorted(m for m in sys.modules if m.partition(".")[0] == top),
     ]
 
-    # No query yields a field nested beyond one level (PIE-S2803), so the
-    # extension's batch holds one: every function refuses that field in each
+    # Every function refuses a field nested beyond one level in each
     # parameter, before its target import.
-    from pietto import _native
-
-    pa: Any = importlib.import_module("pyarrow")
-    one = pa.field("item", pa.struct([pa.field("i", pa.int64())]), nullable=False)
-    item = pa.field("item", pa.struct([pa.field("x", pa.list_(one))]), nullable=False)
-    deeper = pa.array([], pa.list_(item))
-    assert str(deeper.type) == DEEPER
-    count = pa.array([], pa.int64())
-    fields = [pa.field("c", deeper.type)]
-    fields += [pa.field(label, pa.int64(), nullable=False) for label in ("i", "j")]
-    deep = pa.record_batch([deeper, count, count], schema=pa.schema(fields))
-    b = _native._result_batch(deep, False)
+    b = deeper_batch()
     observations["deeper"] = [
         refusal(lambda: interop.to_pandas(b), b),
         refusal(lambda: interop.to_polars(b), b),
@@ -1200,6 +1190,23 @@ def common_cases(cell, fx):
         drawn = refusal(*held)
     observations["envelope_nulls"] = [drawn, refusal(*outside)]
     return observations
+
+
+def deeper_batch():
+    """No query yields a field nested beyond one level (PIE-S2803), so the
+    extension's batch holds one: field 0 ('c'), beside Int fields 'i' and 'j'."""
+    from pietto import _native
+
+    pa: Any = importlib.import_module("pyarrow")
+    one = pa.field("item", pa.struct([pa.field("i", pa.int64())]), nullable=False)
+    item = pa.field("item", pa.struct([pa.field("x", pa.list_(one))]), nullable=False)
+    deeper = pa.array([], pa.list_(item))
+    assert str(deeper.type) == DEEPER
+    count = pa.array([], pa.int64())
+    fields = [pa.field("c", deeper.type)]
+    fields += [pa.field(label, pa.int64(), nullable=False) for label in ("i", "j")]
+    deep = pa.record_batch([deeper, count, count], schema=pa.schema(fields))
+    return _native._result_batch(deep, False)
 
 
 def frame_cases(cell, fx):
@@ -1573,7 +1580,7 @@ def expected_common(cell):
                 "ModuleNotFoundError",
                 {"array": 1, "schema": 0},
                 False,
-                len(NUMERIC_ROWS["outside" if name == "to_scipy_csr" else "values"]),
+                len(NUMERIC_ROWS["outside" if TARGET[name] == "scipy" else "values"]),
                 [],
             ]
             for name in absent
@@ -2099,6 +2106,16 @@ SCIPY = (
     "inert",
     "after_close",
     "float_values",
+    "coo_matrix",
+    "coo_permutations",
+    "coo_empty",
+    "coo_bound",
+    "coo_refusals",
+    "coo_drift",
+    "coo_copy",
+    "coo_csr",
+    "coo_inert",
+    "coo_after_close",
 )
 I64 = 1 << 63
 # Numeric-fixture rows (i64, f64, flag, maybe, i16, i32), out of canonical
@@ -2138,6 +2155,16 @@ SCIPY_CALLS = {
     "int32": (0, 4, 5, (3, 2)),
     "float64": (4, 5, 1, (3, 4)),
 }
+# to_scipy_coo's largest shape, 2**31 - 1 in each dimension, holds 4,096
+# records on a 64 x 64 grid whose last row and column lie at 2**31 - 2, the
+# largest coordinate (63 steps of 34,087,042), in an order that is not
+# row-major: record i holds grid point 2481 * i mod 4096.
+COO_MAX = 2**31 - 1
+COO_GRID_CALL = (0, 5, 1, (COO_MAX, COO_MAX))
+COO_GRID = [
+    [(j // 64) * 34_087_042, j - 2048.5, True, None, 0, (j % 64) * 34_087_042]
+    for j in (2481 * i % 4096 for i in range(4096))
+]
 
 
 def csr(sparse, matrix):
@@ -2270,7 +2297,235 @@ def scipy_cases(fx):
         ),
         narrowed,
     ]
+    observations |= coo_cases(fx)
     return {f"scipy_{key}": value for key, value in observations.items()}
+
+
+def coo(sparse, matrix):
+    return {
+        "type": [type(matrix).__name__, type(matrix) is sparse.coo_array],
+        "shape": list(matrix.shape),
+        "nnz": int(matrix.nnz),
+        "dtypes": [str(a.dtype) for a in (matrix.row, matrix.col, matrix.data)],
+        "canonical": bool(matrix.has_canonical_format),
+        "row": matrix.row.tolist(),
+        "col": matrix.col.tolist(),
+        "data": matrix.data.tolist(),
+    }
+
+
+def digest(observed):
+    """A COO observation with its three arrays as one SHA-256."""
+    arrays = [observed.pop(part) for part in ("row", "col", "data")]
+    observed["arrays"] = hashlib.sha256(json.dumps(arrays).encode()).hexdigest()
+    return observed
+
+
+def coo_cases(fx):
+    interop: Any = importlib.import_module("pietto.interop")
+    sparse: Any = importlib.import_module("scipy.sparse")
+    numpy: Any = importlib.import_module("numpy")
+    pa: Any = importlib.import_module("pyarrow")
+
+    binding = fx["numeric"][0]
+    observations: dict[str, Any] = {"coo_matrix": {}}
+    for width, rows in SCIPY_ROWS.items():
+        item = batch(binding, rows)
+        matrix = interop.to_scipy_coo(item, *SCIPY_CALLS[width])
+        observations["coo_matrix"][width] = [coo(sparse, matrix), item.closed]
+
+    seen: dict[str, int] = {}
+    for width, rows in SCIPY_ROWS.items():
+        for order in itertools.permutations(rows):
+            matrix = interop.to_scipy_coo(
+                batch(binding, list(order)), *SCIPY_CALLS[width]
+            )
+            key = json.dumps(coo(sparse, matrix), sort_keys=True)
+            seen[key] = seen.get(key, 0) + 1
+    observations["coo_permutations"] = [[json.loads(k), n] for k, n in seen.items()]
+
+    observations["coo_empty"] = [
+        coo(sparse, interop.to_scipy_coo(batch(binding, []), *call[:3], shape))
+        for call in SCIPY_CALLS.values()
+        for shape in ((0, 0), call[3])
+    ]
+    item = batch(binding, SCIPY_ROWS["int16"])
+    grid = batch(binding, COO_GRID)
+    observations["coo_bound"] = [
+        coo(
+            sparse,
+            interop.to_scipy_coo(item, *SCIPY_CALLS["int16"][:3], (4097, 4097)),
+        ),
+        digest(coo(sparse, interop.to_scipy_coo(grid, *COO_GRID_CALL))),
+    ]
+
+    # Every refusal in the shared order, each before SciPy builds anything.
+    numeric = batch(binding, NUMERIC_ROWS["values"])
+    closed = batch(binding, NUMERIC_ROWS["values"])
+    closed.close()
+    shaped = {name: batch(binding, rows) for name, rows in NUMERIC_ROWS.items()}
+    wide = extension_batch(
+        pa,
+        [
+            ("r", "int64", False),
+            ("c", "int32", False),
+            ("w", "decimal256(65, 30)", False),
+        ],
+    )([])
+    deep = deeper_batch()
+    big = 2**31
+    observations["coo_refusals"] = [
+        refusal(lambda: interop.to_scipy_coo(None, 0, 1, 2, (3, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(numeric, 4, 5, 0, [3, 4]), numeric),
+        refusal(lambda: interop.to_scipy_coo(closed, 0, 1.0, 2, (3, 4)), closed),
+        refusal(lambda: interop.to_scipy_coo(numeric, 0, True, 2, (3, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(closed, 1, 1, 1, (big, 0)), closed),
+        refusal(lambda: interop.to_scipy_coo(numeric, 3, 99, 1, (3, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(numeric, 4, 4, 0, (3, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(numeric, 4, 3, 0, (3, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(numeric, 1, 5, 0, (big, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(numeric, 2, 5, 0, (3, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(wide, 0, 1, 2, (3, 4)), wide),
+        refusal(lambda: interop.to_scipy_coo(deep, 1, 2, 0, (1, 1)), deep),
+        refusal(lambda: interop.to_scipy_coo(numeric, 4, 5, 0, (big, 4)), numeric),
+        refusal(lambda: interop.to_scipy_coo(numeric, 4, 5, 0, (3, -1)), numeric),
+        *(
+            refusal(lambda item=item: interop.to_scipy_coo(item, 4, 5, 0, (3, 4)), item)
+            for item in (shaped["negative"], shaped["outside"], shaped["duplicate"])
+        ),
+    ]
+
+    # Pin drift: SciPy hands back another type, shape or dtype, fewer entries,
+    # or entries out of row-major order, even under a has_canonical_format it
+    # set itself; the adapter refuses each, reading the built coordinates.
+    base = sparse.coo_array
+
+    def matrix_type(arg, shape, copy):
+        return sparse.coo_matrix(arg, shape=shape, copy=copy)
+
+    def reshaped(rows, columns):
+        class Reshaped(base):
+            def __init__(self, arg, shape, copy):
+                bigger = (shape[0] + rows, shape[1] + columns)
+                super().__init__(arg, shape=bigger, copy=copy)
+
+        return Reshaped
+
+    def retyped(part, dtype):
+        class Retyped(base):
+            def __init__(self, arg, shape, copy):
+                super().__init__(arg, shape=shape, copy=copy)
+                if part == "data":
+                    self.data = self.data.astype(dtype)
+                else:
+                    coords = list(self.coords)
+                    coords[part] = coords[part].astype(dtype)
+                    self.coords = tuple(coords)
+
+        return Retyped
+
+    def moved(arg, swap=False):
+        """The second entry at the first's coordinate, or the first two swapped."""
+        data, (rows, columns) = arg
+        if swap:
+            order = [1, 0, *range(2, len(data))]
+            return data[order], (rows[order], columns[order])
+        rows, columns = rows.copy(), columns.copy()
+        rows[1], columns[1] = rows[0], columns[0]
+        return data, (rows, columns)
+
+    class Pruned(base):
+        def __init__(self, arg, shape, copy):
+            super().__init__(arg, shape=shape, copy=copy)
+            self.eliminate_zeros()
+
+    class Summed(base):
+        def __init__(self, arg, shape, copy):
+            super().__init__(moved(arg), shape=shape, copy=copy)
+            self.sum_duplicates()
+
+    class Unsorted(base):
+        def __init__(self, arg, shape, copy):
+            super().__init__(moved(arg, swap=True), shape=shape, copy=copy)
+            self.has_canonical_format = True
+
+    class Repeated(base):
+        def __init__(self, arg, shape, copy):
+            super().__init__(moved(arg), shape=shape, copy=copy)
+
+    drifted = batch(binding, SCIPY_ROWS["int64"])
+    observations["coo_drift"] = []
+    for drift in (
+        matrix_type,
+        reshaped(1, 0),
+        reshaped(0, 1),
+        retyped(0, "int64"),
+        retyped(1, "int64"),
+        retyped("data", "int32"),
+        Pruned,
+        Summed,
+        Unsorted,
+        Repeated,
+    ):
+        with mock.patch.object(sparse, "coo_array", drift):
+            observations["coo_drift"].append(
+                refusal(
+                    lambda: interop.to_scipy_coo(drifted, *SCIPY_CALLS["int64"]),
+                    drifted,
+                )
+            )
+
+    # The arrays are copies, writable and sharing no memory with the batch,
+    # also for records that arrive in row-major order; writing to them
+    # leaves the batch as it was.
+    row, column, _value, _shape = SCIPY_CALLS["int64"]
+    in_order = sorted(SCIPY_ROWS["int64"], key=lambda r: (r[row], r[column]))
+    observations["coo_copy"] = []
+    for rows in (in_order, SCIPY_ROWS["int64"]):
+        item = batch(binding, rows)
+        before = pa.record_batch(item).to_pylist()
+        matrix = interop.to_scipy_coo(item, *SCIPY_CALLS["int64"])
+        buffers = [
+            numpy.frombuffer(buffer, dtype=numpy.uint8)
+            for array in pa.record_batch(item).columns
+            for buffer in array.buffers()
+            if buffer is not None
+        ]
+        held = []
+        for array in (matrix.row, matrix.col, matrix.data):
+            shared = any(numpy.shares_memory(array, b) for b in buffers)
+            held.append([array.flags.writeable, shared])
+            array[:] = array[::-1].copy()
+        observations["coo_copy"].append(
+            [held, pa.record_batch(item).to_pylist() == before]
+        )
+
+    # Up to 4,096 in each dimension, tocsr() gives to_scipy_csr's arrays.
+    observations["coo_csr"] = []
+    calls = [(width, SCIPY_CALLS[width]) for width in SCIPY_ROWS]
+    calls.append(("int16", (*SCIPY_CALLS["int16"][:3], (4096, 4096))))
+    for width, call in calls:
+        item = batch(binding, SCIPY_ROWS[width])
+        observations["coo_csr"].append(
+            [
+                csr(sparse, interop.to_scipy_coo(item, *call).tocsr()),
+                csr(sparse, interop.to_scipy_csr(item, *call)),
+            ]
+        )
+
+    counted = batch(binding, SCIPY_ROWS["int64"])
+    observations["coo_inert"] = exports(
+        counted,
+        lambda: type(interop.to_scipy_coo(counted, *SCIPY_CALLS["int64"])).__name__,
+    )
+
+    item = batch(binding, SCIPY_ROWS["int64"])
+    matrix = interop.to_scipy_coo(item, *SCIPY_CALLS["int64"])
+    item.close()
+    del item
+    gc.collect()
+    observations["coo_after_close"] = [coo(sparse, matrix), matrix.toarray().tolist()]
+    return observations
 
 
 def csr_oracle(width, rows=None, shape=None):
@@ -2366,6 +2621,147 @@ def expected_scipy():
             ),
             retyped("int32", "int32", "float32", "float64"),
         ],
+    } | expected_coo(dense)
+
+
+def coo_oracle(rows, call, dtype):
+    """The canonical COO of producer records: one entry each, in row-major order."""
+    row, column, value, shape = call
+    entries = sorted((r[row], r[column], r[value]) for r in rows)
+    return {
+        "type": ["coo_array", True],
+        "shape": list(shape),
+        "nnz": len(entries),
+        "dtypes": ["int32", "int32", dtype],
+        "canonical": True,
+        "row": [r for r, _c, _v in entries],
+        "col": [c for _r, c, _v in entries],
+        "data": [v for _r, _c, v in entries],
+    }
+
+
+def expected_coo(dense):
+    """COO oracles from the producer input rows, never from the target output."""
+    name = "to_scipy_coo"
+    bound = "each dimension must lie between 0 and 2147483647"
+
+    def of(width, rows=None, shape=None):
+        call = SCIPY_CALLS[width]
+        if shape is not None:
+            call = (*call[:3], shape)
+        return coo_oracle(SCIPY_ROWS[width] if rows is None else rows, call, width)
+
+    def changed(found, wanted="int64"):
+        return _value_error(
+            f"{name}: scipy built {found} data instead of int32, int32 and {wanted};"
+            f" {name} never returns a changed type; {pinned('scipy')}"
+        )
+
+    shape = SCIPY_CALLS["int64"][3]
+    unstored = _value_error(
+        f"{name}: scipy did not store the {len(SCIPY_ROWS['int64'])} records once"
+        f" each in canonical order; {pinned('scipy')}"
+    )
+    return {
+        "scipy_coo_matrix": {width: [of(width), False] for width in SCIPY_ROWS},
+        "scipy_coo_permutations": [
+            [of(width), math.factorial(len(SCIPY_ROWS[width]))] for width in SCIPY_ROWS
+        ],
+        "scipy_coo_empty": [
+            of(width, [], hollow)
+            for width, call in SCIPY_CALLS.items()
+            for hollow in ((0, 0), call[3])
+        ],
+        "scipy_coo_bound": [
+            of("int16", shape=(4097, 4097)),
+            digest(coo_oracle(COO_GRID, COO_GRID_CALL, "float64")),
+        ],
+        "scipy_coo_refusals": [
+            _type_error(
+                f"{name}: batch must be a pietto.execution.ResultBatch, not NoneType"
+            ),
+            _type_error(f"{name}: shape must be a tuple of two ints"),
+            _type_error(
+                f"{name}: column must be an int field ordinal, not float", True
+            ),
+            _type_error(f"{name}: column must be an int field ordinal, not bool"),
+            ["HandleMisuse", "PIE-R4002", "PUBLIC_BATCH_CLOSED", True],
+            _value_error(
+                f"{name}: column 99 is not a field ordinal of this batch"
+                " (0 <= ordinal < 6)"
+            ),
+            _value_error(
+                f"{name}: row, column and value must name distinct fields,"
+                " not fields 4, 4 and 0"
+            ),
+            _value_error(f"{name}: column field 3 ('maybe') {COALESCE}"),
+            _value_error(
+                f"{name}: row field 1 ('f64') has Arrow type double;"
+                f" {name} admits only Int fields{TO_FRAME}"
+            ),
+            _value_error(
+                f"{name}: row field 2 ('flag') has Arrow type bool;"
+                f" {name} admits only Int fields{AS_INT}"
+            ),
+            _value_error(
+                f"{name}: value field 2 ('w') has Arrow type decimal256(65, 30);"
+                f" {name} admits only Int or Float fields{TO_PANDAS}"
+            ),
+            _value_error(
+                f"{name}: value field 0 ('c') has Arrow type {DEEPER};"
+                f" {name} admits only Int or Float fields{NO_FUNCTION}"
+            ),
+            _value_error(f"{name}: shape[0] is 2147483648; {bound}"),
+            _value_error(f"{name}: shape[1] is -1; {bound}"),
+            _value_error(
+                f"{name}: record 1 has the negative coordinate (-1, 0) in"
+                f" {COORDINATES}; coordinates start at 0, so filter such records"
+                " out with a where in the query"
+            ),
+            _value_error(
+                f"{name}: record 1 has the coordinate (2, 4) in {COORDINATES},"
+                " outside the shape (3, 4); pass a shape that holds it, at most"
+                f" 2147483647 in each dimension, or {FILTER} in the query"
+            ),
+            _value_error(
+                f"{name}: records 0 and 2 have the same coordinate (0, 1) in"
+                f" {COORDINATES}; {name} stores each coordinate once and never"
+                " sums, so give each coordinate one record in the query, for example"
+                " by grouping it by both fields"
+            ),
+        ],
+        "scipy_coo_drift": [
+            _value_error(
+                f"{name}: scipy built a coo_matrix instead of a coo_array;"
+                f" {pinned('scipy')}"
+            ),
+            _value_error(
+                f"{name}: scipy built the shape ({shape[0] + 1}, {shape[1]})"
+                f" instead of {shape}; {pinned('scipy')}"
+            ),
+            _value_error(
+                f"{name}: scipy built the shape ({shape[0]}, {shape[1] + 1})"
+                f" instead of {shape}; {pinned('scipy')}"
+            ),
+            changed("int64 row coordinates, int32 column coordinates and int64"),
+            changed("int32 row coordinates, int64 column coordinates and int64"),
+            changed("int32 row coordinates, int32 column coordinates and int32"),
+            unstored,
+            unstored,
+            unstored,
+            unstored,
+        ],
+        "scipy_coo_copy": [[[[True, False]] * 3, True]] * 2,
+        "scipy_coo_csr": [[csr_oracle(width)] * 2 for width in SCIPY_ROWS]
+        + [[csr_oracle("int16", shape=(4096, 4096))] * 2],
+        "scipy_coo_inert": [
+            "coo_array",
+            {"array": 1, "schema": 0},
+            False,
+            len(SCIPY_ROWS["int64"]),
+            [],
+        ],
+        "scipy_coo_after_close": [of("int64"), dense],
     }
 
 

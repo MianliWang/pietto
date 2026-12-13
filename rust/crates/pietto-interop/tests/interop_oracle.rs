@@ -274,7 +274,7 @@ impl Host for Case<'_> {
                 let class = self
                     .scripted("class")
                     .map_or_else(|| "csr_array".to_owned(), text);
-                _scipy::check_class(name, &class, class == "csr_array")?;
+                _scipy::check_class(name, &class, "csr_array", class == "csr_array")?;
                 let built = self.scripted("shape").map_or_else(
                     || vec![shape.0 as i64, shape.1 as i64],
                     |built| items(built).iter().map(int).collect(),
@@ -289,7 +289,8 @@ impl Host for Case<'_> {
                     found("indptr", "int32"),
                     found("data", _scipy::data_dtype(value_type)),
                 );
-                _scipy::check_dtypes(name, [&indices, &indptr, &data], value_type)?;
+                let found = [indices.as_str(), &indptr, &data];
+                _scipy::check_dtypes(name, _scipy::CSR_ARRAYS, found, value_type)?;
                 let nnz = self.scripted("nnz").map_or(rows, |nnz| int(nnz) as usize);
                 let canonical = self
                     .scripted("canonical")
@@ -297,6 +298,7 @@ impl Host for Case<'_> {
                 _scipy::check_canonical(name, nnz, || canonical, rows)?;
                 Ok(class)
             }
+            Conversion::ScipyCoo { .. } => unreachable!("0.2.3 has no to_scipy_coo"),
             Conversion::Line { .. } => Ok("Line2D".into()),
             Conversion::Scatter { .. } => Ok("PathCollection".into()),
         }

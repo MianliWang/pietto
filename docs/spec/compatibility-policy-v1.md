@@ -74,7 +74,7 @@ changes:
   abbreviation ambiguous that [the CLI](#the-cli) keeps.
 - A new function of `pietto.interop` may raise `ValueError` for a value,
   after the [shared order of exceptions](../interop.md#errors), which the
-  six existing functions keep.
+  existing functions keep.
 
 ## Diagnostics
 
@@ -169,7 +169,8 @@ From `0.2.4`, these Python names are public:
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
   function of `0.2.4`, `0.2.5` or `0.2.6` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
-  `plot_line` and `plot_scatter` ([Python interoperability](../interop.md)).
+  `plot_line` and `plot_scatter`, and from `0.2.7` `to_scipy_coo`
+  ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
   [execution reference](../execution.md) states.
 - `pietto.cli.main(argv)`, a documented entry point.
