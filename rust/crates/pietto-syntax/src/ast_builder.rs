@@ -169,6 +169,9 @@ pub struct B<'c, 'a> {
     captures: Vec<(String, usize)>,
     occurrence: u64,
     copies: u64,
+    /// A shared shape name becomes one owned string per role. Bound the extra copies
+    /// across the file before allocating them, independently of explicit annotations.
+    shared_shape_bytes_left: usize,
     /// The private 0.1.4 reader: a bare type is IMPLICIT and a `def` type states it.
     legacy: bool,
     /// The oracle's Python depth at the visit being built (0: no visit yet).
@@ -190,6 +193,7 @@ impl<'c, 'a> B<'c, 'a> {
             captures: Vec::new(),
             occurrence: 0,
             copies: 0,
+            shared_shape_bytes_left: crate::parser_api::_MAX_SOURCE_UTF8_BYTES,
         }
     }
 
@@ -747,17 +751,31 @@ impl<'c, 'a> B<'c, 'a> {
         let name = self.text(self.r(n, RULE_identifier).unwrap());
         let mut params = Vec::new();
         for p in self.rs(n, RULE_relationshipParameter) {
-            params.push(obj(
-                "RelationshipParameter",
-                vec![
-                    ("span", self.span(p)),
-                    ("name", J::s(self.text(self.r(p, RULE_fieldName).unwrap()))),
-                    (
-                        "shape_name",
-                        J::s(self.text(self.r(p, RULE_identifier).unwrap())),
-                    ),
-                ],
-            ));
+            let shape = self.r(p, RULE_identifier).unwrap();
+            let shape_name = self.c.tk_text(self.c.n(shape).start);
+            for role in self.rs(p, RULE_fieldName) {
+                let span = if self.c.tk(self.c.n(role).end).ty == COLON {
+                    self.span_between(role, shape)
+                } else {
+                    let Some(left) = self.shared_shape_bytes_left.checked_sub(shape_name.len())
+                    else {
+                        return Err(self.err(
+                            "Grouped relationship parameters exceed the shared shape name byte limit.",
+                            self.c.n(role).start,
+                        ));
+                    };
+                    self.shared_shape_bytes_left = left;
+                    self.span(role)
+                };
+                params.push(obj(
+                    "RelationshipParameter",
+                    vec![
+                        ("span", span),
+                        ("name", J::s(self.text(role))),
+                        ("shape_name", J::s(shape_name)),
+                    ],
+                ));
+            }
         }
         let body = self.visit(self.r(n, RULE_expression).unwrap())?;
         Ok(obj(

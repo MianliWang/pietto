@@ -143,7 +143,11 @@ def cli_json(*arguments: str) -> Message:
 
 
 def test_formatting_over_a_process() -> None:
-    uri, text = "untitled:Untitled-1", "shape A:\r\n  id: Int  # \xe9\U0001d11e\r\n"
+    uri = "untitled:Untitled-1"
+    text = (
+        "shape A:\r\n  id: Int  # \xe9\U0001d11e\r\n"
+        "relationship same(a,b:A): a.id==b.id\r\n"
+    )
     code, messages, stderr = run_process(
         frame(INIT)
         + frame(notify("initialized"))
@@ -172,9 +176,12 @@ def test_formatting_over_a_process() -> None:
                 {
                     "range": {
                         "start": {"line": 0, "character": 0},
-                        "end": {"line": 2, "character": 0},
+                        "end": {"line": 3, "character": 0},
                     },
-                    "newText": "shape A:\r\n    id: Int  # \xe9\U0001d11e\r\n",
+                    "newText": (
+                        "shape A:\r\n    id: Int  # \xe9\U0001d11e\r\n"
+                        "relationship same(a, b: A): a.id == b.id\r\n"
+                    ),
                 }
             ],
         },

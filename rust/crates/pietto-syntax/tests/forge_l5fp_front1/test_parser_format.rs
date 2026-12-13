@@ -33,6 +33,12 @@ fn assert_formats(id: &str, before: &str, after: &str, layout: fn(&ParseResult) 
 /// tests/test_parser_format.py::test_formatting_changes_only_the_whitespace_between_tokens
 #[test]
 fn test_formatting_changes_only_the_whitespace_between_tokens() {
+    assert_formats(
+        "grouped relationship roles",
+        "relationship same(a,b:Order,c:Order): a.id==b.id\n",
+        "relationship same(a, b: Order, c: Order): a.id == b.id\n",
+        layout_free,
+    );
     for (id, before, after) in WHITESPACE_ONLY {
         assert_formats(id, before, after, layout_free);
     }

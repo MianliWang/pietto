@@ -1424,6 +1424,18 @@ and named windows (`let name = window(...)`, see [Windows](#windows)) take the
 same place. Bare `name = expression` cannot rebind a query name. SELECT aliases
 name columns, not row inputs, and therefore have no `let`.
 
+In a `relationship` header, consecutive roles of the same shape may share
+the annotation. For example, `same_customer(a, b: Order, c: Customer)`
+declares the same three roles as `same_customer(a: Order, b: Order, c: Customer)`.
+Each role keeps its position and needs a distinct name. The formatter
+keeps the grouping you wrote. Each group ends in a shape name, including
+the last group. This shorthand applies only to `relationship` declarations.
+
+To bound the expanded AST, all additional copies of shared shape names in
+one source may total at most 1,048,576 UTF-8 bytes. In `a, b, c: Order`,
+only the copies for `a` and `b` count, ten bytes in total. An excess is
+PIE-P1000 at the first role that would exceed the limit.
+
 A relationship is optional: write an ordinary ON predicate for a one-off match,
 or give a reusable row predicate shape-typed parameters. This complete example
 keeps the active-customer test inside ON, including both LEFT JOINs:

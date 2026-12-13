@@ -62,6 +62,18 @@ def _query(call: str = "OrderCustomer", where: str | None = None) -> str:
     (
         {"b.pietto": IMPORT + _query()},
         {
+            "a.pietto": MODELS.replace(
+                DECLARED,
+                "relationship Pair(a, b: Order): a.customer_id == b.customer_id\n",
+            ).replace("relationship OrderCustomer", "relationship Pair"),
+            "b.pietto": 'from "a.pietto" import source orders, relationship Pair\n'
+            "query pairs:\n"
+            "    from orders\n"
+            "    let other = orders\n"
+            "    inner join other on Pair(orders, other)\n"
+            "    select id = orders.id\n",
+        },
+        {
             "b.pietto": 'from "a.pietto" import (\n'
             "    source orders,\n"
             "    source customers,\n"

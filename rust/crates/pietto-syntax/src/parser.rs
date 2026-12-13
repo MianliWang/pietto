@@ -1543,6 +1543,10 @@ impl<'a> P<'a> {
     fn relationship_parameter_hb(&mut self) -> R {
         self.enter(RULE_relationshipParameter);
         self.field_name()?;
+        while self.is(COMMA) {
+            self.tok();
+            self.field_name()?;
+        }
         self.expect(COLON)?;
         self.identifier()?;
         self.exit();

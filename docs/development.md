@@ -364,8 +364,9 @@ parser that ANTLR generates from it, which `make generate-parser` writes to
 `tools/parser_oracle/` for development only (no package ships it, and
 `scripts/check_generated.py` requires its regeneration to give the same
 bytes), and three tools that read it. `scripts/gen_parser_tables.py` writes the
-generated Rust parser tables,
-`rust/crates/pietto-diag/src/generated/pietto_parser.rs`, from it, and
+generated Rust parser tables in
+`rust/crates/pietto-diag/src/generated/pietto_parser.rs` and the error
+recovery sets in `rust/crates/pietto-syntax/src/follow.rs` from it, and
 `scripts/gen_vocabulary.py` writes `grammar/vocabulary.json` from it and from
 the native semantic catalogs: they are those files' documented generation, and
 regenerating them must give the same bytes. `scripts/dump_parse.py` writes the

@@ -47,7 +47,7 @@ relationshipTemplate
     ;
 
 relationshipParameter
-    : fieldName COLON identifier
+    : fieldName (COMMA fieldName)* COLON identifier
     ;
 
 relationshipBody
