@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from _pietto_semantic_expressions import diagnostics, run_json
+from _pietto_semantic_expressions import diagnostics, error_codes, run_json
 
 SOURCE = 'shape Row:\n    id: UUID\nsource rows: Row = postgres.table("rows")\n'
 
@@ -150,9 +150,9 @@ def test_relation_cycles_are_resolved_and_diagnosed() -> None:
     assert [diagnostic.code for diagnostic in found] == ["PIE-S2302"]
 
 
-def test_single_file_select_distinct_names_the_project_that_completes_it() -> None:
+def test_other_distinct_forms_name_the_project_that_completes_them() -> None:
     found = diagnostics(
-        'shape Row:\n    id: Int\nsource rows: Row = postgres.table("rows")\n'
+        'shape Row:\n    id: Text\nsource rows: Row = postgres.table("rows")\n'
         "query d:\n    from rows\n    select distinct:\n        id\n"
     )
 
@@ -203,3 +203,56 @@ def _inputs(source: str) -> dict[str, tuple[str, str]]:
         relation["name"]: (relation["input"]["name"], relation["input"]["kind"])
         for relation in document["metadata"]["relations"]
     }
+
+
+_DISTINCT = """shape Row:
+    id: Int
+    n: Int | None
+    label: Text
+source rows: Row = postgres.table("rows")
+query q:
+    from rows
+"""
+
+
+@pytest.mark.parametrize("mode", ["loose", "checked", "strict"])
+def test_single_file_distinct_requires_visible_order_fields(mode: str) -> None:
+    read = _DISTINCT + "    select distinct key = rows.n\n"
+    for order in ["n", "rows.n", "key"]:
+        assert (
+            error_codes(read + f"    order by {order} desc\n", "--check-mode", mode)
+            == []
+        )
+
+    for order in ["id", "rows.id"]:
+        found = diagnostics(read + f"    order by {order}\n", "--check-mode", mode)
+        assert [(d.code, d.location.line, d.location.column) for d in found] == [
+            ("PIE-S2340", 9, 14)
+        ]
+
+    # An ambiguous alias cannot turn a hidden input into a visible key.
+    assert error_codes(
+        _DISTINCT + "    select distinct id = n\n    order by id\n",
+        "--check-mode",
+        mode,
+    ) == ["PIE-S2102", "PIE-S2340"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _DISTINCT + "    select distinct id, label\n",
+        _DISTINCT + "    select distinct k = id + 1\n",
+        _DISTINCT + "    select distinct k = count()\n",
+        _DISTINCT + "    let k = id\n    select distinct k\n",
+        _DISTINCT + "    select id\nquery r:\n    from q\n    select distinct id\n",
+        _DISTINCT.replace("postgres.table", "mysql.table") + "    select distinct id\n",
+        _DISTINCT.replace("postgres.table", "sqlite.table")
+        + "    select distinct id\n",
+        _DISTINCT.replace("rows: Row =", "rows =") + "    select distinct id\n",
+    ],
+)
+def test_single_file_distinct_keeps_the_remaining_availability_gate(
+    source: str,
+) -> None:
+    assert "PIE-S2334" in error_codes(source)

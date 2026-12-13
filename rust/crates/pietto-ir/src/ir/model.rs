@@ -2581,6 +2581,8 @@ pub struct RelationIR {
     pub kind: crate::ir::model::RelationKindIR,
     pub source: std::sync::Arc<crate::ir::model::RelationSourceIR>,
     pub filter: Option<std::sync::Arc<crate::ir::model::FilterIR>>,
+    /// Deduplicate the projected row before ORDER and LIMIT, at the authored token.
+    pub distinct: Option<std::sync::Arc<SourceSpan>>,
     pub projections: Vec<std::sync::Arc<crate::ir::model::ProjectionIR>>,
     pub row_schema: std::sync::Arc<crate::ir::model::RowSchemaIR>,
     pub span: std::sync::Arc<crate::ir::model::SourceSpan>,

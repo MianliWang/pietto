@@ -65,6 +65,9 @@ fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
 
 /// py: `sql/sqlite_relations.py:78`: one relation of the subset as a SELECT over its source.
 pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlResultOf<String> {
+    if relation.distinct.is_some() {
+        return Err(sqlite_error("single-file DISTINCT requires PostgreSQL"));
+    }
     if !relation.inputs.is_empty() || !relation.joins.is_empty() {
         return Err(_unsupported("JOIN"));
     }

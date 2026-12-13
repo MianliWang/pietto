@@ -103,6 +103,9 @@ pub fn render_mysql_relation(
     _include_dependencies: bool,
     _derived: Option<&str>,
 ) -> SqlResultOf<String> {
+    if relation.distinct.is_some() {
+        return Err(mysql_error("single-file DISTINCT requires PostgreSQL"));
+    }
     // From the whole relation: a QUALIFY outer stage keeps its `any` reads.
     let dependencies = if _include_dependencies {
         _relation_dependencies(relation, relations).map_err(as_mysql)?

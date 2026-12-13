@@ -267,6 +267,7 @@ fn relation(bindings: &[&str], joins: Vec<JoinSpec>) -> RelationIR {
             span: sp(),
         }),
         filter: None,
+        distinct: None,
         projections: vec![],
         row_schema: Arc::new(RowSchemaIR {
             fields: vec![],

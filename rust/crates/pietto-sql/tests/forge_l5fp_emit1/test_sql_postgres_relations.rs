@@ -108,3 +108,28 @@ fn test_relation_emitter_does_not_run_frontend_or_ir_builder() {
     let emit: fn(&ScriptIR) -> pietto_sql::sql::model::SqlResult = postgres;
     assert_eq!(names(&emit(&script_ir)), ["user_emails"]);
 }
+
+#[test]
+fn single_file_distinct_keeps_its_token_and_the_projected_row() {
+    let script = compile(
+        "shape Row:\n    id: Int\n    n: Int | None\nsource rows: Row = postgres.table(\"rows\")\n\
+         query q:\n    from rows\n    select distinct n, key = rows.id\n    order by key desc, n\n    limit 2\n",
+    );
+    let q = relation_named(&script, "q");
+    let token = q.distinct.as_ref().unwrap();
+    assert_eq!((token.line, token.column, token.end_column), (7, 12, 20));
+    let result = postgres(&script);
+    assert!(result.diagnostics.is_empty(), "{result:?}");
+    let sql = &result.artifacts[0].sql;
+    assert!(sql.starts_with("SELECT DISTINCT\n"), "{sql}");
+    assert!(sql.contains("ORDER BY\n"), "{sql}");
+    assert!(sql.ends_with("LIMIT 2"), "{sql}");
+    for other in [
+        super::mysql(&script),
+        pietto_sql::sql::sqlite::emit_sqlite_sql(&script, None),
+    ] {
+        assert!(other.artifacts.is_empty());
+        assert_eq!(codes(&other), ["PIE-B1000"]);
+        assert!(text(&other.diagnostics[0]).contains("single-file DISTINCT requires PostgreSQL"));
+    }
+}

@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, Definition, Id, JoinClause, NameOrDotted, Script, Span,
+    Ast, AuthoredJoinKind, Definition, Expr, Id, JoinClause, NameOrDotted, Script, Span,
 };
 use pietto_ast::syntax_admission::source_order;
 use pietto_diag::errors::{Diagnostic, Severity};
 
-use crate::py::JoinClauseOrAnyExprOrCallExpr;
+use crate::py::{JoinClauseOrAnyExprOrCallExpr, SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
+use crate::semantic::group_by::_resolve_input_field;
+use crate::semantic::model::{SemanticModel, TypeKind};
+use crate::semantic::source_connectors::{_POSTGRES_TABLE, _callee_name};
 
 /// py: `_flat_relational_admission.py:27`
 pub const _EXPLICIT_MODULES: &str = "an EXPLICIT_MODULES project (schema version 2)";
@@ -182,4 +185,76 @@ pub fn syntax_diagnostics(
         ));
     }
     diagnostics
+}
+
+/// A single-file DISTINCT has exact equality only for direct Int fields of
+/// one PostgreSQL source. Outside this fragment the usual availability error
+/// remains. Inside it, report the first ORDER key outside the visible row.
+pub fn single_file_distinct(
+    ast: &Ast,
+    owner: TableDefOrQueryDef,
+    model: &SemanticModel,
+) -> Option<Result<(), Expr>> {
+    macro_rules! parts {
+        ($node:expr) => {{
+            let node = $node;
+            node.distinct_clause?;
+            if !node.join_clauses.is_empty()
+                || node.group_by_clause.is_some()
+                || node.let_clause.is_some()
+                || node.satisfying_clause.is_some()
+                || node.qualify_clause.is_some()
+                || !node.named_windows.is_empty()
+            {
+                return None;
+            }
+            (node.from_clause, &node.select_items, node.order_by_clause)
+        }};
+    }
+    let (from, items, order) = match owner {
+        TableDefOrQueryDef::QueryDef(id) => parts!(ast.get(id)),
+        TableDefOrQueryDef::TableDef(id) => parts!(ast.get(id)),
+    };
+    let SourceDefOrTableDefOrQueryDef::SourceDef(source) = model.from_resolutions.get(&from)?
+    else {
+        return None;
+    };
+    let Expr::CallExpr(call) = ast.get(*source).connector else {
+        return None;
+    };
+    let schema = model.source_row_schemas.get(source)?;
+    if _callee_name(ast, call) != _POSTGRES_TABLE || schema.is_unknown || items.is_empty() {
+        return None;
+    }
+    let mut visible = std::collections::HashSet::new();
+    let mut aliases = std::collections::HashSet::new();
+    for &item in items {
+        let item = ast.get(item);
+        let field = _resolve_input_field(ast, &owner, item.expression, schema)?;
+        if field.resolved_type.kind != TypeKind::Builtin || field.resolved_type.name != "Int" {
+            return None;
+        }
+        visible.insert(field.name.clone());
+        if let Some(name) = &item.alias {
+            aliases.insert(name);
+        }
+    }
+    if let Some(order) = order {
+        for &item in &ast.get(order).items {
+            let expr = ast.get(item).expression;
+            // A matching alias cannot make a hidden input visible. ORDER
+            // checks report ambiguous names independently.
+            if let Some(field) = _resolve_input_field(ast, &owner, expr, schema) {
+                if visible.contains(&field.name) {
+                    continue;
+                }
+            } else if let Expr::NameExpr(id) = expr
+                && aliases.contains(&ast.get(id).name)
+            {
+                continue;
+            }
+            return Some(Err(expr));
+        }
+    }
+    Some(Ok(()))
 }

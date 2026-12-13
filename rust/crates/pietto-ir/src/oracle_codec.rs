@@ -752,6 +752,8 @@ pub fn dec_RelationIR(v: &V) -> RelationIR {
         kind: (|v| en(RelationKindIR::ALL, RelationKindIR::value, v))(get(v, "kind")),
         source: (|v| Arc::new(dec_RelationSourceIR(v)))(get(v, "source")),
         filter: (|v| opt(v, |v| Arc::new(dec_FilterIR(v))))(get(v, "filter")),
+        // Older IR witnesses predate single-file DISTINCT.
+        distinct: lookup(v, "distinct").and_then(|v| opt(v, |v| Arc::new(dec_SourceSpan(v)))),
         projections: (|v| list(v, |v| Arc::new(dec_ProjectionIR(v))))(get(v, "projections")),
         row_schema: (|v| Arc::new(dec_RowSchemaIR(v)))(get(v, "row_schema")),
         span: (|v| Arc::new(dec_SourceSpan(v)))(get(v, "span")),

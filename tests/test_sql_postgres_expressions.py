@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_semantic_expressions import emitted_sql
 from pietto import cli
 
 HEADER = """shape Row:
@@ -185,3 +186,22 @@ def test_binary_ir_renders_supported_operators(
     tmp_path: Path, expression: str, expected: str
 ) -> None:
     assert _selected(tmp_path, f"a = {expression}") == [expected]
+
+
+def test_postgres_distinct_precedes_order_and_limit() -> None:
+    source = (
+        HEADER.replace("id: Int", "id: Int | None")
+        + "    where active\n"
+        + "    select rows.id, size = width\n"
+        + "    order by size desc, rows.id\n"
+        + "    limit 2\n"
+    )
+    ordinary = emitted_sql(source)["q"]
+    distinct = emitted_sql(source.replace("select ", "select distinct "))["q"]
+    assert ordinary.startswith("SELECT\n")
+    assert distinct == ordinary.replace("SELECT\n", "SELECT DISTINCT\n", 1)
+    assert (
+        distinct.index("WHERE ")
+        < distinct.index("ORDER BY")
+        < distinct.index("LIMIT 2")
+    )

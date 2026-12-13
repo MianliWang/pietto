@@ -239,9 +239,6 @@ fn lower_derived(
     semantic_model: &Arc<SemanticModel>,
 ) -> Lowered<DefinitionIR> {
     let definition = Derived::of(ast, key);
-    if let Some(distinct) = definition.distinct_clause {
-        return Err(missing(distinct.raw(), "DISTINCT lowering"));
-    }
     Ok(DefinitionIR::RelationIR(_lower_relation(
         ast,
         &definition,
@@ -571,6 +568,15 @@ pub fn _lower_relation(
     semantic_model: &Arc<SemanticModel>,
 ) -> Lowered<Arc<RelationIR>> {
     let key = definition.key;
+    if let Some(distinct) = definition.distinct_clause
+        && pietto_semantic::_flat_relational_admission::single_file_distinct(
+            ast,
+            key,
+            semantic_model,
+        ) != Some(Ok(()))
+    {
+        return Err(missing(distinct.raw(), "DISTINCT lowering"));
+    }
     let join_info = join_relation_facts(ast, key, semantic_model)?;
     let Some(target) = semantic_model.from_resolutions.get(&definition.from_clause) else {
         return Err(missing(
@@ -795,6 +801,9 @@ pub fn _lower_relation(
             span: lower_span(&from.span),
         }),
         filter: filter_ir,
+        distinct: definition
+            .distinct_clause
+            .map(|id| lower_span(&ast.get(id).span)),
         projections,
         row_schema,
         span: lower_span(definition.span),

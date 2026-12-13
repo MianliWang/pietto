@@ -125,6 +125,7 @@ fn constructed_relation(predicate: Arc<ResultPredicateIR>) -> RelationIR {
             span: span(),
         }),
         filter: None,
+        distinct: None,
         projections: Vec::new(),
         row_schema: Arc::new(RowSchemaIR {
             fields: Vec::new(),

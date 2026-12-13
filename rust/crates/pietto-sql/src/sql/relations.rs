@@ -201,7 +201,12 @@ pub fn render_relation_sql(
         })
         .collect::<SqlResultOf<Vec<_>>>()?
         .join(",\n");
-    let mut lines = vec!["SELECT".to_owned(), projection_sql];
+    let select = if relation.distinct.is_some() {
+        "SELECT DISTINCT"
+    } else {
+        "SELECT"
+    };
+    let mut lines = vec![select.to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
             "FROM {}",

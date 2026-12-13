@@ -17,6 +17,7 @@ fn test_named_window_ir_stays_private_and_target_neutral() {
             kind: _,
             source: _,
             filter: _,
+            distinct: _,
             projections: _,
             row_schema: _,
             span: _,

@@ -377,7 +377,8 @@ reads a table or query whose own SQL is refused is refused with the same
 reason. An explicit-module project also emits the relation it reads as a CTE.
 
 An explicit-module project (`schema_version = 2`) additionally provides module
-imports/exports, set operations, DISTINCT, relation blocks (`let name:`), query
+imports/exports, set operations, wider DISTINCT support, relation blocks
+(`let name:`), query
 header parameters, typed VALUES, `generate_series`, and the existing `exists`,
 `scalar` and `in` relation reads within their documented scopes. Project SQL
 emission selects one table or query, one dialect and an emission contract.
@@ -386,7 +387,7 @@ not widen that project mode. A package-root project's commands
 (`check --project`, `emit-sql --project`, `explain --project` and the editor)
 check package modules as explicit modules, `collect` and `unnest` included.
 Single-file commands refuse the
-project-only forms with an ERROR: PIE-S2334 for DISTINCT and set operations
+project-only forms with an ERROR: PIE-S2334 for other DISTINCT forms and set operations
 (at the FROM or JOIN for a set-operation input), PIE-S2345 to PIE-S2352 for
 relation lets, header parameters, VALUES bodies, relation reads, `capture`
 lines and table functions, and PIE-S2801 for `collect` reads and Unnest lets.
@@ -396,12 +397,22 @@ is resolved only by check --project ROOT, in a schema_version = 2 project`),
 so an editor can check one module file alone, and a LEGACY_FLAT project check
 reports each one as a PIE-S2708 ERROR that asks for `schema_version = 2`.
 
-The project-only forms open to single files one at a time, each by its own
-decision, DISTINCT first. Until a form opens, a single file refuses it with
-its PIE-S2334, PIE-S2345 to PIE-S2352 or PIE-S2801 ERROR above, whose message
-names EXPLICIT_MODULES projects (schema version 2); an import or export stays
-the PIE-S2708 WARNING. There is no promise that a project accepts everything
-a single file accepts.
+A single-file PostgreSQL table or query can use `select distinct` on
+direct `Int` columns of one typed `postgres.table` source. The columns
+may be nullable, qualified or renamed. For example, after `from orders`,
+`select distinct customer = orders.customer_id` can be followed by
+`order by customer` and `limit 10`. After WHERE and projection, equal
+visible rows count once, including repeated NULLs. ORDER BY then reads
+visible columns or their aliases and LIMIT applies last. A hidden column
+or a computed ORDER key gives PIE-S2340 at that expression. An alias
+that makes the key ambiguous still gives PIE-S2102.
+
+This form excludes JOIN, LET, grouping, windows, QUALIFY, SATISFYING,
+computed projections and reads of another table or query of the file.
+Other single-file DISTINCT forms remain PIE-S2334. MySQL and SQLite do
+not emit single-file DISTINCT. A LEGACY_FLAT project keeps PIE-S2334 for
+every DISTINCT. Other project-only forms open to single files one at a
+time, each by its own decision.
 
 A LEGACY_FLAT project (`schema_version = 1`) checks no JOIN and no `any(...)`
 of the current syntax. Each JOIN, of any kind and whatever its target, is one

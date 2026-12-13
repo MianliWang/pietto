@@ -1130,6 +1130,11 @@ _LEGACY_FLAT_REFUSAL_HEAD = (
                 ("PIE-S2305", (13, 9, 13, 15), "Duplicate projection field: nosuch"),
             ],
         ),
+        (
+            "    select distinct id, n\n",
+            [("PIE-S2334", (8, 12, 8, 20), _NO_DISTINCT)],
+            [],
+        ),
     ),
     ids=(
         "join_to_an_unknown_target_whose_binding_is_read",
@@ -1148,6 +1153,7 @@ _LEGACY_FLAT_REFUSAL_HEAD = (
         "prefix_any_beside_an_error_elsewhere",
         "distinct_between_a_join_and_an_any",
         "join_repeating_an_output_name",
+        "direct_int_distinct",
     ),
 )
 def test_a_legacy_flat_check_refuses_a_join_or_any_whatever_else_it_holds(
@@ -1163,7 +1169,8 @@ def test_a_legacy_flat_check_refuses_a_join_or_any_whatever_else_it_holds(
     binding and when the project model has a declaration error, before the
     project's other diagnostics. An any(...) where a single file stops at
     it, as in HAVING, a declaration or a relationship predicate, keeps none of
-    those back."""
+    those back. A single file admits a direct Int DISTINCT while LEGACY_FLAT
+    keeps PIE-S2334 at DISTINCT."""
     root = _project_root(tmp_path, include=("*.pietto",))
     single = _write(root, "main.pietto", _LEGACY_FLAT_REFUSAL_HEAD + body)
 

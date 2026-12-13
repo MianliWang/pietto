@@ -1155,15 +1155,7 @@ pub fn _analyze(
         checks = Some(found);
     }
 
-    for &definition in &definitions {
-        diagnostics.extend(syntax_diagnostics(ast, definition, false, true));
-    }
-    let mut diagnostics = match &checks {
-        Some(checks) => join_post_pass(&diagnostics, checks),
-        None => _without_relations_only_projects_type(ast, script, &diagnostics),
-    };
-    diagnostics.sort_by_cached_key(_diagnostic_order);
-    let model = SemanticModel {
+    let mut model = SemanticModel {
         mode,
         type_symbols,
         callable_symbols,
@@ -1190,13 +1182,42 @@ pub fn _analyze(
         named_window_namespaces,
         result_predicates,
         let_scopes,
-        relation_joins: checks.map(|checks| checks.facts).unwrap_or_default(),
+        relation_joins: IndexMap::new(),
         relationships: Vec::new(),
         relationship_templates,
         relationship_calls,
         existence_generators: existence_generators_now,
         any_values,
     };
+    for &definition in &definitions {
+        let distinct = D::of(definition).filter(|_| single_file).and_then(|owner| {
+            crate::_flat_relational_admission::single_file_distinct(ast, owner, &model)
+        });
+        diagnostics.extend(syntax_diagnostics(
+            ast,
+            definition,
+            distinct.is_some(),
+            true,
+        ));
+        if let Some(Err(expr)) = distinct {
+            diagnostics.push(Arc::new(py::diagnostic(
+                py::span(ast, expr.raw()),
+                "PIE-S2340",
+                Severity::Error,
+                "DISTINCT ORDER value is not proved determined by the complete visible row; selecting a hidden representative is unsupported.",
+                None,
+            )));
+        }
+    }
+    let mut diagnostics = match checks {
+        Some(checks) => {
+            let result = join_post_pass(&diagnostics, &checks);
+            model.relation_joins = checks.facts;
+            result
+        }
+        None => _without_relations_only_projects_type(ast, script, &diagnostics),
+    };
+    diagnostics.sort_by_cached_key(_diagnostic_order);
     Ok(Arc::new(SemanticResult {
         model: Arc::new(model),
         diagnostics,

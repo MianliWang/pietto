@@ -93,7 +93,7 @@ cell marked "not in `0.2.2`" is new in `0.2.3`.
 | `def` functions | yes | yes | yes | yes | [Inline functions](language.md#inline-functions-def) |
 | A relationship parameter that takes the rows of a table or query | yes | yes | yes | yes | [0.1.10](release-notes-archive.md#relationships-take-table-and-query-rows) |
 | `from` another table or query of the file or project | yes | yes | yes | yes | [Single files and projects](language.md#single-files-and-projects) |
-| `select distinct` | check PIE-S2334 | check PIE-S2334 | yes | yes; of a `Float` field BLOCKED PIE-B1003 `distinct_field_comparison_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
+| `select distinct` | yes for direct nullable or non-null `Int` fields of one typed `postgres.table` source, visible ORDER keys only | check PIE-S2334 on a MySQL source | yes | yes; of a `Float` field BLOCKED PIE-B1003 `distinct_field_comparison_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
 | `union all` and the other set operations | check PIE-S2334 | check PIE-S2334 | yes | yes; over `Float` rows, `union distinct`, `intersect` and `except` BLOCKED PIE-B1003 `set_row_equivalence_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
 | Relation blocks (`let name:`) | check PIE-S2345 | check PIE-S2345 | yes | yes | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
 | Query header parameters of type `Bool`, `Int`, `Float` or `Text` (`query q(cutoff: Int):`) | check PIE-S2346 | check PIE-S2346 | yes | yes | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
