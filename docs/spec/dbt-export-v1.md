@@ -11,7 +11,8 @@ credentials and the materialization stay the user's; Pietto never runs dbt
 or the SQL.
 
 The [support matrix](support-matrix-v1.md#features-by-target) states what
-is qualified: until its receipt is recorded, no dbt release is.
+is qualified: dbt Core `1.12` with dbt-postgres `1.11.0` on Linux x86-64,
+by its [dbt 1.12 receipt](support-matrix-v1.md#receipts).
 
 The command, its options, the tree's layout and bytes, the mapping, the
 refusals with their kinds, texts and order, the summary line and the dbt
@@ -194,8 +195,8 @@ A source table lists no columns and no tests.
 
 **Types.** Each spelling is one that dbt's contract check accepts in its
 default mode and under `--warn-error`, and that keeps the type exactly
-through the `table` materialization's INSERT (lane p84-x05a's probe on dbt
-`1.12.8`; the receipt is X05b's).
+through the `table` materialization's INSERT (a probe on dbt `1.12.8` and
+the [dbt 1.12 receipt](support-matrix-v1.md#receipts)).
 
 | Storage | `data_type` |
 | --- | --- |
