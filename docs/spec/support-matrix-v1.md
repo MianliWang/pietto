@@ -95,7 +95,7 @@ platform is not verified there.
 | `duckdb_arrow` | alpha on CPython 3.13.13 with glibc 2.28 or later (DuckDB v10); CPython 3.14 not verified | not verified | not verified |
 | `sqlite_file` | alpha on CPython 3.13.13 with the wheel's own SQLite build, the measured build (SQLite native); any other build unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` |
 | SQLite SQL run in process by the native cells | qualified on the measured build under CPython 3.13.13 (SQLite native) | not verified | not verified |
-| `pietto fetch` (local directories) | alpha on CPython 3.13 and 3.14 (CI); the manifest's `source` key is checked on every platform | unsupported: refused before any location is read (`fetch_destination`) | not verified as a command: macOS and Linux aarch64 run its crate's tests only |
+| `pietto fetch`, local directories and https locations | alpha on CPython 3.13 and 3.14 (CI), its https cases against a loopback server with a test CA; the manifest's `source` key is checked on every platform | unsupported: refused before any location or CA file is read (`fetch_destination`) | not verified as a command: its crate's tests, the https transport's included, run on Linux aarch64 (CI) and macOS arm64 (`windows.yml`) only |
 | `pietto.interop` with an `interop-*` extra | qualified on CPython 3.13 with glibc 2.28 or later, only with the pins of its [table](../interop.md#installing), on the batches that its receipts build (CI, DEP); beside a route's extra not verified ([Features by target](#features-by-target)) | not verified: CI runs only the interop tests that need no PyArrow | not verified |
 
 On Windows, trusted reads treat directory junctions as symbolic links, and
@@ -185,6 +185,15 @@ passed with `psycopg[binary]==3.3.9` on PostgreSQL 18.6.
 before any connection. Client certificates and revocation lists have
 *no spelling*: `PostgresAccess` has no field for them, and Pietto names
 none to either client.
+
+`pietto fetch` takes TLS 1.3 or 1.2 from its own client for https
+locations and sources: the server's certificate must chain to a certificate
+of the CA file passed with `--ca-file`, the only roots it trusts, and name
+the location's host or IP address in a subject alternative name, before any
+request byte is sent; it reads no system store, environment variable or
+proxy, sends no client certificate, checks no revocation and resumes no
+session
+([Fetching dependencies](../project-package.md#fetching-dependencies)).
 
 `mysql_rows` takes one profile: the `ca_file` that the caller supplies in
 `MySQLAccess`, with certificate and host-name verification always on,

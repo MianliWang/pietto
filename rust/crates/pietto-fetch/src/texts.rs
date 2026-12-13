@@ -1,5 +1,6 @@
 //! Fetch's own texts (addendum section 5, draft section 1.7): each authored slot escaped as the
-//! CLI escapes every authored string; no text carries a computed digest or an OS message.
+//! CLI escapes every authored string; no text carries a computed digest, an OS message, a TLS
+//! alert or a server's reason phrase.
 
 use pietto_cli_core::cli;
 use pietto_package::_project::package_manifest::{
@@ -7,6 +8,7 @@ use pietto_package::_project::package_manifest::{
 };
 use pyvalue::PyStr;
 
+use crate::https::{CaFileProblem, Failure, Url};
 use crate::{Refusal, refusal};
 
 /// An authored slot of a text, escaped.
@@ -189,26 +191,104 @@ pub(crate) fn left_behind(path: &str) -> Refusal {
     )
 }
 
-/// TL3 or TL5 for one `--from` that names a URL; `None` for a local directory. There is no
-/// `--ca-file` before the https transport, so every valid https location is TL5.
-pub(crate) fn location_refusal(location: &PyStr) -> Option<Refusal> {
+/// TT1 to TT6 for a GET from `url` (the location as given, never a request target) for
+/// `coordinate`; `host` is the location's host.
+pub(crate) fn transport(url: &str, host: &str, coordinate: &str, failure: &Failure) -> Refusal {
+    let (lead, subject, middle, end) = match failure {
+        Failure::Resolve => (
+            "Fetch could not resolve ",
+            host,
+            String::new(),
+            String::new(),
+        ),
+        Failure::Connect => (
+            "Fetch could not connect to ",
+            host,
+            String::new(),
+            String::new(),
+        ),
+        Failure::Tls(reason) => (
+            "TLS with ",
+            host,
+            " failed".to_owned(),
+            format!(": {reason}"),
+        ),
+        Failure::Status(status) => (
+            "",
+            url,
+            format!(" answered HTTP status {status:03}"),
+            String::new(),
+        ),
+        Failure::Malformed(stage) => (
+            "",
+            url,
+            " sent a malformed response".to_owned(),
+            format!(": {stage}"),
+        ),
+        Failure::TimedOut => (
+            "",
+            url,
+            " did not finish within fetch's time limit".to_owned(),
+            String::new(),
+        ),
+        Failure::TooLarge | Failure::Interrupted => unreachable!("not a transport text"),
+    };
+    refusal(
+        "fetch_transport",
+        &[
+            &s(lead),
+            &slot(subject),
+            &s(&middle),
+            &s(" for "),
+            &slot(coordinate),
+            &s(&end),
+            &s("."),
+        ],
+    )
+}
+
+/// TT7: `problem` is the CA file's.
+pub(crate) fn unusable_ca_file(file: &PyStr, problem: &CaFileProblem) -> Refusal {
+    let reason = match problem {
+        CaFileProblem::Read => "read".to_owned(),
+        CaFileProblem::Size => "size".to_owned(),
+        CaFileProblem::NoCertificate => "no certificate".to_owned(),
+        CaFileProblem::Certificate(index) => format!("certificate {index}"),
+    };
+    refusal(
+        "fetch_transport",
+        &[
+            &s("CA file "),
+            &slot_py(file),
+            &s(" is unusable: "),
+            &s(&reason),
+            &s("."),
+        ],
+    )
+}
+
+/// One `--from` at run start: `Ok(None)` for a local directory, `Ok(Some(url))` for a valid
+/// https location when a CA file is given, TL3 for a malformed URL and TL5 for an https one
+/// without a CA file.
+pub(crate) fn location_url(location: &PyStr, ca_file: bool) -> Result<Option<Url>, Refusal> {
     // The scheme is ASCII, so a location with a lone surrogate past it is still a URL.
     let prefix: String = location
         .code_points()
         .map_while(char::from_u32)
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-' | ':'))
         .collect();
-    let scheme_end = prefix.find(':')?;
+    let Some(scheme_end) = prefix.find(':') else {
+        return Ok(None);
+    };
     if !_URI_SCHEME(&prefix[..=scheme_end]) {
-        return None;
+        return Ok(None);
     }
     let Some(text) = location.as_str() else {
-        return Some(malformed_location(location, "character"));
+        return Err(malformed_location(location, "character"));
     };
-    Some(
-        match _https_location_refusal(text, HttpsLocationAuthor::CommandLine) {
-            Some(reason) => malformed_location(location, reason),
-            None => needs_ca_file(location),
-        },
-    )
+    match _https_location_refusal(text, HttpsLocationAuthor::CommandLine) {
+        Some(reason) => Err(malformed_location(location, reason)),
+        None if ca_file => Ok(Some(Url::parse(text))),
+        None => Err(needs_ca_file(location)),
+    }
 }

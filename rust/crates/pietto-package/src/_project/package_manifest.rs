@@ -219,8 +219,9 @@ pub fn _CONTENT_SHA256_PIN(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Who names an https location. What a manifest may name is the owner's question N1 (Phase84);
-/// [`_https_location_refusal`] is the one place its answer changes.
+/// Who names an https location: under the owner's answer N1 A (PL.161 (1)), a manifest's
+/// `source` names only a DNS name on the default port, so a third party's manifest never aims
+/// `pietto fetch` at an IP literal, a port or a single-label name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpsLocationAuthor {
     /// `pietto fetch --from`: the user's own location, which may also name an IPv4 literal and

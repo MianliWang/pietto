@@ -5,9 +5,10 @@ use pietto_cli_core::cli::{Chunk, FetchRequest, on_command_stack};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-/// Runs the request detached on the command stack and returns its exit code and writes. The
-/// walk asks this thread, Python's, to check signals between packages, between location reads
-/// and before the lines print (as `serve_lsp`'s server does); after an exception from a signal
+/// Runs the request detached on the command stack, with the system resolver, and returns its
+/// exit code and writes. The walk asks this thread, Python's, to check signals between packages,
+/// between location reads, at least once a second while a GET waits on the network, and before
+/// the lines print (as `serve_lsp`'s server does); after an exception from a signal
 /// handler (Ctrl-C's
 /// `KeyboardInterrupt`) the run removes what it created and the exception propagates uncaught,
 /// as for `pietto lsp`. `cli.py`'s `_main` replays writes only from a return, so the run's
@@ -33,7 +34,9 @@ pub(crate) fn run(py: Python<'_>, request: FetchRequest) -> PyResult<(i64, Vec<C
                             _ => false,
                         }
                     };
-                    let outcome = pietto_fetch::run(&request, &interrupted);
+                    let resolve: pietto_fetch::Resolve =
+                        std::sync::Arc::new(pietto_fetch::system_resolve);
+                    let outcome = pietto_fetch::run(&request, &interrupted, &resolve);
                     (outcome, interrupt.take())
                 })
             });

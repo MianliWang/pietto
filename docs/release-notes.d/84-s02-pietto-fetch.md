@@ -17,6 +17,6 @@ manifest's `source` key
 | Case | Before | After |
 | --- | --- | --- |
 | `pietto fetch ...` | usage error: `pietto: error: argument command: invalid choice: 'fetch' (choose from check, emit-sql, explain, migrate, fmt, lsp)`, exit 2 | the run described above; a refusal prints `pietto fetch: error: <kind>: <text>` (`fetch_location`, `fetch_content` or `fetch_destination`) or the loader's errors as `check --project` prints them, exit 2 |
-| `pietto fetch --sources ...` | the same usage error | usage error: `pietto fetch: error: --sources needs --ca-file`, exit 2 |
+| `pietto fetch --sources ...` without `--ca-file` | the same usage error | usage error: `pietto fetch: error: --sources needs --ca-file`, exit 2 |
 | `pietto fetch` on Windows | the same usage error | `fetch_destination`: `pietto fetch is unavailable on Windows; place each package directory by hand.`, exit 2 |
 | `pietto --help`, and the usage line of every error of the main parser | `{check,emit-sql,explain,migrate,fmt,lsp}` | `{check,emit-sql,explain,migrate,fmt,lsp,fetch}`; `--help` also lists `fetch` with its help line |

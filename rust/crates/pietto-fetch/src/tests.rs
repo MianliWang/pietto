@@ -1,12 +1,15 @@
-//! The run end to end on temporary package-root projects (draft J2, addendum J2): placement,
-//! rerun, refusals with their exact texts and nothing created or left, cleanup, the limits, the
-//! interrupt and race witnesses through the crate's own write seam. Every fixture is written as
-//! bytes; nothing contacts a host.
+//! The run end to end on temporary package-root projects (draft J2, addendum J2 and J3):
+//! placement, rerun, refusals with their exact texts and nothing created or left, cleanup, the
+//! limits and deadlines, the interrupt and race witnesses through the crate's own write seam,
+//! and https locations and sources against the in-process TLS server of `https_tests` through a
+//! test resolver. Every fixture is written as bytes; only loopback is contacted.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pietto_cli_core::cli::{self, Chunk, FetchRequest};
 use pietto_package::_project::config::load_project_config;
@@ -15,6 +18,8 @@ use pietto_package::py::StrOrPath;
 use pyvalue::PyStr;
 use sha2::{Digest as _, Sha256};
 
+use crate::Resolve;
+use crate::https_tests::{Reply, ca_file, loopback, ok, serve};
 use crate::walk::{AT, LIMITS, Limits};
 
 /// A fresh directory under the process's temporary directory (`TMPDIR`).
@@ -135,7 +140,26 @@ fn request(dir: &Path, locations: &[&str]) -> FetchRequest {
     FetchRequest {
         project: dir.to_path_buf(),
         locations: locations.iter().map(|text| PyStr::from(*text)).collect(),
+        ca_file: None,
+        sources: false,
     }
+}
+
+/// A resolver for runs that resolve no name.
+fn unused() -> Resolve {
+    Arc::new(|host: &str, _| panic!("{host} resolved"))
+}
+
+fn run_request(
+    request: &FetchRequest,
+    interrupted: &dyn Fn() -> bool,
+    resolve: &Resolve,
+    limits: Limits,
+) -> (i64, String, String) {
+    let (code, stdout, stderr) =
+        cli::capture(|| crate::walk::run(request, interrupted, resolve, limits));
+    let (stdout, stderr) = text(vec![Chunk::Text(stdout), Chunk::Stderr(stderr)]);
+    (code, stdout, stderr)
 }
 
 fn fetch_with(
@@ -144,10 +168,7 @@ fn fetch_with(
     interrupted: &dyn Fn() -> bool,
     limits: Limits,
 ) -> (i64, String, String) {
-    let request = request(dir, locations);
-    let (code, stdout, stderr) = cli::capture(|| crate::walk::run(&request, interrupted, limits));
-    let (stdout, stderr) = text(vec![Chunk::Text(stdout), Chunk::Stderr(stderr)]);
-    (code, stdout, stderr)
+    run_request(&request(dir, locations), interrupted, &unused(), limits)
 }
 
 fn fetch(dir: &Path, locations: &[&Path]) -> (i64, String, String) {
@@ -155,9 +176,25 @@ fn fetch(dir: &Path, locations: &[&Path]) -> (i64, String, String) {
         .iter()
         .map(|path| path.to_str().unwrap())
         .collect();
-    let (code, chunks) = crate::run(&request(dir, &locations), &|| false);
+    let (code, chunks) = crate::run(&request(dir, &locations), &|| false, &unused());
     let (stdout, stderr) = text(chunks);
     (code, stdout, stderr)
+}
+
+/// A run with `--ca-file` (the test CA), `--sources` when `sources`, and `resolve`.
+fn fetch_https(
+    dir: &Path,
+    locations: &[&str],
+    sources: bool,
+    resolve: &Resolve,
+    limits: Limits,
+) -> (i64, String, String) {
+    let request = FetchRequest {
+        ca_file: Some(PyStr::from(ca_file("ca.crt"))),
+        sources,
+        ..request(dir, locations)
+    };
+    run_request(&request, &|| false, resolve, limits)
 }
 
 /// What `check --project`'s front half prints for the project at `dir`.
@@ -725,6 +762,7 @@ fn the_limits_refuse_one_past_each() {
         let at = Limits {
             packages: 2,
             bytes: a.stream.len() + b.stream.len(),
+            ..LIMITS
         };
         assert_eq!(
             fetch_with(&dir, &[streams.to_str().unwrap()], &|| false, at).0,
@@ -1174,4 +1212,485 @@ fn entries_another_writer_moves_stay_where_they_went() {
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }
+}
+
+/// The package `n` with `assets`, its stream under `dir`, and the `--from` text.
+fn one(dir: &Path, assets: &[(&str, &str)]) -> (PathBuf, String) {
+    let n = package("n", assets, "");
+    project(dir, &dependency("n", &pin(&n.stream), "../vendor/n"));
+    let streams = streams(dir, &[&n]);
+    let from = streams.to_str().unwrap().to_owned();
+    (streams, from)
+}
+
+/// p84-v4's V4-1: a nested folder shared by two modules is placed: each reopen walks the folder
+/// chain from the folder's own parent.
+#[test]
+fn a_nested_folder_shared_by_two_modules_is_placed() {
+    let dir = scratch("nested-shared");
+    let (streams, from) = one(&dir, &[("a/b/x.pietto", ""), ("a/b/y.pietto", "")]);
+    assert_eq!(
+        fetch(&dir, &[&streams]),
+        (
+            0,
+            format!("placed acme/n@1.0.0 at vendor/n from {from}\n"),
+            String::new()
+        )
+    );
+    assert_eq!(
+        listing(&dir.join("vendor/n")),
+        [
+            "a",
+            "a/b",
+            "a/b/x.pietto",
+            "a/b/y.pietto",
+            "pietto-package.toml"
+        ]
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// p84-v4's V4-3: a top-level folder spelled as a nested one (`b` beside `a/b`) never stands in
+/// for it.
+#[test]
+fn a_folder_named_as_a_nested_one_is_its_own() {
+    let dir = scratch("same-name");
+    let (streams, from) = one(
+        &dir,
+        &[
+            ("a/b/x.pietto", ""),
+            ("b/z.pietto", ""),
+            ("a/b/y.pietto", ""),
+        ],
+    );
+    assert_eq!(
+        fetch(&dir, &[&streams]),
+        (
+            0,
+            format!("placed acme/n@1.0.0 at vendor/n from {from}\n"),
+            String::new()
+        )
+    );
+    assert_eq!(
+        listing(&dir.join("vendor/n")),
+        [
+            "a",
+            "a/b",
+            "a/b/x.pietto",
+            "a/b/y.pietto",
+            "b",
+            "b/z.pietto",
+            "pietto-package.toml"
+        ]
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The request head a GET of `pin` under `path` sends to 127.0.0.1 at `port`.
+fn get_line(path: &str, pin: &str, host: &str) -> String {
+    format!(
+        "GET {path}/{pin} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\n\
+         Connection: close\r\nUser-Agent: pietto\r\n\r\n"
+    )
+}
+
+#[test]
+fn https_places_the_chain_as_vendored_by_hand() {
+    let (a, b) = chain();
+    let vendored = scratch("https-vendored");
+    project(&vendored, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    vendor(&vendored.join("vendor/a"), &a);
+    vendor(&vendored.join("vendor/a/deps/b"), &b);
+    let dir = scratch("https");
+    project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    let replies = vec![
+        Reply::Send(ok(&a.stream), true),
+        Reply::Send(ok(&b.stream), false),
+    ];
+    let (port, server) = serve("server", replies);
+    let location = format!("https://127.0.0.1:{port}/streams");
+    assert_eq!(
+        fetch_https(&dir, &[&location], false, &unused(), LIMITS),
+        (
+            0,
+            format!(
+                "placed acme/b@1.0.0 at vendor/a/deps/b from {location}\n\
+                 placed acme/a@1.0.0 at vendor/a from {location}\n"
+            ),
+            String::new()
+        )
+    );
+    let host = format!("127.0.0.1:{port}");
+    assert_eq!(
+        server.join().unwrap().requests,
+        [
+            get_line("/streams", &pin(&a.stream), &host),
+            get_line("/streams", &pin(&b.stream), &host)
+        ]
+    );
+    for path in listing(&vendored) {
+        let (here, there) = (dir.join(&path), vendored.join(&path));
+        assert_eq!(here.is_dir(), there.is_dir(), "{path}");
+        if there.is_file() {
+            assert_eq!(fs::read(here).unwrap(), fs::read(there).unwrap(), "{path}");
+        }
+    }
+    assert_eq!(listing(&dir), listing(&vendored));
+    assert_eq!(check_text(&dir), "");
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&vendored).unwrap();
+}
+
+#[test]
+fn a_404_or_410_moves_on_and_any_other_status_stops_the_run() {
+    let (a, b) = chain();
+    for (status, gets, stop) in [
+        ("404 Not Found", 2, None),
+        ("410 Gone", 2, None),
+        ("302 Found", 1, Some("answered HTTP status 302")),
+        (
+            "500 Internal Server Error",
+            1,
+            Some("answered HTTP status 500"),
+        ),
+    ] {
+        let dir = scratch("https-status");
+        project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+        let before = listing(&dir);
+        let streams = streams(&dir, &[&a, &b]);
+        let answer = format!("HTTP/1.1 {status}\r\nLocation: /elsewhere\r\n\r\n").into_bytes();
+        let replies = (0..gets)
+            .map(|_| Reply::Send(answer.clone(), true))
+            .collect();
+        let (port, server) = serve("server", replies);
+        let location = format!("https://127.0.0.1:{port}");
+        let local = streams.to_str().unwrap();
+        let got = fetch_https(&dir, &[&location, local], false, &unused(), LIMITS);
+        let expected = match stop {
+            None => (
+                0,
+                format!(
+                    "placed acme/b@1.0.0 at vendor/a/deps/b from {local}\n\
+                     placed acme/a@1.0.0 at vendor/a from {local}\n"
+                ),
+                String::new(),
+            ),
+            Some(text) => (
+                2,
+                String::new(),
+                format!(
+                    "pietto fetch: error: fetch_transport: {location} {text} for acme/a@1.0.0.\n"
+                ),
+            ),
+        };
+        assert_eq!(got, expected, "{status}");
+        if stop.is_some() {
+            assert_eq!(listing(&dir), before);
+        }
+        assert_eq!(server.join().unwrap().requests.len(), gets);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A project whose root declares `a` with `source` (and `b` beneath it), streams in `streams`.
+fn sourced(dir: &Path, source: &str) -> (Package, Package) {
+    let (a, b) = chain();
+    let entry = dependency("a", &pin(&a.stream), "../vendor/a");
+    project(dir, &format!("{entry}source = \"{source}\"\n"));
+    (a, b)
+}
+
+#[test]
+fn sources_are_followed_only_with_sources_and_after_every_cli_location() {
+    let names = Arc::new(Mutex::new(Vec::new()));
+    // Without --sources: TL6, nothing resolved or contacted.
+    let dir = scratch("sources-off");
+    let (a, b) = sourced(&dir, "https://elsewhere.invalid/streams");
+    let empty = dir.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let before = listing(&dir);
+    assert_eq!(
+        fetch_https(
+            &dir,
+            &[empty.to_str().unwrap()],
+            false,
+            &loopback(1, &names),
+            LIMITS
+        ),
+        (
+            2,
+            String::new(),
+            "pietto fetch: error: fetch_location: acme/a@1.0.0 is in no --from location; pass \
+             --sources to fetch it from its source https://elsewhere.invalid/streams.\n"
+                .to_owned()
+        )
+    );
+    assert_eq!(listing(&dir), before);
+    // A CLI location that holds the stream wins: the source is never resolved.
+    let all = streams(&dir, &[&a, &b]);
+    assert_eq!(
+        fetch_https(
+            &dir,
+            &[all.to_str().unwrap()],
+            true,
+            &loopback(1, &names),
+            LIMITS
+        )
+        .0,
+        0
+    );
+    assert!(names.lock().unwrap().is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+
+    // With --sources, after the empty CLI location: the source, by name on port 443, which the
+    // test resolver sends to the loopback server; b, which declares no source, from the CLI
+    // location after it.
+    let dir = scratch("sources-on");
+    let (a, b) = sourced(&dir, "https://elsewhere.invalid/streams");
+    let streams = streams(&dir, &[&b]);
+    let local = streams.to_str().unwrap();
+    let (port, server) = serve("elsewhere", vec![Reply::Send(ok(&a.stream), true)]);
+    assert_eq!(
+        fetch_https(&dir, &[local], true, &loopback(port, &names), LIMITS),
+        (
+            0,
+            format!(
+                "placed acme/b@1.0.0 at vendor/a/deps/b from {local}\n\
+                 placed acme/a@1.0.0 at vendor/a from https://elsewhere.invalid/streams\n"
+            ),
+            String::new()
+        )
+    );
+    assert_eq!(*names.lock().unwrap(), ["elsewhere.invalid"]);
+    assert_eq!(
+        server.join().unwrap().requests,
+        [get_line("/streams", &pin(&a.stream), "elsewhere.invalid")]
+    );
+    // A source that answers 404 is the last location: TL1.
+    fs::remove_dir_all(dir.join("vendor")).unwrap();
+    let answer = b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec();
+    let (port, server) = serve("elsewhere", vec![Reply::Send(answer, true)]);
+    assert_eq!(
+        fetch_https(&dir, &[local], true, &loopback(port, &names), LIMITS),
+        (
+            2,
+            String::new(),
+            "pietto fetch: error: fetch_location: No --from location and no source holds the \
+             pinned stream of acme/a@1.0.0.\n"
+                .to_owned()
+        )
+    );
+    server.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_source_names_only_a_dns_name_on_the_default_port() {
+    for source in [
+        "https://127.0.0.1/streams",
+        "https://elsewhere.invalid:8443/streams",
+        "https://localhost/streams",
+    ] {
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let dir = scratch("source-host");
+        sourced(&dir, source);
+        let empty = dir.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let before = listing(&dir);
+        let check = check_text(&dir);
+        assert!(
+            check.contains("source is not a valid https location"),
+            "{check}"
+        );
+        assert_eq!(
+            fetch_https(
+                &dir,
+                &[empty.to_str().unwrap()],
+                true,
+                &loopback(1, &names),
+                LIMITS
+            ),
+            (2, String::new(), check)
+        );
+        assert_eq!(listing(&dir), before);
+        assert!(names.lock().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn transport_failures_name_the_location_or_host_and_create_nothing() {
+    let (a, b) = chain();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let early = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc".to_vec();
+    let short = Limits {
+        stream: Duration::from_millis(300),
+        ..LIMITS
+    };
+    for (certificate, reply, by_name, limits, expected) in [
+        (
+            "server",
+            None,
+            true,
+            LIMITS,
+            "Fetch could not resolve elsewhere.invalid for acme/a@1.0.0.",
+        ),
+        (
+            "server",
+            None,
+            false,
+            LIMITS,
+            "Fetch could not connect to 127.0.0.1 for acme/a@1.0.0.",
+        ),
+        (
+            "other_ip",
+            Some(Reply::Send(ok(&a.stream), true)),
+            false,
+            LIMITS,
+            "TLS with 127.0.0.1 failed for acme/a@1.0.0: certificate.",
+        ),
+        (
+            "server",
+            Some(Reply::Send(early, true)),
+            false,
+            LIMITS,
+            "{URL} sent a malformed response for acme/a@1.0.0: incomplete body.",
+        ),
+        (
+            "server",
+            Some(Reply::Silent),
+            false,
+            short,
+            "{URL} did not finish within fetch's time limit for acme/a@1.0.0.",
+        ),
+    ] {
+        let dir = scratch("https-failure");
+        project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+        let before = listing(&dir);
+        let streams = streams(&dir, &[&a, &b]);
+        let server = reply.map(|reply| serve(certificate, vec![reply]));
+        let port = server.as_ref().map_or(closed, |(port, _)| *port);
+        let host = if by_name {
+            "elsewhere.invalid"
+        } else {
+            "127.0.0.1"
+        };
+        let location = format!("https://{host}:{port}/streams");
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let resolve: Resolve = Arc::new(|_, _| Err(std::io::ErrorKind::NotFound.into()));
+        let resolve = if by_name {
+            resolve
+        } else {
+            loopback(port, &names)
+        };
+        let local = streams.to_str().unwrap();
+        assert_eq!(
+            fetch_https(&dir, &[&location, local], false, &resolve, limits),
+            (
+                2,
+                String::new(),
+                format!(
+                    "pietto fetch: error: fetch_transport: {}\n",
+                    expected.replace("{URL}", &location)
+                )
+            )
+        );
+        assert_eq!(listing(&dir), before);
+        if let Some((_, server)) = server {
+            server.join().unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn the_deadlines_bind_network_waits_only() {
+    let (a, b) = chain();
+    let dir = scratch("deadline");
+    project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    let streams = streams(&dir, &[&a, &b]);
+    let local = streams.to_str().unwrap();
+    // A run past its deadline still places from local directories.
+    let over = Limits {
+        run: Duration::ZERO,
+        ..LIMITS
+    };
+    assert_eq!(fetch_https(&dir, &[local], false, &unused(), over).0, 0);
+    fs::remove_dir_all(dir.join("vendor")).unwrap();
+    // The first network wait after it is TT6, before any connection.
+    let location = "https://127.0.0.1:9/streams";
+    assert_eq!(
+        fetch_https(&dir, &[location, local], false, &unused(), over),
+        (
+            2,
+            String::new(),
+            format!(
+                "pietto fetch: error: fetch_transport: {location} did not finish within fetch's \
+                 time limit for acme/a@1.0.0.\n"
+            )
+        )
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_interrupt_during_a_get_removes_what_the_run_created() {
+    let (a, _) = chain();
+    let dir = scratch("https-interrupt");
+    project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    let before = listing(&dir);
+    let streams = streams(&dir, &[&a]);
+    let local = streams.to_str().unwrap();
+    // a comes from the local directory; b's GET finds the server silent after the handshake,
+    // and the interrupt answers true once that GET has resolved its host.
+    let (port, server) = serve("elsewhere", vec![Reply::Silent]);
+    let location = format!("https://elsewhere.invalid:{port}");
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let resolve = loopback(port, &names);
+    let interrupted = || !names.lock().unwrap().is_empty();
+    let request = FetchRequest {
+        ca_file: Some(PyStr::from(ca_file("ca.crt"))),
+        ..request(&dir, &[local, &location])
+    };
+    assert_eq!(
+        run_request(&request, &interrupted, &resolve, LIMITS),
+        (2, String::new(), String::new())
+    );
+    assert_eq!(listing(&dir), before);
+    server.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_ca_file_is_read_at_run_start_before_the_project() {
+    let dir = scratch("ca-file");
+    let missing = dir.join("missing.crt");
+    let empty = dir.join("empty.crt");
+    fs::write(&empty, b"").unwrap();
+    for (file, reason) in [
+        (&missing, "read"),
+        (&empty, "no certificate"),
+        (&dir, "read"),
+    ] {
+        let request = FetchRequest {
+            ca_file: Some(PyStr::from(file.to_str().unwrap())),
+            ..request(&dir.join("no-project"), &[])
+        };
+        assert_eq!(
+            run_request(&request, &|| false, &unused(), LIMITS),
+            (
+                2,
+                String::new(),
+                format!(
+                    "pietto fetch: error: fetch_transport: CA file {} is unusable: {reason}.\n",
+                    file.to_str().unwrap()
+                )
+            )
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }

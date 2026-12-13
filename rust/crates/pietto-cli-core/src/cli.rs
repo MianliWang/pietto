@@ -430,6 +430,8 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
                         &ns_str(&namespace, "project").expect("fetch requires --project"),
                     ))?,
                     locations: ns_list(&namespace, "from"),
+                    ca_file: ns_str(&namespace, "ca_file"),
+                    sources: ns_bool(&namespace, "sources"),
                 },
             )
         }
@@ -706,6 +708,11 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             .default(Some(Value::List(Vec::new())))
             .metavar("LOCATION")
             .help("a local directory or https location of streams named by their pins; repeatable, tried in order"),
+    );
+    fetch.add_argument(
+        Arg::option(&["--ca-file"]).metavar("FILE").help(
+            "the PEM certificates that https locations must chain to; the only trusted roots",
+        ),
     );
     fetch.add_argument(
         Arg::option(&["--sources"])
@@ -2768,14 +2775,18 @@ pub enum ShellEnd {
     Fetch(FetchRequest),
 }
 
-/// `pietto fetch --project DIR [--from LOCATION ...]`, as [`ShellEnd::Fetch`] carries it (no
-/// `--sources`: it needs `--ca-file`, which the https transport brings).
+/// `pietto fetch --project DIR [--from LOCATION ...] [--ca-file FILE] [--sources]`, as
+/// [`ShellEnd::Fetch`] carries it; `--sources` without `--ca-file` never gets here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchRequest {
     /// `os.fsencode(str(Path(--project)))`.
     pub project: PathBuf,
     /// Each `--from`, as given, in order.
     pub locations: Vec<PyStr>,
+    /// `--ca-file`, as given.
+    pub ca_file: Option<PyStr>,
+    /// `--sources`: also try each dependency's `source`.
+    pub sources: bool,
 }
 
 std::thread_local! {

@@ -26,9 +26,10 @@ use crate::_project::package_manifest::{
     TypedRootPackageAssetCatalog,
 };
 
-/// The most bytes one package stream has.
-// shortcut: a working value, 64 MiB (63 modules at their 1 MiB limit beside a full manifest);
-// Phase84 S2/S3 freeze it from the slowest adversarial shape measured (lesson 78-3).
+/// The most bytes one package stream has: 63 modules at their 1 MiB limit beside a full manifest.
+/// Frozen by Phase84 S3 (lesson 78-3): such a stream is decoded, validated and placed in about
+/// 0.2 s with a peak RSS of about 210 MB, and arrives within `pietto fetch`'s 60 s per GET at
+/// about 1.1 MiB/s.
 pub const _PACKAGE_STREAM_BYTE_LIMIT: usize = 64 << 20;
 
 /// Where a hashed stream stops being one framed package.

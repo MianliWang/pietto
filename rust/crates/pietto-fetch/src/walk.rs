@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pietto_cli_core::cli::{self, FetchRequest};
 use pietto_package::_project::config::load_project_config;
@@ -34,11 +35,13 @@ use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
 use pyvalue::PyStr;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
+use rustls::ClientConfig;
 
+use crate::https::{Failure, Get, Resolve, Url, read_ca_file};
 use crate::names::name_refusal;
 use crate::texts::{
-    bad_name, bad_stream, changed, left_behind, location_refusal, needs_sources, no_location,
-    not_created, not_regular, outside, over_limit, unreadable,
+    bad_name, bad_stream, changed, left_behind, location_url, needs_sources, no_location,
+    not_created, not_regular, outside, over_limit, transport, unreadable, unusable_ca_file,
 };
 use crate::{REFUSED, Refusal, print_refusal};
 
@@ -46,20 +49,30 @@ use crate::{REFUSED, Refusal, print_refusal};
 /// the run-end load is `check`'s own and a stream decodes under the TOML limits it loads with.
 const FRAMES: u32 = 1000 - 7;
 
-/// Fetch's limits per run (TC4).
+/// Fetch's limits per run (TC4) and its deadlines (TT6).
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     /// Packages, present and fetched together; the walk's depth is bounded by it.
     pub(crate) packages: usize,
     /// Stream bytes read.
     pub(crate) bytes: usize,
+    /// One GET, from name resolution to the last body byte, within the run's deadline.
+    pub(crate) stream: Duration,
+    /// The run, from its start; checked only while fetch waits on the network, so a run that
+    /// reads only local directories never fails on time.
+    pub(crate) run: Duration,
 }
 
-// shortcut: working values (addendum section 2); S3 freezes them from the slowest adversarial
-// shape it measures, with the per-stream and per-run deadlines.
+/// Frozen from the slowest shape measured (Phase84 S3, release build on a loaded host): a package
+/// whose 1 MiB manifest lists 17,900 empty modules takes about 2.0 s to fetch from a local
+/// directory (decode, write, both loads) and 1.6 s to verify when present, so 128 of them take
+/// about 4.2 minutes, under half the run's 10; a 64 MiB stream arrives over loopback TLS in 0.04 s
+/// and is placed in 0.2 s.
 pub(crate) const LIMITS: Limits = Limits {
-    packages: 256,
+    packages: 128,
     bytes: 256 << 20,
+    stream: Duration::from_secs(60),
+    run: Duration::from_secs(600),
 };
 
 /// Why the walk stopped.
@@ -74,10 +87,11 @@ enum Stop {
     Interrupted,
 }
 
-/// One `--from` directory, opened at run start and read relative to its descriptor (L19).
-struct Location {
-    text: PyStr,
-    directory: OwnedFd,
+/// One `--from`: a directory opened at run start and read relative to its descriptor (L19), or
+/// an https location.
+enum Location {
+    Local { text: PyStr, directory: OwnedFd },
+    Https { text: PyStr, url: Url },
 }
 
 /// One directory or file this run created, with what proves it is still its own.
@@ -101,6 +115,13 @@ enum Made {
 
 struct Walk<'a> {
     locations: Vec<Location>,
+    /// The CA file's client configuration, when `--ca-file` is given.
+    tls: Option<Arc<ClientConfig>>,
+    /// `--sources`.
+    sources: bool,
+    resolve: &'a Resolve,
+    /// The run's deadline.
+    deadline: Instant,
     /// The pinned root, held from the walk's start. Besides it and the `--from` directories, a
     /// run holds no descriptor between packages, so their number does not grow with the
     /// packages (cleanup reopens each parent from here).
@@ -123,14 +144,21 @@ struct Frame {
     anchor: Option<String>,
 }
 
-/// Run start: each `--from` in order is TL3 when malformed, TL5 when https, or a directory
-/// held open for the run, else TL2; so a mistyped or unmounted directory stops the run.
-fn open_locations(locations: &[PyStr]) -> Result<Vec<Location>, Refusal> {
-    locations
+/// Run start: each `--from` in order is TL3 when malformed, TL5 when https without a CA file,
+/// an https location, or a directory held open for the run, else TL2; so a mistyped or
+/// unmounted directory stops the run. Then the CA file (TT7).
+fn open_locations(
+    request: &FetchRequest,
+) -> Result<(Vec<Location>, Option<Arc<ClientConfig>>), Refusal> {
+    let locations = request
+        .locations
         .iter()
         .map(|text| {
-            if let Some(refusal) = location_refusal(text) {
-                return Err(refusal);
+            if let Some(url) = location_url(text, request.ca_file.is_some())? {
+                return Ok(Location::Https {
+                    text: text.clone(),
+                    url,
+                });
             }
             let path = pyvalue::os::fsencode(text).map_err(|_| unreadable(text))?;
             rustix::fs::open(
@@ -138,18 +166,34 @@ fn open_locations(locations: &[PyStr]) -> Result<Vec<Location>, Refusal> {
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .map(|directory| Location {
+            .map(|directory| Location::Local {
                 text: text.clone(),
                 directory,
             })
             .map_err(|_| unreadable(text))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let tls = request
+        .ca_file
+        .as_ref()
+        .map(|file| {
+            let path = pyvalue::os::fsencode(file)
+                .map_err(|_| unusable_ca_file(file, &crate::https::CaFileProblem::Read))?;
+            read_ca_file(&path).map_err(|problem| unusable_ca_file(file, &problem))
+        })
+        .transpose()?;
+    Ok((locations, tls))
 }
 
-pub(crate) fn run(request: &FetchRequest, interrupted: &dyn Fn() -> bool, limits: Limits) -> i64 {
-    let locations = match open_locations(&request.locations) {
-        Ok(locations) => locations,
+pub(crate) fn run(
+    request: &FetchRequest,
+    interrupted: &dyn Fn() -> bool,
+    resolve: &Resolve,
+    limits: Limits,
+) -> i64 {
+    let deadline = Instant::now() + limits.run;
+    let (locations, tls) = match open_locations(request) {
+        Ok(opened) => opened,
         Err(refusal) => {
             print_refusal(&refusal);
             return REFUSED;
@@ -165,6 +209,10 @@ pub(crate) fn run(request: &FetchRequest, interrupted: &dyn Fn() -> bool, limits
     }
     let mut walk = Walk {
         locations,
+        tls,
+        sources: request.sources,
+        resolve,
+        deadline,
         root: None,
         interrupted,
         limits,
@@ -384,55 +432,87 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// The stream of `occurrence` from the first `--from` that holds it: only an absent
-    /// `<pin>` moves on. A source is never contacted without `--sources` (TL6).
+    /// The stream of `occurrence` and the location it came from: from the first `--from` that
+    /// holds it, then, with `--sources`, from its declaring entry's `source`. Only an absent
+    /// `<pin>` (no file in a directory, HTTP 404 or 410) moves on; a source is never contacted
+    /// without `--sources` (TL6).
     fn read_stream(
         &mut self,
         occurrence: &PackageDependencyOccurrence,
         coordinate: &str,
     ) -> Result<(PyStr, Vec<u8>), Stop> {
+        let pin = occurrence.content_digest_pin.as_str();
+        let mut found = None;
         for location in &self.locations {
             if (self.interrupted)() {
                 return Err(Stop::Interrupted);
             }
-            let file = match rustix::fs::openat(
-                &location.directory,
-                occurrence.content_digest_pin.as_str(),
-                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(file) => file,
-                Err(Errno::NOENT) => continue,
-                Err(_) => return Err(Stop::Refused(unreadable(&location.text))),
-            };
-            let unreadable = || Stop::Refused(unreadable(&location.text));
-            let stat = rustix::fs::fstat(&file).map_err(|_| unreadable())?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                return Err(Stop::Refused(not_regular(coordinate, &location.text)));
+            found = match location {
+                Location::Local { text, directory } => {
+                    read_local(directory, pin, coordinate, text)?.map(|stream| (text, stream))
+                }
+                Location::Https { text, url } => {
+                    let url_text = text.as_str().unwrap_or_default();
+                    self.get(url, url_text, pin, coordinate)?
+                        .map(|stream| (text, stream))
+                }
             }
-            let mut stream = Vec::new();
-            std::fs::File::from(file)
-                .take(_PACKAGE_STREAM_BYTE_LIMIT as u64 + 1)
-                .read_to_end(&mut stream)
-                .map_err(|_| unreadable())?;
-            if stream.len() > _PACKAGE_STREAM_BYTE_LIMIT {
-                let problem = " exceeds the stream size limit.";
-                return Err(Stop::Refused(bad_stream(
-                    coordinate,
-                    &location.text,
-                    problem,
-                )));
+            .map(|(text, stream)| (text.clone(), stream));
+            if found.is_some() {
+                break;
             }
-            self.bytes += stream.len();
-            if self.bytes > self.limits.bytes {
-                return Err(Stop::Refused(over_limit("bytes")));
-            }
-            return Ok((location.text.clone(), stream));
         }
-        Err(Stop::Refused(match &occurrence.declaration.source {
-            Some(source) => needs_sources(coordinate, source),
-            None => no_location(coordinate),
-        }))
+        let found = match (found, &occurrence.declaration.source) {
+            (Some(found), _) => found,
+            (None, None) => return Err(Stop::Refused(no_location(coordinate))),
+            (None, Some(source)) if !self.sources => {
+                return Err(Stop::Refused(needs_sources(coordinate, source)));
+            }
+            (None, Some(source)) => {
+                if (self.interrupted)() {
+                    return Err(Stop::Interrupted);
+                }
+                let stream = self.get(&Url::parse(source), source, pin, coordinate)?;
+                let stream = stream.ok_or_else(|| Stop::Refused(no_location(coordinate)))?;
+                (PyStr::from(source.as_str()), stream)
+            }
+        };
+        self.bytes += found.1.len();
+        if self.bytes > self.limits.bytes {
+            return Err(Stop::Refused(over_limit("bytes")));
+        }
+        Ok(found)
+    }
+
+    /// One GET of `<url>/<pin>` within the stream's deadline: the stream, or `None` when it is
+    /// absent there.
+    fn get(
+        &self,
+        url: &Url,
+        url_text: &str,
+        pin: &str,
+        coordinate: &str,
+    ) -> Result<Option<Vec<u8>>, Stop> {
+        let config = self
+            .tls
+            .as_ref()
+            .expect("an https location needs a CA file");
+        let get = Get {
+            config,
+            resolve: self.resolve,
+            interrupted: self.interrupted,
+            deadline: (Instant::now() + self.limits.stream).min(self.deadline),
+            cap: _PACKAGE_STREAM_BYTE_LIMIT,
+        };
+        get.get(url, pin).map_err(|failure| match failure {
+            Failure::Interrupted => Stop::Interrupted,
+            Failure::TooLarge => Stop::Refused(bad_stream(
+                coordinate,
+                &PyStr::from(url_text),
+                " exceeds the stream size limit.",
+            )),
+            failure => Stop::Refused(transport(url_text, &url.host, coordinate, &failure)),
+        })
     }
 
     /// Creates the missing components `parts[existing..]` beneath `directory` (the deepest
@@ -674,4 +754,39 @@ fn open_directory(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
+}
+
+/// The stream `<pin>` in the `--from` directory `directory` (`text`): `None` when no such
+/// entry exists; a regular file, read up to the stream cap and one byte more, else TL4 or TL2.
+fn read_local(
+    directory: &OwnedFd,
+    pin: &str,
+    coordinate: &str,
+    text: &PyStr,
+) -> Result<Option<Vec<u8>>, Stop> {
+    let file = match rustix::fs::openat(
+        directory,
+        pin,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(Stop::Refused(unreadable(text))),
+    };
+    let unreadable = || Stop::Refused(unreadable(text));
+    let stat = rustix::fs::fstat(&file).map_err(|_| unreadable())?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(Stop::Refused(not_regular(coordinate, text)));
+    }
+    let mut stream = Vec::new();
+    std::fs::File::from(file)
+        .take(_PACKAGE_STREAM_BYTE_LIMIT as u64 + 1)
+        .read_to_end(&mut stream)
+        .map_err(|_| unreadable())?;
+    if stream.len() > _PACKAGE_STREAM_BYTE_LIMIT {
+        let problem = " exceeds the stream size limit.";
+        return Err(Stop::Refused(bad_stream(coordinate, text, problem)));
+    }
+    Ok(Some(stream))
 }

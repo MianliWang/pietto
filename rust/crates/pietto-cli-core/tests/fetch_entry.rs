@@ -9,7 +9,7 @@ use std::process::Command;
 use pietto_cli_core::cli::{Chunk, FetchRequest, Shell, ShellEnd, on_command_stack, run_in_shell};
 use pyvalue::PyStr;
 
-const USAGE: &str = "usage: pietto fetch [-h] --project PROJECT [--from LOCATION] [--sources]\n";
+const USAGE: &str = "usage: pietto fetch [-h] --project PROJECT [--from LOCATION] [--ca-file FILE]\n                    [--sources]\n";
 
 fn shell(args: &[&str]) -> (ShellEnd, Vec<Chunk>) {
     let args: Vec<PyStr> = args.iter().map(|arg| PyStr::from(*arg)).collect();
@@ -42,6 +42,27 @@ fn the_shell_gets_the_request_with_each_location_in_order() {
             ShellEnd::Fetch(FetchRequest {
                 project: PathBuf::from("p"),
                 locations: vec![PyStr::from("b"), PyStr::from("a")],
+                ca_file: None,
+                sources: false,
+            }),
+            Vec::new()
+        )
+    );
+    assert_eq!(
+        shell(&[
+            "fetch",
+            "--sources",
+            "--ca-file",
+            "ca.crt",
+            "--project",
+            "p"
+        ]),
+        (
+            ShellEnd::Fetch(FetchRequest {
+                project: PathBuf::from("p"),
+                locations: Vec::new(),
+                ca_file: Some(PyStr::from("ca.crt")),
+                sources: true,
             }),
             Vec::new()
         )

@@ -2,7 +2,9 @@
 
 Pietto has an explicit, compiler-only local project model. Project and package
 features do not add database execution, runtime loading, a package registry,
-or network access.
+or network access, but for [`pietto fetch`](#fetching-dependencies), which
+reads the https locations that its command line names and, with `--sources`,
+a dependency's `source`.
 
 ## Project invocation and configuration
 
@@ -384,9 +386,9 @@ trailing `/`. The pin alone decides what is accepted, whatever the source
 serves. Every command checks the spelling, and an invalid one is
 `config_schema` (`Package manifest dependencies[N].source is not a valid https
 location: <reason>.`, where the reason is `length`, `scheme`, `character`,
-`query or fragment`, `user information`, `host`, `port` or `path`); no command
-reads the location ([`pietto fetch`](#fetching-dependencies) names it when no
-`--from` location holds the stream). Two entries of one manifest that differ only in their
+`query or fragment`, `user information`, `host`, `port` or `path`); only
+[`pietto fetch --sources`](#fetching-dependencies) reads the location, and
+without `--sources` fetch names it when no `--from` location holds the stream. Two entries of one manifest that differ only in their
 `source` conflict, and the conflict names each `source`. `0.2.5` and earlier
 refuse a manifest whose entry has a `source`.
 
@@ -594,8 +596,8 @@ from "package:example/model/shop.pietto" import (
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);
-- a command that computes pins, fetching from a URL, version ranges and
-  lockfiles ([roadmap](roadmap.md#package-compilation-pc)).
+- a command that computes pins, version ranges and lockfiles
+  ([roadmap](roadmap.md#package-compilation-pc)).
 
 ### Usability
 
@@ -607,53 +609,108 @@ from "package:example/model/shop.pietto" import (
 
 `pietto fetch` places each dependency package of a `schema_version = 4`
 project whose directory is missing, from the package's stream (the file that
-`package_pack.py` writes) in a local directory:
+`package_pack.py` writes), found in a local directory or at an https
+location:
 
 ```bash
 pietto fetch --project shop --from streams
+pietto fetch --project shop --from https://pkgs.example/streams --ca-file ca.crt
 ```
 
-Each `--from` is a directory of streams, each named by its pin
-(`streams/<pin>`); give `--from` again to try several in order. Every one is
-opened at the start of the run, so a missing or mistyped one stops the run
-before anything is read. Fetch walks the dependencies as compiling does, from
+Each `--from` is a directory of streams or an https location under which
+each stream is named by its pin (`streams/<pin>`,
+`https://pkgs.example/streams/<pin>`); give `--from` again to try several in
+order. An https location is spelled as a [`source`](#laying-out-a-package-root-project)
+is, except that a `--from` may also name an IPv4 address and a port other
+than 443 (`https://127.0.0.1:8443/streams`), and it needs `--ca-file`. Every
+directory is opened, and the CA file read, at the start of the run, so a
+missing or mistyped one stops the run before anything is read or contacted.
+With `--sources`, which also needs `--ca-file`, a dependency that is in no
+`--from` location is fetched from the `source` of the entry that declares it,
+after every `--from`. Fetch walks the dependencies as compiling does, from
 the root package, in declaration order:
 
 - a package whose directory exists is verified against its pin as every
   command verifies it, then its own dependencies are walked; fetch never
-  changes it;
-- for a missing one, fetch reads the file named by its pin from the first
-  location that has it: only a missing file moves on to the next location,
-  and anything else, such as a file that is not regular or cannot be read,
-  stops the run. The stream must match the pin before any of it is decoded,
-  and the package must then pass every rule that loading it checks; fetch
-  then creates its directory and files and walks its own dependencies.
+  changes it and contacts nothing for it;
+- for a missing one, fetch reads the stream named by its pin from the first
+  location that has it: only a missing file, or an HTTP 404 or 410, moves on
+  to the next location, and anything else, such as a file that is not
+  regular, a host that cannot be reached or any other HTTP status, stops the
+  run. The stream must match the pin before any of it is decoded, and the
+  package must then pass every rule that loading it checks; fetch then
+  creates its directory and files and walks its own dependencies.
 
 When every package is in place, the project is loaded as `check --project`
 loads it, and only then does fetch print one line per package, each after
 its own dependencies, and exit 0:
 
 ```text
-placed example/model@1.0.0 at deps/model from streams
+placed example/model@1.0.0 at deps/model from https://pkgs.example/streams
 present example/geo@1.0.0 at deps/geo
 ```
 
 From then on every command reads these directories as it reads packages
-placed by hand, and a rerun reads no location. Fetch only creates: it never
-overwrites or renames anything. It writes each file once, through directory
-descriptors opened from the project root down without following links, so a
-directory swapped for a link while it writes fails the run and nothing is
-written outside the root. On any refusal fetch removes what the run created,
-newest first, each only while the entry at its path is still the one it
-created (for a directory, the one it found there right after creating it),
-prints the refusal on stderr and exits 2. Ctrl-C before the lines print works
-the same way: the run removes what it created and the interrupt is not
-caught. Entries that another writer moves during a run stay where they went,
-and fetch names them, if at all, by the paths it created them at.
+placed by hand, and a rerun reads and contacts no location. Fetch only
+creates: it never overwrites or renames anything. It writes each file once,
+through directory descriptors opened from the project root down without
+following links, so a directory swapped for a link while it writes fails the
+run and nothing is written outside the root. On any refusal fetch removes
+what the run created, newest first, each only while the entry at its path is
+still the one it created (for a directory, the one it found there right after
+creating it), prints the refusal on stderr and exits 2. Ctrl-C before the
+lines print works the same way: the run removes what it created and the
+interrupt is not caught. Entries that another writer moves during a run stay
+where they went, and fetch names them, if at all, by the paths it created
+them at.
+
+For an https location, fetch sends one request per connection, one
+connection at a time, `GET <location>/<pin>` with exactly the headers `Host`,
+`Accept-Encoding: identity`, `Connection: close` and `User-Agent: pietto`: no
+cookie, credential, proxy, compression or retry, and no environment variable
+such as `HTTPS_PROXY` or `SSL_CERT_FILE` is read. Before the request is sent,
+TLS 1.3 or 1.2 must verify the server's certificate against the certificates
+of the CA file alone, at most 1 MiB of PEM certificates that must all load,
+for the location's host or IP address as its subject alternative names give
+it; no system store is trusted, no session is resumed, and no client
+certificate is sent. Fetch then takes only an HTTP/1.1 or 1.0 200 with
+exactly one `Content-Length` of at most 64 MiB, no `Transfer-Encoding` and no
+`Content-Encoding` but `identity`, in a head of at most 64 KiB and 100 fields,
+at most 4 interim responses included, and reads exactly that many body
+bytes. No redirect is followed: a 3xx stops the run as any other status
+does. A GitHub release asset answers with a redirect, so download it first
+with `gh release download` or `curl -L` into a directory, named by its pin,
+and pass that directory with `--from DIR`.
+
+Each GET has 60 seconds, from resolving the host to the last body byte, and
+the run 10 minutes in all, with no option to change them; a stream of 64 MiB
+must so arrive at about 1.1 MiB/s, and a slower host is served by `curl` and
+`--from DIR`. Both limits bind only while fetch waits on the network: a run
+that reads only local directories never fails on time. Ctrl-C during such a
+wait takes effect within a second, or, while fetch waits for a connection to
+open, within the GET's 60 seconds.
+
+`--sources` lets the manifests of the root and of verified packages choose
+which hosts your machine contacts. A `source` may name only a DNS name of two
+or more labels on port 443, never an IP address, a port or a single-label
+name such as `localhost`, but fetch does not check the addresses that a name
+resolves to, so the CA file is the real boundary: a system bundle such as
+`/etc/ssl/certs/ca-certificates.crt` also holds the corporate root of a
+managed machine and the mkcert root of a development machine. A verified
+manifest whose `source` is `https://jenkins.corp.example/job/x` then makes an
+internal service, which corporate DNS resolves and the corporate root
+certifies, receive an unauthenticated `GET /job/x/<pin>`; and
+`https://app.localhost/x` reaches a local development server whose mkcert
+certificate validates when the system resolves that name to loopback. Pass
+`--sources` only with a CA file whose roots you accept for every package's
+publisher; without it, a package that needs its source is refused with a
+text that names the flag, and a CA file passed for your own mirror admits no
+host that a package names.
 
 Fetch prints the loader's errors exactly as `check --project` prints them,
 and its own as `pietto fetch: error: <kind>: <text>`, with every authored
-string escaped as the CLI escapes them and no computed digest:
+string escaped as the CLI escapes them and no computed digest, server
+message, TLS alert or redirect target:
 
 | Kind | Text |
 | --- | --- |
@@ -661,18 +718,28 @@ string escaped as the CLI escapes them and no computed digest:
 | `fetch_location` | `Location <LOCATION> could not be read.` |
 | `fetch_location` | `Location <LOCATION> is not a local directory or a valid https location: <reason>.` (a location with a URI scheme other than a valid `https:` one; the reasons are a `source`'s) |
 | `fetch_location` | `The stream of NS/NAME@VER at <LOCATION> is not a regular file.` |
-| `fetch_location` | `Location <LOCATION> is an https location; pass --ca-file.` (fetch reads only local directories so far) |
+| `fetch_location` | `Location <LOCATION> is an https location; pass --ca-file.` |
 | `fetch_location` | `NS/NAME@VER is in no --from location; pass --sources to fetch it from its source <URL>.` |
-| `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> exceeds the stream size limit.` (64 MiB) |
+| `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> exceeds the stream size limit.` (64 MiB, read from the file or announced by `Content-Length`) |
 | `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> does not match its pin.` |
 | `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> is malformed: <stage>.` (`tag`, `record length`, `manifest not first`, `records differ from the manifest's assets`, `trailing bytes`) |
-| `fetch_content` | `The project's dependencies exceed fetch's limit on <packages or bytes>.` (256 packages, present ones included, and 256 MiB of streams per run) |
+| `fetch_content` | `The project's dependencies exceed fetch's limit on <packages or bytes>.` (128 packages, present ones included, and 256 MiB of streams per run) |
+| `fetch_transport` | `Fetch could not resolve <HOST> for NS/NAME@VER.` |
+| `fetch_transport` | `Fetch could not connect to <HOST> for NS/NAME@VER.` (no address that the host resolves to accepted a connection) |
+| `fetch_transport` | `TLS with <HOST> failed for NS/NAME@VER: <reason>.` (`certificate`, the server's certificate refused, or `handshake`) |
+| `fetch_transport` | `<URL> answered HTTP status <NNN> for NS/NAME@VER.` (any final status but 200, 404 and 410, 3xx included) |
+| `fetch_transport` | `<URL> sent a malformed response for NS/NAME@VER: <stage>.` (`status line`, `header line`, `header section too large`, `too many header fields`, `interim responses`, `content length`, `transfer encoding`, `content encoding`, `incomplete body`: the connection ended or failed before the last body byte) |
+| `fetch_transport` | `<URL> did not finish within fetch's time limit for NS/NAME@VER.` |
+| `fetch_transport` | `CA file <FILE> is unusable: <reason>.` (`read`, `size` over 1 MiB, `no certificate`, or `certificate N` for the first of its PEM certificates that does not load) |
 | `fetch_destination` | `Mount <mount> of NS/NAME@VER is outside <parent>, the directory of the dependency the project declares.` |
 | `fetch_destination` | `Path <path> of NS/NAME@VER has a name that fetch does not create: <reason>.` (`a leading dot`, `a colon`, `a control or bidirectional character`, `a Windows device name`, `a trailing dot or space`, `a short-name form`, `a Windows reserved character`) |
 | `fetch_destination` | `Path <path> changed while fetch wrote it.` |
 | `fetch_destination` | `Path <path> could not be created.` |
 | `fetch_destination` | `pietto fetch is unavailable on Windows; place each package directory by hand.` |
 | `fetch_destination` | `Fetch could not remove <path>, which it created; remove it by hand.` |
+
+`<URL>` is the location as given or the `source`, never the request's
+target.
 
 Fetch places packages only where their declarers may put them. A dependency
 that a package other than the root declares must lie beneath the parent
@@ -691,19 +758,19 @@ and no two paths may differ only by case, as Unicode case mapping folds it.
 These rules hold before anything is written.
 `check` and the other commands keep their own read-side rules.
 
-`--sources`, which lets fetch follow a dependency's `source`, needs
-`--ca-file`, which fetch does not take yet: until then `--sources` is a usage
-error (`pietto fetch: error: --sources needs --ca-file`, exit 2). On Windows
-fetch is refused before any location is read. Like `migrate` and `fmt`, fetch
+`--sources` without `--ca-file` is a usage error (`pietto fetch: error:
+--sources needs --ca-file`, exit 2). On Windows fetch is refused before any
+location or CA file is read. Like `migrate` and `fmt`, fetch
 writes text only and is outside
 [project JSON v2](spec/project-cli-json-v2.md#project-invocation). The pin is
 the only trust root: a pin copied from a compromised page pins the attacker's
 bytes, at every pin update, and fetch verifies neither who published a
-package nor whether it was withdrawn.
+package nor whether it was withdrawn; TLS authenticates only the host that
+serves the bytes.
 
-`pietto fetch`, the stream format and the manifest's `source` key are kept
-alpha: a later `0.2.x` release may change or remove them, and its release
-notes say so.
+`pietto fetch`, https locations, `--ca-file`, `--sources`, the stream format
+and the manifest's `source` key are kept alpha: a later `0.2.x` release may
+change or remove them, and its release notes say so.
 
 ## Trusted source identity
 

@@ -1,19 +1,26 @@
-"""`pietto fetch` through the CLI (Phase84; addendum J2 and J4): a project
-whose dependency directories are missing gets them from local streams, then
-checks and emits byte for byte as the project vendored by hand; each refusal
-prints its exact text and leaves the tree as it found it; and no compile
-surface fetches. The walk's own cases (the placement and name rules, the
-limits, the races and the interrupt) are pietto-fetch's tests."""
+"""`pietto fetch` through the CLI (Phase84; addendum J2 to J4): a project
+whose dependency directories are missing gets them from local streams or over
+https from a loopback server with the test CA, then checks and emits byte for
+byte as the project vendored by hand; each refusal prints its exact text and
+leaves the tree as it found it; and no compile surface fetches. The walk's own
+cases (the placement and name rules, the limits and deadlines, the races, the
+interrupt, the response parser and the TLS matrix) are pietto-fetch's tests."""
 
 from __future__ import annotations
 
+import base64
+from collections.abc import Iterator
+import contextlib
 from dataclasses import replace
 import hashlib
+import http.server
 import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import sys
+import threading
 import tomllib
 
 import pytest
@@ -31,6 +38,13 @@ MISSING = (
     "inaccessible, or changed. (path: deps/model)\n"
 )
 UNIX = pytest.mark.skipif(sys.platform == "win32", reason="fetch is refused on Windows")
+LINUX = pytest.mark.skipif(
+    sys.platform != "linux", reason="the https cases run on Linux"
+)
+TLS = (
+    Path(__file__).resolve().parents[1]
+    / "rust/crates/pietto-execution/tests/fixtures/forge_l5fp_exec3_tls"
+)
 
 
 def _project(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
@@ -80,8 +94,61 @@ def _listing(root: Path) -> dict[str, bytes | None]:
 
 
 def _fetch(root: Path, *locations: Path | str) -> tuple[int, str, str]:
-    arguments = [part for location in locations for part in ("--from", str(location))]
+    """``fetch`` with each location as a ``--from``; an option (``--ca-file``,
+    ``--sources``) and its value pass through as they are."""
+    arguments: list[str] = []
+    for location in map(str, locations):
+        if location.startswith("--") or arguments[-1:] == ["--ca-file"]:
+            arguments.append(location)
+        else:
+            arguments += ["--from", location]
     return packages.run(["fetch", "--project", str(root), *arguments])
+
+
+def _pem(der: bytes, label: str) -> bytes:
+    lines = base64.encodebytes(der)
+    return b"-----BEGIN %s-----\n%s-----END %s-----\n" % (
+        label.encode(),
+        lines,
+        label.encode(),
+    )
+
+
+@contextlib.contextmanager
+def _https(tmp_path: Path, answers: dict[str, tuple[int, bytes]]) -> Iterator[str]:
+    """A loopback HTTPS server with the test CA's ``server`` certificate
+    (127.0.0.1); a GET of a path in ``answers`` gets its status and body, any
+    other path 404. Yields the server's base, ``https://127.0.0.1:PORT``."""
+    certificate = tmp_path / "server.crt"
+    key = tmp_path / "server-key.txt"
+    certificate.write_bytes(_pem((TLS / "server.der").read_bytes(), "CERTIFICATE"))
+    key.write_bytes(_pem((TLS / "server.key.der").read_bytes(), "PRIVATE KEY"))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+
+    class Streams(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 (the handler's name)
+            status, body = answers.get(self.path, (404, b""))
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "https://127.0.0.1/elsewhere")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Streams)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"https://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 @UNIX
@@ -224,7 +291,8 @@ def test_sources_without_a_ca_file_is_a_usage_error(tmp_path: Path) -> None:
     assert packages.run(["fetch", "--project", str(tmp_path), "--sources"]) == (
         2,
         "",
-        "usage: pietto fetch [-h] --project PROJECT [--from LOCATION] [--sources]\n"
+        "usage: pietto fetch [-h] --project PROJECT [--from LOCATION] [--ca-file FILE]\n"
+        "                    [--sources]\n"
         "pietto fetch: error: --sources needs --ca-file\n",
     )
 
@@ -236,7 +304,8 @@ def test_fetch_is_refused_on_windows_before_any_location_is_read(
     root, _, _ = _project(tmp_path)
     shutil.rmtree(root / "deps")
     before = _listing(root)
-    assert _fetch(root, tmp_path / "nowhere") == (
+    nowhere = tmp_path / "nowhere"
+    assert _fetch(root, nowhere, "--ca-file", nowhere, "--sources") == (
         2,
         "",
         "pietto fetch: error: fetch_destination: pietto fetch is unavailable on Windows; "
@@ -301,4 +370,81 @@ def test_no_compile_surface_fetches_a_missing_dependency_with_a_source(
             "location; pass --sources to fetch it from its source "
             "https://pkgs.example/streams.\n",
         )
+    assert _listing(root) == before
+
+
+@LINUX
+def test_https_fetch_places_the_missing_packages_as_vendored_by_hand(
+    tmp_path: Path,
+) -> None:
+    root, streams, pins = _project(tmp_path)
+    vendored = _listing(root)
+    compiled = (packages.check(root), packages.emit(root, DIALECT, "--all"))
+    shutil.rmtree(root / "deps")
+    answers = {
+        f"/streams/{pin}": (200, (streams / pin).read_bytes()) for pin in pins.values()
+    }
+    with _https(tmp_path, answers) as base:
+        location = f"{base}/streams"
+        assert _fetch(root, location, "--ca-file", TLS / "ca.crt") == (
+            0,
+            f"placed example/geo@1.0.0 at {GEO} from {location}\n"
+            f"placed example/model@1.0.0 at deps/model from {location}\n",
+            "",
+        )
+    assert _listing(root) == vendored
+    assert (packages.check(root), packages.emit(root, DIALECT, "--all")) == compiled
+
+
+@LINUX
+@pytest.mark.parametrize("case", ["other_ca", "404", "302", "source"])
+def test_https_locations_in_order_and_their_refusals(tmp_path: Path, case: str) -> None:
+    root, streams, pins = _project(tmp_path)
+    vendored = _listing(root)
+    if case == "source":
+        # The model's entry names a source: with --sources, the CLI location
+        # that holds the stream wins and the source is never resolved.
+        manifest = root / "pietto-package.toml"
+        entry = f'path = "{packages.MODEL}"\n'
+        manifest.write_bytes(
+            manifest.read_bytes().replace(
+                entry.encode(),
+                f'{entry}source = "https://pkgs.example/streams"\n'.encode(),
+            )
+        )
+        config = root / "pietto.toml"
+        config.write_bytes(
+            re.sub(rb'sha256 = "[0-9a-f]{64}"\n', b"", config.read_bytes())
+        )
+        vendored = _listing(root)
+    shutil.rmtree(root / "deps")
+    before = _listing(root)
+    answers = {"/streams/" + pins[packages.MODEL]: (302, b"")} if case == "302" else {}
+    with _https(tmp_path, answers) as base:
+        location = f"{base}/streams"
+        ca = TLS / ("other_ca.crt" if case == "other_ca" else "ca.crt")
+        extra = ("--sources",) if case == "source" else ()
+        got = _fetch(root, location, streams, "--ca-file", ca, *extra)
+    error = "pietto fetch: error: fetch_transport: "
+    if case == "other_ca":
+        assert got == (
+            2,
+            "",
+            f"{error}TLS with 127.0.0.1 failed for example/model@1.0.0: certificate.\n",
+        )
+    elif case == "302":
+        assert got == (
+            2,
+            "",
+            f"{error}{location} answered HTTP status 302 for example/model@1.0.0.\n",
+        )
+    else:
+        assert got == (
+            0,
+            f"placed example/geo@1.0.0 at {GEO} from {streams}\n"
+            f"placed example/model@1.0.0 at deps/model from {streams}\n",
+            "",
+        )
+        assert _listing(root) == vendored
+        return
     assert _listing(root) == before
