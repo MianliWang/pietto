@@ -5477,7 +5477,7 @@ impl Realizer<'_> {
                     );
                     return None;
                 }
-                self.nodes(_value_node_count(&value));
+                self.nodes(value_node_count(&value, Some(self.request)));
                 predicate = Some(Arc::new(RowPredicate {
                     expression: item.predicate.clone().into(),
                     original: item.into(),
@@ -6242,9 +6242,19 @@ pub fn _block_target(
 
 /// py: `_project/project_sql_emission_ast.py:3120`
 pub fn _value_node_count(value: &RowValue) -> i64 {
+    value_node_count(value, None)
+}
+
+fn value_node_count(value: &RowValue, predicate: Option<&PreparedEmission>) -> i64 {
     rows::value_nodes(value)
         .iter()
         .map(|node| match node {
+            RowValue::SQLBlockRead(read) if predicate.is_some_and(|req| read.guarded(req)) => {
+                // R1 replaces a single read by three NOT EXISTS reads, two field
+                // references, equality, two null tests, two ANDs and one OR.
+                // The walk already counts the first copy of the operand.
+                3 + 2 + 1 + 2 + 2 + 1 + _value_node_count(&read.operands[0])
+            }
             RowValue::SQLStageReference(_)
             | RowValue::SQLOperation(_)
             | RowValue::SQLBlockRead(_)

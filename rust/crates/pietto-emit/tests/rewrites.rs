@@ -324,9 +324,17 @@ fn the_option_runs_the_rewriter_only_after_a_verified_postgresql_default() {
                 .into_iter()
                 .map(PyStr::from)
                 .collect();
+                let effects = || {
+                    pietto_semantic::forge_counters::calls()
+                        .get("project_ir_properties.effect_catalog_v1")
+                        .copied()
+                        .unwrap_or(0)
+                };
+                let initial = effects();
                 let before = rewriter_calls();
                 let result = run_project_emit_sql(&arguments).expect("no raised error");
                 let calls = rewriter_calls() - before;
+                assert_eq!(effects() > initial, calls > 0, "{name} {policy} {rules}");
                 (result.exit_code, result.stdout.clone(), calls)
             };
             let (off, v1) = (run("off", "json"), run("v1", "json"));

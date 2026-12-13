@@ -9226,6 +9226,19 @@ pub struct SQLBlockRead {
     pub operands: Vec<RowValue>,
     pub predicate: Option<RowValue>,
 }
+impl SQLBlockRead {
+    /// Counting and rendering must agree on each checked R1 site.
+    pub(super) fn guarded(&self, request: &PreparedEmission) -> bool {
+        use pietto_plan::_project::project_sql_emission_parameters::OriginalRef;
+        use pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule;
+        let Some(rewrite) = request.rewrite.as_ref() else {
+            return false;
+        };
+        self.kind == "not_in"
+            && matches!(self.original.original_ref(), OriginalRef::Project(site)
+                if rewrite.rewrites(ProjectSQLRewriteRule::R1, &site))
+    }
+}
 impl PartialEq for SQLBlockRead {
     /// Python identity (`eq=False` or a plain class).
     fn eq(&self, other: &Self) -> bool {

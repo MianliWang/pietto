@@ -201,6 +201,30 @@ def test_a_rewrite_over_the_sql_byte_limit_keeps_the_default(tmp_path: Path) -> 
     assert emit(root, "v1") == default
 
 
+@pytest.mark.parametrize(
+    ("where", "nodes"),
+    [
+        ("v not in r", 30 + 11),
+        ("5 not in r", 31 + 12),
+        ("v not in r and v not in r", 33 + 22),
+    ],
+)
+def test_generated_node_limit_counts_each_guarded_read(
+    tmp_path: Path, where: str, nodes: int
+) -> None:
+    # Each guard adds ten read, field and operation nodes and repeats the
+    # operand (one field node, or the literal and its cast).
+    for bound in (nodes - 1, nodes):
+        limit = statement("resource_limits", {"nodes": bound})
+        root = write(tmp_path / str(bound), query(where), contract(limit))
+        default, rewritten = emit(root, "off"), emit(root, "v1")
+        assert GUARD not in sql(default)
+        if bound < nodes:
+            assert rewritten == default
+        else:
+            assert sql(rewritten).count(GUARD) == where.count("not in")
+
+
 def test_a_package_root_project_rewrites_alike(tmp_path: Path) -> None:
     body = query("id > 0 and v not in r")
     plain = emit(write(tmp_path / "plain", body), "v1")

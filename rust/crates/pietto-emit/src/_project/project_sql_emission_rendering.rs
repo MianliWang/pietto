@@ -680,7 +680,7 @@ impl<'a> _Writer<'a> {
     /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`; the producer
     /// is a top-level CTE, a qualified source or a capturing let's inline chain.
     pub fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
-        if value.kind == "not_in" && self.guarded(value) {
+        if matches!(self.request, WriterRequest::Project(request) if value.guarded(request)) {
             return self.guarded_not_in(value, alias);
         }
         let start = self.offset;
@@ -739,18 +739,6 @@ impl<'a> _Writer<'a> {
         self.syntax("))", "in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
         Ok(())
-    }
-
-    /// Phase88 88A: the read is the site of an R1 record of the request's checked rewrite.
-    fn guarded(&self, value: &SQLBlockRead) -> bool {
-        use pietto_plan::_project::project_sql_emission_parameters::OriginalRef;
-        use pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule;
-        let (WriterRequest::Project(request), OriginalRef::Project(site)) =
-            (self.request, value.original.original_ref())
-        else {
-            return false;
-        };
-        (request.rewrite.as_ref()).is_some_and(|r| r.rewrites(ProjectSQLRewriteRule::R1, &site))
     }
 
     /// Phase88 88A R1 (`docs/language.md`, Rewrite rules): a rewritten `v NOT IN r` as

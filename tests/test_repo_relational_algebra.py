@@ -349,6 +349,17 @@ def test_bag_null_oracle_r1_triple_and_r3_distinct_laws() -> None:
     )
     assert plain(two, _scalars(one, null)) and plain(null, _scalars(one))
     assert wrong > 0
+    # With a tied LIMIT 1 the equality probe could read NULL and the NULL probe
+    # could read 1. Each stable choice drops x = 1, but the split probes keep it.
+    first, second = _scalars(null), _scalars(one)
+    assert all(
+        oracle.evaluate_project_bag_null_not_in(one, bag)
+        is not oracle.ProjectBagNullTruth.TRUE
+        for bag in (first, second)
+    )
+    assert plain(one, first) and all(
+        entry.row.values[0] != null for entry in second.entries
+    )
     # R3: DISTINCT over input already distinct is the identity; over a bag with a repeated
     # row (a violated declared key) it is not, so dropping it there would be wrong.
     distinct = _scalars(null, one, two)

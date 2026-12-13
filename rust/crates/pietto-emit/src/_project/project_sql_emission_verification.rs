@@ -5788,6 +5788,7 @@ pub fn _verify_block_membership(
     state.nodes += 1;
     state.symbols.push(target.symbol.clone());
     state.block_reads.push(expected.r#use.clone());
+    let before_operand = state.nodes;
     let left = _verify_row_value(
         ast,
         request,
@@ -5798,6 +5799,15 @@ pub fn _verify_block_membership(
         state,
         reference_type,
     )?;
+    if request
+        .rewrite
+        .as_ref()
+        .is_some_and(|rewrite| rewrite.rewrites(ProjectSQLRewriteRule::R1, &membership.r#ref))
+    {
+        // Check against the verified operand's own size, plus two additional
+        // reads and two field references, three comparisons and three connectives.
+        state.nodes += (state.nodes - before_operand) + 10;
+    }
     let Some(candidate) = candidate.filter(|c| c.tag == left.tag) else {
         return Err("membership read column");
     };

@@ -236,3 +236,31 @@ fn a_join_image_keeps_its_marker_unless_a_single_match_keeps_it_alone() {
     };
     assert_eq!((image(false), image(true)), (M::EveryState, M::Unknown));
 }
+
+#[test]
+fn semi_and_anti_joins_preserve_the_left_key_and_fd_provenance() {
+    // The later join makes the existence filter a left-subset stage. Its
+    // facts keep the same premises as the original input, with no match bound.
+    for (kind, negation) in [("semi", ""), ("anti", "not ")] {
+        let main = format!(
+            "{SOURCE}query subset:
+    from orders
+    let g = by_name
+    where {negation}any(orders.name == g.name for g in g)
+    let next_row = by_name
+    inner join next_row on orders.name == next_row.name
+    select:
+        id = orders.id
+"
+        );
+        let (_, done) = Project::new(kind, &[("main.pietto", &main)]).completed();
+        let region = &done.roots.effective_outputs.current_regions[0];
+        let [filter, _] = &region.joins[..] else {
+            panic!("expected the existence filter and its following JOIN")
+        };
+        let properties = &filter.properties().relational;
+        assert_eq!(keys(properties), [(vec![0], M::Declared)]);
+        assert_eq!(properties.fds.len(), 1);
+        assert_eq!(properties.fds[0].provenance, M::Declared);
+    }
+}

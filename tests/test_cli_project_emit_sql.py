@@ -482,6 +482,17 @@ def test_legacy_single_file_forms_are_unchanged(
         ["emit-sql", str(LEGACY_INPUT), "--dialect", "postgres", "--module", "x"]
     )
     assert code == 2 and out == b"" and "unrecognized arguments" in err
+    # Only the project parsers admit the option, even when its value is the default.
+    single = ["emit-sql", str(LEGACY_INPUT), "--dialect", "postgres", "--rewrite-rules"]
+    code, out, err = run([*single, "off"])
+    assert (
+        code == 2 and not out and "unrecognized arguments: --rewrite-rules off" in err
+    )
+    code, out, err = run([*single, "v1", "--format", "json"])
+    assert code == 2 and not err
+    [error] = json.loads(out)["cli_errors"]
+    assert error["kind"] == "usage"
+    assert error["message"] == "unrecognized arguments: --rewrite-rules v1"
     code, out, err = run(["emit-sql", "missing.pietto", "--dialect", "sqlite"])
     assert code == 2 and out == b""
     # argparse wraps help to COLUMNS and may break inside a hyphenated option.
