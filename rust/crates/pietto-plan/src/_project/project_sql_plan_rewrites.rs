@@ -14,8 +14,12 @@ use pietto_project_core::_project::project_ir_properties::{
     effect_catalog_v1,
 };
 
-use crate::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef, ProjectSQLPlanRefKind};
-use crate::_project::project_sql_plan_expressions::ProjectSQLExpression;
+use crate::_project::project_sql_plan::{
+    ProjectSQLExpressionBlockUse, ProjectSQLPlan, ProjectSQLPlanRef, ProjectSQLPlanRefKind,
+};
+use crate::_project::project_sql_plan_expressions::{
+    ProjectSQLExpression, ProjectSQLExpressionRole,
+};
 
 /// A rule-set version that `--rewrite-rules` names. v1 is fixed: a new rule comes as `v2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,6 +94,15 @@ pub struct ProjectSQLRewrite {
     pub records: Vec<Arc<ProjectSQLRewriteRecord>>,
 }
 
+impl ProjectSQLRewrite {
+    /// `site` is the site of a record of `rule`: its renderer writes the rule's form there.
+    pub fn rewrites(&self, rule: ProjectSQLRewriteRule, site: &Arc<ProjectSQLPlanRef>) -> bool {
+        (self.records.iter()).any(|record| {
+            record.rule == rule && record.site().is_some_and(|s| Arc::ptr_eq(s, site))
+        })
+    }
+}
+
 /// Why the check refused a certificate; its caller reports an internal error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectSQLRewriteRefusal {
@@ -122,9 +135,12 @@ pub struct ProjectSQLRewriteRegistration {
     pub check: ProjectSQLRewriteCheck,
 }
 
-/// v1's rules in their published order (`docs/language.md`); R1 and R3 register with their
-/// slices.
-const V1: &[ProjectSQLRewriteRegistration] = &[];
+/// v1's rules in their published order (`docs/language.md`); R3 registers with its slice.
+const V1: &[ProjectSQLRewriteRegistration] = &[ProjectSQLRewriteRegistration {
+    rule: ProjectSQLRewriteRule::R1,
+    certify: certify_not_in,
+    check: check_not_in,
+}];
 
 /// The rewriter: each registered rule's certificates in turn, each in plan order. A site is
 /// rewritten at most once: a later certificate for a site already taken is dropped.
@@ -258,4 +274,190 @@ pub fn cited_expression<'p>(
     }
     cited(plan, r)?;
     Ok(&plan.expressions[usize::try_from(r.position).expect("a cited position")])
+}
+
+/// R1's matcher: in plan order, each `x not in r` that is a top-level conjunct of a WHERE
+/// filter (the predicate itself or under `and` nodes only), whose `x` is in catalog v1 (a field
+/// read or a literal written inline, never a placeholder) and whose `r` reads the same rows each
+/// time (`same_rows_each_read`). Its certificate: the membership (the site), the filter and the
+/// `and` nodes from the predicate down; the evidence `x`'s catalog operation and the block use.
+fn certify_not_in(ast: &Ast, plan: &ProjectSQLPlan) -> Vec<ProjectSQLRewriteRecord> {
+    fn conjuncts(
+        ast: &Ast,
+        plan: &ProjectSQLPlan,
+        node: &Arc<ProjectSQLPlanRef>,
+        path: &mut Vec<Arc<ProjectSQLPlanRef>>,
+        found: &mut Vec<Vec<Arc<ProjectSQLPlanRef>>>,
+    ) {
+        match cited_expression(plan, node) {
+            Ok(ProjectSQLExpression::ProjectSQLBinary(binary))
+                if ast.get(binary.expression).operator == "and" =>
+            {
+                path.push(node.clone());
+                conjuncts(ast, plan, &binary.left, path, found);
+                conjuncts(ast, plan, &binary.right, path, found);
+                path.pop();
+            }
+            Ok(ProjectSQLExpression::ProjectSQLRelationMembership(_)) => {
+                found.push(
+                    std::iter::once(node.clone())
+                        .chain(path.iter().cloned())
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut records = Vec::new();
+    for filter in &plan.filters {
+        let mut found = Vec::new();
+        conjuncts(ast, plan, &filter.predicate, &mut Vec::new(), &mut found);
+        for mut chain in found {
+            let site = chain.remove(0);
+            let Ok(ProjectSQLExpression::ProjectSQLRelationMembership(membership)) =
+                cited_expression(plan, &site)
+            else {
+                continue;
+            };
+            let operation = cited_expression(plan, &membership.value)
+                .ok()
+                .and_then(effect_operation)
+                .filter(|operation| proven_effect(*operation));
+            let (Some(operation), Some(read)) = (operation, cited_use(plan, &membership.r#use))
+            else {
+                continue;
+            };
+            if ast.get(membership.expression).negated
+                && membership.site.role() == ProjectSQLExpressionRole::Where
+                && same_rows_each_read(plan, read)
+            {
+                let occurrences = [site, filter.r#ref.clone()]
+                    .into_iter()
+                    .chain(chain)
+                    .collect();
+                records.push(ProjectSQLRewriteRecord {
+                    rule: ProjectSQLRewriteRule::R1,
+                    rule_set: ProjectSQLRewriteRuleSet::V1,
+                    occurrences,
+                    evidence: vec![
+                        ProjectSQLRewriteEvidence::Effect(membership.value.clone(), operation),
+                        ProjectSQLRewriteEvidence::Plan(membership.r#use.clone()),
+                    ],
+                });
+            }
+        }
+    }
+    records
+}
+
+/// R1's premise check of one certificate, re-read at its refs: the site is a negated membership
+/// at a WHERE site; the cited filter's predicate reaches it through exactly the cited `and`
+/// nodes; the evidence is the membership's own value and block use, in that order; and the
+/// block use's producer reads the same rows each time.
+fn check_not_in(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    record: &ProjectSQLRewriteRecord,
+) -> Result<(), ProjectSQLRewriteRefusal> {
+    use ProjectSQLRewriteRefusal::Premise;
+    let [site, filter, ands @ ..] = record.occurrences.as_slice() else {
+        return Err(Premise);
+    };
+    let ProjectSQLExpression::ProjectSQLRelationMembership(membership) =
+        cited_expression(plan, site)?
+    else {
+        return Err(Premise);
+    };
+    if !ast.get(membership.expression).negated
+        || membership.site.role() != ProjectSQLExpressionRole::Where
+        || filter.kind != ProjectSQLPlanRefKind::Filter
+    {
+        return Err(Premise);
+    }
+    let filter = (usize::try_from(filter.position).ok())
+        .and_then(|position| plan.filters.get(position))
+        .ok_or(Premise)?;
+    let mut at = &filter.predicate;
+    for (index, node) in ands.iter().enumerate() {
+        let next = ands.get(index + 1).unwrap_or(site);
+        match cited_expression(plan, node)? {
+            ProjectSQLExpression::ProjectSQLBinary(binary)
+                if Arc::ptr_eq(at, node)
+                    && ast.get(binary.expression).operator == "and"
+                    && (Arc::ptr_eq(&binary.left, next) || Arc::ptr_eq(&binary.right, next)) =>
+            {
+                at = next;
+            }
+            _ => return Err(Premise),
+        }
+    }
+    let [
+        ProjectSQLRewriteEvidence::Effect(value, _),
+        ProjectSQLRewriteEvidence::Plan(read),
+    ] = record.evidence.as_slice()
+    else {
+        return Err(Premise);
+    };
+    match cited_use(plan, read) {
+        Some(read)
+            if Arc::ptr_eq(at, site)
+                && Arc::ptr_eq(value, &membership.value)
+                && Arc::ptr_eq(&read.r#ref, &membership.r#use)
+                && same_rows_each_read(plan, read) =>
+        {
+            Ok(())
+        }
+        _ => Err(Premise),
+    }
+}
+
+/// The expression block use that `r` cites, read at its position.
+fn cited_use<'p>(
+    plan: &'p ProjectSQLPlan,
+    r: &Arc<ProjectSQLPlanRef>,
+) -> Option<&'p Arc<ProjectSQLExpressionBlockUse>> {
+    let item = plan
+        .expression_block_uses
+        .get(usize::try_from(r.position).ok()?)?;
+    (r.kind == ProjectSQLPlanRefKind::ExpressionBlockUse && Arc::ptr_eq(&item.r#ref, r))
+        .then_some(item)
+}
+
+/// Every read of `read`'s producer in one statement returns the same rows (R1's premise): the
+/// producer has no capture lines (it is no correlated block), and neither it nor any relation it
+/// reads, through FROM, JOIN or set inputs and through `exists`, `scalar` and `in` reads, has a
+/// LIMIT (which may cut ties differently), a window, a GROUP BY or aggregate, a DISTINCT or a set
+/// operation (each of which may keep any one of several equal values). A walk of the plan's own
+/// edges, no search for a proof.
+fn same_rows_each_read(plan: &ProjectSQLPlan, read: &ProjectSQLExpressionBlockUse) -> bool {
+    use crate::_project::project_sql_plan_expressions::ProjectSQLStageKind as Stage;
+    use crate::_project::project_sql_plan_results::ProjectSQLResultKind as Kind;
+    if (plan.captures.iter()).any(|capture| Arc::ptr_eq(&capture.inner, &read.producer)) {
+        return false;
+    }
+    let mut reached: Vec<&Arc<ProjectSQLPlanRef>> = vec![&read.producer];
+    let mut next = 0;
+    while let Some(definition) = reached.get(next).copied() {
+        next += 1;
+        let inputs = (plan.input_uses.iter().map(|u| (&u.consumer, &u.producer)))
+            .chain((plan.expression_block_uses.iter()).map(|u| (&u.consumer, &u.producer)));
+        for (consumer, producer) in inputs {
+            if Arc::ptr_eq(consumer, definition)
+                && !reached.iter().any(|d| Arc::ptr_eq(d, producer))
+            {
+                reached.push(producer);
+            }
+        }
+    }
+    let reads =
+        |definition: &Arc<ProjectSQLPlanRef>| reached.iter().any(|d| Arc::ptr_eq(d, definition));
+    !(plan.blocks.iter()).any(|block| {
+        reads(&block.definition)
+            && matches!(
+                block.kind,
+                Stage::Aggregate | Stage::Satisfying | Stage::Window | Stage::Qualify
+            )
+    }) && !(plan.result_boundaries.iter()).any(|boundary| {
+        reads(&boundary.definition) && matches!(boundary.kind, Kind::Distinct | Kind::Limit)
+    }) && !(plan.set_bodies.iter()).any(|body| reads(&body.definition))
 }

@@ -282,19 +282,20 @@ pub fn realize_project_sql(
     })
 }
 
-/// `--rewrite-rules` on a PostgreSQL statement (Phase88 88A, D21): the default emission first,
-/// whose document is the outcome unless it is VERIFIED; only then the rewriter, the independent
-/// check of its certificates and the rewritten statement's emission, whose verifiers read the
-/// records. A refused certificate is an internal error with nothing emitted, never a fallback.
+/// `--rewrite-rules` on a PostgreSQL statement (Phase88 88A, D21): `default` is the default
+/// emission's outcome (`realize_project_sql` of `request`, realized first), whose document is the
+/// outcome unless it is VERIFIED; only then the rewriter, the independent check of its
+/// certificates and the rewritten statement's emission, whose verifiers read the records. A
+/// refused certificate is an internal error with nothing emitted, never a fallback.
 pub fn realize_project_sql_rewritten(
     ast: &Arc<Ast>,
     request: &Arc<PreparedEmission>,
+    default: Arc<EmissionOutcome>,
     rule_set: pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRuleSet,
 ) -> Arc<EmissionOutcome> {
     use pietto_plan::_project::project_sql_plan_rewrites::{
         check_project_sql_rewrite, rewrite_project_sql_plan,
     };
-    let default = realize_project_sql(ast, request);
     if default.status != "VERIFIED" {
         return default;
     }
@@ -312,7 +313,8 @@ pub fn realize_project_sql_rewritten(
         rewrite: Some(rewrite),
         ..(**request).clone()
     });
-    rewritten_or_default(default, &_realize_prepared_sql(ast, &rewritten))
+    // The default's own path, so a statement that verifies only as main is rewritten as main.
+    rewritten_or_default(default, &realize_project_sql(ast, &rewritten))
 }
 
 /// A rewritten statement's outcome: VERIFIED, or the default document when the rewritten

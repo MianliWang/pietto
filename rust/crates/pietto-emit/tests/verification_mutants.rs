@@ -213,18 +213,18 @@ fn row_verifiers_refuse_the_oracle_mutants() {
 
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with
 /// `"role": "rewritten_site"` (kept by hand): the owner's statement emitted again from its
-/// request carrying each forged rewrite of `cases`; only a rewrite without records verifies
-/// while no rule's rewritten form is admitted, and every other is refused by the role.
+/// request carrying each rewrite of `cases`: no records, and R1's own certificates (its form at
+/// both sites) verify; every forged record is refused by the role.
 #[test]
 #[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
-fn rewritten_site_role_refuses_every_unadmitted_record() {
+fn rewritten_site_role_admits_r1_and_refuses_every_forged_record() {
     use pietto_emit::_project::project_sql_emission::_realize_prepared_sql;
     use pietto_emit::_project::project_sql_emission_contract::PreparedEmission;
     use pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef;
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
     use pietto_plan::_project::project_sql_plan_rewrites::{
         ProjectSQLRewrite, ProjectSQLRewriteEvidence as Evidence, ProjectSQLRewriteRecord,
-        ProjectSQLRewriteRule as Rule, ProjectSQLRewriteRuleSet,
+        ProjectSQLRewriteRule as Rule, ProjectSQLRewriteRuleSet, rewrite_project_sql_plan,
     };
     use pietto_project_core::_project::project_ir_properties::ProjectIREffectCatalogOperation;
     let path =
@@ -296,6 +296,10 @@ fn rewritten_site_role_refuses_every_unadmitted_record() {
         };
         let cases: Vec<Vec<ProjectSQLRewriteRecord>> = vec![
             vec![],
+            (rewrite_project_sql_plan(&context.ast, &plan, ProjectSQLRewriteRuleSet::V1).records)
+                .iter()
+                .map(|record| (**record).clone())
+                .collect(),
             vec![record_at(
                 Rule::R1,
                 vec![site.clone(), value.clone()],

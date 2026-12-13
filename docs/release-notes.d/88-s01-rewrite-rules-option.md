@@ -4,9 +4,9 @@
 `compile_sql` and `compile_all_sql` take the keyword `rewrite_rules`, `"off"`
 or `"v1"` ([rewrite rules](../language.md#rewrite-rules)). `off`, the
 default, keeps every byte of the default compile. A rule set asks for the
-compiler's rewrites on PostgreSQL 18.6 project emission only, and rule set
-`v1` lists no rule yet: a PostgreSQL emission with `v1` gives the default
-compile's JSON document, and its VERIFIED text output gains only the line
+compiler's rewrites on PostgreSQL 18.6 project emission only. A PostgreSQL
+emission with `v1` and no site of a `v1` rule gives the default compile's
+JSON document, and its VERIFIED text output gains only the line
 `rewrite_rules: v1` after its `literal_policy:` line. No JSON document gains
 a member. The option, its keyword and values and its text line are alpha.
 

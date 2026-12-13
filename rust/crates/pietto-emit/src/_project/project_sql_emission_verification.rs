@@ -1914,8 +1914,10 @@ pub fn verify_project_sql_emission(
 }
 
 /// The rewritten forms that the emission verifier admits (Phase88 88A): a rule and the plan
-/// kind of its site. R1 and R3 add theirs with their renderers; until then none is admitted.
-pub const REWRITTEN_FORMS: &[(ProjectSQLRewriteRule, ProjectSQLPlanRefKind)] = &[];
+/// kind of its site. R1 rewrites a `not in` expression (`row_bytes`' `guarded_not_in`); R3
+/// adds its own with its renderer.
+pub const REWRITTEN_FORMS: &[(ProjectSQLRewriteRule, ProjectSQLPlanRefKind)] =
+    &[(ProjectSQLRewriteRule::R1, ProjectSQLPlanRefKind::Expression)];
 
 /// The rewritten-site role's law: `rule`'s rewritten form is admitted at a site of `kind`.
 pub fn _rewritten_form_admitted(rule: ProjectSQLRewriteRule, kind: ProjectSQLPlanRefKind) -> bool {
@@ -11648,6 +11650,7 @@ mod row_bytes {
         let mut r = RowBytes {
             ast,
             family,
+            rewrite: request.and_then(|request| request.rewrite.as_deref()),
             t: match request {
                 Some(request) => Tokens::new(request, rendered),
                 None => Tokens::compiled(family, rendered),
@@ -11686,6 +11689,8 @@ mod row_bytes {
     struct RowBytes<'a> {
         ast: &'a Ast,
         family: &'a str,
+        /// Phase88 88A: a rewritten statement's checked records; each R1 site reads as its form.
+        rewrite: Option<&'a ProjectSQLRewrite>,
         t: Tokens<'a>,
     }
 
@@ -11954,6 +11959,15 @@ mod row_bytes {
         }
 
         fn block_membership(&mut self, value: &SQLBlockRead, alias: &str, start: i64) -> Check<()> {
+            use pietto_plan::_project::project_sql_emission_parameters::OriginalRef;
+            if let (Some(rewrite), "not_in", OriginalRef::Project(site)) = (
+                self.rewrite,
+                value.kind.as_str(),
+                value.original.original_ref(),
+            ) && rewrite.rewrites(ProjectSQLRewriteRule::R1, &site)
+            {
+                return self.guarded_not_in(value, alias, start);
+            }
             let reference = sub(value.original.original_ref());
             let target = &value.target;
             let (Some((name, _)), [operand]) =
@@ -12007,6 +12021,80 @@ mod row_bytes {
             self.ident("in_scope", &use_ref, &target.symbol.name)?;
             self.syn("in_close", &reference, "))")?;
             self.span("relation_membership", &reference, start);
+            Ok(())
+        }
+
+        /// Phase88 88A R1's form of a rewritten `v NOT IN r`: three reads of the producer's own
+        /// CTE or source, the first testing `<e>.<c> = v`, the second `<e>.<c> IS NULL`, the
+        /// third none, beside `v IS NOT NULL` (`docs/language.md`, Rewrite rules).
+        fn guarded_not_in(&mut self, value: &SQLBlockRead, alias: &str, start: i64) -> Check<()> {
+            let reference = sub(value.original.original_ref());
+            let [operand] = value.operands.as_slice() else {
+                return Err("ValueError: membership read shape");
+            };
+            self.syn("not_in_match_open", &reference, "(NOT EXISTS (SELECT ")?;
+            self.guarded_read(value, &reference, true)?;
+            self.syn("not_in_match_equal", &reference, " = ")?;
+            self.scalar(operand, alias)?;
+            self.syn("not_in_null_open", &reference, ") AND NOT EXISTS (SELECT ")?;
+            self.guarded_read(value, &reference, true)?;
+            self.syn("not_in_null_close", &reference, " IS NULL) AND (")?;
+            self.scalar(operand, alias)?;
+            self.syn(
+                "not_in_empty_open",
+                &reference,
+                " IS NOT NULL OR NOT EXISTS (SELECT ",
+            )?;
+            self.guarded_read(value, &reference, false)?;
+            self.syn("not_in_close", &reference, ")))")?;
+            self.span("relation_membership", &reference, start);
+            Ok(())
+        }
+
+        /// One read of R1's form: `1 FROM <producer> AS <e>`, then ` WHERE <e>.<c>` when it
+        /// tests the column; a correlated (inline) producer has no such form.
+        fn guarded_read(
+            &mut self,
+            value: &SQLBlockRead,
+            reference: &RenderSubject,
+            column: bool,
+        ) -> Check<()> {
+            let target = &value.target;
+            let use_ref = sub(&target.r#use.r#ref());
+            let (name, _) =
+                rows::block_read_column(target).ok_or("ValueError: membership read shape")?;
+            self.t.take(
+                "literal",
+                "not_in_sentinel",
+                reference,
+                Some(SENTINEL),
+                false,
+            )?;
+            self.syn("not_in_from", reference, " FROM ")?;
+            let (role, subject) = match (&target.source, &target.producer) {
+                (Some(source), Producer::Source(bound)) => {
+                    let relation = sub(&source.r#ref());
+                    self.ident("in_namespace", &relation, &bound.namespace)?;
+                    self.syn("in_qualifier", &relation, ".")?;
+                    self.ident("in_relation", &relation, &bound.name)?;
+                    ("in_source_column", relation)
+                }
+                (None, Producer::Unit(unit)) if !_inline_body(unit) => {
+                    let binding = &unit.cte_columns().first().ok_or("IndexError")?.binding;
+                    let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
+                    self.ident("in_reference", &sub(&unit.block_ref()), &symbol.name)?;
+                    ("in_column", sub(binding))
+                }
+                _ => return Err("AttributeError: producer"),
+            };
+            self.syn("in_alias", &use_ref, " AS ")?;
+            self.ident("in_scope", &use_ref, &target.symbol.name)?;
+            if column {
+                self.syn("not_in_where", reference, " WHERE ")?;
+                self.ident("in_column_scope", &use_ref, &target.symbol.name)?;
+                self.syn("in_column_qualifier", &use_ref, ".")?;
+                self.ident(role, &subject, &name)?;
+            }
             Ok(())
         }
 

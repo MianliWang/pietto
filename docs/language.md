@@ -2470,9 +2470,11 @@ list: the test is true when a row of `r` equals a non-NULL `value`; otherwise it
 is NULL when `value` is NULL and `r` has rows, or when `r` holds a NULL;
 otherwise, and always for an empty `r`, it is false, so over an empty `r` `NULL
 in r` is false and `NULL not in r` is true. Duplicate rows do not change the
-result. The result is a nullable `Bool` even when neither side can be NULL; `not
-in` is never rewritten to an ANTI JOIN, a literal list or a COALESCE, and WHERE
-keeps the rows where the test is true. A `value` whose type the literal-list
+result. The result is a nullable `Bool` even when neither side can be NULL; in the
+default compile `not in` is never rewritten to an ANTI JOIN, a literal list or
+a COALESCE, and WHERE keeps the rows where the test is true. (Rule set `v1`
+writes a `not in` that its R1 proves as guarded NOT EXISTS reads instead; see
+[Rewrite rules](#rewrite-rules).) A `value` whose type the literal-list
 `in` would not accept against the column of `r` is PIE-S2105 at the test, and so
 is a read of a block whose columns are known and are not exactly one. A bare
 `None` value takes the type of that one column, like a NULL in a literal list.
@@ -2485,10 +2487,15 @@ not have exactly one output column, with PIE-B1003
 `membership_type_pair_not_admitted` when the type or physical carrier of `value`
 does not pair with its column, and with PIE-B1003
 `expression_evidence_unavailable` for a bare `None` value, which has no type
-there; a literal list whose elements are all null is PIE-S2105 at check. Project
-SQL renders the read as `(value [NOT] IN (SELECT e<n>.<column> FROM <block> AS
-e<n>))`, so an `order by` and `limit` of the read block stay inside its CTE and
-no IN subquery carries a LIMIT. On MySQL a `Float` read of a let with
+there; a literal list whose elements are all null is PIE-S2105 at check. In
+the default compile Project SQL renders the read as `(value [NOT] IN (SELECT
+e<n>.<column> FROM <block> AS e<n>))`, so an `order by` and `limit` of the read
+block stay inside its CTE and no IN subquery carries a LIMIT; under
+`--rewrite-rules v1` an R1 site reads the same block three times, as
+`(NOT EXISTS (SELECT 1 FROM <block> AS e<n> WHERE e<n>.<column> = value) AND
+NOT EXISTS (SELECT 1 FROM <block> AS e<n> WHERE e<n>.<column> IS NULL) AND
+(value IS NOT NULL OR NOT EXISTS (SELECT 1 FROM <block> AS e<n>)))`
+([Rewrite rules](#rewrite-rules)). On MySQL a `Float` read of a let with
 `capture` lines emits only as a SELECT item (see [Float values](#float-values)).
 
 In an EXPLICIT_MODULES project a typed VALUES body is also the body of a
@@ -2564,14 +2571,16 @@ to a JOIN, deduplicated by key or decorrelated. A correlated `scalar` read is
 NULL for an outer row whose let has no row, that row's value for one row, and
 the database's own runtime error for more than one (PIE-R3003, SQLSTATE 21000);
 a correlated `in` or `not in` keeps the three-valued logic above for each outer
-row, and `not in` is never an ANTI JOIN. The column and width rules of `scalar`
+row, and `not in` is never an ANTI JOIN, under `--rewrite-rules v1` too, whose
+R1 reads only a relation without `capture` lines ([Rewrite rules](#rewrite-rules)). The column and width rules of `scalar`
 and `in` are unchanged (PIE-S2102, PIE-S2105). Its body is a FROM relation with
 an optional WHERE and an ungrouped, window-free SELECT; a let joined LATERAL or
 read by `scalar`, `in` or `not in` may also end in ORDER BY and LIMIT (below).
 Project SQL emits it inside that read as nested derived tables, `EXISTS (SELECT
 1 FROM (SELECT ... FROM (SELECT ... WHERE ...) AS t<n>) AS e<n>)`, `(SELECT
 e<n>.c<k> FROM (SELECT ...) AS e<n>)` for `scalar` and `(value [NOT] IN (SELECT
-e<n>.c0 FROM (SELECT ...) AS e<n>))` for `in`, whose correlated references name
+e<n>.c0 FROM (SELECT ...) AS e<n>))` for `in`, in the default compile and under
+`--rewrite-rules v1` alike, whose correlated references name
 the reading SELECT's own relation alias and column; the left value of `in`
 renders, and takes its placeholders, before the let. A correlated block is never
 a CTE, while capture-free lets and relations stay top-level CTEs, including lets
@@ -7110,13 +7119,37 @@ caller asks for a rewrite rule set: `--rewrite-rules v1` in either
 - **Output.** No JSON document gains a member. The text output of a VERIFIED
   result gains one line, `rewrite_rules: v1`, after its `literal_policy:`
   line.
-- **Rule set `v1`.** It lists no rule yet: a PostgreSQL emission with `v1`
-  gives the default compile's bytes.
+- **Rule set `v1`.** It holds one rule, R1, below. A statement that the
+  default compile does not verify keeps its default document, and so does a
+  statement with no site that a `v1` rule proves, apart from the text line
+  above. A site whose premises Pietto does not prove keeps its authored form,
+  with no error. A rewritten statement that would pass the emission
+  contract's SQL byte or generated-structure limit keeps the default
+  compile's statement, never PIE-B1007. Each rewrite carries a certificate
+  that an independent check re-reads, and the emission verifiers check the
+  rewritten SQL; a refusal of either is an internal error and nothing is
+  emitted.
 - **Stability.** The option, its keyword and values, its text line and the
   PIE-B1003 detail are kept alpha
   ([alpha surfaces](spec/compatibility-policy-v1.md#alpha-surfaces)): a
   `0.2.x` release may change them. A rule set's forms, once released, change
   only by a correctness repair; new rules come as a new rule set, `v2`.
+
+**R1: `not in` as guarded NOT EXISTS reads.** Its law, in the form of the
+Phase64 route lock's semantic laws:
+
+| Part | R1 |
+| --- | --- |
+| LHS | `x not in r` as the default compile writes it in a WHERE: `(x NOT IN (SELECT e.c FROM B AS e))`, `B` being `r`'s CTE or its source |
+| RHS | `(NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c = x) AND NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c IS NULL) AND (x IS NOT NULL OR NOT EXISTS (SELECT 1 FROM B AS e)))`, three reads of the same `B` |
+| Observation domain | the rows the WHERE keeps, with their multiplicities and values, NULLs included, and the errors the statement may raise |
+| Premises | (1) the test is the WHERE's condition or a conjunct of it reached through `and` only, where FALSE and NULL both drop the row; (2) `x` is a field read or a literal written inline, which effect catalog v1 holds deterministic and unable to raise, never a placeholder (a bind-safe literal or a header parameter); (3) `r` has no `capture` lines, and neither `r` nor any relation it reads, directly or through other relations and through `exists`, `scalar` and `in` reads, has a LIMIT, a GROUP BY or aggregate, a window or QUALIFY, a DISTINCT or a set operation, so that each of the three reads returns the same rows |
+| Evidence | Proven by cases. For a row whose `x` is `v`, the LHS is TRUE exactly when `r` is empty, or `v` is not NULL and no `c` of `r` equals `v` and none is NULL; that is exactly when all three conjuncts of the RHS are TRUE. Where the LHS is FALSE or NULL the RHS is FALSE, and the WHERE drops the row either way, so the kept rows and their multiplicities are equal. The RHS compares the same values with the same `=` over the same rows and adds only NULL tests, so it raises no error that the LHS cannot raise. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
+| Counterexamples | Without the NULL guards, `NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c = x)` keeps a row when `r` holds a NULL, or when `x` is NULL and `r` has rows. Without premise (3), `r` ending in `order by k limit 1` over the rows `(k=1, c=5)` and `(k=1, c=NULL)`, with `x = 5`, is FALSE or NULL in every execution of the LHS, while its three reads may see the NULL row, then the 5 row, and keep the row |
+
+A `not in` in a SELECT item or under `or` or `not`, one whose `x` is a
+computed value or a placeholder, and one whose `r` fails premise (3) keep the
+default compile's form, as does every other test.
 
 ## Diagnostics, IR, SQL, and output
 

@@ -667,6 +667,9 @@ impl<'a> _Writer<'a> {
     /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`; the producer
     /// is a top-level CTE, a qualified source or a capturing let's inline chain.
     pub fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        if value.kind == "not_in" && self.guarded(value) {
+            return self.guarded_not_in(value, alias);
+        }
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
         let target = &value.target;
@@ -722,6 +725,89 @@ impl<'a> _Writer<'a> {
         self.identifier(&target.symbol.name, "in_scope", &use_ref)?;
         self.syntax("))", "in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
+        Ok(())
+    }
+
+    /// Phase88 88A: the read is the site of an R1 record of the request's checked rewrite.
+    fn guarded(&self, value: &SQLBlockRead) -> bool {
+        use pietto_plan::_project::project_sql_emission_parameters::OriginalRef;
+        use pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule;
+        let (WriterRequest::Project(request), OriginalRef::Project(site)) =
+            (self.request, value.original.original_ref())
+        else {
+            return false;
+        };
+        (request.rewrite.as_ref()).is_some_and(|r| r.rewrites(ProjectSQLRewriteRule::R1, &site))
+    }
+
+    /// Phase88 88A R1 (`docs/language.md`, Rewrite rules): a rewritten `v NOT IN r` as
+    /// `(NOT EXISTS (SELECT 1 FROM <producer> AS <e> WHERE <e>.<c> = <v>) AND NOT EXISTS (SELECT 1
+    /// FROM <producer> AS <e> WHERE <e>.<c> IS NULL) AND (<v> IS NOT NULL OR NOT EXISTS (SELECT 1
+    /// FROM <producer> AS <e>)))`, each read over the producer's own CTE or source.
+    pub fn guarded_not_in(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
+        let start = self.offset;
+        let reference = Subject::from(value.original.original_ref());
+        let [operand] = value.operands.as_slice() else {
+            return Err(Raised::value_error("unrenderable guarded membership read"));
+        };
+        self.syntax("(NOT EXISTS (SELECT ", "not_in_match_open", &reference)?;
+        self.guarded_read(value, &reference, true)?;
+        self.syntax(" = ", "not_in_match_equal", &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(") AND NOT EXISTS (SELECT ", "not_in_null_open", &reference)?;
+        self.guarded_read(value, &reference, true)?;
+        self.syntax(" IS NULL) AND (", "not_in_null_close", &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(
+            " IS NOT NULL OR NOT EXISTS (SELECT ",
+            "not_in_empty_open",
+            &reference,
+        )?;
+        self.guarded_read(value, &reference, false)?;
+        self.syntax(")))", "not_in_close", &reference)?;
+        self.enclose("relation_membership", &reference, start);
+        Ok(())
+    }
+
+    /// One read of R1's form: `1 FROM <producer> AS <e>`, then ` WHERE <e>.<c>` when it tests
+    /// the column. A correlated producer has no such form (R1 never certifies one).
+    fn guarded_read(
+        &mut self,
+        value: &SQLBlockRead,
+        reference: &Subject,
+        column: bool,
+    ) -> Raises<()> {
+        let target = &value.target;
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        let Some((name, _)) = rows::block_read_column(target) else {
+            return Err(Raised::value_error("unrenderable guarded membership read"));
+        };
+        self.emit(SENTINEL, "literal", "not_in_sentinel", reference)?;
+        self.syntax(" FROM ", "not_in_from", reference)?;
+        let (role, subject) = match (&target.source, &target.producer) {
+            (Some(source), Producer::Source(bound)) => {
+                let relation = Subject::from(&source.r#ref());
+                self.identifier(&bound.namespace, "in_namespace", &relation)?;
+                self.syntax(".", "in_qualifier", &relation)?;
+                self.identifier(&bound.name, "in_relation", &relation)?;
+                ("in_source_column", relation)
+            }
+            (None, Producer::Unit(unit)) if !inline_body(unit) => {
+                let producer = Subject::from(&unit.block_ref());
+                let symbol = unit.symbol().expect("a named producer has a symbol");
+                self.identifier(&symbol.name, "in_reference", &producer)?;
+                ("in_column", Subject::from(&unit.cte_columns()[0].binding))
+            }
+            _ => return Err(Raised::value_error("unrenderable guarded membership read")),
+        };
+        self.syntax(" AS ", "in_alias", &use_ref)?;
+        self.identifier(&target.symbol.name, "in_scope", &use_ref)?;
+        if column {
+            self.syntax(" WHERE ", "not_in_where", reference)?;
+            self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+            self.syntax(".", "in_column_qualifier", &use_ref)?;
+            self.identifier(&name, role, &subject)?;
+        }
         Ok(())
     }
 

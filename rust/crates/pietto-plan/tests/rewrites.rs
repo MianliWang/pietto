@@ -1,6 +1,6 @@
-//! Phase88 88A (J3): the rewrite records' independent check refuses every mutated certificate,
-//! re-reading only the cited refs; v1 registers no rule yet, so the rewriter certifies nothing.
-//! The plan observation records only a rewrite that the check accepts.
+//! Phase88 88A (J2, J3): v1's R1 certifies each proven `x not in r` site and nothing else; the
+//! rewrite records' independent check refuses every mutated certificate, re-reading only the
+//! cited refs; the plan observation records only a rewrite that the check accepts.
 
 use std::sync::Arc;
 
@@ -94,16 +94,109 @@ fn every_citable_ref_of_a_plan_is_read_at_its_position() {
     }
 }
 
+/// R1's site classes: (source after the head, sites certified under each literal policy).
+const R1_HEAD: &str = "shape Row:
+    id: Int
+    v: Int | None
+shape One:
+    v: Int | None
+source rows: Row = postgres.table(\"rows\")
+source others: Row = postgres.table(\"others\")
+source ones: One = postgres.table(\"ones\")
+table r:
+    from others
+    select:
+        v
+table limited:
+    from others
+    select:
+        v
+    order by:
+        v
+    limit 1
+table over_limited:
+    from limited
+    select:
+        v
+table grouped:
+    from others
+    group by:
+        v
+    select:
+        v
+        n = count()
+table grouped_v:
+    from grouped
+    select:
+        v
+table distinct_v:
+    from others
+    select distinct:
+        v
+table filtered:
+    from others
+    where id > 0 and v not in r
+    select:
+        v
+";
+
 #[test]
-fn v1_certifies_nothing_until_a_rule_registers() {
-    let roots = forge::roots("rewrites_none", SOURCE);
-    for policy in [forge::PRESERVE, BIND_SAFE] {
-        let plan = roots.plan(policy);
-        let first = rewrite_project_sql_plan(&roots.ast, &plan, ProjectSQLRewriteRuleSet::V1);
-        assert!(first.records.is_empty());
-        assert_eq!(check_project_sql_rewrite(&roots.ast, &plan, &first), Ok(()));
+fn r1_certifies_only_proven_sites() {
+    let query = |condition: &str| {
+        format!("query result:\n    from rows\n    where {condition}\n    select:\n        id\n")
+    };
+    let correlated = "query result:
+    let mine:
+        capture rows
+        from others
+        where others.id == rows.id
+        select:
+            v
+    from rows
+    where v not in mine
+    select:
+        id
+";
+    let select_item =
+        "query result:\n    from rows\n    select:\n        id\n        out = v not in r\n";
+    let cases: Vec<(&str, String, [usize; 2])> = vec![
+        ("alone", query("v not in r"), [1, 1]),
+        ("under and", query("id > 0 and v not in r"), [1, 1]),
+        ("both of two", query("v not in r and id not in r"), [2, 2]),
+        ("an inline literal", query("5 not in r"), [1, 0]),
+        ("a source", query("v not in ones"), [1, 1]),
+        ("a site in r's body too", query("v not in filtered"), [2, 2]),
+        ("under or", query("id > 0 or v not in r"), [0, 0]),
+        ("under not", query("not (v in r)"), [0, 0]),
+        ("in", query("v in r"), [0, 0]),
+        ("r with a LIMIT", query("v not in limited"), [0, 0]),
+        ("r reading a LIMIT", query("v not in over_limited"), [0, 0]),
+        ("r reading a GROUP BY", query("v not in grouped_v"), [0, 0]),
+        ("r distinct", query("v not in distinct_v"), [0, 0]),
+        ("x outside catalog v1", query("v + 1 not in r"), [0, 0]),
+        ("a correlated r", correlated.to_owned(), [0, 0]),
+        ("a SELECT item", select_item.to_owned(), [0, 0]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, query, want) in &cases {
+        let roots = forge::roots(&format!("r1_{name}"), &format!("{R1_HEAD}{query}"));
+        for (policy, want) in [forge::PRESERVE, BIND_SAFE].into_iter().zip(want) {
+            let plan = roots.plan(policy);
+            let found = rewrite_project_sql_plan(&roots.ast, &plan, ProjectSQLRewriteRuleSet::V1);
+            let checked = check_project_sql_rewrite(&roots.ast, &plan, &found);
+            if found.records.len() != *want || checked.is_err() {
+                wrong.push(format!(
+                    "{name}: {} records, check {checked:?}",
+                    found.records.len()
+                ));
+            }
+        }
     }
-    assert!(ProjectSQLRewriteRuleSet::V1.registered().is_empty());
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let rules: Vec<_> = (ProjectSQLRewriteRuleSet::V1.registered().iter())
+        .map(|registration| registration.rule)
+        .collect();
+    assert_eq!(rules, [ProjectSQLRewriteRule::R1]);
 }
 
 #[test]
@@ -123,28 +216,32 @@ fn the_check_refuses_every_mutated_certificate() {
         effect_operation(&bound.expressions[usize::try_from(placeholder.position).unwrap()]),
         None
     );
-    let good = ProjectSQLRewriteRecord {
-        rule: ProjectSQLRewriteRule::R1,
-        rule_set: ProjectSQLRewriteRuleSet::V1,
+    // R1's own certificates, `v not in r` and `5 not in r` in plan order, pass the check.
+    let certified = rewrite_project_sql_plan(ast, &plan, ProjectSQLRewriteRuleSet::V1);
+    let sites: Vec<_> = (certified.records.iter())
+        .map(|r| r.occurrences[0].clone())
+        .collect();
+    assert!(
+        sites.len() == 2 && Arc::ptr_eq(&sites[0], &site) && Arc::ptr_eq(&sites[1], &literal_site)
+    );
+    assert_eq!(check_project_sql_rewrite(ast, &plan, &certified), Ok(()));
+    let good = (*certified.records[0]).clone();
+    let literal = (*certified.records[1]).clone();
+    assert!(
+        matches!(&literal.evidence[0], Evidence::Effect(v, Op::InlineLiteral) if Arc::ptr_eq(v, &literal_value))
+    );
+    // A record of another shape passes every shared check and fails only R1's premises.
+    let other_shape = ProjectSQLRewriteRecord {
         occurrences: vec![site.clone(), value.clone()],
         evidence: vec![
             Evidence::Plan(plan.filters[0].r#ref.clone()),
             Evidence::Effect(value.clone(), Op::FieldRead),
         ],
-    };
-    // Every shared check passes; the rule is refused only because v1 does not register it.
-    assert_eq!(
-        check_project_sql_rewrite(ast, &plan, &rewrite(vec![good.clone()])),
-        Err(No::Rule)
-    );
-    let literal = ProjectSQLRewriteRecord {
-        occurrences: vec![literal_site.clone()],
-        evidence: vec![Evidence::Effect(literal_value.clone(), Op::InlineLiteral)],
         ..good.clone()
     };
     assert_eq!(
-        check_project_sql_rewrite(ast, &plan, &rewrite(vec![literal])),
-        Err(No::Rule)
+        check_project_sql_rewrite(ast, &plan, &rewrite(vec![other_shape])),
+        Err(No::Premise)
     );
     let mutate = |change: &dyn Fn(&mut ProjectSQLRewriteRecord)| {
         let mut record = good.clone();
@@ -216,6 +313,42 @@ fn the_check_refuses_every_mutated_certificate() {
             mutate(&|c| c.rule = ProjectSQLRewriteRule::R3),
             No::Rule,
         ),
+        (
+            "the `and` nodes dropped",
+            mutate(&|c| c.occurrences.truncate(2)),
+            No::Premise,
+        ),
+        (
+            "an `and` node doubled",
+            mutate(&|c| c.occurrences.push(c.occurrences[2].clone())),
+            No::Premise,
+        ),
+        (
+            "the filter dropped",
+            mutate(&|c| _ = c.occurrences.remove(1)),
+            No::Premise,
+        ),
+        (
+            "another membership as the site",
+            mutate(&|c| c.occurrences[0] = found[1].0.clone()),
+            No::Premise,
+        ),
+        (
+            "another site's value",
+            mutate(&|c| c.evidence[0] = Evidence::Effect(literal_value.clone(), Op::InlineLiteral)),
+            No::Premise,
+        ),
+        (
+            "another site's block use",
+            mutate(&|c| c.evidence[1] = literal.evidence[1].clone()),
+            No::Premise,
+        ),
+        (
+            "the evidence swapped",
+            mutate(&|c| c.evidence.swap(0, 1)),
+            No::Premise,
+        ),
+        ("no evidence", mutate(&|c| c.evidence.clear()), No::Premise),
     ];
     let mut wrong = Vec::new();
     for (name, found, want) in &cases {
@@ -243,8 +376,8 @@ fn the_observation_records_only_a_checked_rewrite() {
     };
     let default = build_project_sql_plan_portable(ast, &verification, None, None, None)
         .expect("the default observation");
-    // v1's empty rewrite: the default records under the new root, then the rewrite record.
-    let empty = rewrite_project_sql_plan(ast, plan, ProjectSQLRewriteRuleSet::V1);
+    // An empty rewrite: the default records under the new root, then the rewrite record.
+    let empty = Arc::new(rewrite(vec![]));
     let rewritten = build_project_sql_plan_rewrite_portable(ast, &verification, &empty)
         .expect("the rewritten observation");
     let (old, new) = (&default.document.records, &rewritten.document.records);
@@ -254,7 +387,7 @@ fn the_observation_records_only_a_checked_rewrite() {
     assert_eq!(new[4].kind.as_str(), Some("project_sql_rewrite"));
     assert!(new[1..4] == old[1..4] && new[5..] == old[4..]);
 
-    // A certificate that the check refuses (v1 registers no rule yet) is never observed.
+    // A certificate that the check refuses (not R1's shape) is never observed.
     let (site, value) = memberships(plan)[0].clone();
     let good = ProjectSQLRewriteRecord {
         rule: ProjectSQLRewriteRule::R1,

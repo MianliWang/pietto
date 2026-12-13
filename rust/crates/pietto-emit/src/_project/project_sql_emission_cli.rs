@@ -1313,20 +1313,28 @@ pub fn _emit_owner_at(
         );
     }
     // The oracle's realization raises RecursionError once a Python frame passes the limit.
-    // `--rewrite-rules v1` reaches here only on PostgreSQL (MySQL refused it above).
-    let (outcome, deepest) = crate::frames::measure(frames, || {
-        if rewrites {
-            realize_project_sql_rewritten(ast, &prepared, ProjectSQLRewriteRuleSet::V1)
-        } else {
-            realize_project_sql(ast, &prepared)
-        }
-    });
+    let (outcome, deepest) = crate::frames::measure(frames, || realize_project_sql(ast, &prepared));
     if deepest > crate::frames::RECURSION_LIMIT {
         return recursion(&pietto_plan::_project::project_sql_plan::Raised::new(
             "RecursionError",
             "maximum recursion depth exceeded",
         ));
     }
+    // `--rewrite-rules v1` reaches here only on PostgreSQL (MySQL refused it above), after the
+    // default passed the limit; a rewritten realization past it keeps the default.
+    let outcome = if rewrites {
+        let default = outcome.clone();
+        let (rewritten, deepest) = crate::frames::measure(frames, || {
+            realize_project_sql_rewritten(ast, &prepared, default, ProjectSQLRewriteRuleSet::V1)
+        });
+        if deepest > crate::frames::RECURSION_LIMIT {
+            outcome
+        } else {
+            rewritten
+        }
+    } else {
+        outcome
+    };
     if outcome.status == "VERIFIED" {
         if let Some(unnamed) = context.unnamed.first() {
             return Outcome::EmissionOutcome(_emission_failure(

@@ -1,8 +1,8 @@
 //! Phase88 88A (D21, J1, J3): with a rewrite rule set the default emission runs first and its
-//! document is the outcome unless it is VERIFIED; v1 registers no rule yet, so a VERIFIED
-//! statement keeps its default artifact; a rewritten statement past a contract limit keeps the
-//! default document; any other refusal of a rewritten statement is an internal error.
-//! `--rewrite-rules v1` drives that path on PostgreSQL.
+//! document is the outcome unless it is VERIFIED; then v1's R1 rewrites each proven site
+//! (Phase88 S4); a rewritten statement past a contract limit keeps the default document; any
+//! other refusal of a rewritten statement is an internal error. `--rewrite-rules v1` drives that
+//! path on PostgreSQL.
 #![allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
 
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ use pietto_emit::_project::project_sql_emission::{
     EmissionOutcome, realize_project_sql, realize_project_sql_rewritten, rewritten_or_default,
 };
 use pietto_emit::_project::project_sql_emission_cli::{
-    _EmissionContext, _prepare_emission_context, run_project_emit_sql, serialize_emission,
+    _EmissionContext, _emit_owner_at, _prepare_emission_context, run_project_emit_sql,
+    serialize_emission,
 };
 use pietto_emit::_project::project_sql_emission_contract::{
     Blocker, BlockerSubject, Preparation, PreparedEmission, prepare_project_sql_emission,
@@ -117,6 +118,9 @@ fn document(outcome: &Arc<EmissionOutcome>) -> Vec<u8> {
     serialize_emission(&Outcome::EmissionOutcome(outcome.clone()))
 }
 
+/// R1's form of `SOURCE`'s `v not in r` (Phase88 S4); JSON escapes its quotes.
+const R1_FORM: &str = r#"(NOT EXISTS (SELECT 1 FROM "p0" AS "e0" WHERE "e0"."c0" = "s1"."v") AND NOT EXISTS (SELECT 1 FROM "p0" AS "e0" WHERE "e0"."c0" IS NULL) AND ("s1"."v" IS NOT NULL OR NOT EXISTS (SELECT 1 FROM "p0" AS "e0")))"#;
+
 fn rewriter_calls() -> usize {
     (pietto_plan::forge_counters::calls())
         .get("project_sql_plan_rewrites.rewrite_project_sql_plan")
@@ -145,8 +149,12 @@ fn the_default_emission_runs_first_and_keeps_its_document() {
                 before,
                 "the rewriter ran with the option off"
             );
-            let rewritten =
-                realize_project_sql_rewritten(&context.ast, &request, ProjectSQLRewriteRuleSet::V1);
+            let rewritten = realize_project_sql_rewritten(
+                &context.ast,
+                &request,
+                default.clone(),
+                ProjectSQLRewriteRuleSet::V1,
+            );
             // Only a statement whose default emission is VERIFIED reaches the rewriter.
             let verified = default.status == "VERIFIED";
             assert_eq!(
@@ -154,11 +162,22 @@ fn the_default_emission_runs_first_and_keeps_its_document() {
                 usize::from(verified),
                 "{name} {policy:?}"
             );
-            assert_eq!(
-                document(&rewritten),
-                document(&default),
-                "{name} {policy:?}"
-            );
+            if verified {
+                // R1 rewrites both sites (Phase88 S4); only `sql` and `ranges` differ.
+                let text = String::from_utf8(document(&rewritten)).expect("UTF-8");
+                let form = R1_FORM.replace('"', "\\\"");
+                assert!(
+                    rewritten.status == "VERIFIED" && text.contains(&form),
+                    "{text}"
+                );
+                assert_ne!(document(&rewritten), document(&default));
+            } else {
+                assert_eq!(
+                    document(&rewritten),
+                    document(&default),
+                    "{name} {policy:?}"
+                );
+            }
             let refused: Vec<_> = (rewritten.blockers.iter())
                 .map(|b| format!("{} {}", b.code, b.detail))
                 .collect();
@@ -273,8 +292,18 @@ fn the_option_runs_the_rewriter_only_after_a_verified_postgresql_default() {
             };
             let (off, v1) = (run("off", "json"), run("v1", "json"));
             assert_eq!(off.2, 0, "the rewriter ran with the option off");
-            // The same document, whatever the default's outcome (JSON has no echo).
-            assert_eq!((v1.0, &v1.1), (off.0, &off.1), "{name} {policy}");
+            let json_form = R1_FORM.replace('"', "\\\"");
+            let rewritten = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(&json_form);
+            // The default's document unless the default is VERIFIED, when R1 rewrites both
+            // sites (JSON has no echo).
+            if off.0 == 0 {
+                assert!(
+                    v1.0 == 0 && rewritten(&v1.1) && !rewritten(&off.1),
+                    "{name} {policy}"
+                );
+            } else {
+                assert_eq!((v1.0, &v1.1), (off.0, &off.1), "{name} {policy}");
+            }
             seen.push((name, policy, off.0, v1.2));
             // The text echo follows the default's outcome; only VERIFIED prints it.
             let (text_off, text_v1) = (run("off", "text"), run("v1", "text"));
@@ -284,14 +313,18 @@ fn the_option_runs_the_rewriter_only_after_a_verified_postgresql_default() {
                 off.0 == 0,
                 "{name} {policy}"
             );
-            assert_eq!(
-                (
-                    text_v1.0,
-                    echoed.replacen("rewrite_rules: v1\n", "", 1).into_bytes()
-                ),
-                (text_off.0, text_off.1),
-                "{name} {policy}"
-            );
+            if off.0 == 0 {
+                assert!(echoed.contains(R1_FORM), "{name} {policy}");
+            } else {
+                assert_eq!(
+                    (
+                        text_v1.0,
+                        echoed.replacen("rewrite_rules: v1\n", "", 1).into_bytes()
+                    ),
+                    (text_off.0, text_off.1),
+                    "{name} {policy}"
+                );
+            }
         }
     }
     assert_eq!(
@@ -303,4 +336,46 @@ fn the_option_runs_the_rewriter_only_after_a_verified_postgresql_default() {
             ("cli_tight", "bind-safe", 1, 0),
         ]
     );
+}
+
+#[test]
+fn the_recursion_limit_reads_the_default_alone_before_the_rewriter() {
+    // p88-v3 V3-1: the default realization is measured alone; past the limit its recursion
+    // document is the outcome and the rewriter never runs; within it, R1 rewrites.
+    use pietto_emit::frames::{RECURSION_LIMIT, measure};
+    let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
+    let context = context("recursion", &contract(""));
+    let request = prepared(&context, policy);
+    let (default, deepest) = measure(0, || realize_project_sql(&context.ast, &request));
+    let (_, rewritten) = measure(0, || {
+        realize_project_sql_rewritten(
+            &context.ast,
+            &request,
+            default,
+            ProjectSQLRewriteRuleSet::V1,
+        )
+    });
+    // R1's form enters no frame of its own, so the rewritten realization is as deep.
+    assert_eq!(rewritten, deepest);
+    let owner = (context.owners.iter())
+        .find(|owner| owner.identity.declared_name == "result")
+        .expect("result");
+    let run = |frames: i64, rules: &str| {
+        let before = rewriter_calls();
+        let outcome = _emit_owner_at(frames, &context, owner, "postgres", policy, rules, false);
+        let text = String::from_utf8(serialize_emission(&outcome)).expect("UTF-8");
+        (text, rewriter_calls() - before)
+    };
+    let over = RECURSION_LIMIT - deepest + 1;
+    let (off, v1) = (run(over, "off"), run(over, "v1"));
+    assert!(off.0.contains("PIE-S2006"), "{}", off.0);
+    assert_eq!((v1, off.1), ((off.0.clone(), 0), 0));
+    let (off, v1) = (run(over - 1, "off"), run(over - 1, "v1"));
+    let form = R1_FORM.replace('"', "\\\"");
+    assert!(
+        off.0.contains("\"VERIFIED\"") && !off.0.contains(&form),
+        "{}",
+        off.0
+    );
+    assert!(v1.0.contains(&form) && v1.1 == 1, "{}", v1.0);
 }

@@ -306,9 +306,11 @@ fn test_rewriter_and_check_neither_search_nor_compute_provenance() {
     let built = count();
     let upstream = calls();
     let rewrite = rewrite_project_sql_plan(&ast, &plan, ProjectSQLRewriteRuleSet::V1);
-    assert!(rewrite.records.is_empty(), "v1 registers no rule yet");
-    // A certificate that passes every shared check (so the check reads the catalog) and names a
-    // rule v1 does not register.
+    // R1 certifies the WHERE's `not in`, and the check passes over its certificates.
+    assert_eq!(rewrite.records.len(), 1, "R1's site");
+    assert_eq!(check_project_sql_rewrite(&ast, &plan, &rewrite), Ok(()));
+    // A certificate that passes every shared check (so the check reads the catalog) and fails
+    // R1's premises (another shape).
     let membership = (plan.expressions.iter())
         .find_map(|e| match e {
             E::ProjectSQLRelationMembership(m) => Some((e.r#ref().clone(), m.value.clone())),
@@ -329,7 +331,7 @@ fn test_rewriter_and_check_neither_search_nor_compute_provenance() {
     };
     assert_eq!(
         check_project_sql_rewrite(&ast, &plan, &forged),
-        Err(ProjectSQLRewriteRefusal::Rule)
+        Err(ProjectSQLRewriteRefusal::Premise)
     );
     assert!(
         new_calls(&upstream, &[CATALOG]).len() == 1,
