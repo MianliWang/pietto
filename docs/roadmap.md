@@ -73,7 +73,7 @@ map.
 | 86 | RDKit/geospatial/sparse/DLPack/device-framework adapters; PL.161 (4) opens sparse COO (`to_scipy_coo`) and a DLPack ruling, the others deferral rows; see the [Phase86 route](phases/phase-86/route.md) |
 | 87 | Run-time verification of declared keys (PL.161 (5)), whose ownership table sends the statistics snapshot to Phase88's 88B, catalog constraints, declared facts as rewrite premises, foreign-key and inclusion dependencies and the chase to Phase88's Gate 1 or the tentative Phase93, and dbt data tests to the export line, and keeps new key spellings and data quality beyond keys as deferral rows |
 | 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set; automatic flatten |
-| 89 | SQL-expressible physical strategies for the Phase88 optimizer: Yannakakis semi-join reduction and exact predicate transfer; WCOJ and Free Join need an execution engine and stay out |
+| 89 | SQL-expressible physical strategies for the Phase88 optimizer: Yannakakis semi-join reduction and exact predicate transfer; WCOJ and Free Join need an execution engine and stay out; see the [Phase89 route](phases/phase-89/route.md) |
 | 90 | The Rust rewrite in sub-phases 90A–90H: a Rust core behind a PyO3 shell, byte parity with `0.2.3`, native wheel matrix; releases `0.2.4` (PL.152) |
 
 On 2026-11-26 the owner changed `AGENTS.md`: Pietto has a compile-time
