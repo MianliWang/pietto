@@ -393,6 +393,7 @@ def test_a_dependency_two_packages_declare_is_one_package_that_every_reader_read
             dialect="postgres",
             emission_contract=packages.CONTRACT,
         )
+        assert query.emission is not None, name
         assert json.loads(query.emission)["sql"] == json.loads(out)["sql"], name
     assert formatted == (0, "", "")
     code, out, err = explained

@@ -839,6 +839,61 @@ serves the bytes.
 and the manifest's `source` key are kept alpha: a later `0.2.x` release may
 change or remove them, and its release notes say so.
 
+### From a package directory to a checked project
+
+Suppose `shop` declares `deps/model`, and the model declares `deps/geo`
+inside its directory. Start with a trusted, complete copy in `original`.
+Use the [package_pack.py script](#laying-out-a-package-root-project)
+above to pack the child first, then the parent. Check each digest against
+the pin in the declaring manifest before sharing either stream.
+
+```bash
+mkdir streams
+for path in deps/model/deps/geo deps/model
+do
+    python package_pack.py "original/$path" > package.stream
+    pin=$(sha256sum package.stream | cut -d ' ' -f 1)
+    echo "$path $pin"
+    mv package.stream "streams/$pin"
+done
+```
+
+In a fresh copy of the project without `deps`, keep the root manifest,
+its modules, `pietto.toml` and the PostgreSQL emission contract
+`contract.json`. Fetch the two dependencies, check the project and emit
+its queries.
+
+```bash
+pietto fetch --project shop --from streams
+pietto check --project shop --format json
+pietto emit-sql --project shop --all --dialect postgres --emission-contract contract.json --format json
+```
+
+For the same result over HTTPS, serve the files under `/streams/`. With
+a loopback server whose certificate covers `127.0.0.1` and chains to
+`ca.crt`, use a second fresh copy and replace the fetch command with
+
+```bash
+pietto fetch --project shop --from https://127.0.0.1:8443/streams --ca-file ca.crt
+```
+
+To use manifest locations instead, give both dependency entries
+`source = "https://pkgs.example/streams"` before packing, substituting
+your server's DNS name on port 443. Update pins from child to root after
+editing the manifests. With the streams at that base, run these commands
+on a fresh copy.
+
+```bash
+pietto fetch --project shop --sources --ca-file ca.crt
+pietto check --project shop --format json
+pietto emit-sql --project shop --all --dialect postgres --emission-contract contract.json --format json
+```
+
+Changing a byte in the geo stream under its old filename makes fetch
+stop with `fetch_content` because the stream fails the pin in the model.
+Even a valid server certificate cannot authorize that change. Test with
+a fresh copy because fetch verifies already present packages locally.
+
 ## Trusted source identity
 
 The project root, configuration file, and selected sources are opened through

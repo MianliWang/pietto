@@ -1,4 +1,4 @@
-"""`pietto fetch` through the CLI (Phase84; addendum J2 to J4): a project
+"""`pietto fetch` through the CLI (Phase84; addendum J2 to J5): a project
 whose dependency directories are missing gets them from local streams or over
 https from a loopback server with the test CA, then checks and emits byte for
 byte as the project vendored by hand; each refusal prints its exact text and
@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import ssl
+import subprocess
 import sys
 import threading
 import tomllib
@@ -410,20 +411,59 @@ def test_https_fetch_places_the_missing_packages_as_vendored_by_hand(
     root, streams, pins = _project(tmp_path)
     vendored = _listing(root)
     compiled = (packages.check(root), packages.emit(root, DIALECT, "--all"))
-    shutil.rmtree(root / "deps")
+    assert [result[0] for result in compiled] == [0, 0]
+
+    # Run the published packer against a tree whose pins were made independently.
+    guide = Path(__file__).resolve().parents[1] / "docs/project-package.md"
+    block = re.search(
+        r"^```python\n(# package_pack\.py\b.+?)\n```$",
+        guide.read_text("utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert block is not None
+    script = tmp_path / "package_pack.py"
+    script.write_text(block[1], "utf-8")
+    for package, pin in pins.items():
+        data = subprocess.check_output(
+            [sys.executable, "-I", str(script), str(root / package)], cwd=tmp_path
+        )
+        assert hashlib.sha256(data).hexdigest() == pin
+        (streams / pin).write_bytes(data)
+
     answers = {
         f"/streams/{pin}": (200, (streams / pin).read_bytes()) for pin in pins.values()
     }
     with _https(tmp_path, answers) as base:
         location = f"{base}/streams"
+        for origin, options in (
+            (str(streams), ()),
+            (location, ("--ca-file", str(TLS / "ca.crt"))),
+        ):
+            shutil.rmtree(root / "deps")
+            assert _fetch(root, origin, *options) == (
+                0,
+                f"placed example/geo@1.0.0 at {GEO} from {origin}\n"
+                f"placed example/model@1.0.0 at deps/model from {origin}\n",
+                "",
+            )
+            assert _listing(root) == vendored
+            assert (
+                packages.check(root),
+                packages.emit(root, DIALECT, "--all"),
+            ) == compiled
+
+        # A trusted HTTPS server still cannot change a child pinned by its parent.
+        shutil.rmtree(root / "deps")
+        absent = _listing(root)
+        _tamper(streams, pins[GEO])
+        answers[f"/streams/{pins[GEO]}"] = (200, (streams / pins[GEO]).read_bytes())
         assert _fetch(root, location, "--ca-file", TLS / "ca.crt") == (
-            0,
-            f"placed example/geo@1.0.0 at {GEO} from {location}\n"
-            f"placed example/model@1.0.0 at deps/model from {location}\n",
+            2,
             "",
+            f"pietto fetch: error: fetch_content: The stream of example/geo@1.0.0 at "
+            f"{location} does not match its pin.\n",
         )
-    assert _listing(root) == vendored
-    assert (packages.check(root), packages.emit(root, DIALECT, "--all")) == compiled
+        assert _listing(root) == absent
 
 
 @LINUX
