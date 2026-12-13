@@ -6136,7 +6136,8 @@ repeats a value already in that set. Every other aggregate must pass the
 following conservative rule; a failure is PIE-S2381 at the aggregate call in
 every check mode.
 
-Start with the inputs the argument reads, following `let` values, and each
+Start with the inputs the argument reads, following `let` values, but not
+those that only an internal `order by` key reads, as in a project, and each
 source input whose declared unique key (`name = unique(...)` in its shape) is
 entirely in GROUP BY with every key field never None in the source shape.
 Field-renaming `let` keys count; computed keys do not. Close that set using

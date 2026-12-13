@@ -400,6 +400,30 @@ query unique_keys_of_two:
     cross join k
     select:
         n = count(orders.id)
+query ordered_joined_value:
+    from customers
+    let r = regions
+    inner join r on customer_region(customers, r)
+    group by customers.region_id
+    select:
+        rid = customers.region_id
+        labels = string_agg(r.label, ", ", order by customers.id)
+query ordered_from_value:
+    from customers
+    let o = orders
+    inner join o on order_customer(o, customers)
+    group by customers.region_id
+    select:
+        rid = customers.region_id
+        names = string_agg(customers.name, ", ", order by o.id)
+query ordered_closing_value:
+    from customers
+    let r = regions
+    inner join r on customer_region(customers, r)
+    group by customers.region_id
+    select:
+        rid = customers.region_id
+        names = string_agg(customers.name, ", ", order by r.id)
 """
 
 
@@ -440,6 +464,7 @@ _ADMITTED = (
     "renamed_key",
     "reverse_subset",
     "semi_not_factor",
+    "ordered_closing_value",
 )
 
 
@@ -454,7 +479,8 @@ def test_an_aggregate_whose_inputs_determine_every_input_row_is_admitted(
     joined side (fa4 and a chain). Strict group keys (fa3, fa7, fa8 and a
     renamed key), `count()` (fa1, fa5), `let` arguments, and the hidden SEMI
     or ANTI JOIN of a JOIN-prefix `[not] any` (fa12, semi_not_factor), which
-    repeats no row, need no proof."""
+    repeats no row, need no proof. A `string_agg` value that reads customers
+    passes whatever its internal `order by` key reads."""
 
     assert fanout.fanout(query) == ()
 
@@ -539,6 +565,19 @@ _REFUSED = (
         "count(orders.id)",
         _repeated("JOIN r and JOIN k", _match("r", "k")),
     ),
+    # An internal `order by` key is no argument: customers or o, which the
+    # key reads, would determine every input, but the value repeats per
+    # customer (each label) or per order (each name).
+    (
+        "ordered_joined_value",
+        "string_agg(r.label",
+        _repeated("JOIN r", _match("customers")),
+    ),
+    (
+        "ordered_from_value",
+        "string_agg(customers.name",
+        _repeated("JOIN o", _match("o")),
+    ),
 )
 
 
@@ -572,20 +611,35 @@ def test_count_and_set_insensitive_aggregates_are_exempt(fanout: JoinScript) -> 
     ]
 
 
-def test_an_aggregate_that_reads_no_input_names_no_repeated_join() -> None:
-    """Its rows are repeated by every JOIN at once (single files also refuse
-    the argument with PIE-S2315)."""
+@pytest.mark.parametrize(
+    ("join", "value", "remedy"),
+    (
+        ("let r = regions\n    cross join r", "sum(1)", _match("orders", "r")),
+        # An internal `order by` key is no argument, though orders, which the
+        # key reads, would determine c.
+        (
+            "let c = customers\n    inner join c on order_customer(orders, c)",
+            'string_agg("x", ",", order by orders.id)',
+            _match("orders"),
+        ),
+    ),
+)
+def test_an_aggregate_that_reads_no_input_names_no_repeated_join(
+    join: str, value: str, remedy: str
+) -> None:
+    """Its rows are repeated by every JOIN at once. A single file also refuses
+    the argument of `sum(1)` with PIE-S2315, a project both arguments."""
 
     source = (
         _FANOUT_SOURCE.split("query named_customers:")[0]
-        + "query no_field:\n    from orders\n    let r = regions\n    cross join r\n"
-        "    select:\n        n = sum(1)\n"
+        + f"query no_field:\n    from orders\n    {join}\n"
+        f"    select:\n        n = {value}\n"
     )
     facts = join_script(source)
     lines = source.split("\n")
-    line = lines.index("        n = sum(1)") + 1
+    line = lines.index(f"        n = {value}") + 1
     assert located(facts.fanout("no_field")) == [
-        ("PIE-S2381", _repeated(remedy=_match("orders", "r")), line, 13)
+        ("PIE-S2381", _repeated(remedy=remedy), line, 13)
     ]
 
 
@@ -614,6 +668,8 @@ _SAME_REMEDY = (
     ("composite_key_text", "JOIN s", _match("s")),
     ("two_keys", "JOIN r", _match("orders")),
     ("unique_keys_of_two", "JOIN r and JOIN k", _match("r", "k")),
+    ("ordered_joined_value", "JOIN r", _match("customers")),
+    ("ordered_from_value", "JOIN o", _match("o")),
 )
 # The project proves RIGHT JOINs and JOINs to a query that the bounded
 # single-file rule deliberately leaves unproven; it carries the key of
