@@ -1099,6 +1099,34 @@ fn input_error(kind: &str, message: &str) -> Arc<InputError> {
     })
 }
 
+/// Validate the shared PostgreSQL/MySQL header without interrupting collection
+/// of the remaining contract errors. Target support is a separate decision.
+pub(super) fn contract_header<'d>(
+    doc: &'d [(Key, Value)],
+    errors: &mut Vec<Arc<InputError>>,
+) -> Option<&'d [(Key, Value)]> {
+    if !is_str(member(doc, "format"), "pietto.emission-contract.v1") {
+        _invalid(errors, "format");
+    }
+    let target = _object(
+        member(doc, "target"),
+        &["family", "release"],
+        Some("target"),
+        errors,
+    );
+    if let Some(target) = target {
+        let family = str_of(member(target, "family"));
+        if !family.is_some_and(|f| RELEASES.iter().any(|(k, _)| *k == f)) {
+            _invalid(errors, "target/family");
+        }
+        let release = member(target, "release");
+        if !_text(release) || str_of(release).is_some_and(|r| py_strip(r) != r) {
+            _invalid(errors, "target/release");
+        }
+    }
+    target
+}
+
 /// py: `_project/project_sql_emission_contract.py:495`. `read_sources_only` (compile_query):
 /// once the whole contract is valid and its premises agree, prepare instead its canonical
 /// bytes that keep, in contract order, only the sources the plan reads and, wherever declared,
@@ -1183,25 +1211,7 @@ pub fn prepare_project_sql_emission(
     let Some(doc) = _object(&document, &top, None, &mut errors) else {
         return failure(errors, &diagnostics);
     };
-    if !is_str(member(doc, "format"), "pietto.emission-contract.v1") {
-        _invalid(&mut errors, "format");
-    }
-    let target = _object(
-        member(doc, "target"),
-        &["family", "release"],
-        Some("target"),
-        &mut errors,
-    );
-    if let Some(target) = target {
-        let family = str_of(member(target, "family"));
-        if !family.is_some_and(|f| RELEASES.iter().any(|(k, _)| *k == f)) {
-            _invalid(&mut errors, "target/family");
-        }
-        let release = member(target, "release");
-        if !_text(release) || str_of(release).is_some_and(|r| py_strip(r) != r) {
-            _invalid(&mut errors, "target/release");
-        }
-    }
+    let target = contract_header(doc, &mut errors);
     let plan = view.as_ref().map(|v| v.plan.clone());
     let binding = bind_contract(
         ast,

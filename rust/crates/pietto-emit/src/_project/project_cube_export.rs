@@ -166,29 +166,24 @@ fn sources(
         ));
         return Vec::new();
     };
-    let target = contract::_object(
-        contract::member(doc, "target"),
-        &["family", "release"],
-        Some("target"),
-        &mut errors,
-    );
-    if !contract::is_str(
-        contract::member(doc, "format"),
-        "pietto.emission-contract.v1",
-    ) || !target.is_some_and(|target| {
-        contract::is_str(contract::member(target, "family"), "postgres")
-            && contract::is_str(contract::member(target, "release"), "18.6")
-    }) {
+    let target = contract::contract_header(doc, &mut errors);
+    if errors.is_empty()
+        && !target.is_some_and(|target| {
+            contract::is_str(contract::member(target, "family"), "postgres")
+                && contract::is_str(contract::member(target, "release"), "18.6")
+        })
+    {
         report.refuse(
             INPUT,
             &"Use an emission contract for PostgreSQL 18.6.".into(),
         );
         return Vec::new();
     }
+    let root = context.bundle.root();
     let binding = contract::bind_sources(
         &context.ast,
         &context.modules,
-        &context.bundle.root(),
+        &root,
         None,
         doc,
         "relation_rows",
@@ -229,33 +224,55 @@ fn sources(
             return Vec::new();
         }
     }
-    let mut sources = binding.sources;
-    sources.sort_by_key(|s| (s.owner.module_position, s.owner.declaration_position));
+    // Binding rejects duplicate mappings. The verified root supplies the full
+    // selection and its order, including declarations absent from the contract.
+    let mut sources: std::collections::HashMap<_, _> = binding
+        .sources
+        .into_iter()
+        .map(|source| (Arc::as_ptr(&source.owner), source))
+        .collect();
     let mut cubes = Vec::new();
-    for source in sources {
-        let owner = &source.owner;
+    for owner in &root.owners {
+        let OwnerDefinition::Definition(Definition::SourceDef(def)) = &owner.definition else {
+            continue;
+        };
         let module = module_path(&context.modules, owner);
         if _dependency_package(context.package_compilation.as_deref(), module).is_some()
             || !matches(context, owner, request.module, request.kind, request.name)
         {
             continue;
         }
-        let name = owner_name(&context.ast, owner).to_owned();
-        // Keep every selected source in the collision buckets. Report its structural
-        // problems at that source's position together with the other Cube checks.
-        let mut source_issues = Vec::new();
-        let mut refuse = |reason: &str| source_issues.push(reason.to_owned());
-        let OwnerDefinition::Definition(Definition::SourceDef(def)) = &owner.definition else {
-            unreachable!("a bound source is a source declaration")
+        // Keep even an unmapped source in its collision bucket. A refusal
+        // prevents the entire selection from reaching the YAML writer.
+        let mut cube = Cube {
+            source_issues: Vec::new(),
+            position: (owner.module_position, owner.declaration_position),
+            module: module.clone(),
+            kind: "source".to_owned(),
+            name: owner_name(&context.ast, owner).to_owned(),
+            sql: String::new(),
+            dimensions: Vec::new(),
+            parameters: false,
+            description: None,
+            order: Some(Vec::new()),
         };
+        let mut refuse = |reason: &str| cube.source_issues.push(reason.to_owned());
         if !matches!(context.ast.get(*def).connector, Expr::CallExpr(call)
             if contract::connector_family(&context.ast, call) == Some("postgres"))
         {
             refuse(" does not use postgres.table.");
         }
+        let Some(source) = sources.remove(&Arc::as_ptr(owner)) else {
+            refuse(" needs a relation_rows mapping in the emission contract.");
+            cubes.push(cube);
+            continue;
+        };
         // bind_sources has checked each ordinal and its matching field identity.
-        // As for a source read by a statement, require the whole shape in order.
-        if !source
+        // A shape with only constraints has no columns. Its empty mapping
+        // would otherwise match the entire (empty) ordinal range.
+        if source.shape_width == 0 {
+            refuse(" needs at least one mapped field.");
+        } else if !source
             .fields
             .iter()
             .map(|(ordinal, _, _, _)| *ordinal)
@@ -296,26 +313,17 @@ fn sources(
                 ));
             }
         }
-        cubes.push(Cube {
-            source_issues,
-            position: (owner.module_position, owner.declaration_position),
-            module: module.clone(),
-            kind: "source".to_owned(),
-            name,
-            sql: format!(
-                "{}.{}",
-                identifier(&source.namespace),
-                identifier(&source.name)
-            ),
-            dimensions: source
-                .fields
-                .into_iter()
-                .map(|(_, field, _, _)| field)
-                .collect(),
-            parameters: false,
-            description: None,
-            order: Some(Vec::new()),
-        });
+        cube.sql = format!(
+            "{}.{}",
+            identifier(&source.namespace),
+            identifier(&source.name)
+        );
+        cube.dimensions = source
+            .fields
+            .into_iter()
+            .map(|(_, field, _, _)| field)
+            .collect();
+        cubes.push(cube);
     }
     cubes
 }

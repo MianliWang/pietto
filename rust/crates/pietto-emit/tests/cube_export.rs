@@ -132,9 +132,13 @@ fn source_only_binds_the_logical_names_and_quotes_physical_columns() {
         assert!(result.stderr.as_str().expect("text").contains(kind));
     }
     let unmapped = project(&[(module, body.into())], &[]);
-    let result = export(&unmapped, None, Some("source"), None);
-    assert_eq!(result.exit_code, 2);
-    assert!(result.stdout.is_empty());
+    refused(
+        &export(&unmapped, None, Some("source"), None),
+        2,
+        &[
+            "cube_input: source keys in m.pietto needs a relation_rows mapping in the emission contract.",
+        ],
+    );
 }
 
 #[test]
@@ -286,6 +290,7 @@ fn report_inputs_before_the_statement_outcomes_in_authority_order() {
     assert!(result.stdout.is_empty());
     let text = result.stderr.as_str().expect("errors");
     assert!(text.starts_with(concat!(
+        "pietto export-cube: error: cube_input: source others in a.pietto needs a relation_rows mapping in the emission contract.\n",
         "pietto export-cube: error: cube_input: source Later in b.pietto has cube name Later, which is not a lowercase snake-case name.\n",
         "pietto export-cube: error: cube_statement: query Bad in a.pietto has cube name Bad, which is not a lowercase snake-case name.\n",
         "pietto.sql-emission.v1 BLOCKED\n",
@@ -444,4 +449,141 @@ fn all_mapped_sources_keep_their_place_and_collision_even_on_bad_field_contracts
             .expect("text")
             .contains("field_domain_premise_mismatch")
     );
+}
+
+#[test]
+fn every_selected_root_source_needs_a_mapping_even_when_no_query_reads_it() {
+    let modules = module(
+        "source unused: Row = postgres.table(\"app.unused\")\nquery q:\n    from rows\n    select id\n",
+    );
+    let root = project(&modules, &[rows("m.pietto", ITEMS)]);
+    for (kind, name) in [
+        (None, None),
+        (Some("source"), None),
+        (Some("source"), Some("unused")),
+        (None, Some("unused")),
+    ] {
+        refused(
+            &export(&root, None, kind, name),
+            2,
+            &[
+                "cube_input: source unused in m.pietto needs a relation_rows mapping in the emission contract.",
+            ],
+        );
+    }
+    for (kind, name) in [
+        (Some("source"), Some("rows")),
+        (Some("query"), None),
+        (None, Some("q")),
+    ] {
+        assert!(!success(&export(&root, None, kind, name)).contains("unused"));
+    }
+    let missing = export(&root, None, Some("source"), Some("absent"));
+    assert_eq!(missing.exit_code, 2);
+    assert!(missing.stdout.is_empty());
+    assert!(
+        missing
+            .stderr
+            .as_str()
+            .expect("text")
+            .contains("emission_selector")
+    );
+}
+
+#[test]
+fn missing_source_mappings_still_participate_in_the_whole_collision_bucket() {
+    let paths = ["a.pietto", "b.pietto", "c.pietto"];
+    let modules = paths.map(|path| (path, SHAPE.to_owned()));
+    let root = project(&modules, &[rows(paths[1], ITEMS)]);
+    refused(
+        &export(&root, None, Some("source"), None),
+        2,
+        &[
+            "cube_input: source rows in a.pietto needs a relation_rows mapping in the emission contract.",
+            "cube_input: source rows in a.pietto, source rows in b.pietto, source rows in c.pietto all become cube rows.",
+            "cube_input: source rows in c.pietto needs a relation_rows mapping in the emission contract.",
+        ],
+    );
+    assert!(success(&export(&root, Some(paths[1]), None, None)).contains("module: 'b.pietto'"));
+}
+
+#[test]
+fn a_constraint_only_shape_cannot_export_an_empty_column_mapping() {
+    let module = "m.pietto";
+    let body = "shape R:\n    c = check(True)\nsource t: R = postgres.table(\"public.t\")\n";
+    let input = source(module, "t", ("public", "t"), &[]);
+    let root = project(&[(module, body.into())], &[input]);
+    for kind in [None, Some("source")] {
+        refused(
+            &export(&root, None, kind, None),
+            2,
+            &["cube_input: source t in m.pietto needs at least one mapped field."],
+        );
+    }
+}
+
+#[test]
+fn source_contract_headers_keep_schema_errors_and_distinguish_unsupported_targets() {
+    let modules = module("query q:\n    from rows\n    select id\n");
+    let root = project(&modules, &[rows("m.pietto", ITEMS)]);
+    let path = root.join("contract.json");
+    let original = std::fs::read_to_string(&path).expect("contract");
+    for (contract, paths) in [
+        (
+            original.replace("pietto.emission-contract.v1", "not-a-contract"),
+            vec!["format"],
+        ),
+        (
+            original.replace(r#","release":"18.6""#, ""),
+            vec!["target/release"],
+        ),
+        (
+            original
+                .replace("pietto.emission-contract.v1", "not-a-contract")
+                .replace(r#""postgres""#, r#""other""#)
+                .replace("18.6", " 18.6")
+                .replace("relation_rows", "other"),
+            vec![
+                "format",
+                "target/family",
+                "target/release",
+                "sources/0/scan",
+            ],
+        ),
+    ] {
+        std::fs::write(&path, contract).expect("mutated header");
+        let source = export(&root, None, Some("source"), None);
+        let query = export(&root, None, Some("query"), None);
+        assert_eq!(source.exit_code, 2);
+        assert!(source.stdout.is_empty());
+        assert_eq!(source.stderr, query.stderr);
+        let errors: Vec<_> = source
+            .stderr
+            .as_str()
+            .expect("errors")
+            .lines()
+            .skip(1)
+            .collect();
+        assert_eq!(errors.len(), paths.len());
+        for (line, path) in errors.iter().zip(paths) {
+            assert!(
+                line.starts_with("error emission_contract_schema: "),
+                "{line}"
+            );
+            assert!(line.ends_with(&format!("(path: {path})")), "{line}");
+        }
+    }
+    for target in [
+        original
+            .replace("postgres", "mysql")
+            .replace("18.6", "8.4.12"),
+        original.replace("18.6", "17.0"),
+    ] {
+        std::fs::write(&path, target).expect("unsupported target");
+        refused(
+            &export(&root, None, Some("source"), None),
+            2,
+            &["cube_input: Use an emission contract for PostgreSQL 18.6."],
+        );
+    }
 }
