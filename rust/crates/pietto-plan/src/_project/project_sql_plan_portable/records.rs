@@ -2575,6 +2575,29 @@ impl Portable for pietto_qbir::_project::project_query_block_ir::ProjectIRReboun
 }
 
 /// `_fields(node)`'s kind: the class's kind, or UNSUPPORTED_VALUE outside `_ADAPTERS`.
+// Phase88's rewrite records (no Python class: written by hand).
+impl Enc for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteRuleSet { fn enc(&self, e: &mut Encoder<'_>, _: usize) -> R<Value> { e.enum_value(self.value()) } }
+impl Enc for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule { fn enc(&self, e: &mut Encoder<'_>, _: usize) -> R<Value> { e.enum_value(self.value()) } }
+impl Enc for pietto_project_core::_project::project_ir_properties::ProjectIREffectCatalogOperation { fn enc(&self, e: &mut Encoder<'_>, _: usize) -> R<Value> { e.enum_value(self.value()) } }
+impl Portable for crate::_project::project_sql_plan_rewrites::ProjectSQLRewrite {
+    fn type_key(&self) -> &'static str { "crate::_project::project_sql_plan_rewrites::ProjectSQLRewrite" }
+    fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok("project_sql_rewrite") }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("rule_set", &self.rule_set)?, e.field("records", &self.records)?]) }
+}
+impl Portable for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteRecord {
+    fn type_key(&self) -> &'static str { "crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteRecord" }
+    fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok("project_sql_rewrite_record") }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("rule", &self.rule)?, e.field("rule_set", &self.rule_set)?, e.field("occurrences", &self.occurrences)?, e.field("evidence", &self.evidence)?]) }
+}
+/// Held by value in its record, so its identity is its place there.
+impl Enc for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEvidence {
+    fn enc(&self, e: &mut Encoder<'_>, _: usize) -> R<Value> { e.reach(super::Obj::Value(super::Key::Rec(std::ptr::from_ref(self) as usize, "crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEvidence"), std::sync::Arc::new(self.clone()))) }
+}
+impl Portable for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEvidence {
+    fn type_key(&self) -> &'static str { "crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEvidence" }
+    fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok(match self { Self::Plan(_) => "project_sql_rewrite_plan_evidence", Self::Effect(..) => "project_sql_rewrite_effect_evidence" }) }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(match self { Self::Plan(r) => vec![e.field("ref", r)?], Self::Effect(r, operation) => vec![e.field("expression", r)?, e.field("operation", operation)?] }) }
+}
 pub(super) fn node_kind(ast: &pietto_ast::ast_nodes::Ast, raw: pietto_ast::ast_nodes::NodeId) -> R<&'static str> {
     match ast.kind(raw) {
         pietto_ast::ast_nodes::NodeKind::QueryDef => super::kind_query_def(ast, raw),

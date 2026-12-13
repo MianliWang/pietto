@@ -320,6 +320,8 @@ crate::_project::project_ir::py_eq!(ProjectIROutputCandidateKey; output, determi
 impl ProjectIROutputCandidateKey {
     /// py: line 137
     pub fn __post_init__(&self) {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectIROutputCandidateKey.__post_init__");
         // No determinant at all is the key of at most one row.
         if self
             .determinants
@@ -377,6 +379,8 @@ crate::_project::project_ir::py_eq!(
 impl ProjectIROutputValueFD {
     /// py: line 156
     pub fn __post_init__(&self) {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectIROutputValueFD.__post_init__");
         #[allow(clippy::mutable_key_type)] // value classes hash by identity; no lock is read
         let determinants: HashSet<_> = self.determinants.iter().collect();
         if self.dependents.is_empty()

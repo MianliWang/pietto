@@ -1264,7 +1264,7 @@ graftable! {
     pietto_emit::_project::project_sql_emission_rendering::RenderedSQL { ast, sql, events, expression_ranges }
     pietto_emit::_project::project_sql_emission_rendering::RenderingEvent { kind, role, subject, start, end, origins }
     pietto_emit::_project::project_sql_emission_contract::BoundSource { owner, selector, namespace, name, fields, position }
-    pietto_emit::_project::project_sql_emission_contract::PreparedEmission { arena, verification, accepted_bytes, normalized_bytes, family, release, sources, premises, target_request, report, source_map, assessment, layout, input_blockers, scalar_meaning }
+    pietto_emit::_project::project_sql_emission_contract::PreparedEmission { arena, verification, accepted_bytes, normalized_bytes, family, release, sources, premises, target_request, report, source_map, assessment, layout, input_blockers, scalar_meaning, rewrite }
     pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification { plan, completed, analysis_bundle, selected_owner, literal_policy, envelope, issues }
     pietto_emit::_project::project_sql_emission_ast::SQLSelect { request, scan, columns, definition, ctes }
     pietto_emit::_project::project_sql_emission_ast::SQLLiteralColumn { ordinal, scan, export, projection, symbol, label, origin, value, producer }

@@ -24,6 +24,7 @@ V	authored_any_table	table_def
 V	named_join_clause	join_clause
 V	project_predicate_aggregate_expression_analysis	project_aggregate_expression_analysis
 V	project_joined_composition_output_occurrence	project_joined_stage_output_occurrence
+V	rewritten_observation	observation
 K	observation	observation
 L	0	project_sql_plan,project_sql_plan_with_scalar_any,project_sql_plan_with_any
 L	1	
@@ -5160,3 +5161,36 @@ F	composition	1064
 F	composition_aggregates	767
 S	1065	mapping	1	1	805	187
 F	composition_group_keys	1065
+K	project_sql_rewrite	project_sql_rewrite
+L	734	v1
+S	1066	enum	1	734	-	-
+F	rule_set	1066
+L	735	project_sql_rewrite_record
+S	1067	ref	735	1	-	-
+S	1068	sequence	1	1	1067	-
+F	records	1068
+K	project_sql_rewrite_record	project_sql_rewrite_record
+L	736	R1,R3
+S	1069	enum	1	736	-	-
+F	rule	1069
+F	rule_set	1066
+F	occurrences	28
+L	737	project_sql_rewrite_plan_evidence,project_sql_rewrite_effect_evidence
+S	1070	ref	737	1	-	-
+S	1071	sequence	1	1	1070	-
+F	evidence	1071
+K	project_sql_rewrite_plan_evidence	project_sql_rewrite_plan_evidence
+F	ref	8
+K	project_sql_rewrite_effect_evidence	project_sql_rewrite_effect_evidence
+F	expression	8
+L	738	field_read,inline_literal
+S	1072	enum	1	738	-	-
+F	operation	1072
+K	rewritten_observation	rewritten_observation
+F	plan	0
+F	report	1
+F	source_map	2
+F	assessment	3
+L	739	project_sql_rewrite
+S	1073	ref	739	1	-	-
+F	rewrite	1073

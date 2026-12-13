@@ -43,6 +43,7 @@ use crate::py::BoolOrStr;
 use crate::py::StageColumnOrNestedRead as ReadColumn;
 use indexmap::IndexMap;
 use pietto_plan::_project::project_sql_emission_parameters::{Original, Parameter};
+use pietto_plan::_project::project_sql_plan::ProjectSQLPlanRefKind;
 use pietto_plan::_project::project_sql_plan::ProjectSQLPort;
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLCapture, ProjectSQLExpressionBlockUse, ProjectSQLSourceBinding,
@@ -58,6 +59,9 @@ use pietto_plan::_project::project_sql_plan_nested::ProjectSQLUnnest;
 use pietto_plan::_project::project_sql_plan_results::{
     ProjectSQLOrder, ProjectSQLOrderItem, ProjectSQLResultLimit, ProjectSQLResultPort,
     ProjectSQLResultPortRole,
+};
+use pietto_plan::_project::project_sql_plan_rewrites::{
+    ProjectSQLRewrite, ProjectSQLRewriteRule, check_project_sql_rewrite,
 };
 use pietto_plan::_project::project_sql_plan_sets::{
     ProjectSQLSetBody, ProjectSQLSetColumn, ProjectSQLSetInput, ProjectSQLSetOperand,
@@ -1909,6 +1913,34 @@ pub fn verify_project_sql_emission(
     }
 }
 
+/// The rewritten forms that the emission verifier admits (Phase88 88A): a rule and the plan
+/// kind of its site. R1 and R3 add theirs with their renderers; until then none is admitted.
+pub const REWRITTEN_FORMS: &[(ProjectSQLRewriteRule, ProjectSQLPlanRefKind)] = &[];
+
+/// The rewritten-site role's law: `rule`'s rewritten form is admitted at a site of `kind`.
+pub fn _rewritten_form_admitted(rule: ProjectSQLRewriteRule, kind: ProjectSQLPlanRefKind) -> bool {
+    REWRITTEN_FORMS.contains(&(rule, kind))
+}
+
+/// The rewritten-site role (Phase88 88A): a rewritten statement's records pass the independent
+/// check again against the request's plan, and each names a form that the verifier admits at
+/// its site. A request without records is verified as the default emission is.
+pub fn verify_rewritten_sites(
+    ast: &Ast,
+    request: &PreparedEmission,
+    rewrite: &ProjectSQLRewrite,
+) -> bool {
+    let Ok(plan) = request.plan() else {
+        return false;
+    };
+    check_project_sql_rewrite(ast, &plan, rewrite).is_ok()
+        && rewrite.records.iter().all(|record| {
+            record
+                .site()
+                .is_some_and(|site| _rewritten_form_admitted(record.rule, site.kind))
+        })
+}
+
 /// py: `_project/project_sql_emission_verification.py:1147`
 /// shortcut: a `CompiledPreparedEmission` request (lane compiled's `verify_compiled_emission`)
 /// is not accepted here yet. A `GuardedArtifact` reads as unaccepted here: its only caller, exec's
@@ -1980,6 +2012,11 @@ pub fn _verify_base_structure(
             verify_parameters(base)?
         }) {
             issues.push("fixed_value_or_parameter_correspondence");
+        }
+        if let Some(rewrite) = &request.rewrite
+            && !verify_rewritten_sites(ast, request, rewrite)
+        {
+            issues.push("rewritten_site_correspondence");
         }
         // Accepted bytes are retained, not reopened; semantic target changes invalidate this
         // product even when a query's spelling is unchanged.

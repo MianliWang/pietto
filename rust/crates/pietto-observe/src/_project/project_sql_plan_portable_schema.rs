@@ -1,8 +1,8 @@
 //! Closed data vocabulary for the private Phase65 SQL-plan observation
 //! (`pietto._project.project_sql_plan_portable_schema`).
 //!
-//! The record-rule tables are generated from the oracle (`rules.rs`); the
-//! Python builders `enum`, `ref`, `seq`, `mapping` and `union` only construct
+//! The record-rule tables (`rules.rs`) were generated from the oracle and are
+//! kept by hand since its removal; the Python builders `enum`, `ref`, `seq`, `mapping` and `union` only construct
 //! those tables at import, so they have no Rust counterpart.
 
 use std::collections::HashMap;
@@ -144,10 +144,12 @@ pub struct RecordRule {
     pub fields: &'static [FieldRule],
 }
 
-/// `RECORD_RULES`, in the oracle mapping's order (predicate variants last).
+/// `RECORD_RULES`, in the oracle mapping's order (predicate variants last), then
+/// the kinds added by hand since (Phase88's rewrite records).
 pub static RECORD_RULES: &[(&str, RecordRule)] = &rules::RECORD_RULES;
 
-/// `PREDICATE_VARIANT_BASES`: each predicate variant kind and its base kind.
+/// `PREDICATE_VARIANT_BASES`: each predicate variant kind and its base kind (and
+/// `rewritten_observation`, the root of a rewritten statement's observation).
 pub static PREDICATE_VARIANT_BASES: &[(&str, &str)] = &rules::PREDICATE_VARIANT_BASES;
 
 static RULE_INDEX: LazyLock<HashMap<&'static [u8], &'static RecordRule>> =

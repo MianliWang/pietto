@@ -217,6 +217,7 @@ fn request_with_bytes(
         layout: request.layout.clone(),
         input_blockers: request.input_blockers.clone(),
         scalar_meaning: request.scalar_meaning.clone(),
+        rewrite: request.rewrite.clone(),
     })
 }
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import combinations
+
 import _pietto_ir_bag_null_oracle as oracle
 from _pietto_ir_bag_null_oracle import (
     ProjectBagNullEntry,
@@ -284,3 +286,72 @@ def test_bag_null_oracle_chasm_and_dependent_chain_witnesses_are_distinct() -> N
         for row, multiplicity in _contents(swapped).items()
     }
     assert permuted == _contents(dependent)
+
+
+def _scalars(*values: oracle.ProjectBagNullScalar) -> ProjectFiniteBag:
+    return ProjectFiniteBag(
+        entries=tuple(
+            ProjectBagNullEntry(row=ProjectBagNullRow(values=(value,)), multiplicity=1)
+            for value in values
+        )
+    )
+
+
+def test_bag_null_oracle_r1_triple_and_r3_distinct_laws() -> None:
+    null, one, two = (
+        oracle.project_bag_null(),
+        oracle.project_bag_int(1),
+        oracle.project_bag_int(2),
+    )
+    domain = (null, one, two)
+    rows = ProjectFiniteBag(
+        entries=tuple(
+            ProjectBagNullEntry(row=ProjectBagNullRow(values=(value,)), multiplicity=2)
+            for value in domain
+        )
+    )
+
+    def kept(members: ProjectFiniteBag, *, guarded: bool) -> ProjectFiniteBag:
+        return oracle.evaluate_project_bag_null_where_not_in(
+            rows, width=1, position=0, members=members, guarded=guarded
+        )
+
+    def plain(value: oracle.ProjectBagNullScalar, members: ProjectFiniteBag) -> bool:
+        # The nearest wrong form: `NOT EXISTS (... c = value)` alone.
+        return all(
+            oracle.evaluate_project_bag_null_equality(value, entry.row.values[0])
+            is not oracle.ProjectBagNullTruth.TRUE
+            for entry in members.entries
+        )
+
+    wrong = 0
+    for size in range(len(domain) + 1):
+        for chosen in combinations(domain, size):
+            members = _scalars(*chosen)
+            # R1's lemma over every bounded r and x: the triple keeps exactly the rows that
+            # the authored WHERE keeps, with their multiplicities.
+            assert kept(members, guarded=True) == kept(members, guarded=False)
+            for value in domain:
+                authored = oracle.evaluate_project_bag_null_not_in(value, members)
+                guarded = oracle.evaluate_project_bag_null_guarded_not_in(
+                    value, members
+                )
+                assert (authored is oracle.ProjectBagNullTruth.TRUE) is (
+                    guarded is oracle.ProjectBagNullTruth.TRUE
+                )
+                wrong += plain(value, members) != (
+                    authored is oracle.ProjectBagNullTruth.TRUE
+                )
+    # The plain NOT EXISTS keeps a row where `r` holds a NULL, or where `x` is NULL and `r`
+    # has rows; the authored test drops both.
+    assert oracle.evaluate_project_bag_null_not_in(two, _scalars(one, null)) is (
+        oracle.ProjectBagNullTruth.UNKNOWN
+    )
+    assert plain(two, _scalars(one, null)) and plain(null, _scalars(one))
+    assert wrong > 0
+    # R3: DISTINCT over input already distinct is the identity; over a bag with a repeated
+    # row (a violated declared key) it is not, so dropping it there would be wrong.
+    distinct = _scalars(null, one, two)
+    assert oracle.evaluate_project_bag_null_distinct(distinct, width=1) == distinct
+    assert oracle.evaluate_project_bag_null_distinct(rows, width=1) == distinct
+    assert oracle.evaluate_project_bag_null_distinct(rows, width=1) != rows

@@ -545,6 +545,9 @@ pub(super) fn relationships(cx: &Cx<'_>) -> P<()> {
     }
     let plan_refs = cx.k("project_sql_plan_ref");
     req(primary.keys().collect::<HashSet<_>>() == plan_refs.iter().collect::<HashSet<_>>())?;
+    if cx.kind(&root)? == "rewritten_observation" {
+        rewrite(cx, cx.g(&root, "rewrite")?)?;
+    }
     let mut positions: IndexMap<O, Vec<PInt>> = IndexMap::new();
     for r in plan_refs {
         let item = cx.f(r)?;
@@ -1158,6 +1161,27 @@ fn literal_context(cx: &Cx<'_>, r: &O, l: &Literals<'_, '_>) -> P<Vec<O>> {
     }
     req(*demand.at("contexts")? == O::tup(contexts.clone()))?;
     Ok(contexts)
+}
+
+/// A rewritten statement's certificates (Phase88): each site, its record's first occurrence,
+/// rewritten once, and every occurrence and cited plan node of a kind a rule cites. The
+/// producer's independent check re-read each certificate's premises before encoding it.
+fn rewrite(cx: &Cx<'_>, r: &O) -> P<()> {
+    const CITABLE: &[&str] = &["expression", "filter", "expression_block_use", "distinct"];
+    let mut sites = HashSet::new();
+    for record in cx.g(r, "records")?.items()?.iter() {
+        let occurrences = cx.g(record, "occurrences")?.items()?;
+        req(occurrences.first().is_some_and(|site| sites.insert(site.clone())))?;
+        let mut cited = occurrences.to_vec();
+        for evidence in cx.g(record, "evidence")?.items()?.iter() {
+            let evidence = cx.f(evidence)?;
+            cited.push(if evidence.has("ref") { evidence.at("ref") } else { evidence.at("expression") }?.clone());
+        }
+        for item in &cited {
+            req(cx.g(item, "kind")?.is_any(CITABLE))?;
+        }
+    }
+    Ok(())
 }
 
 fn set_body(cx: &Cx<'_>, r: &O, primary: &IndexMap<O, O>) -> P<()> {

@@ -17,6 +17,7 @@ pub mod project_sql_plan_nested;
 pub mod project_sql_plan_portable;
 pub mod project_sql_plan_requirements;
 pub mod project_sql_plan_results;
+pub mod project_sql_plan_rewrites;
 pub mod project_sql_plan_sets;
 pub mod project_sql_plan_source_maps;
 pub mod project_sql_plan_target_assessment;

@@ -331,6 +331,7 @@ impl std::hash::Hash for Premise {
 /// py: `_project/project_sql_emission_contract.py:133`. `arena` is the project arena the
 /// verification's plan nodes live in; with the retained derivations' `source_verification`, it
 /// stands for Python's `_accepted` snapshot (see `prepared_current`).
+#[derive(Clone)]
 pub struct PreparedEmission {
     pub arena: Arc<Ast>,
     pub verification: Arc<ProjectSQLPlanVerification>,
@@ -347,6 +348,9 @@ pub struct PreparedEmission {
     pub layout: Arc<EmissionLayout>,
     pub input_blockers: Vec<Arc<Blocker>>,
     pub scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
+    /// Phase88 88A: the checked rewrite records of a rewritten statement's emission
+    /// (`realize_project_sql_rewritten`); `None` for every default emission.
+    pub rewrite: Option<Arc<pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewrite>>,
 }
 impl PartialEq for PreparedEmission {
     /// Python identity (`eq=False` or a plain class).
@@ -1391,6 +1395,7 @@ pub fn prepare_project_sql_emission(
         layout,
         input_blockers: conflicts,
         scalar_meaning,
+        rewrite: None,
     }))
 }
 

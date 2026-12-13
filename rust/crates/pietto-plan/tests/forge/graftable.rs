@@ -127,7 +127,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_nested::ProjectSQLUnnest { r#ref, join, input, definition, source, collect, outputs, semantic }
     pietto_plan::_project::project_sql_plan_nested::ProjectSQLCollectionDemand { r#ref, subject, kind, witness, origin }
     pietto_plan::_project::project_sql_plan_portable::TransportError { issue }
-    pietto_plan::_project::project_sql_plan_portable::_Context { verification, report, source_map, assessment }
+    pietto_plan::_project::project_sql_plan_portable::_Context { verification, report, source_map, assessment, rewrite }
     pietto_plan::_project::project_sql_plan_portable::ProjectSQLPlanPortable { context, document, canonical_bytes, bindings }
     pietto_plan::_project::project_sql_plan_portable::ProjectSQLPlanPortableVerification { product, verification, assessment, issues }
     pietto_plan::_project::project_sql_plan_requirements::ProjectSQLDemandScope { definition, stages, input_uses }

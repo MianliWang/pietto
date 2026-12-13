@@ -1,10 +1,13 @@
 //! The verifier's own realization laws against the oracle: `_order_key`, `_uuid_carrier`,
 //! `_float_carrier`, `_temporal_carrier`, `_mysql_guarded_argument` and `_same_realization`
-//! over emit2's Realization catalog (`tools/emit3/dump_verification_laws.py`, oracle 191f0eed).
+//! over emit2's Realization catalog (`tools/emit3/dump_verification_laws.py`, oracle 191f0eed),
+//! and the rewritten-site role's `_rewritten_form_admitted` (Phase88 88A, rows kept by hand).
 
 use pietto_emit::_project::project_sql_emission_rows::{Dict, Realization};
 use pietto_emit::_project::project_sql_emission_verification as v;
 use pietto_emit::py::BoolOrStr;
+use pietto_plan::_project::project_sql_plan::ProjectSQLPlanRefKind;
+use pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
@@ -114,6 +117,17 @@ fn verification_laws_match_the_oracle() {
             "_temporal_carrier" => v::_temporal_carrier(r(0)),
             "_mysql_guarded_argument" => v::_mysql_guarded_argument(r(0)),
             "_same_realization" => v::_same_realization(r(0), r(1)),
+            // Phase88 88A: the rewritten-site role's admitted forms (no catalog index).
+            "_rewritten_form_admitted" => v::_rewritten_form_admitted(
+                match text(&args[0]).as_str() {
+                    "R1" => ProjectSQLRewriteRule::R1,
+                    "R3" => ProjectSQLRewriteRule::R3,
+                    other => panic!("rule {other}"),
+                },
+                *(ProjectSQLPlanRefKind::ALL.iter())
+                    .find(|kind| kind.value() == text(&args[1]))
+                    .expect("a plan ref kind"),
+            ),
             other => panic!("{other}"),
         };
         if Value::Bool(found) == *expected {

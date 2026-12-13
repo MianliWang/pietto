@@ -406,6 +406,7 @@ fn graft_request(
         layout: request.layout.clone(),
         input_blockers: request.input_blockers.clone(),
         scalar_meaning: request.scalar_meaning.clone(),
+        rewrite: request.rewrite.clone(),
     };
     change(&mut copy);
     Arc::new(copy)

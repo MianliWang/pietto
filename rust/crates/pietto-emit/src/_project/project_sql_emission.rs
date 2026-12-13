@@ -282,6 +282,70 @@ pub fn realize_project_sql(
     })
 }
 
+/// `--rewrite-rules` on a PostgreSQL statement (Phase88 88A, D21): the default emission first,
+/// whose document is the outcome unless it is VERIFIED; only then the rewriter, the independent
+/// check of its certificates and the rewritten statement's emission, whose verifiers read the
+/// records. A refused certificate is an internal error with nothing emitted, never a fallback.
+pub fn realize_project_sql_rewritten(
+    ast: &Arc<Ast>,
+    request: &Arc<PreparedEmission>,
+    rule_set: pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRuleSet,
+) -> Arc<EmissionOutcome> {
+    use pietto_plan::_project::project_sql_plan_rewrites::{
+        check_project_sql_rewrite, rewrite_project_sql_plan,
+    };
+    let default = realize_project_sql(ast, request);
+    if default.status != "VERIFIED" {
+        return default;
+    }
+    let plan = request
+        .plan()
+        .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    let rewrite = rewrite_project_sql_plan(ast, &plan, rule_set);
+    if rewrite.records.is_empty() {
+        return default;
+    }
+    if let Err(refusal) = check_project_sql_rewrite(ast, &plan, &rewrite) {
+        panic!("RuntimeError: rewrite certificate refused ({refusal:?})");
+    }
+    let rewritten = Arc::new(PreparedEmission {
+        rewrite: Some(rewrite),
+        ..(**request).clone()
+    });
+    rewritten_or_default(default, &_realize_prepared_sql(ast, &rewritten))
+}
+
+/// A rewritten statement's outcome: VERIFIED, or the default document when the rewritten
+/// statement passes a contract limit (PIE-B1007: SQL bytes, generated structure or artifact
+/// bytes), so the outcome stays the default's; any other refusal is an internal error.
+pub fn rewritten_or_default(
+    default: Arc<EmissionOutcome>,
+    rewritten: &EmissionOutcome,
+) -> Arc<EmissionOutcome> {
+    match rewritten.status.as_str() {
+        "VERIFIED" => Arc::new(EmissionOutcome {
+            status: rewritten.status.clone(),
+            diagnostics: rewritten.diagnostics.clone(),
+            artifact: rewritten.artifact.clone(),
+            blockers: vec![],
+            cli_errors: vec![],
+            family: default.family.clone(),
+        }),
+        "BLOCKED"
+            if !rewritten.blockers.is_empty()
+                && rewritten.blockers.iter().all(|b| b.code == "PIE-B1007") =>
+        {
+            default
+        }
+        status => {
+            let refused: Vec<_> = (rewritten.blockers.iter())
+                .map(|b| format!("{} {}", b.code, b.detail))
+                .collect();
+            panic!("RuntimeError: rewritten emission refused ({status}: {refused:?})")
+        }
+    }
+}
+
 /// A refused emission: `EmissionOutcome("BLOCKED", diagnostics, blockers=...)`.
 fn blocked(diagnostics: &[Arc<Diagnostic>], blockers: Vec<Arc<Blocker>>) -> Arc<EmissionOutcome> {
     Arc::new(EmissionOutcome::failure(

@@ -1,4 +1,9 @@
-"""Pure bounded finite-BAG and SQL-NULL equality reference oracle."""
+"""Pure bounded finite-BAG and SQL-NULL equality reference oracle.
+
+It also evaluates the operators of rewrite rule set v1 (Phase88 88A): a WHERE test
+`x not in r` and the guarded NOT EXISTS triple R1 writes for it, and DISTINCT, which R3
+drops over input that is already distinct.
+"""
 
 from __future__ import annotations
 
@@ -263,5 +268,89 @@ def evaluate_project_bag_null_join(
         entries=tuple(
             ProjectBagNullEntry(row=row, multiplicity=multiplicity)
             for row, multiplicity in multiplicities.items()
+        )
+    )
+
+
+def _members(members: ProjectFiniteBag) -> tuple[ProjectBagNullScalar, ...]:
+    _validate_input_bag(members, width=1)
+    return tuple(entry.row.values[0] for entry in members.entries)
+
+
+def evaluate_project_bag_null_not_in(
+    value: ProjectBagNullScalar,
+    members: ProjectFiniteBag,
+) -> ProjectBagNullTruth:
+    """Evaluate `value NOT IN (SELECT c FROM members)` with SQL three-valued logic."""
+
+    saw_unknown = False
+    for member in _members(members):
+        truth = evaluate_project_bag_null_equality(value, member)
+        if truth is ProjectBagNullTruth.TRUE:
+            return ProjectBagNullTruth.FALSE
+        if truth is ProjectBagNullTruth.UNKNOWN:
+            saw_unknown = True
+    return ProjectBagNullTruth.UNKNOWN if saw_unknown else ProjectBagNullTruth.TRUE
+
+
+def evaluate_project_bag_null_guarded_not_in(
+    value: ProjectBagNullScalar,
+    members: ProjectFiniteBag,
+) -> ProjectBagNullTruth:
+    """Evaluate R1's form: `NOT EXISTS (... c = value) AND NOT EXISTS (... c IS NULL) AND
+    (value IS NOT NULL OR NOT EXISTS (...))`; each NOT EXISTS is TRUE or FALSE."""
+
+    rows = _members(members)
+    no_match = all(
+        evaluate_project_bag_null_equality(value, member)
+        is not ProjectBagNullTruth.TRUE
+        for member in rows
+    )
+    no_null = all(member.kind is not ProjectBagNullScalarKind.NULL for member in rows)
+    guard = value.kind is not ProjectBagNullScalarKind.NULL or not rows
+    if no_match and no_null and guard:
+        return ProjectBagNullTruth.TRUE
+    return ProjectBagNullTruth.FALSE
+
+
+def evaluate_project_bag_null_where_not_in(
+    bag: ProjectFiniteBag,
+    *,
+    width: int,
+    position: int,
+    members: ProjectFiniteBag,
+    guarded: bool,
+) -> ProjectFiniteBag:
+    """Keep each row whose `not in` test at `position` is TRUE, as a WHERE does: FALSE and
+    UNKNOWN both drop it. `guarded` evaluates R1's form instead of the authored one."""
+
+    _validate_input_bag(bag, width=width)
+    if type(position) is not int or not 0 <= position < width:
+        raise ValueError("Oracle WHERE position is outside its input row.")
+    test = (
+        evaluate_project_bag_null_guarded_not_in
+        if guarded
+        else evaluate_project_bag_null_not_in
+    )
+    return ProjectFiniteBag(
+        entries=tuple(
+            entry
+            for entry in bag.entries
+            if test(entry.row.values[position], members) is ProjectBagNullTruth.TRUE
+        )
+    )
+
+
+def evaluate_project_bag_null_distinct(
+    bag: ProjectFiniteBag,
+    *,
+    width: int,
+) -> ProjectFiniteBag:
+    """Evaluate SELECT DISTINCT: each row once, NULLs equal, as DISTINCT compares them."""
+
+    _validate_input_bag(bag, width=width)
+    return ProjectFiniteBag(
+        entries=tuple(
+            ProjectBagNullEntry(row=entry.row, multiplicity=1) for entry in bag.entries
         )
     )

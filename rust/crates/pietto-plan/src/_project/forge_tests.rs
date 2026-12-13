@@ -70,6 +70,57 @@ fn verify_without_construction(
     build_forbidden: &[&'static str],
     verify_forbidden: &[&'static str],
 ) {
+    let (ast, completed, bundle, selected) = roots(source, joined);
+    let before = count();
+    let upstream = calls();
+    assert!(
+        upstream.contains_key("project_query_block_ir.build_project_query_block_ir"),
+        "the upstream counters see calls"
+    );
+    let plan = build_project_sql_plan(&ast, &completed, &bundle, &selected, POLICY).expect("plan");
+    assert_eq!(
+        new_calls(&upstream, build_forbidden),
+        [],
+        "plan building reconstructed"
+    );
+    let bindings =
+        build_project_sql_bindings(&ast, &completed, &bundle, &selected).expect("bindings");
+    assert!(
+        matches!(plan, Plan::ProjectSQLPlan(_))
+            && matches!(bindings, Bindings::ProjectSQLBindings(_))
+    );
+    let built = count();
+    assert!(built > before, "the counter sees construction");
+    let upstream = calls();
+    let checked =
+        verify_project_sql_plan(&ast, &plan, &completed, &bundle, &selected, POLICY, None)
+            .expect("verification");
+    assert!(checked.verified(), "{:?}", checked.issues);
+    inspect_project_sql_plan(&ast, &checked).expect("inspection");
+    let checked = verify_project_sql_bindings(&ast, &bindings, &completed, &bundle, &selected)
+        .expect("binding verification");
+    assert!(checked.verified(), "{:?}", checked.issues);
+    inspect_project_sql_bindings(&ast, &checked).expect("binding inspection");
+    assert_eq!(count(), built, "verification or inspection constructed");
+    let forbidden = [build_forbidden, verify_forbidden].concat();
+    assert_eq!(
+        new_calls(&upstream, &forbidden),
+        [],
+        "verification reconstructed"
+    );
+}
+
+/// The parsed, completed and analysed roots of `source` and its owner `result` (`joined`: one
+/// direct-binary request per join condition).
+fn roots(
+    source: &str,
+    joined: bool,
+) -> (
+    Ast,
+    Arc<pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult>,
+    Arc<pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockAnalysisBundle>,
+    Arc<pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence>,
+){
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
         "pietto_plan_forge_{}_{}",
@@ -127,43 +178,7 @@ fn verify_without_construction(
         .find(|o| o.identity.declared_name == "result")
         .expect("result")
         .clone();
-    let before = count();
-    let upstream = calls();
-    assert!(
-        upstream.contains_key("project_query_block_ir.build_project_query_block_ir"),
-        "the upstream counters see calls"
-    );
-    let plan = build_project_sql_plan(&ast, &completed, &bundle, &selected, POLICY).expect("plan");
-    assert_eq!(
-        new_calls(&upstream, build_forbidden),
-        [],
-        "plan building reconstructed"
-    );
-    let bindings =
-        build_project_sql_bindings(&ast, &completed, &bundle, &selected).expect("bindings");
-    assert!(
-        matches!(plan, Plan::ProjectSQLPlan(_))
-            && matches!(bindings, Bindings::ProjectSQLBindings(_))
-    );
-    let built = count();
-    assert!(built > before, "the counter sees construction");
-    let upstream = calls();
-    let checked =
-        verify_project_sql_plan(&ast, &plan, &completed, &bundle, &selected, POLICY, None)
-            .expect("verification");
-    assert!(checked.verified(), "{:?}", checked.issues);
-    inspect_project_sql_plan(&ast, &checked).expect("inspection");
-    let checked = verify_project_sql_bindings(&ast, &bindings, &completed, &bundle, &selected)
-        .expect("binding verification");
-    assert!(checked.verified(), "{:?}", checked.issues);
-    inspect_project_sql_bindings(&ast, &checked).expect("binding inspection");
-    assert_eq!(count(), built, "verification or inspection constructed");
-    let forbidden = [build_forbidden, verify_forbidden].concat();
-    assert_eq!(
-        new_calls(&upstream, &forbidden),
-        [],
-        "verification reconstructed"
-    );
+    (ast, completed, bundle, selected)
 }
 
 /// tests/test_plan_selected_scan.py::test_verifier_and_inspection_never_call_construction
@@ -237,5 +252,93 @@ fn test_no_semantic_or_proof_reconstruction_and_no_verifier_allocation() {
             "project_query_block_ir.build_project_query_block_ir",
         ],
         &[],
+    );
+}
+
+/// Phase88 88A (J3, D11): the rewriter and the independent check build nothing and call no FD
+/// closure, row equivalence, single-match proof building, QBIR construction or key and FD
+/// construction (where provenance is computed); plan building and verification never consult
+/// effect catalog v1, which only the rewriter and the check read.
+#[test]
+fn test_rewriter_and_check_neither_search_nor_compute_provenance() {
+    use crate::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    use crate::_project::project_sql_plan_rewrites::{
+        ProjectSQLRewrite, ProjectSQLRewriteEvidence as Evidence, ProjectSQLRewriteRecord,
+        ProjectSQLRewriteRefusal, ProjectSQLRewriteRule, ProjectSQLRewriteRuleSet,
+        check_project_sql_rewrite, rewrite_project_sql_plan,
+    };
+    use pietto_project_core::_project::project_ir_properties::ProjectIREffectCatalogOperation;
+    const CATALOG: &str = "project_ir_properties.effect_catalog_v1";
+    const FORBIDDEN: &[&str] = &[
+        "project_ir_relational_properties.strict_output_fd_closure",
+        "project_ir_relational_properties.strictly_determines_output",
+        "ProjectRowEquivalence.__post_init__",
+        "ProjectRowEquivalenceField.__post_init__",
+        "ProjectRowEquivalenceInput.__post_init__",
+        "project_single_match._single_boundary_proofs",
+        "project_single_match._right_proofs",
+        "project_query_block_ir.build_project_query_block_ir",
+        "ProjectIROutputCandidateKey.__post_init__",
+        "ProjectIROutputValueFD.__post_init__",
+    ];
+    let (ast, completed, bundle, selected) = roots(
+        "shape Row:\n    id: Int\n    v: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource others: Row = postgres.table(\"others\")\ntable r:\n    from others\n    select:\n        v\nquery result:\n    from rows\n    where id > 0 and v not in r\n    select distinct:\n        id\n",
+        false,
+    );
+    let upstream = calls();
+    assert!(
+        FORBIDDEN.iter().any(|name| upstream.contains_key(name)),
+        "the upstream counters see key construction"
+    );
+    let plan = build_project_sql_plan(&ast, &completed, &bundle, &selected, POLICY).expect("plan");
+    let checked =
+        verify_project_sql_plan(&ast, &plan, &completed, &bundle, &selected, POLICY, None)
+            .expect("verification");
+    assert!(checked.verified(), "{:?}", checked.issues);
+    assert_eq!(
+        new_calls(&upstream, &[CATALOG]),
+        [],
+        "the default consulted the catalog"
+    );
+    let Plan::ProjectSQLPlan(plan) = plan else {
+        panic!("plan unavailable")
+    };
+    let built = count();
+    let upstream = calls();
+    let rewrite = rewrite_project_sql_plan(&ast, &plan, ProjectSQLRewriteRuleSet::V1);
+    assert!(rewrite.records.is_empty(), "v1 registers no rule yet");
+    // A certificate that passes every shared check (so the check reads the catalog) and names a
+    // rule v1 does not register.
+    let membership = (plan.expressions.iter())
+        .find_map(|e| match e {
+            E::ProjectSQLRelationMembership(m) => Some((e.r#ref().clone(), m.value.clone())),
+            _ => None,
+        })
+        .expect("the WHERE's membership");
+    let forged = ProjectSQLRewrite {
+        rule_set: ProjectSQLRewriteRuleSet::V1,
+        records: vec![Arc::new(ProjectSQLRewriteRecord {
+            rule: ProjectSQLRewriteRule::R1,
+            rule_set: ProjectSQLRewriteRuleSet::V1,
+            occurrences: vec![membership.0],
+            evidence: vec![
+                Evidence::Plan(plan.filters[0].r#ref.clone()),
+                Evidence::Effect(membership.1, ProjectIREffectCatalogOperation::FieldRead),
+            ],
+        })],
+    };
+    assert_eq!(
+        check_project_sql_rewrite(&ast, &plan, &forged),
+        Err(ProjectSQLRewriteRefusal::Rule)
+    );
+    assert!(
+        new_calls(&upstream, &[CATALOG]).len() == 1,
+        "the check reads the catalog"
+    );
+    assert_eq!(count(), built, "the rewriter or the check constructed");
+    assert_eq!(
+        new_calls(&upstream, FORBIDDEN),
+        [],
+        "the rewriter or the check searched"
     );
 }

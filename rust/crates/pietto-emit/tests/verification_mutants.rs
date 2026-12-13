@@ -34,6 +34,10 @@ fn get<'a>(value: &'a Value, name: &str) -> &'a Value {
         .1
 }
 
+fn has(value: &Value, name: &str) -> bool {
+    matches!(value, Value::Object(pairs) if pairs.iter().any(|(key, _)| *key == Key::Str(PyStr::from(name))))
+}
+
 fn s(value: &Value) -> String {
     let Value::Str(text) = value else {
         panic!("not a string: {value:?}")
@@ -124,6 +128,9 @@ fn row_verifiers_refuse_the_oracle_mutants() {
     let (mut artifacts, mut verdicts, mut failures) = (0, 0, Vec::new());
     for (number, line) in data.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+        if has(&record, "role") {
+            continue;
+        }
         let project = s(get(&record, "project"));
         let root = base.join(number.to_string());
         let Value::Object(files) = get(&record, "files") else {
@@ -202,4 +209,144 @@ fn row_verifiers_refuse_the_oracle_mutants() {
         failures.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with
+/// `"role": "rewritten_site"` (kept by hand): the owner's statement emitted again from its
+/// request carrying each forged rewrite of `cases`; only a rewrite without records verifies
+/// while no rule's rewritten form is admitted, and every other is refused by the role.
+#[test]
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn rewritten_site_role_refuses_every_unadmitted_record() {
+    use pietto_emit::_project::project_sql_emission::_realize_prepared_sql;
+    use pietto_emit::_project::project_sql_emission_contract::PreparedEmission;
+    use pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef;
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+    use pietto_plan::_project::project_sql_plan_rewrites::{
+        ProjectSQLRewrite, ProjectSQLRewriteEvidence as Evidence, ProjectSQLRewriteRecord,
+        ProjectSQLRewriteRule as Rule, ProjectSQLRewriteRuleSet,
+    };
+    use pietto_project_core::_project::project_ir_properties::ProjectIREffectCatalogOperation;
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verification_mutants.jsonl");
+    let data = std::fs::read_to_string(&path).expect("fixture");
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("verification_mutants_rewritten");
+    let _ = std::fs::remove_dir_all(&base);
+    let mut rows = 0;
+    for (number, line) in data.lines().enumerate() {
+        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+        if !has(&record, "role") || s(get(&record, "role")) != "rewritten_site" {
+            continue;
+        }
+        rows += 1;
+        let root = base.join(number.to_string());
+        let Value::Object(files) = get(&record, "files") else {
+            panic!("files")
+        };
+        for (name, text) in files {
+            let Key::Str(name) = name else { panic!("name") };
+            let file = root.join(name.as_str().expect("UTF-8"));
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+            std::fs::write(&file, s(text)).expect("file");
+        }
+        let policy = match s(get(&record, "policy")).as_str() {
+            "preserve" => ProjectSQLLiteralPolicy::PreserveLiterals,
+            _ => ProjectSQLLiteralPolicy::BindSafeLiterals,
+        };
+        let context = _prepare_emission_context(&root, &"contract.json".into())
+            .unwrap_or_else(|_| panic!("no emission context"));
+        let owner = (context.owners.iter())
+            .find(|owner| owner.identity.declared_name == s(get(&record, "owner")).as_str())
+            .expect("owner");
+        let emit = || match _emit_owner(&context, owner, &s(get(&record, "family")), policy, false)
+        {
+            Outcome::EmissionOutcome(outcome) => outcome,
+            _ => panic!("not an emission outcome"),
+        };
+        let (outcome, foreign) = (emit(), emit());
+        let artifact = outcome
+            .artifact
+            .as_ref()
+            .and_then(|a| a.base())
+            .expect("VERIFIED");
+        let plan = artifact.request.plan().expect("plan");
+        let foreign_plan = (foreign.artifact.as_ref().and_then(|a| a.base()))
+            .expect("VERIFIED")
+            .request
+            .plan()
+            .expect("plan");
+        let membership = |plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan| {
+            (plan.expressions.iter())
+                .find_map(|e| match e {
+                    E::ProjectSQLRelationMembership(m) => {
+                        Some((e.r#ref().clone(), m.value.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("a membership")
+        };
+        let (site, value) = membership(&plan);
+        let record_at = |rule: Rule, occurrences: Vec<Arc<ProjectSQLPlanRef>>, evidence| {
+            ProjectSQLRewriteRecord {
+                rule,
+                rule_set: ProjectSQLRewriteRuleSet::V1,
+                occurrences,
+                evidence,
+            }
+        };
+        let cases: Vec<Vec<ProjectSQLRewriteRecord>> = vec![
+            vec![],
+            vec![record_at(
+                Rule::R1,
+                vec![site.clone(), value.clone()],
+                vec![
+                    Evidence::Plan(plan.filters[0].r#ref.clone()),
+                    Evidence::Effect(value.clone(), ProjectIREffectCatalogOperation::FieldRead),
+                ],
+            )],
+            vec![record_at(
+                Rule::R3,
+                vec![plan.distincts[0].r#ref.clone()],
+                vec![],
+            )],
+            vec![record_at(
+                Rule::R1,
+                vec![membership(&foreign_plan).0],
+                vec![],
+            )],
+            vec![record_at(Rule::R1, vec![], vec![])],
+        ];
+        let Value::Array(names) = get(&record, "cases") else {
+            panic!("cases")
+        };
+        assert_eq!(names.len(), cases.len(), "one name per forged rewrite");
+        let mut found = Vec::new();
+        for records in cases {
+            let request = Arc::new(PreparedEmission {
+                rewrite: Some(Arc::new(ProjectSQLRewrite {
+                    rule_set: ProjectSQLRewriteRuleSet::V1,
+                    records: records.into_iter().map(Arc::new).collect(),
+                })),
+                ..(*artifact.request).clone()
+            });
+            // The rewritten statement's emission: the request's records reach its verifiers.
+            let outcome = _realize_prepared_sql(&context.ast, &request);
+            let refused: Vec<_> = (outcome.blockers.iter())
+                .map(|b| (b.code.as_str(), b.detail.as_str()))
+                .collect();
+            let verified = outcome.status == "VERIFIED";
+            assert!(
+                verified || refused == [("PIE-B1008", "rewritten_site_correspondence")],
+                "{refused:?}"
+            );
+            found.push(verified);
+        }
+        assert_eq!(
+            found,
+            bools(get(&record, "verified")),
+            "{}",
+            s(get(&record, "project"))
+        );
+    }
+    assert_eq!(rows, 1, "the rewritten-site rows");
 }

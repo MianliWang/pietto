@@ -63,6 +63,8 @@ mod premises_oracle;
 mod ranked_oracle;
 #[path = "read_contract.rs"]
 mod read_contract;
+#[path = "rewrites.rs"]
+mod rewrites;
 #[path = "rows_carriers.rs"]
 mod rows_carriers;
 #[path = "rows_tables.rs"]

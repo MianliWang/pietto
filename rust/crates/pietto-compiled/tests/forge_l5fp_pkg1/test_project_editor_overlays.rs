@@ -84,6 +84,7 @@ fn with_sources(
         layout: request.layout.clone(),
         input_blockers: request.input_blockers.clone(),
         scalar_meaning: request.scalar_meaning.clone(),
+        rewrite: request.rewrite.clone(),
     });
     EmissionArtifactBase {
         request,

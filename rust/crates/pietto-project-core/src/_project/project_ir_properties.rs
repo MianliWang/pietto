@@ -1281,6 +1281,66 @@ impl ProjectIREffectEvidence {
     }
 }
 
+/// An operation that effect catalog v1 holds (Phase88 88A, D12): a read of an input row's
+/// field, or a literal written inline. A placeholder (a header parameter or a bind-safe
+/// literal) is never one, so a rule never duplicates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectIREffectCatalogOperation {
+    FieldRead,
+    InlineLiteral,
+}
+
+impl ProjectIREffectCatalogOperation {
+    /// Its name in the plan observation's rewrite evidence.
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::FieldRead => "field_read",
+            Self::InlineLiteral => "inline_literal",
+        }
+    }
+}
+
+/// One row of effect catalog v1: an operation and its effects in every database state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProjectIREffectCatalogEntry {
+    pub operation: ProjectIREffectCatalogOperation,
+    pub determinism: ProjectIRDeterminismEvidence,
+    pub error_behavior: ProjectIRErrorBehaviorEvidence,
+    pub side_effects: ProjectIRSideEffectEvidence,
+    pub evaluation_count: ProjectIREvaluationCountEvidence,
+}
+
+/// Effect catalog v1 (internal): only what rewrite rule set v1's lemmas read. Only the rewriter
+/// and its check consult it, and only with `--rewrite-rules v1`; the IR's effect evidence above
+/// stays Unknown, so IR, inspection and observation bytes do not move.
+pub const PROJECT_IR_EFFECT_CATALOG_V1: &[ProjectIREffectCatalogEntry] = &[
+    ProjectIREffectCatalogEntry {
+        operation: ProjectIREffectCatalogOperation::FieldRead,
+        determinism: ProjectIRDeterminismEvidence::Deterministic,
+        error_behavior: ProjectIRErrorBehaviorEvidence::CannotError,
+        side_effects: ProjectIRSideEffectEvidence::SideEffectFree,
+        evaluation_count: ProjectIREvaluationCountEvidence::Insensitive,
+    },
+    ProjectIREffectCatalogEntry {
+        operation: ProjectIREffectCatalogOperation::InlineLiteral,
+        determinism: ProjectIRDeterminismEvidence::Deterministic,
+        error_behavior: ProjectIRErrorBehaviorEvidence::CannotError,
+        side_effects: ProjectIRSideEffectEvidence::SideEffectFree,
+        evaluation_count: ProjectIREvaluationCountEvidence::Insensitive,
+    },
+];
+
+/// The catalog v1 row of `operation`.
+pub fn effect_catalog_v1(
+    operation: ProjectIREffectCatalogOperation,
+) -> Option<&'static ProjectIREffectCatalogEntry> {
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("project_ir_properties.effect_catalog_v1");
+    PROJECT_IR_EFFECT_CATALOG_V1
+        .iter()
+        .find(|entry| entry.operation == operation)
+}
+
 /// py: `_project/project_ir_properties.py:818`; `statistics` is always empty (`tuple[Never, ...]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectIREstimateBoundary {

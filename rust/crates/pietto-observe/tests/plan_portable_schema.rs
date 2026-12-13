@@ -1,5 +1,6 @@
-//! The generated `project_sql_plan_portable_schema` tables against the
-//! oracle's dump (`tools/observe3/dump_plan_schema.py`).
+//! The `project_sql_plan_portable_schema` tables against their dump: the
+//! oracle's (`tools/observe3/dump_plan_schema.py`) until its removal, kept by
+//! hand since with `rules.rs` (Phase88 appended its rewrite records).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

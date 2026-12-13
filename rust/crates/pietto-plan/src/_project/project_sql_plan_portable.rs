@@ -25,6 +25,7 @@ use pyvalue::PyStr;
 
 use crate::_project::project_sql_plan::Raised;
 use crate::_project::project_sql_plan_requirements as reports;
+use crate::_project::project_sql_plan_rewrites::{ProjectSQLRewrite, check_project_sql_rewrite};
 use crate::_project::project_sql_plan_source_maps as maps;
 use crate::_project::project_sql_plan_target_assessment as targets;
 use crate::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
@@ -129,6 +130,9 @@ pub struct _Context {
     pub report: Arc<reports::ProjectSQLRequirementVerification>,
     pub source_map: Arc<maps::ProjectSQLSourceMapVerification>,
     pub assessment: Option<Arc<targets::ProjectSQLTargetAssessmentVerification>>,
+    /// A rewritten statement's certificates (Phase88), checked against the plan: the root is
+    /// then `rewritten_observation`, which also records them. A conformance aid, no contract.
+    pub rewrite: Option<Arc<ProjectSQLRewrite>>,
 }
 impl PartialEq for _Context {
     /// Python identity (`eq=False` or a plain class).
@@ -210,6 +214,7 @@ pub fn _context(
     report: Option<&Arc<reports::ProjectSQLRequirementVerification>>,
     source_map: Option<&Arc<maps::ProjectSQLSourceMapVerification>>,
     assessment: Option<&Arc<targets::ProjectSQLTargetAssessmentVerification>>,
+    rewrite: Option<&Arc<ProjectSQLRewrite>>,
 ) -> Result<Arc<_Context>, PortableRaise> {
     let report = match (report, assessment) {
         (Some(report), _) => report.clone(),
@@ -233,6 +238,7 @@ pub fn _context(
         report,
         source_map,
         assessment: assessment.cloned(),
+        rewrite: rewrite.cloned(),
     });
     _check_context(ast, &context, verification, assessment)?;
     Ok(context)
@@ -295,6 +301,12 @@ pub fn _check_context(
     if !plan.parameters.is_empty() || !plan.collects.is_empty() || !plan.unnests.is_empty() {
         return Err(unsupported().into());
     }
+    // Only certificates that the independent check accepts are observed.
+    if let Some(rewrite) = &context.rewrite
+        && check_project_sql_rewrite(ast, plan, rewrite).is_err()
+    {
+        return Err(invalid());
+    }
     Ok(())
 }
 
@@ -306,7 +318,30 @@ pub fn build_project_sql_plan_portable(
     source_map: Option<&Arc<maps::ProjectSQLSourceMapVerification>>,
     assessment: Option<&Arc<targets::ProjectSQLTargetAssessmentVerification>>,
 ) -> Result<Arc<ProjectSQLPlanPortable>, PortableRaise> {
-    let context = _context(ast, verification, report, source_map, assessment)?;
+    _product(
+        ast,
+        _context(ast, verification, report, source_map, assessment, None)?,
+    )
+}
+
+/// The observation of a statement that `rewrite` rewrites: the default observation's records
+/// under a `rewritten_observation` root, which also holds `rewrite` (checked against the plan).
+pub fn build_project_sql_plan_rewrite_portable(
+    ast: &Ast,
+    verification: &Arc<ProjectSQLPlanVerification>,
+    rewrite: &Arc<ProjectSQLRewrite>,
+) -> Result<Arc<ProjectSQLPlanPortable>, PortableRaise> {
+    _product(
+        ast,
+        _context(ast, verification, None, None, None, Some(rewrite))?,
+    )
+}
+
+/// Encode a checked context, evaluate its document and check that it corresponds.
+fn _product(
+    ast: &Ast,
+    context: Arc<_Context>,
+) -> Result<Arc<ProjectSQLPlanPortable>, PortableRaise> {
     let (document, bindings) = _encode_context(ast, &context)?;
     let outcome = pure::evaluate_project_sql_plan_document(&document);
     if outcome.status == pure::Status::ResourceLimit {
@@ -918,10 +953,14 @@ impl Portable for _Context {
         "_Context"
     }
     fn kind(&self, _: &Encoder<'_>) -> R<&'static str> {
-        Ok("observation")
+        Ok(if self.rewrite.is_some() {
+            "rewritten_observation"
+        } else {
+            "observation"
+        })
     }
     fn fields(&self, e: &mut Encoder<'_>, _: &'static str) -> R<Vec<Field>> {
-        Ok(vec![
+        let mut fields = vec![
             e.field("plan", &self.verification.plan)?,
             e.field("report", &self.report.report)?,
             e.field("source_map", &self.source_map.source_map)?,
@@ -929,7 +968,11 @@ impl Portable for _Context {
                 "assessment",
                 self.assessment.as_ref().map(|a| &a.assessment),
             )?,
-        ])
+        ];
+        if let Some(rewrite) = &self.rewrite {
+            fields.push(e.field("rewrite", rewrite)?);
+        }
+        Ok(fields)
     }
 }
 

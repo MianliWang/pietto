@@ -20,6 +20,7 @@ use pietto_argparse::argparse::{
 };
 use pietto_cli_text::_terminal_text::{escape_unicode_controls, escape_unicode_controls_py};
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+use pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRuleSet;
 use pietto_project_base::_project::path_trust::{
     _fstat_state, _open_pinned_file, _verify_pinned_root, PathTrustError, ProjectFilesystemState,
     ProjectPinnedRoot, S_IFDIR, S_IFLNK, S_IFREG, stat_file_type,
@@ -57,7 +58,8 @@ use crate::_project::project_duckdb_emission::{
     DuckDBEmission, emit_duckdb_sql, serialize_duckdb_emission,
 };
 use crate::_project::project_sql_emission::{
-    EmissionOutcome, object, realize_project_sql, serialize_project_sql_emission,
+    EmissionOutcome, object, realize_project_sql, realize_project_sql_rewritten,
+    serialize_project_sql_emission,
 };
 use crate::_project::project_sql_emission_contract::{
     Blocker, InputError, MAX_INPUT_BYTES, Preparation, RELEASES, bounded_listing, canonical,
@@ -1311,7 +1313,14 @@ pub fn _emit_owner_at(
         );
     }
     // The oracle's realization raises RecursionError once a Python frame passes the limit.
-    let (outcome, deepest) = crate::frames::measure(frames, || realize_project_sql(ast, &prepared));
+    // `--rewrite-rules v1` reaches here only on PostgreSQL (MySQL refused it above).
+    let (outcome, deepest) = crate::frames::measure(frames, || {
+        if rewrites {
+            realize_project_sql_rewritten(ast, &prepared, ProjectSQLRewriteRuleSet::V1)
+        } else {
+            realize_project_sql(ast, &prepared)
+        }
+    });
     if deepest > crate::frames::RECURSION_LIMIT {
         return recursion(&pietto_plan::_project::project_sql_plan::Raised::new(
             "RecursionError",
