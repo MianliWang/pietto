@@ -81,6 +81,19 @@ optimizer and never a runtime one, so rows 88 and 89 work inside that
 boundary (PL.102, PL.105). The editor line is a work package of its own
 beside these phases (see below).
 
+On 2026-12-12 the owner set row 86's scope (PL.161 (4)): sparse arrays
+beyond `to_scipy_csr`'s 4,096 per dimension come as
+`pietto.interop.to_scipy_coo` ([SciPy](interop.md#scipy)), DLPack gets a
+paragraph of Pietto facts with no capsule export and no zero-copy promise
+([NumPy](interop.md#numpy)), and geospatial, RDKit and device-framework
+adapters are [deferred subjects](#deferred-subjects) whose latest point is the
+next breaking release's Gate 1, which has no date until the owner names the
+switch to `0.3.x` (PL.158 (3)). PL.109 (2)'s choice for Phase86 between
+waiting for Rust and thin glue is overtaken: Rust has been the only
+implementation since `0.2.4`, and an adapter follows PL.138 (2)'s split, its
+checks in `pietto-interop`, its data through PyArrow and its library calls in
+the PyO3 shell.
+
 Phase77's implementation is complete under its
 [completion audit](phases/phase-77/completion-audit.md), whose handoff
 names Phase78 next. On 2026-11-10 the owner
@@ -433,8 +446,8 @@ compiler, the CLI, `pietto lsp`, the execution drivers and `pietto.interop`
 move to Rust, and Python keeps only a PyO3 shell. From 2026-12-02 every part
 is ported at once, from `main` at `191f0eed`, toward full parity within two
 weeks (PL.119), and Phases 84, 87, 88 and 89 are built on Rust after full
-parity (PL.117); Phase86's Gate 1 chooses between waiting for Rust and thin
-glue. Rust lands on `main` layer by layer behind a second build entry, while
+parity (PL.117).
+Rust lands on `main` layer by layer behind a second build entry, while
 the default install stays the Python implementation and every release stays
 a `0.2.x`. One switch after full parity releases `0.2.4`, retires the Python
 implementation and ships native wheels for Linux x86-64 and aarch64, macOS
@@ -647,6 +660,11 @@ before its owner's Gate 1 takes it.
 | Database-native array and JSON columns; the `postgres_adbc` nested route | unscheduled; not supported at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them (D76.11, D80.06, PL.39) |
 | MySQL nested output and `JSON_TABLE` | the separate nested work package, at its own Gate 1 (D71.05, D77.32) |
 | pandas and Polars nesting; the Arrow data-analysis example; `compile_queries(...)`; `round` of a `Float` with digits | the owner's answer of 2026-11-15 to the lead's `0.2.1` plan, and for the example the lead's ruling under the owner's later instruction that day (J25, D75.03, D76.05, D80.06, PL.39): one level of nesting to the interop relief (PL.47, which revises PL.39 for that level), and other nesting to a Gate 1 after the nested work package that took Phase77 S24 (D77.32), which admits it before the Phase82 freeze or leaves it refused by the `pietto.interop` ledger row; `compile_queries(...)` after the forged-compiled trust decision, which PL.70 took, at the latest the Phase82 freeze; `round` to its Phase82 freeze ledger row; and the example, whose inputs Phase79 B1 and Phase80 S02 deliver, is delivered by the `0.2.1` interop guidance in [An Arrow table through DuckDB](interop.md#an-arrow-table-through-duckdb) |
+| Geospatial adapters: points, GeoArrow or WKB, GeoPandas and CRS | the owner, at a named use case, with a Bytes or geometry carrier for WKB or GeoArrow and a CRS stated as a declared fact, never inferred from values; at the latest the next breaking release's Gate 1 (PL.161 (4)) |
+| RDKit adapters: molecules from SMILES, Mol blocks, InChI and fingerprints | the owner, at a named use case and the owner's acceptance that RDKit's in-process C++ parsing may crash unpredictably and its logs may write the source text to stderr; at the latest the next breaking release's Gate 1 (PL.161 (4)) |
+| Device frameworks: GPU arrays, a DLPack or Arrow C Device export | the owner, at a named use case, with a GPU qualification host that the owner names, a device lifecycle contract and a reviewed FFI site; at the latest the next breaking release's Gate 1 (PL.161 (4)) |
+| `pietto.interop`'s data through the Arrow PyCapsule interface without PyArrow, which PL.138 (2) leaves for later | the owner, when a named library wants the data without PyArrow; at the latest the next breaking release's Gate 1 (PL.138 (2); the lead's reading at Phase86's Gate 1) |
+| pydata/sparse, Binsparse and n-dimensional sparse arrays | the lead, at the first Gate 1 that names a consumer |
 | Nested fuzz and high-intensity differential work; a readability benchmark | Phase81 (J25); its compile-time benchmark is delivered ([P08 record](phases/phase-81/route.md#p08-record)) |
 | The nested public format | frozen at the Phase82 freeze (`FREEZE_CURRENT`), by its [ledger](#phase82-freeze-ledger) row |
 | Multi-level collections and the refused nested combinations; a capture let that reads another capture let | the NestedRelation semantic owner and the ProjectSQLPlan owner; the scope and capture semantic owner; each at its first admission Gate 1 |

@@ -401,6 +401,13 @@ gets the same answer: a null would make an Int field float64 with NaN, losing
 first. A conversion that would give another dtype than the field's is refused
 with `ValueError`, never cast.
 
+Pietto exports no DLPack capsule, and `ResultBatch` has no `__dlpack__`.
+`to_numpy`'s array owns its memory and shares none with the batch, as above;
+what another library makes of it, through DLPack or otherwise, is NumPy's and
+that library's interchange, not Pietto's. Pietto makes no zero-copy, device or
+mutability promise for that interchange and provides no device memory, and
+PyTorch, JAX and CuPy are neither qualified nor tested.
+
 ## SciPy
 
 `to_scipy_csr(batch, row, column, value, shape)` takes three distinct
