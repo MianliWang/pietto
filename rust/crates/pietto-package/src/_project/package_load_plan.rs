@@ -217,33 +217,12 @@ pub fn _validate_dependency_occurrences(
     let mut errors = Vec::new();
 
     for (position, declaration) in declarations.iter().enumerate() {
-        let mut occurrence_errors = Vec::new();
-        let path = Some(declaration.path.as_str());
-        if !_is_strict_semver(&declaration.version) {
-            occurrence_errors.push(_error(
-                ProjectDiscoveryErrorKind::ConfigSchema,
-                "Package dependency version must be strict SemVer 2.0.0.",
-                path,
-            ));
-        }
-        if !_is_valid_content_digest_pin(&declaration.sha256) {
-            occurrence_errors.push(_error(
-                ProjectDiscoveryErrorKind::ConfigSchema,
-                "Package dependency sha256 must be exactly 64 lowercase hexadecimal characters.",
-                path,
-            ));
-        }
-        let resolved_path = _normalize_dependency_path(declaring_path, &declaration.path);
-        if resolved_path.is_none() {
-            occurrence_errors.push(_error(
-                ProjectDiscoveryErrorKind::ProjectPath,
-                "Package dependency path escapes the pinned project root.",
-                path,
-            ));
-        }
-        let Some(resolved_path) = resolved_path.filter(|_| occurrence_errors.is_empty()) else {
-            errors.extend(occurrence_errors);
-            continue;
+        let resolved_path = match _resolve_dependency_declaration(declaration, declaring_path) {
+            Ok(resolved_path) => resolved_path,
+            Err(occurrence_errors) => {
+                errors.extend(occurrence_errors);
+                continue;
+            }
         };
 
         let identity = PackageIdentity {
@@ -273,6 +252,46 @@ pub fn _validate_dependency_occurrences(
             Vec::new()
         },
         errors,
+    }
+}
+
+/// The project path that one dependency declaration of the package at `declaring_path` resolves
+/// to (the per-declaration part of `_validate_dependency_occurrences`, shared with the package
+/// stream decoder).
+///
+/// # Errors
+/// The errors of the declaration's version, pin and path.
+pub fn _resolve_dependency_declaration(
+    declaration: &PackageManifestDependency,
+    declaring_path: &str,
+) -> Result<String, Vec<Error>> {
+    let mut errors = Vec::new();
+    let path = Some(declaration.path.as_str());
+    if !_is_strict_semver(&declaration.version) {
+        errors.push(_error(
+            ProjectDiscoveryErrorKind::ConfigSchema,
+            "Package dependency version must be strict SemVer 2.0.0.",
+            path,
+        ));
+    }
+    if !_is_valid_content_digest_pin(&declaration.sha256) {
+        errors.push(_error(
+            ProjectDiscoveryErrorKind::ConfigSchema,
+            "Package dependency sha256 must be exactly 64 lowercase hexadecimal characters.",
+            path,
+        ));
+    }
+    let resolved_path = _normalize_dependency_path(declaring_path, &declaration.path);
+    if resolved_path.is_none() {
+        errors.push(_error(
+            ProjectDiscoveryErrorKind::ProjectPath,
+            "Package dependency path escapes the pinned project root.",
+            path,
+        ));
+    }
+    match resolved_path {
+        Some(resolved_path) if errors.is_empty() => Ok(resolved_path),
+        _ => Err(errors),
     }
 }
 
@@ -427,15 +446,7 @@ pub fn _load_dependency_package(
         })
         .collect();
     let Some(content) = content_result.content else {
-        let errors = content_result
-            .errors
-            .iter()
-            .map(|error| {
-                let mut renamed = ProjectDiscoveryError::clone(error);
-                renamed.message = format!("{prefix}{}", error.message);
-                Arc::new(renamed)
-            })
-            .collect();
+        let errors = _dependency_errors(&occurrence.coordinate, &content_result.errors);
         return (None, errors, diagnostics);
     };
     let loaded = LoadedDependencyPackage {
@@ -450,6 +461,20 @@ pub fn _load_dependency_package(
 #[must_use]
 pub fn _dependency_prefix(coordinate: &PackageCoordinate) -> String {
     format!("In dependency package {}: ", _coordinate_text(coordinate))
+}
+
+/// `errors` of a dependency's content, each named by the `coordinate` its entry declares.
+#[must_use]
+pub fn _dependency_errors(coordinate: &PackageCoordinate, errors: &[Error]) -> Vec<Error> {
+    let prefix = _dependency_prefix(coordinate);
+    errors
+        .iter()
+        .map(|error| {
+            let mut renamed = ProjectDiscoveryError::clone(error);
+            renamed.message = format!("{prefix}{}", error.message);
+            Arc::new(renamed)
+        })
+        .collect()
 }
 
 /// py: `_project/package_load_plan.py:385`

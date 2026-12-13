@@ -512,17 +512,28 @@ pub fn _read_trusted_package_file_at(
         return Err(root_error);
     }
     if content.len() > byte_limit {
-        return Err(_error(
-            kind,
-            &format!("{label} exceeds the maximum supported size of {byte_limit} bytes."),
-            Some(logical_path),
-        ));
+        return Err(_oversize_error(kind, label, byte_limit, logical_path));
     }
     Ok(_PackageFileContent {
         logical_path: logical_path.to_owned(),
         content,
         opened_state,
     })
+}
+
+/// The error of a package file over its `byte_limit` (shared with the package stream decoder).
+#[must_use]
+pub fn _oversize_error(
+    kind: ProjectDiscoveryErrorKind,
+    label: &str,
+    byte_limit: usize,
+    logical_path: &str,
+) -> Error {
+    _error(
+        kind,
+        &format!("{label} exceeds the maximum supported size of {byte_limit} bytes."),
+        Some(logical_path),
+    )
 }
 
 /// py: `_project/package_loader.py:739`: capture one package file parent without following

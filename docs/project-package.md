@@ -313,6 +313,34 @@ not match the declared root sha256 (found <64 hex>).", with the digest the
 files have now), and a stale dependency pin states no digest, so that a pin is
 never copied from the error into another package's manifest unseen.
 
+The pin is also the SHA-256 of the package's stream: one file that carries
+the package, whose bytes are exactly what `package_digest.py` hashes (the tag,
+then the manifest's record, then each asset's record in the manifest's order).
+This script writes the stream of one package directory, and `sha256sum` of the
+file prints the pin that `package_digest.py` prints:
+
+```python
+# package_pack.py: python package_pack.py shop/pkg > shop.stream
+import sys
+import tomllib
+from pathlib import Path
+
+package = Path(sys.argv[1])
+manifest = (package / "pietto-package.toml").read_bytes()
+records = [("pietto-package.toml", manifest)]
+for asset in tomllib.loads(manifest.decode("utf-8"))["assets"]:
+    records.append((asset["path"], (package / asset["path"]).read_bytes()))
+stream = sys.stdout.buffer
+stream.write(b"pietto-package-content-v1\0")
+for path, content in records:
+    name = path.encode("utf-8")
+    stream.write(len(name).to_bytes(8, "big") + name)
+    stream.write(len(content).to_bytes(8, "big") + content)
+```
+
+A stream holds nothing else: no directory entry, link, file mode or
+compression, and no file that its manifest does not list.
+
 `[capability_environment]` is read as configuration only: no command
 evaluates the portability of its targets (the capability-portability report of
 `explain --project` was retired in `0.2.5`). A target looks like this:
@@ -342,6 +370,24 @@ depends on it. A package may also declare
 `[[dependencies]]` (`namespace`, `name`, `version`, `sha256`, and a `path` to
 the dependency's directory relative to the declaring package), each pinned by
 its own digest, which is required; the next section has an example.
+
+An entry may also name a `source`, where the dependency's stream can be
+fetched: an https location such as `https://pkgs.example/streams`, under
+which the stream is the file named by its pin. A `source` is `https://`, a
+host name of at most 253 bytes in two or more labels of 1 to 63 lowercase
+letters, digits and hyphens (none starting or ending with a hyphen, the last
+not a number: neither all digits nor `0x` followed by any hex digits), then
+any number of `/` segments of letters, digits, `-`, `.`, `_` and `~`, at most
+1,024 bytes in all, with one spelling: no port, IP address, user
+information, query, fragment, percent-escape, `.` or `..` segment, or
+trailing `/`. The pin alone decides what is accepted, whatever the source
+serves. Every command checks the spelling, and an invalid one is
+`config_schema` (`Package manifest dependencies[N].source is not a valid https
+location: <reason>.`, where the reason is `length`, `scheme`, `character`,
+`query or fragment`, `user information`, `host`, `port` or `path`); no command
+reads the location. Two entries of one manifest that differ only in their
+`source` conflict, and the conflict names each `source`. `0.2.5` and earlier
+refuse a manifest whose entry has a `source`.
 
 ## Compiling a package-root project
 

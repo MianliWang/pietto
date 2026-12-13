@@ -8,3 +8,4 @@ pub mod package_loader;
 pub mod package_locator;
 pub mod package_manifest;
 pub mod package_rejection;
+pub mod package_stream;

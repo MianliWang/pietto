@@ -100,6 +100,7 @@ fn test_normalizes_exact_v1_root_aots_and_logical_manifest_path() {
         version: _,
         sha256: _,
         path: _,
+        source: _,
     } = &*dependencies[0];
     // `#[non_exhaustive]` outside the crate: the three fields by name.
     let _ = (
@@ -124,6 +125,7 @@ fn test_normalizes_exact_v1_root_aots_and_logical_manifest_path() {
                 version: "not-yet-semver".to_owned(),
                 sha256: "not-yet-sha256".to_owned(),
                 path: "../dependencies/demo".to_owned(),
+                source: None,
             })],
             capability_requirements: None,
         }
@@ -270,6 +272,7 @@ fn test_private_carriers_reject_unsupported_inputs_and_construct_fresh_values() 
         version: "version".to_owned(),
         sha256: "sha".to_owned(),
         path: ".".to_owned(),
+        source: None,
     };
     dependency.__post_init__().unwrap();
     let manifest = PackageManifest {

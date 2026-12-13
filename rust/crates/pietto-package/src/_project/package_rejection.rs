@@ -135,13 +135,18 @@ fn repr(text: &str) -> String {
     repr_str(&PyStr::from(text))
 }
 
-/// py: `_project/package_rejection.py:146`
+/// py: `_project/package_rejection.py:146`; ` source=` (Phase84) only for an entry that has one,
+/// so that two entries differing only there show why they conflict.
 #[must_use]
 pub fn _occurrence_text(occurrence: &PackageDependencyOccurrence) -> String {
     let declaring = _coordinate_text(_package_coordinate(&occurrence.declaring_package));
     let dependency = _coordinate_text(&occurrence.coordinate);
+    let source = match &occurrence.declaration.source {
+        Some(source) => format!(" source={}", repr(source)),
+        None => String::new(),
+    };
     format!(
-        "{declaring} --dependency[{}] path={} resolved={}--> {dependency}",
+        "{declaring} --dependency[{}] path={} resolved={}{source}--> {dependency}",
         occurrence.position,
         repr(&occurrence.declaration.path),
         repr(&occurrence.resolved_project_path),

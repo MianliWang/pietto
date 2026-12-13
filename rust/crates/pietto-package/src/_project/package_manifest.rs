@@ -82,6 +82,9 @@ pub const _ASSET_KEYS: &[&str] = &["kind", "path"];
 /// py: `_project/package_manifest.py:56`
 pub const _DEPENDENCY_KEYS: &[&str] = &["namespace", "name", "version", "sha256", "path"];
 
+/// The optional keys of a `[[dependencies]]` entry (Phase84): each is an https location.
+pub const _DEPENDENCY_OPTIONAL_KEYS: &[&str] = &["source"];
+
 /// py: `_project/package_manifest.py:57`
 pub const _CAPABILITY_REQUIREMENT_KEYS: &[&str] = &[
     "domain",
@@ -216,6 +219,122 @@ pub fn _CONTENT_SHA256_PIN(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Who names an https location. What a manifest may name is the owner's question N1 (Phase84);
+/// [`_https_location_refusal`] is the one place its answer changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpsLocationAuthor {
+    /// `pietto fetch --from`: the user's own location, which may also name an IPv4 literal and
+    /// a port.
+    CommandLine,
+    /// A `[[dependencies]]` entry's `source`: a DNS name on the default port only.
+    Manifest,
+}
+
+/// The most bytes an https location has.
+pub const _HTTPS_LOCATION_BYTE_LIMIT: usize = 1024;
+
+/// The reason `location` is not one https location base, or `None` when it is one:
+/// `https://` HOST [`:` PORT] *(`/` SEGMENT), at most [`_HTTPS_LOCATION_BYTE_LIMIT`] bytes, with
+/// one spelling per location. The first failing check names the reason, in this order:
+/// `length`; `scheme`; `character` (a percent-escape, backslash, space, control or non-ASCII
+/// byte anywhere); `query or fragment`; `user information` (an `@` before the path); `host`;
+/// `port`; `path`. HOST is two or more lowercase letter-digit-hyphen labels of 1 to 63 bytes
+/// with no hyphen at either end, at most 253 bytes, whose last label is not a number (all
+/// digits, or `0x` and hex digits): a strict subset of the DNS names rustls' `ServerName`
+/// accepts. Only [`HttpsLocationAuthor::CommandLine`] may name an IPv4 dotted quad as HOST and
+/// a PORT (1 to 65535 with no leading zero, not 443). A SEGMENT is one or more of
+/// `A-Z a-z 0-9 - . _ ~` and never `.` or `..`, so there is no empty segment or trailing `/`.
+#[must_use]
+pub fn _https_location_refusal(
+    location: &str,
+    author: HttpsLocationAuthor,
+) -> Option<&'static str> {
+    if location.len() > _HTTPS_LOCATION_BYTE_LIMIT {
+        return Some("length");
+    }
+    let Some(rest) = location.strip_prefix("https://") else {
+        return Some("scheme");
+    };
+    if rest
+        .bytes()
+        .any(|b| matches!(b, b'%' | b'\\' | b' ') || b.is_ascii_control() || !b.is_ascii())
+    {
+        return Some("character");
+    }
+    if rest.contains(['?', '#']) {
+        return Some("query or fragment");
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if authority.contains('@') {
+        return Some("user information");
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let command_line = author == HttpsLocationAuthor::CommandLine;
+    if !(is_dns_name(host) || command_line && is_ipv4_literal(host)) {
+        return Some("host");
+    }
+    if port.is_some_and(|port| !(command_line && is_port(port))) {
+        return Some("port");
+    }
+    if path.is_some_and(|path| !path.split('/').all(is_path_segment)) {
+        return Some("path");
+    }
+    None
+}
+
+fn is_dns_name(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = labels[labels.len() - 1];
+    let is_number = last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    host.len() <= 253
+        && labels.len() >= 2
+        && !is_number
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        })
+}
+
+/// A dotted quad of decimal octets 0 to 255 with no leading zero.
+fn is_ipv4_literal(host: &str) -> bool {
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4 && octets.iter().all(|octet| is_decimal(octet, 255))
+}
+
+fn is_port(port: &str) -> bool {
+    is_decimal(port, 65535) && port != "0" && port != "443"
+}
+
+/// `0`, or digits with no leading zero, at most `max`.
+fn is_decimal(text: &str, max: u32) -> bool {
+    (1..=5).contains(&text.len())
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'))
+        && text.parse::<u32>().is_ok_and(|value| value <= max)
+}
+
+fn is_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
 /// py: `_project/package_manifest.py:148`
 pub const _MODULE_SOURCE_ASSET_KIND: &str = "module_source";
 
@@ -322,12 +441,14 @@ pub struct PackageManifestDependency {
     pub version: String,
     pub sha256: String,
     pub path: String,
+    /// Where the dependency's package stream can be fetched (Phase84); no compile reads it.
+    pub source: Option<String>,
 }
 impl PackageManifestDependency {
     /// py: line 220
     ///
     /// # Errors
-    /// `TypeError` for an empty field, `ValueError` for an invalid path.
+    /// `TypeError` for an empty field, `ValueError` for an invalid path or source.
     pub fn __post_init__(&self) -> Result<(), PyError> {
         for (field_name, value) in [
             ("namespace", &self.namespace),
@@ -344,6 +465,13 @@ impl PackageManifestDependency {
         if !_is_valid_dependency_path(&self.path) {
             return Err(value_error(
                 "Package manifest dependency path must be a relative path declaration.",
+            ));
+        }
+        if self.source.as_deref().is_some_and(|source| {
+            _https_location_refusal(source, HttpsLocationAuthor::Manifest).is_some()
+        }) {
+            return Err(value_error(
+                "Package manifest dependency source must be a valid https location.",
             ));
         }
         Ok(())
@@ -720,6 +848,7 @@ pub fn _normalize_package_manifest_at_path(
                 version,
                 sha256,
                 path,
+                source: optional_text(value, "source").map(str::to_owned),
             };
             dependency.__post_init__().expect("validated dependency");
             Arc::new(dependency)
@@ -1055,6 +1184,7 @@ pub fn _validate_document(
                 "assets",
                 ordinal,
                 _ASSET_KEYS,
+                &[],
                 _is_valid_asset_path,
             ));
         }
@@ -1067,6 +1197,7 @@ pub fn _validate_document(
                 "dependencies",
                 ordinal,
                 _DEPENDENCY_KEYS,
+                _DEPENDENCY_OPTIONAL_KEYS,
                 _is_valid_dependency_path,
             ));
         }
@@ -1074,7 +1205,8 @@ pub fn _validate_document(
     Ok(errors)
 }
 
-/// py: `_project/package_manifest.py:943`
+/// py: `_project/package_manifest.py:943`; each of `optional_keys` (Phase84) is an https location
+/// that a manifest names.
 #[must_use]
 pub fn _validate_entry(
     manifest_path: &str,
@@ -1082,6 +1214,7 @@ pub fn _validate_entry(
     collection: &str,
     ordinal: usize,
     keys: &[&str],
+    optional_keys: &[&str],
     path_validator: fn(&str) -> bool,
 ) -> Vec<_ErrorSpec> {
     let Value::Table(value) = value else {
@@ -1101,7 +1234,24 @@ pub fn _validate_entry(
             ));
         }
     }
-    for unknown_key in unknown_keys(value, keys) {
+    for key in optional_keys {
+        let message = match value.get(*key) {
+            None => continue,
+            Some(Value::Str(location)) => {
+                match _https_location_refusal(location, HttpsLocationAuthor::Manifest) {
+                    None => continue,
+                    Some(reason) => format!("is not a valid https location: {reason}"),
+                }
+            }
+            Some(_) => "must be a string when present".to_owned(),
+        };
+        errors.push(_schema_error(
+            manifest_path,
+            &format!("Package manifest {collection}[{ordinal}].{key} {message}."),
+        ));
+    }
+    let allowed: Vec<&str> = keys.iter().chain(optional_keys).copied().collect();
+    for unknown_key in unknown_keys(value, &allowed) {
         errors.push(_schema_error(
             manifest_path,
             &format!(

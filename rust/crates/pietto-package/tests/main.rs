@@ -25,6 +25,10 @@ mod manifest_capability_keys;
 mod manifest_oracle;
 #[path = "package_compilation.rs"]
 mod package_compilation;
+#[path = "package_source.rs"]
+mod package_source;
+#[path = "package_stream.rs"]
+mod package_stream;
 #[path = "plan_oracle.rs"]
 mod plan_oracle;
 
