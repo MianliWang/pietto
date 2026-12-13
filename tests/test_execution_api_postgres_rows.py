@@ -686,7 +686,7 @@ def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(query):
         execution.PostgresDeploymentPremise(schemas, True)  # type: ignore[misc]
     socket_host = access(host="/var/run/postgresql")
     for value in (1, 0, None, "true"):
-        premise = execution.PostgresDeploymentPremise(schemas, verify_keys=value)
+        premise = execution.PostgresDeploymentPremise(schemas, verify_keys=value)  # pyright: ignore[reportArgumentType]
         with pytest.raises(execution.RequestRejected) as refused:
             execution.execute(
                 query, route="postgres_rows", access=socket_host, premise=premise

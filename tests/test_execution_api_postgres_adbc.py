@@ -89,7 +89,8 @@ def test_adbc_refuses_a_verify_keys_that_is_not_a_bool(query):
     """Phase87: as on postgres_rows, with the ADBC premise's own word."""
     for value in (1, None):
         premise = execution.PostgresDeploymentPremise(
-            ("fixture", "pg_catalog"), verify_keys=value
+            ("fixture", "pg_catalog"),
+            verify_keys=value,  # pyright: ignore[reportArgumentType]
         )
         with pytest.raises(execution.RequestRejected) as refused:
             execution.execute(

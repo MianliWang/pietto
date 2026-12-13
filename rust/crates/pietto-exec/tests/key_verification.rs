@@ -216,9 +216,8 @@ fn template_on(family: &str, dir: &Path) -> Arc<ExecutionTemplate> {
         .unwrap_or_else(|| panic!("{}: not VERIFIED", dir.display()))
 }
 
-/// The `postgres_rows` request `execute()` prepares for the project in `dir`.
-fn request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
-    let template = template(dir);
+/// The `postgres_rows` request `execute()` prepares for the compiled project.
+fn request(template: &Arc<ExecutionTemplate>, verify_keys: bool) -> Arc<ExecutionRequest> {
     let access = Arc::new(PostgresAccess {
         host: "127.0.0.1".to_owned(),
         port: 5432,
@@ -230,7 +229,7 @@ fn request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
     });
     let schemas = vec!["p87".to_owned(), "pg_catalog".to_owned()];
     let owner = prepare_attempt(
-        &template,
+        template,
         access,
         "postgres_rows",
         schemas,
@@ -241,7 +240,7 @@ fn request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
         None,
         &supported(),
     )
-    .unwrap_or_else(|_| panic!("{}: no owner", dir.display()));
+    .expect("a request owner");
     owner.request.clone()
 }
 
@@ -251,7 +250,7 @@ fn keys(case: &str, query: &str) -> Vec<String> {
 }
 
 fn project_keys(dir: &Path) -> Vec<String> {
-    let request = request(dir, true);
+    let request = request(&template(dir), true);
     (keys_to_verify(&request).expect("keys").iter())
         .map(|key| {
             let columns: Vec<&str> = key.fields.iter().map(|f| f.column.as_str()).collect();
@@ -389,7 +388,7 @@ fn the_scan_quotes_the_request_names_collates_text_and_leaves_null_keys_out() {
     // The compiled request's scans, in its source order and then its key order.
     let count =
         format!("{JOIN}{GROUP}    select:\n        r = orders.region\n        n = count()\n");
-    let request = request(&project("scans", &count), true);
+    let request = request(&template(&project("scans", &count)), true);
     let scans: Vec<String> = (keys_to_verify(&request).expect("keys").iter())
         .map(|key| postgres_key_scan(key).expect("a scan"))
         .collect();
@@ -410,7 +409,7 @@ fn the_scan_quotes_the_request_names_collates_text_and_leaves_null_keys_out() {
 fn the_switch_is_part_of_the_request_state() {
     let count =
         format!("{JOIN}{GROUP}    select:\n        r = orders.region\n        n = count()\n");
-    let off = request(&project("state", &count), false);
+    let off = request(&template(&project("state", &count)), false);
     let premise = off.postgres_deployment.as_ref().expect("a premise");
     assert!(!premise.verify_keys);
     let on = ExecutionRequest {
@@ -444,8 +443,8 @@ fn the_switch_is_part_of_the_request_state() {
     );
 }
 
-/// The `mysql_rows` request `execute()` prepares for the MySQL project in `dir`.
-fn mysql_request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
+/// The `mysql_rows` request `execute()` prepares for the compiled MySQL project.
+fn mysql_request(template: &Arc<ExecutionTemplate>, verify_keys: bool) -> Arc<ExecutionRequest> {
     let access = Arc::new(MySQLAccess {
         host: "127.0.0.1".to_owned(),
         port: 3306,
@@ -460,7 +459,7 @@ fn mysql_request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
         transaction_observation: "performance_schema_own_transaction".to_owned(),
     });
     let owner = prepare_mysql_attempt(
-        &template_on("mysql", dir),
+        template,
         access,
         vec!["p87".to_owned()],
         verify_keys,
@@ -470,7 +469,7 @@ fn mysql_request(dir: &Path, verify_keys: bool) -> Arc<ExecutionRequest> {
         None,
         &supported(),
     )
-    .unwrap_or_else(|_| panic!("{}: no owner", dir.display()));
+    .expect("a request owner");
     owner.request.clone()
 }
 
@@ -527,8 +526,9 @@ fn the_mysql_switch_scans_the_keys_of_the_same_records() {
     let count =
         format!("{JOIN}{GROUP}    select:\n        r = orders.region\n        n = count()\n");
     let dir = project_in("mysql", "mysql_scans", SHAPES, SOURCES, "p87", &count);
-    assert!(!verify_keys(&mysql_request(&dir, false)));
-    let request = mysql_request(&dir, true);
+    let count_template = template_on("mysql", &dir);
+    assert!(!verify_keys(&mysql_request(&count_template, false)));
+    let request = mysql_request(&count_template, true);
     assert!(verify_keys(&request));
     let head = "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `p87`.";
     let scans: Vec<String> = (keys_to_verify(&request).expect("keys").iter())
@@ -546,7 +546,7 @@ fn the_mysql_switch_scans_the_keys_of_the_same_records() {
     );
     let readings = "    from readings\n    let c = customers\n    inner join c on readings.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n";
     let dir = project_in("mysql", "mysql_float", SHAPES, SOURCES, "p87", readings);
-    let request = mysql_request(&dir, true);
+    let request = mysql_request(&template_on("mysql", &dir), true);
     let keys = keys_to_verify(&request).expect("keys");
     let float = (keys.iter().find(|k| k.name == "readings")).expect("the Float key");
     assert_eq!(
@@ -776,13 +776,8 @@ fn verdict(result: &Result<Vec<String>, String>) -> String {
     }
 }
 
-/// (case, added rows, DDL, [(query, its text, the verdict on)]).
-type LiveCase<'a> = (
-    &'a str,
-    &'a [Row],
-    &'a str,
-    Vec<(&'a str, &'a str, &'a str)>,
-);
+/// (case, added rows, PostgreSQL DDL or MySQL settings, [(query, text, expected verdict)]).
+type LiveCase<'a, Setup> = (&'a str, &'a [Row], Setup, Vec<(&'a str, &'a str, &'a str)>);
 
 const ROUTES: [&str; 2] = ["postgres_rows", "postgres_adbc"];
 const ISOLATIONS: [&str; 2] = ["stable", "serializable"];
@@ -841,7 +836,7 @@ fn live_postgres_cells() {
     let negative_zero: &[Row] = &[("readings", &[I(30), F(-0.0)])];
     // `refused` is the attempt's own refusal as it opens (a relation qualification cannot find),
     // equal off and on.
-    let cases: Vec<LiveCase> = vec![
+    let cases: Vec<LiveCase<&str>> = vec![
         (
             "distinct",
             &[],
@@ -887,11 +882,7 @@ fn live_postgres_cells() {
         lay(&mut admin, ddl, &data);
         for (name, query, want) in queries {
             let template = template(&project(&format!("live_{case}_{name}"), query));
-            let keys = keys_to_verify(&request(
-                &project(&format!("keys_{case}_{name}"), query),
-                true,
-            ))
-            .expect("keys");
+            let keys = keys_to_verify(&request(&template, true)).expect("keys");
             let first = keys.iter().position(|k| duplicate(&data, k));
             let reference = if first.is_some() { "unique" } else { "pass" };
             if *want != "refused" {
@@ -1358,7 +1349,7 @@ fn live_mysql_cells() {
         ("readings", &[I(30), F(-0.0)]),
         ("wide", &[I(30), T("x"), F(-0.0)]),
     ];
-    let cases: Vec<(&str, &[Row], &[(&str, &str)], Vec<(&str, &str, &str)>)> = vec![
+    let cases: Vec<LiveCase<&[(&str, &str)]>> = vec![
         (
             "distinct",
             &[],
@@ -1409,16 +1400,24 @@ fn live_mysql_cells() {
             .copied()
             .collect();
         my_lay(&mut admin, &data);
+        // The server's temporary-table settings don't affect compilation. Use
+        // each case's template for both the expected keys and every live open.
+        let prepared: Vec<_> = queries
+            .iter()
+            .map(|(name, query, want)| {
+                let dir = my_project(&format!("my_{case}_{name}"), query);
+                let template = template_on("mysql", &dir);
+                let keys = keys_to_verify(&mysql_request(&template, true)).expect("keys");
+                (*name, template, keys, *want)
+            })
+            .collect();
         for (setting, values) in *settings {
             let (big, engine) = values.split_once(", ").expect("two values");
             let set = format!(
                 "SET GLOBAL big_tables = {big}, GLOBAL internal_tmp_mem_storage_engine = {engine}, SESSION big_tables = {big}, SESSION internal_tmp_mem_storage_engine = {engine}"
             );
             my_run(&mut admin, &[set.as_str()]);
-            for (name, query, want) in queries {
-                let dir = my_project(&format!("my_{case}_{name}"), query);
-                let template = template_on("mysql", &dir);
-                let keys = keys_to_verify(&mysql_request(&dir, true)).expect("keys");
+            for (name, template, keys, want) in &prepared {
                 let first = keys.iter().position(|k| duplicate(&data, k));
                 let reference = if first.is_some() { "unique" } else { "pass" };
                 assert_eq!(reference, *want, "{case} {name}: the in-process ==");
@@ -1437,11 +1436,11 @@ fn live_mysql_cells() {
                     let marker = format!("p87 {case} {setting} {name} {isolation}");
                     my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
                     let (off, session, _, _) =
-                        my_attempt(&template, &access, isolation, false, 20.0);
+                        my_attempt(template, &access, isolation, false, 20.0);
                     let off_log = my_log(&mut admin, session);
                     my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
                     let (on, session, bound, _) =
-                        my_attempt(&template, &access, isolation, true, 20.0);
+                        my_attempt(template, &access, isolation, true, 20.0);
                     let on_log = my_log(&mut admin, session);
                     println!("CELL {marker} off {} on {}", verdict(&off), verdict(&on));
                     cells += 2;

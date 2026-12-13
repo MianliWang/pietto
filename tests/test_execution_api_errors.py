@@ -219,11 +219,6 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
         route, scope = "postgres_rows", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE"
         access = execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD)
 
-        def premise(verify_keys):
-            return execution.PostgresDeploymentPremise(
-                ("fixture", "pg_catalog"), verify_keys=verify_keys
-            )
-
     else:
         import _pietto_sql_emission as probe
 
@@ -239,10 +234,12 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
             HOST, 3306, "app", "reader", PASSWORD, "/ca.pem", "reader"
         )
 
-        def premise(verify_keys):
-            return execution.MySQLDeploymentPremise(
-                ("phase66",), verify_keys=verify_keys
+    def premise(verify_keys):
+        if dialect == "postgres":
+            return execution.PostgresDeploymentPremise(
+                ("fixture", "pg_catalog"), verify_keys=verify_keys
             )
+        return execution.MySQLDeploymentPremise(("phase66",), verify_keys=verify_keys)
 
     query = execution.compile_query(
         project,
@@ -280,6 +277,8 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
             "access": access,
             "premise": premise(verify_keys),
         }
+        if dialect == "mysql":
+            request["parameters"] = {"low": 0, "label": None}
         recoverable = {
             **request,
             "source_requirements": (),
@@ -288,7 +287,7 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
         request.update(changes)
         recoverable.update(changes)
         details = []
-        for route in (
+        for invoke in (
             lambda: execution.save(workspace, query, **request),
             lambda: execution.save_recoverable(workspace, query, **recoverable),
             lambda: execution.recover(
@@ -307,7 +306,7 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
             lambda: execution.relay_live(workspace, query, **request, **sink),
         ):
             with pytest.raises(execution.RequestRejected) as refusal:
-                route()
+                invoke()
             assert refusal.value.__cause__ is None
             assert refusal.value.__context__ is None
             details.append((refusal.value.code, refusal.value.detail))

@@ -175,7 +175,7 @@ def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(parameterized
         execution.MySQLDeploymentPremise(("phase66",), True)  # type: ignore[misc]
     parameters = {"low": 1, "label": None}
     for value in (1, 0, None, "true"):
-        premise = execution.MySQLDeploymentPremise(("phase66",), verify_keys=value)
+        premise = execution.MySQLDeploymentPremise(("phase66",), verify_keys=value)  # pyright: ignore[reportArgumentType]
         with pytest.raises(execution.RequestRejected) as refused:
             execution.execute(
                 parameterized,

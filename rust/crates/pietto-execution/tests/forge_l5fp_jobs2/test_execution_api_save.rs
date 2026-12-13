@@ -513,6 +513,14 @@ pub(super) fn mysql_values_join() -> Value {
 fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
     use pietto_execution::execution::_access::{MySQLAccess, MySQLDeploymentPremise};
     use pietto_execution::py::Instance;
+    let mysql_premise = |verify_keys| {
+        Value::Object(Instance::MySQLDeploymentPremise(std::sync::Arc::new(
+            MySQLDeploymentPremise {
+                schemas: Value::Tuple(vec![s("phase66")]),
+                verify_keys: Value::Bool(verify_keys),
+            },
+        )))
+    };
     let mysql = (
         s("mysql_rows"),
         Value::Object(Instance::MySQLAccess(std::sync::Arc::new(MySQLAccess {
@@ -525,15 +533,30 @@ fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
             account: s("u"),
             roles: s("NONE"),
         }))),
-        Value::Object(Instance::MySQLDeploymentPremise(std::sync::Arc::new(
-            MySQLDeploymentPremise {
-                schemas: Value::Tuple(vec![s("phase66")]),
-                verify_keys: pietto_execution::py::Value::Bool(false),
-            },
-        ))),
+        mysql_premise(false),
+    );
+    // Even an unopened workspace must not be inspected before this refusal.
+    let query = mysql_values_join();
+    let got = save(
+        &not_opened('4'),
+        &query,
+        &op(),
+        &mysql.0,
+        &mysql.1,
+        &mysql_premise(true),
+        &limits(),
+        &s("stable"),
+        &Value::None,
+        &Value::None,
+        &Value::None,
+        supported(),
+    );
+    assert_eq!(
+        refusal(got.map(|_| ())),
+        ("PIE-R1002".to_owned(), "PREMISE_VERIFY_KEYS".to_owned())
     );
     refused_without_coordinates(
-        &mysql_values_join(),
+        &query,
         mysql,
         1,
         "values recovery",
