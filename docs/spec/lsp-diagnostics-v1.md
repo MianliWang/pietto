@@ -203,6 +203,13 @@ the existing diagnostic code, compiler order, source range, and `source` value
 message is the compiler message plus a newline and suggestion only when that
 suggestion is not already a substring of the message.
 
+For PIE-S2308 in HAVING and PIE-S2321 in ORDER BY, the compiler can suggest
+an existing SELECT alias when exactly one selected aggregate matches the
+repeated call. This applies to simple grouped queries with one input and
+no local bindings. For example, after `select revenue = sum(amount)`, the
+editor shows the same suggestion to use `revenue` for `having sum(amount) > 0`
+as the CLI and its JSON `suggestion` field.
+
 If the client sets
 `capabilities.textDocument.publishDiagnostics.relatedInformation` to `true`, a
 project diagnostic with related locations includes ordered

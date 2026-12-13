@@ -2360,7 +2360,7 @@ pub fn _format_diagnostic(diagnostic: &Diagnostic, fallback_path: &PyStr) -> PyS
         .as_ref()
         .filter(|path| !path.is_empty())
         .unwrap_or(fallback_path);
-    pycat!(
+    let line = pycat!(
         _escape_cli_text_py(path),
         format!(
             ":{}:{} {} {}: ",
@@ -2370,7 +2370,14 @@ pub fn _format_diagnostic(diagnostic: &Diagnostic, fallback_path: &PyStr) -> PyS
             _escape_cli_text(diagnostic.severity.value())
         ),
         _escape_cli_text_py(&diagnostic.message)
-    )
+    );
+    if matches!(diagnostic.code.as_str(), "PIE-S2308" | "PIE-S2321")
+        && let Some(hint) = &diagnostic.suggestion
+        && !diagnostic.message.contains(hint)
+    {
+        return pycat!(line, ". ", _escape_cli_text_py(hint));
+    }
+    line
 }
 
 /// py: `cli.py:1906` — one escaped path-prefixed CLI error.

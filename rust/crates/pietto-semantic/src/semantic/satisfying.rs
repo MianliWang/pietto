@@ -191,6 +191,22 @@ pub fn check_satisfying_clauses(
             false,
         );
         if !relation_diagnostics.is_empty() {
+            crate::semantic::group_by::suggest_grouped_outputs(
+                ast,
+                definition,
+                &input_schema,
+                std::iter::once(expression),
+                |name| {
+                    output_scope.get(name).is_some_and(|output| {
+                        output.supported
+                            && output
+                                .field
+                                .as_ref()
+                                .is_some_and(|field| field.resolved_type.kind != TypeKind::Unknown)
+                    })
+                },
+                &mut relation_diagnostics,
+            );
             diagnostics.extend(relation_diagnostics);
             continue;
         }

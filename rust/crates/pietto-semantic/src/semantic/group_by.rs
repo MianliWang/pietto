@@ -1322,7 +1322,8 @@ pub fn _grouped_order_by_diagnostics(
     };
     let no_lets = IndexMap::new();
     let mut diagnostics = Vec::new();
-    for item in &ast.get(clause).items {
+    let items = &ast.get(clause).items;
+    for item in items {
         let expression = ast.get(*item).expression;
         let Expr::NameExpr(name_id) = expression else {
             diagnostics.push(_grouped_order_by_unsupported_diagnostic(
@@ -1377,7 +1378,105 @@ pub fn _grouped_order_by_diagnostics(
             ));
         }
     }
+    if let Some(schema) = input_schema {
+        suggest_grouped_outputs(
+            ast,
+            *definition,
+            schema,
+            items.iter().map(|item| ast.get(*item).expression),
+            |name| output_scope.get(name).is_some_and(|o| o.supported),
+            &mut diagnostics,
+        );
+    }
     diagnostics
+}
+
+/// Only HAVING and grouped ORDER BY can read the selected output here.
+/// Match calls by resolved input field, retaining ambiguity across aliases.
+pub(super) fn suggest_grouped_outputs(
+    ast: &Ast,
+    definition: DerivedRelation,
+    schema: &Arc<RowSchema>,
+    roots: impl Iterator<Item = Expr>,
+    supported: impl Fn(&str) -> bool,
+    diagnostics: &mut [Arc<Diagnostic>],
+) {
+    use crate::semantic::aggregates::{child_expressions, semantic_aggregate_call_name};
+
+    if schema.is_unknown
+        || !diagnostics
+            .iter()
+            .any(|d| matches!(d.code.as_str(), "PIE-S2308" | "PIE-S2321"))
+    {
+        return;
+    }
+    let simple = match definition {
+        DerivedRelation::TableDef(id) => {
+            ast.get(id).join_clauses.is_empty() && ast.get(id).let_clause.is_none()
+        }
+        DerivedRelation::QueryDef(id) => {
+            ast.get(id).join_clauses.is_empty() && ast.get(id).let_clause.is_none()
+        }
+    };
+    if !simple {
+        return;
+    }
+    let key = |expr| {
+        let Expr::CallExpr(id) = expr else {
+            return None;
+        };
+        let call = ast.get(id);
+        if !call.aggregate_order_by.is_empty() || !ast.inlined_arguments(expr).is_empty() {
+            return None;
+        }
+        let function = semantic_aggregate_call_name(ast, expr)?;
+        let field = match call.arguments.as_slice() {
+            [] if function == "count" => None,
+            [arg] if ast.inlined_arguments(*arg).is_empty() => {
+                Some(_field_identity(ast, &definition, *arg, schema)?)
+            }
+            _ => return None,
+        };
+        Some((function, field))
+    };
+    let mut aliases = HashMap::new();
+    let mut names = HashSet::new();
+    for item in select_items(ast, definition) {
+        let Some(name) = _projection_output_name(ast, item) else {
+            continue;
+        };
+        if !names.insert(name.clone()) {
+            return;
+        }
+        if supported(&name)
+            && let Some(call) = key(ast.get(item).expression)
+        {
+            aliases
+                .entry(call)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(name));
+        }
+    }
+    if aliases.is_empty() {
+        return;
+    }
+    let mut pending: Vec<_> = roots.collect();
+    let mut hints = HashMap::new();
+    while let Some(expr) = pending.pop() {
+        if let Some(Some(name)) = key(expr).and_then(|call| aliases.get(&call)) {
+            hints.insert(crate::py::location(crate::py::span(ast, expr.raw())), name);
+        }
+        pending.extend(child_expressions(ast, expr));
+    }
+    for d in diagnostics {
+        if matches!(d.code.as_str(), "PIE-S2308" | "PIE-S2321")
+            && d.suggestion.is_none()
+            && let Some(name) = hints.get(&d.location)
+        {
+            Arc::make_mut(d).suggestion =
+                Some(format!("Use the selected output `{name}` here.").into());
+        }
+    }
 }
 
 /// py: `semantic/group_by.py:933`
@@ -2212,15 +2311,15 @@ pub fn _reads_unknown_row(
 }
 
 /// py: `semantic/group_by.py:1617` — PIE-S2102 for each `let:` name that the
-/// aggregate reads in `argument` over a row of unknown type where it reads
-/// none by value (`aggregate_reads_let_values`).
+/// aggregate cannot read over a row of unknown type. A percentile rename
+/// requires a resolved field, unlike an aggregate with general LET scope.
 pub fn unread_let_diagnostics(
     ast: &Ast,
     function_name: &str,
     argument: Expr,
     let_expansions: Option<&LetMap>,
 ) -> Vec<Arc<Diagnostic>> {
-    use crate::semantic::aggregates::aggregate_reads_let_values;
+    use crate::semantic::aggregates::aggregate_argument_can_use_let_scope;
 
     let empty = IndexMap::new();
     let lets = let_expansions.unwrap_or(&empty);
@@ -2229,7 +2328,7 @@ pub fn unread_let_diagnostics(
         return Vec::new();
     };
     if !lets.contains_key(&ast.get(id).name)
-        || aggregate_reads_let_values(ast, function_name, argument, Some(lets))
+        || aggregate_argument_can_use_let_scope(ast, function_name, argument, Some(lets))
     {
         return Vec::new();
     }

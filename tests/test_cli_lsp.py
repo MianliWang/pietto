@@ -179,7 +179,7 @@ def test_formatting_over_a_process() -> None:
                         "end": {"line": 3, "character": 0},
                     },
                     "newText": (
-                        "shape A:\r\n    id: Int  # \xe9\U0001d11e\r\n"
+                        "shape A:\r\n    id: Int  # \xe9\U0001d11e\r\n\r\n"
                         "relationship same(a, b: A): a.id == b.id\r\n"
                     ),
                 }
@@ -527,3 +527,55 @@ def test_versions_increase_and_the_last_publish_is_the_last_version(
             for item in cli_json("check", str(file))["diagnostics"]
             for at in [item["location"]]
         ]
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_grouped_alias_suggestions_need_one_matching_output(
+    tmp_path: Path, project: bool, duplicate: bool
+) -> None:
+    extra = ", second = sum(amount)" if duplicate else ""
+    text = f"""shape Order:
+    customer_id: Int
+    amount: Int
+source orders: Order = postgres.table("orders")
+query q:
+    from orders
+    group by customer_id
+    select customer_id, revenue = sum(orders.amount){extra}
+    having sum(amount) >= 2
+    order by sum(amount) desc, count()
+"""
+    path = tmp_path / "main.pietto"
+    path.write_text(text, encoding="utf-8")
+    uri = path.as_uri()
+    if project:
+        (tmp_path / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n',
+            encoding="utf-8",
+        )
+    arguments = ("--project", str(tmp_path)) if project else (str(path),)
+    original = cli_json("check", *arguments)["diagnostics"]
+    errors = io.StringIO()
+    with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+        cli.main(["check", *arguments])
+    client = ProcessClient()
+    client.send(
+        init(tmp_path) if project else init(), notify("initialized"), opened(uri, text)
+    )
+    while not any(item.get("version") == 1 for item in publishes(client.received, uri)):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    diagnostics = publishes(client.received, uri)[-1]["diagnostics"]
+    assert [item["code"] for item in diagnostics] == [item["code"] for item in original]
+    assert {item["code"] for item in diagnostics} == {"PIE-S2308", "PIE-S2321"}
+    hint = "Use the selected output `revenue` here."
+    assert errors.getvalue().count(hint) == (0 if duplicate else 2)
+    for item, before in zip(diagnostics, original, strict=True):
+        line = before["location"]["line"]
+        start = before["location"]["column"] - 1
+        matched = text.splitlines()[line - 1][start:].startswith("sum(")
+        expected = hint if matched and not duplicate else None
+        assert before["suggestion"] == expected
+        assert item["message"] == before["message"] + ("\n" + hint if expected else "")
+        assert item["range"]["start"] == {"line": line - 1, "character": start}

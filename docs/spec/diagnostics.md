@@ -107,6 +107,15 @@ such as `is None`, `| None`, `having` or `let name = expression`. A message may
 still describe a value with an internal term such as `null`; that text does not
 re-enable retired source spelling.
 
+For a repeated aggregate call in grouped HAVING (PIE-S2308) or ORDER BY
+(PIE-S2321), a single matching SELECT alias can give a suggestion such as
+``Use the selected output `revenue` here.`` This applies to one known input
+without JOIN or row bindings, for a direct field read or `count()`.
+Unqualified and qualified reads of the same field match. Multiple outputs
+for the same aggregate leave the suggestion empty. The CLI prints the
+suggestion after the message, JSON carries it in `suggestion` and the editor
+displays it below the message. The range stays on the rejected call.
+
 `PIE-S2104` also covers malformed calls of the closed scalar forms and of
 `string_agg`: unshadowed `Float` and `Text` each use a one-Int constructor
 boundary; `round` accepts only Decimal with an optional static scale in

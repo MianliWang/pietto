@@ -53,6 +53,26 @@ def test_grouped_satisfying_over_group_key_alias_is_accepted() -> None:
     assert _errors(result) == []
 
 
+@pytest.mark.parametrize(
+    ("selected", "repeated"),
+    [
+        ("sum(amount)", "sum(tax)"),
+        ("sum(amount)", "avg(amount)"),
+        ("sum(amount)", "sum(other.amount)"),
+        ("sum(status)", "sum(status)"),
+    ],
+)
+def test_having_does_not_suggest_a_different_or_invalid_output(
+    selected: str, repeated: str
+) -> None:
+    text = _grouped_relation(
+        projections=("region", f"total = {selected}"),
+        satisfying=f"{repeated} > 0",
+    )
+    diagnostics = run_json("check", text)["diagnostics"]
+    assert [d["suggestion"] for d in diagnostics if d["code"] == "PIE-S2308"] == [None]
+
+
 def test_no_group_satisfying_is_rejected() -> None:
     result = analysis(
         SOURCE_PREFIX + "table high_value_orders:\n"
