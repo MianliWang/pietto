@@ -20,8 +20,12 @@ use pietto_emit::_project::project_sql_emission_contract::{
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
+use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-use pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRuleSet;
+use pietto_plan::_project::project_sql_plan_rewrites::{
+    ProjectSQLRewrite, ProjectSQLRewriteRuleSet, check_project_sql_rewrite,
+    rewrite_project_sql_plan,
+};
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
 use pyvalue::PyStr;
 
@@ -64,6 +68,11 @@ pub fn contract(environment: &str) -> String {
 
 /// A new project directory of `SOURCE` under `contract`.
 pub fn project(name: &str, contract: &str) -> PathBuf {
+    project_of(name, SOURCE, contract)
+}
+
+/// A new project directory of `source` under `contract`.
+pub fn project_of(name: &str, source: &str, contract: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("rewrites_{}_{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -73,7 +82,7 @@ pub fn project(name: &str, contract: &str) -> PathBuf {
             "pietto.toml",
             "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
         ),
-        ("main.pietto", SOURCE),
+        ("main.pietto", source),
         ("contract.json", contract),
     ] {
         std::fs::write(root.join(file), text).expect("file");
@@ -378,4 +387,88 @@ fn the_recursion_limit_reads_the_default_alone_before_the_rewriter() {
         off.0
     );
     assert!(v1.0.contains(&form) && v1.1 == 1, "{}", v1.0);
+}
+
+/// One statement with three R1 sites (one an inline literal, a placeholder under bind-safe
+/// literals) and an R3 site over a GROUP BY's every-state key.
+const SITES: &str = "shape Row:
+    id: Int
+    v: Int | None
+source rows: Row = postgres.table(\"rows\")
+source others: Row = postgres.table(\"others\")
+table r:
+    from others
+    select:
+        v
+table by_v:
+    from rows
+    group by:
+        v
+    select:
+        v
+        n = count()
+query result:
+    from by_v
+    where v not in r and 5 not in r and n not in r
+    select distinct:
+        v
+        n
+";
+
+#[test]
+fn rewritten_bytes_do_not_depend_on_the_order_of_the_sites() {
+    // J4 (Phase88 S6): the rewriter's applications are bounded by the plan's site count (each
+    // a membership or a DISTINCT of the plan, at most once), a counted law and never a time
+    // limit; and the document is the same when the renderer and both emission verifiers read
+    // the checked records in reversed order, as a reversed visit of the sites would give them.
+    // Bind-safe literals need a parameter protocol to verify (PIE-B1004 otherwise).
+    let protocol =
+        ",{\"key\":\"parameter_protocol\",\"scope\":\"statement\",\"value\":\"postgres_extended\"}";
+    let root = project_of("order", SITES, &contract(protocol));
+    let context = _prepare_emission_context(&root, &"contract.json".into())
+        .unwrap_or_else(|_| panic!("context"));
+    for (policy, applications) in [
+        (ProjectSQLLiteralPolicy::PreserveLiterals, 4),
+        (ProjectSQLLiteralPolicy::BindSafeLiterals, 3),
+    ] {
+        let request = prepared(&context, policy);
+        let plan = request
+            .plan()
+            .unwrap_or_else(|raised| panic!("{}", raised.message));
+        let found = rewrite_project_sql_plan(&context.ast, &plan, ProjectSQLRewriteRuleSet::V1);
+        let sites = (plan.expressions.iter())
+            .filter(|e| matches!(e, ProjectSQLExpression::ProjectSQLRelationMembership(_)))
+            .count()
+            + plan.distincts.len();
+        assert_eq!(found.records.len(), applications, "{policy:?}");
+        assert!(applications <= sites, "{policy:?}: {sites} sites");
+        let reversed = Arc::new(ProjectSQLRewrite {
+            rule_set: found.rule_set,
+            records: found.records.iter().rev().cloned().collect(),
+        });
+        assert_eq!(
+            check_project_sql_rewrite(&context.ast, &plan, &reversed),
+            Ok(())
+        );
+        let default = realize_project_sql(&context.ast, &request);
+        let forward = realize_project_sql_rewritten(
+            &context.ast,
+            &request,
+            default.clone(),
+            ProjectSQLRewriteRuleSet::V1,
+        );
+        let backward = rewritten_or_default(
+            default.clone(),
+            &realize_project_sql(
+                &context.ast,
+                &Arc::new(PreparedEmission {
+                    rewrite: Some(reversed),
+                    ..(*request).clone()
+                }),
+            ),
+        );
+        assert_eq!(forward.status, "VERIFIED", "{policy:?}");
+        assert_ne!(document(&forward), document(&default), "{policy:?}");
+        assert_eq!(document(&backward), document(&forward), "{policy:?}");
+    }
 }

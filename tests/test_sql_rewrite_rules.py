@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from _pietto_harness_rewrite_differential import contract
 import _pietto_project_package as package_tree
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
@@ -53,45 +54,6 @@ AUTHORED = " IN (SELECT "
 
 def statement(key: str, value: Any) -> dict[str, Any]:
     return {"key": key, "scope": "statement", "value": value}
-
-
-def contract(*environment: dict[str, Any]) -> str:
-    def field(name: str, ordinal: int, nullable: bool) -> dict[str, Any]:
-        domain = {"kind": "int_range", "max": "5", "min": "-5"}
-        storage = {"kind": "pg_int4"}
-        representation = {"domain": domain, "nullable": nullable, "storage": storage}
-        return {
-            "column": name,
-            "name": name,
-            "ordinal": ordinal,
-            "representation": representation,
-        }
-
-    def source(name: str) -> dict[str, Any]:
-        return {
-            "fields": [field("id", 0, False), field("v", 1, True)],
-            "premises": [
-                {"key": "row_domain_matches", "scope": "source", "value": True},
-                {"key": "read_only_object", "scope": "source", "value": True},
-            ],
-            "relation": {"name": name, "namespace": "public"},
-            "scan": "relation_rows",
-            "selector": {"kind": "source", "module": "main.pietto", "name": name},
-        }
-
-    return json.dumps(
-        {
-            "environment": [
-                statement("client_encoding", "UTF8"),
-                statement("operator_environment", "builtin_only"),
-                statement("identifier_case", "quoted_exact"),
-                *environment,
-            ],
-            "format": "pietto.emission-contract.v1",
-            "sources": [source("t"), source("u")],
-            "target": {"family": "postgres", "release": "18.6"},
-        }
-    )
 
 
 def query(where: str, lets: str = "", select: str = "        id\n") -> str:

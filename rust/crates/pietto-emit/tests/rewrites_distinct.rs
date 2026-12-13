@@ -165,21 +165,7 @@ const CASES: &[(&str, bool)] = &[
 
 /// A new project directory of `SOURCE` under `contract`.
 fn project(name: &str, contract: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("rewrites_distinct_{}_{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("dir");
-    for (file, text) in [
-        (
-            "pietto.toml",
-            "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
-        ),
-        ("main.pietto", SOURCE),
-        ("contract.json", contract),
-    ] {
-        std::fs::write(root.join(file), text).expect("file");
-    }
-    root
+    crate::rewrites::project_of(&format!("distinct_{name}"), SOURCE, contract)
 }
 
 /// `pietto emit-sql` of query `name`: (exit code, stdout).

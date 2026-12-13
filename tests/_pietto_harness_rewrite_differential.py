@@ -156,7 +156,10 @@ def corpus_digest(seeds: range) -> str:
     return digest.hexdigest()
 
 
-def contract() -> str:
+def contract(*statements: dict[str, Any]) -> str:
+    """The PostgreSQL 18.6 contract of sources ``t`` and ``u``; ``statements`` join its
+    environment."""
+
     def field(name: str, ordinal: int, nullable: bool) -> dict[str, Any]:
         domain = {"kind": "int_range", "max": "5", "min": "-5"}
         representation = {
@@ -187,6 +190,7 @@ def contract() -> str:
         {"key": "client_encoding", "scope": "statement", "value": "UTF8"},
         {"key": "operator_environment", "scope": "statement", "value": "builtin_only"},
         {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"},
+        *statements,
     ]
     return json.dumps(
         {
