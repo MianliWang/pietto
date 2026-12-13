@@ -10,7 +10,7 @@ From `0.2.3` this contract is frozen within `0.2.x`: the six functions of
 [Calls](#calls) and what each returns, what each admits in
 [Field admission](#field-admission), the order of [Errors](#errors), and
 the five extras of
-[Installing](#installing) with their pins. `0.2.7` adds a seventh function,
+[Installing](#installing) with their pins. This revision adds a seventh function,
 `to_scipy_coo`, frozen in the same way from that release. A pin moves only
 after the cells that it covers are requalified, with the move in the release
 notes' upgrade section and no change of a function or of what it returns. A

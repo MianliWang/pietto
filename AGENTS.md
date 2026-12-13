@@ -268,7 +268,8 @@ paths, formatting, and ordinary hashes do not require new authority.
   the editor features of `pietto lsp`, its partial project analysis with the
   editor-only messages, the `duckdb_arrow` and `sqlite_file` routes,
   saved results, relay, jobs and R2, `pietto fetch` with the package stream
-  format and the manifest's `source` key, `pietto export-dbt`, the vocabulary file
+  format and the manifest's `source` key, `pietto export-dbt`, `pietto export-cube`,
+  the vocabulary file
   `pietto/vocabulary.json` for the editor extension, and the
   `--rewrite-rules` option of project `emit-sql` with its `rewrite_rules`
   keyword.

@@ -98,7 +98,7 @@ interchange mechanism. In particular:
 | Connections, statements, streaming, and cancellation | optional execution plane |
 | Public Python execution entry points: request checks, explicit route selection, attempt handles, result batches, terminal outcomes and error projection | public entry layer (`pietto.execution`); composes the compiler, compiled-bundle, compiled-template, execution and result owners, keeps trust, access and premise inputs caller-supplied, and never re-interprets syntax, schemas, identity, guards, source qualification or results |
 | Public Python project SQL compile entry: `compile_sql`, `compile_all_sql` and `SqlEmission` | public entry layer (`pietto.compiler`); a thin adapter over the project emission command owner that returns its document bytes and status, never re-interprets arguments, documents or statuses, and opens no execution route |
-| dbt project export | export plane: downstream of project SQL emission; consumes its VERIFIED outcomes and the emission contract, writes generated files, never runs them, and re-decides no emission, identity or key |
+| dbt and Cube project exports | The export plane consumes VERIFIED project SQL and the emission contract. It writes a dbt package or Cube YAML. Emission, identity and key decisions stay upstream. Neither exporter runs the generated SQL. |
 | Completed-result shape and transport | PiettoResultContract / Arrow |
 | pandas, Polars, NumPy, SciPy, plotting, domain, and device integration | explicit adapter planes |
 

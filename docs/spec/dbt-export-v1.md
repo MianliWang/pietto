@@ -2,7 +2,7 @@
 
 ## Status
 
-Alpha, added in `0.2.7`. `pietto export-dbt` turns a PostgreSQL project's
+Alpha. `pietto export-dbt` turns a PostgreSQL project's
 VERIFIED tables and queries and its emission contract into a new dbt
 package: one dbt model per selected statement, whose SQL is the statement's
 VERIFIED PostgreSQL SQL byte for byte, with its source lineage and an

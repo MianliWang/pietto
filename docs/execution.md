@@ -1580,7 +1580,7 @@ server's order and duplicates; only an `order by` fixes that order.
 empty result, without opening the handle. Pass batches rather than a handle to
 libraries: a library that accepts an iterable can iterate a handle and thereby
 open and consume its attempt. `pietto.interop` converts one batch into a pandas
-or Polars DataFrame, a NumPy array, a SciPy CSR or, from `0.2.7`, COO array or
+or Polars DataFrame, a NumPy array, a SciPy CSR or COO array or
 a Matplotlib artist ([Python interoperability](interop.md)).
 
 A collected field is an Arrow `list<item: struct<...> not null>`: one

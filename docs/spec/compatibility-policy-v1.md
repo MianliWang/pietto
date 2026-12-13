@@ -145,7 +145,7 @@ after a LEFT JOIN or MySQL's two branches of a FULL JOIN
 ([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
 A compile-time optimizer's
 rewrite comes only behind an option that a caller enables explicitly: no
-release through `0.2.6` has such an option, and `0.2.7` adds
+release through `0.2.6` has such an option, and the current revision adds
 [`--rewrite-rules`](../language.md#rewrite-rules), off by default, whose
 rule sets apply to PostgreSQL project emission only.
 
@@ -171,7 +171,7 @@ From `0.2.4`, these Python names are public:
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
   function of `0.2.4`, `0.2.5` or `0.2.6` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
-  `plot_line` and `plot_scatter`, and from `0.2.7` `to_scipy_coo`
+  `plot_line` and `plot_scatter`, and `to_scipy_coo`
   ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
   [execution reference](../execution.md) states.
@@ -261,7 +261,7 @@ in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
 [execution reference](../execution.md),
 [`pietto fetch`](../project-package.md#fetching-dependencies) with the package
 stream format and the manifest's `source` key, the
-[dbt export](dbt-export-v1.md#status), the
+[dbt export](dbt-export-v1.md#status), [Cube export](cube-export-v1.md#status), the
 [vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha) or the
 [rewrite rules option](../language.md#rewrite-rules). A change outside its
 clause is breaking.

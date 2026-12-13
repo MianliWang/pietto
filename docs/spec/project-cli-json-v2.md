@@ -261,6 +261,8 @@ packages and writes text only
 ([Fetching dependencies](../project-package.md#fetching-dependencies)).
 So is `export-dbt`, which writes a dbt package and one line of text and has
 no JSON mode ([dbt export](dbt-export-v1.md)).
+[Cube export](cube-export-v1.md) likewise writes only a YAML document to
+standard output on success.
 
 ## Exit Codes
 
