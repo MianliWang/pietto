@@ -3,6 +3,8 @@
 //! its own `mod` declarations resolve as they did at a crate root.
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
+#[path = "batch_tree.rs"]
+mod batch_tree;
 #[path = "cli_json_oracle.rs"]
 mod cli_json_oracle;
 #[path = "forge_l5fp_front2.rs"]

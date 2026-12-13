@@ -9,11 +9,18 @@ use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use pietto_cli_text::_batch_output::_publish_by_path;
+use pietto_cli_text::_batch_output::{_publish_by_path, Tree};
 use pietto_cli_text::forge_hooks::POINT;
 
 const ARTIFACTS: [&[u8]; 2] = [b"{\"item\":0}\n", b"{\"item\":1}\n"];
 const MANIFEST: &[u8] = b"{\"manifest\":true}\n";
+
+/// The emission batch's layout: `artifacts/NNNNNN.json`, then `manifest.json`.
+fn layout(artifacts: &[Vec<u8>]) -> Vec<(String, &[u8])> {
+    (artifacts.iter().enumerate())
+        .map(|(index, data)| (format!("artifacts/{index:06}.json"), data.as_slice()))
+        .collect()
+}
 
 /// `path_writer_calls()` off Windows: an `O_PATH` pin, a no-replace rename and a checked removal.
 fn pin(path: &Path) -> io::Result<File> {
@@ -91,15 +98,14 @@ fn test_path_writer_faults_never_modify_foreign_names() {
         Ok(())
     })));
     let before = open_descriptors();
-    let published = _publish_by_path(
-        &output,
-        &ARTIFACTS.map(<[u8]>::to_vec),
-        MANIFEST,
-        &|| true,
-        &pin,
-        &rename,
-        &remove,
-    );
+    let artifacts = ARTIFACTS.map(<[u8]>::to_vec);
+    let files = layout(&artifacts);
+    let tree = Tree {
+        directories: &["artifacts"],
+        files: &files,
+        completion: ("manifest.json", MANIFEST),
+    };
+    let published = _publish_by_path(&output, &tree, &|| true, &pin, &rename, &remove);
     POINT.set(None);
     assert!(published.is_err());
     assert_eq!(open_descriptors(), before);

@@ -1663,7 +1663,7 @@ pub fn _run_project_emit_sql_batch(
                     ("name", string(owner_name(&context.ast, owner))),
                 ]))
                 .map_err(_BatchStop::Unencodable)?,
-                path: canonical_bytes(&string(&format!("artifacts/{index:06}.json"))),
+                path: canonical_bytes(&string(&_artifact_path(index))),
             };
             item_bytes += item.parts().iter().map(|part| part.len()).sum::<usize>()
                 + usize::from(!items.is_empty());
@@ -1807,8 +1807,13 @@ pub fn _protected_current(protected: &[(PathBuf, (u64, u128))]) -> bool {
 
 const BATCH_PLATFORM: &str = "Safe batch directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; use stdout instead.";
 
+/// Artifact `index`'s path in the batch directory: the manifest names it, the writer makes it.
+fn _artifact_path(index: usize) -> String {
+    format!("artifacts/{index:06}.json")
+}
+
 /// py: `_project/project_sql_emission_cli.py:1040`: publish the complete batch only into new
-/// owned names.
+/// owned names: `artifacts/NNNNNN.json`, then `manifest.json`, the completion point.
 pub fn _publish_batch(
     output: &Path,
     artifacts: &[Vec<u8>],
@@ -1821,9 +1826,16 @@ pub fn _publish_batch(
             "Project inputs changed before output was written.",
         )];
     }
-    match pietto_cli_text::_batch_output::publish(output, artifacts, manifest, &|| {
-        _protected_current(protected)
-    }) {
+    let files: Vec<(String, &[u8])> = (artifacts.iter().enumerate())
+        .map(|(index, data)| (_artifact_path(index), data.as_slice()))
+        .collect();
+    let tree = pietto_cli_text::_batch_output::Tree {
+        directories: &["artifacts"],
+        files: &files,
+        completion: ("manifest.json", manifest),
+    };
+    match pietto_cli_text::_batch_output::publish(output, &tree, &|| _protected_current(protected))
+    {
         Ok(()) => vec![],
         Err(error) if pietto_cli_text::_batch_output::is_unsupported_platform(&error) => {
             vec![input_error("batch_output_platform", BATCH_PLATFORM)]

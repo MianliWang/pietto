@@ -13,11 +13,18 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use pietto_cli_text::_batch_output::_publish_by_path;
+use pietto_cli_text::_batch_output::{_publish_by_path, Tree};
 use pietto_ir::oracle_codec::{get, list, parse, s, s_ref};
 
 const ARTIFACTS: [&[u8]; 2] = [b"{\"item\":0}\n", b"{\"item\":1}\n"];
 const MANIFEST: &[u8] = b"{\"manifest\":true}\n";
+
+/// The emission batch's layout: `artifacts/NNNNNN.json`, then `manifest.json`.
+fn layout(artifacts: &[Vec<u8>]) -> Vec<(String, &[u8])> {
+    (artifacts.iter().enumerate())
+        .map(|(index, data)| (format!("artifacts/{index:06}.json"), data.as_slice()))
+        .collect()
+}
 
 fn pin(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags};
@@ -183,10 +190,15 @@ fn run(base: &Path, fault: &str, installed: &RefCell<Vec<String>>) -> String {
         remove(path, identity)
     };
 
+    let files = layout(&artifacts);
+    let tree = Tree {
+        directories: &["artifacts"],
+        files: &files,
+        completion: ("manifest.json", MANIFEST),
+    };
     match _publish_by_path(
         output,
-        &artifacts,
-        MANIFEST,
+        &tree,
         &inputs_current,
         &hooked_pin,
         &hooked_rename,

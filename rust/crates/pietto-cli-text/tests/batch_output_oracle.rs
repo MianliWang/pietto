@@ -9,11 +9,18 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use pietto_cli_text::_batch_output::{is_unsupported_platform, publish, supported};
+use pietto_cli_text::_batch_output::{Tree, is_unsupported_platform, publish, supported};
 use pietto_ir::oracle_codec::{b, get, list, parse, s, s_ref};
 use sha2::{Digest, Sha256};
 
 const MANIFEST: &[u8] = b"{\"manifest\": true}\n";
+
+/// The emission batch's layout: `artifacts/NNNNNN.json`, then `manifest.json`.
+fn layout(artifacts: &[Vec<u8>]) -> Vec<(String, &[u8])> {
+    (artifacts.iter().enumerate())
+        .map(|(index, data)| (format!("artifacts/{index:06}.json"), data.as_slice()))
+        .collect()
+}
 
 fn artifacts() -> Vec<Vec<u8>> {
     vec![
@@ -68,7 +75,13 @@ fn run(name: &str) -> String {
     if name != "relative" {
         output = std::env::current_dir().unwrap().join(output);
     }
-    match publish(&output, &artifacts, MANIFEST, &current) {
+    let files = layout(&artifacts);
+    let tree = Tree {
+        directories: &["artifacts"],
+        files: &files,
+        completion: ("manifest.json", MANIFEST),
+    };
+    match publish(&output, &tree, &current) {
         Ok(()) => "ok".to_owned(),
         Err(error) if is_unsupported_platform(&error) => format!("UnsupportedPlatform: {error}"),
         Err(error) => match error.raw_os_error() {

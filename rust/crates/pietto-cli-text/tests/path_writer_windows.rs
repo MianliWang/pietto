@@ -9,10 +9,17 @@ use std::cell::Cell;
 use std::path::Path;
 use std::process::Command;
 
-use pietto_cli_text::_batch_output::{publish, supported};
+use pietto_cli_text::_batch_output::{Tree, publish, supported};
 use pyvalue::oserror::{codes, errno};
 
 const MANIFEST: &[u8] = b"{\"manifest\":true}\n";
+
+/// The emission batch's layout: `artifacts/NNNNNN.json`, then `manifest.json`.
+fn layout(artifacts: &[Vec<u8>]) -> Vec<(String, &[u8])> {
+    (artifacts.iter().enumerate())
+        .map(|(index, data)| (format!("artifacts/{index:06}.json"), data.as_slice()))
+        .collect()
+}
 
 fn listing(root: &Path, at: &Path, out: &mut Vec<String>) {
     for entry in std::fs::read_dir(at).unwrap() {
@@ -68,10 +75,16 @@ fn windows_writer_holds_its_directories_and_never_replaces() {
     std::fs::create_dir(&base).unwrap();
     let output = base.join("batch");
     let artifacts = vec![b"{\"item\":0}\n".to_vec(), b"{\"item\":1}\n".to_vec()];
+    let files = layout(&artifacts);
+    let tree = Tree {
+        directories: &["artifacts"],
+        files: &files,
+        completion: ("manifest.json", MANIFEST),
+    };
 
     // While it writes, its handles share no deletion: renaming either directory is refused.
     let refused = Cell::new(0);
-    publish(&output, &artifacts, MANIFEST, &|| {
+    publish(&output, &tree, &|| {
         for directory in [output.clone(), output.join("artifacts")] {
             let error = pietto_winfs::rename(&directory, &base.join("moved")).unwrap_err();
             assert_eq!(errno(&error), Some(codes::EACCES), "{error}");
@@ -109,13 +122,13 @@ fn windows_writer_holds_its_directories_and_never_replaces() {
     // An existing name is never replaced or entered.
     std::fs::create_dir(&output).unwrap();
     std::fs::write(output.join("keep.txt"), b"KEEP").unwrap();
-    let error = publish(&output, &artifacts, MANIFEST, &|| true).unwrap_err();
+    let error = publish(&output, &tree, &|| true).unwrap_err();
     assert_eq!(errno(&error), Some(codes::EEXIST), "{error}");
     assert_eq!(std::fs::read(output.join("keep.txt")).unwrap(), b"KEEP");
 
     // A stale input removes everything the writer made.
     let stale = base.join("stale");
-    let error = publish(&stale, &artifacts, MANIFEST, &|| false).unwrap_err();
+    let error = publish(&stale, &tree, &|| false).unwrap_err();
     assert_eq!(error.to_string(), "project inputs changed");
     assert!(!stale.exists());
 

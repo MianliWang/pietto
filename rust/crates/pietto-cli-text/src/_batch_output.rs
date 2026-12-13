@@ -15,9 +15,52 @@
 
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use pietto_argparse::Version;
+
+/// What [`publish`] writes in its new directory, in this order: each of `directories`, then each
+/// of `files` at its relative path `<directory>/<name>` in one of them, and last `completion`
+/// at the top, the completion point. Each directory and name is one plain path component.
+#[derive(Debug)]
+pub struct Tree<'a> {
+    pub directories: &'a [&'a str],
+    pub files: &'a [(String, &'a [u8])],
+    pub completion: (&'a str, &'a [u8]),
+}
+
+/// One plain component: not empty, `.` or `..`, and no separator, root or prefix.
+fn plain_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        && components.next().is_none()
+}
+
+/// Each file's directory (its index in `tree.directories`) and name. The paths are the
+/// caller's own, so any other path is an internal fault, refused before anything is made.
+fn placed<'a>(tree: &Tree<'a>) -> io::Result<Vec<(usize, &'a str)>> {
+    let refused = |path: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("batch path refused: {path:?}"),
+        )
+    };
+    let mut names = tree.directories.iter().chain([&tree.completion.0]);
+    if let Some(name) = names.find(|name| !plain_name(name)) {
+        return Err(refused(name));
+    }
+    (tree.files.iter())
+        .map(|(path, _)| {
+            path.split_once('/')
+                .filter(|&(_, name)| plain_name(name))
+                .and_then(|(directory, name)| {
+                    let index = tree.directories.iter().position(|&d| d == directory)?;
+                    Some((index, name))
+                })
+                .ok_or_else(|| refused(path))
+        })
+        .collect()
+}
 
 /// py: `_batch_output.py:24` — an `OSError` subclass: safe batch output is unavailable here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,24 +106,24 @@ pub fn _descriptors_supported() -> bool {
     cfg!(target_os = "linux") && Path::new("/proc/self/fd").is_dir()
 }
 
-/// py: `_batch_output.py:259` — publish `manifest.json` and `artifacts/NNNNNN.json` under a new
-/// directory `output`; the installed and checked manifest is the completion point. On failure
-/// only what is still provably ours is removed.
+/// py: `_batch_output.py:259` — publish `tree` under a new directory `output` (the emission
+/// batch's is `artifacts/NNNNNN.json`, then `manifest.json`); the installed and checked
+/// completion file is the completion point. On failure only what is still provably ours is
+/// removed.
 ///
 /// # Errors
-/// `UnsupportedPlatform` where safe batch output is unavailable; any other `OSError`.
+/// `UnsupportedPlatform` where safe batch output is unavailable; `InvalidInput` for a path
+/// [`Tree`] does not admit; any other `OSError`.
 pub fn publish(
     output: &Path,
-    artifacts: &[Vec<u8>],
-    manifest: &[u8],
+    tree: &Tree<'_>,
     inputs_current: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     // `os.rename` raises FileExistsError on Windows instead of replacing.
     #[cfg(windows)]
     return _publish_by_path(
         output,
-        artifacts,
-        manifest,
+        tree,
         inputs_current,
         &windows::_pin_directory,
         &pietto_winfs::rename,
@@ -92,11 +135,11 @@ pub fn publish(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::publish(output, artifacts, manifest, inputs_current)
+        linux::publish(output, tree, inputs_current)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (output, artifacts, manifest, inputs_current);
+        let _ = (output, tree, inputs_current);
         Err(unsupported("safe batch directory output unavailable"))
     }
 }
@@ -393,16 +436,16 @@ type Held = (PathBuf, File, Option<(u64, u128)>);
 ///
 /// Each new owner-only directory is held by `pin` and checked against its path before every
 /// step. Each file is created exclusively under a temporary name, checked again, renamed into
-/// place and checked there; the manifest is renamed last. On failure only paths whose identity
-/// is still ours are removed, a directory by `remove` once its handle is closed.
+/// place and checked there; the completion file is renamed last. On failure only paths whose
+/// identity is still ours are removed, a directory by `remove` once its handle is closed.
 ///
 /// # Errors
-/// Any `OSError` (or what `pin`, `rename` or `remove` raise).
+/// `InvalidInput` for a path [`Tree`] does not admit; any `OSError` (or what `pin`, `rename` or
+/// `remove` raise).
 #[allow(clippy::too_many_lines)] // one Python function with its nested closures
 pub fn _publish_by_path(
     output: &Path,
-    artifacts: &[Vec<u8>],
-    manifest: &[u8],
+    tree: &Tree<'_>,
     inputs_current: &dyn Fn() -> bool,
     pin: Pin<'_>,
     rename: Rename<'_>,
@@ -411,6 +454,7 @@ pub fn _publish_by_path(
     use std::cell::RefCell;
     use std::io::Write;
 
+    let placed = placed(tree)?;
     let output_parent = path_parent(output);
     let parent = os_stat::stat(output_parent)?.identity();
     let held: RefCell<Vec<Held>> = RefCell::new(Vec::new());
@@ -483,16 +527,17 @@ pub fn _publish_by_path(
 
     let result = (|| -> io::Result<()> {
         new_directory(output)?;
-        let children = output.join("artifacts");
-        new_directory(&children)?;
-        for (index, data) in artifacts.iter().enumerate() {
+        for directory in tree.directories {
+            new_directory(&output.join(directory))?;
+        }
+        for (&(index, name), &(_, data)) in placed.iter().zip(tree.files) {
             namespace_current()?;
-            let path = children.join(format!("{index:06}.json"));
+            let path = output.join(tree.directories[index]).join(name);
             let identity = write_new(&mut temporary, &path, data, &namespace_current)?;
             created.push((path, identity, data));
         }
         let created = &created;
-        let before_manifest = || -> io::Result<()> {
+        let before_completion = || -> io::Result<()> {
             namespace_current()?;
             if !inputs_current() {
                 return Err(os_error("project inputs changed"));
@@ -504,13 +549,9 @@ pub fn _publish_by_path(
             }
             Ok(())
         };
-        // The installed and checked manifest is the completion point.
-        write_new(
-            &mut temporary,
-            &output.join("manifest.json"),
-            manifest,
-            &before_manifest,
-        )?;
+        // The installed and checked completion file is the completion point.
+        let (name, data) = tree.completion;
+        write_new(&mut temporary, &output.join(name), data, &before_completion)?;
         Ok(())
     })();
 
@@ -560,7 +601,7 @@ mod linux {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
     use rustix::io::Errno;
 
-    use super::{os_error, unsupported};
+    use super::{Tree, os_error, placed, unsupported};
     use crate::_output_file::path_name;
 
     /// py: `_batch_output.py:51` — `os.close`, whose error Linux makes moot: it releases a
@@ -762,6 +803,7 @@ mod linux {
 
     /// py: `_batch_output.py:171` — write `data` to an anonymous file, run `before_install`,
     /// then link it in as `name`; linkat creates the final name atomically and fails on EEXIST.
+    /// The `completion` file is not checked again once linked in.
     ///
     /// # Errors
     /// `OSError` (or what `before_install` raises).
@@ -770,7 +812,7 @@ mod linux {
         name: &Path,
         data: &[u8],
         before_install: &dyn Fn() -> io::Result<()>,
-        manifest: bool,
+        completion: bool,
     ) -> io::Result<FileIdentity> {
         #[cfg(feature = "forge-hooks")]
         crate::forge_hooks::point("write_new", name)?;
@@ -803,7 +845,7 @@ mod linux {
             name,
             AtFlags::SYMLINK_FOLLOW,
         )?;
-        if !manifest {
+        if !completion {
             let installed = rustix::fs::fstat(&descriptor)?;
             if _identity(&installed) != _identity(&state)
                 || installed.st_nlink != 1
@@ -867,27 +909,22 @@ mod linux {
             && _named_identity(directory, name)? == (identity.0, identity.1))
     }
 
-    fn artifact_name(index: usize) -> String {
-        format!("{index:06}.json")
-    }
-
     pub(super) fn publish(
         output: &Path,
-        artifacts: &[Vec<u8>],
-        manifest: &[u8],
+        tree: &Tree<'_>,
         inputs_current: &dyn Fn() -> bool,
     ) -> io::Result<()> {
+        let placed = placed(tree)?;
         let parent_path = match output.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
         let name = Path::new(path_name(output));
-        let children_name = Path::new("artifacts");
         let mut root: Option<OwnedFd> = None;
-        let mut children: Option<OwnedFd> = None;
         let mut root_id = None;
-        let mut children_id = None;
-        let mut created: Vec<(String, FileIdentity, &[u8])> = Vec::new();
+        // Each subdirectory made and pinned so far, with its identity.
+        let mut directories: Vec<(&Path, OwnedFd, (u64, u64))> = Vec::new();
+        let mut created: Vec<(usize, &Path, FileIdentity, &[u8])> = Vec::new();
         let mut parent: Option<OwnedFd> = None;
         let result = (|| -> io::Result<()> {
             let opened = rustix::fs::open(
@@ -901,44 +938,47 @@ mod linux {
             _close(_anonymous(parent)?);
             let root = OwnedFd::as_fd(root.insert(_new_directory(parent, name)?));
             root_id = Some(_identity(&rustix::fs::fstat(root)?));
-            let children = OwnedFd::as_fd(children.insert(_new_directory(root, children_name)?));
-            children_id = Some(_identity(&rustix::fs::fstat(children)?));
+            for directory in tree.directories {
+                let directory = Path::new(directory);
+                let descriptor = _new_directory(root, directory)?;
+                let identity = _identity(&rustix::fs::fstat(&descriptor)?);
+                directories.push((directory, descriptor, identity));
+            }
+            let directories = &directories;
             let namespace_current = || -> io::Result<()> {
                 if _identity(&rustix::fs::stat(parent_path)?) != _identity(&parent_state)
                     || Some(_named_identity(parent, name)?) != root_id
-                    || Some(_named_identity(root, children_name)?) != children_id
                 {
                     return Err(os_error("batch directory namespace changed"));
                 }
+                for (directory, _, identity) in directories {
+                    if _named_identity(root, directory)? != *identity {
+                        return Err(os_error("batch directory namespace changed"));
+                    }
+                }
                 Ok(())
             };
-            for (index, data) in artifacts.iter().enumerate() {
+            for (&(index, file), &(_, data)) in placed.iter().zip(tree.files) {
                 namespace_current()?;
-                let file = artifact_name(index);
-                let identity =
-                    _write_new(children, Path::new(&file), data, &namespace_current, false)?;
-                created.push((file, identity, data));
+                let (file, directory) = (Path::new(file), directories[index].1.as_fd());
+                let identity = _write_new(directory, file, data, &namespace_current, false)?;
+                created.push((index, file, identity, data));
             }
-            let before_manifest = || -> io::Result<()> {
+            let before_completion = || -> io::Result<()> {
                 namespace_current()?;
                 if !inputs_current() {
                     return Err(os_error("project inputs changed"));
                 }
-                for (file, identity, data) in &created {
+                for (index, file, identity, data) in &created {
                     // Filesystems may give successive writes the same timestamp.
-                    if !_matches_file(children, Path::new(file), identity, data)? {
+                    if !_matches_file(directories[*index].1.as_fd(), file, identity, data)? {
                         return Err(os_error("published artifact changed"));
                     }
                 }
                 Ok(())
             };
-            _write_new(
-                root,
-                Path::new("manifest.json"),
-                manifest,
-                &before_manifest,
-                true,
-            )?;
+            let (completion, data) = tree.completion;
+            _write_new(root, Path::new(completion), data, &before_completion, true)?;
             Ok(())
         })();
         if result.is_err()
@@ -949,30 +989,24 @@ mod linux {
                 // Root removal also needs an exclusively owned parent. Any OSError stops it.
                 let _ = (|| -> io::Result<()> {
                     if Some(_named_identity(parent.as_fd(), name)?) == root_id {
-                        if let Some(children) = &children
-                            && Some(_named_identity(root.as_fd(), children_name)?) == children_id
+                        for (index, (directory, descriptor, identity)) in
+                            directories.iter().enumerate().rev()
                         {
-                            {
-                                for (file, identity, data) in created.iter().rev() {
-                                    if _matches_file(
-                                        children.as_fd(),
-                                        Path::new(file),
-                                        identity,
-                                        data,
-                                    )? {
-                                        rustix::fs::unlinkat(
-                                            children.as_fd(),
-                                            file.as_str(),
-                                            AtFlags::empty(),
-                                        )?;
-                                    }
-                                }
-                                rustix::fs::unlinkat(
-                                    root.as_fd(),
-                                    children_name,
-                                    AtFlags::REMOVEDIR,
-                                )?;
+                            if _named_identity(root.as_fd(), directory)? != *identity {
+                                continue;
                             }
+                            for (_, file, identity, data) in
+                                created.iter().rev().filter(|file| file.0 == index)
+                            {
+                                if _matches_file(descriptor.as_fd(), file, identity, data)? {
+                                    rustix::fs::unlinkat(
+                                        descriptor.as_fd(),
+                                        *file,
+                                        AtFlags::empty(),
+                                    )?;
+                                }
+                            }
+                            rustix::fs::unlinkat(root.as_fd(), *directory, AtFlags::REMOVEDIR)?;
                         }
                         let owner = rustix::fs::fstat(parent)?;
                         if owner.st_uid == euid()
