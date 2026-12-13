@@ -139,11 +139,21 @@ fn membership_reads(audit: &Audit, reused: bool) -> usize {
 /// reading, and the next call reads them again (two calls never share it).
 #[test]
 fn membership_is_read_once_per_call() {
+    // Count the underlying walk as well. An owner could bypass the shared
+    // result entirely and leave no trace in the cache's audit.
+    let walks = || {
+        pietto_plan::forge_counters::calls()
+            .get(MEMBERSHIP)
+            .copied()
+            .unwrap_or(0)
+    };
     for modules in [1, 3] {
         let root = project("membership", modules);
         for _ in 0..2 {
+            let before = walks();
             let (code, audit) = emit(&root, &["--all"]);
             assert_eq!(code, 0, "{modules} modules");
+            assert_eq!(walks() - before, 1);
             assert_eq!(membership_reads(&audit, false), 1, "{audit:?}");
             assert!(membership_reads(&audit, true) >= 2 * modules, "{audit:?}");
         }
@@ -161,4 +171,47 @@ fn membership_is_read_once_per_call() {
         assert!(membership_reads(&audit, true) >= 1, "{audit:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn equal_module_paths_do_not_share_membership_between_authorities() {
+    use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
+    use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+    use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+    use pietto_plan::_project::project_sql_plan_source_maps::membership;
+    use pietto_project_base::_project::project_verification_scope::entry;
+    use std::sync::Arc;
+
+    let root = project("identity", 1);
+    let load = || {
+        let context = _prepare_emission_context(&root, &"contract.json".into())
+            .unwrap_or_else(|_| panic!("no emission context"));
+        let Outcome::EmissionOutcome(outcome) = _emit_owner(
+            &context,
+            &context.owners[0],
+            "postgres",
+            ProjectSQLLiteralPolicy::PreserveLiterals,
+            false,
+        ) else {
+            panic!("no outcome")
+        };
+        let plan = outcome
+            .artifact
+            .as_ref()
+            .and_then(|a| a.base())
+            .expect("verified")
+            .request
+            .plan()
+            .expect("plan");
+        (context, plan)
+    };
+    let (first, a) = load();
+    let (second, b) = load();
+    entry(|| {
+        let a = membership(&first.ast, &a).expect("first");
+        let b = membership(&second.ast, &b).expect("second");
+        assert_eq!(a.modules[0].path, b.modules[0].path);
+        assert!(Arc::ptr_eq(&a.modules[0], &first.modules[0]));
+        assert!(Arc::ptr_eq(&b.modules[0], &second.modules[0]));
+    });
 }

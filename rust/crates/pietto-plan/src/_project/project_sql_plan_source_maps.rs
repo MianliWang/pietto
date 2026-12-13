@@ -981,6 +981,8 @@ fn _membership(
     ast: &Ast,
     authority: &_ProjectModuleAttributionAuthority,
 ) -> Result<(Vec<Arc<ProjectLogicalModule>>, Members), Raised> {
+    #[cfg(feature = "forge-counters")]
+    crate::forge_counters::hit(MEMBERSHIP);
     // A block owner is met at its authored node; its definition view shares every clause
     // node and stands for that authored node.
     let mut owners: HashMap<(usize, NodeId), Arc<ProjectDeclarationOccurrence>> = HashMap::new();
