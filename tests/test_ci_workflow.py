@@ -672,7 +672,11 @@ def test_rust_cache_dates_back_each_layers_files_and_deletes_stale_builds(
     (target / "debug/build/pietto-a/7/run").mkdir()
     (target / "debug/build/pietto-a/8").mkdir()
     start = time.time()
+    assert not (target / "tmp").exists()
     ci_rust_cache.main(*(path.relative_to(tmp_path).as_posix() for path in (deps, own)))
+    # The tests' CARGO_TARGET_TMPDIR, which the save action deletes and cargo makes only when
+    # it compiles an integration test or a bench, is there before the tests run.
+    assert (target / "tmp").is_dir()
     assert capsys.readouterr().out == (
         "dated back 4 of 5 tracked rust/ files\ndeleted 6 stale builds of path crates\n"
         "dated 1 builds of Pietto's crates now\n"

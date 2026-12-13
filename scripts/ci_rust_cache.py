@@ -27,6 +27,14 @@ now, at one instant: the files it lists are older (dated back, or its build was 
 the third-party builds under it are older and of the same key, and a build that cargo makes
 in this run is newer, so what depends on it still rebuilds.
 
+Last, it makes rust/target/tmp, the tests' CARGO_TARGET_TMPDIR, on every run: cargo makes it
+only when it compiles an integration test or a bench, and the save action deletes it before
+the third-party layer is saved, so a run in which cargo compiles none of the job's integration
+tests or benches (both layers hit, as on a push that changes nothing under rust/, or a change
+only to unit-test code or to crates outside the job's selection) would start the tests without
+it, and a test that makes its directory there with create_dir fails with ENOENT unless another
+test happened to make the parent first.
+
 Usage: ci_rust_cache.py DEPS_MANIFEST OWN_MANIFEST  (an empty or missing manifest, a layer
 not restored, dates none of its files back). Runs from the repository root, with the
 runner's Python.
@@ -128,6 +136,7 @@ def main(deps: str, own: str) -> None:
     print(f"dated back {dated} of {tracked} tracked rust/ files")
     print(f"deleted {prune()} stale builds of path crates")
     print(f"dated {date_now()} builds of Pietto's crates now")
+    os.makedirs(os.path.join("rust", "target", "tmp"), exist_ok=True)
 
 
 if __name__ == "__main__":
