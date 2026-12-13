@@ -355,3 +355,61 @@ def test_bag_null_oracle_r1_triple_and_r3_distinct_laws() -> None:
     assert oracle.evaluate_project_bag_null_distinct(distinct, width=1) == distinct
     assert oracle.evaluate_project_bag_null_distinct(rows, width=1) == distinct
     assert oracle.evaluate_project_bag_null_distinct(rows, width=1) != rows
+
+
+def test_bag_null_oracle_r3_lemma_over_every_state_keys() -> None:
+    """R3 (docs/language.md, Rewrite rules): over every bounded bag, a DISTINCT whose input
+    has a key that holds in every state with NULLs equal, among the compared fields, is the
+    identity; a key the selection drops, or a declared key the data violates, is not one."""
+
+    values = (
+        oracle.project_bag_null(),
+        oracle.project_bag_int(1),
+        oracle.project_bag_int(2),
+    )
+    rows = [ProjectBagNullRow(values=(a, b)) for a in values for b in values]
+
+    def distinct(bag: ProjectFiniteBag, width: int) -> ProjectFiniteBag:
+        return oracle.evaluate_project_bag_null_distinct(bag, width=width)
+
+    dropped = violated = 0
+    for size in range(1, 4):
+        for chosen in combinations(rows, size):
+            for multiplicities in ((1,) * size, (2,) + (1,) * (size - 1)):
+                bag = ProjectFiniteBag(
+                    entries=tuple(
+                        ProjectBagNullEntry(row=row, multiplicity=m)
+                        for row, m in zip(chosen, multiplicities, strict=True)
+                    )
+                )
+                # GROUP BY v, its key {v} selected: the input is distinct already.
+                grouped = oracle.evaluate_project_bag_null_group_count(
+                    bag, width=2, keys=(1,)
+                )
+                assert distinct(grouped, 2) == grouped
+                # A DISTINCT below; an input of at most one row (LIMIT 1).
+                below = distinct(
+                    oracle.evaluate_project_bag_null_project(
+                        bag, width=2, positions=(1,)
+                    ),
+                    1,
+                )
+                assert distinct(below, 1) == below
+                one = ProjectFiniteBag(
+                    entries=(ProjectBagNullEntry(row=chosen[0], multiplicity=1),)
+                )
+                assert distinct(one, 2) == one
+                # The selection drops the key: equal counts merge.
+                counts = oracle.evaluate_project_bag_null_project(
+                    grouped, width=2, positions=(1,)
+                )
+                dropped += distinct(counts, 1) != counts
+                # A declared unique(id) the rows violate: GROUP BY id, v, then id alone.
+                by_both = oracle.evaluate_project_bag_null_group_count(
+                    bag, width=2, keys=(0, 1)
+                )
+                ids = oracle.evaluate_project_bag_null_project(
+                    by_both, width=3, positions=(0,)
+                )
+                violated += distinct(ids, 1) != ids
+    assert dropped > 0 and violated > 0

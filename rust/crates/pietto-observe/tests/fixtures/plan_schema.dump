@@ -5175,7 +5175,7 @@ S	1069	enum	1	736	-	-
 F	rule	1069
 F	rule_set	1066
 F	occurrences	28
-L	737	project_sql_rewrite_plan_evidence,project_sql_rewrite_effect_evidence
+L	737	project_sql_rewrite_plan_evidence,project_sql_rewrite_effect_evidence,project_sql_rewrite_key_evidence
 S	1070	ref	737	1	-	-
 S	1071	sequence	1	1	1070	-
 F	evidence	1071
@@ -5186,6 +5186,9 @@ F	expression	8
 L	738	field_read,inline_literal
 S	1072	enum	1	738	-	-
 F	operation	1072
+K	project_sql_rewrite_key_evidence	project_sql_rewrite_key_evidence
+F	distinct	8
+F	key	7
 K	rewritten_observation	rewritten_observation
 F	plan	0
 F	report	1

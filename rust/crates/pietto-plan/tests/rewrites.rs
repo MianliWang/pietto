@@ -196,7 +196,10 @@ fn r1_certifies_only_proven_sites() {
     let rules: Vec<_> = (ProjectSQLRewriteRuleSet::V1.registered().iter())
         .map(|registration| registration.rule)
         .collect();
-    assert_eq!(rules, [ProjectSQLRewriteRule::R1]);
+    assert_eq!(
+        rules,
+        [ProjectSQLRewriteRule::R1, ProjectSQLRewriteRule::R3]
+    );
 }
 
 #[test]
@@ -311,7 +314,7 @@ fn the_check_refuses_every_mutated_certificate() {
         (
             "another rule",
             mutate(&|c| c.rule = ProjectSQLRewriteRule::R3),
-            No::Rule,
+            No::Premise,
         ),
         (
             "the `and` nodes dropped",

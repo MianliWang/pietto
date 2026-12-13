@@ -282,7 +282,7 @@ fn test_rewriter_and_check_neither_search_nor_compute_provenance() {
         "ProjectIROutputValueFD.__post_init__",
     ];
     let (ast, completed, bundle, selected) = roots(
-        "shape Row:\n    id: Int\n    v: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource others: Row = postgres.table(\"others\")\ntable r:\n    from others\n    select:\n        v\nquery result:\n    from rows\n    where id > 0 and v not in r\n    select distinct:\n        id\n",
+        "shape Row:\n    id: Int\n    v: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource others: Row = postgres.table(\"others\")\ntable r:\n    from others\n    select:\n        v\ntable g:\n    from others\n    group by:\n        v\n    select:\n        v\n        n = count()\ntable d:\n    from g\n    select distinct:\n        v\nquery result:\n    from rows\n    where id > 0 and v not in r and v in d\n    select distinct:\n        id\n",
         false,
     );
     let upstream = calls();
@@ -306,8 +306,9 @@ fn test_rewriter_and_check_neither_search_nor_compute_provenance() {
     let built = count();
     let upstream = calls();
     let rewrite = rewrite_project_sql_plan(&ast, &plan, ProjectSQLRewriteRuleSet::V1);
-    // R1 certifies the WHERE's `not in`, and the check passes over its certificates.
-    assert_eq!(rewrite.records.len(), 1, "R1's site");
+    // R1 certifies the WHERE's `not in`, R3 `d`'s DISTINCT over its GROUP BY key; the check
+    // passes over their certificates.
+    assert_eq!(rewrite.records.len(), 2, "R1's and R3's sites");
     assert_eq!(check_project_sql_rewrite(&ast, &plan, &rewrite), Ok(()));
     // A certificate that passes every shared check (so the check reads the catalog) and fails
     // R1's premises (another shape).

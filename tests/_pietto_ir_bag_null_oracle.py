@@ -354,3 +354,50 @@ def evaluate_project_bag_null_distinct(
             ProjectBagNullEntry(row=entry.row, multiplicity=1) for entry in bag.entries
         )
     )
+
+
+def evaluate_project_bag_null_project(
+    bag: ProjectFiniteBag,
+    *,
+    width: int,
+    positions: tuple[int, ...],
+) -> ProjectFiniteBag:
+    """Evaluate a projection onto ``positions``: each row once per input row, so equal
+    projected rows add their multiplicities."""
+
+    _validate_input_bag(bag, width=width)
+    if not positions or any(not 0 <= position < width for position in positions):
+        raise ValueError("Oracle projection positions are outside its input row.")
+    counts: dict[ProjectBagNullRow, int] = {}
+    for entry in bag.entries:
+        row = ProjectBagNullRow(values=tuple(entry.row.values[i] for i in positions))
+        counts[row] = counts.get(row, 0) + entry.multiplicity
+    return ProjectFiniteBag(
+        entries=tuple(
+            ProjectBagNullEntry(row=row, multiplicity=count)
+            for row, count in counts.items()
+        )
+    )
+
+
+def evaluate_project_bag_null_group_count(
+    bag: ProjectFiniteBag,
+    *,
+    width: int,
+    keys: tuple[int, ...],
+) -> ProjectFiniteBag:
+    """Evaluate GROUP BY ``keys`` with ``count()``: one row per group, its key values then
+    its row count. NULLs are equal, as GROUP BY compares them."""
+
+    projected = evaluate_project_bag_null_project(bag, width=width, positions=keys)
+    return ProjectFiniteBag(
+        entries=tuple(
+            ProjectBagNullEntry(
+                row=ProjectBagNullRow(
+                    values=(*entry.row.values, project_bag_int(entry.multiplicity))
+                ),
+                multiplicity=1,
+            )
+            for entry in projected.entries
+        )
+    )

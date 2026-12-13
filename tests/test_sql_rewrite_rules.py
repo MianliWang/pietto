@@ -1,11 +1,12 @@
-"""Rule R1 of rewrite rule set v1 (docs/language.md, Rewrite rules).
+"""Rules R1 and R3 of rewrite rule set v1 (docs/language.md, Rewrite rules).
 
 With ``rewrite_rules="v1"`` a PostgreSQL 18.6 emission writes each top-level
 WHERE ``x not in r`` whose premises hold as R1's guarded NOT EXISTS reads of
-``r``'s block, and keeps every other site and every other statement as
-``off`` writes it, byte for byte. The bag/NULL oracle's lemma over every
-bounded ``r`` and ``x`` is tests/test_repo_relational_algebra.py's; the
-PostgreSQL 18.6 on/off differential is tests/_pietto_harness_rewrite_differential.py's.
+``r``'s block, and each ``select distinct`` whose input a key makes distinct
+in every database state as R3's plain SELECT, and keeps every other site and
+every other statement as ``off`` writes it, byte for byte. The bag/NULL
+oracle's lemmas are tests/test_repo_relational_algebra.py's; the PostgreSQL
+18.6 on/off differential is tests/_pietto_harness_rewrite_differential.py's.
 """
 
 from __future__ import annotations
@@ -97,10 +98,12 @@ def query(where: str, lets: str = "", select: str = "        id\n") -> str:
     return f"query q:\n{lets}    from t\n    where {where}\n    select:\n{select}"
 
 
-def write(root: Path, body: str, document: str | None = None) -> Path:
+def write(
+    root: Path, body: str, document: str | None = None, header: str = HEADER
+) -> Path:
     root.mkdir(parents=True)
     (root / "pietto.toml").write_text(probe.CONFIG, encoding="utf-8")
-    (root / "main.pietto").write_text(HEADER + body, encoding="utf-8")
+    (root / "main.pietto").write_text(header + body, encoding="utf-8")
     (root / "contract.json").write_text(document or contract(), encoding="utf-8")
     return root
 
@@ -251,3 +254,171 @@ def test_r1_is_refused_on_every_other_target(tmp_path: Path) -> None:
         refused = emit(root, "v1", dialect=dialect)
         assert "rewrite_rules_not_admitted_on_target" in details(refused), dialect
         assert b"NOT EXISTS" not in refused.document
+
+
+# R3's inputs: `t` declares `unique(id)`, which its rows may violate; `u` has no key.
+R3_HEADER = """shape Keyed:
+    id: Int
+    v: Int | None
+    keyed_id = unique(id)
+shape Row:
+    id: Int
+    v: Int | None
+source t: Keyed = postgres.table("t")
+source u: Row = postgres.table("u")
+table r:
+    from u
+    select:
+        v
+table grouped:
+    from u
+    group by:
+        v
+    select:
+        v
+        n = count()
+table distinct_v:
+    from u
+    select distinct:
+        v
+table first:
+    from u
+    select:
+        id
+        v
+    order by:
+        id
+    limit 1
+table nothing:
+    from u
+    select:
+        id
+    limit 0
+table total:
+    from u
+    select:
+        n = count()
+table by_both:
+    from t
+    group by:
+        id
+        v
+    select:
+        id
+        v
+        n = count()
+table ids:
+    from t
+    select distinct:
+        id
+"""
+FINAL_DISTINCT = "SELECT DISTINCT "
+
+
+def distinct_query(source: str, *fields: str, rest: str = "") -> str:
+    selected = "".join(f"        {field}\n" for field in fields)
+    return f"query q:\n    from {source}\n{rest}    select distinct:\n{selected}"
+
+
+def plain(sql: str) -> str:
+    """``sql`` with its last ``SELECT DISTINCT`` written as R3 writes it."""
+    head, _, tail = sql.rpartition(FINAL_DISTINCT)
+    return head + "SELECT " + tail
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        distinct_query("grouped", "v", "n"),
+        distinct_query("grouped", "v"),
+        distinct_query("u", "v", "n = count()", rest="    group by:\n        v\n"),
+        # A WHERE keeps the key; it reads no literal, so bind-safe needs no protocol.
+        distinct_query("grouped", "v", "n", rest="    where n > v\n"),
+        distinct_query("distinct_v", "v"),
+        distinct_query("first", "v"),
+        distinct_query("nothing", "id"),
+        # F2: the DISTINCT of `ids` makes its declared key hold in every state.
+        distinct_query("ids", "id"),
+    ],
+    ids=[
+        "group",
+        "group-key",
+        "same-block",
+        "where",
+        "distinct",
+        "limit-1",
+        "limit-0",
+        "lifted",
+    ],
+)
+def test_r3_writes_a_proven_distinct_as_a_plain_select(
+    tmp_path: Path, body: str
+) -> None:
+    root = write(tmp_path / "p", body, header=R3_HEADER)
+    for policy in ("preserve", "bind-safe"):
+        off, v1 = emit(root, "off", policy), emit(root, "v1", policy)
+        assert sql(v1) == plain(sql(off))
+        moved = {
+            key
+            for key, value in json.loads(off.document).items()
+            if json.loads(v1.document)[key] != value
+        }
+        assert moved == {"sql", "ranges"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # No key reaches the DISTINCT: a GLOBAL aggregate gets none yet.
+        distinct_query("total", "n"),
+        distinct_query("u", "n = count()"),
+        # F3: a violated declared key; F1: the declared key hides the GROUP BY's.
+        distinct_query("by_both", "id"),
+        distinct_query("by_both", "id", "v"),
+        distinct_query("t", "id"),
+        # The selection drops the GROUP BY key; the DISTINCT's own key never serves.
+        distinct_query("grouped", "n"),
+        distinct_query("u", "id", "v"),
+    ],
+    ids=[
+        "global",
+        "global-same-block",
+        "violated",
+        "hidden",
+        "declared",
+        "dropped",
+        "own",
+    ],
+)
+def test_every_unproven_distinct_keeps_the_default_bytes(
+    tmp_path: Path, body: str
+) -> None:
+    root = write(tmp_path / "p", body, header=R3_HEADER)
+    off = emit(root, "off")
+    assert FINAL_DISTINCT in sql(off)
+    assert emit(root, "v1") == off
+
+
+def test_r1_and_r3_rewrite_one_statement(tmp_path: Path) -> None:
+    body = distinct_query("grouped", "v", "n", rest="    where v not in r\n")
+    root = write(tmp_path / "p", body, header=R3_HEADER)
+    off, v1 = sql(emit(root, "off")), sql(emit(root, "v1"))
+    assert (off.count(GUARD), off.count(AUTHORED), off.count(FINAL_DISTINCT)) == (
+        0,
+        1,
+        1,
+    )
+    assert (v1.count(GUARD), v1.count(AUTHORED), v1.count(FINAL_DISTINCT)) == (1, 0, 0)
+
+
+def test_an_r3_site_the_default_blocks_keeps_its_document(tmp_path: Path) -> None:
+    tight = statement("resource_limits", {"sql_bytes": 64})
+    root = write(
+        tmp_path / "tight",
+        distinct_query("grouped", "v", "n"),
+        contract(tight),
+        R3_HEADER,
+    )
+    blocked = emit(root, "off")
+    assert details(blocked) == ["sql_byte_limit"]
+    assert emit(root, "v1") == blocked

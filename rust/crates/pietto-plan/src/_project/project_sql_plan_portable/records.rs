@@ -2595,8 +2595,8 @@ impl Enc for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEviden
 }
 impl Portable for crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEvidence {
     fn type_key(&self) -> &'static str { "crate::_project::project_sql_plan_rewrites::ProjectSQLRewriteEvidence" }
-    fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok(match self { Self::Plan(_) => "project_sql_rewrite_plan_evidence", Self::Effect(..) => "project_sql_rewrite_effect_evidence" }) }
-    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(match self { Self::Plan(r) => vec![e.field("ref", r)?], Self::Effect(r, operation) => vec![e.field("expression", r)?, e.field("operation", operation)?] }) }
+    fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok(match self { Self::Plan(_) => "project_sql_rewrite_plan_evidence", Self::Effect(..) => "project_sql_rewrite_effect_evidence", Self::Key(..) => "project_sql_rewrite_key_evidence" }) }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(match self { Self::Plan(r) => vec![e.field("ref", r)?], Self::Effect(r, operation) => vec![e.field("expression", r)?, e.field("operation", operation)?], Self::Key(r, position, _) => vec![e.field("distinct", r)?, e.field("key", position)?] }) }
 }
 pub(super) fn node_kind(ast: &pietto_ast::ast_nodes::Ast, raw: pietto_ast::ast_nodes::NodeId) -> R<&'static str> {
     match ast.kind(raw) {

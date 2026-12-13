@@ -391,6 +391,19 @@ pub struct _Writer<'a> {
 }
 
 impl<'a> _Writer<'a> {
+    /// Phase88 88A: `site`, a project plan ref, is the site of a `rule` record of the request's
+    /// checked rewrite, so that rule's renderer writes its form there.
+    pub fn rewritten(
+        &self,
+        rule: pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule,
+        site: Option<&Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef>>,
+    ) -> bool {
+        let (WriterRequest::Project(request), Some(site)) = (&self.request, site) else {
+            return false;
+        };
+        (request.rewrite.as_ref()).is_some_and(|rewrite| rewrite.rewrites(rule, site))
+    }
+
     /// py: line 271
     pub fn new(ast: &'a Ast, request: &'a Arc<PreparedEmission>) -> Self {
         Self::of(
@@ -2268,7 +2281,14 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     let alias = scan.symbol.name.as_str();
     let reference = Subject::from(&body.boundaries[0].r#ref());
     w.syntax("SELECT ", "select", &reference)?;
-    if let Some(distinct) = &body.distinct {
+    // Phase88 88A R3 (`docs/language.md`, Rewrite rules): a DISTINCT over input already
+    // distinct, the site of an R3 record of the request's checked rewrite, is a plain SELECT.
+    if let Some(distinct) = &body.distinct
+        && !w.rewritten(
+            pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewriteRule::R3,
+            distinct.distinct.as_project().map(|d| &d.r#ref),
+        )
+    {
         w.syntax(
             "DISTINCT ",
             "distinct",

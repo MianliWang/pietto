@@ -1880,7 +1880,10 @@ operations retain existing behavior.
 DISTINCT preserves canonical output fields and gives non-global results a new
 quotient grain domain, including inputs with UNKNOWN grain. Sound GLOBAL or
 exact input LIMIT 0/1 posture remains at most one, with authored DISTINCT
-retained. Its own later LIMIT still limits the quotient result. Relation ORDER
+retained in the default compile; under `--rewrite-rules v1`, R3 writes a
+DISTINCT over a LIMIT 0/1 input as a plain SELECT
+([Rewrite rules](#rewrite-rules)). Its own later LIMIT
+still limits the quotient result. Relation ORDER
 must be determined by visible selected values or existing exact strict FD
 proof; PIE-S2340 rejects a hidden representative. Unsupported visible-field
 equivalence emits PIE-S2339 ERROR in all check modes, with no successful quotient.
@@ -1890,7 +1893,9 @@ JOIN inputs, across packages in a package-root project too. Single-file/LEGACY_F
 and old IR/SQL keep their existing availability boundaries. Private combined DISTINCT IR
 retains the exact visible comparison, quotient origin and ORDER/type proofs
 for independent verification and inspection, and project SQL emission
-(`emit-sql --project`) emits it as `SELECT DISTINCT`.
+(`emit-sql --project`) emits it as `SELECT DISTINCT` in the default compile;
+under `--rewrite-rules v1` it emits a plain `SELECT` where R3's premises hold
+([Rewrite rules](#rewrite-rules)).
 
 Single-match semantic checking is available through explicit private requests on
 completed EXPLICIT_MODULES roots. Ordinary authored compilation supplies no
@@ -7119,7 +7124,8 @@ caller asks for a rewrite rule set: `--rewrite-rules v1` in either
 - **Output.** No JSON document gains a member. The text output of a VERIFIED
   result gains one line, `rewrite_rules: v1`, after its `literal_policy:`
   line.
-- **Rule set `v1`.** It holds one rule, R1, below. A statement that the
+- **Rule set `v1`.** It holds two rules, R1 and R3, below, applied in that
+  order. A statement that the
   default compile does not verify keeps its default document, and so does a
   statement with no site that a `v1` rule proves, apart from the text line
   above. A site whose premises Pietto does not prove keeps its authored form,
@@ -7150,6 +7156,26 @@ Phase64 route lock's semantic laws:
 A `not in` in a SELECT item or under `or` or `not`, one whose `x` is a
 computed value or a placeholder, and one whose `r` fails premise (3) keep the
 default compile's form, as does every other test.
+
+**R3: a DISTINCT over distinct input as a plain SELECT.** Its law, in the
+same form:
+
+| Part | R3 |
+| --- | --- |
+| LHS | a `select distinct` as the default compile writes it: `SELECT DISTINCT f1, ..., fn FROM i` |
+| RHS | `SELECT f1, ..., fn FROM i`, the same block without `DISTINCT`; its ORDER BY and LIMIT stay |
+| Observation domain | the result rows with their multiplicities and values, NULLs included, and the errors the statement may raise |
+| Premises | the DISTINCT's input carries a key over fields that the DISTINCT compares, unique in every database state with NULLs equal, as DISTINCT compares them: the keys of a GROUP BY, the row of a `select distinct` below, the empty key of an input of at most one row (`limit 0` or `limit 1`), and their images through the operators that keep them, such as a projection that selects the key's fields or an inner JOIN that pairs two such keys. A key that rests on an authored `unique(...)`, which the data may violate, never serves, nor does a key whose origin the compiler cannot trace, a key that the selection drops, or the key that the removed DISTINCT itself gives |
+| Evidence | Proven from the operators. GROUP BY and DISTINCT both compare NULLs as equal, so their keys, and the empty key of at most one row, hold with NULLs equal in every database state; with such a key among the compared fields no two input rows are equal on those fields, so the DISTINCT removes no row and every multiplicity stays. R3 moves no expression, so it adds no error. Each rewrite carries a certificate that cites the key, which an independent check re-reads; the emission verifier admits the plain SELECT only where a checked certificate names its site. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
+| Counterexamples | A declared key: `orders` declares `unique(id)` but holds `(1, 'a')` and `(1, 'b')`, and `by_both` groups it by `id, name` with `n = count()`; `select distinct: id` over `by_both` returns `id = 1` once, where a plain SELECT returns it twice. A key the selection drops: `select distinct: n` over a relation grouped by `name` merges equal counts that a plain SELECT repeats |
+
+A DISTINCT that no such key reaches keeps the default compile's form. The JSON
+document of a statement that R3 rewrites differs from the default's only in
+its `sql` and that SQL's `ranges`. In `v1`, a declared key of a GROUP BY's
+input that survives the grouping hides the GROUP BY's own key, so
+`select distinct: id, name` over `by_both` keeps its DISTINCT although the
+GROUP BY makes it redundant; and a GLOBAL aggregate's one row carries no key
+yet, so a DISTINCT over it keeps its form.
 
 ## Diagnostics, IR, SQL, and output
 

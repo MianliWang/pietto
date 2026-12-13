@@ -1816,13 +1816,13 @@ static S1068: Shape = Shape { tags: &[Tag::Ref], domains: L735, enums: &[], item
 static S1069: Shape = Shape { tags: &[Tag::Sequence], domains: &[], enums: &[], items: Some(&S1068), keys: None };
 const L736: &[&str] = &["R1", "R3"];
 static S1070: Shape = Shape { tags: &[Tag::Enum], domains: &[], enums: L736, items: None, keys: None };
-const L737: &[&str] = &["project_sql_rewrite_plan_evidence", "project_sql_rewrite_effect_evidence"];
+const L737: &[&str] = &["project_sql_rewrite_plan_evidence", "project_sql_rewrite_effect_evidence", "project_sql_rewrite_key_evidence"];
 static S1071: Shape = Shape { tags: &[Tag::Ref], domains: L737, enums: &[], items: None, keys: None };
 static S1072: Shape = Shape { tags: &[Tag::Sequence], domains: &[], enums: &[], items: Some(&S1071), keys: None };
 const L738: &[&str] = &["field_read", "inline_literal"];
 static S1073: Shape = Shape { tags: &[Tag::Enum], domains: &[], enums: L738, items: None, keys: None };
 
-pub(super) static RECORD_RULES: [(&str, RecordRule); 567] = [
+pub(super) static RECORD_RULES: [(&str, RecordRule); 568] = [
     ("observation", RecordRule { domain: "observation", fields: &[FieldRule { name: "plan", shape: &S0 }, FieldRule { name: "report", shape: &S1 }, FieldRule { name: "source_map", shape: &S2 }, FieldRule { name: "assessment", shape: &S3 }] }),
     ("project_sql_plan_scope", RecordRule { domain: "project_sql_plan_scope", fields: &[FieldRule { name: "selected_owner", shape: &S4 }] }),
     ("project_sql_plan_ref", RecordRule { domain: "project_sql_plan_ref", fields: &[FieldRule { name: "scope", shape: &S5 }, FieldRule { name: "kind", shape: &S6 }, FieldRule { name: "position", shape: &S7 }] }),
@@ -2389,6 +2389,7 @@ pub(super) static RECORD_RULES: [(&str, RecordRule); 567] = [
     ("project_sql_rewrite_record", RecordRule { domain: "project_sql_rewrite_record", fields: &[FieldRule { name: "rule", shape: &S1070 }, FieldRule { name: "rule_set", shape: &S1067 }, FieldRule { name: "occurrences", shape: &S28 }, FieldRule { name: "evidence", shape: &S1072 }] }),
     ("project_sql_rewrite_plan_evidence", RecordRule { domain: "project_sql_rewrite_plan_evidence", fields: &[FieldRule { name: "ref", shape: &S8 }] }),
     ("project_sql_rewrite_effect_evidence", RecordRule { domain: "project_sql_rewrite_effect_evidence", fields: &[FieldRule { name: "expression", shape: &S8 }, FieldRule { name: "operation", shape: &S1073 }] }),
+    ("project_sql_rewrite_key_evidence", RecordRule { domain: "project_sql_rewrite_key_evidence", fields: &[FieldRule { name: "distinct", shape: &S8 }, FieldRule { name: "key", shape: &S7 }] }),
     ("rewritten_observation", RecordRule { domain: "rewritten_observation", fields: &[FieldRule { name: "plan", shape: &S0 }, FieldRule { name: "report", shape: &S1 }, FieldRule { name: "source_map", shape: &S2 }, FieldRule { name: "assessment", shape: &S3 }, FieldRule { name: "rewrite", shape: &S1066 }] }),
 ];
 

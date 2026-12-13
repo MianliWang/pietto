@@ -7,12 +7,17 @@ table ``r`` that reads ``v`` from ``u``, filtered or not, never limited,
 grouped or distinct; and a query ``q`` over ``t`` whose WHERE is an AND chain
 of one or two ``x not in r`` tests, ``x`` a field read or an inline literal,
 beside comparisons and NULL tests. Each such test is a site that R1 proves
-(docs/language.md, Rewrite rules). The campaign compiles ``q`` with the
+(docs/language.md, Rewrite rules). ``generate_distinct`` draws one case of
+the R3 profile: rows of ``u`` and a query ``q`` that is a ``select distinct``
+of fields keeping the key of an input distinct in every database state (a
+GROUP BY, in a table or in ``q``'s own block, a DISTINCT, LIMIT 1 or LIMIT
+0), now and then behind a WHERE that is a comparison or an R1 site. Each
+such DISTINCT is a site that R3 proves. The campaign compiles ``q`` with the
 public ``compile_sql`` under ``rewrite_rules="off"`` and ``"v1"``, runs both
 statements on one owned PostgreSQL 18.6 container and compares their rows as
 multisets: the metamorphic relation is that ``v1`` keeps exactly the rows that
-``off`` keeps. A ``v1`` statement without R1's form, or an ``off`` statement
-with it, is a failure of the profile, never a pass.
+``off`` keeps. A ``v1`` statement without its rule's form, or an ``off``
+statement with R1's, is a failure of the profile, never a pass.
 
 The campaign of tests/_pietto_harness_generated_forms_differential.py compiles
 with ``compile_query`` and runs ``execute()``, neither of which takes a rewrite
@@ -47,6 +52,44 @@ SHAPE = """shape Row:
 source t: Row = postgres.table("t")
 source u: Row = postgres.table("u")
 """
+# R3's inputs, each distinct in every database state.
+INPUTS = """table grouped:
+    from u
+    group by:
+        v
+    select:
+        v
+        n = count()
+table distinct_v:
+    from u
+    select distinct:
+        v
+table first:
+    from u
+    select:
+        id
+        v
+    order by:
+        id
+        v
+    limit 1
+table nothing:
+    from u
+    select:
+        id
+    limit 0
+"""
+# Each input's selections that keep its key (LIMIT 1 and 0 have the empty
+# key); `u` is GROUP BY v in q's own block.
+SELECTIONS = {
+    "grouped": (("v", "n"), ("n", "v"), ("v",)),
+    "distinct_v": (("v",),),
+    "first": (("id", "v"), ("v",), ("id",)),
+    "nothing": (("id",),),
+    "u": (("v", "n = count()"), ("n = count()", "v")),
+}
+# One per DISTINCT in a statement; R3's form has one fewer than off's.
+DISTINCT = "SELECT DISTINCT "
 
 
 @dataclass(frozen=True)
@@ -56,6 +99,13 @@ class Case:
     u: tuple[tuple[int, int | None], ...]
     r_where: str | None
     where: str
+    # R3's profile: q selects these fields distinct from `source`.
+    source: str = "t"
+    distinct: tuple[str, ...] = ()
+
+    @property
+    def rule(self) -> str:
+        return "R3" if self.distinct else "R1"
 
 
 def _rows(rng: random.Random, most: int) -> tuple[tuple[int, int | None], ...]:
@@ -83,10 +133,26 @@ def generate(seed: int) -> Case:
     return Case(seed, _rows(rng, 6), _rows(rng, 4), r_where, " and ".join(conjuncts))
 
 
+def generate_distinct(seed: int) -> Case:
+    """R3's case of ``seed``: deterministic and bounded."""
+    rng = random.Random(f"r3:{seed}")
+    k = rng.choice(DOMAIN)
+    source = rng.choice(sorted(SELECTIONS))
+    field = "id" if source == "nothing" else "v"
+    where = rng.choice(("", "", f"{field} != {k}", f"{field} not in r"))
+    distinct = rng.choice(SELECTIONS[source])
+    return Case(seed, (), _rows(rng, 6), None, where, source, distinct)
+
+
+def cases(seeds: range) -> list[Case]:
+    """The campaign's cases: R1's profile, then R3's."""
+    return [*map(generate, seeds), *map(generate_distinct, seeds)]
+
+
 def corpus_digest(seeds: range) -> str:
     digest = hashlib.sha256()
-    for seed in seeds:
-        digest.update(repr(generate(seed)).encode())
+    for case in cases(seeds):
+        digest.update(repr(case).encode())
     return digest.hexdigest()
 
 
@@ -134,11 +200,18 @@ def contract() -> str:
 
 def module_text(case: Case) -> str:
     r_where = f"    where {case.r_where}\n" if case.r_where else ""
+    where = f"    where {case.where}\n" if case.where else ""
+    if case.distinct:
+        group = "    group by:\n        v\n" if case.source == "u" else ""
+        fields = "".join(f"        {field}\n" for field in case.distinct)
+        select = f"{group}    select distinct:\n{fields}"
+    else:
+        select = "    select:\n        id\n        v\n"
     return (
         SHAPE
         + f"table r:\n    from u\n{r_where}    select:\n        v\n"
-        + f"query q:\n    from t\n    where {case.where}\n"
-        + "    select:\n        id\n        v\n"
+        + (INPUTS if case.distinct else "")
+        + f"query q:\n    from {case.source}\n{where}{select}"
     )
 
 
@@ -186,14 +259,19 @@ def compile_case(case: Case, root: Path) -> dict[str, Any]:
     return statements
 
 
-def compare(statements: dict[str, Any], rows: dict[str, list] | None) -> list[str]:
+def compare(
+    statements: dict[str, Any], rows: dict[str, list] | None, rule: str = "R1"
+) -> list[str]:
     """The problems of one case: a statement that is not VERIFIED, a profile miss,
     or ``v1`` rows that are not ``off``'s rows as a multiset."""
     if not all(type(sql) is str for sql in statements.values()):
         return ["a statement is not VERIFIED"]
     problems = []
-    if GUARD not in statements["v1"]:
+    if rule == "R1" and GUARD not in statements["v1"]:
         problems.append("v1 holds no R1 form")
+    dropped = statements["off"].count(DISTINCT) - statements["v1"].count(DISTINCT)
+    if rule == "R3" and dropped != 1:
+        problems.append("v1 holds no R3 form")
     if GUARD in statements["off"]:
         problems.append("off holds an R1 form")
     if rows is not None and Counter(map(tuple, rows["off"])) != Counter(
@@ -207,7 +285,8 @@ def compare(statements: dict[str, Any], rows: dict[str, list] | None) -> list[st
 
 
 def campaign(directory: Path, seeds: range) -> dict:
-    """Run ``seeds`` on PostgreSQL and write ``report.json`` in ``directory``."""
+    """Run the cases of ``seeds`` on PostgreSQL and write ``report.json`` in
+    ``directory``."""
     from _pietto_execution_source_assurance_probe import manager
     from _pietto_harness_generated_forms_differential import _resource
 
@@ -233,10 +312,10 @@ def campaign(directory: Path, seeds: range) -> dict:
     try:
         resource = _resource("postgres", directory / "postgres")
         resource.acquire()
-        for seed in seeds:
-            case = generate(seed)
+        for case in cases(seeds):
             started = time.monotonic()
-            statements = compile_case(case, directory / "work" / str(seed))
+            work = directory / "work" / f"{case.rule}-{case.seed}"
+            statements = compile_case(case, work)
             rows = None
             if all(type(sql) is str for sql in statements.values()):
                 for sql in table_sql(case):
@@ -247,13 +326,16 @@ def campaign(directory: Path, seeds: range) -> dict:
                 }
             report["cases"].append(
                 {
-                    "seed": seed,
+                    "rule": case.rule,
+                    "seed": case.seed,
                     "rows": rows,
-                    "problems": compare(statements, rows),
+                    "problems": compare(statements, rows, case.rule),
                     "seconds": round(time.monotonic() - started, 3),
                 }
             )
-        report["disagreements"] = [c["seed"] for c in report["cases"] if c["problems"]]
+        report["disagreements"] = [
+            [c["rule"], c["seed"]] for c in report["cases"] if c["problems"]
+        ]
         report["status"] = "COMPLETE"
     except BaseException as error:
         report["status"] = "FAILED"
@@ -268,7 +350,8 @@ def campaign(directory: Path, seeds: range) -> dict:
                 if report["cleanup"] != "success":
                     report["status"] = "FAILED"
             report.setdefault(
-                "disagreements", [c["seed"] for c in report["cases"] if c["problems"]]
+                "disagreements",
+                [[c["rule"], c["seed"]] for c in report["cases"] if c["problems"]],
             )
             (directory / "report.json").write_text(
                 json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8"

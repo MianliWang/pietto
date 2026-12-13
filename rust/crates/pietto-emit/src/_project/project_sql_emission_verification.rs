@@ -1915,9 +1915,11 @@ pub fn verify_project_sql_emission(
 
 /// The rewritten forms that the emission verifier admits (Phase88 88A): a rule and the plan
 /// kind of its site. R1 rewrites a `not in` expression (`row_bytes`' `guarded_not_in`); R3
-/// adds its own with its renderer.
-pub const REWRITTEN_FORMS: &[(ProjectSQLRewriteRule, ProjectSQLPlanRefKind)] =
-    &[(ProjectSQLRewriteRule::R1, ProjectSQLPlanRefKind::Expression)];
+/// drops a DISTINCT (`row_bytes`' `result_select`).
+pub const REWRITTEN_FORMS: &[(ProjectSQLRewriteRule, ProjectSQLPlanRefKind)] = &[
+    (ProjectSQLRewriteRule::R1, ProjectSQLPlanRefKind::Expression),
+    (ProjectSQLRewriteRule::R3, ProjectSQLPlanRefKind::Distinct),
+];
 
 /// The rewritten-site role's law: `rule`'s rewritten form is admitted at a site of `kind`.
 pub fn _rewritten_form_admitted(rule: ProjectSQLRewriteRule, kind: ProjectSQLPlanRefKind) -> bool {
@@ -11689,7 +11691,7 @@ mod row_bytes {
     struct RowBytes<'a> {
         ast: &'a Ast,
         family: &'a str,
-        /// Phase88 88A: a rewritten statement's checked records; each R1 site reads as its form.
+        /// Phase88 88A: a rewritten statement's checked records; each site reads as its form.
         rewrite: Option<&'a ProjectSQLRewrite>,
         t: Tokens<'a>,
     }
@@ -13595,7 +13597,15 @@ mod row_bytes {
             let scan = &body.scan;
             let alias = scan.symbol.name.as_str();
             self.syn("select", &sub(&body.block().r#ref()), "SELECT ")?;
-            if let Some(distinct) = &body.distinct {
+            // Phase88 88A R3's form: an R3 site's DISTINCT over input already distinct is a
+            // plain SELECT.
+            if let Some(distinct) = &body.distinct
+                && !(distinct.distinct.as_project()).is_some_and(|d| {
+                    self.rewrite.is_some_and(|rewrite| {
+                        rewrite.rewrites(ProjectSQLRewriteRule::R3, &d.r#ref)
+                    })
+                })
+            {
                 self.syn("distinct", &sub(&distinct.distinct.r#ref()), "DISTINCT ")?;
             }
             for (position, column) in body.columns.iter().enumerate() {

@@ -65,6 +65,8 @@ mod ranked_oracle;
 mod read_contract;
 #[path = "rewrites.rs"]
 mod rewrites;
+#[path = "rewrites_distinct.rs"]
+mod rewrites_distinct;
 #[path = "rows_carriers.rs"]
 mod rows_carriers;
 #[path = "rows_tables.rs"]

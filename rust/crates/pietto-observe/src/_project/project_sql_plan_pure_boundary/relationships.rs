@@ -1175,7 +1175,8 @@ fn rewrite(cx: &Cx<'_>, r: &O) -> P<()> {
         let mut cited = occurrences.to_vec();
         for evidence in cx.g(record, "evidence")?.items()?.iter() {
             let evidence = cx.f(evidence)?;
-            cited.push(if evidence.has("ref") { evidence.at("ref") } else { evidence.at("expression") }?.clone());
+            let field = ["ref", "distinct"].into_iter().find(|name| evidence.has(name)).unwrap_or("expression");
+            cited.push(evidence.at(field)?.clone());
         }
         for item in &cited {
             req(cx.g(item, "kind")?.is_any(CITABLE))?;

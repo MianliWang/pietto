@@ -27442,5 +27442,5 @@
 ["_rewritten_form_admitted", ["R1", "expression"], true]
 ["_rewritten_form_admitted", ["R1", "filter"], false]
 ["_rewritten_form_admitted", ["R1", "distinct"], false]
-["_rewritten_form_admitted", ["R3", "distinct"], false]
+["_rewritten_form_admitted", ["R3", "distinct"], true]
 ["_rewritten_form_admitted", ["R3", "expression"], false]

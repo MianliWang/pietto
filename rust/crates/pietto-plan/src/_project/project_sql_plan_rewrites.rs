@@ -13,6 +13,11 @@ use pietto_project_core::_project::project_ir_properties::{
     ProjectIRDeterminismEvidence, ProjectIREffectCatalogOperation, ProjectIRErrorBehaviorEvidence,
     effect_catalog_v1,
 };
+use pietto_project_core::_project::project_ir_relational_properties::{
+    ProjectIRFactProvenance, ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties,
+};
+use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
+use pietto_qbir::_project::project_query_block_ir::ProjectIRConcreteQueryBlockEntry;
 
 use crate::_project::project_sql_plan::{
     ProjectSQLExpressionBlockUse, ProjectSQLPlan, ProjectSQLPlanRef, ProjectSQLPlanRefKind,
@@ -20,6 +25,7 @@ use crate::_project::project_sql_plan::{
 use crate::_project::project_sql_plan_expressions::{
     ProjectSQLExpression, ProjectSQLExpressionRole,
 };
+use crate::_project::project_sql_plan_results::ProjectSQLDistinct;
 
 /// A rule-set version that `--rewrite-rules` names. v1 is fixed: a new rule comes as `v2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,6 +75,13 @@ pub enum ProjectSQLRewriteEvidence {
     /// A plan expression and its catalog v1 operation, which is deterministic and
     /// `cannot_error`.
     Effect(Arc<ProjectSQLPlanRef>, ProjectIREffectCatalogOperation),
+    /// An output key of a DISTINCT's input (`distinct_input`), at its position among that
+    /// input's keys, whose provenance marker holds in every database state.
+    Key(
+        Arc<ProjectSQLPlanRef>,
+        usize,
+        Arc<ProjectIROutputCandidateKey>,
+    ),
 }
 
 /// One application and its certificate: the rule, the rule set, the matched occurrences (the
@@ -117,6 +130,8 @@ pub enum ProjectSQLRewriteRefusal {
     /// An operation that is not the cited expression's, or not deterministic and
     /// `cannot_error` in catalog v1.
     Effect,
+    /// A cited key whose provenance marker is Declared or Unknown, not every state.
+    Provenance,
     /// A premise of the rule that does not hold at the cited refs.
     Premise,
 }
@@ -135,12 +150,19 @@ pub struct ProjectSQLRewriteRegistration {
     pub check: ProjectSQLRewriteCheck,
 }
 
-/// v1's rules in their published order (`docs/language.md`); R3 registers with its slice.
-const V1: &[ProjectSQLRewriteRegistration] = &[ProjectSQLRewriteRegistration {
-    rule: ProjectSQLRewriteRule::R1,
-    certify: certify_not_in,
-    check: check_not_in,
-}];
+/// v1's rules in their published order (`docs/language.md`).
+const V1: &[ProjectSQLRewriteRegistration] = &[
+    ProjectSQLRewriteRegistration {
+        rule: ProjectSQLRewriteRule::R1,
+        certify: certify_not_in,
+        check: check_not_in,
+    },
+    ProjectSQLRewriteRegistration {
+        rule: ProjectSQLRewriteRule::R3,
+        certify: certify_distinct,
+        check: check_distinct,
+    },
+];
 
 /// The rewriter: each registered rule's certificates in turn, each in plan order. A site is
 /// rewritten at most once: a later certificate for a site already taken is dropped.
@@ -197,6 +219,16 @@ pub fn check_project_sql_rewrite(
                         || !proven_effect(*operation)
                     {
                         return Err(No::Effect);
+                    }
+                }
+                ProjectSQLRewriteEvidence::Key(r, position, key) => {
+                    let own = distinct_input(plan, cited_distinct(plan, r)?)
+                        .and_then(|input| input.keys.get(*position));
+                    if !own.is_some_and(|own| Arc::ptr_eq(own, key)) {
+                        return Err(No::Foreign);
+                    }
+                    if key.provenance != ProjectIRFactProvenance::EveryState {
+                        return Err(No::Provenance);
                     }
                 }
             }
@@ -460,4 +492,111 @@ fn same_rows_each_read(plan: &ProjectSQLPlan, read: &ProjectSQLExpressionBlockUs
     }) && !(plan.result_boundaries.iter()).any(|boundary| {
         reads(&boundary.definition) && matches!(boundary.kind, Kind::Distinct | Kind::Limit)
     }) && !(plan.set_bodies.iter()).any(|body| reads(&body.definition))
+}
+
+/// The DISTINCT that `r` cites.
+pub fn cited_distinct<'p>(
+    plan: &'p ProjectSQLPlan,
+    r: &Arc<ProjectSQLPlanRef>,
+) -> Result<&'p ProjectSQLDistinct, ProjectSQLRewriteRefusal> {
+    if r.kind != ProjectSQLPlanRefKind::Distinct {
+        return Err(ProjectSQLRewriteRefusal::Foreign);
+    }
+    cited(plan, r)?;
+    Ok(&plan.distincts[usize::try_from(r.position).expect("a cited position")])
+}
+
+/// The relational properties of the rows that `distinct` compares: its query block's row
+/// output that feeds the DISTINCT (`ProjectIRDistinctComparison.input_output`), re-read through
+/// its result boundary and definition among the block's operator outputs; never computed.
+pub fn distinct_input<'p>(
+    plan: &'p ProjectSQLPlan,
+    distinct: &ProjectSQLDistinct,
+) -> Option<&'p Arc<ProjectIROutputRelationalProperties>> {
+    fn own<'p, T>(
+        items: &'p [Arc<T>],
+        r: &Arc<ProjectSQLPlanRef>,
+        r#ref: impl Fn(&T) -> &Arc<ProjectSQLPlanRef>,
+    ) -> Option<&'p Arc<T>> {
+        let item = items.get(usize::try_from(r.position).ok()?)?;
+        Arc::ptr_eq(r#ref(item), r).then_some(item)
+    }
+    let boundary = own(&plan.result_boundaries, &distinct.boundary, |b| &b.r#ref)?;
+    let definition = own(&plan.bindings.definitions, &boundary.definition, |d| {
+        &d.r#ref
+    })?;
+    let ProjectIRConcreteQueryBlockEntry::ProjectIRCompletedQueryBlockOutput(entry) =
+        &definition.entry
+    else {
+        return None;
+    };
+    let input = &distinct.comparison.input_output;
+    let position = (entry.row_outputs.iter()).position(|output| Arc::ptr_eq(output, input))?;
+    Some(&entry.row_properties.get(position)?.relational)
+}
+
+/// R3's premise on one key of `distinct`'s input: unique in every database state (the marker
+/// EveryState: a GROUP BY, a DISTINCT, an output of at most one row, and their images), with
+/// NULLs equal as DISTINCT compares them (Strict), and over fields that the DISTINCT compares:
+/// it compares every field of its input, and each of the key's value classes has a member
+/// among them. Then no two input rows are equal, so the DISTINCT removes nothing.
+pub fn distinct_key(
+    input: &ProjectIROutputRelationalProperties,
+    distinct: &ProjectSQLDistinct,
+    key: &ProjectIROutputCandidateKey,
+) -> bool {
+    let compared = 0..i64::try_from(distinct.fields.len()).expect("a field count");
+    key.provenance == ProjectIRFactProvenance::EveryState
+        && key.strength == ProjectRowUniquenessStrength::Strict
+        && input.fields.len() == distinct.fields.len()
+        && (input.fields.iter()).all(|field| compared.contains(&field.field_position))
+        && (key.determinants.iter()).all(|class| {
+            (class.members.iter()).any(|member| compared.contains(&member.field_position))
+        })
+}
+
+/// R3's matcher: in plan order, each DISTINCT whose input has a key that meets `distinct_key`;
+/// its certificate cites the first such key of the input, never a key that the DISTINCT itself
+/// gives (its own row key belongs to its output, not its input).
+fn certify_distinct(_ast: &Ast, plan: &ProjectSQLPlan) -> Vec<ProjectSQLRewriteRecord> {
+    (plan.distincts.iter())
+        .filter_map(|distinct| {
+            let input = distinct_input(plan, distinct)?;
+            let (position, key) = (input.keys.iter().enumerate())
+                .find(|(_, key)| distinct_key(input, distinct, key))?;
+            Some(ProjectSQLRewriteRecord {
+                rule: ProjectSQLRewriteRule::R3,
+                rule_set: ProjectSQLRewriteRuleSet::V1,
+                occurrences: vec![distinct.r#ref.clone()],
+                evidence: vec![ProjectSQLRewriteEvidence::Key(
+                    distinct.r#ref.clone(),
+                    position,
+                    key.clone(),
+                )],
+            })
+        })
+        .collect()
+}
+
+/// R3's premise check of one certificate: its site is a DISTINCT and its one evidence a key of
+/// that DISTINCT's input (the shared check re-read it there with its marker) that meets
+/// `distinct_key`.
+fn check_distinct(
+    _ast: &Ast,
+    plan: &ProjectSQLPlan,
+    record: &ProjectSQLRewriteRecord,
+) -> Result<(), ProjectSQLRewriteRefusal> {
+    use ProjectSQLRewriteRefusal::Premise;
+    let ([site], [ProjectSQLRewriteEvidence::Key(cited, _, key)]) =
+        (record.occurrences.as_slice(), record.evidence.as_slice())
+    else {
+        return Err(Premise);
+    };
+    let distinct = cited_distinct(plan, site).map_err(|_| Premise)?;
+    let input = distinct_input(plan, distinct).ok_or(Premise)?;
+    if Arc::ptr_eq(cited, site) && distinct_key(input, distinct, key) {
+        Ok(())
+    } else {
+        Err(Premise)
+    }
 }

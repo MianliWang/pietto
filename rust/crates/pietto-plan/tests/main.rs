@@ -34,6 +34,8 @@ mod plan_reports;
 mod portable;
 #[path = "rewrites.rs"]
 mod rewrites;
+#[path = "rewrites_distinct.rs"]
+mod rewrites_distinct;
 #[path = "scalar_valid.rs"]
 mod scalar_valid;
 #[path = "single_match.rs"]
