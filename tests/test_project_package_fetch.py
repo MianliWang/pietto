@@ -55,15 +55,16 @@ def _project(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     geo = _TreePackage(
         GEO, "geo", assets=(("geo.pietto", b"shape Point:\n    x: Int\n"),)
     )
-    project = packages.write(
-        tmp_path / "shop",
-        (geo, replace(model, dependencies=(GEO,)), root),
-        packages.contract(DIALECT),
-    )
+    return _vendored(tmp_path, geo, replace(model, dependencies=(GEO,)), root)
+
+
+def _vendored(tmp_path: Path, *tree: _TreePackage) -> tuple[Path, Path, dict[str, str]]:
+    project = packages.write(tmp_path / "shop", tree, packages.contract(DIALECT))
     streams = tmp_path / "streams"
     streams.mkdir()
     pins = {}
-    for package in (GEO, packages.MODEL):
+    for dependency in tree[:-1]:
+        package = dependency.path
         stream = _pack(project / package)
         pins[package] = hashlib.sha256(stream).hexdigest()
         (streams / pins[package]).write_bytes(stream)
@@ -183,6 +184,35 @@ def test_fetch_places_the_missing_packages_as_vendored_by_hand(tmp_path: Path) -
         "",
     )
     assert _listing(root) == vendored
+
+
+@UNIX
+@pytest.mark.parametrize("direct", [False, True])
+def test_a_shared_mount_is_placed_once_under_either_root_order(
+    tmp_path: Path, direct: bool
+) -> None:
+    model, root = packages.tree(DIALECT)
+    geo = _TreePackage("deps/geo", "geo")
+    model = replace(model, dependencies=(geo.path,))
+    maps = _TreePackage("deps/maps", "maps", dependencies=(geo.path,))
+    entries = (model.path, maps.path) + ((geo.path,) if direct else ())
+    for index, order in enumerate((entries, entries[::-1])):
+        project, streams, _ = _vendored(
+            tmp_path / str(index), geo, model, maps, replace(root, dependencies=order)
+        )
+        expected = _listing(project)
+        shutil.rmtree(project / "deps")
+
+        code, out, err = _fetch(project, streams)
+        assert (code, err) == (0, "")
+        assert (
+            out.splitlines().count(
+                f"placed example/geo@1.0.0 at deps/geo from {streams}"
+            )
+            == 1
+        )
+        assert _listing(project) == expected
+        assert packages.check(project)[0] == 0
 
 
 def _tamper(streams: Path, pin: str) -> None:

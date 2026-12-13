@@ -10,7 +10,7 @@ path (`resolved='deps/geo' source='https://pkgs.example/streams'`).
 [Projects and packages](../project-package.md#laying-out-a-package-root-project)
 gives the grammar and a standard-library script, `package_pack.py`, that
 writes a package's stream: the one file whose SHA-256 is the package's pin.
-A manifest without `source` reads exactly as before. `0.2.5` and earlier
+A manifest without `source` reads exactly as before. `0.2.6` and earlier
 refuse a manifest whose entry has a `source`, even in a package placed by
 hand.
 

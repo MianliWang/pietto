@@ -57,13 +57,26 @@ pub struct PackageRejectionDiagnostic {
     pub message: String,
 }
 
-fn occurrences_text(blocker: &PackageLoadPlanBlocker) -> String {
-    blocker
-        .occurrences
+fn occurrences_text(occurrences: &[Arc<PackageDependencyOccurrence>]) -> String {
+    occurrences
         .iter()
         .map(|occurrence| _occurrence_text(occurrence))
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+/// Shared by a loader conflict and fetch's check before a mount has a physical identity.
+#[must_use]
+pub fn _conflict_message(
+    reasons: &[PackageConflictReason],
+    occurrences: &[Arc<PackageDependencyOccurrence>],
+) -> String {
+    let reason_text: Vec<&str> = reasons.iter().map(|reason| _reason_text(*reason)).collect();
+    format!(
+        "Dependency conflict ({}): {}. No package winner was selected.",
+        reason_text.join("; "),
+        occurrences_text(occurrences)
+    )
 }
 
 /// py: `_project/package_rejection.py:78`
@@ -72,17 +85,14 @@ pub fn _diagnose_blocker(blocker: &Arc<PackageLoadPlanBlocker>) -> Arc<PackageRe
     let (reasons, message) = match blocker.kind {
         PackageLoadPlanBlockerKind::Cycle => (
             Vec::new(),
-            format!("Dependency cycle: {}", occurrences_text(blocker)),
+            format!(
+                "Dependency cycle: {}",
+                occurrences_text(&blocker.occurrences)
+            ),
         ),
         PackageLoadPlanBlockerKind::Conflict => {
             let reasons = _conflict_reasons(blocker);
-            let reason_text: Vec<&str> =
-                reasons.iter().map(|reason| _reason_text(*reason)).collect();
-            let message = format!(
-                "Dependency conflict ({}): {}. No package winner was selected.",
-                reason_text.join("; "),
-                occurrences_text(blocker)
-            );
+            let message = _conflict_message(&reasons, &blocker.occurrences);
             (reasons, message)
         }
     };

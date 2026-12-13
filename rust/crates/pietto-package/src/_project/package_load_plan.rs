@@ -199,6 +199,9 @@ pub struct _Frame {
     pub incoming: Option<Arc<PackageDependencyOccurrence>>,
     pub next_position: usize,
     pub dependencies: Vec<Arc<PackageDependencyEdge>>,
+    /// One frame per declarer. Index its first occurrence of each physical target so
+    /// checking repeats never rescans the target's complete, ordered conflict evidence.
+    first_by_key: HashMap<ProjectPhysicalIdentity, usize>,
 }
 
 /// py: `_project/package_load_plan.py:193`: semantically validate every exact dependency
@@ -606,6 +609,7 @@ pub fn _build_package_load_plan_with(
         incoming: None,
         next_position: 0,
         dependencies: Vec::new(),
+        first_by_key: HashMap::new(),
     }];
     let mut packages_by_key: HashMap<ProjectPhysicalIdentity, DeclaringPackage> =
         HashMap::from([(root_key, root.clone())]);
@@ -649,6 +653,10 @@ pub fn _build_package_load_plan_with(
             }
         };
         let key = location.directory_state.physical_identity;
+        let first = *frame
+            .first_by_key
+            .entry(key)
+            .or_insert(frame.next_position - 1);
 
         if let Some(existing) = packages_by_key.get(&key) {
             if let Some(&cycle_index) = visiting_index.get(&key) {
@@ -661,12 +669,7 @@ pub fn _build_package_load_plan_with(
             let accepted = &incoming_by_key[&key];
             let shared = _occurrence_matches_package(&occurrence, existing)
                 && occurrence.resolved_project_path == _package_project_path(existing)
-                && accepted
-                    .iter()
-                    .filter(|own| {
-                        same_package(&own.declaring_package, &occurrence.declaring_package)
-                    })
-                    .all(|own| own.declaration == occurrence.declaration);
+                && frame.occurrences[first].declaration == occurrence.declaration;
             if !shared {
                 let blocker = _conflict_blocker(accepted, &occurrence, &location, existing);
                 return blocked(blocker, &diagnostics);
@@ -727,6 +730,7 @@ pub fn _build_package_load_plan_with(
             incoming: Some(occurrence),
             next_position: 0,
             dependencies: Vec::new(),
+            first_by_key: HashMap::new(),
         });
     }
 

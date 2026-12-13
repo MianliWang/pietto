@@ -388,8 +388,10 @@ serves. Every command checks the spelling, and an invalid one is
 location: <reason>.`, where the reason is `length`, `scheme`, `character`,
 `query or fragment`, `user information`, `host`, `port` or `path`); only
 [`pietto fetch --sources`](#fetching-dependencies) reads the location, and
-without `--sources` fetch names it when no `--from` location holds the stream. Two entries of one manifest that differ only in their
-`source` conflict, and the conflict names each `source`. `0.2.5` and earlier
+without `--sources` fetch names it when no `--from` location holds the stream.
+Two entries of one manifest that differ only in their `source` conflict, and
+the conflict names each `source`. Different packages can give different
+sources for a shared dependency. `0.2.6` and earlier
 refuse a manifest whose entry has a `source`.
 
 ## Compiling a package-root project
@@ -465,7 +467,8 @@ dependency's pin is part of the manifest that declares it, so pin from the
 leaves up: the model package first, then the root, whose digest covers the new
 pin. An edit of a module or a manifest needs a new pin for its package and for
 every package above it, the root only while it keeps its own pin; no Pietto
-command computes or rewrites a pin, and a stale pin is `project_resource`.
+command computes or rewrites a pin. A stale pin fails the load, either on
+verification or as a [conflict](#what-is-checked) with another declaration.
 
 ### Imports across packages
 
@@ -490,9 +493,13 @@ from "package:example/model/shop.pietto" import (
   [Modules](#modules).
 - Only a dependency that the importer's own package declares is a target. A
   dependency of a dependency is not, but the direct dependency may re-export
-  its declarations. A package that two packages declare (a diamond) is
-  refused: where the root and a package it depends on both need a third, only
-  that package declares it and re-exports what the root needs.
+  its declarations, or the importer's package may declare it too. Packages
+  share a dependency that they declare alike: when their entries name the
+  same namespace, name, version and `sha256` and their paths resolve to the
+  same project-relative path, such as `deps/model` in the root's manifest and
+  `../model` in `deps/queries/pietto-package.toml`, it is one package,
+  verified and checked once, and each imports it with its own `package:`
+  target.
 - A target is never a project-relative path: in the root above,
   `"deps/model/shop.pietto"` is PIE-S2701, although it names that file. When
   two direct dependencies spell one target, which happens only when a
@@ -504,6 +511,18 @@ from "package:example/model/shop.pietto" import (
   warning like any import (PIE-S2708).
 
 ### What is checked
+
+The commands and APIs that load a package tree (`check`, `emit-sql`,
+`explain` and `fmt` with `--project`, `pietto lsp`,
+`pietto.compiler.compile_sql`, `compile_all_sql` and
+`pietto.execution.compile_query`) resolve it anew on every load. They use
+the files at the paths in the manifests and verify their pins. No index,
+network, clock, cache or absolute host path enters resolution. For the same
+compiler inputs, the same bytes at the same project-relative paths give the
+same packages, module paths and outputs. Each dependency pin covers the
+package's exact bytes, including its own manifest's pins. This chain of pins
+serves as the lock. There is no separate lock file. `pietto fetch` places
+bytes and runs the same load to verify them.
 
 - The whole tree, all or nothing: every module of every package, imported or
   not, with the forms of an explicit-module project, `collect` and `unnest`
@@ -527,9 +546,17 @@ from "package:example/model/shop.pietto" import (
   `[[dependencies]]` entries that the structure check of its manifest does
   not report (below). A stale pin is `project_resource`, and a stale root pin
   states the digest found; a module over the size limit or not valid UTF-8 is
-  `source_read`, at the module's path; a cycle, conflicting declarations or a
-  diamond in the package graph is `project_path`, at the declaring package's
-  `pietto-package.toml`. Once the pin, graph, refusal and collision steps
+  `source_read`, at the module's path; a cycle or conflicting declarations in
+  the package graph is `project_path`, at the declaring package's
+  `pietto-package.toml`. Entries for one package conflict when they differ in
+  version or `sha256`, when one namespace and name resolve to two
+  directories or one directory to two paths, or when a package's second
+  entry for it differs from its first, in path or `source`; the conflict
+  names every entry that reached the package, in the order the graph is
+  walked, then the conflicting one. Which of two refusals a stale pin of a
+  shared package gives follows that order: the pin's own `project_resource`
+  when its entry comes first, else a conflict; both name its declarer. Once
+  the pin, graph, refusal and collision steps
   pass, the check lists every module that is not valid UTF-8, in path order
   across packages. Three more refusals
   are `project_path` naming the occurrences: two modules at one path and one
@@ -596,8 +623,28 @@ from "package:example/model/shop.pietto" import (
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);
-- a command that computes pins, version ranges and lockfiles
+- a command that computes pins, version selection (two versions of one
+  package or a version no entry names), version ranges and lockfiles
   ([roadmap](roadmap.md#package-compilation-pc)).
+
+### Sharing the model between two packages
+
+To share the model above, move the `order_customers` query into a package
+`example/queries@1.0.0` at `deps/queries`. List `queries.pietto` as its
+module and give it the root's dependency entry for `example/model@1.0.0`
+with the same `sha256` and the path `../model`. In the root manifest keep
+`deps/model` and add `deps/queries` with its own pin.
+
+Both `deps/queries/queries.pietto` and the root's `report.pietto` import
+from `"package:example/model/shop.pietto"`. Export `query order_customers`
+from the queries package. The report can then import it with
+`from "package:example/queries/queries.pietto" import query order_customers`
+and select its `name` column alongside a separate query on the model's
+`customers`. `pietto check --project shop` checks the model once.
+
+After editing the model, update both model pins, then the queries pin in
+the root and finally the optional root pin. Leaving the old model pin in
+`queries` fails the check and the error names `example/queries`.
 
 ### Usability
 
@@ -640,6 +687,15 @@ the root package, in declaration order:
   run. The stream must match the pin before any of it is decoded, and the
   package must then pass every rule that loading it checks; fetch then
   creates its directory and files and walks its own dependencies.
+
+Fetch places a shared dependency once. For a directory the root declares,
+fetch uses the root's first entry even if another package reaches it first.
+It tries each `--from`, then, with `--sources`, only that root entry's
+`source`. An entry with a different coordinate or pin fails as a
+`project_path` conflict before fetch writes anything for that entry. For a
+shared dependency only other packages declare, the first entry reached
+supplies the sole `source` hint. Changing the order can change whether the
+stream is found. Every declarer's pin must still match the same bytes.
 
 When every package is in place, the project is loaded as `check --project`
 loads it, and only then does fetch print one line per package, each after
@@ -742,9 +798,11 @@ message, TLS alert or redirect target:
 target.
 
 Fetch places packages only where their declarers may put them. A dependency
-that a package other than the root declares must lie beneath the parent
-directory of the root's dependency that it descends from: `../acme-util`
-declared by `vendor/acme` is placed, `../../src/x` is refused. No directory
+the root does not declare must be placed beneath the parent directory of
+**every** root dependency through which it is reached. For example,
+`vendor/acme` can place `../acme-util` but cannot place `../../src/x`.
+If a later branch breaks this rule, fetch removes its new entries.
+No directory
 or file created for such a dependency, and no module file of any fetched
 package, may start with `.`; the directory of a dependency that the root
 declares may. No name that fetch creates may hold a colon, a control or
@@ -755,7 +813,7 @@ bidirectional character, be a Windows device name (`CON`, `PRN`, `AUX`,
 digits, or hold one of `<`, `>`, `"`, `|`, `?` and `*`. Within one package,
 no module may lie beneath the name of another file, the manifest included,
 and no two paths may differ only by case, as Unicode case mapping folds it.
-These rules hold before anything is written.
+Fetch checks names before writing each package.
 `check` and the other commands keep their own read-side rules.
 
 `--sources` without `--ca-file` is a usage error (`pietto fetch: error:
@@ -961,23 +1019,26 @@ Each dependency then uses the same contained-directory, trusted-byte, D1, pin,
 and parsed-module loading as the root package.
 
 The local load plan uses iterative declaration-order DFS and emits successful
-packages in postorder, including the root as the final entry. Exact duplicate
-occurrences remain separate edges. Cycles, conflicting identities/releases/
-digests/physical roots, and diamonds produce private blocker evidence without
-selecting a winner; Slice 9 owns their final diagnostic product. Each loaded
-package keeps its own module namespace, and equal package-local module paths
-are never flattened or merged; a module imports from another package only
-through a direct dependency
+packages in postorder, including the root as the final entry, each package
+once. Exact duplicate occurrences remain separate edges, and so does every
+occurrence that shares a loaded package: one with its coordinate and pin whose
+path resolves to its project path, from a declaring package that has no other
+occurrence of it or an identical one. Cycles and conflicting identities/
+releases/digests/physical roots/occurrences produce private blocker evidence
+without selecting a winner; Slice 9 owns their final diagnostic product.
+Each loaded package keeps its own module namespace, and equal package-local
+module paths are never flattened or merged; a module imports from another
+package only through a direct dependency
 ([Compiling a package-root project](#compiling-a-package-root-project)).
 
 The seventh private boundary converts existing load-plan blockers into ordered,
 canonical rejection diagnostics without re-running traversal or filesystem
 loading. Cycle messages retain the DFS occurrence chain; conflict facts retain
-every evidenced cause; diamond messages retain both incoming authorities under
-the no-winner policy. Diagnostic text uses only package coordinates, authored
+every evidenced cause and every occurrence the package accepted before the
+conflicting one. Diagnostic text uses only package coordinates, authored
 and resolved logical paths, and occurrence positions—never host paths,
-filesystem identities, or object ids. Exact duplicate edges accepted by the
-planner remain accepted and produce no rejection.
+filesystem identities, or object ids. Exact duplicate and shared edges
+accepted by the planner remain accepted and produce no rejection.
 
 This is a private package foundation, not a package manager. It adds no version
 ranges, solver, remote or registry access, installation beyond
@@ -996,7 +1057,9 @@ assets -> trusted loading and D1 content identity -> exact local dependency
 plan -> deterministic rejection. Later ownership remains separate: Phase 59
 owns richer local package graph, provenance, and lineage. The current roadmap
 assigns reusable local semantic assets to Phase 74, remote assets and trust to
-Phase 84, and dependency solving and lockfiles to Phase 85.
+Phase 84 and exact shared dependencies to Phase 85. The
+[package compilation roadmap](roadmap.md#package-compilation-pc) gives the
+triggers for version selection and a separate lock file.
 Phase 67 owns result interchange and Phase 68 owns explicit execution.
 
 ## Inspection and portable boundaries

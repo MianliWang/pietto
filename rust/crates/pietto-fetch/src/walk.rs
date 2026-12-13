@@ -22,16 +22,20 @@ use pietto_package::_project::package_load_plan::{
     _coordinate_text, _load_dependency_package, _locate_dependency_package, _package_project_path,
     _validate_dependency_occurrences, DeclaringPackage, LoadedPackage, PackageDependencyOccurrence,
 };
-use pietto_package::_project::package_loader::_load_root_package_with;
+use pietto_package::_project::package_loader::{_error, _load_root_package_with};
 use pietto_package::_project::package_locator::_locate_root_package;
 use pietto_package::_project::package_manifest::_PACKAGE_MANIFEST_FILENAME;
+use pietto_package::_project::package_rejection::{_conflict_message, PackageConflictReason};
 use pietto_package::_project::package_stream::{
     _PACKAGE_STREAM_BYTE_LIMIT, _decode_package_stream, DecodedPackageStream, PackageStreamError,
 };
 use pietto_package::py::StrOrPath;
 use pietto_project_base::_project::path_trust::{_open_pinned_directory, ProjectPinnedRoot};
-use pietto_project_core::_project::model::{ProjectConfigLoadResult, ProjectDiscoveryError};
+use pietto_project_core::_project::model::{
+    ProjectConfigLoadResult, ProjectDiscoveryError, ProjectDiscoveryErrorKind,
+};
 use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
+use pietto_project_core::_project::module_package_compilation::ProjectPackageCompilation;
 use pyvalue::PyStr;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -79,7 +83,7 @@ pub(crate) const LIMITS: Limits = Limits {
 enum Stop {
     /// The loader refuses something; the run-end load reports it in `check`'s texts.
     Judge,
-    /// The loader's rules refused a decoded stream: its errors, rebased onto the mount.
+    /// A refused stream or a conflict with a root declaration, at its project-relative path.
     Loader(Vec<Arc<ProjectDiscoveryError>>),
     /// One of fetch's own refusals.
     Refused(Refusal),
@@ -229,6 +233,11 @@ pub(crate) fn run(
             // An interrupt during the run-end load fails the run too, before any line prints.
             Ok(_) if interrupted() => {}
             Ok((compilation, _)) => {
+                if let Some(refusal) = walk.misplaced(&compilation) {
+                    print_refusal(&refusal);
+                    walk.cleanup();
+                    return REFUSED;
+                }
                 for package in compilation.packages.iter().filter(|package| !package.root) {
                     let coordinate =
                         format!("{}/{}@{}", package.namespace, package.name, package.version);
@@ -262,6 +271,13 @@ fn parent(mount: &str) -> &str {
     mount.rsplit_once('/').map_or(".", |(parent, _)| parent)
 }
 
+fn beneath(mount: &str, anchor: &str) -> bool {
+    anchor == "."
+        || mount
+            .strip_prefix(anchor)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
 /// `path` joined to `name`, project-relative.
 fn join(path: &str, name: &str) -> String {
     if path == "." || path.is_empty() {
@@ -281,6 +297,36 @@ fn occurrences(package: &DeclaringPackage) -> Result<Vec<Arc<PackageDependencyOc
 }
 
 impl Walk<'_> {
+    /// The walk checks the branch that first places each transitive package. Check every
+    /// branch on the verified graph as well, including descendants of a shared package.
+    /// Visit each package at most once per distinct root dependency, even with many paths.
+    fn misplaced(&self, compilation: &ProjectPackageCompilation) -> Option<Refusal> {
+        let packages = &compilation.packages;
+        let root = packages.last().expect("the root is last");
+        let direct: HashSet<_> = root.dependencies.iter().copied().collect();
+        let mut visited = HashSet::new();
+        for &branch in &root.dependencies {
+            let anchor = parent(&packages[branch].mount);
+            let mut pending = vec![branch];
+            while let Some(index) = pending.pop() {
+                if !visited.insert((branch, index)) {
+                    continue;
+                }
+                let package = &packages[index];
+                if !direct.contains(&index)
+                    && self.placed.contains_key(&package.mount)
+                    && !beneath(&package.mount, anchor)
+                {
+                    let coordinate =
+                        format!("{}/{}@{}", package.namespace, package.name, package.version);
+                    return Some(outside(&package.mount, &coordinate, anchor));
+                }
+                pending.extend(package.dependencies.iter().rev());
+            }
+        }
+        None
+    }
+
     fn walk(&mut self, config: &ProjectConfigLoadResult) -> Result<(), Stop> {
         let (Some(pinned_root), Some(activation)) = (
             config.pinned_root.as_ref(),
@@ -306,8 +352,15 @@ impl Walk<'_> {
             .ok_or(Stop::Judge)?;
         let root = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedRootPackage(root));
         let mut visited = HashSet::from([_package_project_path(&root).to_owned()]);
+        let entries = occurrences(&root)?;
+        let mut direct = HashMap::new();
+        for entry in &entries {
+            direct
+                .entry(entry.resolved_project_path.clone())
+                .or_insert_with(|| Arc::clone(entry));
+        }
         let mut stack = vec![Frame {
-            occurrences: occurrences(&root)?,
+            occurrences: entries,
             next: 0,
             anchor: None,
         }];
@@ -318,7 +371,6 @@ impl Walk<'_> {
             };
             frame.next += 1;
             let mount = occurrence.resolved_project_path.clone();
-            let transitive = frame.anchor.is_some();
             let anchor = frame
                 .anchor
                 .clone()
@@ -326,16 +378,41 @@ impl Walk<'_> {
             if (self.interrupted)() {
                 return Err(Stop::Interrupted);
             }
+            // Compare even an already visited mount, before consulting any location for
+            // this entry. Only the root's own first entry may choose a source for its mount.
+            let own = direct.get(&mount);
+            if let Some(own) = own {
+                let mut reasons = Vec::new();
+                if own.coordinate != occurrence.coordinate {
+                    reasons.push(PackageConflictReason::PhysicalRootIncompatibleCoordinate);
+                }
+                if own.content_digest_pin != occurrence.content_digest_pin {
+                    reasons.push(PackageConflictReason::IncompatibleContentDigestPin);
+                }
+                if !reasons.is_empty() {
+                    let manifest = join(
+                        _package_project_path(&occurrence.declaring_package),
+                        _PACKAGE_MANIFEST_FILENAME,
+                    );
+                    let message = _conflict_message(&reasons, &[Arc::clone(own), occurrence]);
+                    return Err(Stop::Loader(vec![_error(
+                        ProjectDiscoveryErrorKind::ProjectPath,
+                        &message,
+                        Some(&manifest),
+                    )]));
+                }
+            }
             if !visited.insert(mount.clone()) {
-                // A repeated mount: the run-end load judges the cycle, conflict or diamond.
+                // The run-end load verifies every edge and rejects cycles and conflicts.
                 continue;
             }
             self.packages += 1;
             if self.packages > self.limits.packages {
                 return Err(Stop::Refused(over_limit("packages")));
             }
-            self.place_if_absent(pinned_root, &occurrence, transitive.then_some(&anchor))?;
-            let location = _locate_dependency_package(&occurrence).map_err(|_| Stop::Judge)?;
+            let occurrence = own.unwrap_or(&occurrence);
+            self.place_if_absent(pinned_root, occurrence, own.is_none().then_some(&anchor))?;
+            let location = _locate_dependency_package(occurrence).map_err(|_| Stop::Judge)?;
             let (loaded, _, _) = _load_dependency_package(&location, FRAMES - 2);
             let child = DeclaringPackage::LoadedPackage(LoadedPackage::LoadedDependencyPackage(
                 loaded.ok_or(Stop::Judge)?,
@@ -380,7 +457,7 @@ impl Walk<'_> {
         }
         let coordinate = _coordinate_text(&occurrence.coordinate);
         if let Some(anchor) = anchor
-            && !(anchor == "." || mount.starts_with(&format!("{anchor}/")))
+            && !beneath(mount, anchor)
         {
             return Err(Stop::Refused(outside(mount, &coordinate, anchor)));
         }

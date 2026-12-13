@@ -373,6 +373,160 @@ fn refused_before_writing(
 }
 
 #[test]
+fn a_root_mount_uses_only_the_roots_source_under_either_order() {
+    let b = package("b", &[("b.pietto", "")], "");
+    let pin_b = pin(&b.stream);
+    let through_a =
+        dependency("b", &pin_b, "../../other/b") + "source = \"https://third.invalid/packages\"\n";
+    let a = package("a", &[("a.pietto", "")], &through_a);
+    let first = dependency("a", &pin(&a.stream), "../vendor/a");
+    let direct =
+        dependency("b", &pin_b, "../other/b") + "source = \"https://elsewhere.invalid/streams\"\n";
+    for entries in [format!("{first}{direct}"), format!("{direct}{first}")] {
+        let dir = scratch("root-source");
+        project(&dir, &entries);
+        let local = streams(&dir, &[&a]);
+        let names = Arc::default();
+        let (port, server) = serve("elsewhere", vec![Reply::Send(ok(&b.stream), true)]);
+        let (code, stdout, stderr) = fetch_https(
+            &dir,
+            &[local.to_str().unwrap()],
+            true,
+            &loopback(port, &names),
+            LIMITS,
+        );
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert_eq!(*names.lock().unwrap(), ["elsewhere.invalid"]);
+        assert_eq!(
+            server.join().unwrap().requests,
+            [get_line("/streams", &pin_b, "elsewhere.invalid")]
+        );
+        assert_eq!(stdout.matches("placed acme/b@1.0.0 at other/b").count(), 1);
+        assert_eq!(
+            fs::read(dir.join("other/b/pietto-package.toml")).unwrap(),
+            b.manifest.as_bytes()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_conflict_with_the_root_precedes_placement_by_a_reaching_entry() {
+    let b = package("b", &[("b.pietto", "")], "");
+    let pin_b = pin(&b.stream);
+    let direct = dependency("b", &pin_b, "../vendor/b");
+    let other = "0".repeat(64);
+    for (name, digest, reason) in [
+        ("b", &other, "incompatible content digest pins"),
+        (
+            "c",
+            &pin_b,
+            "one local package authority has incompatible coordinates",
+        ),
+    ] {
+        let a = package("a", &[("a.pietto", "")], &dependency(name, digest, "../b"));
+        let first = dependency("a", &pin(&a.stream), "../vendor/a");
+        for (index, entries) in [format!("{direct}{first}"), format!("{first}{direct}")]
+            .iter()
+            .enumerate()
+        {
+            let expected = format!(
+                "project error: project_path: Dependency conflict ({reason}): \
+                 namespace='example', name='shop', version='1.0.0' --dependency[{index}] \
+                 path='../vendor/b' resolved='vendor/b'--> namespace='acme', name='b', version='1.0.0' | \
+                 namespace='acme', name='a', version='1.0.0' --dependency[0] path='../b' resolved='vendor/b'--> \
+                 namespace='acme', name='{name}', version='1.0.0'. No package winner was selected. \
+                 (path: vendor/a/pietto-package.toml)\n"
+            );
+            if index == 1 {
+                refused_before_writing("reaching-first", entries, &[&a, &b], "vendor/b", &expected);
+            } else {
+                // The root already placed b. A conflict still refuses and rolls it back.
+                refused("root-first", entries, &[&a, &b], &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_first_reached_source_is_a_hint_for_a_shared_transitive_mount() {
+    let c = package("c", &[("c.pietto", "")], "");
+    let declares = |name: &str| {
+        let entry = dependency("c", &pin(&c.stream), "../c")
+            + &format!("source = \"https://{name}.invalid/streams\"\n");
+        package(name, &[("main.pietto", "")], &entry)
+    };
+    let (a, b) = (declares("a"), declares("b"));
+    let first = dependency("a", &pin(&a.stream), "../vendor/a");
+    let second = dependency("b", &pin(&b.stream), "../vendor/b");
+    for (name, entries) in [
+        ("a", format!("{first}{second}")),
+        ("b", format!("{second}{first}")),
+    ] {
+        refused(
+            "shared-hint",
+            &entries,
+            &[&a, &b],
+            &format!(
+                "pietto fetch: error: fetch_location: acme/c@1.0.0 is in no --from location; pass \
+                 --sources to fetch it from its source https://{name}.invalid/streams.\n"
+            ),
+        );
+        let dir = scratch("shared-local");
+        project(&dir, &entries);
+        let local = streams(&dir, &[&a, &b, &c]);
+        let (code, stdout, stderr) = fetch(&dir, &[&local]);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert_eq!(stdout.matches("placed acme/c@1.0.0 at vendor/c").count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn every_branch_must_allow_a_created_transitive_mount() {
+    let d = package("d", &[("d.pietto", "")], "");
+    let c = package(
+        "c",
+        &[("c.pietto", "")],
+        &dependency("d", &pin(&d.stream), "../d"),
+    );
+    let a = package(
+        "a",
+        &[("a.pietto", "")],
+        &dependency("c", &pin(&c.stream), "../c"),
+    );
+    let b = package(
+        "b",
+        &[("b.pietto", "")],
+        &dependency("c", &pin(&c.stream), "../../vendor/c"),
+    );
+    let first = dependency("a", &pin(&a.stream), "../vendor/a");
+    let second = dependency("b", &pin(&b.stream), "../other/b");
+    for entries in [format!("{first}{second}"), format!("{second}{first}")] {
+        refused(
+            "shared-outside",
+            &entries,
+            &[&a, &b, &c, &d],
+            "pietto fetch: error: fetch_destination: Mount vendor/c of acme/c@1.0.0 is outside other, \
+             the directory of the dependency the project declares.\n",
+        );
+        // A shared package already present is exempt. Its freshly placed child is not.
+        let dir = scratch("shared-descendant");
+        project(&dir, &entries);
+        vendor(&dir.join("vendor/c"), &c);
+        let before = listing(&dir);
+        let local = streams(&dir, &[&a, &b, &d]);
+        assert_eq!(fetch(&dir, &[&local]), (2, String::new(),
+            "pietto fetch: error: fetch_destination: Mount vendor/d of acme/d@1.0.0 is outside other, \
+             the directory of the dependency the project declares.\n".to_owned()));
+        assert_eq!(listing(&dir), before);
+        vendor(&dir.join("vendor/d"), &d);
+        assert_eq!(fetch(&dir, &[&local]).0, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
 fn fetchs_own_refusals_create_nothing() {
     let (a, _) = chain();
     let entry = dependency("a", &pin(&a.stream), "../vendor/a");

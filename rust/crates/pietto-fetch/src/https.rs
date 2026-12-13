@@ -178,9 +178,16 @@ impl Get<'_> {
             .expect("the location grammar accepts only server names");
         let mut tls = ClientConnection::new(Arc::clone(self.config), name)
             .map_err(|_| Failure::Tls("handshake"))?;
+        let mut handshake = Handshake {
+            get: self,
+            socket: &socket,
+            stopped: None,
+        };
         while tls.is_handshaking() {
-            if let Err(error) = self.step(&socket, || tls.complete_io(&mut &socket))? {
-                return Err(Failure::Tls(tls_reason(&error)));
+            if let Err(error) = tls.complete_io(&mut handshake) {
+                return Err(handshake
+                    .stopped
+                    .unwrap_or_else(|| Failure::Tls(tls_reason(&error))));
             }
         }
         let request = format!(
@@ -256,6 +263,7 @@ impl Get<'_> {
         mut step: impl FnMut() -> io::Result<T>,
     ) -> Result<io::Result<T>, Failure> {
         loop {
+            self.poll()?;
             let slice = self.slice()?;
             if socket.set_read_timeout(Some(slice)).is_err()
                 || socket.set_write_timeout(Some(slice)).is_err()
@@ -263,11 +271,50 @@ impl Get<'_> {
                 return Ok(Err(io::ErrorKind::Other.into()));
             }
             match step() {
-                Err(error) if timed_out(&error) => self.poll()?,
+                Err(error) if timed_out(&error) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 outcome => return Ok(outcome),
             }
         }
+    }
+}
+
+/// `complete_io` can perform several reads and writes without returning. Bound each wait
+/// independently, even when the peer keeps sending a little data just before each timeout.
+struct Handshake<'a> {
+    get: &'a Get<'a>,
+    socket: &'a TcpStream,
+    stopped: Option<Failure>,
+}
+
+impl Handshake<'_> {
+    fn step(
+        &mut self,
+        mut operation: impl FnMut(&TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.get
+            .step(self.socket, || operation(self.socket))
+            .unwrap_or_else(|failure| {
+                // rustls takes an io::Error. Keep the original deadline or interrupt outcome.
+                self.stopped = Some(failure);
+                Err(io::ErrorKind::Other.into())
+            })
+    }
+}
+
+impl io::Read for Handshake<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.step(|mut socket| socket.read(bytes))
+    }
+}
+
+impl io::Write for Handshake<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.step(|mut socket| socket.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
     }
 }
 

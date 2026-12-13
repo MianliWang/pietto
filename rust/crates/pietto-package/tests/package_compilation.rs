@@ -610,7 +610,11 @@ fn a_dependency_two_or_three_packages_declare_is_one_package_with_every_edge() {
             ("root", &["c", "b", "a"])
         ])
     );
-    let repeats = |_: &Path, c: &str| vec![entry("c", c, "../c"), entry("c", c, "../c")];
+    // b may supply its own source even though a supplies none. Its two entries must agree.
+    let repeats = |_: &Path, c: &str| {
+        let sourced = entry("c", c, "../c") + "source = \"https://b.example/packages\"\n";
+        vec![sourced.clone(), sourced]
+    };
     diamond(&project, &["a", "b"], repeats);
     assert_eq!(
         planned(&project),

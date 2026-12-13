@@ -69,7 +69,7 @@ map.
 | 82 | Public schemas/API/CLI/syntax/support-matrix freeze within `0.2.x`, ruling on the [freeze ledger](#phase82-freeze-ledger) |
 | 83 | Release audit and publication after the freeze, of the then `0.2.x` release |
 | 84 | Remote assets/registry/transport/signing/trust |
-| 85 | Dependency solver/canonical lockfile/reproducible resolution; PL.161 (3) opens exact sharing first, with version solving a deferral row and the pin chain as the lock |
+| 85 | PL.161 (3) opens exact sharing at a single project path. The manifest pin chain locks the bytes. [Package compilation](#package-compilation-pc) records when to revisit version selection and a separate lock file. |
 | 86 | RDKit/geospatial/sparse/DLPack/device-framework adapters; PL.161 (4) opens sparse COO (`to_scipy_coo`) and a DLPack ruling, the others deferral rows; see the [Phase86 route](phases/phase-86/route.md) |
 | 87 | Run-time verification of declared keys (PL.161 (5)), whose ownership table sends the statistics snapshot to Phase88's 88B, catalog constraints, declared facts as rewrite premises, foreign-key and inclusion dependencies and the chase to Phase88's Gate 1 or the tentative Phase93, and dbt data tests to the export line, and keeps new key spellings and data quality beyond keys as deferral rows |
 | 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set; automatic flatten |
@@ -612,7 +612,12 @@ PC and PC2 leave these to later owners:
 | Bundles, saved results, saved jobs, relay and R2 on a package-root project, which need package identity in compiled records | the owner | `0.3.0`'s Gate 1 |
 | Emitting a dependency's tables and queries; a command that computes or shows pins, or shows the package graph; a package-qualified module path in output | the owner | `0.3.0`'s Gate 1 |
 | Evaluating `[capability_environment]`: the capability-portability report that PC2.09 retired, with the refusals only its evaluation made, each a `config_schema` error of `explain --project` on a `schema_version = 4` root unless named: a duplicated capability profile reference; a profile availability blocker, such as an ambiguous profile reference; a target whose base profile is unresolved, is not a `base` profile or names another database family or release; a target overlay listed twice, unresolved, not an `overlay` profile, naming another family or release, or repeating another overlay's extension identity; a blocked profile composition, such as a cycle or a base chain with no root; a target selected twice; `not_evidenced`; and `extension_catalog_target_mismatch` | the owner | the Gate 1 of the phase that restores it |
-| Diamonds and version solving, which must keep one module per path and one package per `package:` target | Phase85 | Phase85's Gate 1 |
+| Version selection, starting with root overrides and then minimal version selection, when independent publishers' version or layout differences block a named project even after repinning | the owner | `0.3.0`'s Gate 1 |
+| Version ranges, a version index and constraint solving once a package index exists | the owner | the Gate 1 that opens an index |
+| A derived and verified lock file, recording locations and its use by fetch, when version selection opens or a named consumer needs a whole-graph record across a boundary | the owner | the Gate 1 that opens version selection, otherwise `0.3.0`'s Gate 1 |
+| Two versions of one package once `package:` targets can name versions or aliases | the owner | `0.3.0`'s Gate 1 |
+| A shared store outside the root or wider fetch placement once module paths can identify their packages | the owner | `0.3.0`'s Gate 1 |
+| Pinning catalogs and capability profiles as managed assets when evaluation of `[capability_environment]` returns | the phase that restores evaluation | that phase's Gate 1 |
 | Remote packages, under a project-relative directory or a package-qualified path | Phase84 | Phase84's Gate 1 |
 | Persistent cache keys over packages | tentative Phase91 | Phase91's Gate 1 |
 

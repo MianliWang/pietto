@@ -48,6 +48,8 @@ pub(crate) enum Reply {
     Silent,
     /// Holds the TCP connection without a TLS byte until the client leaves.
     Mute,
+    /// A partial handshake that makes progress within each socket timeout.
+    SlowHandshake,
 }
 
 /// What the server saw: each request head, and each completed handshake's kind.
@@ -82,6 +84,17 @@ pub(crate) fn serve(certificate: &str, replies: Vec<Reply>) -> (u16, JoinHandle<
                 until_closed(&mut socket);
                 continue;
             }
+            if let Reply::SlowHandshake = reply {
+                // Drip a TLS record header and close. A per-read timeout alone would
+                // reach EOF and report a failed handshake instead of the GET deadline.
+                for byte in [22, 3, 3, 0, 12] {
+                    std::thread::sleep(SHORT / 3);
+                    if socket.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
             let mut tls = ServerConnection::new(Arc::clone(&config)).expect("a TLS session");
             let mut shaken = true;
             while shaken && tls.is_handshaking() {
@@ -108,7 +121,8 @@ pub(crate) fn serve(certificate: &str, replies: Vec<Reply>) -> (u16, JoinHandle<
                     }
                     let _ = stream.flush();
                 }
-                Reply::Silent | Reply::Mute => until_closed(stream.sock),
+                Reply::Silent => until_closed(stream.sock),
+                Reply::Mute | Reply::SlowHandshake => unreachable!(),
             }
         }
         served
@@ -659,9 +673,9 @@ fn every_connection_makes_a_full_handshake() {
 }
 
 #[test]
-fn a_silent_peer_or_a_resolver_that_never_answers_ends_at_the_deadline() {
+fn the_deadline_bounds_silence_and_slow_progress() {
     let never = Arc::new(never) as Resolve;
-    for reply in [Reply::Mute, Reply::Silent] {
+    for reply in [Reply::Mute, Reply::Silent, Reply::SlowHandshake] {
         let (port, server) = serve("server", vec![reply]);
         let got = get(
             &format!("https://127.0.0.1:{port}"),
