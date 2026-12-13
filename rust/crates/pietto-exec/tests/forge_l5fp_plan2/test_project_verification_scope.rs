@@ -1012,7 +1012,8 @@ fn enclosing(closure: &str) -> (String, String) {
 ///
 /// One audited pass over the routes (each built before the audit starts): every declared entry
 /// runs, as the route's public call or nested in it (`audit.entries`: each `entry` call's
-/// closure type names its enclosing function). Every `once` call names a memoized check. Type-
+/// closure type names its enclosing function). Every `once` call names a memoized check, and every
+/// `shared` call membership's walk, the one result a call shares across its owners. Type-
 /// enforced: that no mark holds a job-layer object and that each memoized check refuses a foreign
 /// `object()` (`once` is reached only through the nine typed call sites; a failed check records
 /// no mark: the scope module's `failed_check_records_no_mark`).
@@ -1043,5 +1044,13 @@ fn test_every_scope_entry_is_reached_by_a_route() {
     assert!(!audit.calls.is_empty());
     for (check, _) in &audit.calls {
         assert!(MEMOIZED.contains(check), "{check}");
+    }
+    // The one result a call shares across its owners (PL.161 (9), X1 = A); any other is the owner's.
+    assert!(!audit.shared.is_empty());
+    for (check, _) in &audit.shared {
+        assert_eq!(
+            *check,
+            pietto_plan::_project::project_sql_plan_source_maps::MEMBERSHIP
+        );
     }
 }

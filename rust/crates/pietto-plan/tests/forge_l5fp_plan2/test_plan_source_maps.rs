@@ -352,7 +352,8 @@ fn test_origin_and_subject_endpoint_roles_cannot_be_interchanged() {
 ///
 /// Type-enforced: `mutable` (each index is an `IndexMap` in an `Arc`) and `wrong_member` of
 /// `origins` and `subjects` (`None`: their members are `Arc<ProjectSQLSourceMapEntry>` and
-/// `Arc<ProjectSQLMappedSubject>`).
+/// `Arc<ProjectSQLMappedSubject>`). `occurrences` shares membership's members, so its changed
+/// copies are new `Arc`s.
 #[test]
 fn test_forward_reverse_indexes_are_exact_immutable_relations() {
     let product = product("renamed", PRESERVE);
@@ -375,10 +376,17 @@ fn test_forward_reverse_indexes_are_exact_immutable_relations() {
         associations,
         by_site,
         by_source,
-        occurrences,
         reverse,
         antecedents,
         dependents
+    );
+    let changed = |occurrences| graft_arc!(indexes, occurrences = Arc::new(occurrences));
+    let mut occurrences = (*indexes.occurrences).clone();
+    occurrences.clear();
+    reject(
+        &product,
+        graft!(value, indexes = changed(occurrences)),
+        "occurrences empty",
     );
     macro_rules! wrong_member {
         ($($index:ident),*) => {$(
@@ -399,10 +407,20 @@ fn test_forward_reverse_indexes_are_exact_immutable_relations() {
         associations,
         by_site,
         by_source,
-        occurrences,
         reverse,
         antecedents,
         dependents
+    );
+    let mut occurrences = (*indexes.occurrences).clone();
+    let key = *(occurrences.iter())
+        .find(|(_, members)| !members.is_empty())
+        .map(|(key, _)| key)
+        .expect("members");
+    occurrences.insert(key, Vec::new());
+    reject(
+        &product,
+        graft!(value, indexes = changed(occurrences)),
+        "occurrences wrong_member",
     );
 }
 

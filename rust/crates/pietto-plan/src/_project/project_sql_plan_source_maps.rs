@@ -27,8 +27,9 @@ use pietto_ast::ast_nodes::{Ast, FieldValue, NodeId, NodeKind};
 use pietto_diag::errors::Diagnostic;
 use pietto_project_core::_project::model::{ProjectDeclarationOccurrenceIdentity, ProjectRowField};
 use pietto_project_core::_project::module_attribution::{
-    ProjectModuleAccessHop, ProjectModuleFacadeAttribution, ProjectModuleFacadeOccurrenceIdentity,
-    ProjectModuleImportAttribution, ProjectModuleImportOccurrenceIdentity, ProjectModuleOriginPath,
+    _ProjectModuleAttributionAuthority, ProjectModuleAccessHop, ProjectModuleFacadeAttribution,
+    ProjectModuleFacadeOccurrenceIdentity, ProjectModuleImportAttribution,
+    ProjectModuleImportOccurrenceIdentity, ProjectModuleOriginPath,
     ProjectModuleReferenceAttribution, ProjectModuleReferenceOccurrenceIdentity,
     ProjectModuleReferenceProvenance,
 };
@@ -635,6 +636,17 @@ pub struct _Member {
 /// `membership`'s map: `(module position, id(node))` to the node's members, in first-seen order.
 pub type Members = IndexMap<(i64, NodeId), Vec<Arc<_Member>>>;
 
+/// `membership`'s result, one per public call (owner 2026-12-12, X1 A; PL.161), with the two
+/// lookups every source map reads from its members.
+pub struct Membership {
+    pub modules: Vec<Arc<ProjectLogicalModule>>,
+    pub members: Arc<Members>,
+    /// `_SourceTables.members_by_node`.
+    pub by_node: Arc<IndexMap<NodeId, Vec<Arc<_Member>>>>,
+    /// The members' nodes, which `_normalization_source_routes` keeps.
+    pub authored: HashSet<NodeId>,
+}
+
 /// One association route: Python's `(kind, node, observed, evidence, path, hop)` tuple.
 #[derive(Clone)]
 pub struct Route {
@@ -689,7 +701,7 @@ impl Route {
 pub struct _SourceTables {
     pub composition_routes: IndexMap<Arc<ProjectSQLPlanRef>, Vec<Route>>,
     pub predicate_routes: IndexMap<NodeId, Vec<Route>>,
-    pub members_by_node: IndexMap<NodeId, Vec<Arc<_Member>>>,
+    pub members_by_node: Arc<IndexMap<NodeId, Vec<Arc<_Member>>>>,
     pub uses: IndexMap<Arc<ProjectSQLPlanRef>, Arc<ProjectSQLInputUse>>,
     pub sources: IndexMap<Arc<ProjectSQLPlanRef>, Arc<ProjectSQLSourceBinding>>,
     pub windows: IndexMap<Arc<ProjectSQLPlanRef>, Arc<ProjectSQLWindow>>,
@@ -729,7 +741,7 @@ pub struct ProjectSQLSourceMapIndexes {
     pub associations: IndexMap<Arc<ProjectSQLPlanRef>, Vec<Arc<ProjectSQLSourceAssociation>>>,
     pub by_site: IndexMap<Arc<ProjectSQLSourceSite>, Vec<Arc<ProjectSQLSourceAssociation>>>,
     pub by_source: IndexMap<Arc<ProjectSQLMappedSource>, Vec<Arc<ProjectSQLSourceAssociation>>>,
-    pub occurrences: Members,
+    pub occurrences: Arc<Members>,
     pub reverse: IndexMap<(i64, NodeId), Vec<Arc<ProjectSQLSourceAssociation>>>,
     pub antecedents: IndexMap<Arc<ProjectSQLPlanRef>, Vec<Arc<ProjectSQLSourceLink>>>,
     pub dependents: IndexMap<Subject, Vec<Arc<ProjectSQLSourceLink>>>,
@@ -939,16 +951,36 @@ const CONTAINERS: &[NodeKind] = &[
     NodeKind::AnyExpr,
 ];
 
+/// `membership`'s check in the call's shared results.
+pub const MEMBERSHIP: &str = "project_sql_plan_source_maps.membership";
+
 /// py: `_project/project_sql_plan_source_maps.py:459`: read the retained parsed modules once.
-/// No loading, parsing or name lookup.
-pub fn membership(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-) -> Result<(Vec<Arc<ProjectLogicalModule>>, Members), Raised> {
+/// No loading, parsing or name lookup. One public call reads them once for all its owners (owner
+/// 2026-12-12, X1 A; PL.161): the result depends on the attribution authority alone, the call
+/// has one arena (blueprint 3.6), and an arena only grows.
+pub fn membership(ast: &Ast, plan: &ProjectSQLPlan) -> Result<Arc<Membership>, Raised> {
+    use pietto_project_base::_project::project_verification_scope::{Subject, shared};
     #[cfg(test)]
     crate::_project::project_sql_plan_requirements::calls::hit("maps.membership");
     let root = plan.scope.analysis_bundle.root();
     let authority = &root.base_plan.attribution._authority;
+    let subject: Subject = authority.clone();
+    shared(MEMBERSHIP, &[subject], || {
+        let (modules, members) = _membership(ast, authority)?;
+        Ok(Membership {
+            modules,
+            by_node: Arc::new(_buckets(members.values().flatten().cloned(), |m| m.node)),
+            authored: members.values().flatten().map(|m| m.node).collect(),
+            members: Arc::new(members),
+        })
+    })
+}
+
+/// `membership`'s walk.
+fn _membership(
+    ast: &Ast,
+    authority: &_ProjectModuleAttributionAuthority,
+) -> Result<(Vec<Arc<ProjectLogicalModule>>, Members), Raised> {
     // A block owner is met at its authored node; its definition view shares every clause
     // node and stands for that authored node.
     let mut owners: HashMap<(usize, NodeId), Arc<ProjectDeclarationOccurrence>> = HashMap::new();
@@ -1379,10 +1411,9 @@ fn walk_nodes(ast: &Ast, root: FieldValue) -> Vec<NodeId> {
 pub fn _normalization_source_routes(
     ast: &Ast,
     plan: &ProjectSQLPlan,
-    members: &Members,
+    authored: &HashSet<NodeId>,
 ) -> Result<IndexMap<NodeId, Vec<Route>>, Raised> {
     use ProjectSQLSourceAssociationKind as K;
-    let authored: HashSet<NodeId> = members.values().flatten().map(|m| m.node).collect();
     let mut routes: IndexMap<NodeId, Vec<Route>> = IndexMap::new();
     let mut generators: HashMap<NodeId, SourceEvidence> = HashMap::new();
     let optional = |expression: Option<pietto_ast::ast_nodes::Expr>| {
@@ -1589,14 +1620,14 @@ pub fn _composition_source_routes(
 pub fn source_tables(
     ast: &Ast,
     plan: &ProjectSQLPlan,
-    members: &Members,
+    membership: &Membership,
 ) -> Result<_SourceTables, Raised> {
     let root = plan.scope.analysis_bundle.root();
     let attribution = &root.base_plan.attribution;
     let tables = _SourceTables {
         composition_routes: _composition_source_routes(ast, plan)?,
-        predicate_routes: _normalization_source_routes(ast, plan, members)?,
-        members_by_node: _buckets(members.values().flatten().cloned(), |m| m.node),
+        predicate_routes: _normalization_source_routes(ast, plan, &membership.authored)?,
+        members_by_node: membership.by_node.clone(),
         uses: plan
             .input_uses
             .iter()
@@ -1619,8 +1650,7 @@ pub fn source_tables(
         references_by_node: attribution._references_by_site.clone(),
         provenance: attribution._provenance_by_reference.clone(),
     };
-    // members_by_node is not counted: membership reads every module once per source map, and
-    // reusing it across one call's owners would be a memo, which D77.09 leaves to the owner.
+    // members_by_node is not counted: it is membership's, read once per call.
     index_entries(
         tables.composition_routes.len()
             + tables.predicate_routes.len()
@@ -1989,7 +2019,7 @@ pub fn index_members(
     subjects: &[Arc<ProjectSQLMappedSubject>],
     associations: &[Arc<ProjectSQLSourceAssociation>],
     links: &[Arc<ProjectSQLSourceLink>],
-    members: &Members,
+    members: &Arc<Members>,
 ) -> Result<Arc<ProjectSQLSourceMapIndexes>, Raised> {
     let origin_map: IndexMap<_, _> = entries.iter().map(|e| (e.r#ref(), e.clone())).collect();
     let subject_map: IndexMap<_, _> = subjects
@@ -2031,10 +2061,10 @@ pub fn _build_map(
     #[cfg(test)]
     crate::_project::project_sql_plan_requirements::calls::hit("maps._build_map");
     let plan = _require_plan(ast, verification)?;
-    let (modules, members) = membership(ast, &plan)?;
-    let tables = source_tables(ast, &plan, &members)?;
+    let membership = membership(ast, &plan)?;
+    let tables = source_tables(ast, &plan, &membership)?;
     let mut sources = Vec::new();
-    for (i, module) in modules.iter().enumerate() {
+    for (i, module) in membership.modules.iter().enumerate() {
         let parsed = module
             .parsed_input
             .clone()
@@ -2170,7 +2200,7 @@ pub fn _build_map(
         &subjects,
         &associations,
         &links,
-        &members,
+        &membership.members,
     )?;
     Ok(Arc::new(ProjectSQLSourceMap {
         source_verification: verification.clone(),
@@ -2356,12 +2386,12 @@ pub fn _verify_map(
     {
         return Ok(vec![Issue::Roots]);
     }
-    let (modules, members) = membership(ast, &plan)?;
-    let tables = source_tables(ast, &plan, &members)?;
-    if product.sources.len() != modules.len() {
+    let membership = membership(ast, &plan)?;
+    let tables = source_tables(ast, &plan, &membership)?;
+    if product.sources.len() != membership.modules.len() {
         return Ok(vec![Issue::Roots]);
     }
-    for (i, (source, module)) in product.sources.iter().zip(&modules).enumerate() {
+    for (i, (source, module)) in product.sources.iter().zip(&membership.modules).enumerate() {
         if source.position != i as i64
             || !Arc::ptr_eq(&source.module, module)
             || !module
@@ -2534,7 +2564,7 @@ pub fn _verify_map(
         &product.subjects,
         &product.associations,
         &product.links,
-        &members,
+        &membership.members,
     )?;
     let actual = &product.indexes;
     let same = same_index(&actual.origins, &expected.origins, Arc::ptr_eq)
@@ -2544,9 +2574,11 @@ pub fn _verify_map(
         })
         && same_index(&actual.by_site, &expected.by_site, |a, b| _same(a, b))
         && same_index(&actual.by_source, &expected.by_source, |a, b| _same(a, b))
-        && same_index(&actual.occurrences, &expected.occurrences, |a, b| {
-            _same_members(a, b)
-        })
+        // The same members (one call's membership) are the same index: the check is reflexive.
+        && (Arc::ptr_eq(&actual.occurrences, &expected.occurrences)
+            || same_index(&actual.occurrences, &expected.occurrences, |a, b| {
+                _same_members(a, b)
+            }))
         && same_index(&actual.reverse, &expected.reverse, |a, b| _same(a, b))
         && same_index(&actual.antecedents, &expected.antecedents, |a, b| {
             _same(a, b)

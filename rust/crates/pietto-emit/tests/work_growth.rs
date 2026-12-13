@@ -3,11 +3,12 @@
 //! emission step of every owner made a batch grow with the square of the project. It runs once per
 //! verification scope (PL.50 Q6 A): once for one owner's emission and once for a whole batch.
 //! Each owner's source tables build only their plan's entries; the attribution's lookups are built
-//! once per call.
+//! once per call, and membership reads every module once per call for all its owners (owner
+//! 2026-12-12, X1 A; PL.161).
 
 use pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at;
 use pietto_plan::_project::project_sql_plan::ANALYSIS_BUNDLE_CHECK;
-use pietto_plan::_project::project_sql_plan_source_maps::source_entries_indexed;
+use pietto_plan::_project::project_sql_plan_source_maps::{MEMBERSHIP, source_entries_indexed};
 use pietto_project_base::_project::project_verification_scope::audit::{Audit, audited};
 use pyvalue::PyStr;
 use std::path::PathBuf;
@@ -20,9 +21,10 @@ const QUERIES: &str = "query per_key:\n    from rhs\n    group by:\n        key\
                        id\n    select:\n        id\n        n = count()\n";
 
 /// `main.pietto` with the contract's two sources, and `modules - 1` modules importing them, each
-/// module with two queries.
-fn project(modules: usize) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("work-growth-{modules}"));
+/// module with two queries; one directory per test (tests run in parallel).
+fn project(test: &str, modules: usize) -> PathBuf {
+    let root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("work-growth-{test}-{modules}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
     let main = format!(
@@ -77,7 +79,7 @@ fn bundle_checks(audit: &Audit, hit: bool) -> usize {
 #[test]
 fn the_analysis_bundle_is_checked_once_per_emission() {
     for modules in [1, 3] {
-        let root = project(modules);
+        let root = project("bundle", modules);
         let (code, audit) = emit(&root, &["--all"]);
         assert_eq!(code, 0, "{modules} modules");
         // Every owner's steps rely on the batch's one check (2 owners per module).
@@ -105,12 +107,12 @@ fn the_analysis_bundle_is_checked_once_per_emission() {
 
 /// Each owner's source tables build only their plan's entries and share the attribution's lookups,
 /// built once per call with the fact set, so a batch over twice the modules (and owners) builds at
-/// most about twice the entries (built per owner, the lookups gave four times). Not counted: the
-/// members of every module, which membership still reads once per source map.
+/// most about twice the entries (built per owner, the lookups gave four times). The members of
+/// every module are membership's, counted below.
 #[test]
 fn source_tables_build_only_their_plans_entries() {
     let indexed = |modules: usize| {
-        let root = project(modules);
+        let root = project("tables", modules);
         let before = source_entries_indexed();
         let (code, _) = emit(&root, &["--all"]);
         assert_eq!(code, 0, "{modules} modules");
@@ -122,4 +124,41 @@ fn source_tables_build_only_their_plans_entries() {
         small > 0 && big * 10 <= small * 22,
         "{small} -> {big} entries indexed"
     );
+}
+
+/// How often membership read every module (`false`) and how often a source map reused the call's
+/// reading (`true`).
+fn membership_reads(audit: &Audit, reused: bool) -> usize {
+    (audit.shared.iter())
+        .filter(|&&call| call == (MEMBERSHIP, reused))
+        .count()
+}
+
+/// One public call reads every module's members once for all its owners: a batch of 2 or 6
+/// owners and one owner's emission read them once, each source map after the first reuses that
+/// reading, and the next call reads them again (two calls never share it).
+#[test]
+fn membership_is_read_once_per_call() {
+    for modules in [1, 3] {
+        let root = project("membership", modules);
+        for _ in 0..2 {
+            let (code, audit) = emit(&root, &["--all"]);
+            assert_eq!(code, 0, "{modules} modules");
+            assert_eq!(membership_reads(&audit, false), 1, "{audit:?}");
+            assert!(membership_reads(&audit, true) >= 2 * modules, "{audit:?}");
+        }
+        let one = [
+            "--module",
+            "main.pietto",
+            "--kind",
+            "query",
+            "--name",
+            "per_key",
+        ];
+        let (code, audit) = emit(&root, &one);
+        assert_eq!(code, 0, "{modules} modules, one owner");
+        assert_eq!(membership_reads(&audit, false), 1, "{audit:?}");
+        assert!(membership_reads(&audit, true) >= 1, "{audit:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

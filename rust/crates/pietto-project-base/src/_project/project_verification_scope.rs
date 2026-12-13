@@ -11,10 +11,16 @@
 //!
 //! Python's `_plain` (refusing generator and coroutine functions) has no Rust counterpart: a Rust
 //! closure runs to completion inside the scope.
+//!
+//! A scope also holds the call's shared results (owner 2026-12-12, X1 A; PL.161), which Python
+//! does not have: [`shared`] computes a result at most once for the same exact argument objects
+//! inside one top-level call, every item of its batch reuses it, and it ends with the call; an
+//! attempt boundary starts without results.
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A check's identity (`check` in the mark): its Python qualified name.
@@ -26,13 +32,24 @@ pub type Subject = Arc<dyn Any>;
 
 type Marks = HashMap<(Check, Vec<usize>), Vec<Subject>>;
 
+/// A shared result (an `Arc<T>` in the box) with the subjects that keep its key's identities alive.
+type Results = HashMap<(Check, Vec<usize>), (Vec<Subject>, Box<dyn Any>)>;
+
+#[derive(Default)]
+struct Scope {
+    marks: Marks,
+    /// One table per top-level call or attempt: a batch item shares it, so a result an item
+    /// computes serves the batch's later items and still ends with the call.
+    results: Rc<RefCell<Results>>,
+}
+
 thread_local! {
     /// py: `_local.scope`
-    static SCOPE: RefCell<Option<Marks>> = const { RefCell::new(None) };
+    static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 
 /// Restores the scope it replaced when dropped, as the Python `finally:` does.
-struct Restore(Option<Marks>);
+struct Restore(Option<Scope>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -41,7 +58,7 @@ impl Drop for Restore {
     }
 }
 
-fn replace_scope(fresh: Option<Marks>) -> Restore {
+fn replace_scope(fresh: Option<Scope>) -> Restore {
     Restore(SCOPE.with(|scope| scope.replace(fresh)))
 }
 
@@ -57,25 +74,30 @@ pub fn entry<R>(function: impl FnOnce() -> R) -> R {
     if in_scope() {
         return function();
     }
-    let _restore = replace_scope(Some(Marks::new()));
+    let _restore = replace_scope(Some(Scope::default()));
     function()
 }
 
 /// py: `_project/project_verification_scope.py:55`: an owner's attempt boundary: a fresh scope;
 /// the caller's is restored.
 pub fn boundary<R>(function: impl FnOnce() -> R) -> R {
-    let _restore = replace_scope(Some(Marks::new()));
+    let _restore = replace_scope(Some(Scope::default()));
     function()
 }
 
 /// A batch item: a scope that starts with a copy of the caller's marks, so the item relies on the
-/// checks its batch already passed, and whose own marks end with it; the caller's scope is
-/// restored. Without a caller's scope it is a fresh one.
+/// checks its batch already passed, and whose own marks end with it; it shares the caller's
+/// results. The caller's scope is restored. Without a caller's scope it is a fresh one.
 pub fn item<R>(function: impl FnOnce() -> R) -> R {
     #[cfg(feature = "forge-counters")]
     audit::record(|a| a.entries.push(std::any::type_name_of_val(&function)));
     let seeded = SCOPE
-        .with(|scope| scope.borrow().clone())
+        .with(|scope| {
+            scope.borrow().as_ref().map(|outer| Scope {
+                marks: outer.marks.clone(),
+                results: Rc::clone(&outer.results),
+            })
+        })
         .unwrap_or_default();
     let _restore = replace_scope(Some(seeded));
     function()
@@ -96,7 +118,7 @@ pub fn once<E>(
     if !in_scope() {
         #[cfg(feature = "forge-counters")]
         audit::record(|a| a.calls.push((check, false)));
-        let _restore = replace_scope(Some(Marks::new()));
+        let _restore = replace_scope(Some(Scope::default()));
         return run();
     }
     let key = (check, subjects.iter().map(identity).collect::<Vec<_>>());
@@ -104,7 +126,7 @@ pub fn once<E>(
         scope
             .borrow()
             .as_ref()
-            .is_some_and(|marks| marks.contains_key(&key))
+            .is_some_and(|scope| scope.marks.contains_key(&key))
     }) {
         #[cfg(feature = "forge-counters")]
         audit::shadow(check, run);
@@ -114,11 +136,43 @@ pub fn once<E>(
     audit::record(|a| a.calls.push((check, false)));
     run()?;
     SCOPE.with(|scope| {
-        if let Some(marks) = scope.borrow_mut().as_mut() {
-            marks.insert(key, subjects.to_vec());
+        if let Some(scope) = scope.borrow_mut().as_mut() {
+            scope.marks.insert(key, subjects.to_vec());
         }
     });
     Ok(())
+}
+
+/// The call's result of `compute` for these exact objects (owner 2026-12-12, X1 A; PL.161):
+/// computed at most once inside one top-level call, its batch items included, and dropped with the
+/// call; an attempt boundary starts without results, and without a scope the result is this
+/// caller's alone. A failed computation records nothing. The result keeps its subjects alive until
+/// the call ends, so they must be objects the whole call shares, never one item's own.
+pub fn shared<T: 'static, E>(
+    check: Check,
+    subjects: &[Subject],
+    compute: impl FnOnce() -> Result<T, E>,
+) -> Result<Arc<T>, E> {
+    let results = SCOPE.with(|scope| scope.borrow().as_ref().map(|s| Rc::clone(&s.results)));
+    let Some(results) = results else {
+        #[cfg(feature = "forge-counters")]
+        audit::record(|a| a.shared.push((check, false)));
+        let _restore = replace_scope(Some(Scope::default()));
+        return compute().map(Arc::new);
+    };
+    let key = (check, subjects.iter().map(identity).collect::<Vec<_>>());
+    let found =
+        (results.borrow().get(&key)).and_then(|(_, value)| value.downcast_ref::<Arc<T>>().cloned());
+    #[cfg(feature = "forge-counters")]
+    audit::record(|a| a.shared.push((check, found.is_some())));
+    if let Some(found) = found {
+        return Ok(found);
+    }
+    // No borrow is held while it runs: `compute` may reach the scope itself.
+    let value = Arc::new(compute()?);
+    let kept: Box<dyn Any> = Box::new(Arc::clone(&value));
+    results.borrow_mut().insert(key, (subjects.to_vec(), kept));
+    Ok(value)
 }
 
 /// Test seam (feature `forge-counters`; dependents' dev-dependencies only): what one audited call
@@ -139,6 +193,8 @@ pub mod audit {
         pub divergences: Vec<Check>,
         /// The closure type of every `entry` call: `<module path>::<function>::{{closure}}`.
         pub entries: Vec<&'static str>,
+        /// The check of every `shared` call and whether it reused the call's result.
+        pub shared: Vec<(Check, bool)>,
     }
 
     impl Audit {
@@ -231,6 +287,67 @@ mod tests {
         item(|| once("batch", std::slice::from_ref(&subject), check).unwrap());
         assert_eq!(runs.get(), 5);
         assert!(!in_scope());
+    }
+
+    #[test]
+    fn a_shared_result_serves_one_call_and_its_items_only() {
+        let runs = Cell::new(0);
+        let subject: Subject = Arc::new(1u8);
+        let compute = || {
+            runs.set(runs.get() + 1);
+            Ok::<_, ()>(runs.get())
+        };
+        let share = || *shared("r", std::slice::from_ref(&subject), compute).unwrap();
+        // Two calls never share a result; inside one, every batch item reuses the first.
+        for call in 0..2 {
+            entry(|| {
+                assert_eq!(share(), 2 * call + 1);
+                for _ in 0..2 {
+                    item(|| assert_eq!(share(), 2 * call + 1));
+                }
+                boundary(|| assert_eq!(share(), 2 * call + 2));
+                assert_eq!(share(), 2 * call + 1);
+            });
+        }
+        assert_eq!(runs.get(), 4);
+        // A result an item computes serves the batch's later items and ends with the call.
+        entry(|| {
+            item(|| assert_eq!(share(), 5));
+            item(|| assert_eq!(share(), 5));
+        });
+        assert_eq!((share(), share()), (6, 7));
+        assert!(!in_scope());
+    }
+
+    #[test]
+    fn a_shared_result_ends_with_its_call() {
+        let subject: Subject = Arc::new(1u8);
+        let result = entry(|| {
+            let result = shared("r", std::slice::from_ref(&subject), || Ok::<_, ()>(1u8));
+            item(|| shared("r", std::slice::from_ref(&subject), || Err::<u8, ()>(())).unwrap());
+            result.unwrap()
+        });
+        // The call's table kept the result and its subject alive; it dropped both at the end.
+        assert_eq!(
+            (Arc::strong_count(&result), Arc::strong_count(&subject)),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn a_failed_computation_records_nothing() {
+        let subject: Subject = Arc::new(1u8);
+        let runs = Cell::new(0);
+        entry(|| {
+            for _ in 0..2 {
+                let result = shared("r", std::slice::from_ref(&subject), || {
+                    runs.set(runs.get() + 1);
+                    Err::<u8, _>("no")
+                });
+                assert_eq!(result, Err("no"));
+            }
+        });
+        assert_eq!(runs.get(), 2);
     }
 
     #[test]
