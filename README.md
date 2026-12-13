@@ -470,7 +470,7 @@ starts; none of it is a promise or a date.
 
 | Release | Planned |
 | --- | --- |
-| later `0.2.x` | The work of Phases 84 to 89: remote assets and trust, dependency resolution, more adapters, catalog facts and the compile-time optimizer |
+| later `0.2.x` | The work of Phases 84 to 89: packages fetched by pin from a folder or over HTTPS, export to dbt and Cube, exact sharing of dependencies, SciPy sparse COO output, run-time checks of declared keys and the compile-time optimizer's first rewrites; a dbt to Pietto migration tool is planned after the export |
 
 The editor support ships on its own extension versions; capability facts are
 still ahead.

@@ -551,7 +551,12 @@ platform's interpreters, where CPython 3.12, below the abi3 floor (SW-28), and
 free-threaded 3.14t must get the pure wheel (`tools/native/release/install_matrix.py`). Nothing is
 cached, signed or uploaded elsewhere, and the token is read-only.
 `tests/test_release_native_wheels.py` owns the two checks' rules and
-`tests/test_ci_workflow.py` the workflow's pins.
+`tests/test_ci_workflow.py` the workflow's pins. The release profile,
+`[profile.release]` in `rust/Cargo.toml`, keeps `overflow-checks` off
+(lead, 2026-12-12; PL.161 (9)): the audit found no path where an integer
+that a user writes wraps, since parsing checks every range and the proofs
+use checked arithmetic, while turning overflow checks on costs 15–25% in
+the measured workloads and changes the wheel's bytes with no visible effect.
 
 The crate graph layers the crates: base crates depend only on base crates,
 compile crates also on compile crates, runtime crates also on runtime crates,
