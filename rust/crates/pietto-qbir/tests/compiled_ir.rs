@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use pietto_project_base::_project::project_compiled_schema::{
     Address, Description, ScalarValue, SchemaError, Value as RecordValue, content_pin, decode,
-    encode,
+    encode, unit_position,
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence;
@@ -26,7 +26,9 @@ use pietto_project_core::_project::project_completed_semantics::{
 use pietto_project_core::_project::project_grain::{
     CompiledGrainFactorIdentity, ProjectGrainFactorIdentity,
 };
-use pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputValueClass;
+use pietto_project_core::_project::project_ir_relational_properties::{
+    ProjectIRFactProvenance as M, ProjectIROutputValueClass,
+};
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 use pietto_project_core::ports::DescriptionCheck;
 use pietto_project_core::ports::PyValue;
@@ -368,6 +370,39 @@ fn completed(record: &Value) -> Arc<CompiledCompletedSemanticResult> {
     })
 }
 
+/// The oracle text has no proof markers. Check the corresponding typed claims
+/// on the very same operators, including source FDs and non-inline LIMITs.
+fn check_provenance(operator: &CompiledIROperator) {
+    let properties = &operator.properties.relational;
+    let record = &operator.record;
+    if operator.kind == "source" {
+        assert!(properties.keys.iter().all(|k| k.provenance == M::Unknown));
+        assert!(properties.fds.iter().all(|fd| fd.provenance == M::Unknown));
+    }
+    if operator.kind != "result" {
+        return;
+    }
+    if matches!(record.get("distinct"), Ok(RecordValue::Bool(true))) {
+        for key in &properties.keys {
+            if key.determinants.len() == properties.value_classes.len()
+                && !key.determinants.is_empty()
+            {
+                assert_eq!(key.provenance, M::EveryState);
+            }
+        }
+    }
+    if matches!(record.get("limit"), Ok(RecordValue::Int(0 | 1)))
+        && !unit_position(record).expect("valid layout").is_none()
+    {
+        assert!(
+            properties
+                .keys
+                .iter()
+                .any(|k| k.determinants.is_empty() && k.provenance == M::EveryState)
+        );
+    }
+}
+
 #[test]
 fn compiled_ir_matches_the_oracle() {
     let fixture = match std::env::var("PIETTO_QBIR_COMPILED_VECTORS") {
@@ -408,6 +443,9 @@ fn compiled_ir_matches_the_oracle() {
             .iter()
             .map(text)
             .collect();
+        for operator in &ir.operators {
+            check_provenance(operator);
+        }
         let actual: Vec<String> = ir.operators.iter().map(|o| operator_line(o)).collect();
         if actual != expected {
             let first = actual
