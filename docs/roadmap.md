@@ -70,7 +70,7 @@ map.
 | 83 | Release audit and publication after the freeze, of the then `0.2.x` release |
 | 84 | Remote assets/registry/transport/signing/trust |
 | 85 | Dependency solver/canonical lockfile/reproducible resolution; PL.161 (3) opens exact sharing first, with version solving a deferral row and the pin chain as the lock |
-| 86 | RDKit/geospatial/sparse/DLPack/device-framework adapters; PL.161 (4) opens sparse COO (`to_scipy_coo`) and a DLPack ruling, the others deferral rows |
+| 86 | RDKit/geospatial/sparse/DLPack/device-framework adapters; PL.161 (4) opens sparse COO (`to_scipy_coo`) and a DLPack ruling, the others deferral rows; see the [Phase86 route](phases/phase-86/route.md) |
 | 87 | Run-time verification of declared keys (PL.161 (5)), whose ownership table sends the statistics snapshot to Phase88's 88B, catalog constraints, declared facts as rewrite premises, foreign-key and inclusion dependencies and the chase to Phase88's Gate 1 or the tentative Phase93, and dbt data tests to the export line, and keeps new key spellings and data quality beyond keys as deferral rows |
 | 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set; automatic flatten |
 | 89 | SQL-expressible physical strategies for the Phase88 optimizer: Yannakakis semi-join reduction and exact predicate transfer; WCOJ and Free Join need an execution engine and stay out |
