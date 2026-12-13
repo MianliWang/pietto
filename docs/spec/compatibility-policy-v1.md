@@ -258,7 +258,9 @@ in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
 [LSP editor facts v1](lsp-editor-facts-v1.md#stability), the
 [DuckDB Arrow route](duckdb-arrow-route-v1.md#status),
 [SQLite project mode](sqlite-project-v1.md#status), the
-[execution reference](../execution.md), the
+[execution reference](../execution.md),
+[`pietto fetch`](../project-package.md#fetching-dependencies) with the package
+stream format and the manifest's `source` key, the
 [vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha) or the
 [rewrite rules option](../language.md#rewrite-rules). A change outside its
 clause is breaking.

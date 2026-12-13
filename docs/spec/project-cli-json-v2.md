@@ -256,6 +256,9 @@ partial source; it does not introduce a project mode, command tag, output
 metadata field or JSON envelope into this contract.
 The `fmt` command is likewise outside this contract, `fmt --project ROOT`
 included: it has no `--format json` mode and writes text only.
+So is `fetch --project ROOT`, which places a project's missing dependency
+packages and writes text only
+([Fetching dependencies](../project-package.md#fetching-dependencies)).
 
 ## Exit Codes
 

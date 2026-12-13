@@ -3,6 +3,7 @@
 //! give the same outcome and the same tree (names, kinds, modes, contents). The fixture came
 //! from a Linux host with umask 022 on ext4; a missing dump fails the test. The test changes the
 //! working directory, so it is the only test of this binary.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(target_os = "linux")]
 
 use std::os::unix::fs::PermissionsExt;

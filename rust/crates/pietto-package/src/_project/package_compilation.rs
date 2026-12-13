@@ -43,7 +43,10 @@ fn rebase(mount: &str, path: &str) -> String {
     }
 }
 
-fn rebased(error: &Error, mount: &str) -> Error {
+/// `error` with its package-relative path made project-relative beneath `mount`, as this load
+/// reports a dependency's errors (`pietto fetch` reports a decoded stream's the same way).
+#[must_use]
+pub fn rebased(error: &Error, mount: &str) -> Error {
     match &error.path {
         Some(path) if mount != "." => Arc::new(ProjectDiscoveryError {
             path: Some(pyvalue::pycat!(mount, "/", path)),

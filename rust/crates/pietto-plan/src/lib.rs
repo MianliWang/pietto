@@ -1,5 +1,6 @@
 //! `pietto-plan`: generated skeleton (tools/skeleton, Pietto 191f0eed).
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 
 /// Test-only call counts of named functions, per thread (lead 2026-12-07T07:56Z, L5-FORGE-INDEX

@@ -1,6 +1,6 @@
 //! Generated from the Python `pietto.semantic.capability_*` table modules until their
 //! removal, and kept by hand since.
-#![allow(clippy::all)]
+#![allow(clippy::large_const_arrays)] // one table of 629 rows, kept as generated
 
 use crate::semantic::capability_facts::{
     CapabilityDispositionKind as K, CapabilityDomain as D, CapabilityEvidenceSource as E,

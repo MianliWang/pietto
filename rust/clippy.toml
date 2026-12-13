@@ -4,3 +4,17 @@ ignore-interior-mutability = [
     "pietto_project_core::_project::project_current_joins::ProjectCurrentBinaryJoin",
     "pietto_project_core::_project::project_current_join_inputs::ProjectCurrentMaterializedInput",
 ]
+# The no-network guard (Phase84; scripts/crate_graph.py rules 10 to 12): sockets only in the
+# runtime crates that allow both lints at their roots. Every base and compile root forbids them,
+# so no later attribute can allow them there. The Unix types do not exist on Windows.
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "network code lives only in runtime crates" },
+    { path = "std::net::TcpListener", reason = "network code lives only in runtime crates" },
+    { path = "std::net::UdpSocket", reason = "network code lives only in runtime crates" },
+    { path = "std::os::unix::net::UnixStream", reason = "network code lives only in runtime crates", allow-invalid = true },
+    { path = "std::os::unix::net::UnixListener", reason = "network code lives only in runtime crates", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram", reason = "network code lives only in runtime crates", allow-invalid = true },
+]
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "name resolution lives only in runtime crates" },
+]

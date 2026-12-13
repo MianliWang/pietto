@@ -4,6 +4,7 @@
 //! one directory that differ only by case. Git for Windows (`is_valid_win32_path`) refuses the
 //! whole checkout on one such path. The guard walks `rust/` only: the rest of a candidate tree
 //! the lead pushes lies outside this crate's reach and needs its own scan.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -11,6 +11,7 @@
 //! | `pietto/source_format.py` | [`source_format`] |
 //! | `pietto/source_migration.py` | [`source_migration`] |
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![allow(non_upper_case_globals)] // token and rule constants keep ANTLR's names (`RULE_selectClause`)
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 

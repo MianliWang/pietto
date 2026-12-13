@@ -1,7 +1,7 @@
 //! `project emit-sql`'s output checks on Windows paths std's file type misreads (lane winparity:
 //! w84 paths-5 (c) and (d), paths-6): CPython's `os.lstat` reports a junction as a directory and
 //! `NUL` as a character device, so neither is a symbolic link and neither is a regular file.
-
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(windows)]
 
 use std::fs;

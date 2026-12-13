@@ -4,6 +4,7 @@
 //!
 //! `tests/fixtures/reporter.trace.jsonl` always runs; so does the full 0.2.3 dump
 //! (`tests/vectors/reporter.jsonl.zst`, or `PIETTO_DIAG_TRACE=<file>`).
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 #[path = "../../pietto-ast/tests/vectors/mod.rs"]
 mod vectors;

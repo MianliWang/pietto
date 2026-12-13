@@ -9,6 +9,7 @@
 //! | the `dict`/`list`/`str`/`int`/`float`/`bool`/`datetime`/`date`/`time` it returns | [`value`] |
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod _project;
 pub mod tomllib;

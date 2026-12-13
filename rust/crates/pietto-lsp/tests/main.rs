@@ -1,6 +1,7 @@
 //! The crate's one integration-test binary: each former `tests/*.rs` target is a module here
 //! and the shared helpers are declared once. `#[path]` mounts each module as a mod-rs file, so
 //! its own `mod` declarations resolve as they did at a crate root.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 #[path = "completion_oracle.rs"]
 mod completion_oracle;

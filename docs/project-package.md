@@ -385,7 +385,8 @@ serves. Every command checks the spelling, and an invalid one is
 `config_schema` (`Package manifest dependencies[N].source is not a valid https
 location: <reason>.`, where the reason is `length`, `scheme`, `character`,
 `query or fragment`, `user information`, `host`, `port` or `path`); no command
-reads the location. Two entries of one manifest that differ only in their
+reads the location ([`pietto fetch`](#fetching-dependencies) names it when no
+`--from` location holds the stream). Two entries of one manifest that differ only in their
 `source` conflict, and the conflict names each `source`. `0.2.5` and earlier
 refuse a manifest whose entry has a `source`.
 
@@ -593,14 +594,116 @@ from "package:example/model/shop.pietto" import (
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `PACKAGE_ROOT_ENTRY`);
-- a command that computes pins, remote packages, version ranges and lockfiles
-  ([roadmap](roadmap.md#package-compilation-pc)).
+- a command that computes pins, fetching from a URL, version ranges and
+  lockfiles ([roadmap](roadmap.md#package-compilation-pc)).
 
 ### Usability
 
 | Spelling | Canonical form | Works with | Errors | Discoverability |
 | --- | --- | --- | --- | --- |
 | `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `explain --project`, `compile_sql`, `compile_all_sql`, `compile_query` and `pietto lsp` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
+
+## Fetching dependencies
+
+`pietto fetch` places each dependency package of a `schema_version = 4`
+project whose directory is missing, from the package's stream (the file that
+`package_pack.py` writes) in a local directory:
+
+```bash
+pietto fetch --project shop --from streams
+```
+
+Each `--from` is a directory of streams, each named by its pin
+(`streams/<pin>`); give `--from` again to try several in order. Every one is
+opened at the start of the run, so a missing or mistyped one stops the run
+before anything is read. Fetch walks the dependencies as compiling does, from
+the root package, in declaration order:
+
+- a package whose directory exists is verified against its pin as every
+  command verifies it, then its own dependencies are walked; fetch never
+  changes it;
+- for a missing one, fetch reads the file named by its pin from the first
+  location that has it: only a missing file moves on to the next location,
+  and anything else, such as a file that is not regular or cannot be read,
+  stops the run. The stream must match the pin before any of it is decoded,
+  and the package must then pass every rule that loading it checks; fetch
+  then creates its directory and files and walks its own dependencies.
+
+When every package is in place, the project is loaded as `check --project`
+loads it, and only then does fetch print one line per package, each after
+its own dependencies, and exit 0:
+
+```text
+placed example/model@1.0.0 at deps/model from streams
+present example/geo@1.0.0 at deps/geo
+```
+
+From then on every command reads these directories as it reads packages
+placed by hand, and a rerun reads no location. Fetch only creates: it never
+overwrites or renames anything. It writes each file once, through directory
+descriptors opened from the project root down without following links, so a
+directory swapped for a link while it writes fails the run and nothing is
+written outside the root. On any refusal fetch removes what the run created,
+newest first, each only while the entry at its path is still the one it
+created (for a directory, the one it found there right after creating it),
+prints the refusal on stderr and exits 2. Ctrl-C before the lines print works
+the same way: the run removes what it created and the interrupt is not
+caught. Entries that another writer moves during a run stay where they went,
+and fetch names them, if at all, by the paths it created them at.
+
+Fetch prints the loader's errors exactly as `check --project` prints them,
+and its own as `pietto fetch: error: <kind>: <text>`, with every authored
+string escaped as the CLI escapes them and no computed digest:
+
+| Kind | Text |
+| --- | --- |
+| `fetch_location` | `No --from location and no source holds the pinned stream of NS/NAME@VER.` |
+| `fetch_location` | `Location <LOCATION> could not be read.` |
+| `fetch_location` | `Location <LOCATION> is not a local directory or a valid https location: <reason>.` (a location with a URI scheme other than a valid `https:` one; the reasons are a `source`'s) |
+| `fetch_location` | `The stream of NS/NAME@VER at <LOCATION> is not a regular file.` |
+| `fetch_location` | `Location <LOCATION> is an https location; pass --ca-file.` (fetch reads only local directories so far) |
+| `fetch_location` | `NS/NAME@VER is in no --from location; pass --sources to fetch it from its source <URL>.` |
+| `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> exceeds the stream size limit.` (64 MiB) |
+| `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> does not match its pin.` |
+| `fetch_content` | `The stream of NS/NAME@VER at <LOCATION> is malformed: <stage>.` (`tag`, `record length`, `manifest not first`, `records differ from the manifest's assets`, `trailing bytes`) |
+| `fetch_content` | `The project's dependencies exceed fetch's limit on <packages or bytes>.` (256 packages, present ones included, and 256 MiB of streams per run) |
+| `fetch_destination` | `Mount <mount> of NS/NAME@VER is outside <parent>, the directory of the dependency the project declares.` |
+| `fetch_destination` | `Path <path> of NS/NAME@VER has a name that fetch does not create: <reason>.` (`a leading dot`, `a colon`, `a control or bidirectional character`, `a Windows device name`, `a trailing dot or space`, `a short-name form`, `a Windows reserved character`) |
+| `fetch_destination` | `Path <path> changed while fetch wrote it.` |
+| `fetch_destination` | `Path <path> could not be created.` |
+| `fetch_destination` | `pietto fetch is unavailable on Windows; place each package directory by hand.` |
+| `fetch_destination` | `Fetch could not remove <path>, which it created; remove it by hand.` |
+
+Fetch places packages only where their declarers may put them. A dependency
+that a package other than the root declares must lie beneath the parent
+directory of the root's dependency that it descends from: `../acme-util`
+declared by `vendor/acme` is placed, `../../src/x` is refused. No directory
+or file created for such a dependency, and no module file of any fetched
+package, may start with `.`; the directory of a dependency that the root
+declares may. No name that fetch creates may hold a colon, a control or
+bidirectional character, be a Windows device name (`CON`, `PRN`, `AUX`,
+`NUL`, `COM1` to `COM9`, `COM¹` to `COM³`, `LPT1` to `LPT9` or `LPT¹` to
+`LPT³`, in any case, with any extension, also after spaces as in
+`NUL .pietto`), end in `.` or a space, have the short-name form `~` and
+digits, or hold one of `<`, `>`, `"`, `|`, `?` and `*`. Within one package,
+no module may lie beneath the name of another file, the manifest included,
+and no two paths may differ only by case, as Unicode case mapping folds it.
+These rules hold before anything is written.
+`check` and the other commands keep their own read-side rules.
+
+`--sources`, which lets fetch follow a dependency's `source`, needs
+`--ca-file`, which fetch does not take yet: until then `--sources` is a usage
+error (`pietto fetch: error: --sources needs --ca-file`, exit 2). On Windows
+fetch is refused before any location is read. Like `migrate` and `fmt`, fetch
+writes text only and is outside
+[project JSON v2](spec/project-cli-json-v2.md#project-invocation). The pin is
+the only trust root: a pin copied from a compromised page pins the attacker's
+bytes, at every pin update, and fetch verifies neither who published a
+package nor whether it was withdrawn.
+
+`pietto fetch`, the stream format and the manifest's `source` key are kept
+alpha: a later `0.2.x` release may change or remove them, and its release
+notes say so.
 
 ## Trusted source identity
 
@@ -810,8 +913,9 @@ filesystem identities, or object ids. Exact duplicate edges accepted by the
 planner remain accepted and produce no rejection.
 
 This is a private package foundation, not a package manager. It adds no version
-ranges, solver, remote or registry access, installation, lockfile, public
-package graph, public diagnostic code, recovery behavior, database behavior, or
+ranges, solver, remote or registry access, installation beyond
+[`pietto fetch`](#fetching-dependencies)'s placement of pinned packages,
+lockfile, public package graph, public diagnostic code, recovery behavior, database behavior, or
 public package API.
 
 The private package inspection that this foundation once derived from a

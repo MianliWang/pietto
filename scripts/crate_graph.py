@@ -27,6 +27,15 @@ Crate policy:
 Release graph (what the wheel builds: pietto-native's normal and build edges with every feature,
 on every target):
   9. it enables no forge-* feature (test-only seams) and holds no DEV_ONLY crate.
+No-network guard (Phase84: only pietto-fetch, a runtime crate, holds network code):
+ 10. base and compile crates reach, by normal and build edges through third-party crates, only
+     the third-party crates in COMPILE_REACH, and no locked rustix enables its net feature;
+ 11. every target root of a base or compile crate, test targets included, says SOCKET_FORBID,
+     so clippy refuses any later allow of the socket bans in rust/clippy.toml; pietto-fetch's
+     sources never say "dangerous" (no TLS verification bypass); in pietto-native only
+     src/fetch.rs names pietto_fetch;
+ 12. pietto-native is the only member that depends on pietto-fetch, and pietto-fetch depends on
+     exactly the members in FETCH_DEPENDENCIES, so it reaches no driver's TLS configuration.
 Toolchain runtimes (SW-26): the GCC runtime parts that gcc-toolset links into the Linux wheels
 (GPL-3.0-or-later WITH GCC-exception-3.1) and the Windows wheel's static MSVC runtime (Microsoft's
 distributable code) are admitted as toolchain runtimes only, never as a crate's licence, so rule 7
@@ -138,6 +147,45 @@ ROOT_KINDS = {"lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro", "bin"
 EXACT = re.compile(r"=\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?")
 # shortcut: an outer #[allow(unsafe_code)] on a `mod` item is not caught; add it if one appears.
 INNER_ALLOW = re.compile(r"#!\[[^\]]*\b(?:allow|expect|warn)\s*\([^)]*\bunsafe_code\b")
+# Rule 10: the third-party crates that base and compile crates reach (all features, all targets;
+# Phase84 S2). A crate added here is reviewed for sockets first.
+COMPILE_REACH = {
+    "bitflags",
+    "block-buffer",
+    "cfg-if",
+    "cmov",
+    "const-oid",
+    "cpufeatures",
+    "crypto-common",
+    "ctutils",
+    "digest",
+    "equivalent",
+    "errno",
+    "getrandom",
+    "hashbrown",
+    "hybrid-array",
+    "indexmap",
+    "libc",
+    "linux-raw-sys",
+    "r-efi",
+    "rustix",
+    "sha2",
+    "tinyvec",
+    "typenum",
+    "unicode-normalization",
+    "wasip2",
+    "windows-link",
+    "windows-sys",
+    "wit-bindgen",
+}
+SOCKET_FORBID = "#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]"
+FETCH_DEPENDENCIES = {
+    "pietto-cli-core",
+    "pietto-package",
+    "pietto-project-base",
+    "pietto-project-core",
+    "pyvalue",
+}
 
 
 def satisfiable(expression: str, allowed: set[str]) -> bool:
@@ -200,26 +248,23 @@ def published(cargo_home: Path, name: str, version: str) -> datetime | None:
     return None
 
 
-def pyo3_reached(
+def third_party_reached(
     start: str,
     nodes: dict[str, list[dict[str, Any]]],
     names: dict[str, str],
     members: set[str],
 ) -> set[str]:
-    """The PyO3 crates that the package `start` reaches by normal and build edges, through
-    third-party crates only: each other member is checked as itself."""
+    """The third-party crates that the package `start` reaches by normal and build edges,
+    through third-party crates only: each other member is checked as itself."""
     reached, seen, pending = set(), {start}, [start]
     while pending:
         for dep in nodes.get(pending.pop(), ()):
             kinds = {kind["kind"] for kind in dep["dep_kinds"]}
-            if dep["pkg"] in seen or kinds <= {"dev"}:
+            if dep["pkg"] in seen or kinds <= {"dev"} or dep["pkg"] in members:
                 continue
             seen.add(dep["pkg"])
-            name = names[dep["pkg"]]
-            if name == "pyo3" or name.startswith("pyo3-"):
-                reached.add(name)
-            elif dep["pkg"] not in members:
-                pending.append(dep["pkg"])
+            reached.add(names[dep["pkg"]])
+            pending.append(dep["pkg"])
     return reached
 
 
@@ -270,15 +315,34 @@ def violations(
                     found.append(
                         f"{name}: {source.name} allows unsafe_code in an inner attribute"
                     )
+        reached = third_party_reached(package["id"], nodes, names, ids)
         if name != "pietto-native":
-            for crate in pyo3_reached(package["id"], nodes, names, ids):
-                found.append(f"{name}: depends on {crate} (only pietto-native may)")
+            for crate in reached:
+                if crate == "pyo3" or crate.startswith("pyo3-"):
+                    found.append(f"{name}: depends on {crate} (only pietto-native may)")
+        if role in ("base", "compile"):
+            for crate in reached - COMPILE_REACH:
+                found.append(
+                    f"{name}: {role} crate reaches {crate}, not in COMPILE_REACH"
+                )
         for target in package["targets"]:
             root = Path(target["src_path"])
-            if ROOT_KINDS & set(target["kind"]) and expected not in root.read_text(
-                "utf-8"
-            ):
+            text = root.read_text("utf-8")
+            if ROOT_KINDS & set(target["kind"]) and expected not in text:
                 found.append(f"{name}: root {root.name} lacks {expected}")
+            if role in ("base", "compile") and SOCKET_FORBID not in text:
+                found.append(f"{name}: root {root.name} lacks {SOCKET_FORBID}")
+        crate_dir = Path(package["manifest_path"]).parent
+        if name == "pietto-fetch":
+            for source in sorted(crate_dir.rglob("*.rs")):
+                if "dangerous" in source.read_text("utf-8"):
+                    found.append(f"{name}: {source.name} says dangerous")
+        if name == "pietto-native":
+            for source in sorted(crate_dir.rglob("*.rs")):
+                if source != crate_dir / "src/fetch.rs" and "pietto_fetch" in (
+                    source.read_text("utf-8")
+                ):
+                    found.append(f"{name}: {source.name} names pietto_fetch")
         for dep in package["dependencies"]:
             if dep["source"] is not None and not EXACT.fullmatch(dep["req"]):
                 found.append(
@@ -291,6 +355,24 @@ def violations(
                 found.append(
                     f"{name}: {role} crate depends on {other} crate {dep['name']}"
                 )
+            if dep["name"] == "pietto-fetch" and name != "pietto-native":
+                found.append(
+                    f"{name}: depends on pietto-fetch (only pietto-native may)"
+                )
+        if name == "pietto-fetch":
+            depends = {
+                dep["name"]
+                for dep in package["dependencies"]
+                if dep["kind"] != "dev" and dep["name"] in members
+            }
+            if depends != FETCH_DEPENDENCIES:
+                found.append(
+                    f"{name}: depends on members {sorted(depends)}, "
+                    f"not exactly {sorted(FETCH_DEPENDENCIES)}"
+                )
+    for node in metadata["resolve"]["nodes"]:
+        if names[node["id"]] == "rustix" and "net" in node.get("features", ()):
+            found.append("rustix: enables its net feature")
     packages = {(p["name"], p["version"]): p for p in metadata["packages"]}
     lock = tomllib.loads((rust / "Cargo.lock").read_text("utf-8"))
     for locked in lock.get("package", []):

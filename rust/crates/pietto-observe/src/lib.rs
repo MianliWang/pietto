@@ -8,6 +8,7 @@
 //! zero and `2**63 - 1` before using it.
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod _project {
     //! Mirror of `pietto._project`.

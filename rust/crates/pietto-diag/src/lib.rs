@@ -6,6 +6,7 @@
 //! | the name tables and rule FIRST sets of `pietto/generated/PiettoParser.py` (`scripts/gen_parser_tables.py`) | [`generated::pietto_parser`] |
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod errors;
 pub mod generated;

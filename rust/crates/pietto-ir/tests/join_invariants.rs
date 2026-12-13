@@ -3,6 +3,7 @@
 //! `stage2/prep/l5tir/dump_join_invariants.py` on the oracle) fails the Rust validator with the
 //! oracle's `ValueError` text, and `report_join_invariants` turns it into the oracle's PIE-I1000
 //! diagnostic at `customer_orders`' first JOIN of the test source (`join_lowering.ast.json`).
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

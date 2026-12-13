@@ -2,7 +2,7 @@
 //! (a) and (b), paths-6). CPython's `os.lstat` reports a junction as a directory, so
 //! `emit-sql --output J` and `fmt --write J` answer as they do for the directory itself; and
 //! `os.stat("NUL")` is a character device, so `--output NUL` is not a regular file.
-
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(windows)]
 
 use std::fs;

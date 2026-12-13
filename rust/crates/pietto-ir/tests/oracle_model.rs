@@ -1,6 +1,7 @@
 //! Every oracle ScriptIR of the dump (`tools/irsql/ir_dump.py`) passes the Rust twins of the
 //! IR dataclass validators (`__post_init__`): Python built each object through them. The dump is
 //! `IRSQL_DUMP`, or else the subset `tests/fixtures/ir.jsonl` (`tools/l2tests/pick_subsets.py`).
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use pietto_ir::ir::model::{DefinitionIR, ExpressionIR, NamedWindowLocalSpecIR, WindowSpecIR};
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, lookup, parse, s_ref};

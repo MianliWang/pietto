@@ -12,6 +12,7 @@
 //!   them (lane winparity): `FILE_ID_INFO`'s 64-bit volume serial and 128-bit file id, devices
 //!   and pipes by `GetFileType`, `S_IFLNK` for a symbolic link's tag only (a junction is a
 //!   directory). std's `Metadata` has no device kind and counts any name surrogate as a link.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(windows)]
 #![deny(unsafe_code)]
 

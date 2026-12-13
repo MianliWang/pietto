@@ -1,4 +1,6 @@
 //! `pietto-exec`: generated skeleton (tools/skeleton, Pietto 191f0eed).
+// Sockets (Phase84's no-network guard, rust/clippy.toml): this runtime crate opens them.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 

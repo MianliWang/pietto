@@ -95,6 +95,7 @@ platform is not verified there.
 | `duckdb_arrow` | alpha on CPython 3.13.13 with glibc 2.28 or later (DuckDB v10); CPython 3.14 not verified | not verified | not verified |
 | `sqlite_file` | alpha on CPython 3.13.13 with the wheel's own SQLite build, the measured build (SQLite native); any other build unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` |
 | SQLite SQL run in process by the native cells | qualified on the measured build under CPython 3.13.13 (SQLite native) | not verified | not verified |
+| `pietto fetch` (local directories) | alpha on CPython 3.13 and 3.14 (CI); the manifest's `source` key is checked on every platform | unsupported: refused before any location is read (`fetch_destination`) | not verified as a command: macOS and Linux aarch64 run its crate's tests only |
 | `pietto.interop` with an `interop-*` extra | qualified on CPython 3.13 with glibc 2.28 or later, only with the pins of its [table](../interop.md#installing), on the batches that its receipts build (CI, DEP); beside a route's extra not verified ([Features by target](#features-by-target)) | not verified: CI runs only the interop tests that need no PyArrow | not verified |
 
 On Windows, trusted reads treat directory junctions as symbolic links, and

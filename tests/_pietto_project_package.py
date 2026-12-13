@@ -138,6 +138,12 @@ def _digest(
     manifest: bytes,
     assets: tuple[tuple[str, bytes], ...],
 ) -> str:
+    return hashlib.sha256(_stream(manifest, assets)).hexdigest()
+
+
+def _stream(manifest: bytes, assets: tuple[tuple[str, bytes], ...]) -> bytes:
+    """The package's stream, whose SHA-256 is its pin: the tag, then the
+    manifest's record, then each asset's record in the manifest's order."""
     stream = bytearray(b"pietto-package-content-v1\0")
     for path, content in (("pietto-package.toml", manifest), *assets):
         path_bytes = path.encode()
@@ -145,4 +151,4 @@ def _digest(
         stream.extend(path_bytes)
         stream.extend(struct.pack(">Q", len(content)))
         stream.extend(content)
-    return hashlib.sha256(stream).hexdigest()
+    return bytes(stream)

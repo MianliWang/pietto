@@ -1,6 +1,7 @@
 //! Forged-input ports of lane l5fp-emit1 (L5-FORGE-INDEX §4) whose consumer is pietto-cli-text:
 //! each test's first doc line names its Python function (base tree `c32efdd`). The path writer's
 //! descriptor count is process-wide, so this binary holds one test.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(target_os = "linux")]
 
 use std::fs::File;

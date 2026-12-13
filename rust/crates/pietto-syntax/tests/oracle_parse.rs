@@ -5,6 +5,7 @@
 //! tree the parse keeps, with the types of the tokens the parser read, to
 //! `PIETTO_PARSE_TREES`, where `scripts/dump_parse.py --check` requires the
 //! oracle's tree of the same tokens to equal it. CI runs it with `-- --ignored`.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use pietto_diag::errors::StrOrPath;
 use pietto_syntax::cst::Ch;

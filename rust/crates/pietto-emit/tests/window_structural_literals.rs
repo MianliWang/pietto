@@ -3,6 +3,7 @@
 //! exact Python int, as 0.2.3 does (it saturated before), and PostgreSQL refuses each one outside
 //! int4 (BLOCKED, on stderr). Beyond i64 the project refuses each call before any emission, as a
 //! single file does (PIE-S2104; 0.2.5 rendered it on MySQL).
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::path::PathBuf;
 

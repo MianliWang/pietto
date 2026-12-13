@@ -10,6 +10,7 @@
 //!
 //! A case whose Rust path reaches a `todo!()` (the project chain, or `_escape`'s
 //! `escape_unicode_controls` of lane clitext) is counted as pending, never as equal.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(unix)] // the oracle fixtures are Linux layouts with symbolic links
 
 use std::path::PathBuf;

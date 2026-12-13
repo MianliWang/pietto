@@ -3,6 +3,7 @@
 //! against the oracle ScriptIR and IR diagnostics of `tools/irsql/ir_dump.py` (`IRSQL_DUMP` or the
 //! subset `tests/fixtures/ir.jsonl`, `tools/l2tests/pick_subsets.py`), compared as decoded values.
 //! A case whose Rust analysis or lowering panics fails the test.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::path::PathBuf;
 

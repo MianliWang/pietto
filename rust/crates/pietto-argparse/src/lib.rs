@@ -21,6 +21,7 @@
 //! metavars.
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod argparse;
 pub mod shutil;

@@ -1,5 +1,6 @@
 //! The `pietto` console script: `sys.exit(pietto.cli.main())`.
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use pietto_cli_core::cli::COMMAND_STACK_BYTES;
 

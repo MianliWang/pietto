@@ -2,6 +2,8 @@
 //! (`tools/execution/dump_execution.py`): `failure` and `Failure.__str__` for every code, every
 //! `_errors` classifier over a grid of exceptions, `record_failure`, `CompileRejected`, the PEP 562
 //! table (`__getattr__`, `__dir__`) and `_access` (repr, pickle refusal, limit defaults).
+// Sockets (Phase84's no-network guard, rust/clippy.toml): this runtime crate opens them.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 // The oracle fixtures are Linux layouts with symbolic links.
 #![cfg(unix)]
 // The skeleton's template types (pietto-exec's `Arc<dyn EmissionArtifact>`) are not Send/Sync yet;

@@ -1,6 +1,7 @@
 //! The crate's one integration-test binary: each former `tests/*.rs` target is a module here
 //! and the shared helpers are declared once. `#[path]` mounts each module as a mod-rs file, so
 //! its own `mod` declarations resolve as they did at a crate root.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![allow(clippy::module_inception)] // a former root wraps its submodules in a module of its own name
 #![recursion_limit = "1024"] // `Witness::of` checks `Send`/`Sync` over the deep record graph
 

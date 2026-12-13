@@ -2,6 +2,7 @@
 //! process's first `NestedDict()` costs one frame and later ones two (oracle:
 //! `load_toml_text("")` needs 3 frames on a process's first call, 4 after).
 //! Its own test binary, so no other call ran first.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use pietto_toml::_project::toml_text::{Error, load_toml_text};
 

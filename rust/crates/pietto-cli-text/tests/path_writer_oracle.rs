@@ -4,6 +4,7 @@
 //! no-replace rename and checked removal, and its fault hooks, give the same outcome, the same
 //! renames and the same tree. A missing dump fails the test. The test changes the working
 //! directory, so it is the only test of this binary.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(target_os = "linux")]
 
 use std::cell::RefCell;

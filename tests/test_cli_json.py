@@ -479,6 +479,7 @@ def test_cli_subcommands_and_compiler_wrappers_are_exact(
         "migrate",
         "fmt",
         "lsp",
+        "fetch",
     ]
 
 

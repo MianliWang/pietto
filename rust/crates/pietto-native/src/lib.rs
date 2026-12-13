@@ -11,6 +11,7 @@ include!(concat!(env!("OUT_DIR"), "/identity.rs"));
 
 mod arrow_ffi;
 mod execution;
+mod fetch;
 mod interop;
 #[cfg(unix)] // pietto.execution's job store imports fcntl
 mod saved;
@@ -466,12 +467,17 @@ mod _native {
             python: pietto_argparse::Version(info.major, info.minor, info.patch),
         };
         let arguments = arguments.iter().map(py_str).collect::<PyResult<Vec<_>>>()?;
-        let (end, chunks) =
+        let (end, mut chunks) =
             py.detach(move || on_command_stack(move || cli::run_in_shell(&arguments, shell)));
         let end = match end {
             ShellEnd::Exit(code) => code.into_bound_py_any(py)?,
             ShellEnd::Lsp => py.None().into_bound(py),
             ShellEnd::Note(note) => note.into_bound_py_any(py)?,
+            ShellEnd::Fetch(request) => {
+                let (code, written) = crate::fetch::run(py, request)?;
+                chunks.extend(written);
+                code.into_bound_py_any(py)?
+            }
         };
         let chunks = chunks
             .into_iter()

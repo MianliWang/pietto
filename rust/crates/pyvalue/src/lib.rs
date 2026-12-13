@@ -37,6 +37,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![warn(missing_docs)]
 
 pub mod codec;

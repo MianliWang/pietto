@@ -2,6 +2,7 @@
 //! kin after a LEFT JOIN): Pietto's `test_sql_joins::test_a_scalar_call_in_an_aggregate_argument_over_join_rows`
 //! project, `emit-sql --project . --all --emission-contract contract.json --literal-policy
 //! preserve --format json`, against oracle 0.2.3's stdout, stderr and exit code.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::path::PathBuf;
 

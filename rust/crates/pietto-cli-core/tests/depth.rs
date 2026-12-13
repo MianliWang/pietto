@@ -3,6 +3,7 @@
 //! accepted depth and one past it. The oracle's own bounds were measured on
 //! CPython 3.13.13 with `stage2/prep/depthfix/threshold.py`; the fixture is the
 //! harvested project of `test_the_recursion_limit_blocks_emission_with_one_diagnostic`.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

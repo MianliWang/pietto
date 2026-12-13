@@ -70,7 +70,12 @@ def _member(
     (crate / "src").mkdir(parents=True)
     lints = DENIED if unsafe == "deny" else "[lints]\nworkspace = true\n"
     (crate / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n\n{lints}', "utf-8")
-    (crate / "src/lib.rs").write_text(f"#![{unsafe}(unsafe_code)]\n", "utf-8")
+    forbid = (
+        graph.SOCKET_FORBID + "\n"
+        if graph.ROLES.get(name) in ("base", "compile")
+        else ""
+    )
+    (crate / "src/lib.rs").write_text(f"#![{unsafe}(unsafe_code)]\n{forbid}", "utf-8")
     package = {
         "name": name,
         "version": "0.0.0",
@@ -106,7 +111,8 @@ def _index(tree: Tree, name: str, pubtime: str) -> None:
 
 
 @pytest.fixture
-def tree(tmp_path: Path) -> Tree:
+def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tree:
+    monkeypatch.setattr(graph, "COMPILE_REACH", {"cc", "syn"})
     tree: Tree = {
         "rust": tmp_path / "rust",
         "home": tmp_path / "cargo",
@@ -148,6 +154,7 @@ def _check(tree: Tree, compiled: set[tuple[str, str]] | None = None) -> list[str
         "nodes": [
             {
                 "id": p["id"],
+                "features": p.get("features", []),
                 "deps": [
                     {"pkg": ids[d["name"]], "dep_kinds": [{"kind": d["kind"]}]}
                     for d in p.get("dependencies", ())
@@ -192,9 +199,11 @@ def test_a_member_depends_on_its_own_role_or_below_and_only_the_shell_on_pyo3(
         "pietto-exec: depends on pyo3 (only pietto-native may)",
         "pietto-exec: runtime crate depends on shell crate pietto-native",
         "pietto-semantic: compile crate depends on runtime crate pietto-exec",
+        "pietto-semantic: compile crate reaches pyo3-ffi, not in COMPILE_REACH",
         "pietto-semantic: depends on pyo3-ffi (only pietto-native may)",
         "pietto-stray: has no role in ROLES",
         "pyvalue: base crate depends on compile crate pietto-semantic",
+        "pyvalue: base crate reaches pyo3, not in COMPILE_REACH",
         "pyvalue: depends on pyo3 (only pietto-native may)",
     ]
 
@@ -208,7 +217,7 @@ def test_only_the_unsafe_crates_deny_unsafe_code_and_none_allows_it_wholesale(
     )
     (crates / "pyvalue/Cargo.toml").write_text('[package]\nname = "pyvalue"\n', "utf-8")
     (crates / "pietto-semantic/src/lib.rs").write_text(
-        "#![deny(unsafe_code)]\n", "utf-8"
+        "#![deny(unsafe_code)]\n" + graph.SOCKET_FORBID, "utf-8"
     )
     (crates / "pietto-adbc/Cargo.toml").write_text(
         DENIED.replace('undocumented_unsafe_blocks = "deny"\n', ""), "utf-8"
@@ -346,4 +355,80 @@ def test_the_release_graph_enables_no_forge_feature_and_holds_no_dev_only_crate(
     ) == [
         "release graph: holds the dev-only ruzstd (l5vecslim)",
         "release graph: pietto-emit enables the test-only forge-hooks",
+    ]
+
+
+def test_compile_crates_reach_only_allowlisted_crates_and_no_socket_feature(
+    tree: Tree,
+) -> None:
+    packages = tree["metadata"]["packages"]
+    # Through a third-party crate it counts; a dev-dependency does not.
+    _get(packages, "syn")["dependencies"] = [_dep("tiny-keccak")]
+    _get(packages, "pietto-semantic")["dependencies"].append(_dep("pyo3", "dev"))
+    packages.append(
+        {
+            "name": "rustix",
+            "version": "1.0.0",
+            "id": "rustix",
+            "features": ["fs", "net"],
+        }
+    )
+    assert _check(tree) == [
+        "pyvalue: base crate reaches tiny-keccak, not in COMPILE_REACH",
+        "rustix: enables its net feature",
+    ]
+
+
+def test_every_compile_target_root_forbids_allowing_the_socket_bans(tree: Tree) -> None:
+    crates = tree["rust"] / "crates"
+    (crates / "pyvalue/src/lib.rs").write_text("#![forbid(unsafe_code)]\n", "utf-8")
+    semantic = _get(tree["metadata"]["packages"], "pietto-semantic")
+    for stem, text in (
+        ("main", "#![forbid(unsafe_code)]\n"),
+        ("ok", graph.SOCKET_FORBID),
+    ):
+        (crates / f"pietto-semantic/tests/{stem}.rs").parent.mkdir(exist_ok=True)
+        (crates / f"pietto-semantic/tests/{stem}.rs").write_text(text, "utf-8")
+        semantic["targets"].append(
+            {
+                "kind": ["test"],
+                "src_path": str(crates / f"pietto-semantic/tests/{stem}.rs"),
+            }
+        )
+    # A runtime crate's root need not say it.
+    (crates / "pietto-exec/src/lib.rs").write_text("#![forbid(unsafe_code)]\n", "utf-8")
+    assert _check(tree) == [
+        f"pietto-semantic: root main.rs lacks {graph.SOCKET_FORBID}",
+        f"pyvalue: root lib.rs lacks {graph.SOCKET_FORBID}",
+    ]
+
+
+def test_only_the_shell_reaches_pietto_fetch_whose_edges_are_pinned(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(graph, "FETCH_DEPENDENCIES", {"pyvalue", "pietto-semantic"})
+    _member(tree, "pietto-fetch", ["pyvalue", "pietto-semantic", "tiny-keccak"])
+    packages = tree["metadata"]["packages"]
+    _get(packages, "pietto-native")["dependencies"].append(_dep("pietto-fetch"))
+    crates = tree["rust"] / "crates"
+    (crates / "pietto-native/src/fetch.rs").write_text(
+        "use pietto_fetch::run;\n", "utf-8"
+    )
+    assert _check(tree) == []
+    _member(tree, "pietto-drivers", ["pyvalue"])
+    _get(packages, "pietto-fetch")["dependencies"].append(_dep("pietto-drivers"))
+    _get(packages, "pietto-exec")["dependencies"] += [
+        _dep("pietto-fetch"),
+        _dep("pietto-fetch", "dev"),
+    ]
+    (crates / "pietto-fetch/src/tls.rs").write_text("// dangerous()\n", "utf-8")
+    (crates / "pietto-native/src/lib.rs").write_text(
+        "#![forbid(unsafe_code)]\nuse pietto_fetch::run;\n", "utf-8"
+    )
+    assert _check(tree) == [
+        "pietto-exec: depends on pietto-fetch (only pietto-native may)",
+        "pietto-fetch: depends on members ['pietto-drivers', 'pietto-semantic', 'pyvalue'], "
+        "not exactly ['pietto-semantic', 'pyvalue']",
+        "pietto-fetch: tls.rs says dangerous",
+        "pietto-native: lib.rs names pietto_fetch",
     ]

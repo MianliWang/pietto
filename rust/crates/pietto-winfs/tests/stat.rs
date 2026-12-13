@@ -2,7 +2,7 @@
 //! (lane winparity: w84 TRUST-4, R-7, TRUST-7, paths-5, paths-6). The fixed cases need no
 //! Python; `every_field_equals_cpython` compares each field with the interpreter that
 //! `PIETTO_WINFS_PYTHON` names (ignored without it; the Windows rehearsal sets it).
-
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(windows)]
 
 use std::fs;

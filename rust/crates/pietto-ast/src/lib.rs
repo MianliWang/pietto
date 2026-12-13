@@ -9,6 +9,7 @@
 //! | the `pietto-ast-1` dump (`tools/oracle-dumps/dump_ast.py`) | [`codec`] |
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod ast_nodes;
 pub mod codec;

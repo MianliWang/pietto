@@ -6,6 +6,7 @@
 //! | `pietto/_editor_completion.py` | [`_editor_completion`] |
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod _editor_completion;
 pub mod _lsp;

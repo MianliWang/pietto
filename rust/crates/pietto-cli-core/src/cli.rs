@@ -283,6 +283,19 @@ fn ns_bool(namespace: &Namespace, name: &str) -> bool {
     matches!(namespace.get(name), Some(Value::Bool(true)))
 }
 
+fn ns_list(namespace: &Namespace, name: &str) -> Vec<PyStr> {
+    let Some(Value::List(items)) = namespace.get(name) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::Str(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn ns_settings(namespace: &Namespace) -> Vec<(PyStr, PyStr)> {
     let Some(Value::List(items)) = namespace.get("set") else {
         return Vec::new();
@@ -405,6 +418,21 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             }
         }
         Some("lsp") => _run_lsp(),
+        Some("fetch") => {
+            if ns_bool(&namespace, "sources") && ns_str(&namespace, "ca_file").is_none() {
+                return _fetch_usage_error(&parser, columns, "--sources needs --ca-file");
+            }
+            _run_fetch(
+                &parser,
+                columns,
+                FetchRequest {
+                    project: os_path(&path_of(
+                        &ns_str(&namespace, "project").expect("fetch requires --project"),
+                    ))?,
+                    locations: ns_list(&namespace, "from"),
+                },
+            )
+        }
         _ => Ok(0),
     }
 }
@@ -425,6 +453,31 @@ fn _run_lsp() -> Out<i64> {
         }),
         None => Ok(code),
     }
+}
+
+/// `pietto fetch` (Phase84): the native shell runs the request through pietto-fetch once
+/// [`run_in_shell`] returns [`ShellEnd::Fetch`]; a compile crate never reaches it (crate graph
+/// rule 2), so the `pietto` bin refuses it.
+fn _run_fetch(parser: &ArgumentParser, columns: i64, request: FetchRequest) -> Out<i64> {
+    if SHELL.with_borrow(Option::is_some) {
+        FETCH.set(Some(request));
+        return Ok(0);
+    }
+    _fetch_usage_error(
+        parser,
+        columns,
+        "fetch needs the pietto package's native shell",
+    )
+}
+
+/// `parser.error(message)` on the `fetch` subparser, as argparse reports its own errors there.
+fn _fetch_usage_error(parser: &ArgumentParser, columns: i64, message: &str) -> Out<i64> {
+    let fetch = parser.subparser("fetch").expect("the fetch subparser");
+    _cli_exit(Exit::Error {
+        prog: fetch.prog.clone(),
+        usage: fetch.format_usage(columns),
+        message: PyStr::from(message),
+    })
 }
 
 /// One session whose frames go to descriptor 1 itself, as the server flushes each one: nothing
@@ -634,6 +687,30 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
         Arg::option(&["--stdio"])
             .store_true()
             .help("accepted; stdio is the only transport"),
+    );
+    let fetch = parser
+        .add_parser(
+            "fetch",
+            Some("place each absent dependency package of a project from its pinned stream"),
+        )
+        .expect("subparsers");
+    fetch.add_argument(
+        Arg::option(&["--project"])
+            .type_(PROJECT_ROOT_ARGUMENT)
+            .required()
+            .help("explicit Pietto project root"),
+    );
+    fetch.add_argument(
+        Arg::option(&["--from"])
+            .append()
+            .default(Some(Value::List(Vec::new())))
+            .metavar("LOCATION")
+            .help("a local directory or https location of streams named by their pins; repeatable, tried in order"),
+    );
+    fetch.add_argument(
+        Arg::option(&["--sources"])
+            .store_true()
+            .help("also try each dependency's source; needs --ca-file"),
     );
     parser
 }
@@ -1459,7 +1536,7 @@ pub fn _run_project_relation_columns(root: &PyStr, output_format: &str) -> Out<i
 }
 
 /// py: `cli.py:856` — one project discovery error without leaking host paths.
-fn _print_project_error(error: &pietto_project_core::_project::model::ProjectDiscoveryError) {
+pub fn _print_project_error(error: &pietto_project_core::_project::model::ProjectDiscoveryError) {
     let mut message = PyStr::from(format!(
         "project error: {}: {}",
         error.kind.value(),
@@ -2532,7 +2609,7 @@ pub fn _write_stdout(output: &[u8]) -> Out<()> {
 }
 
 /// `_write_stdout` of a `str` that may hold lone surrogates ([`_encoded`]).
-fn _write_stdout_py(text: &PyStr) -> Out<()> {
+pub fn _write_stdout_py(text: &PyStr) -> Out<()> {
     match _encoded(true, text) {
         Some(bytes) => _write_stdout(&bytes),
         // `main`'s `except UnicodeEncodeError`: `_print_output_encoding_error`.
@@ -2570,7 +2647,7 @@ pub fn _write_stderr(text: &str) {
 }
 
 /// `_write_stderr` of a `str` that may hold lone surrogates ([`_encoded`]).
-fn _write_stderr_py(text: &PyStr) {
+pub fn _write_stderr_py(text: &PyStr) {
     if let Some(bytes) = _encoded(false, text) {
         let _ = _emit(false, &bytes);
     }
@@ -2625,7 +2702,7 @@ pub fn _escape_cli_text(value: &str) -> String {
 }
 
 /// `_escape_cli_text` of a `str` that may hold lone surrogates (kept as they are).
-fn _escape_cli_text_py(value: &PyStr) -> PyStr {
+pub fn _escape_cli_text_py(value: &PyStr) -> PyStr {
     let mut out = PyStr::new();
     for point in value.code_points() {
         match escape_point(point) {
@@ -2687,6 +2764,18 @@ pub enum ShellEnd {
     Lsp,
     /// `main`'s `_StdoutWriteError` with a note (`terminal output could not be encoded`).
     Note(String),
+    /// `pietto fetch`: the shell runs the request through pietto-fetch (Phase84).
+    Fetch(FetchRequest),
+}
+
+/// `pietto fetch --project DIR [--from LOCATION ...]`, as [`ShellEnd::Fetch`] carries it (no
+/// `--sources`: it needs `--ca-file`, which the https transport brings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchRequest {
+    /// `os.fsencode(str(Path(--project)))`.
+    pub project: PathBuf,
+    /// Each `--from`, as given, in order.
+    pub locations: Vec<PyStr>,
 }
 
 std::thread_local! {
@@ -2696,6 +2785,8 @@ std::thread_local! {
     static CHUNKS: std::cell::RefCell<Option<Vec<Chunk>>> = const { std::cell::RefCell::new(None) };
     /// Whether [`_main`] reached `pietto lsp` under [`run_in_shell`].
     static LSP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The `pietto fetch` request [`_main`] reached under [`run_in_shell`].
+    static FETCH: std::cell::RefCell<Option<FetchRequest>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Records `chunk()` when [`run_in_shell`] collects this thread's writes; false otherwise.
@@ -2717,6 +2808,7 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
             SHELL.set(None);
             CHUNKS.set(None);
             LSP.set(false);
+            FETCH.set(None);
         }
     }
     let _restore = Restore;
@@ -2725,6 +2817,9 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
     LSP.set(false);
     let end = match _main(arguments) {
         Ok(_) if LSP.get() => ShellEnd::Lsp,
+        Ok(_) if FETCH.with_borrow(Option::is_some) => {
+            ShellEnd::Fetch(FETCH.take().expect("a fetch request"))
+        }
         Ok(code) => ShellEnd::Exit(code),
         Err(error) => ShellEnd::Note(error.note.unwrap_or_else(|| ENCODE_ERROR.to_owned())),
     };

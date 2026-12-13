@@ -2111,6 +2111,37 @@ authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/pro
 reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
 
 [[row]]
+id = "RG-P84-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.cli::h-2619a925c0a7::cli/none::E0",
+    "api.cli::h-3e523bc0a90e::harvest/e3b0c44298fc1c14::E0",
+    "api.cli::h-478b6f6ce3e1::harvest/ce5c9433a2b7893a::E0",
+    "api.cli::h-4f53cda18c2b::cli/none::E0",
+    "api.cli::h-52a5f911ec69::cli/none::E0",
+    "api.cli::h-66d7d0b55ebe::harvest/ce5c9433a2b7893a::E0",
+    "api.cli::h-73a222753f45::harvest/eb1e82e9f74cb3b5::E0",
+    "api.cli::h-7eb7463e2ca4::harvest/61b6d1c684b00b52::E0",
+    "api.cli::h-84e0c4523fe6::harvest/10fd066a1358185d::E0",
+    "api.cli::h-91dd2501fed8::harvest/a57f5eba0feea4d4::E0",
+    "api.cli::h-a0aa7d9afdc5::harvest/e3b0c44298fc1c14::E0",
+    "api.cli::h-a2b98a56d7f3::harvest/b306bff0a2342ed4::E0",
+    "api.cli::h-b43870c4d8a0::harvest/7716c54e6b0a7ac1::E0",
+    "api.cli::h-f380c18fc15b::cli/none::E0",
+    "api.cli::help::cli/none::E0",
+    "api.cli::help::cli/none::E0-c120",
+    "api.cli::help::cli/none::E0-c40",
+    "api.cli::noargs::cli/none::E0",
+    "api.cli::set-migrate::constants/postgres.pietto::E0",
+    "api.cli::unknown-command::cli/none::E0",
+]
+match = { count = 20, ids_sha256 = "edf78fe2e13cb5ae542ed016418523bc2ea4c036a7a54b6bb7e006650315c68e" }
+approved = { by = "lead", record = "Phase84 S2; lead 2026-12-12T08:4xZ (ruling 2 on S2's corpus cells)" }
+authority = "Phase84 Gate 1 (Q1 = C), S2; docs/project-package.md (Fetching dependencies)"
+reason = "The main parser gains the fetch subcommand (pietto fetch, Phase84 S2): its choices and the usage line of each of its errors read {check,emit-sql,explain,migrate,fmt,lsp,fetch} where the reference release read {check,emit-sql,explain,migrate,fmt,lsp}, an invalid choice's message names fetch among the choices, and pietto --help also lists fetch with its help line; exit codes and every other byte as before. No compile cell moves."
+
+[[row]]
 id = "RG-PC-1"
 category = "R-OPEN"
 between = "anchor~current"

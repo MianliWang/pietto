@@ -2,7 +2,7 @@
 //! TRUST-7, paths-5, paths-6): a junction is a link to the trusted walk (Python's
 //! `_lstat_state` name-surrogate rule) but a directory to `os.lstat`, and a device has no
 //! identity.
-
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(windows)]
 
 use std::fs;

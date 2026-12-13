@@ -2,6 +2,7 @@
 //! `tests/test_cli_project_emit_sql.py`'s `test_path_writer_installs_each_file_by_name_and_the_manifest_last`
 //! and `test_path_writer_holds_its_new_directories_while_it_writes` run it on Windows. Only the
 //! Windows platform CI runs this file.
+#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg(windows)]
 
 use std::cell::Cell;
