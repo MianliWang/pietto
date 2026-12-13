@@ -20,10 +20,15 @@ compatible addition.
 from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
 
 compile_sql(project, *, module, kind, name, dialect, emission_contract,
-            literal_policy="preserve") -> SqlEmission
+            literal_policy="preserve", rewrite_rules="off") -> SqlEmission
 compile_all_sql(project, *, dialect, emission_contract, module=None,
-                kind=None, name=None, literal_policy="preserve") -> SqlEmission
+                kind=None, name=None, literal_policy="preserve",
+                rewrite_rules="off") -> SqlEmission
 ```
+
+`rewrite_rules` is `--rewrite-rules`, alpha
+([rewrite rules](../language.md#rewrite-rules)); the other names and
+keywords are frozen as above.
 
 `SqlEmission` is a frozen value with two fields: `status`, one of
 `VERIFIED`, `BLOCKED` and `INPUT_REJECTED`, and `document`, the complete JSON
@@ -37,7 +42,8 @@ with the argv of
 
 ```text
 pietto emit-sql --project PROJECT --module MODULE --kind KIND --name NAME
-  --dialect DIALECT --emission-contract CONTRACT --literal-policy POLICY --format json
+  --dialect DIALECT --emission-contract CONTRACT --literal-policy POLICY
+  --rewrite-rules RULES --format json
 ```
 
 and `compile_all_sql` those of the same command with `--all`, where only the
@@ -66,10 +72,10 @@ can differ between Python versions, as the command's does.
 ## Returned Outcomes
 
 Every outcome that the command prints as a JSON document is returned, never
-raised. This includes an out-of-domain dialect, kind or literal policy and an
-empty project root (`usage`), project, configuration and contract rejections,
-an absent or ambiguous selector (`emission_selector`), BLOCKED documents, and
-a batch over 64 MiB (`batch_output_limit`).
+raised. This includes an out-of-domain dialect, kind, literal policy or rule
+set and an empty project root (`usage`), project, configuration and contract
+rejections, an absent or ambiguous selector (`emission_selector`), BLOCKED
+documents, and a batch over 64 MiB (`batch_output_limit`).
 
 ## Raised Exceptions
 

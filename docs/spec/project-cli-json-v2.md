@@ -97,11 +97,12 @@ pietto explain --project ROOT
 pietto explain --project ROOT --format json
 pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query} \
     --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
-    [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output FILE]
+    [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] \
+    [--format {text,json}] [--output FILE]
 pietto emit-sql --project ROOT --all --dialect {postgres,mysql,duckdb,sqlite} \
     --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] \
-    [--name NAME] [--literal-policy {preserve,bind-safe}] [--format {text,json}] \
-    [--output DIR]
+    [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] \
+    [--format {text,json}] [--output DIR]
 ```
 
 The argument rules are:
@@ -119,6 +120,12 @@ The argument rules are:
   together with `--project ROOT`: `check` and `explain` write argparse-style
   text to stderr even with `--format json`, and `emit-sql` reports an
   unrecognized argument;
+- `--rewrite-rules {off,v1}`, default `off`, is project `emit-sql` only, in
+  both forms ([rewrite rules](../language.md#rewrite-rules)): a single file
+  reports it as an unrecognized argument, a VERIFIED result's text output with
+  `v1` gains the line `rewrite_rules: v1` after its `literal_policy:` line, no
+  JSON document gains a member, and a MySQL, DuckDB or SQLite emission with
+  `v1` is BLOCKED with PIE-B1003 `rewrite_rules_not_admitted_on_target`;
 - a directory supplied as positional `path` remains a single-file input error,
   not an implicit project request;
 - project mode performs no parent-directory discovery;

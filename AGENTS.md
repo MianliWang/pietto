@@ -267,8 +267,10 @@ paths, formatting, and ordinary hashes do not require new authority.
   ([alpha surfaces](docs/spec/compatibility-policy-v1.md#alpha-surfaces)):
   the editor features of `pietto lsp`, its partial project analysis with the
   editor-only messages, the `duckdb_arrow` and `sqlite_file` routes,
-  saved results, relay, jobs and R2, and the vocabulary file
-  `pietto/vocabulary.json` for the editor extension.
+  saved results, relay, jobs and R2, the vocabulary file
+  `pietto/vocabulary.json` for the editor extension, and the
+  `--rewrite-rules` option of project `emit-sql` with its `rewrite_rules`
+  keyword.
 
 ## CI workloads and phase planning
 

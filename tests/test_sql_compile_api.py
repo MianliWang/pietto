@@ -196,6 +196,35 @@ def test_sqlite_emission_is_the_command_document(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
+def test_rewrite_rules_are_the_command_documents(tmp_path: Path, dialect: str) -> None:
+    """PL.161 (6): with `v1` PostgreSQL keeps the default document, every other
+    target is BLOCKED with one more PIE-B1003, and the API returns the command's."""
+    if dialect in TARGETS:
+        root, _ = project(tmp_path, dialect)
+    else:
+        adapter = duckdb if dialect == "duckdb" else sqlite
+        root = adapter.write(tmp_path / dialect, adapter.PROJECTION, adapter.contract())
+    default = compile_sql(root, **single(dialect))
+    batch = {"dialect": dialect, "emission_contract": "contract.json"}
+    for rules in ("off", "v1"):
+        values = single(dialect, rewrite_rules=rules)
+        emission = compile_sql(root, **values)
+        document = same(emission, space_argv(root, values, batch=False))
+        everything = compile_all_sql(root, **batch, rewrite_rules=rules)
+        items = same(
+            everything, space_argv(root, batch | {"rewrite_rules": rules}, batch=True)
+        )
+        assert [item["document"] for item in items["items"]] == [document]
+        if rules == "off" or dialect == "postgres":
+            assert emission == default and default.status == "VERIFIED"
+            continue
+        assert emission.status == "BLOCKED"
+        assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
+            ("PIE-B1003", "rewrite_rules_not_admitted_on_target")
+        ]
+
+
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 def test_both_literal_policies_and_a_path_object_root(
@@ -218,6 +247,7 @@ def test_both_literal_policies_and_a_path_object_root(
         ({"dialect": "oracle"}, "usage"),
         ({"kind": "view"}, "usage"),
         ({"literal_policy": "bind_safe"}, "usage"),
+        ({"rewrite_rules": "v2"}, "usage"),
         ({"dialect": "oracle", "kind": "view"}, "usage"),
         ({"name": "missing"}, "emission_selector"),
         ({"module": "other.pietto"}, "emission_selector"),
@@ -339,12 +369,12 @@ def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
         for call in (compile_sql, compile_all_sql)
     ] == [
         "(project: str | os.PathLike[str], *, module: str, kind: str, name: str,"
-        " dialect: str, emission_contract: str, literal_policy: str = 'preserve')"
-        " -> pietto.compiler.SqlEmission",
+        " dialect: str, emission_contract: str, literal_policy: str = 'preserve',"
+        " rewrite_rules: str = 'off') -> pietto.compiler.SqlEmission",
         "(project: str | os.PathLike[str], *, dialect: str, emission_contract: str,"
         " module: str | None = None, kind: str | None = None,"
-        " name: str | None = None, literal_policy: str = 'preserve')"
-        " -> pietto.compiler.SqlEmission",
+        " name: str | None = None, literal_policy: str = 'preserve',"
+        " rewrite_rules: str = 'off') -> pietto.compiler.SqlEmission",
     ]
     assert [field.name for field in dataclasses.fields(SqlEmission)] == [
         "status",
@@ -368,6 +398,8 @@ class _BytesPath:
         (compile_sql, {"name": 7}),
         (compile_sql, {"emission_contract": Path("contract.json")}),
         (compile_sql, {"literal_policy": None}),
+        (compile_sql, {"rewrite_rules": None}),
+        (compile_all_sql, {"rewrite_rules": b"v1"}),
         (compile_all_sql, {"dialect": None}),
         (compile_all_sql, {"name": 7}),
         (compile_all_sql, {"module": Path("main.pietto")}),

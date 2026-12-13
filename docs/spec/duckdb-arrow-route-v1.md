@@ -878,8 +878,8 @@ A DuckDB emission reports only the blockers of the table below, and no other
 `PIE-B10xx` detail (*derived*). A contract that breaks its schema is still
 `INPUT_REJECTED` with `emission_contract_schema` and has no blockers.
 
-- Rules 1–29, with rules 7a, 7b and 7c after rule 7 and rules 8a and 8b
-  after rule 8, are checked together. The document lists one blocker for each rule
+- Rules 1–29, with rule 3a after rule 3, rules 7a, 7b and 7c after rule 7
+  and rules 8a and 8b after rule 8, are checked together. The document lists one blocker for each rule
   that fails, in rule order, and none for a rule that holds.
 - A rule that fails at several sites reports the first one only: source and
   stage sites in source order (path, line, column), source fields in shape
@@ -922,6 +922,7 @@ that premise detail with the DuckDB value of the premise table in it.
 | 1 | `PIE-B1005` | `inconsistent_declared_scope` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
 | 2 | `PIE-B1003` | `target_release_not_reviewed` | `target.release` is not `"2.0.1"` | None, as today | `the reviewed duckdb release is "2.0.1"` |
 | 3 | `PIE-B1003` | `literal_policy_not_admitted_on_target` | The literal policy is not `preserve` | The statement | `DuckDB emission takes --literal-policy preserve only` |
+| 3a | `PIE-B1003` | `rewrite_rules_not_admitted_on_target` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
 | 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; the DuckDB route does not use it` |
 | 5 | `PIE-B1003` | `duckdb_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by inner or left joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; right, full and cross joins, other on conditions, Decimal join keys, windows, qualify, distinct, set operations, relation lets and derived sources are not available on DuckDB` |
 | 6 | `PIE-B1003` | `duckdb_source_count_not_admitted` | The statement reads no source | The statement | `read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow tables passed to execute()` |

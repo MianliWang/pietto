@@ -1907,9 +1907,9 @@ cells = [
     "exec.session::surface::surface/module/pietto.compiler::E0",
 ]
 match = { count = 3, ids_sha256 = "8f158dc91825693a3b956b5fd506082e053263a4005225ec9eecf44ae429900c" }
-approved = { by = "lead", record = "PL.150 (2); lead 2026-12-12T11:02Z (external review E3, lane extdiag; 2 cells); revised in the batch audit's round 1 (3 cells, the pietto.compiler surface cell); lead 2026-12-12T13:36Z" }
+approved = { by = "lead", record = "PL.150 (2); lead 2026-12-12T11:02Z (external review E3, lane extdiag; 2 cells); revised in the batch audit's round 1 (3 cells, the pietto.compiler surface cell); lead 2026-12-12T13:36Z; reason extended for the rewrite_rules keyword (PL.161 (6) P88-3 A, lane p88-s1), for the lead's approval at P88A's compose" }
 release = "next"
-reason = "emit-sql --project --all whose selectors match no owner: the emission_selector error said No public project owner matches the supplied selectors., although a batch emits every module-level owner, exported or not; it now says No project owner matches the supplied selectors. (and, when --module names a module of a dependency package, the single-owner message that names that package). Exit 2, INPUT_REJECTED and the error kind are unchanged. compile_all_sql's docstring, which the pietto.compiler surface cell lists, said Compile every public table and query and now says Compile every module-level table and query, exported or not. A CLI error text and a docstring, not a diagnostic's text, so the difference is recorded under PL.150 (2). Each cell's stdout with the old texts put back equals its anchor."
+reason = "emit-sql --project --all whose selectors match no owner: the emission_selector error said No public project owner matches the supplied selectors., although a batch emits every module-level owner, exported or not; it now says No project owner matches the supplied selectors. (and, when --module names a module of a dependency package, the single-owner message that names that package). Exit 2, INPUT_REJECTED and the error kind are unchanged. compile_all_sql's docstring, which the pietto.compiler surface cell lists, said Compile every public table and query and now says Compile every module-level table and query, exported or not. A CLI error text and a docstring, not a diagnostic's text, so the difference is recorded under PL.150 (2). The pietto.compiler surface cell also lists compile_sql's and compile_all_sql's signatures, which gain the keyword rewrite_rules: str = 'off' after literal_policy (PL.161 (6) P88-3 A, lane p88-s1; alpha, docs/language.md Rewrite rules). Each cell's stdout with the old texts and signatures put back equals its anchor."
 
 [[row]]
 id = "RG-L2DEBTS-1"
@@ -1959,6 +1959,156 @@ match = { count = 1, ids_sha256 = "95fbdabcdbd16ba7c16f9dfc9a2fb872514524e52d7a3
 approved = { by = "lead", record = "PL.161 (4), P86-1 = A; lead 2026-12-13T04:53:50Z" }
 authority = "PL.161 (4), P86-1 = A; docs/interop.md#scipy"
 reason = "pietto.interop gains to_scipy_coo (PL.161 (4), P86-1 = A): the module surface's __all__ lists it between to_polars and to_scipy_csr, the module docstring's freeze sentence adds that its contract is frozen from 0.2.7, and the cell gains the new name's description (its signature and docstring). Nothing else changes: the six other names keep their descriptions and the import still loads no watched module. The reference release 0.2.3 has no to_scipy_coo."
+
+[[row]]
+id = "RG-P88A-01"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::carry-f1-batch-text::carry/fe041328d3710a38::E0-linux"]
+match = { count = 1, ids_sha256 = "c667b98f03ceadf25d6910bf60b1b3dad6d49e2a1cb7d7d9d9a88a9c27e31372" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): the batch form's a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-02"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::carry-f1-text2::carry/fe041328d3710a38::E0-linux"]
+match = { count = 1, ids_sha256 = "f9b8d083ab87abe5a93e5fe9be39d9547a7cde27af3b25fbf22d4375cb68210c" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-03"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::carry-f1-text::carry/fe041328d3710a38::E0-linux"]
+match = { count = 1, ids_sha256 = "3d78235cda345a5a711f14cb67010e295cf219cca4b29b7b288ee9016a5d0a65" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-04"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::emit-sql-help::cli/none::E0"]
+match = { count = 1, ids_sha256 = "5b9ab61f943fe80841ff1a4b9874a7005f194d52c3369cf31519cdce67c63313" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): pietto emit-sql --help: the project-mode epilog lists [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}] in the single-owner and the batch form, and argparse wraps the paragraph again; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-05"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::emit-sql-help::cli/none::E0-c120"]
+match = { count = 1, ids_sha256 = "70866326529ec69cacb5da4fcc6416125a6de53222116918437b281446663369" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): pietto emit-sql --help at 120 columns: the project-mode epilog lists [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}] in the single-owner and the batch form, and argparse wraps the paragraph again; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-06"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::emit-sql-help::cli/none::E0-c40"]
+match = { count = 1, ids_sha256 = "1ff232fdf5417168458e8c97f71df791b1233b04ebac452ebc52c8ace9499d0a" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): pietto emit-sql --help at 40 columns: the project-mode epilog lists [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}] in the single-owner and the batch form, and argparse wraps the paragraph again; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-07"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-1f6e63638783::harvest/e3b0c44298fc1c14::E0"]
+match = { count = 1, ids_sha256 = "b99806724466d80cf1a7b10b86b075796af6a01b72801c9c2ba5721bb43397ff" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-08"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-2eefd968342a::harvest/065266e5b9be66c6::E0"]
+match = { count = 1, ids_sha256 = "e8afb05b99743f161e6048699111a5606d29cf81bfc06822f9a76197b3199db9" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): the batch form's a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-09"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-320e25453eda::harvest/e3b0c44298fc1c14::E0"]
+match = { count = 1, ids_sha256 = "6543aa1afe8a725babf62eb0d5474e23782c61a656503dfc5f271aa426da25ac" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): project emit-sql --help (the batch form) gains [--rewrite-rules {off,v1}] in its usage, whose last line splits in two, and the option --rewrite-rules {off,v1} after --literal-policy in its options; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-10"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-ae3188913648::cli/none::E0"]
+match = { count = 1, ids_sha256 = "a8bf0579c991f9346e915258a8695e082fdbd057f0b3f24ebb1ab893d0d613d4" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): pietto emit-sql --help: the project-mode epilog lists [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}] in the single-owner and the batch form, and argparse wraps the paragraph again; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-11"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-c397ccbeba11::harvest/7716c54e6b0a7ac1::E0"]
+match = { count = 1, ids_sha256 = "ea2f4fecd080068217ae3888afba4634ba14a2e283549a1fe72fa42cd69bd78d" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-12"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-c5b1fee6709f::harvest/e3b0c44298fc1c14::E0"]
+match = { count = 1, ids_sha256 = "eee4cf46896f2b2445addb664a6764e570561108ae9ef3ad5513b247d4f16b61" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): project emit-sql --help (the single-owner form) gains [--rewrite-rules {off,v1}] in its usage, whose last line splits in two, and the option --rewrite-rules {off,v1} after --literal-policy in its options; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-13"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-ce55d14fc9b4::harvest/e3b0c44298fc1c14::E0"]
+match = { count = 1, ids_sha256 = "a2d457e50d4a4e5a6c3903e0b016817ea6cb3c2ed4c3d29fe88ada35bd823fd8" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): project emit-sql --help (the single-owner form) gains [--rewrite-rules {off,v1}] in its usage, whose last line splits in two, and the option --rewrite-rules {off,v1} after --literal-policy in its options; exit 0 and every other byte as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-14"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-f4a3c0edbf0d::harvest/065266e5b9be66c6::E0"]
+match = { count = 1, ids_sha256 = "c6adce0867f9cb61d6397a82e3544b0fdb33ca393ca862107700753f8a19bf54" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): the batch form's a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
+
+[[row]]
+id = "RG-P88A-15"
+category = "R-OPEN"
+between = "anchor~current"
+cells = ["api.cli::h-f8b243fe9d44::harvest/e3b0c44298fc1c14::E0"]
+match = { count = 1, ids_sha256 = "ead3a64f47c8497f2c5427f33edcf2fd4851095c6b9a7df1d19051ad196bd14a" }
+approved = { by = "lead", record = "PL.161 (6) P88-3 A (the owner's 15 register rows, 2026-12-12T22:05:29Z); lane p88-s1, for the lead's approval at P88A's compose" }
+authority = "PL.161 (6) P88-3 A; docs/language.md (Rewrite rules); docs/spec/project-cli-json-v2.md (Project Invocation)"
+reason = "The project emit-sql option --rewrite-rules {off,v1} (PL.161 (6) P88-3 A, alpha): a text-format project emit-sql usage error prints the usage text, which gains [--rewrite-rules {off,v1}] after [--literal-policy {preserve,bind-safe}], so its last line splits in two; the error line, exit 2 and the empty stdout as before. No JSON document and no compile cell moves."
 
 [[row]]
 id = "RG-PC-1"

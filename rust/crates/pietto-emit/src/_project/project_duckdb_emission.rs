@@ -304,6 +304,10 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
         "DuckDB emission takes --literal-policy preserve only",
     ),
     (
+        "rewrite_rules_not_admitted_on_target",
+        "DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
+    ),
+    (
         "premise_not_admitted_on_target",
         "remove this premise; the DuckDB route does not use it",
     ),
@@ -1920,8 +1924,8 @@ fn py_slice(len: usize, start: i64, stop: i64) -> (usize, usize) {
 }
 
 /// py: `_project/project_duckdb_emission.py:961`
-/// Rules 1-29, with 7a, 7b, 7c, 8a and 8b keyed 7.1, 7.2, 7.3, 8.1 and 8.2: at most one blocker
-/// per rule, at its first failing site. Keys are tenths of a rule (7.1 is 71).
+/// Rules 1-29, with 3a, 7a, 7b, 7c, 8a and 8b keyed 3.1, 7.1, 7.2, 7.3, 8.1 and 8.2: at most one
+/// blocker per rule, at its first failing site. Keys are tenths of a rule (7.1 is 71).
 pub struct _Rules<'a> {
     pub ast: &'a Ast,
     pub found: IndexMap<u32, Arc<Blocker>>,
@@ -1944,6 +1948,7 @@ impl<'a> _Rules<'a> {
         checked: &Arc<ProjectSQLPlanVerification>,
         contract: &Arc<DuckDBContract>,
         policy: ProjectSQLLiteralPolicy,
+        rewrites: bool,
     ) -> Raises<Self> {
         let statement = ast
             .node(occ_def_raw(&checked.selected_owner.definition))
@@ -1981,6 +1986,10 @@ impl<'a> _Rules<'a> {
         if policy.value() != "preserve_literals" {
             let detail = "literal_policy_not_admitted_on_target";
             rules.fail_at(3.0, "PIE-B1003", detail);
+        }
+        if rewrites {
+            let detail = "rewrite_rules_not_admitted_on_target";
+            rules.fail_at(3.1, "PIE-B1003", detail);
         }
         for premise in premises {
             if NOT_ADMITTED.contains(&premise.key.as_str()) {
@@ -3869,12 +3878,14 @@ fn verify(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<bool> {
 }
 
 /// py: `_project/project_duckdb_emission.py:1812`
-/// Rules 1-33 over one verified plan and the contract bytes.
+/// Rules 1-33 over one verified plan and the contract bytes; `rewrites`: a rule set other than
+/// `off` was asked for (rule 3a).
 pub fn emit_duckdb_sql(
     ast: &Ast,
     checked: &Arc<ProjectSQLPlanVerification>,
     data: &[u8],
     policy: ProjectSQLLiteralPolicy,
+    rewrites: bool,
     read_sources_only: bool,
 ) -> Raises<Arc<DuckDBEmission>> {
     let diagnostics = &checked.completed.diagnostics;
@@ -3887,7 +3898,7 @@ pub fn emit_duckdb_sql(
         }
         DuckDBContractOrList::DuckDBContract(contract) => contract,
     };
-    let rules = _Rules::new(ast, checked, &contract, policy)?;
+    let rules = _Rules::new(ast, checked, &contract, policy, rewrites)?;
     let blockers = rules.blockers();
     if !blockers.is_empty() {
         let mut outcome = DuckDBEmission::new("BLOCKED", diagnostics);

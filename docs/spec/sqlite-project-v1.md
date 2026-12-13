@@ -411,8 +411,8 @@ A SQLite emission reports only the blockers of the table below, and no other
 Emission first runs `check --project`, then the one existing verification of
 the project SQL plan, then reads the contract, then checks these rules:
 
-- Rules 1–35, with rules 5a, 5b and 5c after rule 5 and rule 9b after rule
-  9, are checked together. The document lists one blocker for each rule that
+- Rules 1–35, with rule 3a after rule 3, rules 5a, 5b and 5c after rule 5
+  and rule 9b after rule 9, are checked together. The document lists one blocker for each rule that
   fails, in rule order, and none for a rule that holds.
 - A rule that fails at several sites reports the first one only: source,
   stage and expression sites in source order (path, line, column), source
@@ -435,7 +435,7 @@ the project SQL plan, then reads the contract, then checks these rules:
 - Rule 20 counts the nodes and the expression depth of the SQL AST that the
   adapter will build, from the plan and before anything is built. A built AST
   with another count does not correspond to the plan (rule 36).
-- Only when rules 1–35, 5a, 5b, 5c and 9b all hold is the SQL built, verified,
+- Only when rules 1–35, 3a, 5a, 5b, 5c and 9b all hold is the SQL built, verified,
   rendered and put in its document; then the first of rules 36–39 that
   fails is the only blocker.
 
@@ -449,6 +449,7 @@ table in it.
 | 1 | `PIE-B1005` | `inconsistent_declared_scope` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
 | 2 | `PIE-B1003` | `target_release_not_reviewed` | `target.release` is not `"3.53.1"` | None, as today | `the reviewed sqlite release is "3.53.1"` |
 | 3 | `PIE-B1003` | `literal_policy_not_admitted_on_target` | The literal policy is not `preserve` | The statement | `SQLite emission takes --literal-policy preserve only` |
+| 3a | `PIE-B1003` | `rewrite_rules_not_admitted_on_target` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
 | 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; SQLite project SQL does not use it` |
 | 5 | `PIE-B1003` | `sqlite_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage other than one source read or JOINs of source reads, its `where` filter, a `group by`, a `having`, an `order by`, a `limit`, its final projection and, over one source read without `group by` or an aggregate, a window stage | The first such stage other than a JOIN of source reads | `SQLite emission admits one source read, or INNER and LEFT JOINs of sources, with where, group by, having, order by, limit and select, and windows over one source read without group by; qualify, distinct, set operations, relation lets and reads of another table or query are not available on SQLite` |
 | 5a | `PIE-B1003` | `sqlite_join_not_admitted` | A JOIN is not an INNER or LEFT JOIN of a source read on its `on` alone, or its `on` is not one or more equalities joined with `and`, each of two fields of one type, `Int`, `Text` or `Bool`, one of the joined source and one of an earlier input, or its `on` calls a relationship, which the plan writes out as its body's equalities (*derived*) | The JOIN clause, or the statement for a JOIN without one | `join sqlite.table sources with inner join or left join on equalities of two fields of one type, Int, Text or Bool, one of the joined source and one of an earlier input, joined with and; right, full, cross and asof JOINs, any reads and relationship matches are not available on SQLite` |

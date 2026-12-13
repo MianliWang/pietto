@@ -344,6 +344,7 @@ fn compile_sql_takes_a_root_that_is_not_utf8() {
         &text("postgres"),
         &text("c.json"),
         &text("preserve"),
+        &text("off"),
     )
     .expect("a document");
     let batch = compile_all_sql(
@@ -354,6 +355,7 @@ fn compile_sql_takes_a_root_that_is_not_utf8() {
         None,
         None,
         &text("preserve"),
+        &text("off"),
     )
     .expect("a document");
     let run = |extra: &[&[u8]]| {

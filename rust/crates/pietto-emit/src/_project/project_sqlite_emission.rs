@@ -241,6 +241,10 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
         "SQLite emission takes --literal-policy preserve only",
     ),
     (
+        "rewrite_rules_not_admitted_on_target",
+        "SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
+    ),
+    (
         "premise_not_admitted_on_target",
         "remove this premise; SQLite project SQL does not use it",
     ),
@@ -1448,8 +1452,8 @@ fn filter_role(site: &FilterSite) -> &'static str {
     }
 }
 
-/// A rule's place in the blocker order: a lettered rule sorts after its number, rule 5a as
-/// 5.1, 5b as 5.2, 5c as 5.3 and 9b as 9.2.
+/// A rule's place in the blocker order: a lettered rule sorts after its number, rule 3a as
+/// 3.1, 5a as 5.1, 5b as 5.2, 5c as 5.3 and 9b as 9.2.
 fn rule_key(rule: f64) -> u32 {
     (rule * 10.0).round() as u32
 }
@@ -1584,6 +1588,7 @@ impl _Rules {
         checked: &Arc<ProjectSQLPlanVerification>,
         contract: &SQLiteContract,
         policy: ProjectSQLLiteralPolicy,
+        rewrites: bool,
     ) -> Self {
         let found = RefCell::new(BTreeMap::new());
         let definition = &checked.selected_owner.definition;
@@ -1619,6 +1624,18 @@ impl _Rules {
             fail_into(
                 &found,
                 3.0,
+                "PIE-B1003",
+                detail,
+                BlockerSubject::Other,
+                at(),
+                vec![],
+            );
+        }
+        if rewrites {
+            let detail = "rewrite_rules_not_admitted_on_target";
+            fail_into(
+                &found,
+                3.1,
                 "PIE-B1003",
                 detail,
                 BlockerSubject::Other,
@@ -3601,13 +3618,14 @@ fn same_select(left: &SQLiteSelect, right: &SQLiteSelect) -> bool {
     left == right
 }
 
-/// py: `_project/project_sqlite_emission.py:2013`: rules 1-39, 9b included, over one verified
-/// plan and the contract bytes.
+/// py: `_project/project_sqlite_emission.py:2013`: rules 1-39, 3a and 9b included, over one
+/// verified plan and the contract bytes; `rewrites`: a rule set other than `off` was asked for.
 pub fn emit_sqlite_sql(
     arena: &Arc<Ast>,
     checked: &Arc<ProjectSQLPlanVerification>,
     data: &[u8],
     policy: ProjectSQLLiteralPolicy,
+    rewrites: bool,
     read_sources_only: bool,
 ) -> Arc<SQLiteEmission> {
     let ast = &**arena;
@@ -3635,7 +3653,7 @@ pub fn emit_sqlite_sql(
         }
         SQLiteContractOrList::SQLiteContract(contract) => contract,
     };
-    let rules = _Rules::new(ast, checked, &contract, policy);
+    let rules = _Rules::new(ast, checked, &contract, policy, rewrites);
     if !rules.found.is_empty() {
         return outcome("BLOCKED", rules.found.into_values().collect());
     }

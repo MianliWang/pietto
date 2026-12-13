@@ -144,8 +144,10 @@ A target's specified lowering, such as the `EXISTS` of a `where any(...)`
 after a LEFT JOIN or MySQL's two branches of a FULL JOIN
 ([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
 A compile-time optimizer's
-rewrite comes only behind an option that a caller enables explicitly, and
-no release through `0.2.6` has such an option.
+rewrite comes only behind an option that a caller enables explicitly: no
+release through `0.2.6` has such an option, and `0.2.7` adds
+[`--rewrite-rules`](../language.md#rewrite-rules), off by default, whose
+rule sets apply to PostgreSQL project emission only.
 
 ## Correctness and fail-open repairs
 
@@ -256,9 +258,10 @@ in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
 [LSP editor facts v1](lsp-editor-facts-v1.md#stability), the
 [DuckDB Arrow route](duckdb-arrow-route-v1.md#status),
 [SQLite project mode](sqlite-project-v1.md#status), the
-[execution reference](../execution.md) or the
-[vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha). A change outside
-its clause is breaking.
+[execution reference](../execution.md), the
+[vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha) or the
+[rewrite rules option](../language.md#rewrite-rules). A change outside its
+clause is breaking.
 
 ## Breaking changes and versions
 

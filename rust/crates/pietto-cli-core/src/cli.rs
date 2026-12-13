@@ -46,7 +46,7 @@ pub const _CHECK_MODES: &[&str] = &["loose", "checked", "strict"];
 /// py: `cli.py:61`
 pub const _CHECK_MODE_HELP: &str = "check mode (default: checked)";
 /// py: `cli.py:62`
-pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query} --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output DIR] emits every matching table and query; --output writes a new directory.";
+pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query} --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--format {text,json}] [--output DIR] emits every matching table and query; --output writes a new directory.";
 
 /// py: `cli.py:74`
 fn _metadata_failure_message(stage: SemanticMetadataFailureStage) -> &'static str {

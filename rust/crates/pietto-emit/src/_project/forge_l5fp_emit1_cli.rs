@@ -219,6 +219,7 @@ fn test_invalid_runtime_outcome_cannot_publish_a_success_file() {
             Some(&destination),
             false,
             Some("postgres"),
+            "off",
         );
         let document = decoded(&result.stdout);
         assert_eq!(
@@ -274,7 +275,7 @@ fn test_a_diagnostic_without_a_path_has_no_location_in_text() {
         cli_errors: real.cli_errors.clone(),
         family: real.family.clone(),
     }));
-    let json = _finish(&forged, &[], None, false, Some("postgres"));
+    let json = _finish(&forged, &[], None, false, Some("postgres"), "off");
     let document = decoded(&json.stdout);
     let located: Vec<_> = (list(get(&document, "diagnostics")).iter())
         .map(|d| get(d, "location").clone())
@@ -285,7 +286,7 @@ fn test_a_diagnostic_without_a_path_has_no_location_in_text() {
         .collect();
     assert_eq!(json.exit_code, 1);
     assert_eq!(paths, ["main.pietto", "None"]);
-    let presented = _finish(&forged, &[], None, true, Some("postgres"));
+    let presented = _finish(&forged, &[], None, true, Some("postgres"), "off");
     let stderr = presented.stderr.as_str().expect("UTF-8");
     let lines: Vec<&str> = stderr.lines().collect();
     let [head, first, rest @ ..] = &lines[..] else {

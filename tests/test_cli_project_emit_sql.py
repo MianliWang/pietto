@@ -28,6 +28,7 @@ import pytest
 
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
+import _pietto_sql_sqlite as sqlite
 from pietto import cli
 import _pietto_project_package as package_tree
 
@@ -497,9 +498,13 @@ def test_legacy_single_file_forms_are_unchanged(
         "pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}"
         " --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}]"
         " [--name NAME] [--literal-policy {preserve,bind-safe}]"
-        " [--format {text,json}] [--output DIR]"
+        " [--rewrite-rules {off,v1}] [--format {text,json}] [--output DIR]"
     )
-    assert f"Project batch mode: {batch} emits every".encode() in help_text
+    # Compared without whitespace: the wrap may also break inside `emit-sql`.
+    squeezed = b"".join(run(["emit-sql", "--help"])[1].split())
+    assert (
+        "".join(f"Project batch mode: {batch} emits every".split()).encode() in squeezed
+    )
     assert run([])[0] == 0 and run(["--version"])[0] == 0
     assert run(["check", str(LEGACY_INPUT)])[0] == 0
     assert run(["explain", str(LEGACY_INPUT), "--format", "json"])[0] == 0
@@ -512,6 +517,9 @@ def test_legacy_single_file_forms_are_unchanged(
         (["--module", "m", "--kind", "table", "--name", "r"], "required: --dialect"),
         (["--kind", "view"], "invalid choice"),
         (["--literal-policy", "rebind"], "invalid choice"),
+        (["--rewrite-rules", "v2"], "invalid choice"),
+        (["--rewrite-rules", "v1", "--rewrite-rules", "v1"], "given more than once"),
+        (["--rewrite", "v1"], "unrecognized arguments"),
         (["--format", "yaml"], "invalid choice"),
         (["--dialect", "sqlserver"], "invalid choice"),
         (["--module", "a", "--module", "b"], "given more than once"),
@@ -613,6 +621,153 @@ def test_duckdb_emission_prints_writes_and_batches_its_own_document(
         "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_not_reviewed\n"
         '  hint: the reviewed duckdb release is "2.0.1"\n'
     )
+
+
+# --- rewrite rules (PL.161 (6)) ----------------------------------------------------
+
+REWRITES_REFUSED = "rewrite_rules_not_admitted_on_target"
+
+
+def refused_rewrites_hint(target: str) -> str:
+    return (
+        f"{target} emission takes --rewrite-rules off only;"
+        " rewrite rules are reviewed for PostgreSQL 18.6"
+    )
+
+
+def statement_at(root: Path, kind: str = "table", name: str = "result") -> str:
+    """`main.pietto:line:1` of the owner's declaration."""
+    lines = (root / "main.pietto").read_text(encoding="utf-8").splitlines()
+    return f"main.pietto:{lines.index(f'{kind} {name}:') + 1}:1"
+
+
+def blockers(out: bytes) -> list[tuple[str, str]]:
+    return [(b["code"], b["subject"]["detail"]) for b in failure(out)["blockers"]]
+
+
+def test_rewrite_rules_v1_keeps_postgres_bytes_and_echoes_once_in_text(
+    tmp_path: Path,
+) -> None:
+    root, _ = project(tmp_path, "postgres")
+    default = run(argv(root, "postgres"))
+    assert default[0] == 0
+    for extra in (
+        ["--rewrite-rules", "off"],
+        ["--rewrite-rules", "v1"],
+        ["--rewrite-rules=v1"],
+    ):
+        assert run([*argv(root, "postgres"), *extra]) == default
+    assert (
+        run(["emit-sql", "--rewrite-rules", "v1", *argv(root, "postgres")[1:]])
+        == default
+    )
+    text = run(argv(root, "postgres", format="text"))
+    assert run(argv(root, "postgres", format="text", rewrite_rules="off")) == text
+    target = tmp_path / "artifact.json"
+    code, out, err = run(
+        argv(root, "postgres", format="text", rewrite_rules="v1", output=str(target))
+    )
+    echoed = re.sub(rb"(?m)^(literal_policy: .*\n)", rb"\1rewrite_rules: v1\n", text[1])
+    assert (code, out, err) == (0, echoed, "") and out.count(b"rewrite_rules") == 1
+    assert target.read_bytes() == default[1]
+    # The batch: JSON unchanged, one echo line in each VERIFIED item's text.
+    root, _ = batch_project(tmp_path, "postgres")
+    batch = run(batch_argv(root, "postgres"))
+    assert run(batch_argv(root, "postgres", rewrite_rules="v1")) == batch
+    text = run(batch_argv(root, "postgres", format="text"))
+    code, out, err = run(
+        batch_argv(root, "postgres", format="text", rewrite_rules="v1")
+    )
+    assert out.count(b"\nliteral_policy: preserve_literals\nrewrite_rules: v1\n") == 2
+    assert (code, out.replace(b"rewrite_rules: v1\n", b""), err) == text
+
+
+def test_rewrite_rules_v1_blocks_mysql_beside_the_default_blockers(
+    tmp_path: Path,
+) -> None:
+    root, item = project(tmp_path, "mysql")
+    hint = refused_rewrites_hint("MySQL")
+    # A statement the default verifies: the one blocker alone, at the statement.
+    assert run(argv(root, "mysql"))[0] == 0
+    code, out, err = run(argv(root, "mysql", rewrite_rules="v1"))
+    assert (code, err, blockers(out)) == (1, "", [("PIE-B1003", REWRITES_REFUSED)])
+    [blocker] = failure(out)["blockers"]
+    assert blocker["suggestion"] == hint
+    code, out, err = run(argv(root, "mysql", rewrite_rules="v1", format="text"))
+    assert (code, out) == (1, b"")
+    assert err == (
+        "pietto.sql-emission.v1 BLOCKED\n"
+        f"blocker PIE-B1003 UNSUPPORTED_RULE: {REWRITES_REFUSED} ({statement_at(root)})\n"
+        f"  hint: {hint}\n"
+    )
+    # A statement the default blocks keeps its blockers, after this one.
+    main = root / "main.pietto"
+    main.write_text(
+        main.read_text(encoding="utf-8")
+        + "\nquery halved:\n    from rows\n    select:\n        half = ratio / 2.0\n",
+        encoding="utf-8",
+    )
+    halved = argv(root, "mysql", kind="query")
+    halved[halved.index("--name") + 1] = "halved"
+    default = run(halved)
+    assert default[0] == 1
+    code, out, err = run([*halved, "--rewrite-rules", "v1"])
+    assert (code, err) == (1, "")
+    assert blockers(out) == [("PIE-B1003", REWRITES_REFUSED), *blockers(default[1])]
+    # After the contract's scope conflict and release refusals, before every other.
+    contract = json.loads(item["contract"])
+    contract["environment"].append(
+        {"key": "operator_environment", "scope": "statement", "value": "other"}
+    )
+    contract["target"]["release"] = "8.0.0"
+    (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    default = blockers(run(argv(root, "mysql"))[1])
+    assert default[:2] == [
+        ("PIE-B1005", "inconsistent_declared_scope"),
+        ("PIE-B1003", "target_release_not_reviewed"),
+    ]
+    found = blockers(run(argv(root, "mysql", rewrite_rules="v1"))[1])
+    assert found == [*default[:2], ("PIE-B1003", REWRITES_REFUSED), *default[2:]]
+    # Off, or no option, is the default document; a batch item is refused alike.
+    assert run(argv(root, "mysql", rewrite_rules="off")) == run(argv(root, "mysql"))
+    code, data, err = run(batch_argv(root, "mysql", rewrite_rules="v1"))
+    items = batch_document(data)["items"]
+    assert (code, err) == (1, "") and all(
+        REWRITES_REFUSED in [b["subject"]["detail"] for b in i["document"]["blockers"]]
+        for i in items
+    )
+
+
+@pytest.mark.parametrize(
+    ("adapter", "name", "family"),
+    ((duckdb, "DuckDB", "duckdb"), (sqlite, "SQLite", "sqlite")),
+)
+def test_rewrite_rules_v1_is_rule_3a_on_duckdb_and_sqlite(
+    tmp_path: Path, adapter: Any, name: str, family: str
+) -> None:
+    root = adapter.write(tmp_path / "verified", adapter.PROJECTION, adapter.contract())
+    assert run(argv(root, family))[0] == 0
+    code, out, err = run(argv(root, family, rewrite_rules="v1", format="text"))
+    assert (code, out) == (1, b"")
+    assert err == (
+        "pietto.sql-emission.v1 BLOCKED\n"
+        f"blocker PIE-B1003 UNSUPPORTED_RULE: {REWRITES_REFUSED} ({statement_at(root)})\n"
+        f"  hint: {refused_rewrites_hint(name)}\n"
+    )
+    # Rule 3a: after the release (2) and the literal policy (3), before the rest.
+    unreviewed = adapter.contract()
+    unreviewed["target"]["release"] = "1.0.0"
+    root = adapter.write(tmp_path / "blocked", adapter.PROJECTION, unreviewed)
+    code, out, err = run(
+        argv(root, family, rewrite_rules="v1", literal_policy="bind-safe")
+    )
+    assert (code, err) == (1, "")
+    assert blockers(out) == [
+        ("PIE-B1003", "target_release_not_reviewed"),
+        ("PIE-B1003", "literal_policy_not_admitted_on_target"),
+        ("PIE-B1003", REWRITES_REFUSED),
+    ]
+    assert run(argv(root, family, rewrite_rules="off")) == run(argv(root, family))
 
 
 # --- explicit project boundary ---------------------------------------------------

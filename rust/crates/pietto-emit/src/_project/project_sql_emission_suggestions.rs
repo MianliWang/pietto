@@ -576,6 +576,10 @@ pub const _ACTIONS: &[(&str, &str)] = &[
         "Emit this median or quantile for PostgreSQL, or keep it in check/plan: MySQL has no interpolated percentile.",
     ),
     (
+        "rewrite_rules_not_admitted_on_target",
+        "MySQL emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
+    ),
+    (
         "stddev_int_not_admitted_on_target",
         "Emit this Int stddev for PostgreSQL, or keep it in check/plan: MySQL computes an integer deviation in DOUBLE, which loses Int accuracy; casting the input does not restore it.",
     ),

@@ -76,14 +76,17 @@ pub const DIALECTS: &[&str] = &["postgres", "mysql", "duckdb", "sqlite"];
 pub const _DIALECT_CHOICES: &str = "{postgres,mysql,duckdb,sqlite}";
 
 /// py: `_project/project_sql_emission_cli.py:91`
-pub const USAGE: &str = "usage: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query}
+pub const USAGE: &str =
+    "usage: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query}
                        --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE
-                       [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output FILE]";
+                       [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}]
+                       [--format {text,json}] [--output FILE]";
 
 /// py: `_project/project_sql_emission_cli.py:100`
 pub const BATCH_USAGE: &str = "usage: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}
                        --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
-                       [--literal-policy {preserve,bind-safe}] [--format {text,json}] [--output DIR]
+                       [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}]
+                       [--format {text,json}] [--output DIR]
 ";
 
 /// py: `_project/project_sql_emission_cli.py:107`
@@ -91,6 +94,13 @@ pub const POLICIES: &[(&str, ProjectSQLLiteralPolicy)] = &[
     ("preserve", ProjectSQLLiteralPolicy::PreserveLiterals),
     ("bind-safe", ProjectSQLLiteralPolicy::BindSafeLiterals),
 ];
+
+/// `--rewrite-rules` (PL.161 (6)): `off`, the default, or a rule set, which only a PostgreSQL
+/// emission admits; any other target refuses every value but `off`.
+pub const REWRITE_RULES: &[&str] = &["off", "v1"];
+
+/// The PIE-B1003 detail of a rule set on a target other than PostgreSQL.
+pub const REWRITE_RULES_REFUSED: &str = "rewrite_rules_not_admitted_on_target";
 
 /// py: `_project/project_sql_emission_cli.py:111`
 pub const KINDS: &[&str] = &["table", "query"];
@@ -224,6 +234,7 @@ pub fn _build_parser(batch: bool) -> _Parser {
     parser.add_argument(once("--emission-contract").help("project-relative contract file"));
     let policies: Vec<&str> = POLICIES.iter().map(|(name, _)| *name).collect();
     parser.add_argument(once("--literal-policy").choices(&policies));
+    parser.add_argument(once("--rewrite-rules").choices(REWRITE_RULES));
     parser.add_argument(once("--format").choices(&["text", "json"]));
     if batch {
         parser.add_argument(
@@ -347,6 +358,7 @@ pub fn run_project_emit_sql_at(
         .find(|(name, _)| *name == policy_name)
         .map(|(_, policy)| *policy)
         .expect("a parsed choice");
+    let rewrite_rules = choice(&namespace, "rewrite_rules").unwrap_or_else(|| "off".into());
     let output = option(&namespace, "output")
         .map(|path| pyvalue::os::fsencode(&path))
         .transpose()?;
@@ -360,6 +372,7 @@ pub fn run_project_emit_sql_at(
             &dialect,
             &option(&namespace, "emission_contract").expect("required"),
             policy,
+            &rewrite_rules,
             text,
             output.as_deref(),
             python,
@@ -383,6 +396,7 @@ pub fn run_project_emit_sql_at(
         &namespace,
         text,
         policy,
+        &rewrite_rules,
         output.as_deref(),
     ))
 }
@@ -393,6 +407,7 @@ pub fn _run_project_emit_sql_single(
     namespace: &Namespace,
     text: bool,
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
     output: Option<&Path>,
 ) -> Arc<ProjectEmitResult> {
     entry(|| {
@@ -406,10 +421,11 @@ pub fn _run_project_emit_sql_single(
                 output,
                 text,
                 dialect.as_deref(),
+                rewrite_rules,
             );
         }
         let required = |name: &str| option(namespace, name).expect("required");
-        let (outcome, protected) = emit_project(
+        let (outcome, protected, ..) = _emit_selected(
             &required("project"),
             &required("module"),
             &choice(namespace, "kind").expect("required"),
@@ -417,9 +433,18 @@ pub fn _run_project_emit_sql_single(
             &choice(namespace, "dialect").expect("required"),
             &required("emission_contract"),
             policy,
+            rewrite_rules,
+            false,
             false,
         );
-        _finish(&outcome, &protected, output, text, dialect.as_deref())
+        _finish(
+            &outcome,
+            &protected,
+            output,
+            text,
+            dialect.as_deref(),
+            rewrite_rules,
+        )
     })
 }
 
@@ -430,6 +455,7 @@ fn _finish(
     output: Option<&Path>,
     text: bool,
     dialect: Option<&str>,
+    rewrite_rules: &str,
 ) -> Arc<ProjectEmitResult> {
     let data = serialize_emission(outcome);
     let document = loads(&data);
@@ -451,6 +477,7 @@ fn _finish(
                 output,
                 text,
                 dialect,
+                rewrite_rules,
             );
         }
         written = true;
@@ -468,7 +495,10 @@ fn _finish(
         return result(data, String::new());
     }
     if code == 0 {
-        return result(_render_verified(&document).into_bytes(), String::new());
+        return result(
+            _render_verified(&document, rewrite_rules).into_bytes(),
+            String::new(),
+        );
     }
     result(Vec::new(), _render_failure(&document, dialect))
 }
@@ -607,6 +637,7 @@ pub fn emit_project(
         dialect,
         contract,
         policy,
+        "off",
         read_sources_only,
         false,
     );
@@ -627,7 +658,7 @@ pub fn emit_project_as_main(
     policy: ProjectSQLLiteralPolicy,
 ) -> (Outcome, Option<bool>, bool) {
     let (outcome, _, main_emits, package_root) = _emit_selected(
-        project, module, kind, name, dialect, contract, policy, true, true,
+        project, module, kind, name, dialect, contract, policy, "off", true, true,
     );
     (outcome, main_emits, package_root)
 }
@@ -645,7 +676,8 @@ fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence) -> &'a str
     occ_def_name(ast, &owner.definition).expect("an owner's definition has a name")
 }
 
-/// py: `_project/project_sql_emission_cli.py:484`
+/// py: `_project/project_sql_emission_cli.py:484`; `rewrite_rules` is `--rewrite-rules`, which
+/// only the command and the compile API pass.
 pub fn _emit_selected(
     project: &PyStr,
     module: &PyStr,
@@ -654,6 +686,7 @@ pub fn _emit_selected(
     dialect: &str,
     contract: &PyStr,
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
     read_sources_only: bool,
     as_main: bool,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
@@ -716,6 +749,7 @@ pub fn _emit_selected(
         owners[0],
         dialect,
         policy,
+        rewrite_rules,
         read_sources_only,
     );
     if status(&outcome) != "VERIFIED" {
@@ -725,7 +759,15 @@ pub fn _emit_selected(
         // `except Exception: main_emits = False`: a raised defect is a panic here.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pairing::closed(|| {
-                _emit_owner_at(owner_frames, &context, owners[0], dialect, policy, true)
+                _emit_owner_at(
+                    owner_frames,
+                    &context,
+                    owners[0],
+                    dialect,
+                    policy,
+                    rewrite_rules,
+                    true,
+                )
             })
         }))
         .is_ok_and(|again| status(&again) == "VERIFIED")
@@ -1097,19 +1139,34 @@ pub fn _emit_owner(
         owner,
         dialect,
         policy,
+        "off",
         read_sources_only,
     )
 }
 
-/// `_emit_owner` with its Python frame `frames` deep in the oracle's CLI.
+/// `_emit_owner` with its Python frame `frames` deep in the oracle's CLI, and `--rewrite-rules`.
 pub fn _emit_owner_at(
     frames: i64,
     context: &_EmissionContext,
     owner: &Arc<ProjectDeclarationOccurrence>,
     dialect: &str,
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
     read_sources_only: bool,
 ) -> Outcome {
+    let rewrites = rewrite_rules != "off";
+    if rewrites && dialect == "mysql" {
+        let outcome = _emit_owner_at(
+            frames,
+            context,
+            owner,
+            dialect,
+            policy,
+            "off",
+            read_sources_only,
+        );
+        return _rewrites_refused(context, owner, outcome);
+    }
     let ast = &context.ast;
     let failure = |status: &str,
                    diagnostics: &[Arc<Diagnostic>],
@@ -1189,10 +1246,11 @@ pub fn _emit_owner_at(
     let data = &context.contract_bytes;
     match dialect {
         "duckdb" => {
-            let adapted = match emit_duckdb_sql(ast, &checked, data, policy, read_sources_only) {
-                Ok(adapted) => adapted,
-                Err(raised) => return recursion(&raised),
-            };
+            let adapted =
+                match emit_duckdb_sql(ast, &checked, data, policy, rewrites, read_sources_only) {
+                    Ok(adapted) => adapted,
+                    Err(raised) => return recursion(&raised),
+                };
             if adapted.status == "VERIFIED" {
                 return Outcome::DuckDBEmission(adapted, ast.clone());
             }
@@ -1205,7 +1263,7 @@ pub fn _emit_owner_at(
             );
         }
         "sqlite" => {
-            let adapted = emit_sqlite_sql(ast, &checked, data, policy, read_sources_only);
+            let adapted = emit_sqlite_sql(ast, &checked, data, policy, rewrites, read_sources_only);
             if adapted.status == "VERIFIED" {
                 return Outcome::SQLiteEmission(adapted);
             }
@@ -1277,6 +1335,63 @@ pub fn _emit_owner_at(
         &outcome.blockers,
         outcome.family.as_deref(),
     )
+}
+
+/// A MySQL emission with a rule set: the default's document with one more PIE-B1003 at the
+/// statement, after the contract's `inconsistent_declared_scope` and `target_release_not_reviewed`
+/// blockers and before every other, as rule 3a follows rules 1-3 on DuckDB and SQLite; alone for
+/// a statement the default verifies. Computed on the default's outcome, so a refused statement
+/// keeps the blockers it reports today. A rejection, or a refusal with no blocker (the recursion
+/// limit's diagnostic), stays the default's.
+fn _rewrites_refused(
+    context: &_EmissionContext,
+    owner: &ProjectDeclarationOccurrence,
+    outcome: Outcome,
+) -> Outcome {
+    let Outcome::EmissionOutcome(default) = &outcome else {
+        unreachable!("MySQL emission gives an EmissionOutcome")
+    };
+    let verified = default.status == "VERIFIED";
+    if !verified && (default.status != "BLOCKED" || default.blockers.is_empty()) {
+        return outcome;
+    }
+    let mut blockers = if verified {
+        vec![]
+    } else {
+        default.blockers.clone()
+    };
+    let at = blockers
+        .iter()
+        .take_while(|b| {
+            matches!(
+                b.detail.as_str(),
+                "inconsistent_declared_scope" | "target_release_not_reviewed"
+            )
+        })
+        .count();
+    let statement = context
+        .ast
+        .node(pietto_project_core::_project::module_catalog::occ_def_raw(
+            &owner.definition,
+        ))
+        .span()
+        .cloned();
+    blockers.insert(
+        at,
+        Arc::new(Blocker::new(
+            "PIE-B1003",
+            REWRITE_RULES_REFUSED,
+            crate::_project::project_sql_emission_contract::BlockerSubject::Other,
+            statement,
+        )),
+    );
+    Outcome::EmissionOutcome(_normalized_failure(
+        "BLOCKED",
+        &default.diagnostics,
+        &[],
+        &blockers,
+        default.family.as_deref(),
+    ))
 }
 
 /// py: `_project/project_sql_emission_cli.py:815`
@@ -1418,6 +1533,7 @@ pub fn _emit_batch_owner(
     owner: &Arc<ProjectDeclarationOccurrence>,
     dialect: &str,
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
 ) -> (String, Vec<u8>) {
     item(|| {
         let outcome = _emit_owner_at(
@@ -1426,6 +1542,7 @@ pub fn _emit_batch_owner(
             owner,
             dialect,
             policy,
+            rewrite_rules,
             false,
         );
         (status(&outcome).to_owned(), serialize_emission(&outcome))
@@ -1443,6 +1560,7 @@ pub fn _run_project_emit_sql_batch(
     dialect: &str,
     contract: &PyStr,
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
     text: bool,
     output: Option<&Path>,
     python: Version,
@@ -1517,7 +1635,8 @@ pub fn _run_project_emit_sql_batch(
         let _ = pietto_plan::_project::project_sql_plan::check_analysis_bundle(&context.bundle);
         for (index, owner) in owners.into_iter().enumerate() {
             let module = Value::Str(module_path(&context.modules, owner).clone());
-            let (owner_status, document) = _emit_batch_owner(&context, owner, dialect, policy);
+            let (owner_status, document) =
+                _emit_batch_owner(&context, owner, dialect, policy, rewrite_rules);
             statuses.insert(owner_status);
             let item = _BatchItem {
                 document,
@@ -1558,7 +1677,7 @@ pub fn _run_project_emit_sql_batch(
     for item in &items {
         let document = loads(&item.document);
         if py_str(at(&document, "status")) == "VERIFIED" {
-            stdout.push_str(&_render_verified(&document));
+            stdout.push_str(&_render_verified(&document, rewrite_rules));
         } else {
             stderr.push_str(&_render_failure(&document, Some(dialect)));
         }
@@ -2172,8 +2291,9 @@ pub fn _records(label: &str, records: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// py: `_project/project_sql_emission_cli.py:1351`
-pub fn _render_verified(document: &Value) -> String {
+/// py: `_project/project_sql_emission_cli.py:1351`; a rule set other than `off` is echoed after
+/// the literal policy (the document holds no member for it).
+pub fn _render_verified(document: &Value, rewrite_rules: &str) -> String {
     let (target, request) = (at(document, "target"), at(document, "request"));
     let owner = at(request, "owner");
     let records = |key: &str| _records(key, list(at(document, key)));
@@ -2200,6 +2320,9 @@ pub fn _render_verified(document: &Value) -> String {
         "literal_policy: {}",
         py_str(at(request, "literal_policy"))
     ));
+    if rewrite_rules != "off" {
+        lines.push(format!("rewrite_rules: {rewrite_rules}"));
+    }
     lines.extend(_records("sources", list(at(request, "sources"))));
     lines.push(format!("contract: {}", _record(at(request, "contract"))));
     lines.push("sql:".to_owned());

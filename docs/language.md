@@ -7092,6 +7092,32 @@ metadata, source-bound one-line relationships and VIA paths are legacy forms:
 the modern public parser refuses them, and `migrate` requests manual identity
 review rather than guessing equivalent templates, row aliases or proof facts.
 
+## Rewrite rules
+
+Every emission keeps the authored forms that this page states unless its
+caller asks for a rewrite rule set: `--rewrite-rules v1` in either
+`emit-sql --project` form, or `rewrite_rules="v1"` in `compile_sql` and
+`compile_all_sql` ([Python compile API](spec/python-compile-api-v1.md)).
+`--rewrite-rules off`, the default, is the default compile.
+
+- **Where.** A rule set applies to PostgreSQL 18.6 project emission only. A
+  MySQL, DuckDB or SQLite emission with a value other than `off` is BLOCKED
+  with PIE-B1003 `rewrite_rules_not_admitted_on_target` at the statement,
+  beside its other blockers ([diagnostics](spec/diagnostics.md)). The option
+  exists only in project `emit-sql`: a single file, `check` and `explain`
+  report it as an unrecognized argument, and `compile_query`, `execute()`,
+  bundles, saved results, jobs and relay take no such argument.
+- **Output.** No JSON document gains a member. The text output of a VERIFIED
+  result gains one line, `rewrite_rules: v1`, after its `literal_policy:`
+  line.
+- **Rule set `v1`.** It lists no rule yet: a PostgreSQL emission with `v1`
+  gives the default compile's bytes.
+- **Stability.** The option, its keyword and values, its text line and the
+  PIE-B1003 detail are kept alpha
+  ([alpha surfaces](spec/compatibility-policy-v1.md#alpha-surfaces)): a
+  `0.2.x` release may change them. A rule set's forms, once released, change
+  only by a correctness repair; new rules come as a new rule set, `v2`.
+
 ## Diagnostics, IR, SQL, and output
 
 Parser, semantic, IR, backend, and runtime diagnostic families remain

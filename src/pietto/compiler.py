@@ -48,6 +48,7 @@ def compile_sql(
     dialect: str,
     emission_contract: str,
     literal_policy: str = "preserve",
+    rewrite_rules: str = "off",
 ) -> SqlEmission:
     """Compile one ``table`` or ``query``, as ``emit-sql --project`` does."""
     return _emit(
@@ -58,6 +59,7 @@ def compile_sql(
         dialect=dialect,
         emission_contract=emission_contract,
         literal_policy=literal_policy,
+        rewrite_rules=rewrite_rules,
     )
 
 
@@ -70,6 +72,7 @@ def compile_all_sql(
     kind: str | None = None,
     name: str | None = None,
     literal_policy: str = "preserve",
+    rewrite_rules: str = "off",
 ) -> SqlEmission:
     """Compile every module-level table and query, exported or not, that the
     given exact selectors match, as ``emit-sql --project ... --all`` does."""
@@ -81,6 +84,7 @@ def compile_all_sql(
         dialect=dialect,
         emission_contract=emission_contract,
         literal_policy=literal_policy,
+        rewrite_rules=rewrite_rules,
     )
 
 

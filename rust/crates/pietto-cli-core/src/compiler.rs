@@ -18,6 +18,7 @@ pub struct SqlEmission {
 ///
 /// # Errors
 /// The `UnicodeEncodeError` Python raises to the caller.
+#[allow(clippy::too_many_arguments)] // Python's keywords, in their order
 pub fn compile_sql(
     project: &PyStr,
     module: &PyStr,
@@ -26,6 +27,7 @@ pub fn compile_sql(
     dialect: &PyStr,
     emission_contract: &PyStr,
     literal_policy: &PyStr,
+    rewrite_rules: &PyStr,
 ) -> Result<SqlEmission, PyError> {
     _emit(
         project,
@@ -37,6 +39,7 @@ pub fn compile_sql(
             ("dialect", dialect),
             ("emission_contract", emission_contract),
             ("literal_policy", literal_policy),
+            ("rewrite_rules", rewrite_rules),
         ],
     )
 }
@@ -47,6 +50,7 @@ pub fn compile_sql(
 /// # Errors
 /// The `UnicodeEncodeError` Python raises to the caller (a batch owner whose module path is not
 /// UTF-8).
+#[allow(clippy::too_many_arguments)] // Python's keywords, in their order
 pub fn compile_all_sql(
     project: &PyStr,
     dialect: &PyStr,
@@ -55,6 +59,7 @@ pub fn compile_all_sql(
     kind: Option<&PyStr>,
     name: Option<&PyStr>,
     literal_policy: &PyStr,
+    rewrite_rules: &PyStr,
 ) -> Result<SqlEmission, PyError> {
     let selectors = [("module", module), ("kind", kind), ("name", name)];
     let mut options: Vec<(&str, &PyStr)> = selectors
@@ -65,6 +70,7 @@ pub fn compile_all_sql(
         ("dialect", dialect),
         ("emission_contract", emission_contract),
         ("literal_policy", literal_policy),
+        ("rewrite_rules", rewrite_rules),
     ]);
     _emit(project, &["--all"], &options)
 }
