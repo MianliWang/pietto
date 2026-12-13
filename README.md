@@ -471,7 +471,7 @@ starts; none of it is a promise or a date.
 | Release | Planned |
 | --- | --- |
 | `0.2.7` | SciPy sparse COO output: `pietto.interop.to_scipy_coo` (Phase86) |
-| later `0.2.x` | The work of Phases 84 to 89: packages fetched by pin from a folder or over HTTPS, export to dbt and Cube, exact sharing of dependencies, run-time checks of declared keys and the compile-time optimizer's first rewrites; a dbt to Pietto migration tool is planned after the export |
+| later `0.2.x` | Other work from Phases 84 to 89 includes packages fetched by pin from a folder or over HTTPS, export to dbt and Cube, exact sharing of dependencies, run-time checks of declared keys and the compile-time optimizer's first rewrites. A dbt to Pietto migration tool is planned after the export |
 
 The editor support ships on its own extension versions; capability facts are
 still ahead.

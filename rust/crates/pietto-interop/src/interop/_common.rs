@@ -16,7 +16,7 @@ use crate::pyarrow::{DataType, Field, Schema};
 /// pointers grow with it.
 pub const SHAPE_LIMIT: usize = 4096;
 /// Each dimension of a COO shape, whose space follows the records: int32's largest value, so
-/// int32 coordinates hold every coordinate (P86-Q1 A; SciPy turns to int64 indices above it).
+/// int32 coordinates hold every coordinate (PL.161 (4); SciPy turns to int64 indices above it).
 pub const COO_SHAPE_LIMIT: usize = 2_147_483_647;
 /// Every integer of this magnitude or less is exact in float64.
 pub const ENVELOPE: i64 = 1 << 53;

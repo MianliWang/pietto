@@ -1,4 +1,4 @@
-//! `to_scipy_coo` (P86-Q1 A) through a test [`Host`] that builds a `coo_array` from the records
+//! `to_scipy_coo` (PL.161 (4)) through a test [`Host`] that builds a `coo_array` from the records
 //! in the order the call hands it, as SciPy 1.18.1 does from triplets, or forges what a drifted
 //! SciPy would build: every refusal's text in the shared order, the row-major order, and the
 //! comparison that refuses a summed, unsorted or otherwise changed array. The expected texts are

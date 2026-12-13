@@ -229,6 +229,10 @@ def convert(batch: execution.ResultBatch) -> dict[str, str]:
         "to_pandas": ("pandas", lambda: list(interop.to_pandas(batch).columns)),
         "to_polars": ("polars", lambda: interop.to_polars(batch).columns),
         "to_numpy": ("numpy", lambda: sorted(interop.to_numpy(batch, 0).tolist())),
+        "to_scipy_coo": (
+            "scipy",
+            lambda: interop.to_scipy_coo(batch, 0, 2, 3, (4, 3)).nnz,
+        ),
         "to_scipy_csr": (
             "scipy",
             lambda: interop.to_scipy_csr(batch, 0, 2, 3, (4, 3)).nnz,
@@ -246,6 +250,7 @@ def convert(batch: execution.ResultBatch) -> dict[str, str]:
         "to_pandas": ["id", "label", "qty", "price"],
         "to_polars": ["id", "label", "qty", "price"],
         "to_numpy": [2, 3],
+        "to_scipy_coo": 2,
         "to_scipy_csr": 2,
         "plot_line": "Line2D",
         "plot_scatter": "PathCollection",

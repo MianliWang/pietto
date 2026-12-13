@@ -1,5 +1,5 @@
 //! Mirror of `pietto.interop._scipy` (64 lines; Pietto 191f0eed): a canonical `csr_array` from
-//! the records' coordinate triplets, and (P86-Q1 A) a canonical `coo_array` of the records in
+//! the records' coordinate triplets, and (PL.161 (4)) a canonical `coo_array` of the records in
 //! row-major order. The coordinates are checked unique and inside the shape, so building from
 //! triplets sums nothing and stores every record as given, zeros and -0.0 included; they lie
 //! below each function's shape bound, so the shell passes them as int32 (SciPy would keep int64
