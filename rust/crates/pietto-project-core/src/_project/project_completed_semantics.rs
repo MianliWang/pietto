@@ -2274,6 +2274,73 @@ pub fn _ordinary_row_diagnostics(
     earlier
 }
 
+/// A failed projection has no row to order. In a simple query its output
+/// names and its input may nevertheless be exact. A bare ORDER BY key that
+/// names neither is wrong independently of the projection's field errors.
+fn independent_order_keys(
+    ast: &Ast,
+    facts: &crate::_project::module_semantic_fact_preservation::ProjectModuleRelationSemanticFacts,
+    errors: &mut Vec<Arc<Diagnostic>>,
+) {
+    use crate::_project::project_final_outputs::{_DerivedRelation, _output_names};
+    use pietto_ast::ast_nodes::Expr;
+    use pietto_semantic::semantic::relation_schemas::_unknown_field_diagnostic;
+    let DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::QueryDef(id)) =
+        facts.owner.definition
+    else {
+        return;
+    };
+    let query = ast.get(id);
+    let Some(order) = query.order_by_clause else {
+        return;
+    };
+    let Some(input) = facts.input_state.as_ref().and_then(|s| s.schema.as_ref()) else {
+        return;
+    };
+    if input.is_unknown
+        || facts.owner.authored_block.is_some()
+        || !query.join_clauses.is_empty()
+        || !query.join_filters.is_empty()
+        || !query.parameters.is_empty()
+        || !query.naming_declarations.is_empty()
+        || !query.named_windows.is_empty()
+        || query.let_clause.is_some()
+        || query.where_clause.is_some()
+        || query.group_by_clause.is_some()
+        || query.qualify_clause.is_some()
+        || query.satisfying_clause.is_some()
+        || query.distinct_clause.is_some()
+        || facts.aggregate_grouped_clause_readiness.is_some()
+        || !facts.window_outputs.is_empty()
+        || !facts.scalar_reads.is_empty()
+        || !facts.collect_reads.is_empty()
+        || errors.is_empty()
+        || errors.iter().any(|d| {
+            d.code != "PIE-S2102"
+                || d.severity != Severity::Error
+                || (d.location.line, d.location.column)
+                    >= (
+                        ast.get(order).span.line.into(),
+                        ast.get(order).span.column.into(),
+                    )
+        })
+    {
+        return;
+    }
+    let (Some(outputs), _) = _output_names(ast, &_DerivedRelation::QueryDef(id)) else {
+        return;
+    };
+    let outputs: std::collections::BTreeSet<_> = outputs.into_iter().collect();
+    for item in &ast.get(order).items {
+        if let Expr::NameExpr(id) = ast.get(*item).expression {
+            let name = &ast.get(id).name;
+            if !input.fields.contains_key(name) && !outputs.contains(name) {
+                errors.push(_unknown_field_diagnostic(ast, id));
+            }
+        }
+    }
+}
+
 /// py: `_project/project_completed_semantics.py:1678`. The owner's own scalar and Collect
 /// read refusals.
 pub fn _read_diagnostics(
@@ -2962,6 +3029,9 @@ pub fn _final_diagnostics(
         // A JOIN without `on` names what it needs; a JOIN with `on` or a CROSS JOIN retains
         // its own condition diagnostics.
         if !completed {
+            if let [facts] = owner_facts.as_slice() {
+                independent_order_keys(ast, facts, &mut errors);
+            }
             for (clause, cause) in _join_causes(ast, entry, conditions, nested) {
                 errors.push(_join_cause_diagnostic(ast, entry, clause, &cause));
             }

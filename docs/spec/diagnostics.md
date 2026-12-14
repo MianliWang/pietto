@@ -275,6 +275,14 @@ project-only cases also remain:
 Each fails closed with an error reported; naming the cause at each such
 relation, and the single-file code, is deferred.
 
+In a simple EXPLICIT_MODULES query, a missing SELECT field does not
+suppress PIE-S2102 at an independent bare ORDER BY name. The input schema
+and the projection names must be known, and the name must occur in neither.
+For example, after `select id, y = nosuch + 1`, `order by k` also reports
+a missing `k`. Ordering by `y` reports only the error at `nosuch`.
+This extra check excludes joins, bindings, filters, grouped queries,
+windows, DISTINCT and computed keys.
+
 A LEGACY_FLAT project check (schema version 1) analyzes its selected files as
 one single file in selected order once they parse and pass its pre-admission
 checks, so the historical non-JOIN scalar rules described below generally also apply.

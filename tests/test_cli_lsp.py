@@ -538,6 +538,46 @@ def test_versions_increase_and_the_last_publish_is_the_last_version(
         ]
 
 
+def test_project_independent_order_error_tracks_the_edited_key(tmp_path: Path) -> None:
+    text = """shape R:
+    id: Int
+source rows: R = postgres.table("rows")
+query q:
+    from rows
+    select label = "😀", y = bad + 1
+    order by missing
+"""
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    path = tmp_path / "main.pietto"
+    path.write_text(text, encoding="utf-8")
+    uri = path.as_uri()
+    client = ProcessClient()
+    client.send(init(tmp_path), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    client.send(changed(uri, text.replace("missing", "y"), 2))
+    while not any(p.get("version") == 2 for p in publishes(client.received, uri)):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    first, last = publishes(client.received, uri)
+    assert first["diagnostics"] == [
+        {
+            "severity": 1,
+            "code": "PIE-S2102",
+            "source": "pietto",
+            "message": f"Unknown field: {word}",
+            "range": {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": start + len(word)},
+            },
+        }
+        for line, start, word in [(5, 29, "bad"), (6, 13, "missing")]
+    ]
+    assert last["diagnostics"] == first["diagnostics"][:1]
+
+
 def test_project_left_join_warning_tracks_the_edited_alias(tmp_path: Path) -> None:
     root = tmp_path / "shop"
     package_root(root)

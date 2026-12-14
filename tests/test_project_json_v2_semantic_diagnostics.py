@@ -769,6 +769,66 @@ def test_a_legacy_flat_check_reads_ungrouped_order_by_keys_as_a_single_file_does
     ]
 
 
+def test_unknown_order_names_are_independent_of_failed_projection_types(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _project_root(tmp_path, include=("*.pietto",), schema_version=2)
+    source = (
+        _FLAT_HEAD + "query q:\n    from src\n    select id, y = nosuch + 1\n"
+        "    order by y, k desc, n, other\n"
+    )
+    _write(root, "main.pietto", source)
+    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
+    assert _located(_read_json_document(capsys)) == [
+        ("PIE-S2102", ("main.pietto", 8, 20, 8, 26), "Unknown field: nosuch"),
+        ("PIE-S2102", ("main.pietto", 9, 17, 9, 18), "Unknown field: k"),
+        ("PIE-S2102", ("main.pietto", 9, 28, 9, 33), "Unknown field: other"),
+    ]
+    assert cli.main(["check", "--project", str(root)]) == 1
+    assert capsys.readouterr().err == (
+        "main.pietto:8:20 PIE-S2102 error: Unknown field: nosuch\n"
+        "main.pietto:9:17 PIE-S2102 error: Unknown field: k\n"
+        "main.pietto:9:28 PIE-S2102 error: Unknown field: other\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    (
+        (
+            "select id, y = nosuch + 1\n    order by y, k + 1",
+            [("PIE-S2102", 8, 20)],
+        ),
+        (
+            "select id, nosuch + 1\n    order by k",
+            [("PIE-S2102", 8, 16)],
+        ),
+        (
+            "select id, y = nosuch + 1, y = 1\n    order by k",
+            [("PIE-S2102", 8, 20), ("PIE-S2305", 8, 32)],
+        ),
+        (
+            "where id > 1\n    select y = nosuch + 1\n    order by k",
+            [("PIE-S2102", 9, 16)],
+        ),
+    ),
+)
+def test_project_failed_select_does_not_guess_order_keys(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    expected: list[tuple[str, int, int]],
+) -> None:
+    root = _project_root(tmp_path, include=("*.pietto",), schema_version=2)
+    _write(
+        root, "main.pietto", _FLAT_HEAD + "query q:\n    from src\n    " + body + "\n"
+    )
+    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
+    reported = _located(_read_json_document(capsys))
+    assert [(code, at[1], at[2]) for code, at, _ in reported] == expected
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     (
