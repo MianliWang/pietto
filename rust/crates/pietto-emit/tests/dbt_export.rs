@@ -368,6 +368,59 @@ fn the_prefix_and_contract_rules_refuse_as_input_errors() {
 }
 
 #[test]
+fn a_read_table_checks_all_its_contract_columns_in_contract_order() {
+    if !writable() {
+        return;
+    }
+    let modules = [
+        (
+            "a.pietto",
+            format!("{SHAPE}\nquery q:\n    from rows\n    select id\n"),
+        ),
+        ("b.pietto", SHAPE.to_owned()),
+    ];
+    let read = rows("a.pietto", ITEMS);
+    let alias = |relation| {
+        source(
+            "b.pietto",
+            "rows",
+            relation,
+            &[("id", "ID", INT8), ("name", "n{%", TEXT)],
+        )
+    };
+    let invalid = "dbt_input: column app.items.n{% is not an ASCII identifier.";
+    let opener = "dbt_input: column app.items.n{% contains {%, which export-dbt does not write.";
+    refused(
+        &case(&modules, &[read.clone(), alias(ITEMS)], "shop"),
+        2,
+        &[
+            "dbt_input: column app.items.ID equals app.items.id under case folding.",
+            invalid,
+            opener,
+        ],
+    );
+    refused(
+        &case(&modules, &[alias(ITEMS), read.clone()], "shop"),
+        2,
+        &[
+            invalid,
+            "dbt_input: column app.items.id equals app.items.ID under case folding.",
+            opener,
+        ],
+    );
+    // Repeating an exact column is harmless. An unread table is a separate scope.
+    for other in [
+        rows("b.pietto", ITEMS),
+        alias(("app", "other")),
+        alias(("other", "items")),
+    ] {
+        let run = case(&modules, &[other, read.clone()], "shop");
+        assert_eq!((run.exit, run.stderr.as_str()), (0, ""));
+        assert!(run.stdout.ends_with("1 model, 1 source table.\n"));
+    }
+}
+
+#[test]
 fn refusals_come_by_origin_then_authority_then_rule() {
     let run = case(
         &[

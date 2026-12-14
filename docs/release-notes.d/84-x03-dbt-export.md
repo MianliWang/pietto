@@ -28,6 +28,11 @@ each model holding the rows of its VERIFIED SQL
 ([support matrix](../spec/support-matrix-v1.md#features-by-target)); no
 other dbt minor or materialization is verified. It exports
 no data tests, no `ref()` and no other dialect, and has no JSON output or
-Python API. The command, the tree and its texts are alpha. `pietto --help`
+Python API. If several sources map to a physical table that a model reads,
+the exporter checks the column names from all its contract mappings in
+contract order, even if the model uses only one alias. An exact repeat
+names one column. A case-folding collision or a forbidden column name
+refuses the export with `dbt_input` (exit 2) before writing any files.
+The command, the tree and its texts are alpha. `pietto --help`
 and the main parser's usage and invalid-choice messages now list
 `export-dbt`.

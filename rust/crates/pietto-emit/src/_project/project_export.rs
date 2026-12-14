@@ -1,5 +1,6 @@
 //! Selection, typed PostgreSQL outcomes and naming shared by project exporters.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
@@ -58,15 +59,24 @@ pub fn model(emission: &EmissionOutcome) -> Model {
             (label, member(column, "representation").clone())
         })
         .collect();
-    let read_owners: Vec<*const ProjectDeclarationOccurrence> = (plan.sources.iter())
+    let read_owners: HashSet<_> = (plan.sources.iter())
         .map(|binding| Arc::as_ptr(&binding.source.owner()))
+        .collect();
+    // R6 follows the plan's bindings. R8b and R11b cover every contract mapping
+    // of those physical tables, including aliases earlier in contract order.
+    let read_tables: HashSet<_> = artifact
+        .request
+        .sources
+        .iter()
+        .filter(|source| read_owners.contains(&Arc::as_ptr(source.owner.project())))
+        .map(|source| (&source.namespace, &source.name))
         .collect();
     let mut read_columns: Vec<((String, String), Vec<String>)> = Vec::new();
     let mut relations: Vec<(String, String)> = Vec::new();
     for source in &artifact.request.sources {
         let relation = (source.namespace.clone(), source.name.clone());
         push_new(&mut relations, relation.clone());
-        if !read_owners.contains(&Arc::as_ptr(source.owner.project())) {
+        if !read_tables.contains(&(&source.namespace, &source.name)) {
             continue;
         }
         let at = position_or_push(&mut read_columns, relation);
