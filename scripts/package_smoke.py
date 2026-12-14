@@ -439,12 +439,19 @@ NATIVE_FILE = re.compile(r"(?:.*/)?(?:[^/]*\.(?:so|pyd|dylib)|_native\.marker)")
 
 
 def _required_runtime_files(prefix: str) -> frozenset[str]:
-    # The glue: every file of the tree's src/pietto; the product is the extension.
+    # Local builds can leave native outputs beside the glue. The wheel's
+    # marker, extension and RECORD hashes are checked by _require_native_files.
     root = REPO_ROOT / "src/pietto"
     return frozenset(
         f"{prefix}/{path.relative_to(root).as_posix()}"
         for path in root.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and not (
+            path.parent == root
+            and path.name.startswith("_native.")
+            and NATIVE_FILE.fullmatch(path.name)
+        )
     )
 
 
@@ -573,6 +580,7 @@ def _require_native_files(
         "pietto/_native.marker" not in native
         or len(extensions) != 1
         or not extensions[0].startswith("pietto/_native.")
+        or extensions[0].count("/") != 1
     ):
         raise SmokeFailure(
             f"native wheel lacks its marker or one extension: {', '.join(native)}"

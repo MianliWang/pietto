@@ -133,6 +133,23 @@ def test_core_metadata_takes_the_readme_as_maturin_writes_it() -> None:
         smoke._validate_core_metadata(native[:-1], contract)
 
 
+def test_local_build_outputs_do_not_change_required_glue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(smoke, "REPO_ROOT", tmp_path)
+    package = tmp_path / "src" / "pietto"
+    package.mkdir(parents=True)
+    (package / "nested").mkdir()
+    required = ("__init__.py", "_native.pyi", "other.so", "nested/_native.marker")
+    for name in required:
+        (package / name).touch()
+    glue = smoke._required_runtime_files("pietto")
+    assert glue == {f"pietto/{name}" for name in required}
+    for name in ("_native.marker", "_native.abi3.so", "_native.pyd"):
+        (package / name).touch()
+    assert smoke._required_runtime_files("pietto") == glue
+
+
 def test_the_native_wheel_records_its_marker_and_one_extension(tmp_path: Path) -> None:
     contract = smoke._project_contract()
     prefix = f"{contract.name}-{contract.version}.dist-info"
@@ -168,13 +185,20 @@ def test_the_native_wheel_records_its_marker_and_one_extension(tmp_path: Path) -
         return path
 
     smoke._inspect_wheel(wheel(files, files), contract)
-    unlisted = {k: v for k, v in files.items() if k != "pietto/_native.marker"}
-    for recorded in (unlisted, {**files, "pietto/_native.marker": b"1" * 64}):
-        with pytest.raises(smoke.SmokeFailure, match="RECORD does not hold"):
-            smoke._inspect_wheel(wheel(files, recorded), contract)
-    # The pure wheel's guard became this check: a wheel without the extension fails.
-    pure = {k: v for k, v in unlisted.items() if k != "pietto/_native.abi3.so"}
-    for members in (unlisted, pure):
+    native = ("pietto/_native.marker", "pietto/_native.abi3.so")
+    for name in native:
+        missing = {k: v for k, v in files.items() if k != name}
+        for recorded in (missing, {**files, name: b"wrong"}):
+            with pytest.raises(smoke.SmokeFailure, match="RECORD does not hold"):
+                smoke._inspect_wheel(wheel(files, recorded), contract)
+        with pytest.raises(smoke.SmokeFailure, match="lacks its marker"):
+            smoke._inspect_wheel(wheel(missing, missing), contract)
+    pure = {k: v for k, v in files.items() if k not in native}
+    for members in (
+        pure,
+        {**files, "pietto/_native.pyd": b"extra"},
+        {**pure, native[0]: files[native[0]], "pietto/_native.fake/x.so": b"nested"},
+    ):
         with pytest.raises(smoke.SmokeFailure, match="lacks its marker"):
             smoke._inspect_wheel(wheel(members, members), contract)
 
