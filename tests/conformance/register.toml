@@ -3890,6 +3890,21 @@ authority = "Owner decisions in docs/decisions.md, Authoring changes and ecosyst
 reason = "Direct Int DISTINCT in a single file reaches the visible-row proof. A hidden ORDER key reports PIE-S2340 in place of the former project-only diagnostic PIE-S2334. A separate set operation still reports PIE-S2334 where present."
 
 [[row]]
+id = "RG-R-12"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-tree::harvest-project/4b461e79ca8a7992::E0",
+    "project.check.check::text-tree::harvest-project/4b461e79ca8a7992::E0",
+    "project.explain::json-tree::harvest-project/4b461e79ca8a7992::E0",
+    "project.explain::text-tree::harvest-project/4b461e79ca8a7992::E0",
+]
+match = { count = 4, ids_sha256 = "ef2ea73720b05d675f5c2078346743770742798908c79a1c94867b9460b6effb" }
+approved = { by = "lead", record = "PL.150 (2), project LEFT JOIN warning review 2026-12-14" }
+authority = "Owner decision in docs/decisions.md, Explicit row counts and optimizer evidence. See PIE-S2383 in docs/spec/diagnostics.md."
+reason = "The first WHERE relationship call ById(lhs, r) compares r.id after a single LEFT JOIN. Project check and explain report PIE-S2383 at that call, in JSON diagnostics or on stderr. Both continue to succeed."
+
+[[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

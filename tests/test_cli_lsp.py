@@ -538,6 +538,40 @@ def test_versions_increase_and_the_last_publish_is_the_last_version(
         ]
 
 
+def test_project_left_join_warning_tracks_the_edited_alias(tmp_path: Path) -> None:
+    root = tmp_path / "shop"
+    package_root(root)
+    uri = (root / "main.pietto").as_uri()
+    prefix = '    where users.email == "😀" and '
+    predicate = 'other.email == "open"'
+    text = ROOT_MAIN.replace(
+        "    select:\n        id\n",
+        "    let other = users\n"
+        "    left join other on users.id == other.id\n"
+        f'{prefix}{predicate} and other.email != "blocked"\n'
+        "    select id = users.id\n",
+    )
+    client = ProcessClient()
+    client.send(init(root), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    client.send(changed(uri, ROOT_MAIN, 2))
+    while not any(p.get("version") == 2 for p in publishes(client.received, uri)):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    first, last = publishes(client.received, uri)
+    assert first["version"] == 1 and last["diagnostics"] == []
+    (warning,) = first["diagnostics"]
+    assert (warning["code"], warning["severity"]) == ("PIE-S2383", 2)
+    assert "`other.email`" in warning["message"]
+    line = text[: text.index(prefix)].count("\n")
+    start = len(prefix.encode("utf-16-le")) // 2
+    assert warning["range"] == {
+        "start": {"line": line, "character": start},
+        "end": {"line": line, "character": start + len(predicate)},
+    }
+
+
 @pytest.mark.parametrize("project", [False, True])
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_grouped_alias_suggestions_need_one_matching_output(

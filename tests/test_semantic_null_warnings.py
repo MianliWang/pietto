@@ -1,11 +1,14 @@
-"""PIE-S2383 and PIE-S2384: single-file warnings at tests that SQL's None
+"""PIE-S2383 and PIE-S2384: warnings at tests that SQL's None
 handling turns against a Python reading, and the null-tolerant or never-None
 tests that stay silent."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from _pietto_cli_public import project, run
 from _pietto_semantic_expressions import Diagnostic, diagnostics
 
 _SHAPES = """shape Order:
@@ -125,6 +128,112 @@ def test_each_left_join_target_is_reported_once_at_its_first_rejecting_test() ->
     assert _check(body) == [
         ("PIE-S2383", "warning", "r.name == o.status", _left_join("r.name")),
         ("PIE-S2383", "warning", "r.name == o.status", _left_join("o.status")),
+    ]
+
+
+def test_project_left_join_warnings_match_the_file_in_source_order(
+    tmp_path: Path,
+) -> None:
+    source = (
+        _SHAPES
+        + _query(
+            "z_first",
+            _LEFT_O
+            + "    where customers.id > 3 and -o.amount * 2 > 1 and o.id < 5\n"
+            + "    select customer_id = customers.id\n",
+        )
+        + _query(
+            "a_second",
+            "    from customers\n"
+            "    left join orders on orders.customer_id == customers.id\n"
+            "    where orders.id in (1, 2)\n"
+            "    select customer_id = customers.id\n",
+        )
+        + _query(
+            "relationship_filter",
+            "    from customers\n"
+            "    let r = regions\n"
+            "    left join r on True\n"
+            "    where CustomerRegion(customers, r)\n"
+            "    select customer_id = customers.id\n",
+        )
+    )
+    root = project(tmp_path, {"main.pietto": source})
+    single = run("check", "main.pietto", "--format", "json", cwd=root)
+    assert single.codes == ["PIE-S2383"] * 3
+    expected = [dict(d, related_locations=[]) for d in single.json["diagnostics"]]
+    assert [d["message"] for d in expected] == [
+        _left_join("o.amount"),
+        _left_join("orders.id"),
+        _left_join("r.id"),
+    ]
+    for command in ("check", "explain"):
+        result = run(command, "--project", root, "--format", "json")
+        assert result.code == 0 and result.json["ok"] and not result.err
+        assert result.json["diagnostics"] == expected
+    checked = run("check", "--project", root)
+    assert checked.code == 0 and checked.err.count(b"PIE-S2383") == 3
+
+
+def test_project_left_join_warning_requires_a_rejecting_where_on_one_target(
+    tmp_path: Path,
+) -> None:
+    source = (
+        _SHAPES
+        + "".join(
+            _query(name, head + "    select customer_id = customers.id\n")
+            for name, head in (
+                ("is_missing", _LEFT_O + "    where o.id is None\n"),
+                ("present", _LEFT_O + "    where o.id is not None\n"),
+                ("via_let", _LEFT_O + "    let v = o.amount\n    where v > 1\n"),
+                ("either", _LEFT_O + "    where o.id > 0 or o.id is None\n"),
+                ("fallback", _LEFT_O + "    where coalesce(o.amount, 0) > 1\n"),
+                ("constant", _LEFT_O + "    where o.amount not in ()\n"),
+                ("in_on", _LEFT_O.rstrip() + " and o.id > 0\n"),
+                (
+                    "matched",
+                    _LEFT_O.replace("left join", "inner join") + "    where o.id > 0\n",
+                ),
+                (
+                    "multiple",
+                    _LEFT_O
+                    + "    let r = regions\n"
+                    + "    left join r on customers.region_id == r.id\n"
+                    + "    where o.id > 0 and r.id > 1\n",
+                ),
+            )
+        )
+        + _query(
+            "left_of_self_join",
+            "    from orders\n"
+            "    let other = orders\n"
+            "    left join other on orders.id == other.id\n"
+            "    where orders.amount > 0\n"
+            "    select id = orders.id\n",
+        )
+    )
+    root = project(tmp_path, {"main.pietto": source})
+    result = run("check", "--project", root, "--format", "json")
+    assert (result.code, result.codes) == (0, [])
+
+
+def test_project_left_join_warning_skips_the_erroneous_test(tmp_path: Path) -> None:
+    broken = _SHAPES + _query(
+        "broken",
+        _LEFT_O + "    where o.note == None\n    select id = customers.id\n",
+    )
+    good = (
+        _SHAPES
+        + _query("warn", _LEFT_O + "    where o.id > 0\n    select id = customers.id\n")
+        + _query("untyped", "    from customers\n    select f = None + None\n")
+    )
+    root = project(tmp_path, {"main.pietto": broken, "good.pietto": good})
+    result = run("check", "--project", root, "--format", "json")
+    assert result.code == 1
+    assert [(d["code"], d["location"]["path"]) for d in result.json["diagnostics"]] == [
+        ("PIE-S2383", "good.pietto"),
+        ("PIE-S2385", "good.pietto"),
+        ("PIE-S2105", "main.pietto"),
     ]
 
 
@@ -414,13 +523,18 @@ def test_an_empty_in_list_is_a_constant_and_gets_no_null_warning(body: str) -> N
     assert _check(body) == []
 
 
-def test_a_where_test_of_an_asof_left_join_target_names_the_asof_remedies() -> None:
+def test_a_where_test_of_an_asof_left_join_target_names_the_asof_remedies(
+    tmp_path: Path,
+) -> None:
     from _pietto_semantic_join_asof import KEY, TIME, asof_query
 
     source = asof_query(
         f"asof left join price on {KEY} and {TIME}",
         after="    where price.amount_cents > 3\n",
     )
+    root = project(tmp_path, {"main.pietto": source})
+    checked = run("check", "--project", root, "--format", "json")
+    assert (checked.code, checked.codes) == (0, [])
     assert [
         (item.code, item.severity, item.message) for item in diagnostics(source)
     ] == [

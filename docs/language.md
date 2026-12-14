@@ -2103,13 +2103,25 @@ refine the fields it tests.
 A WHERE test that compares a LEFT JOIN target's field, tests it with `like`,
 an inclusive comparison chain or as the value of an `in`/`not in` list,
 directly or through arithmetic, is never True where that JOIN found no match,
-so WHERE drops those rows as `inner join` would. Each LEFT JOIN target that a
-top-level `and` conjunct of the WHERE tests this way is a PIE-S2383 warning in
-every check mode, once, at its first such conjunct. Move the test into the
-JOIN's `on` to keep the unmatched rows, or write `inner join`. An `or`, an
-`is None` test, a built-in call such as `coalesce` or an empty `in ()` or
+so WHERE drops those rows as `inner join` would. In a single file, each LEFT
+JOIN target that a top-level `and` conjunct of the WHERE tests this way gets
+one PIE-S2383 warning in every check mode, at its first such conjunct. Move
+the test into the JOIN's `on` to keep the unmatched rows, or write
+`inner join`. An `or`, an `is None` test, a built-in call such as
+`coalesce` or an empty `in ()` or
 `not in ()` list, which is a constant, is never counted, nor is a target that
-a later INNER JOIN's match already reads; a `def` call counts as its body.
+a later INNER JOIN's match already reads. A `def` call counts as its body.
+
+In an EXPLICIT_MODULES project the same warning covers a completed table
+or query with one ordinary `left join` and no other JOIN. The test must
+read a field of that right input, including through a relationship
+predicate. A self-join distinguishes the two bindings. The project check
+does not trace a row `let` back to a field or cover an `asof` or `unnest`
+join. For example, `where o.amount > 100` removes customers with no
+matching order. To list every customer with any qualifying orders, put
+`o.amount > 100` in the JOIN's `on`. To list only matching orders, write
+an `inner join`. The warning itself changes neither SQL nor exit status.
+The usual byte limits still count the full document with its diagnostics.
 
 PostgreSQL writes one flat SELECT per relation. Every input is aliased by its
 name and every field is qualified. Sources use their `postgres.table` name;

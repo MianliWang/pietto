@@ -26,6 +26,8 @@ import _pietto_sql_sqlite as sqlite
 from pietto import cli, compiler, execution
 from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
 import _pietto_project_package as package_tree
+import _pietto_cli_public as cli_public
+from _pietto_semantic_join_asof import CANONICAL, project_contract
 
 TARGETS = ("postgres", "mysql")
 POLICIES = {"preserve_literals": "preserve", "bind_safe_literals": "bind-safe"}
@@ -128,6 +130,63 @@ def test_a_package_root_is_compiled_as_the_command_compiles_it(
     everything = compile_all_sql(root, **batch)
     same(everything, space_argv(root, batch, batch=True))
     assert (emission, everything) == expected
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_project_left_join_warning_preserves_verified_sql(
+    tmp_path: Path, target: str
+) -> None:
+    source = (
+        CANONICAL.replace("postgres.table", f"{target}.table")
+        .replace("asof left join", "left join")
+        .replace(
+            "    select order_id",
+            "    where price.amount_cents > 0 and price.amount_cents < 42\n"
+            "    select order_id",
+        )
+    )
+    root = cli_public.project(
+        tmp_path, {"main.pietto": source, "contract.json": project_contract(target)}
+    )
+    checked = cli_public.run("check", "main.pietto", "--format", "json", cwd=root)
+    assert checked.codes == ["PIE-S2383"]
+    values = single(target, kind="query", name="order_prices")
+    emission = compile_sql(root, **values)
+    document = same(emission, space_argv(root, values, batch=False))
+    assert document["status"] == "VERIFIED"
+    assert document["diagnostics"] == checked.json["diagnostics"]
+    sql = document["sql"]
+    assert sql.index(" LEFT JOIN ") < sql.index(" WHERE ")
+    assert " INNER JOIN " not in sql
+    batch = {"dialect": target, "emission_contract": "contract.json"}
+    result = same(compile_all_sql(root, **batch), space_argv(root, batch, batch=True))
+    assert [item["document"] for item in result["items"]] == [document]
+
+    # The existing artifact limit counts the full document, including warnings.
+    def limited(limit: int) -> SqlEmission:
+        contract = json.loads(project_contract(target))
+        contract["environment"].append(
+            {
+                "key": "resource_limits",
+                "scope": "statement",
+                "value": {"artifact_bytes": limit},
+            }
+        )
+        (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+        return compile_sql(root, **values)
+
+    # Setting a limit adds a premise to the document itself.
+    size = len(limited(len(emission.document) * 2).document)
+    exact = limited(size)
+    assert exact.status == "VERIFIED" and len(exact.document) == size
+    assert json.loads(exact.document)["sql"] == sql
+    short = limited(size - 1)
+    assert short.status == "BLOCKED"
+    blocked = json.loads(short.document)
+    assert blocked["diagnostics"] == document["diagnostics"]
+    assert [(b["code"], b["subject"]["detail"]) for b in blocked["blockers"]] == [
+        ("PIE-B1007", "public_artifact_byte_limit")
+    ]
 
 
 @pytest.mark.parametrize("target", TARGETS)

@@ -47,7 +47,7 @@ macro_rules! of_definition {
     };
 }
 
-fn leaf_expr(leaf: NameOrDotted) -> Expr {
+pub fn leaf_expr(leaf: NameOrDotted) -> Expr {
     match leaf {
         NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
         NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
@@ -209,15 +209,11 @@ pub fn _left_join_where(
         }
     }
     let mut first: BTreeMap<i64, (Expr, NameOrDotted)> = BTreeMap::new();
-    for test in _conjuncts(ast, ast.get(where_clause).expression) {
-        for value in _tested_values(ast, test) {
-            for leaf in _strict_leaves(ast, value) {
-                if let Some(read) = info.field_reads.get(&leaf_expr(leaf))
-                    && unmatched.contains(&read.input)
-                {
-                    first.entry(read.input).or_insert((test, leaf));
-                }
-            }
+    for (test, leaf) in rejecting_where_reads(ast, ast.get(where_clause).expression) {
+        if let Some(read) = info.field_reads.get(&leaf_expr(leaf))
+            && unmatched.contains(&read.input)
+        {
+            first.entry(read.input).or_insert((test, leaf));
         }
     }
     let mut found = Vec::new();
@@ -227,31 +223,57 @@ pub fn _left_join_where(
             .joins
             .iter()
             .any(|join| join.target_input == target && join.latest.is_some());
-        let text = _text(ast, leaf);
-        let message = if asof {
-            format!(
-                "`{text}` is None where `asof left join {binding}` finds no match, so this WHERE \
-                 test is never True on those rows and drops them, as `asof inner join {binding}` \
-                 would; to keep them, write `x = {text} if <test> else None` in select, or write \
-                 `asof inner join {binding}` if only matched rows are wanted"
-            )
-        } else {
-            format!(
-                "`{text}` is None where `left join {binding}` finds no match, so this WHERE test \
-                 is never True on those rows and drops them, as `inner join {binding}` would; to \
-                 keep them, move the test into the JOIN's `on`, or write `inner join {binding}` \
-                 if only matched rows are wanted"
-            )
-        };
-        found.push(Arc::new(Diagnostic::new(
-            "PIE-S2383",
-            Severity::Warning,
-            message,
-            _location(crate::py::span(ast, test.raw())),
-            None,
-        )));
+        found.push(left_join_where_warning(ast, test, leaf, binding, asof));
     }
     found
+}
+
+/// Top-level WHERE tests and the reads that make each test never True when
+/// null. Callers resolve these occurrences against their own joined scope.
+pub fn rejecting_where_reads(
+    ast: &Ast,
+    expression: Expr,
+) -> impl Iterator<Item = (Expr, NameOrDotted)> + '_ {
+    _conjuncts(ast, expression)
+        .into_iter()
+        .flat_map(move |test| {
+            _tested_values(ast, test)
+                .into_iter()
+                .flat_map(move |value| _strict_leaves(ast, value))
+                .map(move |leaf| (test, leaf))
+        })
+}
+
+pub fn left_join_where_warning(
+    ast: &Ast,
+    test: Expr,
+    leaf: NameOrDotted,
+    binding: &str,
+    asof: bool,
+) -> Arc<Diagnostic> {
+    let text = _text(ast, leaf);
+    let message = if asof {
+        format!(
+            "`{text}` is None where `asof left join {binding}` finds no match, so this WHERE \
+             test is never True on those rows and drops them, as `asof inner join {binding}` \
+             would; to keep them, write `x = {text} if <test> else None` in select, or write \
+             `asof inner join {binding}` if only matched rows are wanted"
+        )
+    } else {
+        format!(
+            "`{text}` is None where `left join {binding}` finds no match, so this WHERE test \
+             is never True on those rows and drops them, as `inner join {binding}` would; to \
+             keep them, move the test into the JOIN's `on`, or write `inner join {binding}` \
+             if only matched rows are wanted"
+        )
+    };
+    Arc::new(Diagnostic::new(
+        "PIE-S2383",
+        Severity::Warning,
+        message,
+        _location(crate::py::span(ast, test.raw())),
+        None,
+    ))
 }
 
 /// py: `semantic/null_warnings.py:209` — the row and result expressions of a

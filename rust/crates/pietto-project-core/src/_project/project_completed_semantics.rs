@@ -740,7 +740,7 @@ impl ProjectConcreteCompletedSemanticResult {
             .iter()
             .map(|module| module.path.clone())
             .collect();
-        let mut diagnostics = _with_untyped_null_warnings(
+        let mut diagnostics = _with_null_warnings(
             ast,
             &modules,
             &effective_outputs,
@@ -801,11 +801,58 @@ pub enum ProjectCompletedSemanticResult {
     ),
 }
 
-/// py: `_project/project_completed_semantics.py:684`. `diagnostics` with PIE-S2385 at each
-/// output of a relation without an error that its completion typed by `untyped_null_type`,
-/// placed before the first later diagnostic of its module, or, in a module with none,
-/// before the first diagnostic of a later module in `module_paths` order.
-pub fn _with_untyped_null_warnings(
+/// Use the same strict WHERE tests as single-file analysis, but only for one
+/// ordinary LEFT JOIN with completed project facts. Even in a self-join the
+/// right input has its own introduction, independent of its source declaration.
+fn left_join_where_warning(
+    ast: &Ast,
+    filter: &crate::_project::project_joined_row_filter::ProjectConcreteJoinedRowFilter,
+) -> Option<Arc<Diagnostic>> {
+    use crate::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution as Resolution;
+    use crate::_project::project_scalar_references::{_name_expr, ProjectScalarSourceField};
+    use pietto_ast::ast_nodes::AuthoredJoinKind;
+    use pietto_semantic::semantic::null_warnings;
+
+    let analysis = filter.expression_analysis.as_ref()?;
+    let env = &filter.namespace.binding_environment;
+    let ([_, right], [join]) = (env.bindings.as_slice(), env.ledger.uses.as_slice()) else {
+        return None;
+    };
+    let clause = ast.get(join.clause);
+    let target = &right.binding.target.as_ref()?.target_occurrence;
+    if clause.kind != AuthoredJoinKind::Left
+        || clause.asof
+        || clause.on_clause.is_none()
+        || target.unnest.is_some()
+    {
+        return None;
+    }
+    let mut reads = std::collections::HashSet::new();
+    for resolution in &analysis.resolutions {
+        if let Resolution::ProjectScalarReferenceResolution(read) = resolution
+            && let Some(field) = &read.target
+            && let ProjectScalarSourceField::ProjectIRJoinedRowField(field) = &field.source_field
+            && Arc::ptr_eq(&field.introduction_use, &right.introduction_use)
+        {
+            reads.insert(_name_expr(&read.reference.expression));
+        }
+    }
+    // Resolutions refer to the expanded predicate, including relationship calls.
+    let (test, leaf) = null_warnings::rejecting_where_reads(ast, analysis.normalized_expression())
+        .find(|(_, leaf)| reads.contains(&null_warnings::leaf_expr(*leaf)))?;
+    Some(null_warnings::left_join_where_warning(
+        ast,
+        test,
+        leaf,
+        &right.binding.name,
+        false,
+    ))
+}
+
+/// Place PIE-S2383 and PIE-S2385 for error-free relations before the first
+/// later diagnostic of the same module or, in a module with none, before the
+/// first diagnostic of a later module in `module_paths` order.
+pub fn _with_null_warnings(
     ast: &Ast,
     module_paths: &[pyvalue::PyStr],
     effective_outputs: &std::sync::Arc<
@@ -816,22 +863,46 @@ pub fn _with_untyped_null_warnings(
     use crate::_project::project_final_outputs::{
         ProjectEffectiveOutputCompletionEntry as E, ProjectFinalOutputRoot,
     };
-    let rank = |path: Option<&pyvalue::PyStr>| -> Option<usize> {
-        path.and_then(|path| module_paths.iter().position(|item| item == path))
-    };
+    // Only build the index if a warning needs placement across modules.
+    // Scanning all paths for each previous diagnostic would be cubic.
+    let order = std::cell::LazyCell::new(|| module_paths.iter().collect::<indexmap::IndexSet<_>>());
+    let rank = |path: Option<&pyvalue::PyStr>| path.and_then(|path| order.get_index_of(path));
     let mut result = diagnostics.to_vec();
-    for entry in &effective_outputs.entries {
-        let schema = match entry {
-            E::ProjectExistingEffectiveOutput(entry) => {
-                entry.fragment.semantic_facts().state.schema.clone()
+    let mut insert = |warning: Arc<Diagnostic>| {
+        let location = &warning.location;
+        let mut position = None;
+        for (index, other) in result.iter().enumerate() {
+            let other = &other.location;
+            if other.path == location.path {
+                if (other.line, other.column) > (location.line, location.column) {
+                    position = Some(index);
+                    break;
+                }
+                position = Some(index + 1);
             }
-            E::ProjectCompletedEffectiveOutput(entry)
-                if matches!(
-                    entry.root,
-                    ProjectFinalOutputRoot::ProjectConcreteNoJoinReplay(_)
-                ) =>
-            {
-                Some(Arc::clone(&entry.schema))
+        }
+        let position = position.unwrap_or_else(|| {
+            let module = rank(location.path.as_ref()).unwrap_or(module_paths.len());
+            result
+                .iter()
+                .position(|diagnostic| {
+                    rank(diagnostic.location.path.as_ref()).is_some_and(|other| other > module)
+                })
+                .unwrap_or(result.len())
+        });
+        result.insert(position, warning);
+    };
+    for entry in &effective_outputs.entries {
+        let (schema, joined) = match entry {
+            E::ProjectExistingEffectiveOutput(entry) => {
+                (entry.fragment.semantic_facts().state.schema.clone(), None)
+            }
+            E::ProjectCompletedEffectiveOutput(entry) => {
+                let joined = match &entry.root {
+                    ProjectFinalOutputRoot::ProjectConcreteNoJoinReplay(_) => None,
+                    ProjectFinalOutputRoot::ProjectConcreteJoinedQualify(root) => Some(root),
+                };
+                (Some(Arc::clone(&entry.schema)), joined)
             }
             _ => continue,
         };
@@ -856,6 +927,13 @@ pub fn _with_untyped_null_warnings(
                     span.clone(),
                 )
         }) {
+            continue;
+        }
+        if let Some(root) = joined {
+            let filter = &root.window_stage.input_aggregation.input_filter;
+            if let Some(warning) = left_join_where_warning(ast, filter) {
+                insert(warning);
+            }
             continue;
         }
         for item in select_items {
@@ -892,29 +970,7 @@ pub fn _with_untyped_null_warnings(
                 Arc::clone(&location),
                 None,
             ));
-            let same: Vec<(usize, &Arc<SourceLocation>)> = result
-                .iter()
-                .enumerate()
-                .filter(|(_, diagnostic)| diagnostic.location.path == location.path)
-                .map(|(index, diagnostic)| (index, &diagnostic.location))
-                .collect();
-            let later = same
-                .iter()
-                .find(|(_, other)| (other.line, other.column) > (location.line, location.column));
-            let position = if let Some((index, _)) = later {
-                *index
-            } else if let Some((index, _)) = same.last() {
-                index + 1
-            } else {
-                let module = rank(location.path.as_ref()).unwrap_or(module_paths.len());
-                result
-                    .iter()
-                    .position(|diagnostic| {
-                        rank(diagnostic.location.path.as_ref()).is_some_and(|other| other > module)
-                    })
-                    .unwrap_or(result.len())
-            };
-            result.insert(position, warning);
+            insert(warning);
         }
     }
     result
