@@ -252,6 +252,33 @@ fn outcome(frames: usize, shape_name: &str, policy: &str, n: usize) -> (String, 
     ("ok".to_owned(), executed)
 }
 
+/// 0.2.3 rejected arithmetic in both window key sites with PIE-S2103.
+/// They now reach the same realization depth check as a projected row value.
+/// The diagnostic spans the script, so changing n changes the JSON bytes.
+fn window_depth_limit(site: &str, n: usize) -> String {
+    let source = shape(site, n).1;
+    let last = source.lines().last().unwrap();
+    let message = "Semantic analysis recursion limit exceeded while processing source.";
+    let text =
+        format!("pietto.sql-emission.v1 BLOCKED\nmain.pietto:1:1 PIE-S2006 error: {message}");
+    let emission = format!(
+        concat!(
+            r#"{{"artifact":null,"blockers":[],"cli_errors":[],"diagnostics":[{{"code":"PIE-S2006","#,
+            r#""location":{{"column":1,"end_column":{},"end_line":{},"line":1,"path":"main.pietto"}},"#,
+            r#""message":"{}","severity":"error","suggestion":null}}],"format":"pietto.sql-emission.v1","status":"BLOCKED"}}"#,
+            "\n"
+        ),
+        last.len() + 1,
+        source.lines().count(),
+        message,
+    );
+    format!(
+        "CompileRejected BLOCKED {} {}",
+        sha(emission.as_bytes()),
+        sha(text.as_bytes())
+    )
+}
+
 /// The vector `line`'s difference from the oracle, if any.
 fn differs(line: &str) -> Option<String> {
     let cells: Vec<&str> = line.split('\t').collect();
@@ -265,6 +292,9 @@ fn differs(line: &str) -> Option<String> {
         "{shape_name} {n}"
     );
     let got = outcome(0, shape_name, policy, n);
+    let window = (matches!(shape_name, "part.plus" | "word.plus") && n == 492)
+        .then(|| window_depth_limit(shape_name, n));
+    let cq = window.as_deref().unwrap_or(cq);
     // An over-refused vector gets the oracle's refusal one level later, byte for byte.
     let (cq, ex) = if OVER.contains(&(shape_name, n)) {
         let next = format!("{shape_name}\t{policy}\t{}\t", n + 1);
@@ -306,7 +336,9 @@ fn caller_differs(pair: &[&str]) -> Vec<String> {
         );
         let got = outcome(frames, shape_name, policy, size);
         let lower = size == n;
-        let same = if lower && deeper < 0 {
+        let same = if lower && matches!(shape_name.as_str(), "part.plus" | "word.plus") {
+            got.0 == window_depth_limit(shape_name, size) && got.1 == row[7]
+        } else if lower && deeper < 0 {
             got.0.starts_with("CompileRejected ") && got.1 == "null"
         } else if lower && OVER.iter().any(|(over, _)| over == shape_name) {
             (got.0.as_str(), got.1.as_str()) == (high[6].as_str(), high[7].as_str())
@@ -361,6 +393,42 @@ fn a_deeper_caller_or_another_limit_moves_each_edge_as_in_the_oracle() {
         .collect();
     let pairs: Vec<&[&str]> = lines.chunks(2).collect();
     let differ = each(&pairs, |pair| caller_differs(pair));
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// Window keys share the compiled expansion bound and the `sel.plus`
+/// realization edges. Check both sides at several caller depths.
+#[test]
+fn computed_window_keys_reach_the_row_expression_limits() {
+    let sites = [
+        ("part.plus", "preserve"),
+        ("part.plus", "bind-safe"),
+        ("word.plus", "preserve"),
+        ("word.plus", "bind-safe"),
+    ];
+    let expansion = "RequestRejected PIE-R1004 QUERY_NOT_EXECUTABLE COMPILED_EXPRESSION_EXPANSION null null CompiledError";
+    let differ = each(&sites, |&(site, policy)| {
+        let mut failures = Vec::new();
+        let cases = [
+            (0, 256, "ok".to_owned(), "ok"),
+            (0, 257, expansion.to_owned(), "null"),
+            (0, 326, expansion.to_owned(), "null"),
+            (0, 327, window_depth_limit(site, 327), "null"),
+            (2, 325, expansion.to_owned(), "null"),
+            (2, 326, window_depth_limit(site, 326), "null"),
+            (10, 323, expansion.to_owned(), "null"),
+            (10, 324, window_depth_limit(site, 324), "null"),
+        ];
+        for (frames, n, compile, execute) in cases {
+            let got = outcome(frames, site, policy, n);
+            if got.0 != compile || got.1 != execute {
+                failures.push(format!(
+                    "{site} {policy} frames {frames} {n}: {got:?}, expected ({compile}, {execute})"
+                ));
+            }
+        }
+        failures
+    });
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
