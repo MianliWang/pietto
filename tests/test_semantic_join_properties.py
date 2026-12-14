@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from _pietto_cli_public import project, run
+from _pietto_semantic_joins import left_join_warning
 
 
 # The join-differential probe's primary project (its helper left with the Python compiler).
@@ -595,6 +596,10 @@ def _completed_diagnostics(root: Path, source: str) -> list[tuple[str, str, int,
         "json",
     )
     assert result.err == b"", result
+    if result.codes == ["PIE-S2383"]:
+        assert (
+            result.code == 0 and result.json["diagnostics"][0]["severity"] == "warning"
+        )
     return [
         (
             item["code"],
@@ -725,7 +730,17 @@ ENUM_JOINED_READS = {
     ),
     "group_key": (ENUM_GROUPED, "        n = count()\n", []),
     # Before: a list of labels was refused, as if each label were Text.
-    "where_in": ('    where c.status in ("active", "suspended")\n', "", []),
+    "where_in": (
+        '    where c.status in ("active", "suspended")\n',
+        "",
+        [
+            (
+                "PIE-S2383",
+                left_join_warning("c.status"),
+                'c.status in ("active", "suspended")',
+            )
+        ],
+    ),
     "where_in_not_a_label": (
         '    where c.status in ("active", "gone")\n',
         "",
@@ -741,7 +756,13 @@ ENUM_JOINED_READS = {
     "where_between": (
         '    where "active" <= c.status <= "suspended"\n',
         "",
-        [],
+        [
+            (
+                "PIE-S2383",
+                left_join_warning("c.status"),
+                '"active" <= c.status <= "suspended"',
+            )
+        ],
     ),
     "where_between_not_labels": (
         '    where "a" <= c.status <= "z"\n',

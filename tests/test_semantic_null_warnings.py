@@ -10,6 +10,7 @@ import pytest
 
 from _pietto_cli_public import project, run
 from _pietto_semantic_expressions import Diagnostic, diagnostics
+from _pietto_semantic_joins import left_join_warning
 
 _SHAPES = """shape Order:
     id: Int
@@ -42,16 +43,6 @@ relationship CustomerRegion(customer: Customer, region: Region):
 def is_open(s: Text | None) -> Bool | None:
     return s not in ("closed", "banned")
 """
-
-
-def _left_join(binding: str) -> str:
-    return (
-        f"`{binding}` is None where `left join {binding.split('.')[0]}` finds no "
-        "match, so this WHERE test is never True on those rows and drops them, as "
-        f"`inner join {binding.split('.')[0]}` would; to keep them, move the test "
-        "into the JOIN's `on`, or write "
-        f"`inner join {binding.split('.')[0]}` if only matched rows are wanted"
-    )
 
 
 def _not_in(*names: str) -> str:
@@ -108,7 +99,7 @@ def test_a_where_test_on_the_null_extended_side_warns_in_every_check_mode(
     )
 
     assert _check(body, mode) == [
-        ("PIE-S2383", "warning", 'o.status == "paid"', _left_join("o.status"))
+        ("PIE-S2383", "warning", 'o.status == "paid"', left_join_warning("o.status"))
     ]
 
 
@@ -126,8 +117,8 @@ def test_each_left_join_target_is_reported_once_at_its_first_rejecting_test() ->
     )
 
     assert _check(body) == [
-        ("PIE-S2383", "warning", "r.name == o.status", _left_join("r.name")),
-        ("PIE-S2383", "warning", "r.name == o.status", _left_join("o.status")),
+        ("PIE-S2383", "warning", "r.name == o.status", left_join_warning("r.name")),
+        ("PIE-S2383", "warning", "r.name == o.status", left_join_warning("o.status")),
     ]
 
 
@@ -163,9 +154,9 @@ def test_project_left_join_warnings_match_the_file_in_source_order(
     assert single.codes == ["PIE-S2383"] * 3
     expected = [dict(d, related_locations=[]) for d in single.json["diagnostics"]]
     assert [d["message"] for d in expected] == [
-        _left_join("o.amount"),
-        _left_join("orders.id"),
-        _left_join("r.id"),
+        left_join_warning("o.amount"),
+        left_join_warning("orders.id"),
+        left_join_warning("r.id"),
     ]
     for command in ("check", "explain"):
         result = run(command, "--project", root, "--format", "json")
@@ -359,7 +350,7 @@ def test_a_not_in_where_test_on_the_null_extended_side_gets_both_warnings() -> N
     )
 
     assert _check(body) == [
-        ("PIE-S2383", "warning", 'o.note not in ("x",)', _left_join("o.note")),
+        ("PIE-S2383", "warning", 'o.note not in ("x",)', left_join_warning("o.note")),
         ("PIE-S2384", "warning", 'o.note not in ("x",)', _not_in("o.note")),
     ]
 
