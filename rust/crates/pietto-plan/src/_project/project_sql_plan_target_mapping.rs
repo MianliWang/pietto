@@ -745,7 +745,7 @@ fn _expression<'a>(
 }
 
 /// `source.fact.function` or `source.function_name`.
-fn _aggregate_function(source: &agg::Aggregate) -> &str {
+pub(super) fn _aggregate_function(source: &agg::Aggregate) -> &str {
     use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
     match source {
         agg::Aggregate::ProjectAggregateExpressionAnalysis(s) => match &s.fact {

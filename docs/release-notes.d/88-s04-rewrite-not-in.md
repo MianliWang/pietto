@@ -6,8 +6,12 @@ NOT EXISTS reads of the same relation, `(NOT EXISTS (SELECT 1 FROM <block>
 AS e<n> WHERE e<n>.<column> = x) AND NOT EXISTS (SELECT 1 FROM <block> AS
 e<n> WHERE e<n>.<column> IS NULL) AND (x IS NOT NULL OR NOT EXISTS (SELECT 1
 FROM <block> AS e<n>)))`, in place of `(x NOT IN (SELECT ...))`. WHERE keeps
-the same rows ([rewrite rules](../language.md#rewrite-rules), R1's law). R1
-proves a test that is the WHERE's condition or one of its `and` conjuncts,
+the same rows ([rewrite rules](../language.md#rewrite-rules), R1's law). Both
+rules first check evaluation safety across the entire statement.
+A remainder in an upstream projection, a row let or another WHERE test
+can otherwise introduce a division by zero. When the check cannot prove
+safety, the statement keeps its original SQL. R1 then proves a test that
+is the WHERE's condition or one of its `and` conjuncts,
 whose `x` is a field read or a literal written inline (no placeholder), and
 whose `r` is a source or a chain of single-input projections with only row
 lets and filters. All their expressions must be field reads or inline literals

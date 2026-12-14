@@ -165,6 +165,25 @@ table wrapped:
         assert emit(root, "v1", policy) == off
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        # t = [(1, 0)], u empty: NOT IN need not evaluate y.
+        "table derived:\n    from t\n    select id, y = id % v\n"
+        "query q:\n    from derived\n    where y not in r\n    select id\n",
+        "query q:\n    from t\n    let y = id % v\n    where y not in r\n    select id\n",
+        # t = u = [(1, 0)]: the original membership test can reject the row first.
+        query("v not in r and id % v == 0"),
+    ],
+    ids=["derived", "let", "sibling"],
+)
+def test_r1_keeps_fallible_outer_expressions(tmp_path: Path, body: str) -> None:
+    root = write(tmp_path / "p", body)
+    off = emit(root, "off")
+    assert AUTHORED in sql(off)
+    assert emit(root, "v1") == off
+
+
 def test_bind_safe_rewrites_field_reads_and_keeps_placeholders(tmp_path: Path) -> None:
     protocol = statement("parameter_protocol", "postgres_extended")
     root = write(tmp_path / "p", query("v not in r and 5 not in r"), contract(protocol))
@@ -405,6 +424,11 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
         # The selection drops the GROUP BY key; the DISTINCT's own key never serves.
         distinct_query("grouped", "n"),
         distinct_query("u", "id", "v"),
+        # u = [(1, -1), (2, 0)]: dropping DISTINCT can skip the error on the second row.
+        distinct_query("grouped", "v", "y = 1 % v") + "    order by v\n    limit 1\n",
+        "table projected:\n    from grouped\n    select v, y = 1 % v\n"
+        + distinct_query("projected", "v", "y")
+        + "    order by v\n    limit 1\n",
     ],
     ids=[
         "left-nullable",
@@ -416,6 +440,8 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
         "declared",
         "dropped",
         "own",
+        "fallible-limit",
+        "fallible-limit-through-projection",
     ],
 )
 def test_every_unproven_distinct_keeps_the_default_bytes(

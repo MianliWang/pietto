@@ -41,7 +41,7 @@ table r:
         v
 query result:
     from rows
-    where id > 0 and v not in r and v + 1 not in r and 5 not in r
+    where id > 0 and v not in r and +v not in r and 5 not in r
     select distinct:
         id
 ";
@@ -256,10 +256,15 @@ fn r1_certifies_only_proven_sites() {
 }
 
 #[test]
-fn r1_rechecks_negation_and_the_entire_producer() {
-    for condition in ["v in r", "v not in limited", "v not in through_dangerous"] {
+fn r1_rechecks_negation_and_both_inputs() {
+    for (input, condition) in [
+        ("rows", "v in r"),
+        ("rows", "v not in limited"),
+        ("rows", "v not in through_dangerous"),
+        ("computed", "v not in r"),
+    ] {
         let source = format!(
-            "{R1_HEAD}query result:\n    from rows\n    where {condition}\n    select:\n        id\n"
+            "{R1_HEAD}query result:\n    from {input}\n    where {condition}\n    select:\n        v\n"
         );
         let roots = forge::roots("r1_recheck", &source);
         let plan = roots.plan(forge::PRESERVE);

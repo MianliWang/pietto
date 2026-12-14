@@ -287,6 +287,31 @@ fn r3_cites_a_strict_every_state_key_of_the_distinct_input() {
 }
 
 #[test]
+fn a_valid_key_cannot_authorize_skipping_a_fallible_projection() {
+    let roots = roots(
+        "fallible_limit",
+        "from by_v\nselect distinct:\n    v\n    y = 1 % v\norder by v\nlimit 1",
+    );
+    let plan = roots.plan(forge::PRESERVE);
+    let site = last(&plan);
+    let input = distinct_input(&plan, site).unwrap();
+    let (position, key) = input
+        .keys
+        .iter()
+        .enumerate()
+        .find(|(_, key)| distinct_key(input, site, key))
+        .expect("the GROUP BY key is still unique");
+    let forged = r3(
+        vec![site.r#ref.clone()],
+        vec![Evidence::Key(site.r#ref.clone(), position, key.clone())],
+    );
+    assert_eq!(
+        check_project_sql_rewrite(&roots.ast, &plan, &rewrite(vec![forged])),
+        Err(No::Premise)
+    );
+}
+
+#[test]
 fn the_check_refuses_every_mutated_r3_certificate() {
     let ast_of = |roots: &forge::Roots| roots.ast.clone();
     // F2's case holds two DISTINCTs: `ids` over a declared key, then the query's over its lift.

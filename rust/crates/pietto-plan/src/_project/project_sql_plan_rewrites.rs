@@ -164,6 +164,54 @@ const V1: &[ProjectSQLRewriteRegistration] = &[
     },
 ];
 
+/// Both rules can change evaluation order, even outside the rewritten expression:
+/// a field can name an inlined computation, a sibling filter may run earlier, and
+/// DISTINCT can force a projection before LIMIT. Check the whole statement once
+/// per pass. Ordinary operands have their own entries. ORDER BY has a separate set.
+fn evaluation_safe(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
+    use super::project_sql_plan_target_mapping::_aggregate_function;
+    use ProjectSQLExpression as E;
+    use pietto_ast::ast_nodes::Expr;
+
+    plan.windows.is_empty()
+        && plan.collects.is_empty()
+        && plan.unnests.is_empty()
+        && plan.set_bodies.is_empty()
+        && plan.values_bodies.is_empty()
+        && plan
+            .aggregates
+            .iter()
+            .all(|a| _aggregate_function(&a.source) == "count")
+        && plan
+            .order_expressions
+            .iter()
+            .all(|o| matches!(o.expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_)))
+        && plan.expressions.iter().all(|e| match e {
+            E::ProjectSQLReference(_)
+            | E::ProjectSQLJoinedReference(_)
+            | E::ProjectSQLMatchReference(_)
+            | E::ProjectSQLResultReference(_)
+            | E::ProjectSQLLiteral(_)
+            | E::ProjectSQLBoundLiteral(_)
+            | E::ProjectSQLParameterRead(_)
+            | E::ProjectSQLIsNull(_)
+            | E::ProjectSQLRelationMembership(_) => true,
+            E::ProjectSQLBinary(b) => {
+                matches!(ast.get(b.expression).operator.as_str(), "and" | "or")
+            }
+            E::ProjectSQLComparison(c) => matches!(
+                ast.get(c.expression).operator.as_str(),
+                "==" | "!=" | "<" | "<=" | ">" | ">="
+            ),
+            E::ProjectSQLUnary(u) => {
+                let unary = ast.get(u.expression);
+                matches!(unary.operator.as_str(), "not" | "+")
+                    || (unary.operator == "-" && matches!(unary.operand, Expr::LiteralExpr(_)))
+            }
+            _ => false,
+        })
+}
+
 /// The rewriter: each registered rule's certificates in turn, each in plan order. A site is
 /// rewritten at most once: a later certificate for a site already taken is dropped.
 pub fn rewrite_project_sql_plan(
@@ -173,6 +221,12 @@ pub fn rewrite_project_sql_plan(
 ) -> Arc<ProjectSQLRewrite> {
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::hit("project_sql_plan_rewrites.rewrite_project_sql_plan");
+    if !evaluation_safe(ast, plan) {
+        return Arc::new(ProjectSQLRewrite {
+            rule_set,
+            records: Vec::new(),
+        });
+    }
     let mut sites = HashSet::new();
     let mut records = Vec::new();
     for registration in rule_set.registered() {
@@ -233,6 +287,9 @@ pub fn check_project_sql_rewrite(
                 }
             }
         }
+    }
+    if !rewrite.records.is_empty() && !evaluation_safe(ast, plan) {
+        return Err(No::Premise);
     }
     // Each rule's own premises, once every certificate's shared shape holds.
     for record in &rewrite.records {

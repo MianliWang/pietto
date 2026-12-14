@@ -7167,6 +7167,19 @@ caller asks for a rewrite rule set: `--rewrite-rules v1` in either
   that an independent check re-reads, and the emission verifiers check the
   rewritten SQL; a refusal of either is an internal error and nothing is
   emitted.
+- **Evaluation order.** Both rules first check the whole statement. A
+  field can stand for a computation in a row `let` or an upstream query.
+  Changing one filter can also change when another runs. To preserve
+  errors, `v1` keeps the original statement whenever it cannot establish
+  that the expressions are safe to evaluate in either order. This can
+  skip an otherwise valid rewrite even in a different query block.
+  The check admits field and result reads, literals and parameters,
+  ordinary comparisons, Boolean operators, NULL tests, relation membership,
+  unary plus and negative literals. It admits only direct ORDER BY names
+  and only `count` among aggregates, within the existing signed 64-bit
+  count domain. Arithmetic on fields, casts, scalar calls, computed order
+  expressions, windows, set operations, VALUES, collect and unnest keep
+  the original statement. The rules below further restrict their own sites.
 - **Stability.** The option, its keyword and values, its text line and the
   PIE-B1003 detail are kept alpha
   ([alpha surfaces](spec/compatibility-policy-v1.md#alpha-surfaces)): a
@@ -7185,6 +7198,11 @@ Phase64 route lock's semantic laws:
 | Evidence | Proven by cases. For a row whose `x` is `v`, the LHS is TRUE exactly when `r` is empty, or `v` is not NULL and no `c` of `r` equals `v` and none is NULL; that is exactly when all three conjuncts of the RHS are TRUE. Where the LHS is FALSE or NULL the RHS is FALSE, and the WHERE drops the row either way, so the kept rows and their multiplicities are equal. The NULL guard may read `r` before any outer row reaches the test. Premise (3) ensures that the expressions it evaluates early cannot raise and that all three reads see the same rows. The comparison uses the same `=` and NULL tests cannot raise. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
 | Counterexamples | Without the NULL guards, `NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c = x)` keeps a row when `r` holds a NULL, or when `x` is NULL and `r` has rows. Without premise (3), `r` ending in `order by k limit 1` over the rows `(k=1, c=5)` and `(k=1, c=NULL)`, with `x = 5`, is FALSE or NULL in every execution of the LHS, while its three reads may see the NULL row, then the 5 row, and keep the row. With an empty outer input and `where id % v == 0` in `r`, the NULL guard could divide by zero where the original test never reads `r` |
 
+For example, with `let y = id % v` and `where y not in r`, an empty `r`
+can let the original query skip the remainder. Evaluating the NULL guard
+on `y` can divide by zero. The same risk applies to a sibling test such as
+`where v not in r and id % v == 0`. Both statements keep their original SQL.
+
 A `not in` in a SELECT item or under `or` or `not`, one whose `x` is a
 computed value or a placeholder, and one whose `r` fails premise (3) keep the
 default compile's form, as does every other test.
@@ -7198,7 +7216,7 @@ same form:
 | RHS | `SELECT f1, ..., fn FROM i`, the same block without `DISTINCT`; its ORDER BY and LIMIT stay |
 | Observation domain | the result rows with their multiplicities and values, NULLs included, and the errors the statement may raise |
 | Premises | the DISTINCT's input carries a key over fields that the DISTINCT compares, unique in every database state with NULLs equal, as DISTINCT compares them: the keys of a GROUP BY, the row of a `select distinct` below, the empty key of an input of at most one row (`limit 0` or `limit 1`), and their images through the operators that keep them, such as a projection that selects the key's fields or an inner JOIN that pairs two such keys. A key that rests on an authored `unique(...)`, which the data may violate, never serves, nor does a key whose origin the compiler cannot trace, a key that the selection drops, or the key that the removed DISTINCT itself gives |
-| Evidence | Proven from the operators. GROUP BY and DISTINCT both compare NULLs as equal, so their keys, and the empty key of at most one row, hold with NULLs equal in every database state; with such a key among the compared fields no two input rows are equal on those fields, so the DISTINCT removes no row and every multiplicity stays. R3 moves no expression, so it adds no error. Each rewrite carries a certificate that cites the key, which an independent check re-reads; the emission verifier admits the plain SELECT only where a checked certificate names its site. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
+| Evidence | Proven from the operators. GROUP BY and DISTINCT both compare NULLs as equal, so their keys, and the empty key of at most one row, hold with NULLs equal in every database state; with such a key among the compared fields no two input rows are equal on those fields, so the DISTINCT removes no row and every multiplicity stays. The statement-wide evaluation check also applies. Removing DISTINCT can otherwise let LIMIT skip an expression that the original comparison must evaluate. Each rewrite carries a certificate that cites the key, which an independent check re-reads; the emission verifier admits the plain SELECT only where a checked certificate names its site. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
 | Counterexamples | A declared key: `orders` declares `unique(id)` but holds `(1, 'a')` and `(1, 'b')`, and `by_both` groups it by `id, name` with `n = count()`; `select distinct: id` over `by_both` returns `id = 1` once, where a plain SELECT returns it twice. A key the selection drops: `select distinct: n` over a relation grouped by `name` merges equal counts that a plain SELECT repeats |
 
 A DISTINCT that no such key reaches keeps the default compile's form. The JSON
