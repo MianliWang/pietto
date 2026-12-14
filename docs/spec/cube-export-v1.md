@@ -30,11 +30,15 @@ in the root package. With no selectors, export includes root sources and
 the root's tables and queries, including sources no statement reads. A
 selected source needs a contract mapping with `relation_rows`. The mapping
 must include every declared field exactly once, in declaration order, even
-for `--kind source`. An empty, partial or reordered field list for a declared
-shape gives `cube_input` (exit 2) and no YAML. Physical identifiers, field
-representations and their nullability must satisfy the same PostgreSQL
-requirements as a query reading the source. Selection does not add
-dependency-package cubes. No match is a selector error.
+for `--kind source`. A missing mapping or an empty, partial or reordered
+field list gives `cube_input` (exit 2) and no YAML. A shape with only
+constraints has no columns to export. Selection does not add cubes from
+dependencies. No match is a selector error.
+
+Physical identifiers, field representations and nullability must satisfy
+the same PostgreSQL requirements as a query reading the source. Source
+export describes a table without reading it. Only statement emission
+requires the `read_only_object` and `row_domain_matches` premises.
 
 Success writes one complete YAML document to standard output and exits
 with 0. The command has no JSON mode or output directory. A failure leaves
