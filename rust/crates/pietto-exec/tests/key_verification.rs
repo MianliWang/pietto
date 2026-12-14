@@ -296,6 +296,40 @@ fn a_joined_aggregation_checks_each_sources_declared_keys_through_their_frontier
         &twice.replace("let o2 = orders", "let o2 = other"),
     );
     assert_eq!(project_keys(&shared), ["orders(id)", "orders(code)"]);
+    // A shorter key on another declaration does not cover the first declaration's key.
+    // Equal physical column sets share one scan in the first key's order (Failure.key_fields).
+    let fields = &[
+        ("id", "Int", false),
+        ("cid", "Int", false),
+        ("region", "Int", false),
+    ];
+    let distinct = project_in(
+        "postgres",
+        "shared_relation_keys",
+        "shape First:
+    id: Int
+    cid: Int
+    region: Int
+    wide = unique(region, id)
+    pair = unique(region, cid)
+shape Other:
+    id: Int
+    cid: Int
+    region: Int
+    narrow = unique(id)
+    reversed_pair = unique(cid, region)
+",
+        &[
+            ("orders", "First", "orders", fields),
+            ("other", "Other", "orders", fields),
+        ],
+        "p87",
+        &twice.replace("let o2 = orders", "let o2 = other"),
+    );
+    assert_eq!(
+        project_keys(&distinct),
+        ["orders(region, id)", "orders(region, cid)", "orders(id)"]
+    );
     // A keyless source adds no scan.
     let notes = "    from notes\n    let c = customers\n    inner join c on notes.cid == c.cid\n    group by:\n        c.name\n    select:\n        nm = c.name\n        n = count()\n";
     assert_eq!(

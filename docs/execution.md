@@ -1477,12 +1477,15 @@ against the data each time the following condition holds.
   They may appear in different query blocks. With `verify_keys=False`, the default, no attempt
   sends a check, and statements, results, `Outcome`, errors and `repr()` are
   as without the field.
-- **Which keys.** Every declared `unique(...)` key of each source relation
-  that the statement reads, also one that the statement does not use, as the
-  verified compiled query records it; never a key read from the database's
-  catalog. A key whose fields include all of another key's fields is covered
-  by that key's check, and a relation read twice is checked once. No key is
-  skipped.
+- **Which keys.** Each source the statement reads contributes all its
+  declared `unique(...)` keys, including keys the statement does not use.
+  Pietto reads them from the verified compiled query and never consults
+  the database catalog for keys. Repeated reads of one source share its
+  checks. Within each source declaration, checking a key also covers any
+  key that contains all of its fields. Across declarations of the same
+  physical relation, only identical sets of physical columns share a scan.
+  The first remaining key for that column set determines the column order
+  in the scan and in `failure.key_fields`.
 - **How.** One statement per key, in the compiled query's source order and
   then its key order, on the attempt's own connection in its READ ONLY
   transaction, as the last step of opening: `SELECT 1 FROM
