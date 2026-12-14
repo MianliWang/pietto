@@ -1,6 +1,9 @@
 //! `_Server` against `tools/lspcli/dump_lsp.py`'s oracle sessions: the scripted inbox of
 //! `tests/test_cli_lsp.py`, then stdout bytes, stderr text and the exit code. The committed
-//! fixture is the dump at step 200; `PIETTO_LSP_SESSIONS=<file>` runs another dump instead.
+//! fixture uses step 200. The native server replay of the original batches for
+//! `e3f103ee935d2415.pietto` now diagnoses the two missing `rows` inputs on
+//! open and change, after admission of closed local relations.
+//! `PIETTO_LSP_SESSIONS=<file>` runs another dump instead.
 //! One session over a schema-4 root, which the oracle refused, states its own expectations.
 
 use std::collections::VecDeque;

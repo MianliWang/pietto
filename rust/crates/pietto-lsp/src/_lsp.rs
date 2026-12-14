@@ -12,7 +12,9 @@ use std::sync::{Arc, mpsc};
 
 use indexmap::IndexMap;
 use pietto_package::py::StrOrPath as PackageStrOrPath;
-use pietto_project::_editor_facts::{EditorDeclaration, EditorFacts, EditorLink, EditorUse, single_file_editor_facts};
+use pietto_project::_editor_facts::{
+    EditorDeclaration, EditorFacts, EditorLink, EditorUse, lower_file_relations, single_file_editor_facts,
+};
 use pietto_project::_project::check::{
     ProjectDiagnosticsReport, ProjectEditorDiagnostics, check_project_editor_diagnostics, selected_project_paths,
 };
@@ -2229,9 +2231,17 @@ pub fn _check_text_with_editor_facts(text: &str, path: Option<&PyStr>) -> (Vec<A
     let mut nodes = parsed.nodes;
     #[cfg(test)]
     seam::step("analyze", true, "");
-    let semantic = with_caller_frames(ANALYZE_FRAMES, || analyze(&mut nodes, script, None));
     let mut diagnostics = parsed.diagnostics;
+    let file = match lower_file_relations(&mut nodes, script) {
+        Ok(file) => file,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            return (diagnostics, Arc::default());
+        }
+    };
+    let semantic = with_caller_frames(ANALYZE_FRAMES, || analyze(&mut nodes, file.script, None));
     diagnostics.extend(semantic.diagnostics.iter().cloned());
+    file.semantic_diagnostics(&mut diagnostics);
     if has_error(&diagnostics) {
         return (diagnostics, Arc::default());
     }

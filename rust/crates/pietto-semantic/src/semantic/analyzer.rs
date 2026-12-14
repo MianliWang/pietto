@@ -199,7 +199,7 @@ pub fn empty_model(mode: CheckMode) -> SemanticModel {
     }
 }
 
-fn refused(mode: CheckMode, diagnostics: Diags, script: Id<Script>) -> Arc<SemanticResult> {
+pub fn refused(mode: CheckMode, diagnostics: Diags, script: Id<Script>) -> Arc<SemanticResult> {
     Arc::new(SemanticResult {
         model: Arc::new(empty_model(mode)),
         diagnostics,

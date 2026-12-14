@@ -21,8 +21,11 @@ use pietto_cli_text::_output_file::{is_owned_by_another_user, is_read_only, open
 use pietto_cli_text::_terminal_text::_escapes;
 use pietto_cli_text::cli_json::{self, CliError, OutputStatus};
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, path_str};
+use pietto_ir::ir::model::{FileRelationsIR, StaticValue};
 use pietto_lsp::_lsp::realpath;
 use pietto_metadata::_metadata::serializer::SemanticMetadataFailureStage;
+use pietto_project_core::_project::file_relations::{FileRelations, lower_file_relations};
+use pietto_project_core::_project::project_values::ProjectValuesLiteral;
 pub use pietto_semantic::semantic::model::CheckMode;
 use pietto_sql::sql::model::{SqlArtifact, SqlResult};
 use pyvalue::codec::{Errors, encode_utf8};
@@ -1150,6 +1153,7 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
 fn _emitted(
     dialect: &str,
     script_ir: &pietto_ir::ir::model::ScriptIR,
+    blocks: Option<&FileRelations>,
     ast: &Ast,
     script: Id<Script>,
     source: Option<&str>,
@@ -1168,7 +1172,15 @@ fn _emitted(
                 .map(|item| ast.get(*item).name.clone());
             pietto_sql::sql::sqlite::emit_sqlite_sql(script_ir, constant.as_deref())
         }
-        "postgres" => pietto_sql::sql::postgres::emit_postgres_sql(script_ir),
+        "postgres" => {
+            let Some(blocks) = blocks else {
+                return pietto_sql::sql::postgres::emit_postgres_sql(script_ir);
+            };
+            let mut result =
+                pietto_sql::sql::postgres::emit_postgres_file(script_ir, &file_ir(blocks));
+            blocks.public_diagnostics(&mut result.diagnostics);
+            result
+        }
         "mysql" => {
             let result = pietto_sql::sql::mysql::emit_mysql_sql(script_ir, false)
                 .unwrap_or_else(|e| uncaught(e));
@@ -1192,25 +1204,87 @@ fn _check_mode(namespace: &Namespace) -> Option<CheckMode> {
         .find(|mode| value == mode.value())
 }
 
+/// Carry only the checked literal values across the project / single-file
+/// crate boundary. The ordinary IR owns the header and relation identities.
+fn file_ir(blocks: &FileRelations) -> FileRelationsIR {
+    let literal = |cell: &ProjectValuesLiteral| match cell {
+        ProjectValuesLiteral::None => StaticValue::None,
+        ProjectValuesLiteral::Bool(v) => StaticValue::Bool(*v),
+        ProjectValuesLiteral::Int(_) => {
+            StaticValue::Int(i128::from(cell.as_i64().expect("checked VALUES integer")))
+        }
+        ProjectValuesLiteral::Float(v) => StaticValue::Float(*v),
+        ProjectValuesLiteral::Str(v) => StaticValue::Str(v.clone()),
+    };
+    FileRelationsIR {
+        locals: blocks.locals.keys().cloned().collect(),
+        values: blocks
+            .values
+            .iter()
+            .map(|(name, body)| {
+                let rows = body
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(literal).collect())
+                    .collect();
+                (name.clone(), rows)
+            })
+            .collect(),
+    }
+}
+
 /// One analysed file: the AST arena and its script after `--set`.
 struct Analysed {
+    blocks: Option<FileRelations>,
     nodes: Ast,
     script: Id<Script>,
     semantic: Arc<pietto_semantic::semantic::model::SemanticResult>,
 }
 
-fn analyse(mut nodes: Ast, script: Id<Script>, check_mode: Option<CheckMode>) -> Analysed {
+fn analyse(
+    mut nodes: Ast,
+    script: Id<Script>,
+    check_mode: Option<CheckMode>,
+    file_blocks: bool,
+) -> Analysed {
     reached("semantic");
     #[cfg(test)]
     if let Some(semantic) = seam::SEMANTIC.take() {
         return Analysed {
+            blocks: None,
             nodes,
             script,
             semantic,
         };
     }
-    let semantic = pietto_semantic::semantic::analyzer::analyze(&mut nodes, script, check_mode);
+    let blocks = if file_blocks {
+        match lower_file_relations(&mut nodes, script) {
+            Ok(file) if file.script != script => Some(file),
+            Ok(_) => None,
+            Err(diagnostics) => {
+                let semantic = pietto_semantic::semantic::analyzer::refused(
+                    check_mode.unwrap_or(CheckMode::Checked),
+                    diagnostics,
+                    script,
+                );
+                return Analysed {
+                    nodes,
+                    script,
+                    semantic,
+                    blocks: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let script = blocks.as_ref().map_or(script, |file| file.script);
+    let mut semantic = pietto_semantic::semantic::analyzer::analyze(&mut nodes, script, check_mode);
+    if let Some(file) = &blocks {
+        file.semantic_diagnostics(&mut Arc::make_mut(&mut semantic).diagnostics);
+    }
     Analysed {
+        blocks,
         nodes,
         script,
         semantic,
@@ -1224,12 +1298,18 @@ impl Analysed {
         if let Some(stand_in) = seam::IR.take() {
             return stand_in;
         }
-        pietto_ir::ir::builder::build_ir(
+        let mut result = pietto_ir::ir::builder::build_ir(
             &self.nodes,
             self.semantic.script.unwrap_or(self.script),
             &self.semantic.model,
         )
-        .unwrap_or_else(|e| uncaught(e))
+        .unwrap_or_else(|e| uncaught(e));
+        if let Some(blocks) = &self.blocks
+            && !result.diagnostics.is_empty()
+        {
+            blocks.public_diagnostics(&mut Arc::make_mut(&mut result).diagnostics);
+        }
+        result
     }
 }
 
@@ -1405,7 +1485,7 @@ pub fn _run_check(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode);
+    let analysed = analyse(nodes, script, check_mode, true);
     _render_diagnostics(&analysed.semantic.diagnostics, path);
     if _has_errors(&analysed.semantic.diagnostics) {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
@@ -1442,7 +1522,7 @@ fn _run_check_json(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode);
+    let analysed = analyse(nodes, script, check_mode, true);
     diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
     _print_check_json(Some(path), &diagnostics, &[])?;
     if _has_errors(&analysed.semantic.diagnostics) {
@@ -1514,7 +1594,7 @@ pub fn _run_explain(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode);
+    let analysed = analyse(nodes, script, check_mode, false);
     diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
     if _has_errors(&analysed.semantic.diagnostics) {
         return _render_explain_failure(path, json, Semantic, &diagnostics, None);
@@ -2194,7 +2274,7 @@ pub fn _run_emit_sql_json(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode);
+    let analysed = analyse(nodes, script, check_mode, dialect == "postgres");
     diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
     if _has_errors(&analysed.semantic.diagnostics) {
         print(&diagnostics, &[], &[], output.as_ref())?;
@@ -2214,6 +2294,7 @@ pub fn _run_emit_sql_json(
     let sql_result = _emitted(
         dialect,
         ir,
+        analysed.blocks.as_ref(),
         &analysed.nodes,
         script,
         parse_result.source.as_deref(),
@@ -2356,7 +2437,7 @@ pub fn _run_emit_sql(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode);
+    let analysed = analyse(nodes, script, check_mode, dialect == "postgres");
     _render_diagnostics(&analysed.semantic.diagnostics, path);
     if _has_errors(&analysed.semantic.diagnostics) {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
@@ -2373,6 +2454,7 @@ pub fn _run_emit_sql(
     let sql_result = _emitted(
         dialect,
         ir,
+        analysed.blocks.as_ref(),
         &analysed.nodes,
         script,
         parse_result.source.as_deref(),

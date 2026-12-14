@@ -538,6 +538,51 @@ def test_versions_increase_and_the_last_publish_is_the_last_version(
         ]
 
 
+def test_single_file_relation_symbols_and_from_targets(tmp_path: Path) -> None:
+    text = """table seed:
+    values(id: Int)
+query result:
+    let kept:
+        from seed
+        select id
+    from kept
+    select id
+"""
+    uri = (tmp_path / "main.pietto").as_uri()
+    document = {"uri": uri}
+
+    def at(method: str, line: int, character: int) -> Message:
+        return notify(
+            f"textDocument/{method}",
+            textDocument=document,
+            position={"line": line, "character": character},
+        )
+
+    client = ProcessClient()
+    client.send(init(), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    client.send(
+        notify("textDocument/documentSymbol", textDocument=document) | {"id": 1},
+        notify("workspace/symbol", query="") | {"id": 2},
+        at("definition", 4, 13) | {"id": 3},  # from seed
+        at("definition", 6, 9) | {"id": 4},  # from kept
+        at("hover", 6, 9) | {"id": 5},
+        at("definition", 1, 4) | {"id": 6},  # values
+        at("hover", 1, 4) | {"id": 7},
+    )
+    assert client.finish() == 0
+    assert publishes(client.received, uri)[-1]["diagnostics"] == []
+    for request_id in (1, 2):
+        symbols = response(client.received, request_id)["result"]
+        assert sorted(item["name"] for item in symbols) == ["result", "seed"]
+    target = response(client.received, 3)["result"]
+    assert target["uri"] == uri
+    assert target["range"]["start"] == {"line": 0, "character": 0}
+    for request_id in (4, 5, 6, 7):
+        assert response(client.received, request_id)["result"] is None
+
+
 def test_project_independent_order_error_tracks_the_edited_key(tmp_path: Path) -> None:
     text = """shape R:
     id: Int

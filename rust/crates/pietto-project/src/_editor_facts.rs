@@ -10,6 +10,7 @@ use pietto_ast::ast_nodes::{
     Ast, Definition, Id, ImportStatement, Node, NodeId, NodeKind, Script, Span,
 };
 use pietto_diag::errors::SourceLocation;
+pub use pietto_project_core::_project::file_relations::lower_file_relations;
 use pietto_semantic::py::SourceDefOrTableDefOrQueryDef;
 use pietto_semantic::semantic::model::SemanticModel;
 
@@ -70,6 +71,15 @@ pub fn single_file_editor_facts(
     let mut uses = Vec::new();
     for (from_clause, target) in &model.from_resolutions {
         let target = relation_node(target);
+        // Local names are scoped to a block. Their lowered bindings and
+        // the type carriers of VALUES have no public top-level definition.
+        if ast
+            .node(target)
+            .text_field("name")
+            .is_some_and(|name| name.starts_with('$'))
+        {
+            continue;
+        }
         uses.push(Arc::new(EditorUse {
             location: _location(ast, from_clause.raw(), path),
             detail: _display(ast, target),

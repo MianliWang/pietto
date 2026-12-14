@@ -1,10 +1,190 @@
 """Real named chains, exact terminal scopes and independent public-byte checks."""
 
 import json
+import re
 
 import pytest
 
+import _pietto_cli_public as cli
 import _pietto_sql_emission as probe
+from _pietto_semantic_expressions import emitted_sql
+
+
+def test_file_values_preserve_types_duplicates_and_empty_schema():
+    statements = emitted_sql("""query seed:
+    values(id: Int, label: Text | None, cost: Float, paid: Bool):
+        1, "O'Brien", -0.5, True
+        -9223372036854775808, None, -0.0, False
+        1, "O'Brien", -0.5, True
+
+table empty_seed:
+    values(id: Int, label: Text | None)
+""")
+    assert list(statements) == ["seed", "empty_seed"]
+    rows = statements["seed"]
+    assert rows.count("CAST('O''Brien' AS TEXT)") == 2
+    assert "CAST(-9223372036854775808 AS BIGINT)" in rows
+    assert "CAST(NULL AS TEXT)" in rows
+    assert "CAST('-0.0' AS DOUBLE PRECISION)" in rows
+    assert "CAST(FALSE AS BOOLEAN)" in rows
+    empty = statements["empty_seed"]
+    assert 'CAST(NULL AS BIGINT) AS "id"' in empty
+    assert 'CAST(NULL AS TEXT) AS "label"' in empty
+    assert "WHERE FALSE" in empty
+
+
+def test_file_local_relations_share_a_forward_read_without_exporting_it(tmp_path):
+    source = """query result:
+    let kept:
+        from seed
+        where amount > 0
+        select id
+    let seed:
+        values(id: Int, amount: Int):
+            1, 10
+            1, 20
+            2, 0
+    from kept
+    let other = kept
+    inner join other on kept.id == other.id
+    select id = kept.id
+"""
+    run = cli.emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert run.code == 0, run.json["diagnostics"]
+    (artifact,) = run.json["artifacts"]
+    assert artifact["name"] == "result"
+    sql = artifact["sql"]
+    assert sql.count("VALUES") == sql.count("WHERE") == 1
+    assert sql.index("VALUES") < sql.index("WHERE") < sql.index("INNER JOIN")
+
+
+def test_file_local_names_belong_to_their_declaring_relation():
+    def block(name, value):
+        return f"""table {name}:
+    let seed:
+        values(id: Int):
+            {value}
+    from seed
+    select id
+"""
+
+    statements = emitted_sql(
+        block("first_rows", 11)
+        + block("next_rows", 22)
+        + """query combined:
+    from first_rows
+    let more = next_rows
+    cross join more
+    select:
+        a = first_rows.id
+        b = more.id
+"""
+    )
+    for name, read in (
+        ("first_rows", [11]),
+        ("next_rows", [22]),
+        ("combined", [11, 22]),
+    ):
+        sql = statements[name]
+        for value in (11, 22):
+            assert sql.count(f"CAST({value} AS BIGINT)") == int(value in read)
+
+
+def test_file_local_cte_cannot_hide_a_physical_table():
+    source = """shape R:
+    id: Int
+source rows: R = postgres.table("items")
+query result:
+    let picked:
+        from rows
+        select id
+    from picked
+    let other = rows
+    cross join other
+    select a = picked.id, b = other.id
+"""
+    # Use the name this emitter chose, without fixing its private spelling.
+    first = re.match(r'WITH "([^"]+)" AS', emitted_sql(source)["result"])
+    assert first is not None
+    physical = f'"{first.group(1)}"'
+    sql = emitted_sql(source.replace('"items"', physical))["result"]
+    assert not sql.startswith(f"WITH {physical} AS")
+    assert f"FROM {physical}" in sql and f"CROSS JOIN {physical}" in sql
+
+
+def test_invalid_file_values_leave_no_partial_sql(tmp_path):
+    source = """query seed:
+    values(id: Int):
+        1
+query invalid:
+    values(id: Int):
+        None
+"""
+    run = cli.emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert (run.code, run.codes, run.json["artifacts"]) == (1, ["PIE-S2364"], [])
+    assert run.json["diagnostics"][0]["location"]["line"] == 6
+
+
+def test_file_closed_relation_filters_physical_rows():
+    statements = emitted_sql("""shape Order:
+    id: Int
+    amount: Int
+source orders: Order = postgres.table("orders")
+query report:
+    let paid:
+        from orders
+        where amount > 0
+        select id
+    from paid
+    select id
+    order by id
+""")
+    assert list(statements) == ["report"]
+    sql = statements["report"]
+    assert 'FROM "orders"' in sql
+    assert sql.index('WHERE "amount" > 0') < sql.index("ORDER BY")
+
+
+def test_file_aggregates_local_relations():
+    statements = emitted_sql("""query totals:
+    let local:
+        values(id: Int):
+            2
+            4
+            2
+    from local
+    group by id
+    select id, n = count()
+
+query empty_total:
+    let local:
+        values(id: Int)
+    from local
+    select total = sum(local.id)
+""")
+    sql = statements["totals"]
+    assert sql.count("CAST(2 AS BIGINT)") == 2
+    assert sql.index("VALUES") < sql.index('COUNT(*) AS "n"') < sql.index("GROUP BY")
+    empty = statements["empty_total"]
+    assert (
+        empty.index("WHERE FALSE") < empty.index("SUM(") < empty.index('"local"."id"')
+    )
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "sqlite"])
+def test_other_file_emitters_keep_relation_block_refusals(tmp_path, dialect):
+    source = """query q:
+    let seed:
+        values(id: Int)
+    from seed
+    select id
+"""
+    run = cli.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert (run.code, run.codes, run.json["artifacts"]) == (
+        1,
+        ["PIE-S2345", "PIE-S2347"],
+        [],
+    )
 
 
 @pytest.fixture(scope="module")

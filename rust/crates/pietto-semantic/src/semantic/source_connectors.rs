@@ -11,6 +11,10 @@ use pietto_diag::errors::{Diagnostic, Severity};
 use crate::semantic::model::{TypeKind, ValueType, ValueTypeKind};
 use crate::semantic::shapes::span_location;
 
+/// Internal row type carrier for an already checked VALUES body. Neither a
+/// connector spelling the parser can produce nor a physical table.
+pub const FILE_VALUES: &str = "pietto$values";
+
 pub const _POSTGRES_TABLE: &str = "postgres.table";
 
 pub const _MYSQL_TABLE: &str = "mysql.table";
@@ -76,6 +80,9 @@ pub fn check_table_names(
         };
         let connector_name = _callee_name(ast, connector);
         let arguments = &ast.get(connector).arguments;
+        if connector_name == FILE_VALUES && arguments.is_empty() {
+            continue;
+        }
         let known = SINGLE_FILE_CONNECTORS.contains(&connector_name.as_str());
         if !known || arguments.len() != 1 {
             // The signature check leaves a call with an Unknown argument to that argument's
@@ -225,6 +232,10 @@ pub fn _check_connector(
         return None;
     }
     let connector_name = _callee_name(ast, call);
+    if connector_name == FILE_VALUES && connectors == SINGLE_FILE_CONNECTORS && arguments.is_empty()
+    {
+        return None;
+    }
     if !connectors.contains(&connector_name.as_str()) {
         return Some(_connector_diagnostic(
             ast,

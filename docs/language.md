@@ -338,7 +338,7 @@ migrated source was emitted.``
 ## Single files and projects
 
 `check FILE`, `explain FILE` and `emit-sql FILE --dialect ...` read one file.
-A table or query starts with an explicit `from`, may name additional inputs
+A table or query with an explicit `from` may name additional inputs
 with `let`, and may use supported INNER, LEFT, RIGHT, FULL and CROSS JOINs,
 `any` and `not any` filters before a later JOIN, row-scalar expressions,
 relationship predicates and Boolean `any` values.
@@ -348,7 +348,8 @@ parsing a form is not a promise that every combination emits. Single-file
 [single-file JOIN limits](#single-file-joins). Single-file
 `explain` refuses each JOIN relation with PIE-I1000 at stage `ir`: Semantic
 Metadata Artifact v1 describes one input per relation. Its JSON envelope stays
-unchanged.
+unchanged. Single-file `check` and PostgreSQL emission also accept
+[typed VALUES and local relations](#typed-values-and-local-relations-in-a-single-file).
 
 Single-file SQL emits each table and query as its own statement. A statement
 that reads a table or query of the same file, with `from`, a JOIN or
@@ -378,8 +379,7 @@ reason. An explicit-module project also emits the relation it reads as a CTE.
 
 An explicit-module project (`schema_version = 2`) additionally provides module
 imports/exports, set operations, wider DISTINCT support, relation blocks
-(`let name:`), query
-header parameters, typed VALUES, `generate_series`, and the existing `exists`,
+with `capture`, query header parameters, `generate_series`, and the existing `exists`,
 `scalar` and `in` relation reads within their documented scopes. Project SQL
 emission selects one table or query, one dialect and an emission contract.
 LEGACY_FLAT keeps its existing narrower availability; modern spelling does
@@ -389,8 +389,9 @@ check package modules as explicit modules, `collect` and `unnest` included.
 Single-file commands refuse the
 project-only forms with an ERROR: PIE-S2334 for other DISTINCT forms and set operations
 (at the FROM or JOIN for a set-operation input), PIE-S2345 to PIE-S2352 for
-relation lets, header parameters, VALUES bodies, relation reads, `capture`
-lines and table functions, and PIE-S2801 for `collect` reads and Unnest lets.
+unavailable relation blocks, header parameters, unavailable VALUES bodies,
+relation reads, `capture` lines and table functions, and PIE-S2801 for
+`collect` reads and Unnest lets.
 Only an explicit-module project reads import and export statements: a
 single-file command reports each one as a PIE-S2708 WARNING (`Module import
 is resolved only by check --project ROOT, in a schema_version = 2 project`),
@@ -641,7 +642,7 @@ first column give every rule.
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | refused (PIE-B1003 `count_distinct_tuple_not_admitted_on_target`) outside eleven paired forms ([0.1.12](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)) |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted_on_target`) |
 | `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | emitted as on PostgreSQL: `MIN(x)` and `MAX(x)` keep `DATETIME(6)`, microseconds kept, and `DATE`, NULL for an empty input; over a window refused (PIE-B1003), as every MySQL aggregate window outside the paired forms ([0.1.12](release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)) |
-| `asof left join`, `asof inner join` ([Backward asof JOIN](#backward-asof-join)) | emitted | emitted, except in a relation with a FULL JOIN (PIE-B1000) outside seven qualified files ([0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)) | emitted in a table or query without a relation `let NAME:` block whose FROM is not a table function, elsewhere refused (PIE-S2336); a `let NAME:` block as the joined input is PIE-S2386, where a single file refuses the block itself (PIE-S2345); an aggregate after it only where its `on` keys match a unique key (PIE-S2333) | as PostgreSQL |
+| `asof left join`, `asof inner join` ([Backward asof JOIN](#backward-asof-join)) | emitted | emitted, except in a relation with a FULL JOIN (PIE-B1000) outside seven qualified files ([0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)) | emitted in a table or query without a relation `let NAME:` block whose FROM is not a table function, elsewhere refused (PIE-S2336); a `let NAME:` block as the joined input is PIE-S2386 in a project; an aggregate after it only where its `on` keys match a unique key (PIE-S2333) | as PostgreSQL |
 
 ### SQLite single files
 
@@ -957,12 +958,12 @@ value.
 - **Transport.** Projection, `let` carry, WHERE and JOIN filtering, ORDER BY,
   LIMIT and UNION ALL keep the stored bits, so the sign of a zero survives.
 - **Literals.** In project SQL a Float literal is a typed binary64 carrier and
-  `-0.0` is a real negative zero. Single-file SQL writes a Float literal as SQL
-  number text; the `-0.0` it writes arrives as `+0` on both PostgreSQL and
-  MySQL, so a negative zero in PostgreSQL or MySQL single-file output never
-  comes from a `-0.0` literal (it can come from stored data or from negating
-  or multiplying a Float field). SQLite single-file output has no negative
-  zero at all ([SQLite single files](#sqlite-single-files)).
+  `-0.0` is a real negative zero. Single-file PostgreSQL also keeps that
+  sign in a typed VALUES cell by casting text to double precision. In
+  ordinary single-file expressions, PostgreSQL and MySQL emit the SQL number
+  `-0.0`, which arrives as `+0`. A negative zero can also come from stored
+  data or from negating or multiplying a Float field. SQLite single-file
+  output has no negative zero ([SQLite single files](#sqlite-single-files)).
 - **Identity.** A literal's or a bound parameter's identity is its bits:
   `-0.0` and `0.0` are different literals and different bindings, which
   compare equal.
@@ -2220,8 +2221,9 @@ files and both targets emit their resolved JOIN bindings; a hidden QUALIFY
 window uses the same facts. ORDER BY after
 an aggregate without GROUP BY remains PIE-S2334. Aggregates over JOIN rows
 follow the conservative rule in [Aggregates and grouping](#aggregates-and-grouping).
-DISTINCT, relation lets, LATERAL capture, set inputs, VALUES and table
-functions retain their separate project-only boundaries.
+LATERAL capture, set inputs and table functions require a project. A
+single-file JOIN cannot use DISTINCT. See also
+[typed VALUES and local relations](#typed-values-and-local-relations-in-a-single-file).
 
 ### Backward asof JOIN
 
@@ -2328,6 +2330,63 @@ query order_prices:
 
 ## Relation blocks and relation references
 
+### Typed VALUES and local relations in a single file
+
+Use `values` for fixed rows and `let name:` to give an intermediate result a
+name inside one table or query. The file may have no sources or only
+`postgres.table` sources. For example, save this file as `paid.pietto`.
+
+```pietto
+query paid_orders:
+    let orders:
+        values(id: Int, amount: Int | None):
+            1, 20
+            2, None
+            1, 10
+    from orders
+    where amount > 0
+    select id
+```
+
+`pietto check paid.pietto` checks the file. `pietto emit-sql paid.pietto
+--dialect postgres` writes one statement for `paid_orders`. It defines
+`orders` as a local common table expression (CTE). The filter keeps both
+rows with `id = 1` and drops the row whose amount is NULL. The query has
+no ORDER BY, so it promises no row order.
+
+The body of a top-level table, query or local relation can be a typed
+VALUES body. Write just the header, such as `values(id: Int, label: Text | None)`,
+without the colon and rows, for an empty relation with those columns.
+Each column takes `Bool`, `Int`, `Float` or `Text`, optionally followed by
+`| None`. Each row gives one literal per column. A signed number counts
+as a literal. An `Int` must fit in signed 64 bits. An integer literal
+cannot stand in for a `Float`. A body has at most 64 columns and 1,000 rows.
+The generated SQL casts each cell, including NULL, to its declared type.
+
+Put each local relation before the outer `from`. It can also have an
+ordinary FROM body, for example to filter a source before a JOIN.
+Read a local relation through FROM or JOIN in its declaring table or
+query. Other local relations of that declaration can read it, even
+before its definition. The usual single-file SELECT rules apply. For
+example, `group by id` and `select id, n = count()` can count repeated
+rows from a local relation.
+Repeated reads share one CTE. Keep the names distinct from one another,
+the file's sources and relations, and the declaration's JOIN bindings.
+Each local relation must be read. Reads cannot form a cycle. The limits
+are 64 local relations per declaration and 16 levels of reads from its
+outer body.
+
+An `any(...)` or `not any(...)` filter in a declaration with local
+relations, including its local bodies, gives PIE-S2334. A separate
+declaration without local relations can still use these filters. Mixing
+these blocks with `capture`, a set operation, query parameters or other
+project-only syntax keeps the original refusals for the whole file.
+Single-file `explain`, MySQL and SQLite emission and schema-version-1
+projects keep PIE-S2345 for a local relation and PIE-S2347 for a VALUES
+body.
+
+### Relation blocks in projects
+
 The parser accepts the following forms. In an EXPLICIT_MODULES project a closed
 relation let, a typed VALUES body, a bounded `generate_series` table-function
 input, a closed `exists`/`not exists`, `scalar` or `in`/`not in` read, a let
@@ -2403,8 +2462,8 @@ query days:
 
 In an EXPLICIT_MODULES project whose sources have these fields, with
 `archived_codes` matching the columns of `seed`, every query above checks as
-written; `days` emits and compiles for PostgreSQL only (see below). Single-file
-analysis and LEGACY_FLAT projects refuse these forms (see below).
+written; `days` emits and compiles for PostgreSQL only (see below). The full
+example also uses forms that single files and LEGACY_FLAT projects refuse.
 
 Only an entry `query` header declares parameters. A relation let, `let NAME:`,
 starts a top-level table or query body, before its `from`, set operation or
@@ -2818,20 +2877,19 @@ a relation body are admitted, so a let there never receives the temporary
 PIE-S2345, a capture line never receives PIE-S2351, a VALUES body never
 receives PIE-S2347, a table-function input never receives PIE-S2352 and such a
 read never receives PIE-S2348, PIE-S2349 or PIE-S2350; any other unavailable
-form inside a let still receives its own code. Every other occurrence of these
-forms receives its temporary ERROR diagnostic in every check mode before any
-semantic reader runs: PIE-S2345 relation let, PIE-S2346 query header
-parameter, PIE-S2347 VALUES body, PIE-S2348 scalar read, PIE-S2349 EXISTS
-reference, PIE-S2350 IN reference, PIE-S2351 capture line and PIE-S2352
-table-function FROM input. The one exception is a query header that an
-EXPLICIT_MODULES project admits (see below). That run then reports no other
+form inside a let still receives its own code. Single-file checks and
+PostgreSQL emission admit the [subset above](#typed-values-and-local-relations-in-a-single-file).
+Each unavailable form receives its temporary ERROR diagnostic in every check
+mode before any semantic reader runs. The codes are PIE-S2345 relation let,
+PIE-S2346 query header parameter, PIE-S2347 VALUES body, PIE-S2348 scalar
+read, PIE-S2349 EXISTS reference, PIE-S2350 IN reference, PIE-S2351 capture line and PIE-S2352
+table-function FROM input. That run then reports no other
 semantic diagnostic. Single-file `check`, `explain` and `emit-sql` report them
 from semantic analysis; LEGACY_FLAT and EXPLICIT_MODULES project checks, project
 `emit-sql` and `compile_query` report them with the owning file's parse
 diagnostics, alongside other files' parse errors.
-Single-file/LEGACY_FLAT retain their existing availability
-boundaries: relation lets, entry-query header parameters, `exists`, `scalar` and
-`in` reads and every later family become available only for EXPLICIT_MODULES,
+Entry-query header parameters, `exists`, `scalar` and `in` reads and nested
+relations are available only for EXPLICIT_MODULES,
 which includes the package modules that a package-root project's commands
 compile, the nested-relation spellings below included.
 

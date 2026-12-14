@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ir::ir::model::{
-    ConnectorIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR, NamedWindowDeclarationIR,
-    NamedWindowOccurrenceIR, OrderItemIR, ProjectionIR, RelationIR, SourceIR, SourceSpan,
-    StaticValue, SymbolId, TypeKindIR, WindowOrderItemIR, WindowUseKindIR,
+    ConnectorIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR, FileRelationsIR,
+    NamedWindowDeclarationIR, NamedWindowOccurrenceIR, OrderItemIR, ProjectionIR, RelationIR,
+    SourceIR, SourceSpan, StaticValue, SymbolId, TypeKindIR, WindowOrderItemIR, WindowUseKindIR,
     aggregate_composition_leaves,
 };
 use pietto_semantic::_generated_names::generated_name;
+use pietto_semantic::semantic::source_connectors::FILE_VALUES;
 
 use crate::sql::expressions::{
     expression_uses_qualified_field, is_untyped_null, refuse_text_null_condition,
@@ -24,7 +25,8 @@ use crate::sql::expressions::{
 };
 use crate::sql::joins::{JoinTarget, POSTGRESQL, render_conjunction_sql, render_join_sql};
 use crate::sql::render::{
-    SqlResultOf, from_py_error, quote_identifier, quote_qualified_identifier, value_error,
+    SqlResultOf, from_py_error, quote_identifier, quote_qualified_identifier, render_literal,
+    value_error,
 };
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
@@ -105,6 +107,77 @@ pub fn render_relation_sql(
     relations: &Relations,
     _include_dependencies: bool,
 ) -> SqlResultOf<String> {
+    render_file_relation(
+        relation,
+        sources,
+        relations,
+        _include_dependencies,
+        &FileRelationsIR::default(),
+    )
+}
+
+/// Give every literal, including NULL, the declared PostgreSQL type. A bare
+/// VALUES would let PostgreSQL infer a different type from each column's cells.
+fn render_values(relation: &RelationIR, rows: &[Vec<StaticValue>]) -> SqlResultOf<String> {
+    let fields = &relation.row_schema.fields;
+    if fields.is_empty() || relation.row_schema.is_unknown {
+        return Err(value_error("VALUES requires a known row schema"));
+    }
+    let mut names = Vec::with_capacity(fields.len());
+    let mut types = Vec::with_capacity(fields.len());
+    for field in fields {
+        names.push(quote_identifier(&field.name)?);
+        types.push(match field.type_ref.canonical_name.as_str() {
+            "Int" => "BIGINT",
+            "Text" => "TEXT",
+            "Float" => "DOUBLE PRECISION",
+            "Bool" => "BOOLEAN",
+            _ => return Err(value_error("Unsupported PostgreSQL VALUES column type")),
+        });
+    }
+    if rows.is_empty() {
+        let columns = types
+            .iter()
+            .zip(names)
+            .map(|(ty, name)| format!("CAST(NULL AS {ty}) AS {name}"))
+            .collect::<Vec<_>>();
+        return Ok(format!("SELECT {} WHERE FALSE", columns.join(", ")));
+    }
+    let mut tuples = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != types.len() {
+            return Err(value_error("VALUES row does not match the declared width"));
+        }
+        let mut cells = Vec::with_capacity(row.len());
+        for (value, ty) in row.iter().zip(&types) {
+            let literal = render_literal(value)?;
+            // Text input to float8 preserves the sign of negative zero.
+            let literal = if matches!(value, StaticValue::Float(_)) {
+                format!("'{literal}'")
+            } else {
+                literal
+            };
+            cells.push(format!("CAST({literal} AS {ty})"));
+        }
+        tuples.push(format!("({})", cells.join(", ")));
+    }
+    Ok(format!(
+        "SELECT * FROM (VALUES {}) AS \"v\"({})",
+        tuples.join(", "),
+        names.join(", ")
+    ))
+}
+
+pub(crate) fn render_file_relation(
+    relation: &Arc<RelationIR>,
+    sources: &Sources,
+    relations: &Relations,
+    _include_dependencies: bool,
+    blocks: &FileRelationsIR,
+) -> SqlResultOf<String> {
+    if let Some(rows) = blocks.values.get(&relation.name) {
+        return render_values(relation, rows);
+    }
     // From the whole relation: a QUALIFY outer stage keeps its `any` reads.
     let dependencies = if _include_dependencies {
         _relation_dependencies(relation, relations)?
@@ -114,7 +187,7 @@ pub fn render_relation_sql(
     _validate_exists_targets(relation, sources, relations)?;
     if relation.qualify.is_some() {
         let sql = _render_qualify_relation_sql(relation, sources, relations)?;
-        return _with_dependencies(&sql, relation, &dependencies, sources, relations);
+        return _with_dependencies(&sql, relation, &dependencies, sources, relations, blocks);
     }
     let input_name = _relation_input_name(&relation.source.target, sources, relations)?;
     let (join_lines, mut conjuncts) = if relation.joins.is_empty() {
@@ -278,6 +351,7 @@ pub fn render_relation_sql(
         &dependencies,
         sources,
         relations,
+        blocks,
     )
 }
 
@@ -288,6 +362,7 @@ pub fn _with_dependencies(
     dependencies: &[Arc<RelationIR>],
     sources: &Sources,
     relations: &Relations,
+    blocks: &FileRelationsIR,
 ) -> SqlResultOf<String> {
     if dependencies.is_empty() {
         return Ok(sql.to_owned());
@@ -301,7 +376,7 @@ pub fn _with_dependencies(
             // A relation that refuses an output without an alias refuses here.
             render_relation_sql(item, sources, relations, false)?;
         }
-        let sql_text = render_relation_sql(&cte, sources, relations, false)?;
+        let sql_text = render_file_relation(&cte, sources, relations, false, blocks)?;
         definitions.push(format!(
             "{} AS (\n{sql_text}\n)",
             quote_identifier(&item.name)?
@@ -889,6 +964,8 @@ pub fn hidden_table_read(
                 connector.or_else(|| sources.get(&target).map(|source| source.connector.clone()));
             let name = match connector {
                 None => relations[&target].name.clone(),
+                // A zero-input VALUES body reads no physical table.
+                Some(connector) if connector.name == FILE_VALUES => continue,
                 Some(connector) => static_str(&connector.arguments[0]),
             };
             if !name.contains('.')

@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
-use pietto_ir::ir::model::{DefinitionIR, RelationIR, ScriptIR, SourceIR, SourceSpan, SymbolId};
+use pietto_ir::ir::model::{
+    DefinitionIR, FileRelationsIR, RelationIR, ScriptIR, SourceIR, SourceSpan, SymbolId,
+};
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::relations::render_relation_sql;
+use crate::sql::relations::render_file_relation;
 use crate::sql::render::SqlErrorKind;
 
 /// The class name, `name` and `span` of a definition, which every IR definition carries.
@@ -25,6 +27,11 @@ pub fn definition_facts(definition: &DefinitionIR) -> (&'static str, &str, &Arc<
 
 /// py: `sql/postgres.py:37`: emit relation SELECTs, skip metadata, diagnose unsupported targets.
 pub fn emit_postgres_sql(script_ir: &ScriptIR) -> SqlResult {
+    emit_postgres_file(script_ir, &FileRelationsIR::default())
+}
+
+/// Local bindings participate in dependency resolution but never own an artifact.
+pub fn emit_postgres_file(script_ir: &ScriptIR, blocks: &FileRelationsIR) -> SqlResult {
     let mut sources: IndexMap<Arc<SymbolId>, Arc<SourceIR>> = IndexMap::new();
     let mut relations: IndexMap<Arc<SymbolId>, Arc<RelationIR>> = IndexMap::new();
     for definition in &script_ir.definitions {
@@ -45,7 +52,10 @@ pub fn emit_postgres_sql(script_ir: &ScriptIR) -> SqlResult {
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
-        match render_relation_sql(relation, &sources, &relations, true) {
+        if blocks.locals.contains(&relation.name) {
+            continue;
+        }
+        match render_file_relation(relation, &sources, &relations, true, blocks) {
             Ok(sql) => artifacts.push(Arc::new(SqlArtifact {
                 name: relation.name.clone(),
                 kind: SqlArtifactKind::Relation,

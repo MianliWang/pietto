@@ -1879,11 +1879,19 @@ pub fn _let_nesting_depths(
                 .map(|target| (owner.let_position.unwrap_or(-1), *target))
         })
         .collect();
+    let_depths(lets.iter().filter_map(|let_| let_.let_position), &edges)
+}
+
+/// The declaration itself reads at depth zero and has position -1.
+pub(super) fn let_depths(
+    positions: impl Iterator<Item = i64>,
+    edges: &BTreeSet<(i64, i64)>,
+) -> IndexMap<i64, i64> {
     let mut pending: IndexMap<i64, i64> = std::iter::once(-1)
-        .chain(lets.iter().filter_map(|let_| let_.let_position))
+        .chain(positions)
         .map(|key| (key, 0))
         .collect();
-    for (_, target) in &edges {
+    for (_, target) in edges {
         *pending.get_mut(target).expect("a let position") += 1;
     }
     let mut depths: IndexMap<i64, i64> = IndexMap::from([(-1, 0)]);
@@ -1893,7 +1901,7 @@ pub fn _let_nesting_depths(
         .map(|(key, _)| *key)
         .collect();
     while let Some(reader) = ready.pop() {
-        for (edge_reader, target) in &edges {
+        for (edge_reader, target) in edges {
             if *edge_reader != reader {
                 continue;
             }

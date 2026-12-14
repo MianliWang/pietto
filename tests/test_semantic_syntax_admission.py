@@ -1,4 +1,4 @@
-"""Parsed relation-block forms stop at the pre-admission gate of semantic analysis."""
+"""Admission and scope of parsed relation-block forms."""
 
 from __future__ import annotations
 
@@ -158,7 +158,13 @@ def _gated(diagnostics: list[dict]) -> list[dict]:
 def test_each_family_reports_its_own_code_at_its_authored_span(
     tmp_path: Path, code: str, message: str, source: str, span: tuple[int, ...]
 ) -> None:
-    (diagnostic,) = _diagnostics(tmp_path, source)
+    if code in ("PIE-S2345", "PIE-S2347"):
+        # The metadata artifact has no representation of these bodies.
+        path = cli.source(tmp_path, source)
+        run = cli.run("explain", path.name, "--format", "json", cwd=tmp_path)
+        (diagnostic,) = run.json["diagnostics"]
+    else:
+        (diagnostic,) = _diagnostics(tmp_path, source)
 
     assert (diagnostic["code"], diagnostic["message"]) == (code, message)
     assert diagnostic["severity"] == "error"
@@ -414,3 +420,126 @@ def test_def_is_gated_only_outside_single_files_and_explicit_modules(
         _project_diagnostics(tmp_path, source),
     ):
         assert "PIE-S2379" not in [d["code"] for d in diagnostics]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("values(id: Int)", []),
+        ("values(id: Int):\n        1\n        1", []),
+        ("values(id: Int, id: Int)", [("PIE-S2001", 2, 21)]),
+        ("values(id: Date)", [("PIE-S2361", 2, 16)]),
+        ("values(id: Int):\n        1, 2", [("PIE-S2362", 3, 9)]),
+        ("values(id: Int):\n        1 + 1", [("PIE-S2363", 3, 9)]),
+        ("values(id: Int):\n        None", [("PIE-S2364", 3, 9)]),
+        ("values(id: Int):\n        9223372036854775808", [("PIE-S2364", 3, 9)]),
+        ("values(id: Int):" + "\n        1" * 1001, [("PIE-S2365", 2, 5)]),
+    ],
+)
+def test_file_values_obey_the_project_literal_rules(
+    tmp_path: Path, body: str, expected: list[tuple[str, int, int]]
+) -> None:
+    text = f"query q:\n    {body}\n"
+    assert _located(_diagnostics(tmp_path, text)) == expected
+    assert _located(_project_diagnostics(tmp_path, text)) == expected
+
+
+def test_values_column_conflict_reports_only_the_authored_constant(
+    tmp_path: Path,
+) -> None:
+    text = "id: Int = 2\nquery q:\n    values(id: Int)\n"
+    assert _described(_diagnostics(tmp_path, text)) == [
+        (
+            "PIE-S2391",
+            "Constant `id` is also declared as another name in this file; "
+            "give the constant a name of its own.",
+            1,
+            1,
+        )
+    ]
+    read = "n: Int = 2\nquery q:\n    values(id: Int):\n        n\n"
+    assert _located(_diagnostics(tmp_path, read)) == [("PIE-S2363", 4, 9)]
+
+
+def test_file_relation_let_scope_and_cycles(tmp_path: Path) -> None:
+    prefix = "query q:\n    let local:\n        values(id: Int)\n"
+    valid = prefix + "    from local\n    select local.id\n"
+    assert not _diagnostics(tmp_path, valid)
+    cases = [
+        (valid + "query r:\n    from local\n    select id\n", "PIE-S2301"),
+        (valid.replace("local", "q"), "PIE-S2001"),
+        (prefix + "    values(id: Int)\n", "PIE-S2359"),
+        (valid.replace("values(id: Int)", "from q\n        select id"), "PIE-S2302"),
+        (
+            valid.replace("values(id: Int)", "from local\n        select id"),
+            "PIE-S2302",
+        ),
+        (valid.replace("local.id", "local.missing"), "PIE-S2102"),
+    ]
+    for text, code in cases:
+        errors = _diagnostics(tmp_path, text)
+        assert code in [error["code"] for error in errors]
+        assert "$" not in str(errors)
+
+
+def test_file_local_errors_use_the_authored_names_and_spans(tmp_path: Path) -> None:
+    source = (
+        "query q:\n    let seed:\n        values(id: Int)\n"
+        "    let unused:\n        from seed\n        select seed.missing\n"
+        "    from seed\n    select id\n"
+    )
+    assert _described(_diagnostics(tmp_path, source)) == [
+        ("PIE-S2359", "Let relation unused is never read.", 4, 5),
+        ("PIE-S2102", "Unknown field: seed.missing", 6, 16),
+    ]
+    cycle = source.replace("values(id: Int)", "from q\n        select id").replace(
+        "    let unused:\n        from seed\n        select seed.missing\n", ""
+    )
+    assert _described(_diagnostics(tmp_path, cycle)) == [
+        ("PIE-S2302", "Relation cycle detected: seed -> q -> seed", 5, 5)
+    ]
+    bad = "    values(id: Int):\n        None\n"
+    assert _located(_diagnostics(tmp_path, f"query a:\n{bad}query b:\n{bad}")) == [
+        ("PIE-S2364", 3, 9),
+        ("PIE-S2364", 6, 9),
+    ]
+
+
+def test_file_local_relation_aliases_preserve_scope_and_any_refusal(
+    tmp_path: Path,
+) -> None:
+    prefix = (
+        "shape Row:\n    id: Int\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query q:\n    let local:\n        from rows\n        select id\n"
+    )
+    alias = "    let ref = local\n    from ref\n    select ref.id\n"
+    assert not _diagnostics(tmp_path, prefix + alias)
+    conflict = prefix + alias.replace("ref", "local")
+    assert _described(_diagnostics(tmp_path, conflict)) == [
+        ("PIE-S2604", "Duplicate query local name: local", 8, 5),
+        ("PIE-S2604", "Ambiguous FROM input: local", 9, 5),
+    ]
+    for relation in ("local", "rows"):
+        source = (
+            prefix + "    from local\n"
+            f"    where any(s.id == local.id for s in {relation})\n"
+            "    select local.id\n"
+        )
+        assert _located(_diagnostics(tmp_path, source)) == [("PIE-S2334", 9, 11)]
+
+
+def test_file_relation_lets_bound_the_longest_forward_path(tmp_path: Path) -> None:
+    def chain(count: int) -> str:
+        lets = "".join(
+            f"    let x{i}:\n        from x{i + 1}\n        select id\n"
+            for i in range(1, count)
+        )
+        return (
+            f"query q:\n{lets}    let x{count}:\n        values(id: Int)\n"
+            "    from x1\n    select id\n"
+        )
+
+    assert not _diagnostics(tmp_path, chain(16))
+    assert _located(_diagnostics(tmp_path, chain(17))) == [("PIE-S2360", 50, 5)]
+    assert _located(_diagnostics(tmp_path, chain(65))) == [("PIE-S2357", 194, 5)]

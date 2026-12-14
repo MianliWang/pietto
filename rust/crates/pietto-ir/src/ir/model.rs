@@ -11,6 +11,15 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+/// Extra facts for a single file with relation blocks. The keys are the
+/// unique relation symbols assigned during scope resolution. Column types
+/// come from the corresponding RelationIR's checked output schema.
+#[derive(Debug, Default)]
+pub struct FileRelationsIR {
+    pub locals: std::collections::BTreeSet<String>,
+    pub values: std::collections::BTreeMap<String, Vec<Vec<StaticValue>>>,
+}
+
 /// py: `ir/model.py:11`: `str | int | float | bool | date | None` (`date` includes `datetime`).
 // `int` is i128: PIE-S2364 bounds a source Int literal to -2**63..=2**63 before its sign is applied.
 #[derive(Debug, Clone)]
