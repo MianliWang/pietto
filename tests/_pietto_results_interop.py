@@ -51,8 +51,8 @@ FORMAT = "pietto.interop-consumer.v1"
 PYARROW = "26.0.1"
 # A literal reader of the five interop extras' pins: it changes with them.
 PINS = {
-    "pandas": "3.1.1",
-    "polars": "2.1.0",
+    "pandas": "3.1.2",
+    "polars": "2.2.0",
     "numpy": "2.5.5",
     "scipy": "1.18.1",
     "matplotlib": "3.11.2",

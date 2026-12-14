@@ -1318,8 +1318,8 @@ def valid_receipts(
                 "versions": pins["drivers"],
                 "postgres_implementation": "binary",
                 "mysql_implementation": "pure",
-                "libpq_version": 180006,
-                "libpq_build_version": 180006,
+                "libpq_version": 180007,
+                "libpq_build_version": 180007,
                 "python": "3.13.13",
             },
             "generation": generation,
@@ -1443,6 +1443,8 @@ def test_data_only_receipt_controls_have_nonempty_positive_denominators(
         "duplicate",
         "stale",
         "pins",
+        "libpq_version",
+        "libpq_build_version",
         "build",
         "sql",
         "parameters",
@@ -1479,6 +1481,9 @@ def test_receipt_corruption_is_rejected_without_any_resource(
         receipt["commit"] = "2" * 40
     elif mutation == "pins":
         receipt["pin"]["platform_digest"] = "sha256:" + "0" * 64
+    elif mutation in ("libpq_version", "libpq_build_version"):
+        # A PostgreSQL server version is not evidence of the client's identity.
+        receipt["drivers"][mutation] = 180006
     elif mutation == "build":
         receipt["environment"]["values"][0] = "unreviewed"
     elif mutation == "sql":
@@ -1753,7 +1758,7 @@ def test_test_dependency_group_preserves_runtime_metadata() -> None:
     project = tomllib.loads((facility.ROOT / "pyproject.toml").read_text())
     assert project["project"]["dependencies"] == []
     assert project["dependency-groups"]["target-conformance"] == [
-        "psycopg[binary]==3.3.9",
+        "psycopg[binary]==3.3.10",
         "mysql-connector-python==26.10.0",
     ]
     assert (

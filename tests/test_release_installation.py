@@ -42,8 +42,8 @@ EXTRAS = {
     "execute-postgres-adbc": ["pyarrow==26.0.1", "adbc-driver-postgresql==1.13.0"],
     # D79.02 and D80.05: each interop extra pins only its target library.
     "execute-duckdb": ["pyarrow==26.0.1"],
-    "interop-pandas": ["pandas==3.1.1"],
-    "interop-polars": ["polars==2.1.0"],
+    "interop-pandas": ["pandas==3.1.2"],
+    "interop-polars": ["polars==2.2.0"],
     "interop-numpy": ["numpy==2.5.5"],
     "interop-scipy": ["scipy==1.18.1"],
     "interop-matplotlib": ["matplotlib==3.11.2"],
@@ -134,11 +134,11 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         "matplotlib": "3.11.2",
         "mysql-connector-python": "26.10.0",
         "numpy": "2.5.5",
-        "pandas": "3.1.1",
-        "polars": "2.1.0",
-        "polars-runtime-32": "2.1.0",
-        "psycopg": "3.3.9",
-        "psycopg-binary": "3.3.9",
+        "pandas": "3.1.2",
+        "polars": "2.2.0",
+        "polars-runtime-32": "2.2.0",
+        "psycopg": "3.3.10",
+        "psycopg-binary": "3.3.10",
         "pyarrow": "26.0.1",
         "ruff": "0.17.6",
         "scipy": "1.18.1",
@@ -212,7 +212,7 @@ def test_extra_env_cells_and_allowlists_cover_each_new_extra_pin():
         for name, version in _pins(EXTRAS[extra]).items():
             assert allowed[name][0] == version
     # polars pins its runtime exactly itself (D80.05).
-    assert allowed["polars-runtime-32"][0] == "2.1.0"
+    assert allowed["polars-runtime-32"][0] == "2.2.0"
 
 
 def test_extra_env_values_name_one_new_path_per_cell(tmp_path: Path):

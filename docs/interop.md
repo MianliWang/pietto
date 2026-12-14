@@ -48,8 +48,8 @@ Each library has its own extra beside `arrow`; there is no combined extra.
 
 | Extra | Pins | Functions |
 | --- | --- | --- |
-| `pietto[arrow,interop-pandas]` | `pandas==3.1.1` | `to_pandas` |
-| `pietto[arrow,interop-polars]` | `polars==2.1.0` (which pins `polars-runtime-32==2.1.0`) | `to_polars` |
+| `pietto[arrow,interop-pandas]` | `pandas==3.1.2` | `to_pandas` |
+| `pietto[arrow,interop-polars]` | `polars==2.2.0` (which pins `polars-runtime-32==2.2.0`) | `to_polars` |
 | `pietto[arrow,interop-numpy]` | `numpy==2.5.5` (the published `0.2.0` to `0.2.2` select `2.5.4`) | `to_numpy` |
 | `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr`, `to_scipy_coo` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
@@ -294,7 +294,7 @@ expression or `Float(...)` cannot be written there; the fix there is a
 | B | `Text`, `Date`, `Timestamp`, `Decimal` up to precision 38, `UUID` or a nested field without a decimal256 child in `to_numpy`, `to_scipy_csr`, `to_scipy_coo` or a plot; a `Float` coordinate in `to_scipy_csr` or `to_scipy_coo` | These functions return or draw only exact numeric arrays: an Int, Bool or Float array for `to_numpy`, Int coordinates and Int or Float values for `to_scipy_csr` and `to_scipy_coo`, and float64 values for a plot. | Convert the batch with `to_pandas` or `to_polars`, which keep the field's type, a `UUID` as its 16 bytes. |
 | C | `Bool` in `to_scipy_csr`, `to_scipy_coo` or a plot | The same exact numeric arrays; a Bool is not an Int. | Make it an `Int` in the query: `ok = 1 if ok else 0`. |
 | D | An `Int` value beyond ±2**53 in a plot | A plot passes float64 values to Matplotlib, and float64 holds integers exactly only within ±2**53. | Convert the field in the query with `Float(n)` to accept the rounding, or filter such rows out with a `where`. |
-| E | `Decimal` above precision 38, alone or as a child of a nested field, in any function but `to_pandas` | Polars 2.1.0 cannot read decimal256 at any precision, so `to_polars` refuses it before it imports Polars; the other functions return or draw only numeric arrays. | Convert the batch with `to_pandas`, which keeps the exact type. |
+| E | `Decimal` above precision 38, alone or as a child of a nested field, in any function but `to_pandas` | Polars 2.2.0 cannot read decimal256 at any precision, so `to_polars` refuses it before it imports Polars; the other functions return or draw only numeric arrays. | Convert the batch with `to_pandas`, which keeps the exact type. |
 | F | Any other Arrow type, such as a deeper nesting | No function has a tested mapping for it. | Leave the field out of the query's select. |
 
 The other refusals name their fix too: give a repeated field label its own
@@ -330,7 +330,7 @@ field keeps its exact type, `list<item: struct<...> not null>[pyarrow]`, with
 each `UUID` child as its 16 bytes too; a missing container, as an outer JOIN
 leaves it, stays `<NA>`, distinct from an empty list.
 
-Three behaviors of pandas 3.1.1 need care with these columns:
+Three behaviors of pandas 3.1.2 need care with these columns:
 
 - `isin` with a Python `list` or `set` of `bytes` silently misses every value
   that holds a `0x00` byte, because pandas first makes NumPy fixed-width bytes

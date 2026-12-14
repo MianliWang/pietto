@@ -93,10 +93,10 @@ execute-duckdb = [
     "pyarrow==26.0.1",
 ]
 interop-pandas = [
-    "pandas==3.1.1",
+    "pandas==3.1.2",
 ]
 interop-polars = [
-    "polars==2.1.0",
+    "polars==2.2.0",
 ]
 interop-numpy = [
     "numpy==2.5.5",
@@ -131,7 +131,7 @@ engine-oracle = [
     "duckdb==2.0.1",
 ]
 target-conformance = [
-    "psycopg[binary]==3.3.9",
+    "psycopg[binary]==3.3.10",
     "mysql-connector-python==26.10.0",
 ]
 dev = [

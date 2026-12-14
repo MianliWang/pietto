@@ -133,8 +133,8 @@ def load_pins(path: Path) -> tuple[dict[str, Any], str]:
     ):
         raise ValueError("invalid pins envelope")
     if value["drivers"] != {
-        "psycopg": "3.3.9",
-        "psycopg-binary": "3.3.9",
+        "psycopg": "3.3.10",
+        "psycopg-binary": "3.3.10",
         "mysql-connector-python": "26.10.0",
     } or set(value["targets"]) != set(cases.TARGETS):
         raise ValueError("invalid driver or target denominator")
@@ -1280,8 +1280,8 @@ def _verify_receipt(
         or receipt["drivers"]["versions"] != pins["drivers"]
         or receipt["drivers"]["postgres_implementation"] != "binary"
         or receipt["drivers"]["mysql_implementation"] != "pure"
-        or receipt["drivers"]["libpq_version"] != 180006
-        or receipt["drivers"]["libpq_build_version"] != 180006
+        or receipt["drivers"]["libpq_version"] != 180007
+        or receipt["drivers"]["libpq_build_version"] != 180007
     ):
         raise ValueError("wrong actual driver/library identity")
     verify_generation(receipt["generation"], target, expected)

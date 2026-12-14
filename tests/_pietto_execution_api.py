@@ -433,7 +433,7 @@ def unnest_setup_statements():
     return tuple(result)
 
 
-# psycopg 3.3.9 hands every connection string, password included, to its
+# psycopg 3.3.10 hands every connection string, password included, to its
 # selected implementation's `Conninfo.parse`; this copy records each one.
 PSYCOPG_C = """
 import pathlib
@@ -441,9 +441,9 @@ here = pathlib.Path(__file__).parent
 (here / "imported").write_text("yes")
 class pq:
     __impl__ = "binary"
-    __build_version__ = 180006
+    __build_version__ = 180007
     def version():
-        return 180006
+        return 180007
     class Conninfo:
         def parse(conninfo):
             with open(here / "received", "ab") as stream:
@@ -452,7 +452,10 @@ class pq:
         def get_defaults():
             return []
     class PGconn:
-        pass
+        @staticmethod
+        def connect_start(conninfo):
+            from psycopg_binary.pq import PGconn as BinaryPGconn
+            return BinaryPGconn.connect_start(conninfo)
     PGresult = Escaping = PGcancel = PGcancelConn = object
 """
 
