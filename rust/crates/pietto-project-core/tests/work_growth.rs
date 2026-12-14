@@ -64,3 +64,65 @@ fn relational_stage_and_inspection_read_linearly() {
         "(plan entries read, ledger tuples hashed): {small:?} -> {big:?}"
     );
 }
+
+/// Check a projection without enumerating its paths. A later consumer sees
+/// every occurrence in input order, with its original parent and use.
+#[test]
+fn layered_join_grains_expand_once_in_path_order() {
+    use pietto_project_core::_project::project_grain::ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity as Join;
+    use std::sync::Arc;
+
+    let mut main = String::from(
+        "shape Row:\n    id: Int\nsource rows: Row = postgres.table(\"rows\")\n\
+        query q0:\n    from rows\n    select:\n        id\n\
+        query q1:\n    from q0\n    select:\n        id\n",
+    );
+    for i in 2..=12 {
+        let (left, right) = (i - 1, i - 2);
+        main.push_str(&format!("query q{i}:\n    from q{left}\n    inner join q{right} on q{left}.id == q{right}.id\n    select:\n        id = q{left}.id\n"));
+    }
+    let (_, completed) = Project::new(
+        "layers",
+        &[("pietto.toml", SCHEMA_V2), ("main.pietto", &main)],
+    )
+    .completed();
+    assert!(completed.ok, "{:?}", completed.diagnostics);
+    let regions = &completed.effective_outputs.current_regions;
+    assert!(
+        regions
+            .iter()
+            .all(|region| region.final_properties.relational.grain.is_deferred())
+    );
+    let last = regions.last().expect("last join");
+    let grain = &last.final_properties.relational.grain;
+    let copy = (**grain).clone();
+    assert!(std::ptr::eq(&grain.factors, &copy.factors));
+    assert_eq!(grain.active.len(), 233);
+    for region in regions {
+        let join = &region.joins[0];
+        let result = &region.final_properties.relational.grain;
+        assert!(!result.is_deferred());
+        let mut paths = result.active.iter();
+        for (side, input) in [&join.left_input, &join.right_input]
+            .into_iter()
+            .enumerate()
+        {
+            for old in &input.grain.active {
+                let Some(Join(new)) = paths.next() else {
+                    panic!("missing JOIN path")
+                };
+                assert!(Arc::ptr_eq(
+                    &new.introduction_use,
+                    &join.input_uses[side].r#ref
+                ));
+                match old {
+                    Join(original) => {
+                        assert!(Arc::ptr_eq(new.source_factor.as_ref().unwrap(), original))
+                    }
+                    _ => assert!(new.source_factor.is_none() && new.base.identity() == *old),
+                }
+            }
+        }
+        assert!(paths.next().is_none());
+    }
+}

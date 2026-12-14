@@ -35,9 +35,10 @@ use crate::_project::project_ir_properties::{
     ProjectIRJoinRowOutput, ProjectIRPropertyAvailability, ProjectIRProvidedPropertySlot,
 };
 use crate::_project::project_ir_relational_properties::{
-    ProjectIRFactProvenance, ProjectIROutputCandidateKey, ProjectIROutputFieldOccurrence,
-    ProjectIROutputValueClass, ProjectIROutputValueFD, ProjectIRProvidedIntrinsicGrain,
-    ProjectIRRelationalPropertyStage, ProjectIRRelationalRowOutput, ProjectIRSupport,
+    ProjectGrainFacts, ProjectIRFactProvenance, ProjectIROutputCandidateKey,
+    ProjectIROutputFieldOccurrence, ProjectIROutputValueClass, ProjectIROutputValueFD,
+    ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalPropertyStage,
+    ProjectIRRelationalRowOutput, ProjectIRSupport,
 };
 use crate::_project::project_relationship_uses::{
     ProjectJoinUseState, ProjectNonConcreteJoinUse, ProjectRelationJoinUseLedger,
@@ -554,23 +555,17 @@ pub fn _grain(
     right: &Arc<ProjectIRProvidedIntrinsicGrain>,
     left_use: &JoinUseRef,
     right_use: &JoinUseRef,
-    source_factors: Option<&[ProjectGrainFactorIdentity]>,
     nulling: &[JoinNodeRef],
     left_nulling: &[JoinNodeRef],
     forward_at_most_one: bool,
     reverse_at_most_one: bool,
     witness: &crate::py::Witness,
     origin_set: Option<&Arc<dyn ProjectGrainOriginAuthority>>,
-    preserve_nested_inputs: bool,
     named_left_input: bool,
     left_only: bool,
     empty_state: ProjectGrainBasisState,
     local_reverse_sources: &[Vec<ProjectGrainFactorIdentity>],
-) -> (
-    Arc<ProjectIRProvidedIntrinsicGrain>,
-    Vec<ProjectGrainFactorIdentity>,
-) {
-    type G = ProjectGrainFactorIdentity;
+) -> Arc<ProjectIRProvidedIntrinsicGrain> {
     if !left_only
         && origin_set.is_none()
         && !std::ptr::addr_eq(
@@ -580,147 +575,14 @@ pub fn _grain(
     {
         panic!("ValueError: JOIN grain transfer requires one exact origin set.");
     }
-    let named = preserve_nested_inputs && named_left_input;
-    let mut left_images: IndexMap<G, G> = IndexMap::new();
-    for factor in &left.factors {
-        let identity = &factor.identity;
-        let is_join = _is_join_factor(identity);
-        let image = if is_join && !named && left_nulling.is_empty() {
-            identity.clone()
-        } else {
-            let carried = is_join && !left_nulling.is_empty() && !named;
-            let introduction = if carried {
-                _introduction_use(identity)
-            } else {
-                left_use.clone()
-            };
-            let nulling_joins = if carried {
-                let mut joins = _nulling_joins(identity);
-                joins.extend(left_nulling.iter().cloned());
-                joins
-            } else {
-                left_nulling.to_vec()
-            };
-            let source = (is_join && (preserve_nested_inputs || !left_nulling.is_empty()))
-                .then_some(identity);
-            _join_factor(
-                &_base_factor(identity),
-                &introduction,
-                &nulling_joins,
-                source,
-            )
-        };
-        left_images.insert(identity.clone(), image);
-    }
-    let right_factors: &[Arc<ProjectGrainDomainFactor>] =
-        if left_only { &[] } else { &right.factors };
-    let right_images: IndexMap<G, G> = right_factors
-        .iter()
-        .map(|factor| {
-            let identity = &factor.identity;
-            let source = (preserve_nested_inputs && _is_join_factor(identity)).then_some(identity);
-            (
-                identity.clone(),
-                _join_factor(&_base_factor(identity), right_use, nulling, source),
-            )
-        })
-        .collect();
-    let left_active: Vec<G> = left
-        .active
-        .iter()
-        .map(|item| left_images[item].clone())
-        .collect();
-    let right_active: Vec<G> = if left_only {
-        Vec::new()
-    } else {
-        right
-            .active
-            .iter()
-            .map(|item| right_images[item].clone())
-            .collect()
-    };
-    let active: Vec<G> = left_active.iter().chain(&right_active).cloned().collect();
-    let factors: Vec<Arc<ProjectGrainDomainFactor>> = left
-        .factors
-        .iter()
-        .map(|item| left_images[&item.identity].clone())
-        .chain(
-            right_factors
-                .iter()
-                .map(|item| right_images[&item.identity].clone()),
-        )
-        .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
-        .collect();
-    let dependency = |determinants: Vec<G>, dependents: Vec<G>| {
-        let fact = ProjectGrainDependencyFact {
-            determinants,
-            dependents,
-        };
-        fact.__post_init__();
-        Arc::new(fact)
-    };
-    let image = |images: &IndexMap<G, G>, values: &[G]| -> Vec<G> {
-        values.iter().map(|item| images[item].clone()).collect()
-    };
-    let right_dependencies: &[Arc<ProjectGrainDependencyFact>] =
-        if left_only { &[] } else { &right.dependencies };
-    let mut dependencies: Vec<Arc<ProjectGrainDependencyFact>> = left
-        .dependencies
-        .iter()
-        .map(|fact| (fact, &left_images))
-        .chain(right_dependencies.iter().map(|fact| (fact, &right_images)))
-        .map(|(fact, images)| {
-            dependency(
-                image(images, &fact.determinants),
-                image(images, &fact.dependents),
-            )
-        })
-        .collect();
-    let effective_source_factors: Vec<G> = match source_factors {
-        None => left_active.clone(),
-        Some(items) => image(&left_images, items),
-    };
-    // A JOIN that NULL-extends its left side (RIGHT, FULL) keeps every right row
-    // that matches no left row beside one NULL left part, so with NULL as a value
-    // the left side determines nothing; an aggregate that never reads such a row
-    // gets this dependency back (`project_joined_aggregation`).
-    if forward_at_most_one
-        && left_nulling.is_empty()
-        && !effective_source_factors.is_empty()
-        && !right_active.is_empty()
-    {
-        dependencies.push(dependency(
-            effective_source_factors.clone(),
-            right_active.clone(),
-        ));
-    }
-    if reverse_at_most_one
-        && nulling.is_empty()
-        && !right_active.is_empty()
-        && !effective_source_factors.is_empty()
-    {
-        dependencies.push(dependency(
-            right_active.clone(),
-            effective_source_factors.clone(),
-        ));
-    }
-    if !reverse_at_most_one && nulling.is_empty() && !right_active.is_empty() {
-        for source in local_reverse_sources {
-            if !source.is_empty() {
-                dependencies.push(dependency(
-                    right_active.clone(),
-                    image(&left_images, source),
-                ));
-            }
-        }
-    }
+    let has_active = left.has_active() || (!left_only && right.has_active());
     let state = if left_only {
         left.state
     } else if left.state == ProjectGrainBasisState::Unknown
         || right.state == ProjectGrainBasisState::Unknown
     {
         ProjectGrainBasisState::Unknown
-    } else if !active.is_empty() {
+    } else if has_active {
         ProjectGrainBasisState::Factorized
     } else if matches!(
         empty_state,
@@ -730,15 +592,220 @@ pub fn _grain(
     } else {
         panic!("ValueError: Empty JOIN grain requires GLOBAL or UNKNOWN authority.");
     };
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        output: output.clone(),
+    let join = JoinGrain {
+        left: left.clone(),
+        right: right.clone(),
+        left_use: left_use.clone(),
+        right_use: right_use.clone(),
+        nulling: nulling.to_vec(),
+        left_nulling: left_nulling.to_vec(),
+        forward_at_most_one,
+        reverse_at_most_one,
+        named_left_input,
+        left_only,
+        local_reverse_sources: local_reverse_sources.to_vec(),
         state,
-        factors,
-        active,
-        dependencies,
-        origin_set: origin_set.unwrap_or(&left.origin_set).clone(),
-        witness: witness.clone(),
+        has_active,
+        expanded: Default::default(),
     };
-    grain.__post_init__();
-    (Arc::new(grain), right_active)
+    ProjectIRProvidedIntrinsicGrain::joined(
+        output,
+        state,
+        join,
+        origin_set.unwrap_or(&left.origin_set).clone(),
+        witness.clone(),
+    )
+}
+
+/// One immutable node per JOIN. Both paths into the same input retain their
+/// own use and NULL provenance. Only the parent's image is shared.
+pub(crate) struct JoinGrain {
+    left: Arc<ProjectIRProvidedIntrinsicGrain>,
+    right: Arc<ProjectIRProvidedIntrinsicGrain>,
+    left_use: JoinUseRef,
+    right_use: JoinUseRef,
+    nulling: Vec<JoinNodeRef>,
+    left_nulling: Vec<JoinNodeRef>,
+    forward_at_most_one: bool,
+    reverse_at_most_one: bool,
+    named_left_input: bool,
+    left_only: bool,
+    local_reverse_sources: Vec<Vec<ProjectGrainFactorIdentity>>,
+    state: ProjectGrainBasisState,
+    pub(crate) has_active: bool,
+    pub(crate) expanded: std::sync::OnceLock<ProjectGrainFacts>,
+}
+
+impl JoinGrain {
+    /// Build in postorder. No lock is held while resolving another node.
+    pub(crate) fn expanded(&self) -> &ProjectGrainFacts {
+        if let Some(value) = self.expanded.get() {
+            return value;
+        }
+        let mut pending = vec![self];
+        while let Some(&node) = pending.last() {
+            if let Some(parent) = [Some(&node.left), (!node.left_only).then_some(&node.right)]
+                .into_iter()
+                .flatten()
+                .filter_map(|parent| parent.join_image())
+                .find(|parent| parent.expanded.get().is_none())
+            {
+                pending.push(parent);
+            } else {
+                pending.pop();
+                node.expanded.get_or_init(|| node.expand());
+            }
+        }
+        self.expanded.get().expect("JOIN image built in postorder")
+    }
+
+    pub(crate) fn is_compiled(&self) -> bool {
+        matches!(self.left_use, JoinUseRef::Compiled(_))
+    }
+
+    pub(crate) fn expand(&self) -> ProjectGrainFacts {
+        type G = ProjectGrainFactorIdentity;
+        let left = &self.left;
+        let right = &self.right;
+        let left_use = &self.left_use;
+        let right_use = &self.right_use;
+        let named = self.named_left_input;
+        let left_only = self.left_only;
+        let nulling = &self.nulling;
+        let left_nulling = &self.left_nulling;
+        let forward_at_most_one = self.forward_at_most_one;
+        let reverse_at_most_one = self.reverse_at_most_one;
+        let local_reverse_sources = &self.local_reverse_sources;
+        let mut left_images: IndexMap<G, G> = IndexMap::new();
+        for factor in &left.factors {
+            let identity = &factor.identity;
+            let is_join = _is_join_factor(identity);
+            let image = if is_join && !named && left_nulling.is_empty() {
+                identity.clone()
+            } else {
+                let carried = is_join && !left_nulling.is_empty() && !named;
+                let introduction = if carried {
+                    _introduction_use(identity)
+                } else {
+                    left_use.clone()
+                };
+                let nulling_joins = if carried {
+                    let mut joins = _nulling_joins(identity);
+                    joins.extend(left_nulling.iter().cloned());
+                    joins
+                } else {
+                    left_nulling.to_vec()
+                };
+                let source = is_join.then_some(identity);
+                _join_factor(
+                    &_base_factor(identity),
+                    &introduction,
+                    &nulling_joins,
+                    source,
+                )
+            };
+            left_images.insert(identity.clone(), image);
+        }
+        let right_factors: &[Arc<ProjectGrainDomainFactor>] =
+            if left_only { &[] } else { &right.factors };
+        let right_images: IndexMap<G, G> = right_factors
+            .iter()
+            .map(|factor| {
+                let identity = &factor.identity;
+                let source = _is_join_factor(identity).then_some(identity);
+                (
+                    identity.clone(),
+                    _join_factor(&_base_factor(identity), right_use, nulling, source),
+                )
+            })
+            .collect();
+        let left_active: Vec<G> = left
+            .active
+            .iter()
+            .map(|item| left_images[item].clone())
+            .collect();
+        let right_active: Vec<G> = if left_only {
+            Vec::new()
+        } else {
+            right
+                .active
+                .iter()
+                .map(|item| right_images[item].clone())
+                .collect()
+        };
+        let active: Vec<G> = left_active.iter().chain(&right_active).cloned().collect();
+        let factors: Vec<Arc<ProjectGrainDomainFactor>> = left
+            .factors
+            .iter()
+            .map(|item| left_images[&item.identity].clone())
+            .chain(
+                right_factors
+                    .iter()
+                    .map(|item| right_images[&item.identity].clone()),
+            )
+            .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
+            .collect();
+        let dependency = |determinants: Vec<G>, dependents: Vec<G>| {
+            let fact = ProjectGrainDependencyFact {
+                determinants,
+                dependents,
+            };
+            fact.__post_init__();
+            Arc::new(fact)
+        };
+        let image = |images: &IndexMap<G, G>, values: &[G]| -> Vec<G> {
+            values.iter().map(|item| images[item].clone()).collect()
+        };
+        let right_dependencies: &[Arc<ProjectGrainDependencyFact>] =
+            if left_only { &[] } else { &right.dependencies };
+        let mut dependencies: Vec<Arc<ProjectGrainDependencyFact>> = left
+            .dependencies
+            .iter()
+            .map(|fact| (fact, &left_images))
+            .chain(right_dependencies.iter().map(|fact| (fact, &right_images)))
+            .map(|(fact, images)| {
+                dependency(
+                    image(images, &fact.determinants),
+                    image(images, &fact.dependents),
+                )
+            })
+            .collect();
+
+        // A JOIN that NULL-extends its left side (RIGHT, FULL) keeps every right row
+        // that matches no left row beside one NULL left part, so with NULL as a value
+        // the left side determines nothing; an aggregate that never reads such a row
+        // gets this dependency back (`project_joined_aggregation`).
+        if forward_at_most_one
+            && left_nulling.is_empty()
+            && !left_active.is_empty()
+            && !right_active.is_empty()
+        {
+            dependencies.push(dependency(left_active.clone(), right_active.clone()));
+        }
+        if reverse_at_most_one
+            && nulling.is_empty()
+            && !right_active.is_empty()
+            && !left_active.is_empty()
+        {
+            dependencies.push(dependency(right_active.clone(), left_active.clone()));
+        }
+        if !reverse_at_most_one && nulling.is_empty() && !right_active.is_empty() {
+            for source in local_reverse_sources {
+                if !source.is_empty() {
+                    dependencies.push(dependency(
+                        right_active.clone(),
+                        image(&left_images, source),
+                    ));
+                }
+            }
+        }
+
+        let facts = ProjectGrainFacts {
+            factors,
+            active,
+            dependencies,
+        };
+        facts.validate(self.state);
+        facts
+    }
 }

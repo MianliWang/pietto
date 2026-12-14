@@ -36,6 +36,7 @@ use crate::_project::project_ir::{
 };
 use crate::_project::project_ir_evaluation_context::ProjectIREvaluationContextStage;
 use crate::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContext;
+use crate::_project::project_ir_joins::JoinGrain;
 use crate::_project::project_ir_operators::{
     ProjectIRLogicalOperatorKind, ProjectIRLogicalOperatorOccurrence,
 };
@@ -545,37 +546,126 @@ pub struct ProjectIROutputDeterminationResult {
 pub struct ProjectIRProvidedIntrinsicGrain {
     pub output: ProjectIRRelationalRowOutput,
     pub state: ProjectGrainBasisState,
+    pub origin_set: Arc<dyn ProjectGrainOriginAuthority>,
+    pub witness: Witness,
+    image: GrainImage,
+}
+
+/// The ordered image includes every occurrence, even when several paths
+/// introduce the same underlying source. Compiled and base images are eager.
+#[derive(Clone)]
+pub struct ProjectGrainFacts {
     pub factors: Vec<Arc<ProjectGrainDomainFactor>>,
     pub active: Vec<ProjectGrainFactorIdentity>,
     pub dependencies: Vec<Arc<ProjectGrainDependencyFact>>,
-    pub origin_set: Arc<dyn ProjectGrainOriginAuthority>,
-    pub witness: Witness,
 }
+
+#[derive(Clone)]
+enum GrainImage {
+    Ready(Arc<ProjectGrainFacts>),
+    Join(Arc<JoinGrain>),
+}
+
+impl std::ops::Deref for ProjectIRProvidedIntrinsicGrain {
+    type Target = ProjectGrainFacts;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.image {
+            GrainImage::Ready(value) => value,
+            GrainImage::Join(join) => join.expanded(),
+        }
+    }
+}
+
+// A detached copy may be altered by a forge test or a compiled replay.
+// Never alter the original graph or its memoized evidence.
+impl std::ops::DerefMut for ProjectIRProvidedIntrinsicGrain {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let GrainImage::Join(join) = &self.image {
+            self.image = GrainImage::Ready(Arc::new(join.expanded().clone()));
+        }
+        let GrainImage::Ready(facts) = &mut self.image else {
+            unreachable!()
+        };
+        Arc::make_mut(facts)
+    }
+}
+
 crate::_project::project_ir::py_eq!(
     ProjectIRProvidedIntrinsicGrain; output, state, factors, active, dependencies
 );
 impl ProjectIRProvidedIntrinsicGrain {
-    /// py: line 263
-    pub fn __post_init__(&self) {
-        if !matches!(
-            self.state,
-            ProjectGrainBasisState::Factorized
-                | ProjectGrainBasisState::Global
-                | ProjectGrainBasisState::Unknown
-        ) {
-            panic!("ValueError: Provided grain requires one exact output state.");
-        }
-        #[allow(clippy::mutable_key_type)]
-        // identities hash by value; the lint sees an inner lock it never reads
-        let identities: HashSet<_> = self.factors.iter().map(|factor| &factor.identity).collect();
-        if self.active.iter().any(|item| !identities.contains(item)) {
-            panic!("ValueError: Active grain factors require the exact local universe.");
-        }
-        if self.state == ProjectGrainBasisState::Global && !self.active.is_empty() {
-            panic!("ValueError: GLOBAL provided grain has no active factors.");
+    pub(crate) fn joined(
+        output: &ProjectIRRelationalRowOutput,
+        state: ProjectGrainBasisState,
+        join: JoinGrain,
+        origin_set: Arc<dyn ProjectGrainOriginAuthority>,
+        witness: Witness,
+    ) -> Arc<Self> {
+        // Compiled replay validates the entire JOIN at construction.
+        let image = if join.is_compiled() {
+            GrainImage::Ready(Arc::new(join.expand()))
+        } else {
+            GrainImage::Join(Arc::new(join))
+        };
+        Arc::new(Self {
+            output: output.clone(),
+            state,
+            image,
+            origin_set,
+            witness,
+        })
+    }
+
+    pub(crate) fn join_image(&self) -> Option<&JoinGrain> {
+        match &self.image {
+            GrainImage::Ready(_) => None,
+            GrainImage::Join(join) => Some(join),
         }
     }
-    pub(crate) fn make(
+
+    /// Whether reading this grain's factors would still require expansion.
+    #[must_use]
+    pub fn is_deferred(&self) -> bool {
+        self.join_image()
+            .is_some_and(|join| join.expanded.get().is_none())
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
+        match &self.image {
+            GrainImage::Ready(facts) => !facts.active.is_empty(),
+            GrainImage::Join(join) => join.has_active,
+        }
+    }
+
+    pub(crate) fn preserving(
+        &self,
+        output: &ProjectIRRelationalRowOutput,
+        origin_set: Arc<dyn ProjectGrainOriginAuthority>,
+        witness: Witness,
+    ) -> Arc<Self> {
+        // A detached copy can carry a changed state or an altered list.
+        // Check every available fact without forcing a new path expansion.
+        let facts = match &self.image {
+            GrainImage::Ready(value) => Some(value.as_ref()),
+            GrainImage::Join(join) => join.expanded.get(),
+        };
+        ProjectGrainFacts::validate_available(self.state, self.has_active(), facts);
+        Arc::new(Self {
+            output: output.clone(),
+            state: self.state,
+            image: self.image.clone(),
+            origin_set,
+            witness,
+        })
+    }
+
+    /// py: line 263
+    pub fn __post_init__(&self) {
+        self.validate(self.state);
+    }
+
+    pub fn make(
         output: &ProjectIRRelationalRowOutput,
         state: ProjectGrainBasisState,
         factors: Vec<Arc<ProjectGrainDomainFactor>>,
@@ -587,14 +677,48 @@ impl ProjectIRProvidedIntrinsicGrain {
         let value = Self {
             output: output.clone(),
             state,
-            factors,
-            active,
-            dependencies,
+            image: GrainImage::Ready(Arc::new(ProjectGrainFacts {
+                factors,
+                active,
+                dependencies,
+            })),
             origin_set,
             witness,
         };
         value.__post_init__();
         Arc::new(value)
+    }
+}
+
+impl ProjectGrainFacts {
+    pub(crate) fn validate(&self, state: ProjectGrainBasisState) {
+        Self::validate_available(state, !self.active.is_empty(), Some(self));
+    }
+
+    fn validate_available(state: ProjectGrainBasisState, has_active: bool, facts: Option<&Self>) {
+        if !matches!(
+            state,
+            ProjectGrainBasisState::Factorized
+                | ProjectGrainBasisState::Global
+                | ProjectGrainBasisState::Unknown
+        ) {
+            panic!("ValueError: Provided grain requires one exact output state.");
+        }
+        if let Some(facts) = facts {
+            #[allow(clippy::mutable_key_type)]
+            // identities hash by value; the lint sees an inner lock it never reads
+            let identities: HashSet<_> = facts
+                .factors
+                .iter()
+                .map(|factor| &factor.identity)
+                .collect();
+            if facts.active.iter().any(|item| !identities.contains(item)) {
+                panic!("ValueError: Active grain factors require the exact local universe.");
+            }
+        }
+        if state == ProjectGrainBasisState::Global && has_active {
+            panic!("ValueError: GLOBAL provided grain has no active factors.");
+        }
     }
 }
 
@@ -2084,12 +2208,8 @@ pub fn build_project_ir_relational_property_stage(
                     };
                 let (keys, fds) =
                     _image_keys_and_fds(incoming, &output, &classes, &images, None, false);
-                let grain = ProjectIRProvidedIntrinsicGrain::make(
+                let grain = incoming.grain.preserving(
                     &output,
-                    incoming.grain.state,
-                    incoming.grain.factors.clone(),
-                    incoming.grain.active.clone(),
-                    incoming.grain.dependencies.clone(),
                     origin_set.clone(),
                     Witness::Tuple(vec![Witness::of(&incoming.grain), Witness::of(&operator)]),
                 );

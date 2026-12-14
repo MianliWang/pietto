@@ -261,7 +261,6 @@ crate::forge_copy!(
     pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockRowField { field_position, evidence, semantic_source, effective_nullability, introduction_use, nulling_joins, final_identity },
     pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties { relational, multiplicity, ordering, cardinality, effect },
     pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties { output, fields, value_classes, keys, fds, fd_index, grain },
-    pietto_project_core::_project::project_ir_relational_properties::ProjectIRProvidedIntrinsicGrain { output, state, factors, active, dependencies, origin_set, witness },
     pietto_project_core::_project::project_grain::ProjectGroupedGrainFactorIdentity { owner, operator, context, kind },
     pietto_project_core::_project::project_grain::ProjectJoinGrainFactorIdentity { base, introduction_use, nulling_joins, source_factor, kind },
     pietto_project_core::_project::project_table_function::ProjectTableFunctionRelation { definition, signature, arguments, row_count, columns, diagnostics, schema },
@@ -275,3 +274,9 @@ crate::forge_copy!(
     pietto_project_core::_project::project_multifact::ProjectAggregateFactOccurrence { identity, context, aggregate_result, aggregate, select_fact, selected_output_ordinal, stage_scalar_output, final_scalar_output, input_row_properties, result_row_properties, home_relation_properties, home_field, home_value_class, source_intrinsic_grain, result_intrinsic_grain },
     pietto_project_core::_project::project_multifact::ProjectMultiFactAnalysis { evaluation, base_relational, join_regions, facts, home_localities, non_concrete_regions, home_alignments, facts_by_context, facts_by_home_output },
 );
+
+impl Forge for pietto_project_core::_project::project_ir_relational_properties::ProjectIRProvidedIntrinsicGrain {
+    fn forge_copy(&self) -> Self {
+        self.clone()
+    }
+}

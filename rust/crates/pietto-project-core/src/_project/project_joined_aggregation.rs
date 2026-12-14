@@ -4817,13 +4817,13 @@ pub fn _build_grain_linkages(
     protections: &[Arc<ProjectJoinedGroupProtection>],
 ) -> Vec<Arc<ProjectJoinedAggregateGrainLinkage>> {
     let region = input_filter.joined_semantics.multifact_region();
-    let index = &region.grain_index;
     let final_grain = region.final_properties.relational.grain.clone();
     // An UNKNOWN grain has no contextual factors; only a result that already has a
     // group-key, aggregate or output issue reaches here with one.
     if aggregates.is_empty() || final_grain.state == ProjectGrainBasisState::Unknown {
         return Vec::new();
     }
+    let index = &region.grain_index;
     let protected: Vec<_> = protections
         .iter()
         .flat_map(|protection| protection.protected_factors.iter().cloned())

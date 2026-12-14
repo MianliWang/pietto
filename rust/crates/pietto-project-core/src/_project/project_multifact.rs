@@ -1634,6 +1634,10 @@ pub fn current_candidate_grounds(
 pub struct ProjectCurrentMultiFactRegion {
     pub region: Arc<ProjectCurrentJoinRegion>,
     pub final_properties: Arc<ProjectCurrentJoinProperties>,
+    evidence: std::sync::OnceLock<ProjectCurrentGrainEvidence>,
+}
+
+pub struct ProjectCurrentGrainEvidence {
     pub grain_index: Arc<ProjectGrainDependencyIndex>,
     pub actual_candidates: Vec<Arc<ProjectActualGrainCandidate>>,
 }
@@ -1650,28 +1654,38 @@ impl std::hash::Hash for ProjectCurrentMultiFactRegion {
     }
 }
 impl ProjectCurrentMultiFactRegion {
-    /// py: line 1140 (`__post_init__` computes `final_properties`, `grain_index`
-    /// and `actual_candidates` from `region`).
     pub fn new(region: Arc<ProjectCurrentJoinRegion>) -> Self {
-        let final_properties = region.final_properties.clone();
-        let index = _grain_index(&final_properties.relational.grain);
-        let mut candidates = Vec::new();
-        for (kind, evidence, factors, allow_empty) in current_candidate_grounds(&region) {
-            _add_actual_candidate(
-                &mut candidates,
-                &index,
-                kind,
-                evidence,
-                &factors,
-                allow_empty,
-            );
-        }
         Self {
+            final_properties: region.final_properties.clone(),
             region,
-            final_properties,
-            grain_index: index,
-            actual_candidates: candidates,
+            evidence: Default::default(),
         }
+    }
+}
+
+// Neither comparison nor localization is needed to check a plain projection.
+impl std::ops::Deref for ProjectCurrentMultiFactRegion {
+    type Target = ProjectCurrentGrainEvidence;
+
+    fn deref(&self) -> &Self::Target {
+        self.evidence.get_or_init(|| {
+            let index = _grain_index(&self.final_properties.relational.grain);
+            let mut candidates = Vec::new();
+            for (kind, evidence, factors, allow_empty) in current_candidate_grounds(&self.region) {
+                _add_actual_candidate(
+                    &mut candidates,
+                    &index,
+                    kind,
+                    evidence,
+                    &factors,
+                    allow_empty,
+                );
+            }
+            ProjectCurrentGrainEvidence {
+                grain_index: index,
+                actual_candidates: candidates,
+            }
+        })
     }
 }
 

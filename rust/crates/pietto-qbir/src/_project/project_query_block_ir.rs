@@ -6388,16 +6388,15 @@ pub fn resolved_grouped_relational_properties(
         )
     };
     let fds = _key_fds(output, &classes, &keys, Vec::new());
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        output: output.clone(),
+    let grain = ProjectIRProvidedIntrinsicGrain::make(
+        output,
         state,
         factors,
         active,
         dependencies,
-        origin_set: origins,
-        witness: grain_witness,
-    };
-    grain.__post_init__();
+        origins,
+        grain_witness,
+    );
     let value = ProjectIROutputRelationalProperties {
         fd_index: _compile_output_fd_index(output, &classes, &fds),
         output: output.clone(),
@@ -6405,7 +6404,7 @@ pub fn resolved_grouped_relational_properties(
         value_classes: classes,
         keys,
         fds,
-        grain: Arc::new(grain),
+        grain,
     };
     value.__post_init__();
     Ok(Arc::new(value))
@@ -6434,19 +6433,18 @@ pub fn _imaged_relational_properties(
         Some(operator.clone()),
         false,
     );
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        output: output.clone(),
-        state: incoming.grain.state,
-        factors: incoming.grain.factors.clone(),
-        active: incoming.grain.active.clone(),
-        dependencies: incoming.grain.dependencies.clone(),
-        origin_set: origins,
-        witness: pietto_project_core::py::Witness::Tuple(vec![
+    let grain = ProjectIRProvidedIntrinsicGrain::make(
+        output,
+        incoming.grain.state,
+        incoming.grain.factors.clone(),
+        incoming.grain.active.clone(),
+        incoming.grain.dependencies.clone(),
+        origins,
+        pietto_project_core::py::Witness::Tuple(vec![
             pietto_project_core::py::Witness::of(&incoming.grain),
             operator,
         ]),
-    };
-    grain.__post_init__();
+    );
     let value = ProjectIROutputRelationalProperties {
         fd_index: _compile_output_fd_index(output, &classes, &fds),
         output: output.clone(),
@@ -6454,7 +6452,7 @@ pub fn _imaged_relational_properties(
         value_classes: classes,
         keys,
         fds,
-        grain: Arc::new(grain),
+        grain,
     };
     value.__post_init__();
     Arc::new(value)
@@ -6954,16 +6952,15 @@ fn _with_origin_set(
     use pietto_project_core::_project::project_ir_relational_properties::{
         ProjectIROutputRelationalProperties, ProjectIRProvidedIntrinsicGrain,
     };
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        output: grain.output.clone(),
-        state: grain.state,
-        factors: grain.factors.clone(),
-        active: grain.active.clone(),
-        dependencies: grain.dependencies.clone(),
-        origin_set: origins,
-        witness: grain.witness.clone(),
-    };
-    grain.__post_init__();
+    let grain = ProjectIRProvidedIntrinsicGrain::make(
+        &grain.output,
+        grain.state,
+        grain.factors.clone(),
+        grain.active.clone(),
+        grain.dependencies.clone(),
+        origins,
+        grain.witness.clone(),
+    );
     let value = ProjectIROutputRelationalProperties {
         output: relational.output.clone(),
         fields: relational.fields.clone(),
@@ -6971,7 +6968,7 @@ fn _with_origin_set(
         keys: relational.keys.clone(),
         fds: relational.fds.clone(),
         fd_index: relational.fd_index.clone(),
-        grain: Arc::new(grain),
+        grain,
     };
     value.__post_init__();
     Arc::new(value)
@@ -6996,16 +6993,15 @@ fn _values_relational_properties(
         .iter()
         .map(|item| ProjectIROutputValueClass::new(&output, vec![item.clone()]))
         .collect();
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        output: output.clone(),
-        state: ProjectGrainBasisState::Unknown,
-        factors: Vec::new(),
-        active: Vec::new(),
-        dependencies: Vec::new(),
-        origin_set: origins.clone(),
-        witness: pietto_project_core::py::Witness::of(&pending.semantic_entry.origin),
-    };
-    grain.__post_init__();
+    let grain = ProjectIRProvidedIntrinsicGrain::make(
+        &output,
+        ProjectGrainBasisState::Unknown,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        origins.clone(),
+        pietto_project_core::py::Witness::of(&pending.semantic_entry.origin),
+    );
     let value = ProjectIROutputRelationalProperties {
         fd_index: _compile_output_fd_index(&output, &classes, &[]),
         output,
@@ -7013,7 +7009,7 @@ fn _values_relational_properties(
         value_classes: classes,
         keys: Vec::new(),
         fds: Vec::new(),
-        grain: Arc::new(grain),
+        grain,
     };
     value.__post_init__();
     Arc::new(value)
@@ -8822,17 +8818,15 @@ pub fn compiled_relational_properties(
         Arc::new(factor)
     };
     let provided = |state, factors: Vec<Arc<ProjectGrainDomainFactor>>, active| {
-        let grain = ProjectIRProvidedIntrinsicGrain {
-            output: row_output.clone(),
+        ProjectIRProvidedIntrinsicGrain::make(
+            &row_output,
             state,
             factors,
             active,
-            dependencies: Vec::new(),
-            origin_set: origins.clone(),
-            witness: Default::default(),
-        };
-        grain.__post_init__();
-        Arc::new(grain)
+            Vec::new(),
+            origins.clone(),
+            Default::default(),
+        )
     };
     let properties = |classes: Vec<_ValueClass>,
                       keys: Vec<Arc<ProjectIROutputCandidateKey>>,

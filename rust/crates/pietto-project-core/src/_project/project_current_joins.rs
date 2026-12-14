@@ -893,20 +893,18 @@ pub fn resolved_join_properties(
     let both_global = left.grain.state == ProjectGrainBasisState::Global
         && right.grain.state == ProjectGrainBasisState::Global;
     let node: &[JoinNodeRef] = std::slice::from_ref(node_ref);
-    let (grain, _) = _grain(
+    let grain = _grain(
         output,
         &left.grain,
         &right.grain,
         &input_uses[0],
         &input_uses[1],
-        None,
         if right_nulling { node } else { &[] },
         if left_nulling { node } else { &[] },
         forward_at_most_one,
         reverse_at_most_one,
         grain_witness,
         origin_set,
-        true,
         named_left_input,
         false,
         if kind == AuthoredJoinKind::Full && both_global {
@@ -988,20 +986,18 @@ pub fn resolved_left_subset_properties(
         .filter_map(|fact| _image_fd(fact, &images, &positions, output, fact.strength, witness))
         .collect();
     let fds = _key_fds(output, &classes, &[], inherited);
-    let (grain, _) = _grain(
+    let grain = _grain(
         output,
         &left.grain,
         &right.grain,
         &input_uses[0],
         &input_uses[1],
-        None,
         &[],
         &[],
         false,
         false,
         grain_witness,
         origin_set,
-        true,
         named_left_input,
         true,
         ProjectGrainBasisState::Global,
@@ -1319,10 +1315,8 @@ pub fn compiled_join_input_properties(
     if kept.len() == grain.dependencies.len() {
         return properties;
     }
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        dependencies: kept,
-        ..(**grain).clone()
-    };
+    let mut grain = (**grain).clone();
+    grain.dependencies = kept;
     grain.__post_init__();
     let replaced = ProjectIROutputRelationalProperties {
         grain: Arc::new(grain),
@@ -1427,6 +1421,9 @@ pub fn _local_reverse_factor_groups(
     grain: &ProjectIRProvidedIntrinsicGrain,
     introductions: &[JoinUseRef],
 ) -> Vec<Vec<ProjectGrainFactorIdentity>> {
+    if introductions.is_empty() {
+        return Vec::new();
+    }
     let mut groups: Vec<(JoinUseRef, Vec<ProjectGrainFactorIdentity>)> = Vec::new();
     for factor in &grain.active {
         if !_is_join_factor(factor) {

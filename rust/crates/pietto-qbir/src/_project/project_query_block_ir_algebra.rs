@@ -751,16 +751,15 @@ pub fn image_project_ir_join_properties(
             dependents,
         }));
     }
-    let grain = ProjectIRProvidedIntrinsicGrain {
-        output: row_output.clone(),
-        state: old.state,
+    let grain = ProjectIRProvidedIntrinsicGrain::make(
+        &row_output,
+        old.state,
         factors,
         active,
         dependencies,
-        origin_set: origins.clone(),
-        witness: pietto_project_core::py::Witness::of(source),
-    };
-    grain.__post_init__();
+        origins.clone(),
+        pietto_project_core::py::Witness::of(source),
+    );
     let properties = ProjectIROutputRelationalProperties {
         output: row_output,
         fields,
@@ -768,7 +767,7 @@ pub fn image_project_ir_join_properties(
         keys,
         fds,
         fd_index,
-        grain: Arc::new(grain),
+        grain,
     };
     properties.__post_init__();
     Ok(Arc::new(properties))

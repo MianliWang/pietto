@@ -3914,12 +3914,8 @@ pub fn _current_input_properties(
             Some(crate::py::Witness::of(authority)),
             false,
         );
-        let grain = props::ProjectIRProvidedIntrinsicGrain::make(
+        let grain = original.preserving(
             &row_output,
-            original.state,
-            original.factors.clone(),
-            original.active.clone(),
-            original.dependencies.clone(),
             Arc::clone(&original.origin_set),
             crate::py::Witness::of(authority),
         );
