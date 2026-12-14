@@ -62,11 +62,10 @@ observable even when the two result multisets agree on ordinary data.
   experiment does not establish that result. Return the trigger to the
   owner. Require a Gate 1 addendum before join search, R2 or R4. A caller's
   statistics snapshot may rank legal plans only, under Phase87's six laws.
-- **88F.** The design note returns a single-collection projection to the
-  owner for review. The proposed expansion has one row per element and
-  zero for an empty or absent collection. Retaining parent rows would
-  require an explicit left expansion. Multiplicity, naming and collisions
-  need approval before implementation.
+- **88F.** The owner reviewed the single-collection proposal and closed
+  it on December 14, 2026. Keep the existing `let o = unnest(p.orders)`.
+  Use `cross join o` for one row per order or `left join o on True` to
+  keep parents with no orders. Selecting a field introduces no expansion.
 - Keep the [deferred rules](route.md#deferrals) with their named owners.
   The tentative Phase93 inherits the proof-law questions. Phase89 has
   the framework for its paper. Changing the default requires the owner

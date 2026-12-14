@@ -1,16 +1,12 @@
 # Phase88 route — sub-phase 88A, opt-in rewrites
 
-Phase88 owns the Phase 88 row of the [roadmap](../../roadmap.md): a
-compile-time logical optimizer's memo, join-order search, equivalence
-rewrites over a closed rule set, and automatic flatten. Under PL.161
-(P88-1 A) it runs as three sub-phases, each with its own route section,
-decisions, completion audit and ledger, as PL.109 made 90A–90H: 88A, the
-opt-in rewrites that this route binds; 88B, join-order search with the
-memo and the statistics snapshot; 88F, automatic flatten. The row's text
-is unchanged (PL.102 (1)), and Phase88 stays open until the last
-sub-phase closes. Its boundary is PL.105's: compile time only, a choice
-only among forms proven equivalent to the authored query, and no
-connection to, observation of, hint to or execution of a database.
+The [roadmap](../../roadmap.md) assigns the compile-time optimizer to
+Phase88. PL.161 (P88-1 A) separated the opt-in rewrites in this route
+(88A), join-order search with a memo and a statistics snapshot (88B)
+and automatic flattening (88F). The owner closed the 88F proposal on
+December 14, 2026. 88B still needs a Gate 1 addendum. PL.105 limits
+the compiler to a choice among equivalent forms of the authored query.
+It never connects to, observes, hints or executes a database.
 
 ## Gate 0
 
@@ -123,12 +119,41 @@ P0 and the spikes D201, already used; reserve D249 for amends past a
 share, Gate 2 repairs and a second audit round. C, F and S follow the
 slice shares above; the verification lanes book none.
 
+## Join-order evidence for 88B
+
+The December 2026 experiment used PostgreSQL 18.6 at default planner
+settings. Each cell compared three legal orders on synthetic integer
+inner joins for 15 rounds. Ratios use the median of paired planning plus
+execution times. In the first 120 cells, putting the filtered input early
+won all 540 rounds with 9, 11 or 12 inputs and 1% retention. At 90%
+retention it lost on median time in five of the corresponding 36 cells.
+
+The independent data test fixed a rule before timing 48 new chain cells.
+Reverse a 9-, 11- or 12-input chain with a filter on its last input if
+each table has at least 1,000 rows, the largest has at most twice the
+smallest's count and each join column has at most 5% nulls and at least
+95 distinct values per 100 non-null rows. Otherwise keep authored order.
+All three orders preserved the output bags. Of the 36 selected cells,
+23 were faster than authored order and nine took over 5% longer with at
+least 12 losses in 15 rounds. This fails the required 80% win rate and
+zero such regressions against each alternative.
+
+Two unindexed nine-input cells had identical single-column histograms
+and the same 25 result rows. Moving the filter onto a key with 160
+matches on each side of the last edge changed the reverse-to-authored
+time ratio from 0.716 to 4.396. Earlier joins remove those matches.
+Seeing a different join tree therefore settles only part of the
+question. Before proposing a selector, show how an explicit compiler
+input distinguishes filter overlap and intermediate fan-out, then
+repeat the comparison on independent data including stale estimates.
+Keep authored order by default. No statistics interface is approved.
+
 ## Deferrals
 
 | Item | Owner | Trigger | Latest point |
 | --- | --- | --- | --- |
 | 88B: join-order search, the per-call memo, the statistics snapshot (format under Phase87's six laws), the "best" page, non-authored join trees, R2 and R4 | Phase88, 88B (ledger P88B) | its Gate 1 addendum; a probe showing a target that keeps an emitted join order with a gain | addendum to the owner at 88A's completion audit, or back to the owner with its trigger |
-| 88F: automatic flatten | Phase88, 88F (PL.102 (3)) | the lead's design note and its addendum | addendum at 88A's completion audit; landed or back to the owner by Phase88's completion audit |
+| 88F, automatic flattening | Owner decision of December 14, 2026 | Closed. Keep collection expansion and the choice of JOIN explicit. | No implementation scheduled |
 | Catalog constraints as compile-time evidence | Phase88, the sub-phase whose rule needs it (else the tentative Phase93) | a named rule needing a key the source cannot author | 88B's addendum, else Phase88's completion audit |
 | Foreign-key or inclusion declarations and `AT_LEAST_ONE` coverage | as above | a rule that needs coverage | as above |
 | Declared facts as premises | Phase88, a later rule-set version | the owner's answer on trust, or checked evidence reaching `emit-sql` | as above |
@@ -146,7 +171,7 @@ slice shares above; the verification lanes book none.
 ## Closure and handoff
 
 S6's completion audit closes 88A only. It hands 88B the marker, the
-certificate form and the verifier's role; 88F its design-note due date;
-the tentative Phase93 the law records; the owner the 88B and 88F
-addenda and the default-on question. Phase89 (paper, PL.161 P89-1 C)
-reads 88A's framework as its I88-1 to I88-7 answers.
+certificate form and the verifier's role. The tentative Phase93 inherits
+the law records. The 88B addendum and the default remain owner decisions.
+Phase89 (paper, PL.161 P89-1 C) reads 88A's framework as its I88-1 to
+I88-7 answers.

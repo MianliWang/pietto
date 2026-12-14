@@ -2537,3 +2537,18 @@ Keep `PIE-R2007`, both existing detail words and the members of `Outcome`.
 Never include a key value. Use a pair for the namespace and relation so
 a dot inside either identifier is unambiguous. `key_fields` follows the
 scan order. Both fields default to `None` and stay out of `repr`.
+
+## Explicit row counts and optimizer evidence — December 14, 2026
+
+The owner closed the current 88F proposal, superseding the automatic
+flattening follow-up in PL.102 (3) and PL.161 (6). Keep `unnest` and
+the authored JOIN. Adding a projected child field must not silently
+change the number of rows. There is no new keyword or empty-parent
+default. The owner also approved the existing `PIE-S2383` warning for a
+single ordinary LEFT JOIN in a project. Preserve the test location,
+diagnostic shape, SQL, status and exit code.
+
+For 88B and Phase89, test proposed choices on independent data before
+proposing a product change. Retain counterexamples and conditions for
+reconsideration. The experiment authorizes no new rule set, statistics
+interface, connection from the compiler or default change.

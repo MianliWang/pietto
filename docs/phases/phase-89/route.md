@@ -167,6 +167,41 @@ case-folding domain, `Float`, derived inputs read twice beyond LIMIT ties,
 P8's sizes. The raw evidence, harnesses and the oracle diff are owner-held
 working records outside Git.
 
+### Independent data check, December 2026
+
+On PostgreSQL 18.6 with the default planner, a second experiment
+compared synthetic integer queries for 15 rounds per cell, checking
+the full output bags before and after timing. The primary measure was
+the median paired ratio of planning plus execution time. SP-1 used
+execution alone. A win required a ratio at most 0.95 and at least
+12 faster rounds. A loss required at least 1.05 and 12 slower rounds.
+
+For 32 nine-input chains and stars, consider authored order A, two-hop
+TRANSFER X and a legal order C placing the filtered input early.
+The data varied size, skew, indexes and filter retention. Each ratio
+below is the median across cells. Win counts compare X to each baseline.
+
+| Retention | Cells | X/A | Wins | C/A | X/C | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| About 2% | 16 | 0.756 | 16 | 0.415 | 1.768 | 4 |
+| About 80% | 16 | 1.034 | 4 | 0.846 | 1.219 | 3 |
+
+X can win against A beyond the collapse limit. The compiler still
+lacks a reliable way to select it. On one 4,000-row star at high
+retention, X/A moved from 0.710 without indexes to 1.284 with indexes.
+The output was the same 3,072 rows. X read both additional inputs
+in all 480 plans. Require an independently tested selection rule that
+accounts for planning time and compares X with legal reordering as
+well as A before proposing a product change.
+
+Six further cells compared FULL with a three-input chain. With fan-out
+14, changing the fraction of middle rows matching both sides from 1%
+to 50% changed the total ratio from 0.832 to 1.145 despite identical
+single-column frequencies. At fan-out 6 and 1% matching, execution
+alone improved to 0.769 but the total rose to 1.178. Revisit FULL
+only with evidence for joint matches and the cost of shared CTEs.
+These data checks leave the deferrals and the public option unchanged.
+
 ## Deferrals
 
 "The optimizer-default Gate 1" is the Gate 1 of the release that turns the

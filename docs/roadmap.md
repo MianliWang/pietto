@@ -72,7 +72,7 @@ map.
 | 85 | PL.161 (3) opens exact sharing at a single project path. The manifest pin chain locks the bytes. [Package compilation](#package-compilation-pc) records when to revisit version selection and a separate lock file. See the [Phase85 route](phases/phase-85/route.md). |
 | 86 | RDKit/geospatial/sparse/DLPack/device-framework adapters; PL.161 (4) opens sparse COO (`to_scipy_coo`) and a DLPack ruling, the others deferral rows; see the [Phase86 route](phases/phase-86/route.md) |
 | 87 | Run-time verification of declared keys (PL.161 (5)), whose ownership table sends the statistics snapshot to Phase88's 88B, catalog constraints, declared facts as rewrite premises, foreign-key and inclusion dependencies and the chase to Phase88's Gate 1 or the tentative Phase93, and dbt data tests to the export line, and keeps new key spellings and data quality beyond keys as deferral rows. See the [Phase87 route](phases/phase-87/route.md). |
-| 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set; automatic flatten. See the [Phase88 route](phases/phase-88/route.md). |
+| 88 | Compile-time logical optimizer: memo, join-order/hypergraph search and equivalence rewrites over a closed rule set. See the [Phase88 route](phases/phase-88/route.md). |
 | 89 | SQL-expressible physical strategies for the Phase88 optimizer: Yannakakis semi-join reduction and exact predicate transfer; WCOJ and Free Join need an execution engine and stay out; see the [Phase89 route](phases/phase-89/route.md) |
 | 90 | The Rust rewrite in sub-phases 90A–90H: a Rust core behind a PyO3 shell, byte parity with `0.2.3`, native wheel matrix; releases `0.2.4` (PL.152) |
 
@@ -681,11 +681,11 @@ before its owner's Gate 1 takes it.
 | Multi-level collections and the refused nested combinations; a capture let that reads another capture let | the NestedRelation semantic owner and the ProjectSQLPlan owner; the scope and capture semantic owner; each at its first admission Gate 1 |
 | Nested `==`, ORDER BY and set-operation dedup, kept refused (D73.06) | the nested-value semantic owner, at the first Gate 1 that admits one |
 | Child-level recovery, R2 and nested sink effects | a later execution and recovery owner, after a durable coordinate, effect and ACK contract |
-| Decorrelation, automatic flatten, CSE and every other rewrite; the scalar-function effect catalog (D70.06) | Phase88; formal rewrite certification is the tentative Phase93 |
+| Decorrelation, CSE and every other rewrite; the scalar-function effect catalog (D70.06) | Phase88; formal rewrite certification is the tentative Phase93 |
 | [Cube export](spec/cube-export-v1.md) beyond alpha, including joins, primary keys and time-zone handling | the owner at `0.3.0`'s Gate 1, requalification by the lead at Cube Core 1.9 GA |
 | Cube export to other dialects, JSON or Python on a named request | export owner at `0.3.0`'s Gate 1 |
 | Key verification in saved and relay runs, catalog shortcuts, broader data checks and a change of default | [Phase87 deferrals](phases/phase-87/route.md#deferrals) |
-| Statistics and join ordering, new rewrite premises and automatic flatten | [Phase88 follow-up](phases/phase-88/route.md#deferrals) under separate decisions |
+| Statistics, join ordering and new rewrite premises | [Phase88 follow-up](phases/phase-88/route.md#deferrals) under separate decisions |
 | dbt export beyond its alpha ([dbt export](spec/dbt-export-v1.md)): data tests, `ref()` between models, a key outside the output, `uuid` columns, MySQL and SQLite, JSON or a Python API, a macOS writer | the export owner, each with the trigger of Phase84's deferral rows; data tests return to the owner at Phase84's completion audit (PL.161 EQ4 A) |
 | Wildcard imports, `constraint` and `derive` exports, qualified calls | the module owner, until a Gate 1 admits one (D74.12) |
 | Conversions other than `Float(value)` and `Text(value)` of an `Int` | their later owner; unscheduled |
