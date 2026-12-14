@@ -397,6 +397,19 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             )
         }
         Some("explain") => _run_explain_command(&namespace),
+        Some("capabilities") => {
+            let required = |name| ns_str(&namespace, name).expect("required argument");
+            let (code, report) =
+                pietto_emit::_project::project_sql_emission_cli::query_capabilities(
+                    &required("project"),
+                    &required("module"),
+                    &required("name"),
+                    &choice(&required("dialect")),
+                    &required("emission_contract"),
+                );
+            _write_stdout_bytes(&report)?;
+            Ok(code)
+        }
         Some("migrate") => _run_migrate(&path_of(
             &ns_str(&namespace, "path").expect("migrate requires its path"),
         )),
@@ -849,6 +862,66 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
                 .help("declaration name"),
         );
     }
+    let report = parser
+        .add_parser(
+            "capabilities",
+            Some("report check and SQL emission evidence for a project query as JSON"),
+        )
+        .expect("subparsers");
+    report.allow_abbrev = false;
+    let once = |option: &str| {
+        Arg::option(&[option]).custom(pietto_emit::_project::project_sql_emission_cli::_once)
+    };
+    let module = Type {
+        name: "module",
+        convert: |text| {
+            use pietto_project_core::_project::module_carrier::_is_normalized_project_relative_path;
+            if text.as_str().is_some() && _is_normalized_project_relative_path(text) {
+                Ok(Value::Str(text.clone()))
+            } else {
+                Err(TypeError::ArgumentType(
+                    "expected a normalized project-relative UTF-8 path".into(),
+                ))
+            }
+        },
+    };
+    let selector = Type {
+        name: "query",
+        convert: |text| {
+            if text
+                .as_str()
+                .is_none_or(|s| s.is_empty() || s.contains(['/', '\\', ':', '\0']))
+            {
+                Err(TypeError::ArgumentType(
+                    "expected a logical UTF-8 selector".into(),
+                ))
+            } else {
+                Ok(Value::Str(text.clone()))
+            }
+        },
+    };
+    report.add_argument(
+        once("--project")
+            .type_(PROJECT_ROOT_ARGUMENT)
+            .required()
+            .help("explicit schema 2 project root"),
+    );
+    report.add_argument(
+        once("--module")
+            .type_(module)
+            .required()
+            .help("project-relative module path"),
+    );
+    report.add_argument(once("--kind").choices(&["query"]).required());
+    report.add_argument(once("--name").type_(selector).required());
+    report.add_argument(once("--dialect").choices(&["postgres", "mysql"]).required());
+    report.add_argument(
+        once("--emission-contract")
+            .metavar("FILE")
+            .required()
+            .help("project-relative emission contract file"),
+    );
+    report.add_argument(once("--format").choices(&["json"]));
     parser
 }
 

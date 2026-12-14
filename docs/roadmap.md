@@ -36,6 +36,14 @@ safety. Future work must preserve established identity, complete
 collection, provenance, ordering, trust, and diagnostic boundaries unless a
 new explicit product decision changes them.
 
+## Priorities before Phase91
+
+Before opening any later phase, verify the
+[three work packages](decisions.md#work-before-phase91--december-14-2026)
+through Phase90 against their handoffs. Reconsider 88B and Phase89 only
+when independent measurements address the recorded regressions.
+Keep row expansion explicit.
+
 ## Future Roadmap v6
 
 These rows assign one phase-level owner to every retained subject. A row
@@ -239,20 +247,19 @@ them. [LSP diagnostics v1](spec/lsp-diagnostics-v1.md) describes the diagnostic
 protocol of `pietto lsp`, and
 [LSP editor facts v1](spec/lsp-editor-facts-v1.md) the hover, go-to-definition
 and document symbols that ED.01 and ED.02 selected, from an ephemeral
-in-process snapshot with the existing metadata formats unchanged; both are
-alpha contracts. The editor core work package E-C added formatting,
+in-process snapshot with the existing metadata formats unchanged. The
+diagnostic protocol is frozen. Editor features remain alpha. The editor core work package E-C added formatting,
 workspace symbols, import-path links, completion and the hover and
 definition facts that the analysis retains, all alpha, and closed on
 2026-11-16; its
 [completion audit](editor/ed03-completion-audit.md#handoff-to-the-next-editor-step)
 hands off what the next editor steps take. Each remaining step needs its own
-Gate 1. Still ahead are the
-capability facts, which get a new versioned capability document whose own
-Gate 1 records the weighing against the
-[semantic metadata artifact v1](spec/semantic-metadata-artifact-v1.md) (ED.06),
-in four layers (check, SQL emission, execution, result reading) and three
-states (unsupported, unknown, not qualified), read alike by editors and AI
-tools, with each backend filling its own profile.
+Gate 1. Extend the [ED.06 query capability report](spec/capability-report-v1.md)
+only with evidence for the particular backend and layer. It currently
+separates the project check and SQL emission for one PostgreSQL or MySQL
+query. Execution and result reading remain unknown. Further work includes
+other targets, qualification evidence and consumption by editors and AI
+tools. Keep unsupported, unknown and unqualified cases distinct.
 
 The owner's VS Code extension (`MianliWang/pietto-vscode-extension`) takes
 its diagnostics from `pietto lsp` and versions apart from Pietto, with a
@@ -630,8 +637,7 @@ PC and PC2 leave these to later owners:
 PC and PC2 closed with their
 [completion audit](package-compilation/completion-audit.md) after
 `0.2.5`'s publication. Its handoff keeps the owners and latest points
-above, gives S5 to a release after `0.2.5` and the ten-slowest profile to
-Phase84's midpoint, and lists on paper the public surfaces to keep,
+above and lists the public surfaces to keep,
 reshape or retire before the first stable release.
 
 ### Tests and maintenance
@@ -691,13 +697,12 @@ before its owner's Gate 1 takes it.
 | Conversions other than `Float(value)` and `Text(value)` of an `Int` | their later owner; unscheduled |
 | SQL-to-Pietto conversion | the tentative candidate 105 below |
 | SQLite RIGHT, FULL, CROSS and asof JOINs, a JOIN to a query or relation `let`, other `on` forms, `Float` keys, relationship matches, single-match obligations and `any` and `not any` reads; `qualify`, `lag`, `lead`, `ntile`, the value functions, `percent_rank`, `cume_dist`, a window `avg`, named windows, windows over grouped or joined rows, a window `sum` in another frame and `count()` with no partition or order key in a frame other than the default | a later SQLite Gate 1 with a use case; each untaken one a Phase82 freeze input (D78.14; [second tier record](phases/phase-78/route.md#b2-second-tier-record)) |
-| SQLite run-time guarded and `Float` arithmetic, `/` and `%`, and arithmetic that reads a parameter; arithmetic in `having`, as the argument of `min` or `max` and `abs` in an aggregate's argument, which `check` refuses on every target; `Text` that holds NUL; SQLite bundles, saved results, relay, jobs and R2; other SQLite builds and platforms; the SQLite capability-facts profile | a later Gate 1 with a use case for the arithmetic; the owner for what `check` refuses, since opening it changes the `check` that every target shares (D78.15 (1), P5 of the [second tier stops](phases/phase-78/route.md#b2-second-tier-order-and-stop-points)); a later SQLite execution Gate 1 for NUL; the later execution and recovery owners; the Phase82 support matrix, where each is not qualified; the editor capability-facts Gate 1; each untaken one a Phase82 freeze input ([B2 deferred owners](phases/phase-78/route.md#b2-deferred-owners)) |
+| SQLite run-time guarded and `Float` arithmetic, `/` and `%`, and arithmetic that reads a parameter; arithmetic in `having`, SQLite emission of arithmetic arguments to `min` or `max`, and `abs` in an aggregate's argument; `Text` that holds NUL; SQLite bundles, saved results, relay, jobs and R2; other SQLite builds and platforms; the SQLite capability-facts profile | a later Gate 1 with a use case for the arithmetic; the owner for what `check` refuses, since opening it changes the `check` that every target shares (D78.15 (1), P5 of the [second tier stops](phases/phase-78/route.md#b2-second-tier-order-and-stop-points)); a later SQLite execution Gate 1 for NUL; the later execution and recovery owners; the Phase82 support matrix, where each is not qualified; the editor capability-facts Gate 1; each untaken one a Phase82 freeze input ([B2 deferred owners](phases/phase-78/route.md#b2-deferred-owners)) |
 | The MySQL project `sum(Int)` forms that MC did not open | no target: an approved exception listed under J12 (3) in each release, and the Phase82 freeze ledger's MC.10 row (D77.76, MC.10; [MC completion audit](mysql-catchup/completion-audit.md#handoff)) |
 | The E4B `count`s that M1-4's fix leaves refused on MySQL: one under any other WHERE (`where x + w > 0.0`, `where id > 1`), beside an aggregate other than such a `count` (`count()`, `max(y)`) or a `let`, ordered, under HAVING, of a `let` name, a `count_distinct` and a composition, and under `bind_safe_literals` any such `count` under a WHERE | no target: kept refused and stated (owner, 2026-12-03; PL.130 (4), PL.132; [E4B's cells](language.md#mysql-float-wider-cells)) |
 | Every other position of PostgreSQL's E4 on MySQL, outside E4B's positions, such as two levels of nesting, `/` or an aggregate other than `count` of an operation, a `*` beside a header parameter or `Float` arithmetic in a JOIN `on` | no target (MC.04, MC.10, PL.68, PL.76) |
 | Three MySQL project forms that PostgreSQL emits: an `Int` `/` by an `Int` literal of magnitude 2 or more over any dividend that MySQL admits, beyond the [R08 cell](language.md#expressions) (sound, since such a quotient's magnitude is at most 2**62; which proofs count is the lead's choice under D77.31; a `my_bigint` product is refused before its division, PIE-B1002); an `Int` `sum` window through the guarded `SUM` (`avg` needs frames that do not slide or a `windowing_use_high_precision` premise); and `string_agg` through `GROUP_CONCAT`, with a length guard or a stated `group_concat_max_len` premise (D77.23) | candidates that the lead's MC2 draft lists for the owner to name or leave at MC2's Gate 1 (PL.98 (1)); refused until then, as [capabilities](capabilities.md) states (D74.09) |
 | The MySQL order of a key computed from enum values, a `nullif`, a `coalesce` or a conditional, which sorts by label text where an enum field over an `ENUM` column sorts by declaration order, and the MySQL comparison of enum values, which compares label text where PostgreSQL compares declaration order ([Sources and relations](language.md#sources-and-relations)) | the MySQL emission owner, at a Gate 1 after the Phase82 freeze; known limitations until then (owner for a `nullif` and for a comparison, the lead's reading for a `coalesce` and a conditional, 2026-12-04; PL.133 (3), (4), (5)) |
-| `verify_project_sql_plan` runs 38 times in one `compile_query` call on a one-relation fixture on PostgreSQL and 70 on MySQL, since that call's emission (32 checks; 64 on MySQL) and the serialization of its document in `pietto.execution` (5) run outside any call scope, beside the one check of its `prepare_live_template` scope; since [Phase81 P15](phases/phase-81/route.md#p15-record), `emit-sql --project` and `compile_sql` check each plan once per call | a release after `0.2.5`, at its Gate 1 (PL.156: PC2's measurement slice, S5, stays out of `0.2.5`): Phase81's P16 moved it to the Rust rewrite ([completion audit](phases/phase-81/completion-audit.md#open-items-and-deferrals)), and `0.2.4`, a parity switch, did not take it ([Phase90 audit](phases/phase-90/completion-audit.md#debts-and-untaken-items)), nor did `0.2.6`, the release of the external review's repairs (PL.161 (8)); reused only inside one public call (PL.40, D15; PL.50 Q6) |
 | A selective emission batch: any N named owners in one `compile_all_sql` or `emit-sql --project --all` call, beside today's exact AND filter of `module`, `kind` and `name` (one preparation per call, [Python compile API](spec/python-compile-api-v1.md)); reuse stays inside one public call (PL.50 Q6 A, D75.02), and a session or cache across calls stays with the tentative 91 below | the compile API owner, at the first Gate 1 with a named user, at the latest `0.3.0`'s Gate 1 (PL.161 (9), EXT-1 A); Phase88's keyword-only arguments on the same calls (P88-3) leave room for it and do not decide it |
 
 ## Phase82 freeze ledger
@@ -761,25 +766,22 @@ and implement them later:
   each form with reviewed SQL and a real-database run. The forms of D76.03
   stay refused, and MySQL FULL JOIN stays an approved non-support.
 
-These ARCHITECTURE_DECISIONs have no phase yet; both are inputs of the
-editor latency budget:
+These remaining costs inform the editor latency budget:
 
-- Linear project analysis of layered JOIN DAGs. When each relation JOINs the
-  relation before it and the one before that, a project's check time still
-  grows exponentially with the layers, because the grain kept for each JOIN
-  copies the grain factors of every path to its inputs (single files are not
-  affected, and no SQL or diagnostic is wrong). Sharing those factors is an
-  ARCHITECTURE_DECISION on the semantic identity of grain facts; the release
-  notes list it under the project-mode known limitations.
-- Sharing functional-dependency structure across JOIN steps (PMS-6). Every
-  JOIN step still images every FD of its inputs, so the cost grows faster than
-  the JOIN count; on 2026-11-04 the owner did not adopt the proposed sharing.
+- Bound the cost of consumers that need the complete list of JOIN paths.
+  Ordinary project checks can share input grain structure. Grouped analysis
+  and verification that require every factor can still encounter an
+  exponential number of paths. Preserve each occurrence and its evidence.
+- Measure consumers that request complete functional-dependency indexes
+  for many JOIN steps. Sharing the input structure within an analysis
+  still leaves each requested index responsible for its own witnesses.
 
 The differences from a single file that the
 [0.1.8 release notes](release-notes-archive.md#project-mode-quality-public-alpha-release-notes--018)
 list without a refused or failing `where` or `let:`, such as the order of some
-diagnostics, the severity of PIE-S2304 and ORDER BY keys after a SELECT error,
-have no scheduled home.
+diagnostics and the severity of PIE-S2304, have no scheduled home. After a
+SELECT error, only independently provable missing ORDER BY keys in simple
+queries are covered by the additional project diagnostic.
 
 The other [known limitations of 0.1.7](release-notes-archive.md#known-limitations)
 have no scheduled home yet.

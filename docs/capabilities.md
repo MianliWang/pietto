@@ -1,5 +1,10 @@
 # Capabilities by mode and target
 
+To check a particular query in a schema-version-2 project, use
+[`pietto capabilities`](spec/capability-report-v1.md) with its PostgreSQL
+or MySQL emission contract. It reports project checking and SQL emission
+separately.
+
 This page shows, for each feature family, whether `check` accepts it and
 `emit-sql` emits it in a single file (`check FILE`, `emit-sql FILE --dialect
 ...`) and in an explicit-module project (`schema_version = 2`,
@@ -19,11 +24,10 @@ meant for a second target therefore needs sources of that family and, in a
 project, an emission contract of its own for that target; a contract whose
 target family is not `--dialect`'s fails with `emission_contract_schema`
 ("Emission contract target family conflicts with --dialect.").
-It describes `0.2.6`, whose
-[release notes](release-notes.md#the-external-review-public-alpha-release-notes--026)
-give each change. Each row was recorded by running one
-plain example of the family through these commands, with a project emission
-contract that declares every premise
+This page includes changes on `main` after
+[`0.2.6`](release-notes.md#the-external-review-public-alpha-release-notes--026).
+Each row was recorded by running one plain example of the family through
+these commands, with a project emission contract that declares every premise
 ([project SQL emission](project-package.md#project-sql-emission)). A cell
 states what that example did. The [language reference](language.md) gives
 every rule and limit, and
@@ -95,10 +99,10 @@ cell marked "not in `0.2.2`" is new in `0.2.3`.
 | `from` another table or query of the file or project | yes | yes | yes | yes | [Single files and projects](language.md#single-files-and-projects) |
 | `select distinct` | yes for direct nullable or non-null `Int` fields of one typed `postgres.table` source, visible ORDER keys only | check PIE-S2334 on a MySQL source | yes | yes; of a `Float` field BLOCKED PIE-B1003 `distinct_field_comparison_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
 | `union all` and the other set operations | check PIE-S2334 | check PIE-S2334 | yes | yes; over `Float` rows, `union distinct`, `intersect` and `except` BLOCKED PIE-B1003 `set_row_equivalence_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
-| Relation blocks (`let name:`) | check PIE-S2345 | check PIE-S2345 | yes | yes | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
+| Relation blocks (`let name:`) | yes for a closed FROM or VALUES body | check PIE-S2345 with a MySQL source, refused PIE-S2345 with no source | yes | yes | [Relation blocks](language.md#typed-values-and-local-relations-in-a-single-file) |
 | Query header parameters of type `Bool`, `Int`, `Float` or `Text` (`query q(cutoff: Int):`) | check PIE-S2346 | check PIE-S2346 | yes | yes | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
 | Query header parameters of type `Decimal(p, s)`, `Date`, `Timestamp` or `UUID` (`query q(start: Timestamp):`) | check PIE-S2346 | check PIE-S2346 | yes | BLOCKED PIE-B1003 `query_parameter_type_not_admitted_on_target`, but yes for `Decimal(p, s)`, `Date` and `Timestamp` parameters read only in the SELECT and WHERE positions that [language](language.md#query-header-parameters-in-explicit-module-projects) states, in a query that declares no `UUID` | [0.1.10](release-notes-archive.md#typed-project-query-parameters), [0.1.12](release-notes-archive.md#mysql-project-decimal-date-and-timestamp-parameters) |
-| Typed `values(...)` | check PIE-S2347 | check PIE-S2347 | yes | BLOCKED PIE-B1003 `zero_physical_source_not_admitted_on_target` | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
+| Typed `values(...)` | yes, including zero rows | refused PIE-S2347 with no source, check PIE-S2347 with a MySQL source | yes | BLOCKED PIE-B1003 `zero_physical_source_not_admitted_on_target` | [Typed VALUES](language.md#typed-values-and-local-relations-in-a-single-file) |
 | `generate_series` | check PIE-S2352 | check PIE-S2352 | yes | BLOCKED PIE-B1003 `table_function_not_admitted_on_target` | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
 | Relation reads `x in name`, `exists name`, `scalar name.f` | check PIE-S2350, PIE-S2349, PIE-S2348 | as PostgreSQL | yes | yes, except a `Float` `x in name` or `x not in name` in a WHERE whose `name` is a let with `capture` lines BLOCKED PIE-B1003 `membership_type_pair_not_admitted` | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013), [0.1.12](release-notes-archive.md#mysql-float-membership-in-a-let-with-capture-lines) |
 | A `Float` literal list whose value and an option both read rows (`ratio not in (ratio)`) | yes | yes | yes | BLOCKED PIE-B1003 `membership_type_pair_not_admitted`; yes when the value reads no row or no option does (`ratio in (0.0, -0.0)`) | [0.1.11](release-notes-archive.md#mysql-float-literal-list-membership-over-two-row-reads) |
@@ -144,6 +148,7 @@ refused alike for every target.
 | Feature | Single file, SQLite | Stated in |
 | --- | --- | --- |
 | A `sqlite.table("name")` source that names one bare table | yes | [SQLite single files](language.md#sqlite-single-files) |
+| A closed relation block or typed VALUES | check PIE-S2345 or PIE-S2347 with a SQLite source, refused PIE-S2345 or PIE-S2347 with no source | [Relation blocks](language.md#typed-values-and-local-relations-in-a-single-file) |
 | A `sqlite.table` string with a dot, or an empty string | check PIE-S2306 at the string | [SQLite single files](language.md#sqlite-single-files) |
 | `where`, `select`, `order by`, `limit` over `Int`, `Text`, `Bool` and `Float` fields, with fields, unsigned literals, `==`, `!=`, `<`, `<=`, `>` and `>=` between two values of one type, `and`, `or`, `not`, `is None` and `is not None` | yes; a `Bool` literal is `1` or `0`, and every ascending key ends with `NULLS LAST` and every descending key with `NULLS FIRST` | [SQLite single files](language.md#sqlite-single-files) |
 | `group by` fields, `count`, `count_distinct` of an `Int`, `Text` or `Bool` field, `min` and `max` of an `Int` or `Float` field or of a `let` that renames one, and `avg` of an `Int` field | yes; `avg` is `AVG(CAST(x AS REAL))`, whose last bits, or more when values cancel, may differ from PostgreSQL's and MySQL's; `max(w)` after `let w = qty` writes ``MAX(`orders`.`qty`)``, which is not in `0.2.2` | [SQLite single files](language.md#sqlite-single-files) |

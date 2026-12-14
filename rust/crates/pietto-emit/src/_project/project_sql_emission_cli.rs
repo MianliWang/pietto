@@ -692,6 +692,26 @@ pub fn _emit_selected(
     read_sources_only: bool,
     as_main: bool,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
+    let (at, frames) = selection_depth(as_main);
+    let context = match _prepared(project, contract, frames) {
+        Ok(context) => context,
+        Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
+    };
+    emit_from_context(
+        &context,
+        module,
+        kind,
+        name,
+        dialect,
+        policy,
+        rewrite_rules,
+        read_sources_only,
+        as_main,
+        at,
+    )
+}
+
+fn selection_depth(as_main: bool) -> (u32, u32) {
     // This Python frame's depth: on `emit-sql --project` the console script, `main`, `_main`,
     // `_run_project_emit_sql`, `run_project_emit_sql`, `call`, `_run_project_emit_sql_single`,
     // `emit_project` and this (9); on the compile entry (`as_main`) called from a script's top
@@ -704,10 +724,21 @@ pub fn _emit_selected(
         deeper.saturating_add(if as_main { 5 } else { 9 })
     });
     let frames = 1000_u32.saturating_sub(at.saturating_add(3));
-    let context = match _prepared(project, contract, frames) {
-        Ok(context) => context,
-        Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
-    };
+    (at, frames)
+}
+
+fn emit_from_context(
+    context: &_EmissionContext,
+    module: &PyStr,
+    kind: &str,
+    name: &PyStr,
+    dialect: &str,
+    policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
+    read_sources_only: bool,
+    as_main: bool,
+    at: u32,
+) -> (Outcome, _Protected, Option<bool>, bool) {
     let package_root = context.package_compilation.is_some();
     let owners: Vec<&Arc<ProjectDeclarationOccurrence>> = context
         .owners
@@ -747,7 +778,7 @@ pub fn _emit_selected(
     let owner_frames = i64::from(at) + 1;
     let outcome = _emit_owner_at(
         owner_frames,
-        &context,
+        context,
         owners[0],
         dialect,
         policy,
@@ -763,7 +794,7 @@ pub fn _emit_selected(
             pairing::closed(|| {
                 _emit_owner_at(
                     owner_frames,
-                    &context,
+                    context,
                     owners[0],
                     dialect,
                     policy,
@@ -775,6 +806,135 @@ pub fn _emit_selected(
         .is_ok_and(|again| status(&again) == "VERIFIED")
     });
     (outcome, context.protected.clone(), main_emits, package_root)
+}
+
+/// Project one selection from the same checked inputs and final serialized
+/// emission as the SQL command. No second check or database access.
+pub fn query_capabilities(
+    project: &PyStr,
+    module: &PyStr,
+    name: &PyStr,
+    dialect: &str,
+    contract: &PyStr,
+) -> (i64, Vec<u8>) {
+    entry(|| {
+        let mut checked = None;
+        let (depth, frames) = selection_depth(false);
+        let selected = encoded_project(project).and_then(|root| {
+            prepare_context(
+                &root,
+                contract,
+                frames,
+                ProjectAdmission::Default,
+                &mut checked,
+            )
+        });
+        let outcome = match selected {
+            Ok(context) => {
+                emit_from_context(
+                    &context,
+                    module,
+                    "query",
+                    name,
+                    dialect,
+                    ProjectSQLLiteralPolicy::PreserveLiterals,
+                    "off",
+                    false,
+                    false,
+                    depth,
+                )
+                .0
+            }
+            Err(common) => Outcome::EmissionOutcome(common),
+        };
+        let document = loads(&serialize_emission(&outcome));
+        let status = text(at(&document, "status"));
+        let items = |key| {
+            if has(&document, key) {
+                list(at(&document, key))
+            } else {
+                &[]
+            }
+        };
+        // Keep every witness, in emitted order. Only the explicit target
+        // prohibition establishes non-support. Missing evidence does not.
+        let blockers = items("blockers");
+        let string = |s: &str| Value::Str(s.into());
+        let limitation = if status == "VERIFIED" {
+            Value::Null
+        } else if dialect == "mysql"
+            && blockers.iter().any(|b| {
+                text(at(b, "code")) == "PIE-B1003"
+                    && text(at(at(b, "subject"), "detail"))
+                        == "mysql_full_join_approved_non_support"
+            })
+        {
+            string("unsupported")
+        } else {
+            string("unknown")
+        };
+        let reasons = blockers
+            .iter()
+            .map(|b| {
+                object(vec![
+                    ("code", at(b, "code").clone()),
+                    ("detail", at(at(b, "subject"), "detail").clone()),
+                    ("location", at(b, "location").clone()),
+                    ("related_locations", at(b, "related").clone()),
+                ])
+            })
+            .collect();
+        // Allowlist the public fields. Neither the artifact nor free text,
+        // source values, or physical paths belong to the report.
+        let project_fields = |key, fields: &[&str]| {
+            Value::Array(
+                items(key)
+                    .iter()
+                    .map(|item| {
+                        object(
+                            fields
+                                .iter()
+                                .map(|&field| (field, at(item, field).clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let selection = object(vec![
+            ("module", Value::Str(module.clone())),
+            ("kind", string("query")),
+            ("name", Value::Str(name.clone())),
+            ("dialect", string(dialect)),
+        ]);
+        let unknown = || object(vec![("limitation", string("unknown"))]);
+        let report = object(vec![
+            ("format", string("pietto.capabilities.v1")),
+            ("selection", selection),
+            (
+                "check",
+                object(vec![("ok", checked.map_or(Value::Null, Value::Bool))]),
+            ),
+            (
+                "sql_emission",
+                object(vec![
+                    ("status", string(&status)),
+                    ("limitation", limitation),
+                    ("blockers", Value::Array(reasons)),
+                ]),
+            ),
+            ("execution", unknown()),
+            ("result_reading", unknown()),
+            (
+                "diagnostics",
+                project_fields("diagnostics", &["code", "severity", "location"]),
+            ),
+            ("cli_errors", project_fields("cli_errors", &["kind"])),
+        ]);
+        let mut bytes = canonical_bytes(&report);
+        bytes.push(b'\n');
+        (exit_code(&status), bytes)
+    })
 }
 
 /// py: `_project/project_sql_emission_cli.py:549`; `ast` is the project's arena (one per call).
@@ -810,17 +970,20 @@ pub(crate) fn _prepared(
     contract: &PyStr,
     frames: u32,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
-    match pyvalue::os::fsencode(project) {
-        Ok(root) => _prepare_emission_context_at(&root, contract, frames),
-        Err(_) => Err(_emission_failure(
+    _prepare_emission_context_at(&encoded_project(project)?, contract, frames)
+}
+
+fn encoded_project(project: &PyStr) -> Result<PathBuf, Arc<EmissionOutcome>> {
+    pyvalue::os::fsencode(project).map_err(|_| {
+        _emission_failure(
             "INPUT_REJECTED",
             &[],
             &[input_error(
                 "project_root",
                 "Project root could not be pinned.",
             )],
-        )),
-    }
+        )
+    })
 }
 
 /// `os.stat(path)`'s `(st_dev, st_ino)`; callers only test it or compare it.
@@ -888,6 +1051,22 @@ pub fn _prepare_emission_context_at(
     contract: &PyStr,
     frames: u32,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    prepare_context(
+        project,
+        contract,
+        frames,
+        ProjectAdmission::PackageRoot,
+        &mut None,
+    )
+}
+
+fn prepare_context(
+    project: &Path,
+    contract: &PyStr,
+    frames: u32,
+    admission: ProjectAdmission,
+    checked: &mut Option<bool>,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
         _emission_failure("INPUT_REJECTED", diagnostics, &[Arc::new(error)])
     };
@@ -899,14 +1078,13 @@ pub fn _prepare_emission_context_at(
     let mut ast = Ast::new();
     // shortcut: check_project_parse_only does not raise (Python's OSError and ValueError, which
     // this maps to project_root "Project root could not be pinned."): no Rust path fails there.
-    // Native only: a schema-4 root is admitted and compiles as its package tree (PC6).
     let parsed = _parse_only_admitted(
         &mut ast,
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
         &indexmap::IndexMap::new(),
         &std::collections::BTreeSet::new(),
         frames,
-        ProjectAdmission::PackageRoot,
+        admission,
     );
     let mut diagnostics = parsed.diagnostics.clone();
     let unnamed: Vec<PyStr> = parsed
@@ -985,6 +1163,7 @@ pub fn _prepare_emission_context_at(
     let found = &contract_state.physical_identity;
     protected.push((contract_path, (found.device, found.inode)));
     if !parsed.ok() {
+        *checked = Some(false);
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
     }
     let scripts: Vec<Id<Script>> = parsed
@@ -1019,6 +1198,7 @@ pub fn _prepare_emission_context_at(
             completed
         }
         ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(completed) => {
+            *checked = Some(false);
             return Err(_normalized_failure(
                 "BLOCKED",
                 &completed.diagnostics,
@@ -1028,6 +1208,7 @@ pub fn _prepare_emission_context_at(
             ));
         }
     };
+    *checked = Some(completed.ok);
     if !completed.ok {
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
     }

@@ -40,6 +40,9 @@ From the freeze release `0.2.3`, these pages are Pietto's public contracts:
   [projects and packages](../project-package.md);
 - this policy and the [support matrix](support-matrix-v1.md).
 
+The [query capability report v1](capability-report-v1.md) joins this scope
+from the release that introduces the command.
+
 Every other page is a historical record and promises nothing beyond the
 sentences that the [freeze ledger](../roadmap.md#phase82-freeze-ledger)
 names. The contract pages incorporate, as they stand at the freeze release

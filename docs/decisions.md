@@ -2552,3 +2552,46 @@ For 88B and Phase89, test proposed choices on independent data before
 proposing a product change. Retain counterexamples and conditions for
 reconsideration. The experiment authorizes no new rule set, statistics
 interface, connection from the compiler or default change.
+
+## Work before Phase91 — December 14, 2026
+
+The owner placed the remaining work through Phase90 ahead of all later
+phases. Keep the order of compiler performance, language and diagnostics,
+then editor capability facts. Review deferred topics against their own
+entry conditions. Phase91 and later work remains unscheduled.
+
+Within a single project analysis, JOINs may share their input structure
+and expand path evidence on demand. Preserve every path's identity, order,
+multiplicity, NULL extensions and witnesses. Coalescing paths by their
+underlying field would conflate self-joins. Reducing only the cost of
+copying each factor would still require a copy for every path. S5 uses
+the existing call-local verification scope under PL.50 Q6. There is no
+cross-call state.
+
+The owner approved explicitly typed VALUES and noncapturing local
+relation lets in single files for PostgreSQL. Reuse the existing syntax
+and VALUES checks, including typed empty relations. Preserve local scope,
+reject cycles and unused bindings, and emit a local relation only as a
+dependency of its reader. No new capture, backend, project syntax or
+semantic metadata format follows from this decision.
+
+For PMS-6, the owner reopened the earlier deferral. Share the JOIN inputs
+of functional dependencies for this analysis only. Keep the field mapping
+and proof at every step and build a complete index when a reader needs it.
+Eagerly indexing each intermediate step repeats earlier work. A single
+global index would lose the boundaries between steps.
+
+After a SELECT error, report an independent missing ORDER BY key in a
+simple project query only when the available input and output names prove
+it is unrelated. A reference to a failed output must not cause a second
+diagnostic. Keep existing diagnostic ordering and severity rules.
+
+For ED.06, the owner chose a separate
+[query capability report](spec/capability-report-v1.md) for explicit
+schema 2 modules, PostgreSQL and MySQL. Semantic metadata v1 describes a
+single file through IR construction. It has no project, target or emission
+contract and cannot represent a target refusal. Editor snapshots may
+describe incomplete inputs. Use the project emission command's checked
+inputs and final outcome for one selection. Preserve missing evidence as
+unknown. A successful emission alone proves neither execution nor result
+reading. This step adds no editor transport or execution probe.

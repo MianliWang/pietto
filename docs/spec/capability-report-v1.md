@@ -1,0 +1,123 @@
+# Query capability report v1
+
+Use `pietto capabilities` to ask whether a project checks and whether Pietto
+can emit SQL for **one query** under a particular emission contract. A project
+can pass checking while its MySQL FULL JOIN still prevents emission. The
+report keeps these answers separate.
+
+## Invocation
+
+```text
+pietto capabilities --project ROOT --module MODULE --kind query --name NAME \
+    --dialect {postgres,mysql} --emission-contract FILE [--format json]
+```
+
+The project must use explicit modules (`schema_version = 2`). Specify a
+nonempty root and give the module and contract paths relative to it.
+The module path and query name must be nonempty UTF-8 strings without
+NUL. Use a normalized module path with `/` separators, no drive prefix and
+no empty, `.` or `..` component. The query name cannot contain `/`, `\` or
+`:`.
+
+Give each required option exactly once. JSON is the only output format
+and the default. Missing required options, repeated or abbreviated
+options, unsupported choices, positional arguments and
+other options such as `--all` or `--output` are usage errors. They give exit 2,
+usage information on stderr and empty stdout.
+
+For a valid invocation the command writes one UTF-8 JSON object followed by
+a newline to stdout and leaves stderr empty. It uses the same project inputs,
+selector and emission contract as
+[`emit-sql --project`](project-cli-json-v2.md#emit-sql-result), with literal
+policy `preserve` and rewrite rules `off`. It connects to no database.
+
+| `sql_emission.status` | Exit | Meaning |
+| --- | --- | --- |
+| `VERIFIED` | 0 | The selected query can be emitted under this contract. |
+| `BLOCKED` | 1 | Project diagnostics or SQL emission blockers prevent emission. |
+| `INPUT_REJECTED` | 2 | An input was rejected, for example an unreadable contract or a selector matching no query. |
+
+## Reading the report
+
+Suppose `demo/main.pietto` defines a query named `result` with a FULL JOIN
+on line 7 and `demo/contract.json` maps its sources for MySQL.
+
+```bash
+pietto capabilities --project demo --module main.pietto --kind query \
+    --name result --dialect mysql --emission-contract contract.json
+```
+
+The project checks, but MySQL emission explicitly excludes this JOIN.
+The command exits 1. All fields in the report below are required. The
+object is indented here for readability.
+
+```json
+{
+  "format": "pietto.capabilities.v1",
+  "selection": {
+    "module": "main.pietto",
+    "kind": "query",
+    "name": "result",
+    "dialect": "mysql"
+  },
+  "check": {"ok": true},
+  "sql_emission": {
+    "status": "BLOCKED",
+    "limitation": "unsupported",
+    "blockers": [
+      {
+        "code": "PIE-B1003",
+        "detail": "mysql_full_join_approved_non_support",
+        "location": {
+          "path": "main.pietto",
+          "line": 7,
+          "column": 17,
+          "end_line": 7,
+          "end_column": 35
+        },
+        "related_locations": []
+      }
+    ]
+  },
+  "execution": {"limitation": "unknown"},
+  "result_reading": {"limitation": "unknown"},
+  "diagnostics": [],
+  "cli_errors": []
+}
+```
+
+`selection` identifies the requested module, kind, name and dialect, even
+when selection fails. `check.ok` records the project check within this
+invocation. It is `true` after a successful check, `false` on a syntax or
+semantic failure, and `null` when the command has no check result. A missing
+contract or a project root that the system cannot open can leave it
+`null`. A missing query after checking succeeded leaves it `true`. These
+cases give `INPUT_REJECTED`.
+
+`sql_emission.limitation` is `null` for `VERIFIED`. It is `unsupported` if any
+blocker pairs `PIE-B1003` with `mysql_full_join_approved_non_support`.
+Every other refusal gives `unknown`, including the same code with
+`target_release_not_reviewed`. This distinction keeps a lack of evidence,
+such as a missing source mapping, separate from an explicit target exclusion.
+
+Each array preserves order and repeated occurrences, including when several
+blockers contribute to one verdict. Empty arrays are present.
+
+- `sql_emission.blockers` retains each emission blocker's `code`,
+  `subject.detail` as `detail`, `location` and `related` as `related_locations`.
+  Locations keep their original paths and spans. An absent location remains
+  `null`.
+- `diagnostics` retains each emission diagnostic's `code`, `severity` and
+  `location`. Warnings can accompany success.
+- `cli_errors` retains each [CLI error](project-cli-json-v2.md#cli-error-object)'s
+  `kind`.
+
+## Limits
+
+Execution and result reading always report `unknown`. The command neither
+executes SQL nor reads results. It has no platform qualification input.
+Consult the [support matrix](support-matrix-v1.md) separately. Use
+`emit-sql` for the SQL, parameter descriptions, full messages and suggestions.
+Run the command again when the project, contract, selection or compiler
+changes. This report adds no fields to existing check, emission, semantic
+metadata or editor documents.

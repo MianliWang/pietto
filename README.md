@@ -246,8 +246,12 @@ gives every rule and limit.
   [single-file JOIN limits](https://github.com/MianliWang/pietto/blob/main/docs/language.md#single-file-joins).
   An aggregate over JOIN rows must be one that `check` proves free of JOIN
   fan-out.
-- `pietto fmt` formats a file; `pietto explain FILE` prints the semantic
-  metadata of a file whose relations have no JOINs.
+- On `main` after `0.2.6`, PostgreSQL single files can use
+  [typed VALUES and local relations](https://github.com/MianliWang/pietto/blob/main/docs/language.md#typed-values-and-local-relations-in-a-single-file)
+  and select distinct `Int` columns from one typed source.
+- `pietto fmt` formats a file. `pietto explain FILE` prints semantic
+  metadata for files within its scope, which excludes JOINs, typed
+  VALUES and local relation blocks.
 - SQLite: `emit-sql FILE --dialect sqlite` writes SQLite SQL for a
   flat subset of one-table files, as text or CLI JSON v1, qualified on one
   measured SQLite build, and `emit-sql --project ... --dialect sqlite`
@@ -267,11 +271,10 @@ gives every rule and limit.
 - Modules that `import` and `export` declarations, `def` functions and
   relationships included; `check --project` and `fmt --project` cover every
   module.
-- Forms that a single file refuses: `select distinct`, `union all` and the
-  other set operations, relation blocks (`let name:`), relation reads
-  (`x in name`, `exists name`, `scalar name.f`), query header parameters,
-  typed `values(...)`, `generate_series`, and nested results with `collect`
-  and `unnest`.
+- Broader `select distinct` support, `union all` and the other set
+  operations, relation blocks with `capture`, relation reads (`x in name`,
+  `exists name`, `scalar name.f`), query header parameters, `generate_series`,
+  and nested results with `collect` and `unnest`.
 - `emit-sql --project` compiles one table or query, or all of them with
   `--all`, against an emission contract (see Project SQL emission below).
   `--all --output DIR` writes files on supported Linux filesystems and, from
@@ -285,6 +288,10 @@ gives every rule and limit.
   emit, list and format only the root package's own; a module imports from a
   direct dependency with a `package:` target
   ([compiling a package-root project](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#compiling-a-package-root-project)).
+- On `main` after `0.2.6`,
+  [`pietto capabilities`](https://github.com/MianliWang/pietto/blob/main/docs/spec/capability-report-v1.md)
+  reports whether a schema-version-2 project checks and whether a selected
+  query emits SQL under a PostgreSQL or MySQL emission contract.
 
 **PostgreSQL first, MySQL behind.** New forms reach PostgreSQL first; until a
 form reaches MySQL, it fails closed with a deterministic diagnostic.
@@ -473,8 +480,8 @@ starts; none of it is a promise or a date.
 | `0.2.7` | SciPy sparse COO output: `pietto.interop.to_scipy_coo` (Phase86) |
 | later `0.2.x` | Other work from Phases 84 to 89 includes packages fetched by pin from a folder or over HTTPS, export to dbt and Cube, exact sharing of dependencies, run-time checks of declared keys and the compile-time optimizer's first rewrites. A dbt to Pietto migration tool is planned after the export |
 
-The editor support ships on its own extension versions; capability facts are
-still ahead.
+The editor extension ships on its own schedule. Showing the CLI's query
+capability report in the editor remains future work.
 
 ## Documentation
 
@@ -491,13 +498,14 @@ still ahead.
 - [Roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md)
 - [Development](https://github.com/MianliWang/pietto/blob/main/docs/development.md)
 
-Public contracts, from the freeze release `0.2.3`, beside the language,
+Current public contracts, beside the language,
 project and package, execution, interoperability and editor guides above:
 [compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md),
 [support matrix](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md),
 [CLI JSON v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/cli-json-v1.md),
 [diagnostics](https://github.com/MianliWang/pietto/blob/main/docs/spec/diagnostics.md),
 [project JSON v2](https://github.com/MianliWang/pietto/blob/main/docs/spec/project-cli-json-v2.md),
+[query capability report v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/capability-report-v1.md),
 [semantic metadata artifact v1](https://github.com/MianliWang/pietto/blob/main/docs/spec/semantic-metadata-artifact-v1.md),
 [configuration](https://github.com/MianliWang/pietto/blob/main/docs/spec/pietto-config-v1.md),
 [golden fixtures](https://github.com/MianliWang/pietto/blob/main/docs/spec/golden-fixture-policy-v1.md),
