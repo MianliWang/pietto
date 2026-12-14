@@ -3752,7 +3752,7 @@ pub fn _current_input_properties(
                         matches!(&input.authority,
                             ProjectCurrentInputAuthority::ProjectEffectiveJoinInputAuthority(item)
                                 if Arc::ptr_eq(item, &operand.authority))
-                            && Arc::ptr_eq(input.properties(), properties)
+                            && input.has_properties(properties)
                     }),
                 };
                 assert!(
@@ -3811,8 +3811,7 @@ pub fn _current_input_properties(
                     Arc::ptr_eq(&incoming, &upstream.properties)
                 }
                 upstream => materialized_input(&incoming.output).is_some_and(|input| {
-                    input.authority.entry() == *upstream
-                        && Arc::ptr_eq(&incoming, input.properties())
+                    input.authority.entry() == *upstream && input.has_properties(&incoming)
                 }),
             };
             assert!(
@@ -11852,9 +11851,10 @@ pub struct _CurrentJoinBuild {
     >,
     pub materialized: indexmap::IndexMap<
         ProjectConcreteEffectiveOutputEntry,
-        std::sync::Arc<
-            crate::_project::project_current_join_inputs::ProjectCurrentMaterializedInput,
-        >,
+        (
+            Arc<crate::_project::project_current_join_inputs::ProjectCurrentMaterializedInput>,
+            Arc<crate::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties>,
+        ),
     >,
     pub operative: indexmap::IndexMap<
         usize,
@@ -11931,14 +11931,15 @@ impl _CurrentJoinBuild {
         if let Some(historical) = &authority.historical_properties {
             return Arc::clone(historical);
         }
-        if let Some(result) = self.materialized.get(&authority.entry) {
+        if let Some((result, properties)) = self.materialized.get(&authority.entry) {
             assert!(
-                matches!(&result.authority,
+                result.has_properties(properties)
+                    && matches!(&result.authority,
                     ProjectCurrentInputAuthority::ProjectEffectiveJoinInputAuthority(item)
                         if Arc::ptr_eq(item, authority)),
                 "ValueError: Current materialization cannot replace its exact producer."
             );
-            return Arc::clone(result.properties());
+            return Arc::clone(properties);
         }
         let (set_inputs, incoming) = match &authority.entry {
             Entry::ProjectCompletedSetOutput(entry) => (
@@ -11962,22 +11963,24 @@ impl _CurrentJoinBuild {
                 panic!("TypeError: Materialization requires a completed producer.")
             }
         };
-        let result = ProjectCurrentMaterializedInput::new(
+        let (result, properties) = ProjectCurrentMaterializedInput::new(
             ast,
             ProjectCurrentInputAuthority::ProjectEffectiveJoinInputAuthority(Arc::clone(authority)),
             Arc::clone(&self.allocation),
             incoming,
             set_inputs,
         );
-        self.materialized
-            .insert(authority.entry.clone(), Arc::clone(&result));
+        self.materialized.insert(
+            authority.entry.clone(),
+            (Arc::clone(&result), Arc::clone(&properties)),
+        );
         self.events.push(
             crate::py::ProjectCurrentMaterializedInputOrProjectCurrentJoinRegion::ProjectCurrentMaterializedInput(
                 Arc::clone(&result),
             ),
         );
         self.allocation = Arc::clone(&result.ending_allocation);
-        Arc::clone(result.properties())
+        properties
     }
     /// py: line 8224
     pub fn attempt(

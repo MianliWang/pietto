@@ -329,7 +329,7 @@ pub fn _right_proofs(
     pietto_semantic::forge_counters::hit("project_single_match._right_proofs");
     let mut entry =
         if let Some(output) = materialized_input(&join.right_input.output) {
-            if !Arc::ptr_eq(output.properties(), &join.right_input) {
+            if !output.has_properties(&join.right_input) {
                 return Vec::new();
             }
             output.authority.entry()

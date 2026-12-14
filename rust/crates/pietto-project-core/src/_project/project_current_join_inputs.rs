@@ -5,7 +5,7 @@
 //! Python's `field(init=False)` values set in `__post_init__` are computed by
 //! the `new` constructors; the two reference cycles of the Python object graph
 //! (an authority's fields point back at it, a materialized input's properties
-//! point back at it) are a `Weak` and a `OnceLock`.
+//! point back at it) use weak references.
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -362,9 +362,9 @@ pub struct ProjectCurrentMaterializedInput {
     pub set_inputs: Vec<Arc<ProjectIROutputRelationalProperties>>,
     pub node: Arc<ProjectIRPlanNodeOccurrence>,
     pub ending_allocation: Arc<ProjectIRAllocationState>,
-    /// Set once by [`ProjectCurrentMaterializedInput::new`]: the properties
-    /// name this input as their output.
-    pub properties: OnceLock<Arc<ProjectIROutputRelationalProperties>>,
+    /// The builder and then each consumer own the properties, which name
+    /// this input as their output. Keep only their exact identity here.
+    properties: OnceLock<Weak<ProjectIROutputRelationalProperties>>,
 }
 impl PartialEq for ProjectCurrentMaterializedInput {
     /// Python identity (`eq=False` or a plain class).
@@ -387,7 +387,7 @@ impl ProjectCurrentMaterializedInput {
         starting_allocation: Arc<ProjectIRAllocationState>,
         incoming: Option<Arc<ProjectIROutputRelationalProperties>>,
         set_inputs: Vec<Arc<ProjectIROutputRelationalProperties>>,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, Arc<ProjectIROutputRelationalProperties>) {
         authority.validate();
         let allocation = &starting_allocation;
         if !Arc::ptr_eq(
@@ -449,15 +449,18 @@ impl ProjectCurrentMaterializedInput {
         }
         input
             .properties
-            .set(properties)
+            .set(Arc::downgrade(&properties))
             .unwrap_or_else(|_| unreachable!("a new materialized input has no properties"));
-        input
+        (input, properties)
     }
-    /// `self.properties`.
-    pub fn properties(&self) -> &Arc<ProjectIROutputRelationalProperties> {
+
+    pub(crate) fn has_properties(
+        &self,
+        properties: &Arc<ProjectIROutputRelationalProperties>,
+    ) -> bool {
         self.properties
             .get()
-            .expect("a materialized input is built with its properties")
+            .is_some_and(|original| std::ptr::eq(original.as_ptr(), Arc::as_ptr(properties)))
     }
 }
 impl crate::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtension
@@ -568,9 +571,7 @@ pub fn require_current_input_properties(
     let valid = match authority.historical_properties() {
         Some(historical) => Arc::ptr_eq(properties, &historical),
         None => match materialized_input(&properties.output) {
-            Some(output) => {
-                output.authority == *authority && Arc::ptr_eq(output.properties(), properties)
-            }
+            Some(output) => output.authority == *authority && output.has_properties(properties),
             None => false,
         },
     };

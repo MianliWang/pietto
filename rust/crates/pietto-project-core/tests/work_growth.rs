@@ -125,6 +125,15 @@ fn layered_join_grains_expand_once_in_path_order() {
         }
         assert!(paths.next().is_none());
     }
+    let inputs: Vec<_> = regions
+        .iter()
+        .flat_map(|r| r.input_properties.iter().map(Arc::downgrade))
+        .collect();
+    let retained: Vec<_> = regions.iter().map(Arc::downgrade).collect();
+    drop(copy);
+    drop(completed);
+    assert!(inputs.iter().all(|input| input.upgrade().is_none()));
+    assert!(retained.iter().all(|region| region.upgrade().is_none()));
 }
 
 /// Plain projections do not consume JOIN FDs. A proof over the last JOIN
