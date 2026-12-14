@@ -303,39 +303,42 @@ pub fn compile_query(
     };
     let choice = |v: &Value| text(v).as_str().expect("a checked choice").to_owned();
     let dialect = choice(dialect);
-    let emitted = composition::emit_live(
-        &root,
-        &text(module),
-        &choice(kind),
-        &text(name),
-        &dialect,
-        &text(emission_contract),
-        &choice(literal_policy),
-    );
-    let refused = |error: &PlanRaised, preparing| {
-        CompileQueryError::RequestRejected(RequestRejected::new(request_failure(
-            &Raised::from(error),
-            preparing,
-        )))
-    };
-    let (outcome, main_emits, package_root) = emitted.map_err(|e| refused(&e, false))?;
-    // AD78.03: a DuckDB or SQLite query becomes its adapter's live template.
-    let template = match (dialect.as_str(), &outcome) {
-        ("duckdb", Outcome::DuckDBEmission(emission, ast)) => {
-            let compatibility: Vec<pyvalue::json::Value> = supported.iter().map(json).collect();
-            prepare_duckdb_live_template(ast, emission, &compatibility)
-                .map(|t| t.map(|t| Template::DuckDB(t, ast.clone())))
+    // Emission, live preparation and serialization check the same immutable plan.
+    pietto_project_base::_project::project_verification_scope::entry(|| {
+        let emitted = composition::emit_live(
+            &root,
+            &text(module),
+            &choice(kind),
+            &text(name),
+            &dialect,
+            &text(emission_contract),
+            &choice(literal_policy),
+        );
+        let refused = |error: &PlanRaised, preparing| {
+            CompileQueryError::RequestRejected(RequestRejected::new(request_failure(
+                &Raised::from(error),
+                preparing,
+            )))
+        };
+        let (outcome, main_emits, package_root) = emitted.map_err(|e| refused(&e, false))?;
+        // AD78.03: a DuckDB or SQLite query becomes its adapter's live template.
+        let template = match (dialect.as_str(), &outcome) {
+            ("duckdb", Outcome::DuckDBEmission(emission, ast)) => {
+                let compatibility: Vec<pyvalue::json::Value> = supported.iter().map(json).collect();
+                prepare_duckdb_live_template(ast, emission, &compatibility)
+                    .map(|t| t.map(|t| Template::DuckDB(t, ast.clone())))
+            }
+            // prepare_duckdb_live_template reads the status before the outcome's type.
+            ("duckdb", _) if !verified(&outcome) => Ok(None),
+            ("duckdb", _) => Err(PlanRaised::value_error("BINDING_ARTIFACT")),
+            ("sqlite", _) => {
+                prepare_sqlite_live_template(&outcome, supported).map(|t| t.map(Template::SQLite))
+            }
+            _ => composition::live_template(&outcome, supported).map(|t| t.map(Template::Live)),
         }
-        // prepare_duckdb_live_template reads the status before the outcome's type.
-        ("duckdb", _) if !verified(&outcome) => Ok(None),
-        ("duckdb", _) => Err(PlanRaised::value_error("BINDING_ARTIFACT")),
-        ("sqlite", _) => {
-            prepare_sqlite_live_template(&outcome, supported).map(|t| t.map(Template::SQLite))
-        }
-        _ => composition::live_template(&outcome, supported).map(|t| t.map(Template::Live)),
-    }
-    .map_err(|e| refused(&e, true))?;
-    _compiled(&outcome, template, &dialect, main_emits, package_root)
+        .map_err(|e| refused(&e, true))?;
+        _compiled(&outcome, template, &dialect, main_emits, package_root)
+    })
 }
 
 /// `outcome.status == "VERIFIED" and outcome.artifact is not None`.

@@ -280,6 +280,45 @@ fn compile_query_matches_the_oracle() {
     assert!(differ.is_empty());
 }
 
+#[test]
+fn live_plan_verification_is_reused_only_within_the_compilation() {
+    use pietto_project_base::_project::project_verification_scope::audit::audited;
+
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/postgres-project"
+    );
+    let text = |t: &str| Value::Str(PyStr::from(t));
+    let supported: Vec<_> = VERSIONS
+        .iter()
+        .map(|v| CompiledValue::Int(*v))
+        .chain([CompiledValue::Str("0".repeat(64))])
+        .collect();
+    for _ in 0..2 {
+        let (compiled, audit) = audited(|| {
+            _query::compile_query(
+                &text(root),
+                &text("main.pietto"),
+                &text("table"),
+                &text("active_items"),
+                &text("postgres"),
+                &text("contract.json"),
+                &text("preserve"),
+                &supported,
+            )
+        });
+        compiled.unwrap();
+        assert!(audit.divergences.is_empty(), "{:?}", audit.divergences);
+        // This project has one plan. Each new call must check it before reusing any mark.
+        let mut checks = audit.calls.iter().filter_map(|&(name, hit)| {
+            (name == "project_sql_plan_verification._verify_project_sql_plan").then_some(hit)
+        });
+        assert_eq!(checks.next(), Some(false));
+        assert_eq!(checks.next(), Some(true));
+        assert!(checks.all(|hit| hit));
+    }
+}
+
 /// Q1 (D-L4PG-1): a `module` that names a file whose name is not UTF-8 selects that module, so
 /// the verified emission is refused for its path, as `emit-sql --project` refuses it
 /// (`stage2/prep/nonutf8cq/dump_case.py` against the 0.2.3 oracle). Linux only: macOS's APFS

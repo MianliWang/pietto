@@ -42,6 +42,8 @@ rusqlite = { version = "=0.40.0", default-features = false }
 rustix = { version = "=1.1.6", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+# Audit the verification marks shared by emission and live template preparation.
+pietto-project-base = { path = "../pietto-project-base", features = ["forge-counters"] }
 # tests/adbc_faults.rs injects S09's faults through pietto-exec's test seam (R-W9-59 (2));
 # tests/forge_l5fp_exec3.rs replaces the PostgreSQL owner's `/dev/null` stat (`forge-hooks`).
 pietto-exec = { path = "../pietto-exec", features = ["fault-seam", "forge-hooks"] }
