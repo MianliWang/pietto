@@ -581,14 +581,26 @@ fn errors(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
 
 /// The package's `Failure`.
 pub(crate) fn py_failure<'py>(py: Python<'py>, f: &Failure) -> PyResult<Bound<'py, PyAny>> {
-    errors(py)?.getattr("Failure")?.call1((
-        &f.code,
-        &f.category,
-        &f.detail,
-        &f.phase,
-        &f.sqlstate,
-        &f.cause,
-    ))
+    let kwargs = if let Some(key) = &f.duplicate_key {
+        let fields = PyTuple::new(py, key.fields.iter().map(|field| &field.column))?;
+        let names = PyDict::new(py);
+        names.set_item("relation", (&key.namespace, &key.name))?;
+        names.set_item("key_fields", fields)?;
+        Some(names)
+    } else {
+        None
+    };
+    errors(py)?.getattr("Failure")?.call(
+        (
+            &f.code,
+            &f.category,
+            &f.detail,
+            &f.phase,
+            &f.sqlstate,
+            &f.cause,
+        ),
+        kwargs.as_ref(),
+    )
 }
 
 /// The package's `Outcome`.

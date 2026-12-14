@@ -53,6 +53,23 @@ def _refused_call(cls, arguments, keywords):
     return str(refused.value)
 
 
+def test_duplicate_key_names_are_structured_only_on_the_failure():
+    args = ("PIE-R2007", "SOURCE_QUALIFICATION", "POSTGRES_SOURCE_UNIQUE")
+    plain = execution.Failure(*args)
+    assert plain.relation is None and plain.key_fields is None
+
+    relation = ("sales.eu", "order.items")
+    columns = ("item code", "order.id")
+    failure = execution.Failure(*args, relation=relation, key_fields=columns)
+    raised = execution.AttemptFailed(failure)
+    assert raised.failure.relation == relation
+    assert raised.failure.key_fields == columns
+    assert (str(failure), repr(failure)) == (str(plain), repr(plain))
+    other = execution.AttemptFailed(plain)
+    assert (str(raised), repr(raised)) == (str(other), repr(other))
+    _refused_call(execution.Failure, (*args, None, None, None, relation), {})
+
+
 @pytest.mark.parametrize(
     "name, owner",
     (

@@ -11,6 +11,8 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use pietto_exec::_project::project_key_verification::RelationKey;
+
 /// py: `execution/_errors.py:40`
 pub const CODES: &[(&str, &[&str])] = &[
     (
@@ -658,6 +660,8 @@ pub struct Failure {
     pub phase: Option<String>,
     pub sqlstate: Option<String>,
     pub cause: Option<String>,
+    /// Verified identifiers only. Never interpolate them into the error text.
+    pub duplicate_key: Option<std::sync::Arc<RelationKey>>,
 }
 impl Failure {
     /// py: line 316. `None` where Python raises `KeyError(code)`: a code that is not in `CODES`
@@ -706,6 +710,7 @@ pub fn failure(
         phase: phase.map(str::to_owned),
         sqlstate: sqlstate.map(str::to_owned),
         cause: cause.map(str::to_owned),
+        duplicate_key: None,
     }
 }
 

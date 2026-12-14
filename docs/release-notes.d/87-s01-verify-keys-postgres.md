@@ -11,6 +11,10 @@ statement or batch. Two rows equal under a key fail the attempt with
 `PIE-R2007` and `detail` `POSTGRES_SOURCE_UNIQUE`; the error carries no
 value ([Declared-key verification](../execution.md#declared-key-verification)).
 
+On a duplicate, `failure.relation` gives the physical namespace and
+relation as a pair and `failure.key_fields` gives the column names in
+scan order. Both optional fields default to `None` and stay out of `repr`.
+
 With the field off nothing changes: no statement is added, and the
 premise's `repr()` is as before. A `verify_keys` that is not exactly a `bool`
 is `PIE-R1002`, with the premise's `POSTGRES_DEPLOYMENT_PREMISE_SCOPE` or

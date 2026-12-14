@@ -50,7 +50,9 @@ use crate::_project::project_guard_context::{
 use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
-use crate::_project::project_key_verification::{keys_to_verify, postgres_key_scan, verify_keys};
+use crate::_project::project_key_verification::{
+    RelationKey, keys_to_verify, postgres_key_scan, verify_keys,
+};
 use crate::_project::project_postgres_source_assurance::{
     SQL, SourceQualification, qualify_sources, verify_temporal_uuid_catalog,
 };
@@ -588,6 +590,7 @@ pub struct PostgresExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
+    duplicate_key: Option<RelationKey>,
     _timer: Option<Timer>,
     pub control_events: Vec<(&'static str, Fact)>,
     pub session_id: Option<i64>,
@@ -697,6 +700,7 @@ impl PostgresExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
+            duplicate_key: None,
             _timer: None,
             control_events: Vec::new(),
             session_id: None,
@@ -1460,6 +1464,12 @@ impl PostgresExecution {
         Ok(())
     }
 
+    /// The first declared key whose scan returned a row, with physical names only.
+    #[must_use]
+    pub fn duplicate_key(&self) -> Option<&RelationKey> {
+        self.duplicate_key.as_ref()
+    }
+
     /// Phase87: with the premise's `verify_keys` on, one scan of each key `keys_to_verify` gives,
     /// in this attempt's READ ONLY transaction, each under a statement timeout of the time left
     /// (at most 10 s, as the statement's), its row counted under `max_bytes` as the qualifying
@@ -1481,6 +1491,7 @@ impl PostgresExecution {
             }
             self._check_profile_bytes(0)?;
             if !rows.is_empty() {
+                self.duplicate_key = Some(key);
                 return Err(exec("POSTGRES_SOURCE_UNIQUE"));
             }
         }

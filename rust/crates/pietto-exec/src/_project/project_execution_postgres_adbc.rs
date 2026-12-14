@@ -60,7 +60,9 @@ use crate::_project::project_guard_context::GuardOwner;
 use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
-use crate::_project::project_key_verification::{keys_to_verify, postgres_key_scan, verify_keys};
+use crate::_project::project_key_verification::{
+    RelationKey, keys_to_verify, postgres_key_scan, verify_keys,
+};
 use crate::_project::project_postgres_source_assurance::{
     SourceQualification, qualify_sources, verify_temporal_uuid_catalog,
 };
@@ -235,6 +237,7 @@ pub struct PostgresADBCExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
+    duplicate_key: Option<RelationKey>,
     control: Arc<AdbcControl>,
     _timer: Option<Timer>,
     pub context: Option<Vec<Native>>,
@@ -350,6 +353,7 @@ impl PostgresADBCExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
+            duplicate_key: None,
             control: Arc::new(AdbcControl::new()),
             _timer: None,
             context: None,
@@ -793,6 +797,12 @@ impl PostgresADBCExecution {
         Ok(())
     }
 
+    /// The first declared key whose scan returned a row, with physical names only.
+    #[must_use]
+    pub fn duplicate_key(&self) -> Option<&RelationKey> {
+        self.duplicate_key.as_ref()
+    }
+
     /// Phase87: `postgres_rows`' key scans (`PostgresExecution::_verify_keys`) on this route's
     /// connection, each a control read of at most one row that `max_bytes` counts.
     fn _verify_keys(&mut self) -> Result<(), OwnerError> {
@@ -805,6 +815,7 @@ impl PostgresADBCExecution {
             self._check_connection(false)?;
             let (_, rows, _) = read_control(self, &sql, &[], &[], 1, false)?;
             if !rows.is_empty() {
+                self.duplicate_key = Some(key);
                 return Err(exec("POSTGRES_SOURCE_UNIQUE"));
             }
         }

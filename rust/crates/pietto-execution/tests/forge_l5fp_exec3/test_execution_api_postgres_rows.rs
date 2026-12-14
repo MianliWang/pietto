@@ -15,6 +15,7 @@ use pietto_exec::_project::project_duckdb_result::DuckDBBatch;
 use pietto_exec::_project::project_execution::{
     ExecutionFailure, ExecutionFailureBase, ExecutionOutcome,
 };
+use pietto_exec::_project::project_key_verification::{KeyField, RelationKey};
 use pietto_execution::execution::_errors::{ExecutionError, Failure, Raised};
 use pietto_execution::execution::_handle::{
     _dropped, _handle, AttemptFacts, Managed, Outcome, Owner, ResultBatch, ResultHandle,
@@ -59,6 +60,7 @@ struct State {
     delivery: String,
     cleanup: String,
     primary: Option<ExecutionFailure>,
+    duplicate_key: Option<RelationKey>,
     finalization: Option<ExecutionFailure>,
     failing_steps: Vec<&'static str>,
     cleanup_failures: Vec<ExecutionFailure>,
@@ -90,6 +92,7 @@ impl StubOwner {
             delivery: not(),
             cleanup: not(),
             primary: None,
+            duplicate_key: None,
             finalization,
             failing_steps: cleanup.to_vec(),
             cleanup_failures: Vec::new(),
@@ -162,6 +165,9 @@ impl State {
 }
 
 impl Owner for StubOwner {
+    fn duplicate_key(&self) -> Option<RelationKey> {
+        self.state().duplicate_key.clone()
+    }
     fn attempt(&self) -> String {
         "stub-attempt".to_owned()
     }
@@ -347,6 +353,7 @@ fn public_failure(
     cause: Option<&str>,
 ) -> Failure {
     Failure {
+        duplicate_key: None,
         code: code.to_owned(),
         category: category.to_owned(),
         detail: None,
@@ -575,6 +582,43 @@ fn test_a_finalization_failure_keeps_the_identity_the_owner_recorded() {
         (o.end.as_str(), o.source.as_str(), o.transaction.as_str()),
         ("FAILED", "EARLY_CLOSE", "UNKNOWN")
     );
+}
+
+#[test]
+fn only_the_duplicate_refusal_carries_the_verified_key_through_cleanup() {
+    let key = RelationKey {
+        namespace: "tenant.a".into(),
+        name: "Order.Items".into(),
+        fields: ["zone", "item_id"]
+            .map(|column| KeyField {
+                column: column.into(),
+                type_name: "Int".into(),
+            })
+            .into(),
+    };
+    for (detail, verified, expected) in [
+        ("POSTGRES_SOURCE_UNIQUE", true, Some(&key)),
+        ("POSTGRES_SOURCE_UNIQUE", false, None),
+        ("POSTGRES_SOURCE_OTHER", true, None),
+    ] {
+        let (handle, owner) = stubbed_with(
+            vec![Step::Raise(Raised::new(EXECUTION_ERROR, detail))],
+            None,
+            &["connection_close"],
+        );
+        owner.state().duplicate_key = verified.then(|| key.clone());
+        let failed = attempt_failed(within(&handle, || drain(&handle)));
+        let failure = failed.failure.as_ref();
+        assert_eq!(failure.code, "PIE-R2007");
+        assert_eq!(failure.detail.as_deref(), Some(detail));
+        assert_eq!(failure.duplicate_key.as_deref(), expected);
+        assert!(!failure.__str__().expect("text").contains("Order.Items"));
+        let end = outcome(&handle);
+        assert_eq!(failed.outcome.as_deref(), Some(end.as_ref()));
+        assert_eq!(end.primary.as_ref(), Some(failure));
+        assert_eq!(end.cleanup_failures.len(), 1);
+        assert!(end.cleanup_failures[0].duplicate_key.is_none());
+    }
 }
 
 /// tests/test_execution_api_postgres_rows.py::test_cleanup_failures_follow_the_primary_in_their_order

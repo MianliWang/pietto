@@ -107,6 +107,13 @@ def _tls_events(query, tls, certificate, ca, host="127.0.0.1"):
         "InterfaceError",
         "NOT_STARTED",
     )
+    assert error.failure.relation is None and error.failure.key_fields is None
+    assert error.outcome.primary == handle.outcome.primary == error.failure
+    # A caller can bypass frozen fields on a Python snapshot.
+    object.__setattr__(error.failure, "relation", ("other", "table"))
+    object.__setattr__(error.outcome.primary, "key_fields", ("forged",))
+    reread = handle.outcome.primary
+    assert reread is not None and reread.relation is None and reread.key_fields is None
     assert stub.events[0] == ("ssl_request", True)
     return stub.events[1:]
 

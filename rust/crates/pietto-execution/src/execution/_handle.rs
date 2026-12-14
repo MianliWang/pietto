@@ -34,6 +34,7 @@ use pietto_exec::_project::project_execution_mysql::MySQLExecution;
 use pietto_exec::_project::project_execution_mysql_native::MySQLError;
 use pietto_exec::_project::project_execution_postgres::{OwnerError, PostgresExecution};
 use pietto_exec::_project::project_execution_postgres_adbc::PostgresADBCExecution;
+use pietto_exec::_project::project_key_verification::RelationKey;
 use pietto_exec::_project::project_public_execution::{
     AttemptOwner, attempt_facts, driver_error, prepare_attempt, prepare_mysql_attempt,
     prepare_postgres_adbc_attempt, result_schema,
@@ -320,6 +321,10 @@ pub trait Owner: Send + Sync + std::fmt::Debug {
     fn statement_bound(&self) -> bool {
         false
     }
+    /// The verified key whose duplicate ended the scan, if any.
+    fn duplicate_key(&self) -> Option<RelationKey> {
+        None
+    }
     /// `owner.open()`.
     ///
     /// # Errors
@@ -456,6 +461,7 @@ trait RouteAttempt: AttemptOwner + Send + 'static {
     fn exit(&mut self, error: Option<PlanRaised>);
     /// The owner's thread, once (see [`OwnerThread`]).
     fn take_timer(&mut self) -> Option<OwnerThread>;
+    fn duplicate_key(&self) -> Option<&RelationKey>;
     /// [`Owner::statement_bound`].
     fn statement_bound(&self) -> bool {
         false
@@ -527,6 +533,9 @@ pub fn managed(batch: ManagedBatch) -> Managed {
 }
 
 impl RouteAttempt for PostgresExecution {
+    fn duplicate_key(&self) -> Option<&RelationKey> {
+        PostgresExecution::duplicate_key(self)
+    }
     fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
         let control = self.control();
         Box::new(move || {
@@ -560,6 +569,9 @@ impl RouteAttempt for PostgresExecution {
 }
 
 impl RouteAttempt for PostgresADBCExecution {
+    fn duplicate_key(&self) -> Option<&RelationKey> {
+        PostgresADBCExecution::duplicate_key(self)
+    }
     fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
         let control = self.control();
         Box::new(move || {
@@ -591,6 +603,9 @@ impl RouteAttempt for PostgresADBCExecution {
 }
 
 impl RouteAttempt for MySQLExecution {
+    fn duplicate_key(&self) -> Option<&RelationKey> {
+        MySQLExecution::duplicate_key(self)
+    }
     fn canceller(&self) -> Box<dyn Fn() + Send + Sync> {
         let control = self.control();
         Box::new(move || {
@@ -687,6 +702,9 @@ impl<E: RouteAttempt> Owner for RouteOwner<E> {
     }
     fn take_thread(&self) -> Option<OwnerThread> {
         self.owner().take_timer()
+    }
+    fn duplicate_key(&self) -> Option<RelationKey> {
+        self.owner().duplicate_key().cloned()
     }
     fn statement_bound(&self) -> bool {
         self.owner().statement_bound()
@@ -1002,6 +1020,14 @@ impl ResultHandle {
                 self._owner.statement_bound(),
             )
         };
+        if refusal.code == "PIE-R2007"
+            && matches!(
+                refusal.detail.as_deref(),
+                Some("POSTGRES_SOURCE_UNIQUE" | "MYSQL_SOURCE_UNIQUE")
+            )
+        {
+            refusal.duplicate_key = self._owner.duplicate_key().map(Arc::new);
+        }
         if refusal.code == "PIE-R3006"
             && let Some((phase, sqlstate, kind)) = primary
         {

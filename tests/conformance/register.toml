@@ -1992,6 +1992,20 @@ authority = "PL.161 (4), P86-1 = A; docs/interop.md#scipy"
 reason = "pietto.interop gains to_scipy_coo (PL.161 (4), P86-1 = A): the module surface's __all__ lists it between to_polars and to_scipy_csr, the module docstring's freeze sentence adds that its contract is frozen from 0.2.7, and the cell gains the new name's description (its signature and docstring). Nothing else changes: the six other names keep their descriptions and the import still loads no watched module. The reference release 0.2.3 has no to_scipy_coo."
 
 [[row]]
+id = "RG-P87-1"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "exec.session::surface::surface/module/pietto.execution::E0",
+    "exec.session::surface::surface/probe/duckdb-failed::E0",
+    "exec.session::surface::surface/probe/values::E0",
+]
+match = { count = 3, ids_sha256 = "4ae1bbaaa944df269a2a6b4e02fd1c0249ef30b48bfefed8bb81de330c2ce3db" }
+approved = { by = "lead", record = "PL.161 (5) P87-2 A and owner clarification of duplicate-key fields, reviewed at integration on 2026-12-13" }
+authority = "docs/execution.md#declared-key-verification and docs/execution.md#errors"
+reason = "The execution module describes verify_keys on both server deployment premises and the optional relation and key_fields on Failure. The values probe sees the new premise attributes and the failed DuckDB probe sees the two new Failure attributes. Only these inspection results change. The DuckDB failure carries neither name."
+
+[[row]]
 id = "RG-P88A-01"
 category = "R-OPEN"
 between = "anchor~current"

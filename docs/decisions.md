@@ -2527,3 +2527,13 @@ On December 13 the owner required the complete declared shape in field
 order for direct Cube source exports, as for a source read by a query.
 An empty, partial or reordered mapping gives `cube_input`, exit 2 and no
 output.
+
+### Duplicate-key failure fields
+
+On December 13 the owner clarified PL.161 (5), superseding its restriction
+to detail words alone. A duplicate found by `verify_keys` carries the
+physical relation and column names in two optional `Failure` fields.
+Keep `PIE-R2007`, both existing detail words and the members of `Outcome`.
+Never include a key value. Use a pair for the namespace and relation so
+a dot inside either identifier is unambiguous. `key_fields` follows the
+scan order. Both fields default to `None` and stay out of `repr`.

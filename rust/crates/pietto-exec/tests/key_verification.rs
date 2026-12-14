@@ -725,7 +725,7 @@ fn rows(batches: &[RecordBatch]) -> Vec<String> {
 /// Open an owner, read every batch and close it: the rows, or the step that failed (`prepare`,
 /// `open` or `next`) and its error's `Debug`.
 macro_rules! drive {
-    ($owner:expr) => {{
+    ($owner:expr, $expected:expr) => {{
         let mut owner = $owner.map_err(|e| format!("prepare {e:?}"))?;
         let mut batches = Vec::new();
         let result = (owner.open().map_err(|e| format!("open {e:?}"))).and_then(|()| {
@@ -735,6 +735,7 @@ macro_rules! drive {
             Ok(())
         });
         owner.close();
+        assert_eq!(owner.duplicate_key(), $expected);
         result.map(|()| rows(&batches))
     }};
 }
@@ -744,10 +745,10 @@ fn attempt(
     template: &Arc<ExecutionTemplate>,
     access: &Arc<PostgresAccess>,
     namespace: &str,
-    route: &str,
-    isolation: &str,
+    (route, isolation): (&str, &str),
     on: bool,
     seconds: f64,
+    expected: Option<&RelationKey>,
 ) -> Result<Vec<String>, String> {
     let schemas = vec![namespace.to_owned(), "pg_catalog".to_owned()];
     let limits = Arc::new(ExecutionLimits {
@@ -757,13 +758,19 @@ fn attempt(
     let supported = supported();
     let access = access.clone();
     if route == "postgres_adbc" {
-        drive!(prepare_postgres_adbc_attempt(
-            template, access, schemas, on, limits, isolation, None, None, &supported
-        ))
+        drive!(
+            prepare_postgres_adbc_attempt(
+                template, access, schemas, on, limits, isolation, None, None, &supported
+            ),
+            expected
+        )
     } else {
-        drive!(prepare_attempt(
-            template, access, route, schemas, on, limits, isolation, None, None, &supported
-        ))
+        drive!(
+            prepare_attempt(
+                template, access, route, schemas, on, limits, isolation, None, None, &supported
+            ),
+            expected
+        )
     }
 }
 
@@ -897,7 +904,16 @@ fn live_postgres_cells() {
                             if on { "on" } else { "off" }
                         );
                         run(&mut admin, &[format!("SELECT '{marker}'")]);
-                        let result = attempt(&template, &access, "p87", route, isolation, on, 20.0);
+                        let expected = first.filter(|_| on && *want != "refused").map(|i| &keys[i]);
+                        let result = attempt(
+                            &template,
+                            &access,
+                            "p87",
+                            (route, isolation),
+                            on,
+                            20.0,
+                            expected,
+                        );
                         let got = verdict(&result);
                         let scans = match (on, *want, first) {
                             (false, _, _) | (true, "refused", _) => 0,
@@ -986,7 +1002,13 @@ fn deadline(admin: &mut Connection, access: &Arc<PostgresAccess>) -> usize {
         run(admin, &[format!("SELECT '{marker}'")]);
         let started = std::time::Instant::now();
         let got = verdict(&attempt(
-            &template, access, "p87", route, "stable", true, 1.0,
+            &template,
+            access,
+            "p87",
+            (route, "stable"),
+            true,
+            1.0,
+            None,
         ));
         println!("SCANS {marker} 1");
         println!(
@@ -1044,6 +1066,14 @@ fn closing_example(admin: &mut Connection, access: &Arc<PostgresAccess>) -> usiz
         "shop",
         query,
     ));
+    let key = RelationKey {
+        namespace: "shop".into(),
+        name: "customers".into(),
+        fields: vec![KeyField {
+            column: "cid".into(),
+            type_name: "Int".into(),
+        }],
+    };
     for route in ROUTES {
         let mut verdicts = Vec::new();
         for (on, scans) in [(false, 0), (true, 1)] {
@@ -1052,7 +1082,15 @@ fn closing_example(admin: &mut Connection, access: &Arc<PostgresAccess>) -> usiz
                 if on { "on" } else { "off" }
             );
             run(admin, &[format!("SELECT '{marker}'")]);
-            let result = attempt(&template, access, "shop", route, "stable", on, 20.0);
+            let result = attempt(
+                &template,
+                access,
+                "shop",
+                (route, "stable"),
+                on,
+                20.0,
+                on.then_some(&key),
+            );
             println!("SCANS {marker} {scans}");
             let got = verdict(&result);
             println!("CELL {marker} {got}");
@@ -1241,6 +1279,7 @@ fn my_attempt(
     isolation: &str,
     on: bool,
     seconds: f64,
+    expected: Option<&RelationKey>,
 ) -> (Result<Vec<String>, String>, Option<i64>, bool, bool) {
     let limits = Arc::new(ExecutionLimits {
         seconds,
@@ -1271,6 +1310,7 @@ fn my_attempt(
         owner.deadline_expired(),
     );
     owner.close();
+    assert_eq!(owner.duplicate_key(), expected);
     (result.map(|()| rows(&batches)), facts.0, facts.1, facts.2)
 }
 
@@ -1436,11 +1476,17 @@ fn live_mysql_cells() {
                     let marker = format!("p87 {case} {setting} {name} {isolation}");
                     my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
                     let (off, session, _, _) =
-                        my_attempt(template, &access, isolation, false, 20.0);
+                        my_attempt(template, &access, isolation, false, 20.0, None);
                     let off_log = my_log(&mut admin, session);
                     my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
-                    let (on, session, bound, _) =
-                        my_attempt(template, &access, isolation, true, 20.0);
+                    let (on, session, bound, _) = my_attempt(
+                        template,
+                        &access,
+                        isolation,
+                        true,
+                        20.0,
+                        first.map(|i| &keys[i]),
+                    );
                     let on_log = my_log(&mut admin, session);
                     println!("CELL {marker} off {} on {}", verdict(&off), verdict(&on));
                     cells += 2;
@@ -1502,7 +1548,7 @@ fn my_bounds(
     for (seconds, bound) in [(30.0, true), (2.0, false)] {
         let started = std::time::Instant::now();
         let (result, _, key_scan_bound, deadline) =
-            my_attempt(&template, access, "serializable", true, seconds);
+            my_attempt(&template, access, "serializable", true, seconds, None);
         let elapsed = started.elapsed().as_secs_f64();
         let got = verdict(&result);
         println!(
@@ -1529,6 +1575,7 @@ fn my_bounds(
         )
         .expect("an owner");
         owner.open().expect("opened");
+        assert!(owner.duplicate_key().is_none());
         let update = my_try(
             &mut writer,
             &[

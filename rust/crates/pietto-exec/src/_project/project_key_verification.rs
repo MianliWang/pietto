@@ -21,14 +21,14 @@ use crate::py::ArtifactFields;
 type Records = IndexMap<Arc<Address>, Arc<Record>>;
 
 /// One field of a declared key: its column and its logical type's name (`Text`, `Float`, ...).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeyField {
     pub column: String,
     pub type_name: String,
 }
 
 /// One declared key of one physical relation, checked by one scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelationKey {
     pub namespace: String,
     pub name: String,

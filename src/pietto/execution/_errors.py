@@ -9,7 +9,7 @@ exception it classifies, so neither ``__cause__`` nor ``__context__`` links one.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 
@@ -171,7 +171,13 @@ class Failure:
     """One classified failure. ``code`` is the PIE-R code and ``category`` its
     name; code against these. ``detail`` is the private category word, which
     may change between alpha releases. ``phase`` names where it happened,
-    ``sqlstate`` is the server's SQLSTATE and ``cause`` the exception class."""
+    ``sqlstate`` is the server's SQLSTATE and ``cause`` the exception class.
+
+    On a duplicate found by ``verify_keys``, ``relation`` is the physical
+    (namespace, relation name) pair and ``key_fields`` lists the column names
+    in scan order. The error text omits these identifiers. Both attributes
+    are None for other failures.
+    """
 
     code: str
     category: str
@@ -179,6 +185,8 @@ class Failure:
     phase: str | None = None
     sqlstate: str | None = None
     cause: str | None = None
+    relation: tuple[str, str] | None = field(default=None, kw_only=True, repr=False)
+    key_fields: tuple[str, ...] | None = field(default=None, kw_only=True, repr=False)
 
     def __str__(self) -> str:
         context = ", ".join(

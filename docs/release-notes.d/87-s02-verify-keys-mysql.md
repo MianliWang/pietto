@@ -18,6 +18,10 @@ Each check carries `MAX_EXECUTION_TIME` of the attempt's time left, at most
 `serializable`, InnoDB holds a shared lock on every row that a check reads
 until the attempt's transaction ends; `stable` takes none.
 
+On a duplicate, `failure.relation` gives the physical namespace and
+relation as a pair and `failure.key_fields` gives the column names in
+scan order. Both optional fields default to `None` and stay out of `repr`.
+
 With the field off nothing changes: no statement is added, and the
 premise's `repr()` is as before. A `verify_keys` that is not exactly a `bool`
 is `PIE-R1002` with the premise's `MYSQL_DEPLOYMENT_PREMISE_SCOPE` detail

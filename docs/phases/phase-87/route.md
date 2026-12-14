@@ -8,7 +8,9 @@ MySQL deployment premises. It rules on the rest of the row and gives each
 subject one owner. It adds no PIE code, `Outcome` or JSON member, source
 spelling, crate, dependency or `Cargo.lock` change, and no compile-side
 change: `check`, `emit-sql`, `compile_sql`, `compile_query`, explain and
-the LSP keep their bytes. With the switch off every byte is today's.
+the LSP keep their bytes. With the switch off, server statements,
+results and rendered errors stay unchanged. The three API inspection
+differences are listed under [Acceptance](#acceptance).
 
 The Gate 1 draft, the owner's sheet, the S0 spike and probe records and the
 lane records are owner-held working records outside Git; this route binds
@@ -41,7 +43,7 @@ which PL.161 records.
 | PL.161, P87-3 A | Ledger P87 `C20/F120/D2,400/S3` under PL.15 |
 | PL.161, P88-2 A | Phase88's rewrites rest on structural facts only, so no rule rests on the switch and Q2's default-on cost holds |
 | D78.14 (6); D79.24 | The trigger and "every declared key", as on `sqlite_file` and `duckdb_arrow` |
-| PL.61; PL.105; PL.150 | Keys only from the verified request; no compile-side change; off means today's bytes |
+| PL.61; PL.105; PL.150 | Keys only from the verified request; no compile-side change; off preserves server statements, results and rendered errors |
 | P87.01 onward (lead) | The lead's readings: one reader over compiled records, nothing shared with `sqlite_file`; the scan as the last step of `_open`; messages without values; the slice split below; ER 3024's code; `SQL_BIG_RESULT` |
 
 ## Design
@@ -61,7 +63,8 @@ which PL.161 records.
   ONLY transaction, as the last step of opening, before any statement or
   batch.
 - A duplicate is PIE-R2007 `POSTGRES_SOURCE_UNIQUE` or
-  `MYSQL_SOURCE_UNIQUE`, naming the relation and fields, never a value. A
+  `MYSQL_SOURCE_UNIQUE`, naming the physical relation and columns through
+  `Failure.relation` and `Failure.key_fields`, never a value. A
   bound, cancel or server error fails the attempt with its existing code;
   a key is never skipped.
 - `save`, `save_recoverable`, `recover` and `relay_live` refuse a premise
@@ -78,7 +81,7 @@ which PL.161 records.
 | S2 | The MySQL switch and scan, its refusal and docs; fragment `87-s02` | lane p87-s2, verified by p87-v2 | S1 |
 | Midpoint | S1 and S2 verified: stop points, CI health, acquisition consolidation | lead | S1, S2 |
 | S4 | `docs/capabilities.md`, the support-matrix cells, the roadmap rows (freeze-ledger release, row 87's rulings, the owner table, Phase88's inputs); the completion audit and handoff | lead | midpoint |
-| Close | One batch-audit round (a second only after a medium finding); Gate 2 with the server cells; Gate 3; natural CI; the `0.2.x` release under P87-4 A | lead | S4 |
+| Close | One batch-audit round (a second only after a medium finding); Gate 2 with the server cells; Gate 3; natural CI; no release in this batch under the owner's December 13 instruction | lead | S4 |
 
 The draft's S3 is split by lesson 82-1: each behaviour's docs and the
 alpha-call refusal ride in the slice that changes it, so no commit accepts
@@ -89,27 +92,30 @@ a switch that it ignores; the shared pages go to S4. One batch,
 
 | Id | True | Present | Connected |
 | --- | --- | --- | --- |
-| J1 off | Absent or `False`, each route sends today's statements (PostgreSQL statement log, MySQL general log); results, `Outcome`, errors, `repr` unchanged; the corpus moves 0 cells against `0.2.3` | Existing tests plus one off-cell per engine | `docs/execution.md`: off by default, today's bytes |
+| J1 off | Absent or `False`, each route sends today's statements (PostgreSQL statement log, MySQL general log); results, `Outcome`, errors, `repr` unchanged; only the three API inspection cells in `RG-P87-1` change against `0.2.3` | Existing tests plus one off-cell per engine | `docs/execution.md`: off by default, today's bytes |
 | J2 on | A joined aggregation over a source with a duplicate under a declared key, one the statement does not read included, is PIE-R2007 before any batch on all three routes; the draft's distinguishing cells (NULL keys, `'a'`/`'A'`, `'a'`/`'a '`, `-0.0`/`0.0`, the trigger, aggregate windows, views, one scan per relation, the frontier, order against guards and admissions, MySQL's wide-`Text`-plus-`Float` shapes, both isolation levels); the cross-route cell equals `sqlite_file`'s pairs and trigger; an in-process `==` reference agrees; a scan past the bound ends with its code | `pietto-exec` tests; live cells in `key_verification.rs` | `docs/execution.md`, `diagnostics.md`, the narrowed `language.md` sentences, fragments |
 | J3 refusals | The four alpha calls refuse before any effect; a non-`bool` is PIE-R1002 before any connection | The save, relay and errors owners | The saved-result sentence |
 | J4 example | A two-table joined `sum` over a source with one duplicate key counts a row twice off and is refused on | J2's live cell | Linked from the premise bullets |
 
-Regression: one corpus run in Gate 2 moves 0 cells; the SQLite and DuckDB
-cells and code do not move; the server cells' records and logs equal the
-`0.2.3` oracle's with the switch off.
+The owner clarified P87-2 on December 13. `RG-P87-1` records the
+three inspection differences for the two premises and `Failure`, including
+the list of attributes visible on a failed DuckDB attempt. Phase87 changes
+no execution result on SQLite or DuckDB. With the switch off, server
+records and logs must equal the `0.2.3` oracle's.
 
 ## Stop points
 
-1. A compile-output, corpus, SQLite or DuckDB cell moves.
+1. Phase87 changes a compile output or a corpus cell outside `RG-P87-1`.
 2. A route would check fewer than all declared keys, or a declared key is
    missing from the compiled records' frontier.
-3. A compile crate, a catalog read, a PIE code, a member or a spelling is
-   needed.
+3. A compile crate, a catalog read, a PIE code, a spelling or any further
+   member beyond the approved switch and the two optional `Failure`
+   fields is needed.
 4. A key type that a documented example uses would be refused, or a probe
    refutes an equality the design assumes.
 5. An alpha call needs the switch instead of refusing it.
 6. A ledger figure reaches 80% (PL.15 raise, reported) or a ceiling (stop).
-7. The owner changes an answer, or Phase88's or Phase89's Gate 1 takes a
+7. The owner revises the clarified scope, or Phase88's or Phase89's Gate 1 takes a
    rewrite posture that rests on the switch (Q2 is asked again).
 
 ## Budget

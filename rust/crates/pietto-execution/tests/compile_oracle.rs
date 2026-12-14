@@ -365,6 +365,7 @@ fn a_raised_code_identity_refuses_where_the_build_reads_it() {
     assert_eq!(
         *e.failure,
         Failure {
+            duplicate_key: None,
             code: "PIE-R1005".into(),
             category: "CODE_IDENTITY".into(),
             detail: Some("COMPILED_COMPATIBILITY".into()),
@@ -419,6 +420,7 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
         *e.failure
     };
     let identity = Failure {
+        duplicate_key: None,
         code: "PIE-R1005".into(),
         category: "CODE_IDENTITY".into(),
         detail: Some("PUBLIC_BUNDLE_CODE_IDENTITY".into()),

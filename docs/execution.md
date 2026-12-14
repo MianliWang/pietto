@@ -923,6 +923,16 @@ the error classes and `PIE-R` codes are frozen from the freeze release
 than one row is the database's own runtime error: `PIE-R3003` with
 `sqlstate` `21000`, in no promised order relative to other runtime errors of
 the statement.
+
+`Failure` also has two optional keyword-only fields. When a
+[declared-key check](#declared-key-verification) finds a duplicate on
+`postgres_rows`, `postgres_adbc` or `mysql_rows`, `failure.relation` is
+the physical `(namespace, relation_name)` pair (schema on PostgreSQL,
+database on MySQL). `failure.key_fields` is a tuple of physical column
+names in scan order. `outcome.primary` carries the same names. Neither
+the exception text nor `repr(failure)` includes these names. No key
+values are returned. Both fields are `None` on other failures.
+
 `RequestRejected` (PIE-R1xxx) means nothing connected; it also carries the
 PIE-R2xxx refusals of the checks that `execute()` runs itself: `PIE-R2003`
 on `mysql_rows` and `postgres_adbc`, and `PIE-R2001` and `PIE-R2002` of the
@@ -1497,8 +1507,8 @@ against the data each time the following condition holds.
   the source already promises.
 - **Refusal.** The first key that finds two equal rows fails the attempt as
   it opens with `PIE-R2007` (`POSTGRES_SOURCE_UNIQUE`, or
-  `MYSQL_SOURCE_UNIQUE` on `mysql_rows`), before any batch; the error carries
-  no value. A check that the 10 second statement limit ends is `PIE-R3002`,
+  `MYSQL_SOURCE_UNIQUE` on `mysql_rows`), before any batch. The
+  [failure](#errors) names the relation and key fields without their values. A check that the 10 second statement limit ends is `PIE-R3002`,
   one that the attempt's deadline ends `PIE-R3001`, and a server error, such
   as a role without `SELECT` on a key column, `PIE-R3003`, as for any
   statement. On `mysql_rows` a check that its own limit ends, with MySQL's
@@ -1529,8 +1539,8 @@ against the data each time the following condition holds.
   declarations are not checked, and `save`, `save_recoverable`, `recover` and
   `relay_live` refuse the field on (see [Saved-result API](#saved-result-api)).
 
-For example, `customers` declares `unique(cid)` but holds two rows with `cid`
-1, and `revenue` sums the orders of each region:
+For example, `customers` maps to `shop.customers` and declares `unique(cid)`
+but holds two rows with `cid` 1, and `revenue` sums the orders of each region:
 
 ```pietto
 shape Customer:
@@ -1565,9 +1575,15 @@ returns `north` with `total` 10, the order of customer 1 counted twice, and
 
 ```python
 premise = PostgresDeploymentPremise(schemas=("shop", "pg_catalog"), verify_keys=True)
-# Opening the attempt raises AttemptFailed: PIE-R2007, detail POSTGRES_SOURCE_UNIQUE.
-with execute(query, route="postgres_rows", access=access, premise=premise) as result:
-    batches = list(result)
+try:
+    with execute(query, route="postgres_rows", access=access, premise=premise) as result:
+        batches = list(result)
+except AttemptFailed as error:
+    assert error.failure.code == "PIE-R2007"
+    assert error.failure.detail == "POSTGRES_SOURCE_UNIQUE"
+    assert error.failure.relation == ("shop", "customers")
+    assert error.failure.key_fields == ("cid",)
+    assert error.outcome.primary == error.failure
 ```
 
 ## Results

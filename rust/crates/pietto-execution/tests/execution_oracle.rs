@@ -486,6 +486,7 @@ fn call(name: &str, a: &[Value]) -> Call {
     let relayed = |e: _relay::RelayError| match e {
         _relay::RelayError::RequestRejected(e) => *e.failure,
         _relay::RelayError::Raised(e) => Failure {
+            duplicate_key: None,
             code: "raised".to_owned(),
             category: e.name,
             detail: Some(e.text),
@@ -1406,6 +1407,7 @@ fn execution_matches_the_oracle() {
                             .map_err(|e| match e {
                                 _relay::RelayError::RequestRejected(e) => *e.failure,
                                 _relay::RelayError::Raised(e) => Failure {
+                                    duplicate_key: None,
                                     code: "raised".to_owned(),
                                     category: e.name,
                                     detail: Some(e.text),

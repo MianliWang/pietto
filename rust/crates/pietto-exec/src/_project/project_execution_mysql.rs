@@ -53,7 +53,9 @@ use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
 use crate::_project::project_guard_verification::verify_native_guard;
-use crate::_project::project_key_verification::{keys_to_verify, mysql_key_scan, verify_keys};
+use crate::_project::project_key_verification::{
+    RelationKey, keys_to_verify, mysql_key_scan, verify_keys,
+};
 use crate::_project::project_mysql_view_source_verification::SourceObject;
 use crate::_project::project_refinement_enumeration::{
     Enumeration, PageRequest, RefinedExecutionRequest, RefinementState, refinement_state,
@@ -244,6 +246,7 @@ pub struct MySQLExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
+    duplicate_key: Option<RelationKey>,
     pub guard_events: Vec<(&'static str, Vec<Native>)>,
     pub session_id: Option<i64>,
     pub context: Option<Vec<Native>>,
@@ -356,6 +359,7 @@ impl MySQLExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
+            duplicate_key: None,
             guard_events: Vec::new(),
             session_id: None,
             context: None,
@@ -844,6 +848,12 @@ impl MySQLExecution {
         Ok(())
     }
 
+    /// The first declared key whose scan returned a row, with physical names only.
+    #[must_use]
+    pub fn duplicate_key(&self) -> Option<&RelationKey> {
+        self.duplicate_key.as_ref()
+    }
+
     /// Phase87: with the premise's `verify_keys` on, one scan of each key `keys_to_verify` gives,
     /// in this attempt's READ ONLY transaction, each ended by the server at the time left (at most
     /// 10 s), its row counted under `max_bytes` as the qualifying reads are; a row back is
@@ -863,6 +873,7 @@ impl MySQLExecution {
                 }
             };
             if !rows.is_empty() {
+                self.duplicate_key = Some(key);
                 return Err(exec("MYSQL_SOURCE_UNIQUE"));
             }
         }
