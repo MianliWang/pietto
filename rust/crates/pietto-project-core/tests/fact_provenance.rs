@@ -258,9 +258,15 @@ fn semi_and_anti_joins_preserve_the_left_key_and_fd_provenance() {
         let [filter, _] = &region.joins[..] else {
             panic!("expected the existence filter and its following JOIN")
         };
-        let properties = &filter.properties().relational;
+        let step = &region.join_properties[0];
+        assert!(Arc::ptr_eq(filter, &step.join()));
+        let properties = &step.relational;
+        assert!(properties.fd_index_deferred());
         assert_eq!(keys(properties), [(vec![0], M::Declared)]);
         assert_eq!(properties.fds.len(), 1);
         assert_eq!(properties.fds[0].provenance, M::Declared);
+        let witness = Arc::downgrade(filter);
+        drop(done);
+        assert!(witness.upgrade().is_none());
     }
 }

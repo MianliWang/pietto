@@ -260,7 +260,6 @@ crate::forge_copy!(
     pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockRowShape { relation, producer, operator, fields },
     pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockRowField { field_position, evidence, semantic_source, effective_nullability, introduction_use, nulling_joins, final_identity },
     pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties { relational, multiplicity, ordering, cardinality, effect },
-    pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties { output, fields, value_classes, keys, fds, fd_index, grain },
     pietto_project_core::_project::project_grain::ProjectGroupedGrainFactorIdentity { owner, operator, context, kind },
     pietto_project_core::_project::project_grain::ProjectJoinGrainFactorIdentity { base, introduction_use, nulling_joins, source_factor, kind },
     pietto_project_core::_project::project_table_function::ProjectTableFunctionRelation { definition, signature, arguments, row_count, columns, diagnostics, schema },
@@ -276,6 +275,12 @@ crate::forge_copy!(
 );
 
 impl Forge for pietto_project_core::_project::project_ir_relational_properties::ProjectIRProvidedIntrinsicGrain {
+    fn forge_copy(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl Forge for pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties {
     fn forge_copy(&self) -> Self {
         self.clone()
     }

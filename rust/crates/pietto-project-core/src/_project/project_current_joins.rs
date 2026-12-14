@@ -2,8 +2,8 @@
 //!
 //! Current direct-binary rows from exact authored facts, outside combined IR.
 //! `raise ValueError(msg)` on an invariant is `panic!("ValueError: msg")`.
-//! A binary JOIN owns its properties; their `join` back reference is `Weak`
-//! (`ProjectCurrentJoinProperties::join()`), set once in `ProjectCurrentBinaryJoin::new`.
+//! The current region owns its JOINs and their properties. The links between
+//! them are weak because a key or FD can name its own JOIN as a witness.
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -51,8 +51,9 @@ use crate::_project::project_ir_properties::{
 };
 use crate::_project::project_ir_relational_properties::{
     _compile_output_fd_index, _field_occurrences, _frontier, _key_fds, JOIN_ALTERNATIVE_PAIRS,
-    ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties, ProjectIROutputValueClass,
-    ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput, ProjectIRSupport,
+    OutputDependencies, ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties,
+    ProjectIROutputValueClass, ProjectIROutputValueFD, ProjectIRProvidedIntrinsicGrain,
+    ProjectIRRelationalRowOutput, ProjectIRSupport, ProjectOutputFDs,
 };
 use crate::_project::project_join_conditions::{
     ProjectJoinCondition, ProjectJoinConditionSet, resolved_matching_keys,
@@ -197,8 +198,9 @@ pub struct ProjectCurrentBinaryJoin {
     pub input_uses: Vec<Arc<ProjectIRJoinInputUseOccurrence>>,
     pub output: Arc<ProjectIRJoinRowOutput>,
     pub field_inputs: Vec<ProjectCurrentFieldInput>,
-    /// Set once by [`ProjectCurrentBinaryJoin::new`]; read with `properties()`.
-    pub properties: OnceLock<Arc<ProjectCurrentJoinProperties>>,
+    /// The verifier checks this identity against the region's retained pair.
+    /// A JOIN witness can outlive that region and must not retain its proofs.
+    pub properties: OnceLock<Weak<ProjectCurrentJoinProperties>>,
     pub ending_allocation: Arc<ProjectIRAllocationState>,
 }
 impl PartialEq for ProjectCurrentBinaryJoin {
@@ -214,13 +216,6 @@ impl std::hash::Hash for ProjectCurrentBinaryJoin {
     }
 }
 impl ProjectCurrentBinaryJoin {
-    /// `self.properties`.
-    pub fn properties(&self) -> &Arc<ProjectCurrentJoinProperties> {
-        self.properties
-            .get()
-            .expect("current JOIN properties are set at construction")
-    }
-
     /// py: line 153 (`__post_init__`)
     pub fn new(
         ast: &Ast,
@@ -231,7 +226,7 @@ impl ProjectCurrentBinaryJoin {
         starting_allocation: Arc<ProjectIRAllocationState>,
         prefix: Option<Arc<_CurrentPrefix>>,
         input_scope: Option<Arc<ProjectCurrentJoinInputScope>>,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, Arc<ProjectCurrentJoinProperties>) {
         if !condition.ready {
             panic!("ValueError: Current binary JOIN requires exact ready authority.");
         }
@@ -518,8 +513,8 @@ impl ProjectCurrentBinaryJoin {
             ending_allocation,
         });
         let properties = ProjectCurrentJoinProperties::new(&join);
-        let _ = join.properties.set(properties);
-        join
+        let _ = join.properties.set(Arc::downgrade(&properties));
+        (join, properties)
     }
 }
 
@@ -543,7 +538,7 @@ impl std::hash::Hash for ProjectCurrentJoinProperties {
     }
 }
 impl ProjectCurrentJoinProperties {
-    /// `self.join` (alive while the JOIN that owns these properties is).
+    /// The JOIN belonging to these properties in the same region.
     pub fn join(&self) -> Arc<ProjectCurrentBinaryJoin> {
         self.join
             .upgrade()
@@ -866,30 +861,6 @@ pub fn resolved_join_properties(
         }
     }
     let frontier = _frontier(&keys);
-    let positions = _universe_positions(&classes);
-    let mut inherited = Vec::new();
-    for (properties, images, weaken) in [
-        (left, &left_images, left_nulling),
-        (right, &right_images, right_nulling),
-    ] {
-        for fact in &properties.fds {
-            if fact.determinants.is_empty() && weaken {
-                continue;
-            }
-            let strength = if weaken
-                && (matches!(kind, AuthoredJoinKind::Right | AuthoredJoinKind::Full)
-                    || !fact.determinants.iter().all(_all_non_null))
-            {
-                ProjectRowUniquenessStrength::Lax
-            } else {
-                fact.strength
-            };
-            if let Some(image) = _image_fd(fact, images, &positions, output, strength, witness) {
-                inherited.push(image);
-            }
-        }
-    }
-    let fds = _key_fds(output, &classes, &frontier, inherited);
     let both_global = left.grain.state == ProjectGrainBasisState::Global
         && right.grain.state == ProjectGrainBasisState::Global;
     let node: &[JoinNodeRef] = std::slice::from_ref(node_ref);
@@ -914,7 +885,115 @@ pub fn resolved_join_properties(
         },
         local_reverse_sources,
     );
-    _relational(output, fields, classes, frontier, fds, grain)
+    _relational(
+        output,
+        fields,
+        classes,
+        frontier,
+        grain,
+        vec![
+            (left.clone(), left_images, left_nulling),
+            (right.clone(), right_images, right_nulling),
+        ],
+        left_nulling,
+        witness,
+        &input_uses[0],
+    )
+}
+
+// Keep each side's output-local class image. Reusing a parent's facts
+// directly would point to its output, and break proof and field identity.
+type DependencyInput = (Properties, IndexMap<ValueClass, ValueClass>, bool);
+
+pub(crate) struct JoinDependencies {
+    output: ProjectIRRelationalRowOutput,
+    classes: Vec<ValueClass>,
+    keys: Vec<Arc<ProjectIROutputCandidateKey>>,
+    inputs: Vec<DependencyInput>,
+    left_nulling: bool,
+    witness: ProjectIRSupport,
+    facts: OnceLock<Vec<Arc<ProjectIROutputValueFD>>>,
+    pub(crate) indexed: OnceLock<ProjectOutputFDs>,
+}
+
+impl JoinDependencies {
+    fn expand(&self) -> Vec<Arc<ProjectIROutputValueFD>> {
+        let positions = _universe_positions(&self.classes);
+        let mut inherited = Vec::new();
+        for (properties, images, weaken) in &self.inputs {
+            let facts = match &properties.dependencies {
+                OutputDependencies::Ready(value) => &value.fds,
+                OutputDependencies::Join(parent) => {
+                    parent.facts.get().expect("JOIN inputs resolved")
+                }
+            };
+            for fact in facts {
+                if fact.determinants.is_empty() && *weaken {
+                    continue;
+                }
+                let strength = if *weaken
+                    && (self.left_nulling || !fact.determinants.iter().all(_all_non_null))
+                {
+                    ProjectRowUniquenessStrength::Lax
+                } else {
+                    fact.strength
+                };
+                if let Some(image) = _image_fd(
+                    fact,
+                    images,
+                    &positions,
+                    &self.output,
+                    strength,
+                    &self.witness,
+                ) {
+                    inherited.push(image);
+                }
+            }
+        }
+        // SEMI/ANTI only merge the images of left facts. They do not add
+        // new dependencies from their copied keys.
+        _key_fds(&self.output, &self.classes, &self.keys, inherited)
+    }
+
+    // Resolve the DAG in postorder. No lock is held across a parent read.
+    fn facts(&self) -> &Vec<Arc<ProjectIROutputValueFD>> {
+        if let Some(facts) = self.facts.get() {
+            return facts;
+        }
+        let mut pending = vec![self];
+        while let Some(&node) = pending.last() {
+            if let Some(parent) = node
+                .inputs
+                .iter()
+                .find_map(|(properties, ..)| match &properties.dependencies {
+                    OutputDependencies::Join(parent) if parent.facts.get().is_none() => {
+                        Some(parent.as_ref())
+                    }
+                    _ => None,
+                })
+            {
+                pending.push(parent);
+            } else {
+                pending.pop();
+                node.facts.get_or_init(|| node.expand());
+            }
+        }
+        self.facts
+            .get()
+            .expect("JOIN dependencies built in postorder")
+    }
+
+    pub(crate) fn indexed(&self) -> &ProjectOutputFDs {
+        self.indexed.get_or_init(|| {
+            let fds = self.facts();
+            let result = ProjectOutputFDs {
+                fd_index: _compile_output_fd_index(&self.output, &self.classes, fds),
+                fds: fds.clone(),
+            };
+            result.validate(&self.output);
+            result
+        })
+    }
 }
 
 fn _relational(
@@ -924,19 +1003,48 @@ fn _relational(
     >,
     classes: Vec<ValueClass>,
     keys: Vec<Arc<ProjectIROutputCandidateKey>>,
-    fds: Vec<Arc<crate::_project::project_ir_relational_properties::ProjectIROutputValueFD>>,
     grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+    inputs: Vec<DependencyInput>,
+    left_nulling: bool,
+    witness: &ProjectIRSupport,
+    first_use: &JoinUseRef,
 ) -> Properties {
+    let join = JoinDependencies {
+        output: output.clone(),
+        classes: classes.clone(),
+        keys: if inputs.len() == 1 {
+            Vec::new()
+        } else {
+            keys.clone()
+        },
+        inputs,
+        left_nulling,
+        witness: witness.clone(),
+        facts: OnceLock::new(),
+        indexed: OnceLock::new(),
+    };
+    // Replay checks all dependencies immediately. A current JOIN with no
+    // keys must not retain an otherwise unused witness back to its owner.
+    if matches!(first_use, JoinUseRef::Compiled(_)) || keys.is_empty() {
+        join.facts();
+        return ProjectIROutputRelationalProperties::make(
+            output,
+            fields,
+            classes,
+            keys,
+            join.facts.into_inner().unwrap(),
+            grain,
+        );
+    }
     let properties = ProjectIROutputRelationalProperties {
         output: output.clone(),
         fields,
-        fd_index: _compile_output_fd_index(output, &classes, &fds),
         value_classes: classes,
         keys,
-        fds,
+        dependencies: OutputDependencies::Join(Arc::new(join)),
         grain,
     };
-    properties.__post_init__();
+    properties.validate_row();
     Arc::new(properties)
 }
 
@@ -977,15 +1085,6 @@ pub fn resolved_left_subset_properties(
         .iter()
         .map(|key| _image_key(key, &images, &classes, output, false, witness, false))
         .collect();
-    let positions = _universe_positions(&classes);
-    // Two left FDs whose dependents differ only in order image to one FD,
-    // merged once as every other JOIN kernel and the composed image merge it.
-    let inherited = left
-        .fds
-        .iter()
-        .filter_map(|fact| _image_fd(fact, &images, &positions, output, fact.strength, witness))
-        .collect();
-    let fds = _key_fds(output, &classes, &[], inherited);
     let grain = _grain(
         output,
         &left.grain,
@@ -1003,7 +1102,17 @@ pub fn resolved_left_subset_properties(
         ProjectGrainBasisState::Global,
         &[],
     );
-    _relational(output, fields, classes, keys, fds, grain)
+    _relational(
+        output,
+        fields,
+        classes,
+        keys,
+        grain,
+        vec![(left.clone(), images, false)],
+        false,
+        witness,
+        &input_uses[0],
+    )
 }
 
 /// py: `_project/project_current_joins.py:816`
@@ -1157,7 +1266,7 @@ impl ProjectCurrentJoinRegion {
                     allocation.clone(),
                 )
             });
-            let node = ProjectCurrentBinaryJoin::new(
+            let (node, step) = ProjectCurrentBinaryJoin::new(
                 ast,
                 condition.clone(),
                 left,
@@ -1167,9 +1276,9 @@ impl ProjectCurrentJoinRegion {
                 prefix,
                 input_scope.clone(),
             );
-            properties.push(node.properties().clone());
             origins = node.field_inputs.clone();
-            left = node.properties().relational.clone();
+            left = step.relational.clone();
+            properties.push(step);
             allocation = node.ending_allocation.clone();
             if introductions.is_empty() {
                 introductions.push(node.input_uses[0].clone());

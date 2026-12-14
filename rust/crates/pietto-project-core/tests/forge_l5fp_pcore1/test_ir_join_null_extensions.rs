@@ -52,7 +52,9 @@ fn test_full_of_two_global_inputs_keeps_explicit_unknown_grain() {
     let join: &Arc<ProjectCurrentBinaryJoin> = &regions.last().expect("a region").joins[0];
     assert_eq!(join.left_input.grain.state, ProjectGrainBasisState::Global);
     assert_eq!(join.right_input.grain.state, ProjectGrainBasisState::Global);
-    let grain = &join.properties().relational.grain;
+    let step = &regions.last().unwrap().join_properties[0];
+    assert!(Arc::ptr_eq(join, &step.join()));
+    let grain = &step.relational.grain;
     assert_eq!(grain.state, ProjectGrainBasisState::Unknown);
     assert!(grain.active.is_empty());
     assert!(!grain.factors.is_empty());
@@ -60,7 +62,7 @@ fn test_full_of_two_global_inputs_keeps_explicit_unknown_grain() {
         factor.identity,
         ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(_)
     )));
-    assert!(join.properties().relational.keys.is_empty());
+    assert!(step.relational.keys.is_empty());
 }
 
 /// tests/test_ir_join_null_extensions.py::test_unknown_full_grain_reaches_a_typed_aggregate_safety_terminal

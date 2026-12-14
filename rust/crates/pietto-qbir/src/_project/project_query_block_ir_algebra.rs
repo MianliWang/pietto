@@ -760,15 +760,13 @@ pub fn image_project_ir_join_properties(
         origins.clone(),
         pietto_project_core::py::Witness::of(source),
     );
-    let properties = ProjectIROutputRelationalProperties {
-        output: row_output,
+    Ok(ProjectIROutputRelationalProperties::indexed(
+        &row_output,
         fields,
-        value_classes: classes,
+        classes,
         keys,
         fds,
         fd_index,
         grain,
-    };
-    properties.__post_init__();
-    Ok(Arc::new(properties))
+    ))
 }

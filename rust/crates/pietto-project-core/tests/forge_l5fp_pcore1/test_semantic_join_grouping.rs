@@ -621,6 +621,9 @@ fn test_modern_predicate_reverse_proof_uses_whole_accumulated_left_key() {
     assert!(current_forward_at_most_one(&second.condition));
     let accumulated = &second.condition.ledger.bindings[0];
     assert!((second.condition.key_matches.iter()).any(|m| Arc::ptr_eq(&m.binding, accumulated)));
-    assert!(first.properties().relational.keys.is_empty());
-    assert!(second.properties().relational.keys.is_empty());
+    assert_eq!(region.join_properties.len(), 2);
+    for (join, step) in [first, second].into_iter().zip(&region.join_properties) {
+        assert!(Arc::ptr_eq(join, &step.join()));
+        assert!(step.relational.keys.is_empty());
+    }
 }

@@ -126,3 +126,131 @@ fn layered_join_grains_expand_once_in_path_order() {
         assert!(paths.next().is_none());
     }
 }
+
+/// Plain projections do not consume JOIN FDs. A proof over the last JOIN
+/// still refers to the exact image of each side in that JOIN's own output.
+#[test]
+fn join_dependencies_keep_local_proofs_without_indexing_every_prefix() {
+    use pietto_project_core::_project::project_ir_relational_properties::ProjectIRSupport;
+    use pietto_project_core::py::Witness;
+    use std::sync::Arc;
+
+    let mut main =
+        String::from("shape Row:\n    id: Int\n    amount: Int\n    row_key = unique(id)\n");
+    for n in 0..=12 {
+        main.push_str(&format!("source s{n}: Row = postgres.table(\"s{n}\")\n"));
+    }
+    main.push_str("query result:\n    from s0\n");
+    for n in 1..=12 {
+        main.push_str(&format!(
+            "    inner join s{n} on s{}.id == s{n}.id\n",
+            n - 1
+        ));
+    }
+    main.push_str("    select:\n        id = s0.id\n        amount = s0.amount\n");
+    let (_, completed) = Project::new(
+        "join_keys",
+        &[("pietto.toml", SCHEMA_V2), ("main.pietto", &main)],
+    )
+    .completed();
+    assert!(completed.ok, "{:?}", completed.diagnostics);
+    let region = &completed.effective_outputs.current_regions[0];
+    let (last, prefix) = region.join_properties.split_last().unwrap();
+    let result = &last.relational;
+    assert!(result.fd_index_deferred());
+    let copy = (**result).clone();
+    assert!(Arc::ptr_eq(&copy.fd_index, &result.fd_index));
+    assert!(prefix.iter().all(|p| p.relational.fd_index_deferred()));
+    for (join, step) in region.joins.iter().zip(&region.join_properties) {
+        let row = &step.relational;
+        let mut facts = row.fds.iter();
+        for input in [&join.left_input, &join.right_input] {
+            for old in &input.fds {
+                let image = facts.next().expect("one image per inherited FD");
+                assert!(image.output.is(&row.output));
+                assert_eq!(image.provenance, old.provenance);
+                assert_eq!(image.strength, old.strength);
+                assert_eq!(image.supports.len(), old.supports.len() + 1);
+                let Some(ProjectIRSupport::Opaque(Witness::Record(origin))) = image.supports.last()
+                else {
+                    panic!("expected a JOIN witness")
+                };
+                assert!(std::ptr::addr_eq(Arc::as_ptr(origin), Arc::as_ptr(join)));
+                for (before, after) in [
+                    (&old.determinants, &image.determinants),
+                    (&old.dependents, &image.dependents),
+                ] {
+                    assert_eq!(before.len(), after.len());
+                    for (source, local) in before.iter().zip(after) {
+                        assert!(Arc::ptr_eq(
+                            &source.members[0].evidence,
+                            &local.members[0].evidence
+                        ));
+                        assert!(Arc::ptr_eq(
+                            &row.value_classes[local.members[0].field_position as usize],
+                            local
+                        ));
+                    }
+                }
+            }
+        }
+        for key in &row.keys {
+            assert!(matches!(facts.next().unwrap().supports.as_slice(),
+                [ProjectIRSupport::Key(owner)] if Arc::ptr_eq(owner,key)));
+        }
+        assert!(facts.next().is_none());
+        assert_eq!(row.fds.len(), row.fd_index.facts.len());
+        assert!(
+            row.fds
+                .iter()
+                .zip(&row.fd_index.facts)
+                .all(|(fact, indexed)| Arc::ptr_eq(fact, indexed))
+        );
+    }
+}
+
+/// A JOIN proof names its own JOIN. Neither the pending recipe nor its
+/// expanded proofs should keep the analysis alive after a request finishes.
+#[test]
+fn join_witnesses_drop_with_the_analysis() {
+    use std::sync::Arc;
+    for keyed in [false, true] {
+        let key = if keyed {
+            "    row_key = unique(id)\n"
+        } else {
+            ""
+        };
+        let main = format!(
+            "shape Row:\n    id: Int\n    amount: Int\n{key}\
+             source a: Row = postgres.table(\"a\")\n\
+             source b: Row = postgres.table(\"b\")\n\
+             source c: Row = postgres.table(\"c\")\n\
+             query q:\n    from a\n    inner join b on a.id == b.id\n    inner join c on b.id == c.id\n    select:\n        id = a.id\n"
+        );
+        for expand in [false, true] {
+            let (_, completed) = Project::new(
+                "witness",
+                &[("pietto.toml", SCHEMA_V2), ("main.pietto", &main)],
+            )
+            .completed();
+            assert!(completed.ok, "{:?}", completed.diagnostics);
+            let region = &completed.effective_outputs.current_regions[0];
+            let joins: Vec<_> = region.joins.iter().map(Arc::downgrade).collect();
+            let properties: Vec<_> = region.join_properties.iter().map(Arc::downgrade).collect();
+            let row = &region.final_properties.relational;
+            assert_eq!(row.fd_index_deferred(), keyed);
+            if expand {
+                row.__post_init__();
+                assert!(!row.fd_index_deferred());
+            }
+            for (node, step) in region.joins.iter().zip(&region.join_properties) {
+                assert!(Arc::ptr_eq(&step.join(), node));
+                let retained = node.properties.get().unwrap().upgrade().unwrap();
+                assert!(Arc::ptr_eq(&retained, step));
+            }
+            drop(completed);
+            assert!(joins.iter().all(|weak| weak.upgrade().is_none()));
+            assert!(properties.iter().all(|weak| weak.upgrade().is_none()));
+        }
+    }
+}

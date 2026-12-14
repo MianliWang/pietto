@@ -6311,9 +6311,8 @@ pub fn resolved_grouped_relational_properties(
         ProjectGrainFactorIdentity,
     };
     use pietto_project_core::_project::project_ir_relational_properties::{
-        _compile_output_fd_index, _field_occurrences, _key_fds, _singleton_classes,
-        ProjectIROutputRelationalProperties, ProjectIRProvidedIntrinsicGrain, ProjectIRSupport,
-        grouped_key_classes,
+        _field_occurrences, _key_fds, _singleton_classes, ProjectIROutputRelationalProperties,
+        ProjectIRProvidedIntrinsicGrain, ProjectIRSupport, grouped_key_classes,
     };
     use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
     let fields = _field_occurrences(output);
@@ -6397,17 +6396,9 @@ pub fn resolved_grouped_relational_properties(
         origins,
         grain_witness,
     );
-    let value = ProjectIROutputRelationalProperties {
-        fd_index: _compile_output_fd_index(output, &classes, &fds),
-        output: output.clone(),
-        fields,
-        value_classes: classes,
-        keys,
-        fds,
-        grain,
-    };
-    value.__post_init__();
-    Ok(Arc::new(value))
+    Ok(ProjectIROutputRelationalProperties::make(
+        output, fields, classes, keys, fds, grain,
+    ))
 }
 
 /// py: `_project/project_query_block_ir.py:4034` and its kernel
@@ -6422,8 +6413,7 @@ pub fn _imaged_relational_properties(
     origins: Arc<dyn pietto_project_core::_project::project_grain::ProjectGrainOriginAuthority>,
 ) -> _Properties {
     use pietto_project_core::_project::project_ir_relational_properties::{
-        _compile_output_fd_index, _image_keys_and_fds, ProjectIROutputRelationalProperties,
-        ProjectIRProvidedIntrinsicGrain,
+        _image_keys_and_fds, ProjectIROutputRelationalProperties, ProjectIRProvidedIntrinsicGrain,
     };
     let (keys, fds) = _image_keys_and_fds(
         incoming,
@@ -6445,17 +6435,7 @@ pub fn _imaged_relational_properties(
             operator,
         ]),
     );
-    let value = ProjectIROutputRelationalProperties {
-        fd_index: _compile_output_fd_index(output, &classes, &fds),
-        output: output.clone(),
-        fields,
-        value_classes: classes,
-        keys,
-        fds,
-        grain,
-    };
-    value.__post_init__();
-    Arc::new(value)
+    ProjectIROutputRelationalProperties::make(output, fields, classes, keys, fds, grain)
 }
 
 /// py: `_project/project_query_block_ir.py:4093`
@@ -6949,9 +6929,7 @@ fn _with_origin_set(
     grain: &Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIRProvidedIntrinsicGrain>,
     origins: Arc<dyn pietto_project_core::_project::project_grain::ProjectGrainOriginAuthority>,
 ) -> Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties>{
-    use pietto_project_core::_project::project_ir_relational_properties::{
-        ProjectIROutputRelationalProperties, ProjectIRProvidedIntrinsicGrain,
-    };
+    use pietto_project_core::_project::project_ir_relational_properties::ProjectIRProvidedIntrinsicGrain;
     let grain = ProjectIRProvidedIntrinsicGrain::make(
         &grain.output,
         grain.state,
@@ -6961,15 +6939,8 @@ fn _with_origin_set(
         origins,
         grain.witness.clone(),
     );
-    let value = ProjectIROutputRelationalProperties {
-        output: relational.output.clone(),
-        fields: relational.fields.clone(),
-        value_classes: relational.value_classes.clone(),
-        keys: relational.keys.clone(),
-        fds: relational.fds.clone(),
-        fd_index: relational.fd_index.clone(),
-        grain,
-    };
+    let mut value = (**relational).clone();
+    value.grain = grain;
     value.__post_init__();
     Arc::new(value)
 }
@@ -6982,8 +6953,8 @@ fn _values_relational_properties(
 ) -> Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties>{
     use pietto_project_core::_project::project_grain::ProjectGrainBasisState;
     use pietto_project_core::_project::project_ir_relational_properties::{
-        _compile_output_fd_index, _field_occurrences, ProjectIROutputRelationalProperties,
-        ProjectIROutputValueClass, ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput,
+        _field_occurrences, ProjectIROutputRelationalProperties, ProjectIROutputValueClass,
+        ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput,
     };
     let output = ProjectIRRelationalRowOutput::ProjectIRRelationalRowOutputExtension(
         pending.active_output.clone(),
@@ -7002,17 +6973,14 @@ fn _values_relational_properties(
         origins.clone(),
         pietto_project_core::py::Witness::of(&pending.semantic_entry.origin),
     );
-    let value = ProjectIROutputRelationalProperties {
-        fd_index: _compile_output_fd_index(&output, &classes, &[]),
-        output,
+    ProjectIROutputRelationalProperties::make(
+        &output,
         fields,
-        value_classes: classes,
-        keys: Vec::new(),
-        fds: Vec::new(),
+        classes,
+        Vec::new(),
+        Vec::new(),
         grain,
-    };
-    value.__post_init__();
-    Arc::new(value)
+    )
 }
 
 /// The built terminal of an upstream owner (Python passes the built entry as the blocker; the
@@ -8789,9 +8757,9 @@ pub fn compiled_relational_properties(
         ProjectGrainOriginAuthority,
     };
     use pietto_project_core::_project::project_ir_relational_properties::{
-        _compile_output_fd_index, _field_occurrences, _frontier, _key_fds,
-        _projection_classes_from_sources, _singleton_classes, ProjectIRFactProvenance,
-        ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties, ProjectIROutputValueFD,
+        _field_occurrences, _frontier, _key_fds, _projection_classes_from_sources,
+        _singleton_classes, ProjectIRFactProvenance, ProjectIROutputCandidateKey,
+        ProjectIROutputRelationalProperties, ProjectIROutputValueFD,
         ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput as Rel, ProjectIRSupport,
         distinct_output_grain, transfer_resolved_set_properties,
     };
@@ -8832,17 +8800,14 @@ pub fn compiled_relational_properties(
                       keys: Vec<Arc<ProjectIROutputCandidateKey>>,
                       fds: Vec<Arc<ProjectIROutputValueFD>>,
                       grain: Arc<ProjectIRProvidedIntrinsicGrain>| {
-        let value = ProjectIROutputRelationalProperties {
-            fd_index: _compile_output_fd_index(&row_output, &classes, &fds),
-            output: row_output.clone(),
-            fields: fields.clone(),
-            value_classes: classes,
+        ProjectIROutputRelationalProperties::make(
+            &row_output,
+            fields.clone(),
+            classes,
             keys,
             fds,
             grain,
-        };
-        value.__post_init__();
-        Arc::new(value)
+        )
     };
     let here = Value::Address(record.address.clone());
     if kind == "source" {

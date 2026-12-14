@@ -1082,7 +1082,8 @@ mod grain {
                 panic!("one current region")
             };
             let original = region.joins.last().expect("a current JOIN");
-            let current = &original.properties().relational;
+            assert!(Arc::ptr_eq(original, &region.final_properties.join()));
+            let current = &region.final_properties.relational;
             let node = &original.node.r#ref;
             let mut uses = vec![region.joins[0].input_uses[0].r#ref.clone()];
             uses.extend(region.joins.iter().map(|j| j.input_uses[1].r#ref.clone()));

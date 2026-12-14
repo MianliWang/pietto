@@ -5154,7 +5154,7 @@ pub fn _check_current_join_properties(
             || !join
                 .properties
                 .get()
-                .is_some_and(|retained| Arc::ptr_eq(retained, properties))
+                .is_some_and(|retained| std::ptr::eq(retained.as_ptr(), Arc::as_ptr(properties)))
             || !_property_shape_valid(&properties.relational)?
             || !_fd_index_valid(&properties.relational)?
         {

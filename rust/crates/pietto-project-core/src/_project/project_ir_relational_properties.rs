@@ -25,6 +25,7 @@ use crate::_project::model::{
     ProjectResolvedTypeKind, ProjectRowField, ProjectRowFieldNullability,
 };
 use crate::_project::module_catalog::ProjectDeclarationOccurrence;
+use crate::_project::project_current_joins::JoinDependencies;
 use crate::_project::project_grain::{
     ProjectGrainBasisState, ProjectGrainDependencyFact, ProjectGrainDomainFactor,
     ProjectGrainFactorIdentity, ProjectGrainOriginAuthority, ProjectGrainOriginSet,
@@ -723,33 +724,83 @@ impl ProjectGrainFacts {
 }
 
 /// py: `_project/project_ir_relational_properties.py:285`
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ProjectIROutputRelationalProperties {
     pub output: ProjectIRRelationalRowOutput,
     pub fields: Vec<Arc<ProjectIROutputFieldOccurrence>>,
     pub value_classes: Vec<ValueClass>,
     pub keys: Vec<Arc<ProjectIROutputCandidateKey>>,
+    pub grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+    pub(crate) dependencies: OutputDependencies,
+}
+
+#[derive(Clone)]
+pub struct ProjectOutputFDs {
     pub fds: Vec<Arc<ProjectIROutputValueFD>>,
     pub fd_index: Arc<ProjectIROutputFDIndex>,
-    pub grain: Arc<ProjectIRProvidedIntrinsicGrain>,
 }
+
+#[derive(Clone)]
+pub(crate) enum OutputDependencies {
+    Ready(Arc<ProjectOutputFDs>),
+    Join(Arc<JoinDependencies>),
+}
+
+impl std::ops::Deref for ProjectIROutputRelationalProperties {
+    type Target = ProjectOutputFDs;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.dependencies {
+            OutputDependencies::Ready(value) => value,
+            OutputDependencies::Join(join) => join.indexed(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for ProjectIROutputRelationalProperties {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let OutputDependencies::Join(join) = &self.dependencies {
+            self.dependencies = OutputDependencies::Ready(Arc::new(join.indexed().clone()));
+        }
+        let OutputDependencies::Ready(value) = &mut self.dependencies else {
+            unreachable!()
+        };
+        Arc::make_mut(value)
+    }
+}
+
+crate::_project::project_ir::py_eq!(
+    ProjectIROutputRelationalProperties; output, fields, value_classes, keys, fds, fd_index, grain
+);
+
 impl ProjectIROutputRelationalProperties {
-    /// py: line 294
-    pub fn __post_init__(&self) {
+    /// A consumer can request a later JOIN's dependencies without compiling
+    /// indexes for all of its inputs.
+    #[must_use]
+    pub fn fd_index_deferred(&self) -> bool {
+        matches!(&self.dependencies, OutputDependencies::Join(join) if join.indexed.get().is_none())
+    }
+
+    pub(crate) fn validate_row(&self) {
         if !self.grain.output.is(&self.output)
-            || !self.fd_index.output.is(&self.output)
             || self.fields.iter().any(|item| !item.output.is(&self.output))
             || self
                 .value_classes
                 .iter()
                 .any(|item| !item.output.is(&self.output))
             || self.keys.iter().any(|item| !item.output.is(&self.output))
-            || self.fds.iter().any(|item| !item.output.is(&self.output))
         {
             panic!("ValueError: Relational properties require one output occurrence.");
         }
     }
-    pub(crate) fn make(
+
+    /// py: line 294
+    pub fn __post_init__(&self) {
+        self.validate_row();
+        self.validate(&self.output);
+    }
+
+    pub fn make(
         output: &ProjectIRRelationalRowOutput,
         fields: Vec<Arc<ProjectIROutputFieldOccurrence>>,
         value_classes: Vec<ValueClass>,
@@ -758,17 +809,36 @@ impl ProjectIROutputRelationalProperties {
         grain: Arc<ProjectIRProvidedIntrinsicGrain>,
     ) -> Arc<Self> {
         let fd_index = _compile_output_fd_index(output, &value_classes, &fds);
+        Self::indexed(output, fields, value_classes, keys, fds, fd_index, grain)
+    }
+
+    pub fn indexed(
+        output: &ProjectIRRelationalRowOutput,
+        fields: Vec<Arc<ProjectIROutputFieldOccurrence>>,
+        value_classes: Vec<ValueClass>,
+        keys: Vec<Arc<ProjectIROutputCandidateKey>>,
+        fds: Vec<Arc<ProjectIROutputValueFD>>,
+        fd_index: Arc<ProjectIROutputFDIndex>,
+        grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+    ) -> Arc<Self> {
         let value = Self {
             output: output.clone(),
             fields,
             value_classes,
             keys,
-            fds,
-            fd_index,
+            dependencies: OutputDependencies::Ready(Arc::new(ProjectOutputFDs { fds, fd_index })),
             grain,
         };
         value.__post_init__();
         Arc::new(value)
+    }
+}
+
+impl ProjectOutputFDs {
+    pub(crate) fn validate(&self, output: &ProjectIRRelationalRowOutput) {
+        if !self.fd_index.output.is(output) || self.fds.iter().any(|item| !item.output.is(output)) {
+            panic!("ValueError: Relational properties require one output occurrence.");
+        }
     }
 }
 
@@ -2929,8 +2999,10 @@ pub fn with_fixed_classes(
     keys.extend(reduced);
     let replaced = ProjectIROutputRelationalProperties {
         keys: _frontier(&keys),
-        fd_index: _compile_output_fd_index(output, classes, &fds),
-        fds,
+        dependencies: OutputDependencies::Ready(Arc::new(ProjectOutputFDs {
+            fd_index: _compile_output_fd_index(output, classes, &fds),
+            fds,
+        })),
         ..(**properties).clone()
     };
     replaced.__post_init__();
@@ -2989,8 +3061,10 @@ pub fn with_at_most_one_row(
     keys.push(key);
     let replaced = ProjectIROutputRelationalProperties {
         keys: _frontier(&keys),
-        fd_index: _compile_output_fd_index(output, classes, &fds),
-        fds,
+        dependencies: OutputDependencies::Ready(Arc::new(ProjectOutputFDs {
+            fd_index: _compile_output_fd_index(output, classes, &fds),
+            fds,
+        })),
         ..(**properties).clone()
     };
     replaced.__post_init__();

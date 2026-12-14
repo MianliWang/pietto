@@ -93,7 +93,7 @@ impl Init {
         }
     }
 
-    fn build(self, ast: &Ast) -> Result<Arc<ProjectCurrentBinaryJoin>, pyvalue::PyError> {
+    fn build(self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         py_panic(|| {
             ProjectCurrentBinaryJoin::new(
                 ast,
@@ -104,7 +104,7 @@ impl Init {
                 self.starting_allocation,
                 self.prefix,
                 self.input_scope,
-            )
+            );
         })
     }
 }
