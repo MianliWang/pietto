@@ -23,3 +23,9 @@ is `PIE-R1002`, with the premise's `POSTGRES_DEPLOYMENT_PREMISE_SCOPE` or
 `verify_keys=True` with `PIE-R1002` `PREMISE_VERIFY_KEYS` before they open a
 workspace, sink or connection. `0.2.6` and earlier have no such field there:
 passing it raises `TypeError`.
+
+**Upgrading Python snapshots.** Rebuild any application cache that used
+Python pickle to store `Failure` objects from earlier versions. Such
+objects may load without the two new fields and then raise
+`AttributeError` during comparison or hashing. Pietto's saved results
+and compiled bundles do not use these snapshots.
