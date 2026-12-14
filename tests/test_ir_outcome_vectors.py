@@ -1,10 +1,9 @@
-"""The CLI outcomes of the sources the retired IR tests compiled that no corpus cell runs.
+"""Reviewed CLI outcomes for sources from the retired IR tests outside the corpus.
 
-Each line of ``fixtures/ir/outcome_vectors.jsonl`` is one source with the exit code, stdout and
-stderr that Pietto 0.2.3 gave for ``check`` and ``emit-sql`` on it (and ``check --project``
-over ``pietto.toml`` plus ``main.pietto`` when a project test compiled it), run from the
-source's directory. ``nodes`` names the tests that compiled it before the Python
-implementation left the tree.
+The vectors start from Pietto 0.2.3. The numeric min/max row expressions
+now expect successful checks and the corresponding PostgreSQL statements.
+Each run specifies the arguments, exit code, stdout and stderr. Project runs
+use the manifest below. The original test names record source provenance.
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ def _vectors() -> list[dict[str, Any]]:
 @pytest.mark.parametrize(
     "vector", [pytest.param(v, id=v["sha256"][:16]) for v in _vectors()]
 )
-def test_cli_outcomes_equal_the_reference_release(
+def test_cli_outcomes_match_reviewed_vectors(
     vector: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
