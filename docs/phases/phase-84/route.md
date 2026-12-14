@@ -75,7 +75,7 @@ for the three new commands. The other slices account for their own changes.
 | Midpoint | S/H/L/K/Q, CI health, acquisition reserve: a lead stop before any network code | lead |
 | S3 | `--ca-file`, resolver, TCP, TLS, the HTTP/1.1 GET, deadlines, the `fetch_transport` texts, `--sources` live, frozen limits, J3, the architecture sentence, the support matrix's TLS section | `pietto-fetch`, `pietto-cli-core`, `pietto-native` |
 | S4 | J5, capabilities, roadmap, the version named in the "refuse `source`" sentences, this route, the acquisition review | lead's lane |
-| Close | Batch audit with a security round over the transport, the guard and the write path; Gate 2 with native checks; Gate 3; natural CI; the release | lead |
+| Close | Batch audit with a security round over the transport, the guard and the write path; Gate 2 with native checks; Gate 3; natural CI. This batch excludes a release. | lead |
 
 Each implementation slice is one commit with an independent verification
 lane that verifies, mutates the safety checks and does not fix.

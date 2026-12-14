@@ -74,7 +74,7 @@ dependencies or `Cargo.lock`.
 | S5 | R3, in S4's shape, citing an every-state key | as S4 | 6/35/450/1 |
 | S6 | Determinism campaign; acquisition consolidation; 88A's completion audit, closing 88A and not Phase88 | lead and a lane | 2/15/110 + lead 70/1 |
 | Verification | One independent lane per slice (v1–v6); verify and mutate, never fix | lanes | D660 in all |
-| Close | Batch audit, Gate 2, Gate 3, natural CI; the release's share | lead | 4/20/350/0 |
+| Close | Batch audit, Gate 2, Gate 3, natural CI. This batch excludes a release. | lead | 4/20/350/0 |
 
 S1, S2 and S3 run in parallel from `088dc1f1c`; S4 after S1 and S3; S5
 after S2 and S3, beside S4, integrating after the midpoint; S6 after S4
@@ -100,12 +100,13 @@ and S5. Each slice is one commit in `landings/P88A/`.
   emission verifier; forbid tests show no search and no provenance
   computation in the rewriter or the check.
 - **J4, determinism and default.** Equal bytes under reversed iteration,
-  another hash seed and two hosts; of the corpus, only the 15 registered
-  help and usage cells move.
+  another hash seed and two hosts. The option changes 15 help and usage
+  cells (RG-P88A-01 through RG-P88A-15). The compiler module inspection
+  also sees the two new keyword parameters (existing RG-EXT-E3).
 
 ## Stop points
 
-Stop and report to the lead when: a corpus cell other than the 15 moves;
+Stop and report to the lead when: 88A moves any other corpus cell;
 a rule needs a declared fact, an Unknown effect, a fact the upstream does
 not supply, a new PIE code, a JOIN change, another target or a rule
 outside R1 and R3; with `v1` a PostgreSQL BLOCKED or INPUT_REJECTED

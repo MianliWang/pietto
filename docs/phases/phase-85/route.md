@@ -70,7 +70,7 @@ declaration order, while a refused tree's first refusal may follow it.
 | S2 | p85-s2, verified by p85-v2 | Fetch's two trust rules and per-mount placement; J3; the reproducibility paragraph and its witness; the roadmap's rulings and deferral rows; J4; fragment `85-s02` | `pietto-fetch`; docs |
 | Midpoint | lead | When S2 is verified: S/H/L/K/Q; CI health | — |
 | S3 | lead | Acquisition consolidation; completion audit with CI health; handoff | — |
-| Close | lead | Batch audit; Gate 2 (joint with the fetch batch's when joined); Gate 3; natural CI; the `0.2.x` | — |
+| Close | lead | Batch audit; Gate 2 (joint with the fetch batch's when joined); Gate 3; natural CI. This batch excludes a release. | — |
 
 S1 precedes S2; both edit `docs/project-package.md`. S2 builds on the
 fetch series once Phase84's S3, which brings `source` fetching, is
@@ -99,8 +99,11 @@ moved cell is a stop.
 - A corpus or compile-output cell moves outside the diamond trees and the
   longer conflict texts.
 - A verdict differs under a declaration order, or an accepted tree's
-  output differs under an order or a relocation; fetch's acceptance or
-  placed bytes depend on order.
+  output differs under an order or a relocation. With the same streams
+  available and both placements supported on the host, fetch must admit
+  the same graph and place the same bytes in either order. The [source
+  rules](../../project-package.md#fetching-dependencies) determine which
+  location is tried and whether the placement is available.
 - Version selection, overrides, a lock file, a new key or a new kind is
   needed.
 - Phase84 changes its duplicate rule, `_occurrence_text`, or fetch's walk

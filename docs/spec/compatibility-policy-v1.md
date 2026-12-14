@@ -171,7 +171,8 @@ From `0.2.4`, these Python names are public:
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
   function of `0.2.4`, `0.2.5` or `0.2.6` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
-  `plot_line` and `plot_scatter`, and `to_scipy_coo`
+  `plot_line` and `plot_scatter`. The seventh function, `to_scipy_coo`,
+  joins them from the first release that includes it
   ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
   [execution reference](../execution.md) states.

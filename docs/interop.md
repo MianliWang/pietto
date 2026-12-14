@@ -11,9 +11,10 @@ From `0.2.3` this contract is frozen within `0.2.x`: the six functions of
 [Field admission](#field-admission), the order of [Errors](#errors), and
 the five extras of
 [Installing](#installing) with their pins. This revision adds a seventh function,
-`to_scipy_coo`, frozen in the same way from that release. A pin moves only
-after the cells that it covers are requalified, with the move in the release
-notes' upgrade section and no change of a function or of what it returns. A
+`to_scipy_coo`, frozen in the same way from the first release that
+includes it. A pin moves only after the cells that it covers are
+requalified. The release notes record the move in the upgrade section.
+The functions and their return values stay the same. A
 function added later may raise a `ValueError` for a value after that order,
 which the seven keep. A field nested beyond one level is not supported: each
 function that reads it refuses it with a `ValueError` that names the field
