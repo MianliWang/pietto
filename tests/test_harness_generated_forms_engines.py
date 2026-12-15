@@ -65,12 +65,13 @@ from pietto import cli, execution
 # an aggregate case, on each project route its INNER and LEFT JOIN, and on
 # DuckDB its Date paths.
 WITNESSES = {
-    "single-file sqlite": {(0, "narrow"), (17, "narrow")},
+    "single-file sqlite": {(0, "narrow"), (17, "narrow"), (36, "broad")},
     "sqlite project": {
         (32, "narrow"),
         (17, "narrow"),
         (2, "narrow"),  # INNER JOIN
         (26, "narrow"),  # LEFT JOIN whose WHERE keeps matched rows only
+        (36, "broad"),  # negation of positive zero
     },
     "duckdb project": {
         (29, "broad"),
@@ -282,11 +283,6 @@ def test_generated_case_on_sqlite(
     _on_sqlite(forms.generate(seed, profile), tmp_path, sqlite_build)
 
 
-def _zero(rows: list[tuple]) -> list[tuple]:
-    # SQLite negates 0.0 to 0.0 and DuckDB to -0.0; the engines agree up to that.
-    return [tuple(v + 0.0 if type(v) is float else v for v in row) for row in rows]
-
-
 _ARROW = {
     "Int": "int64",
     "Float": "float64",
@@ -363,7 +359,7 @@ def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -
             case, connection.execute(engines.oracle_sql(case)).fetchall()
         )
     routes = _Routes(case, wanted, witness=witness)
-    if engines.disagreement(replace(case, limit=None), _zero(other), _zero(wanted)):
+    if engines.disagreement(replace(case, limit=None), other, wanted):
         routes.problems.append(f"oracles: sqlite {other} != duckdb {wanted}")
     query = _compiled(case, root, "duckdb")
     records = None
@@ -578,6 +574,26 @@ def test_each_route_reaches_the_forms_it_opens(tmp_path: Path) -> None:
         for route, forms_ in REACH.items()
     }
     assert not any(missing.values()), missing
+
+
+def test_float_oracle_preserves_the_sign_of_zero() -> None:
+    field = ("field", "f0")
+    negative = ("neg", field)
+    case = replace(
+        forms.generate(36, "broad"),
+        where=None,
+        items=(
+            ("x", field),
+            ("n", negative),
+            ("a", ("call", "abs", negative)),
+            ("p", ("neg", negative)),
+        ),
+    )
+    with closing(_sqlite_oracle(case)) as connection:
+        rows = connection.execute(engines.oracle_sql(case)).fetchall()
+    assert any(x == 0.0 for x, *_ in rows)
+    expected = [(x, -x, abs(-x), x) for x, *_ in rows]
+    assert not engines.disagreement(case, rows, expected)
 
 
 def test_disagreement_binds_order_limit_and_ties() -> None:

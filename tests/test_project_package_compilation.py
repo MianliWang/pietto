@@ -133,13 +133,23 @@ def test_m1_a_package_tree_equals_its_schema_2_twin(tmp_path: Path, case: str) -
         if checked and selectors == ("--all",):
             # Else a contract that misses the tree's mounts leaves M1
             # comparing two refusals.
-            assert {
-                item["owner"]["name"]: item["document"]["status"]
+            documents = {
+                item["owner"]["name"]: item["document"]
                 for item in json.loads(out)["items"]
-            } == {
+            }
+            assert {name: doc["status"] for name, doc in documents.items()} == {
                 name: "BLOCKED" if name in packages.BLOCKED[dialect] else "VERIFIED"
                 for _, name in packages.owners(tree)
             }
+            if dialect == "duckdb" and "customers_to_invite" in documents:
+                sql = documents["customers_to_invite"]["sql"]
+                assert '"c2" IS NOT NULL' in sql
+                assert "NOT EXISTS" in sql and '"u0"."c4" = "r"."c0"' in sql
+            if dialect == "duckdb" and "big_ids" in documents:
+                query = documents["big_ids"]
+                assert '"c2" >= CAST(100 AS BIGINT)' in query["sql"]
+                (column,) = query["columns"]
+                assert (column["label"], column["correspondence"]["field"]) == ("id", 0)
 
 
 def test_a_hint_spells_the_dependencys_module_as_the_root_writes_it(
@@ -193,9 +203,8 @@ query big_customers:
 """
 
 
-# Postgres and MySQL emit all three; DuckDB and SQLite block a query that
-# reads a table or a query.
-@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+# SQLite still blocks these reads of a table or query.
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb"))
 def test_m1_each_root_owner_reading_a_dependencys_table_and_query_equals_its_twins(
     tmp_path: Path, dialect: str
 ) -> None:

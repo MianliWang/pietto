@@ -4798,6 +4798,18 @@ authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase9
 reason = "The invalid Decimal header keeps PIE-S2353 and its position. The diagnostic now describes the source rule for scale, zero through the declared precision."
 
 [[row]]
+id = "RG-R-33"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "exec.session::requests::requests/mysql/compile-zero-source::E0",
+]
+match = { count = 1, ids_sha256 = "dc30f14a41843113bdb436def41ea687379792febe62aecd18a91867bc4c4f91" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "The typed MySQL VALUES request compiles without reading either declared table. The stored session expects CompileRejected and looks up its exception witness after success. That missing witness ends the historical driver at step 1. The compiled query exports and reloads with no physical input."
+
+[[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

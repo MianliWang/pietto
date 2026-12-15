@@ -13,5 +13,6 @@ and RG-R-28 record the newly verified forms.
 SQL generation, query export and execution accept a verified VALUES
 statement with no physical input. Deployment, session, parameter and
 result checks still apply. Recovery still refuses VALUES with
-`PIE-R1004`. Conformance row RG-R-29 covers the table-free form. RG-R-30 records
-the remaining Float equality refusals after the source blocker is removed.
+`PIE-R1004`. Conformance rows RG-R-29 and RG-R-33 cover the table-free form
+and the compile request. RG-R-30 records the remaining Float equality
+refusals after the source blocker is removed.

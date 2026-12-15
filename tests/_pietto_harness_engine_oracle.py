@@ -97,12 +97,18 @@ def _sql(case: forms.Case, expression: tuple) -> str:
             return "'" + text[1:-1] + "'"
         return text.upper() if kind == "Bool" else text
     if tag == "neg":
+        # SQLite's unary minus loses -0.0. Subtracting from -0.0 flips both signs.
+        if forms.typed(case, expression)[0] == "Float":
+            return f"(-0e0 - {_sql(case, expression[1])})"
         return f"(-{_sql(case, expression[1])})"
     if tag in ("arith", "cmp", "bool"):
         operator = _OPERATORS.get(expression[1], expression[1].upper())
         return f"({_sql(case, expression[2])} {operator} {_sql(case, expression[3])})"
     if tag == "call":
         arguments = ", ".join(_sql(case, a) for a in expression[2:])
+        # SQLite ABS keeps a negative zero. Pietto's abs always clears the sign.
+        if expression[1] == "abs" and forms.typed(case, expression)[0] == "Float":
+            return f"(ABS({arguments}) + 0e0)"
         return f"{expression[1].upper()}({arguments})"
     if tag == "isnone":
         return f"({_sql(case, expression[1])} IS {'NOT ' if expression[2] else ''}NULL)"

@@ -358,25 +358,18 @@ results, relay, jobs and R2, which stay alpha, each under its own clause.
   is a read-only executor of one query over Arrow tables that the
   program supplies, run in process on DuckDB `2.0.1` with the
   `execute-duckdb` extra (the published `0.2.2` selects `duckdb==2.0.0`).
-  It runs one query of an explicit-module project
-  that reads `duckdb.arrow("key")` sources of `Int`, `Text`, `Bool`,
-  finite `Float`, `Date`, `Timestamp` and `Decimal(p, s)` fields with `p`
-  at most 38, joined by `inner` and `left` JOINs on equalities of fields:
-  a direct projection, or `group by` with
-  `count`, `sum`, `min` and `max` and a `having`, filtered by comparisons
-  with literals and query parameters joined by `and` and `or`, a `where`
-  also with `not`, with `order by` and `limit`, and with `Int` and `Float`
-  arithmetic in the final projection. Other JOINs, other computed values
-  and other aggregates are BLOCKED, and an input table of more than
-  1,048,576 rows, or inputs whose columns named by the sources' fields
-  measure more than 256 MiB together (read by the query or not), are
-  refused. It is qualified
-  only with CPython 3.13 on Linux x86-64 with glibc 2.28 or later
+  Explicit-module and package-root projects can read
+  `duckdb.arrow("key")` sources. On main, supported queries include
+  derived tables, local relations, set operations, grouped aggregates
+  and windows. For example, a query can filter a second query by amount
+  or rank rows within each customer. The
+  [DuckDB route specification](https://github.com/MianliWang/pietto/blob/main/docs/spec/duckdb-arrow-route-v1.md#admission)
+  lists the allowed combinations and field types. Each input table may
+  contain up to 1,048,576 rows. Across inputs, the columns named by
+  source fields may total up to 256 MiB, including unused fields.
+  The route is qualified only with CPython 3.13 on Linux x86-64 with
+  glibc 2.28 or later
   ([DuckDB local path](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md#duckdb-local-path)).
-  `0.2.0` and `0.2.1` carry only the projection with one `Int` parameter
-  comparison, over at most 65,536 rows and 16 MiB; the rest is Phase79's
-  second slice, its first tier and its second tier, which `0.2.2` adds
-  ([roadmap](https://github.com/MianliWang/pietto/blob/main/docs/roadmap.md#third-dialect)).
 - `pietto.interop` turns one open `ResultBatch` into a pandas or
   Polars DataFrame, a NumPy array, a SciPy CSR or, from `0.2.7`, COO array or
   a Matplotlib line or scatter on the caller's Axes, keeping values exactly in

@@ -1006,8 +1006,9 @@ value.
   sign in a typed VALUES cell by casting text to double precision. In
   ordinary single-file expressions, PostgreSQL and MySQL emit the SQL number
   `-0.0`, which arrives as `+0`. A negative zero can also come from stored
-  data or from negating or multiplying a Float field. SQLite single-file
-  output has no negative zero ([SQLite single files](#sqlite-single-files)).
+  data or from negating or multiplying a Float field. In a
+  [SQLite single file](#sqlite-single-files), negating a stored positive
+  zero returns negative zero and taking its absolute value returns positive zero.
 - **Identity.** A literal's or a bound parameter's identity is its bits:
   `-0.0` and `0.0` are different literals and different bindings, which
   compare equal.

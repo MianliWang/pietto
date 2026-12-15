@@ -251,25 +251,24 @@ refused alike for every target.
 
 ## DuckDB local path
 
-An explicit-module project can compile one limited query over
-`duckdb.arrow("key")` sources with `emit-sql --project ... --dialect duckdb`,
-`compile_sql` or `compile_query`, and run it in process over the Arrow tables
-that the program supplies with `execute(route="duckdb_arrow")`
-([DuckDB Arrow route](spec/duckdb-arrow-route-v1.md)), since `0.2.0`.
+Explicit-module projects and, since `0.2.5`, package-root projects can
+compile a query over `duckdb.arrow("key")` sources with
+`emit-sql --project ... --dialect duckdb`, `compile_sql` or `compile_query`.
+Use `execute(route="duckdb_arrow")` to run the query in process over Arrow
+tables supplied by the caller ([DuckDB Arrow route](spec/duckdb-arrow-route-v1.md)).
 The DuckDB SQL serves only that route: it reads the tables
 `temp.main."pietto_arrow_<i>"` that the route builds from the inputs, so it
 does not run against a DuckDB database of your own.
 
-The path is an alpha, read-only executor of one query over Arrow tables:
-`duckdb.arrow` sources joined by `inner` and `left` JOINs on equalities of
-fields, read directly or grouped with `count`, `sum`, `min` and `max`,
-filtered by comparisons with literals and query parameters, ordered and
-limited, and with `Int` and `Float` arithmetic in the final projection.
-Other JOINs, other computed values and other aggregates are BLOCKED, an
-input table of more than 1,048,576 rows, or inputs whose columns named by
-the sources' fields measure more than 256 MiB together (read by the query or
-not), are refused, and it is qualified only with CPython
-3.13 on Linux x86-64 with glibc 2.28 or later (see *Support* below).
+The alpha route runs one read-only query. On main it supports derived
+queries, local relations, set operations and windows alongside projections,
+filters, joins and grouping. A query can use `where not any(...)` to keep
+customers with no matching orders. The
+[admission rules](spec/duckdb-arrow-route-v1.md#admission) specify which
+forms can be combined. Each input table may contain up to 1,048,576 rows.
+Source fields may name columns totaling up to 256 MiB across all inputs,
+including fields the query leaves unread. The route is qualified only with
+CPython 3.13 on Linux x86-64 with glibc 2.28 or later (see *Support* below).
 `0.2.0` and `0.2.1` carry only its first part, B1: a direct projection with
 at most one comparison of an `Int` field with one non-null `Int` parameter,
 over at most 65,536 rows and 16 MiB. Its second part, Phase79 B2 (PL.47),
@@ -279,12 +278,10 @@ B2's second tier adds `Date`, `Timestamp` and `Decimal(p, s)` fields, the
 arithmetic, several sources with their JOINs and the batch reading of every
 result, and `0.2.2` carries it too (D79.21).
 
-Each row was recorded by running one plain example through
-`check --project` and `emit-sql --project --dialect duckdb`, with a DuckDB
-contract that declares every premise, on the tree of B2's closeout, the
-rows of the second tier's types, arithmetic, several sources and JOINs on
-the trees of the slices that added them, and its cell follows
-the legend above.
+The table summarizes examples for `check --project` and
+`emit-sql --project --dialect duckdb` with a DuckDB contract declaring
+each required premise. The [route specification](spec/duckdb-arrow-route-v1.md)
+covers the remaining cases.
 
 | Feature | Project, DuckDB | Stated in |
 | --- | --- | --- |
