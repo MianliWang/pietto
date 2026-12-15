@@ -164,8 +164,9 @@ def expression_facts(
 ) -> tuple[ValueFacts, tuple[tuple[str, str], ...]]:
     """Return source typing and diagnostics for a projected expression."""
     source = _projected_source("postgres.table", f"value = {expression_source}")
-    return value_facts(source, "projected", "value"), tuple(
-        (item.code, item.message) for item in diagnostics(source)
+    result = analysis(source)
+    return result.projection("value", "projected"), tuple(
+        (item.code, item.message) for item in result.diagnostics
     )
 
 

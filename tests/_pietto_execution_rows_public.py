@@ -180,7 +180,7 @@ def seven(target: str, precision: int, state: str) -> tuple[dict, str, str]:
     return {"main.pietto": source}, json.dumps(contract), "preserve_literals"
 
 
-def _mysql_uuid_windows():
+def _mysql_uuid_window(variant: str) -> tuple[dict, str, str]:
     """A direct UUID and its window values have different MySQL wire types."""
     import _pietto_results_product as product
 
@@ -214,48 +214,38 @@ query result:
     from ranked
     select previous
 """
-    for variant, body in (
-        ("mixed", mixed),
-        ("forwarded", forwarded),
-        ("varbinary", mixed),
-    ):
-        source["relation"]["name"] = (
-            "uuid_wrong" if variant == "varbinary" else "uuid_rows"
-        )
-        yield (
-            "uuid_window",
-            variant,
-            {"main.pietto": header + body},
-            json.dumps(contract),
-            "preserve_literals",
-        )
+    source["relation"]["name"] = "uuid_wrong" if variant == "varbinary" else "uuid_rows"
+    body = forwarded if variant == "forwarded" else mixed
+    return {"main.pietto": header + body}, json.dumps(contract), "preserve_literals"
 
 
-def cases(target: str) -> list[tuple[str, str, dict, str, str]]:
-    """Every S06 case (S05's rows cases, R2 mixed/repeated, the seven cells)."""
+def case_names(target: str) -> tuple[tuple[str, str], ...]:
+    from _pietto_execution_source_assurance_cases import CASES
+
+    if target == "mysql":
+        return CASES + tuple(
+            ("uuid_window", variant) for variant in ("mixed", "forwarded", "varbinary")
+        )
+    return CASES
+
+
+def write_cases(
+    work: Path, target: str, names: tuple[tuple[str, str], ...]
+) -> list[dict[str, Any]]:
     import _pietto_execution_source_assurance_cases as sa
     import _pietto_sql_emission as emission
 
-    found = []
-    for case, variant in sa.CASES:
-        if case == "R2_seven":
+    cells = []
+    for index, (case, variant) in enumerate(names):
+        if case == "uuid_window":
+            files, contract, policy = _mysql_uuid_window(variant)
+        elif case == "R2_seven":
             precision, state = variant.split("_")
             files, contract, policy = seven(target, int(precision), state)
         else:
             item = sa.fixture(target, case, variant)
             files = emission.source_files(item["source"])
             contract, policy = item["contract"], item.get("policy", "preserve_literals")
-        found.append((case, variant, files, contract, policy))
-    if target == "mysql":
-        found.extend(_mysql_uuid_windows())
-    return found
-
-
-def write_cases(work: Path, target: str) -> list[dict[str, Any]]:
-    import _pietto_sql_emission as emission
-
-    cells = []
-    for index, (case, variant, files, contract, policy) in enumerate(cases(target)):
         root = work / f"c{index:02d}"
         root.mkdir()
         (root / "pietto.toml").write_text(emission.CONFIG)
@@ -465,7 +455,7 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                 access, premise = target_inputs(resource)
                 work = directory / ("work-" + target)
                 work.mkdir(mode=0o700)
-                cells = write_cases(work, target)
+                cells = write_cases(work, target, case_names(target))
                 config = {
                     "target": target,
                     "routes": list(ROUTES[target]),
@@ -611,7 +601,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
     from _pietto_execution_rows_probe import seven_sql
 
     verdicts: dict[str, Any] = {}
-    for case, variant, *_ in cases(target):
+    for case, variant in case_names(target):
         key = case + "-" + variant
         fact = facts.get(key)
         if fact is None:

@@ -121,13 +121,16 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
     from pietto.execution import compile_query
 
     target = "postgres"
-    picked = ("W_join_shapes-cross", "R2_mixed-joint", "R2_seven-65_values")
+    names = (
+        ("W_join_shapes", "cross"),
+        ("R2_mixed", "joint"),
+        ("R2_seven", "65_values"),
+    )
+    picked = [case + "-" + variant for case, variant in names]
     facts = {}
-    for cell, (case, variant, *_) in zip(
-        rows_public.write_cases(tmp_path, target), rows_public.cases(target)
+    for cell, (case, variant) in zip(
+        rows_public.write_cases(tmp_path, target, names), names, strict=True
     ):
-        if cell["key"] not in picked:
-            continue
         query = compile_query(
             cell["root"],
             module="main.pietto",
@@ -167,7 +170,9 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
             route["outcome"]["cleanup"] = rows_public.CLEAN[name]
     verdicts = rows_public.judge_target(target, facts)
     assert {key: verdicts[key] for key in picked} == {key: [] for key in picked}
-    assert len(verdicts) == len(rows_public.cases(target))
+    assert {key for key, errors in verdicts.items() if errors == ["missing"]} == {
+        case + "-" + variant for case, variant in rows_public.case_names(target)
+    } - set(picked)
     facts["W_join_shapes-cross"]["routes"]["postgres_rows"]["rows"][0][0] = ["int", "7"]
     mixed = facts["R2_mixed-joint"]["routes"]["postgres_adbc"]["rows"]
     mixed[0], mixed[1] = mixed[1], mixed[0]
