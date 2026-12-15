@@ -11,6 +11,9 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+forge-counters = []
+
 [dependencies]
 indexmap = "=2.14.2"
 pyvalue = { path = "../pyvalue" }

@@ -1747,26 +1747,25 @@ pub struct Ast {
     inlined: Arc<BTreeMap<NodeId, Vec<InlinedArgument>>>,
 }
 
+#[cfg(feature = "forge-counters")]
 thread_local! {
     static NODES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The nodes that arenas have copied on this thread so far, each shared arena's on its first push:
 /// the work count that tests compare at two input sizes (X1).
+#[cfg(feature = "forge-counters")]
 #[must_use]
 pub fn nodes_copied() -> usize {
     NODES_COPIED.get()
 }
 
-fn count_copied(nodes: usize) {
-    NODES_COPIED.set(NODES_COPIED.get() + nodes);
-}
-
 impl Ast {
     /// The nodes, to push to: copied first while another arena shares them.
     fn own_nodes(&mut self) -> &mut Vec<Node> {
+        #[cfg(feature = "forge-counters")]
         if Arc::get_mut(&mut self.nodes).is_none() {
-            count_copied(self.nodes.len());
+            NODES_COPIED.set(nodes_copied() + self.nodes.len());
         }
         Arc::make_mut(&mut self.nodes)
     }

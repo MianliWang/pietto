@@ -14,9 +14,12 @@ exclude = ["tests/vectors"]
 workspace = true
 
 [features]
-# Test-only call counters (`pietto_semantic::forge_counters`), enabled only through pietto-plan's
-# dev-dependencies for its forbid ports (lead 2026-12-07T07:56Z).
-forge-counters = ["pietto-semantic/forge-counters"]
+# The forge tests and the work-growth tests count calls and work across crates.
+forge-counters = [
+    "pietto-ast/forge-counters",
+    "pietto-observe/forge-counters",
+    "pietto-semantic/forge-counters",
+]
 # Test-only stand-ins for internal predicates (L5-FORGE-INDEX Q2 (b), `forge_hooks`), enabled only
 # from a dependent's `[dev-dependencies]` (pietto-project's, pietto-compiled's): no release build has
 # them. `_project::forge_hooks` holds the compiled-semantics helpers Python's forge tests replace.
@@ -37,7 +40,8 @@ sha2 = { version = "=0.11.1", default-features = false }
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # Forge ports (L5, INDEX §3): build structures from project source text through a dev edge only.
-pietto-project = { path = "../pietto-project" }
+# Enable the counters through this dev edge even when testing this crate alone.
+pietto-project = { path = "../pietto-project", features = ["forge-counters"] }
 pietto-package = { path = "../pietto-package" }
 pietto-syntax = { path = "../pietto-syntax" }
 regex = "=1.13.1"

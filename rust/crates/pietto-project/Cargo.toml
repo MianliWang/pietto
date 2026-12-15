@@ -16,7 +16,7 @@ workspace = true
 [features]
 # Test-only recorders for dependents' forge ports (L5-FORGE-INDEX Q2 (b)), enabled only from a
 # dependent's `[dev-dependencies]`: no release build has them.
-forge-counters = []
+forge-counters = ["pietto-project-core/forge-counters"]
 
 [dependencies]
 indexmap = "=2.14.2"

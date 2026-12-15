@@ -885,6 +885,7 @@ impl ProjectIRRelationalPropertyStage {
                 .or_default()
                 .push(row);
         }
+        #[cfg(feature = "forge-counters")]
         read_entries(plan.structural_stage.outputs.len() + rows().count());
         let expected: Vec<_> = (order.iter())
             .flat_map(|node| produced.get(&node_key(node)).into_iter().flatten())
@@ -907,17 +908,20 @@ impl ProjectIRRelationalPropertyStage {
     }
 }
 
+#[cfg(feature = "forge-counters")]
 thread_local! {
     static ENTRIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The plan entries relational stages have read on this thread so far to find each node's own:
 /// the work count that tests compare at two project sizes (X1).
+#[cfg(feature = "forge-counters")]
 #[must_use]
 pub fn plan_entries_read() -> usize {
     ENTRIES_READ.get()
 }
 
+#[cfg(feature = "forge-counters")]
 fn read_entries(entries: usize) {
     ENTRIES_READ.set(ENTRIES_READ.get() + entries);
 }
@@ -946,6 +950,7 @@ impl NodeEntries {
         for fragment in plan.concrete_fragments() {
             let outputs = &fragment.property_stage.outputs;
             let operators = &fragment.logical_stage.operators;
+            #[cfg(feature = "forge-counters")]
             read_entries(outputs.len() + operators.len());
             for output in outputs {
                 if let ProjectIRCurrentOutput::ProjectIRRelationRowOutput(output) = output {
@@ -962,6 +967,7 @@ impl NodeEntries {
                     .push(operator.clone());
             }
         }
+        #[cfg(feature = "forge-counters")]
         read_entries(plan.structural_stage.uses.len() + plan.cross_relation_edges.len());
         for use_ in &plan.structural_stage.uses {
             if let ProjectIRStructuralUseOccurrence::ProjectIROperatorFlowUseOccurrence(flow) = use_

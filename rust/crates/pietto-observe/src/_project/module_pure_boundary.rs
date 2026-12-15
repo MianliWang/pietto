@@ -503,17 +503,20 @@ fn keyed(entry: &(&'static str, &'static [&'static str])) -> LedgerKey {
     (entry.0, entry.1.to_vec())
 }
 
+#[cfg(feature = "forge-counters")]
 thread_local! {
     static TUPLES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The ledger tuples validation has put into sets on this thread so far: the work count that
 /// tests compare at two document sizes (X1).
+#[cfg(feature = "forge-counters")]
 #[must_use]
 pub fn ledger_tuples_hashed() -> usize {
     TUPLES_HASHED.get()
 }
 
+#[cfg(feature = "forge-counters")]
 fn hashed(tuples: usize) {
     TUPLES_HASHED.set(TUPLES_HASHED.get() + tuples);
 }
@@ -523,6 +526,7 @@ fn hashed(tuples: usize) {
 fn ledger_set<'f>(frame: &'f mut PureFrame<'_>, key: LedgerKey) -> &'f HashSet<Tokens> {
     let collected = frame.grouped_tuples.get(&key).map_or(&[][..], Vec::as_slice);
     let (read, set) = frame.ledger_sets.entry(key).or_default();
+    #[cfg(feature = "forge-counters")]
     hashed(collected.len() - *read);
     set.extend(collected[*read..].iter().cloned());
     *read = collected.len();
@@ -1401,6 +1405,7 @@ fn close_frame(frame: &PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) 
     for (ledger_key, candidates, excluded) in &frame.deferred {
         let ledger = ledgers.entry(ledger_key).or_insert_with(|| {
             let tuples = frame.grouped(ledger_key);
+            #[cfg(feature = "forge-counters")]
             hashed(tuples.len());
             tuples.iter().collect()
         });
