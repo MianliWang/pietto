@@ -948,15 +948,11 @@ def test_arithmetic_is_nullable_by_the_kind_of_its_own_reads_join(
     ]
 
 
-@pytest.mark.parametrize(
-    "key,refused",
-    (("day", False), ("at", False), ("cost", True)),
-)
-def test_a_date_or_timestamp_key_joins_and_a_decimal_key_is_rule_5(
-    tmp_path: Path, key: str, refused: bool
+@pytest.mark.parametrize("key", ("day", "at", "cost", "big"))
+def test_matching_date_timestamp_and_decimal_keys_join(
+    tmp_path: Path, key: str
 ) -> None:
-    """A JOIN key may be a `Date` or a `Timestamp`; a `Decimal` key is refused
-    by rule 5 alone, at the JOIN."""
+    """Same-type keys use an ordinary equality, without an implicit cast."""
     header = TYPED_HEADER + 'source later: Event = duckdb.arrow("later")\n'
     document = contract(
         source_entry(fields=TYPED_FIELDS), source_entry("later", TYPED_FIELDS)
@@ -967,18 +963,43 @@ def test_a_date_or_timestamp_key_joins_and_a_decimal_key_is_rule_5(
         "    select:\n        id = orders.id\n        other = later.id\n"
     )
     status, emitted = emit(write(tmp_path / "p", body, document, header), body)
-    if refused:
-        assert (status, blockers(emitted)) == ("BLOCKED", [SHAPE_REFUSED])
-    else:
-        assert (status, emitted["sql"]) == (
-            "VERIFIED",
-            'SELECT "c0" AS "id", "c5" AS "other" FROM temp.main."pietto_arrow_0"'
-            ' INNER JOIN temp.main."pietto_arrow_1"'
-            f' ON "c{TYPED_KEYS[key]}" = "c{TYPED_KEYS[key] + 5}"',
-        )
+    assert (status, emitted["sql"]) == (
+        "VERIFIED",
+        'SELECT "c0" AS "id", "c5" AS "other" FROM temp.main."pietto_arrow_0"'
+        ' INNER JOIN temp.main."pietto_arrow_1"'
+        f' ON "c{TYPED_KEYS[key]}" = "c{TYPED_KEYS[key] + 5}"',
+    )
 
 
 TYPED_KEYS = {name: k for k, (name, _kind, _nullable) in enumerate(TYPED_FIELDS)}
+
+
+@pytest.mark.parametrize(
+    "kind", ("Decimal(12, 2)", "Decimal(13, 2)", "Decimal(12, 3)", "Int", "Float")
+)
+def test_decimal_join_keys_require_the_same_precision_and_scale(
+    tmp_path: Path, kind: str
+) -> None:
+    header = (
+        TYPED_HEADER + f"type Cost = {kind}\nshape Other:\n    value: Cost\n"
+        'source later: Other = duckdb.arrow("later")\n'
+    )
+    document = contract(
+        source_entry(fields=TYPED_FIELDS),
+        source_entry("later", (("value", kind, False),)),
+    )
+    body = (
+        "table result:\n    from orders\n"
+        "    left join later on orders.cost == later.value\n"
+        "    select:\n        id = orders.id\n"
+    )
+    status, emitted = emit(write(tmp_path / "p", body, document, header), body)
+    if kind == "Decimal(12, 2)":
+        # A type alias and different nullability leave the equality intact.
+        assert status == "VERIFIED" and emitted["sql"].endswith(' ON "c3" = "c5"')
+        return
+    assert (status, blockers(emitted)) == ("BLOCKED", [SHAPE_REFUSED])
+    assert emitted["blockers"][0]["location"]["line"] == 16
 
 
 @pytest.mark.parametrize("logical", ("UUID", "Decimal", "Decimal(39, 2)"))
@@ -1043,7 +1064,8 @@ B2_SUGGESTIONS = {
         " left joins on equalities of fields of one type, such as inner join"
         " customers on orders.customer_id == customers.id, then where, group"
         " by, having, select, order by and limit; right, full and cross joins,"
-        " other on conditions, Decimal join keys, windows, qualify, distinct,"
+        " other on conditions, Decimal join keys of different precision or scale,"
+        " windows, qualify, distinct,"
         " set operations, relation lets and derived sources are not available"
         " on DuckDB"
     ),
@@ -1070,9 +1092,9 @@ B2_SUGGESTIONS = {
     ),
     "duckdb_aggregate_not_admitted": (
         "use count(), count(field), sum of an Int field, or min or max of an Int,"
-        " Float, Decimal, Date or Timestamp field; other aggregates, sum or avg"
-        " of a Float or a Decimal and aggregates of computed values are not"
-        " available on DuckDB"
+        " Float, Decimal, Date or Timestamp field. With one source read and no"
+        " joins, sum also accepts a Decimal field. Other aggregates and computed"
+        " arguments are not available on DuckDB"
     ),
     "duckdb_grouping_not_admitted": (
         "group by source fields, such as group by customer; computed keys are"
@@ -1443,6 +1465,97 @@ def test_typed_parameters_are_cast_to_their_types(tmp_path: Path) -> None:
     ]
 
 
+def test_decimal_sums_restate_the_native_aggregate_and_keep_each_scale(
+    tmp_path: Path,
+) -> None:
+    header = "type Money = Decimal(12, 2)\n" + TYPED_HEADER.replace(
+        "cost: Decimal(12, 2)", "cost: Money"
+    )
+    body = (
+        "table result:\n    from orders\n    group by day\n    select:\n"
+        "        day\n        c1 = sum(cost)\n        total = sum(big)\n"
+        "        numbers = sum(id)\n    order by:\n        c1 desc\n"
+    )
+    root = write(
+        tmp_path / "p", body, contract(source_entry(fields=TYPED_FIELDS)), header
+    )
+    status, document = emit(root, body)
+    assert (status, document["sql"]) == (
+        "VERIFIED",
+        'SELECT "c1" AS "day", sum("c3") AS "c1", sum("c4") AS "total",'
+        ' CAST(sum("c0") AS BIGINT) AS "numbers" FROM temp.main."pietto_arrow_0"'
+        ' GROUP BY "pietto_arrow_0"."c1" ORDER BY sum("pietto_arrow_0"."c3") DESC NULLS FIRST',
+    )
+    for column, field, scale in zip(
+        document["columns"][1:3], (3, 4), (2, 10), strict=True
+    ):
+        pair = {"precision": 38, "scale": scale}
+        assert column["logical_type"] == {
+            "kind": "builtin",
+            "name": "Decimal",
+            "parameters": pair,
+        }
+        assert column["nullable"] is True
+        assert column["representation"] == {
+            "storage": {"kind": "arrow_decimal128"} | pair,
+            "domain": {"kind": "decimal"} | pair,
+            "nullable": True,
+        }
+        assert column["correspondence"]["field"] == field
+        assert column["correspondence"]["function"] == "sum"
+
+
+def test_a_join_with_a_proven_key_still_refuses_a_decimal_sum(tmp_path: Path) -> None:
+    header = TYPED_HEADER.replace(
+        "    big: Decimal(38, 10)", "    big: Decimal(38, 10)\n    key = unique(big)"
+    )
+    body = (
+        "table result:\n    from orders\n    let later = orders\n"
+        "    inner join later on later.big == orders.big\n"
+        "    select total = sum(orders.cost)\n"
+    )
+    root = write(
+        tmp_path / "p", body, contract(source_entry(fields=TYPED_FIELDS)), header
+    )
+    status, document = emit(root, body)
+    assert not document["diagnostics"]
+    assert (status, blockers(document)) == (
+        "BLOCKED",
+        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+    )
+
+
+@pytest.mark.parametrize("kind", ("Decimal", "Decimal(39, 2)"))
+def test_a_contract_cannot_supply_missing_or_unsupported_decimal_evidence(
+    tmp_path: Path, kind: str
+) -> None:
+    header = TYPED_HEADER.replace("cost: Decimal(12, 2)", f"cost: {kind}")
+    document = contract(source_entry(fields=TYPED_FIELDS))
+    for name, stages, first in (
+        (
+            "sum",
+            "select total = sum(cost)",
+            ("PIE-B1003", "duckdb_aggregate_not_admitted"),
+        ),
+        (
+            "join",
+            "let later = orders\n    inner join later on later.cost == orders.cost\n"
+            "    select id = orders.id",
+            SHAPE_REFUSED,
+        ),
+    ):
+        body = f"table result:\n    from orders\n    {stages}\n"
+        status, emitted = emit(write(tmp_path / name, body, document, header), body)
+        assert (status, blockers(emitted)) == (
+            "BLOCKED",
+            [
+                first,
+                ("PIE-B1003", "duckdb_field_type_not_admitted"),
+                ("PIE-B1002", "physical_storage_or_domain_mismatch"),
+            ],
+        )
+
+
 FILTER = [("PIE-B1003", "duckdb_filter_not_admitted")]
 TYPED_REFUSALS = {
     **{
@@ -1496,8 +1609,14 @@ TYPED_REFUSALS = {
         "",
         FILTER,
     ),
-    "sum_of_a_decimal": (
-        "group by day\n    select:\n        day\n        total = sum(cost)",
+    "having_on_a_decimal_sum": (
+        "group by day\n    select:\n        day\n        total = sum(cost)\n"
+        "    having total > 0",
+        "",
+        FILTER,
+    ),
+    "sum_of_a_computed_decimal": (
+        "group by day\n    select:\n        day\n        total = sum(cost + cost)",
         "",
         [("PIE-B1003", "duckdb_aggregate_not_admitted")],
     ),

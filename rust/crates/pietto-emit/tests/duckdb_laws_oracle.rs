@@ -45,6 +45,21 @@ fn duckdb_table_laws_match_the_oracle() {
                 let (code, detail) = (text(&line[1]).unwrap(), text(&line[2]).unwrap());
                 let got = catch_unwind(AssertUnwindSafe(|| duck::suggestion(&code, &detail)));
                 match (&line[3], got) {
+                    // The dump predates same-type Decimal JOINs and native Decimal sums.
+                    (Value::Str(want), Ok(got))
+                        if detail == "duckdb_relation_shape_not_admitted" =>
+                    {
+                        want.as_str().unwrap().replace(
+                            "Decimal join keys,",
+                            "Decimal join keys of different precision or scale,",
+                        ) == got
+                    }
+                    (Value::Str(_), Ok(got)) if detail == "duckdb_aggregate_not_admitted" => {
+                        got == "use count(), count(field), sum of an Int field, or min or max of an Int, Float, \
+                                Decimal, Date or Timestamp field. With one source read and no joins, sum also \
+                                accepts a Decimal field. Other aggregates and computed arguments are not available \
+                                on DuckDB"
+                    }
                     (Value::Str(want), Ok(got)) => want.as_str() == Some(got.as_str()),
                     (Value::Object(_), Err(_)) => true,
                     _ => false,

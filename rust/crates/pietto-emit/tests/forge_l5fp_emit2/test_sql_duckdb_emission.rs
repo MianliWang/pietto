@@ -210,6 +210,7 @@ fn select(columns: Vec<Arc<DuckDBColumn>>, r#where: Option<Predicate>) -> DuckDB
     DuckDBSelect {
         relation: RELATION.into(),
         columns,
+        decimal_sums: Default::default(),
         r#where,
         group_by: Vec::new(),
         having: None,
@@ -842,6 +843,15 @@ fn test_a_forged_grouped_artifact_is_refused() {
     reversed_groups.reverse();
     let mut reversed_order = ast.order_by.clone();
     reversed_order.reverse();
+    // A plausible Decimal scale cannot turn the checked Int sum into a native one.
+    let uncast = DuckDBSelect {
+        decimal_sums: [(1, 2)].into(),
+        ..ast.clone()
+    };
+    assert!(holds(uncast.clone(), fields, &names));
+    let forged_sum = emitted.rendered(uncast);
+    assert!(!emitted.verifies(&forged_sum));
+    emitted.assert_binding_refused(forged_sum);
     let forged = [
         DuckDBSelect {
             columns: with_function(&ast.columns, 5, "max"),
@@ -892,6 +902,14 @@ fn test_a_forged_grouped_artifact_is_refused() {
         );
     }
     let broken = [
+        DuckDBSelect {
+            decimal_sums: [(1, 39)].into(),
+            ..ast.clone()
+        },
+        DuckDBSelect {
+            decimal_sums: [(2, 2)].into(),
+            ..ast.clone()
+        },
         DuckDBSelect {
             columns: with_function(&ast.columns, 2, "sum"),
             ..ast.clone()

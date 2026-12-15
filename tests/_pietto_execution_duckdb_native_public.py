@@ -7,9 +7,9 @@ extension, so those instruments see nothing there. This producer runs the same
 cells and sub-cases with `pietto.execution`'s public names and PyArrow alone,
 each process a fresh `-I -B` interpreter of the installed prefix, C12 in a new
 network namespace with empty HOME, TMPDIR and working directory. The frozen
-checker's own matchers judge every public fact against the frozen oracle's
-literal value. A fact or sub-case that only the Python route can produce is
-listed in PYTHON_ONLY with the public fact proposed in its place and is never
+checker's own matchers judge every public fact against the frozen oracle
+with the preregistered Decimal cases below. A fact or sub-case unique to the
+Python route is listed in PYTHON_ONLY with the public fact proposed in its place and is never
 judged here; X1 and X2 are two such proposals, run on a slow public JOIN.
 
     run --out NEW [--cell C]...   facts.jsonl, expected.json, identity.json
@@ -45,7 +45,7 @@ CHECKER = "_pietto_execution_duckdb_native_check"
 ORACLE = "_pietto_execution_duckdb_native_oracle"
 RUN = (
     "import importlib, sys; sys.path.insert(0, sys.argv[1]); "
-    "sys.exit(importlib.import_module(sys.argv[2]).main(sys.argv[3:]))"
+    "importlib.import_module(sys.argv[2]).write_expected(sys.argv[3])"
 )
 UNIT = "U2"
 UNIT_SECONDS = 60 * 60
@@ -1022,6 +1022,35 @@ def _identity() -> dict[str, Any]:
     }
 
 
+def decimal_cases(expected: dict) -> None:
+    """v11. Keep the historical oracle intact and replace only the named facts."""
+    complete = importlib.import_module(ORACLE).complete
+    # TT.cost, in cents: the extremes cancel, NULL is ignored, 12+13-1+12+0=36.
+    expected["cells"]["C23"]["sum decimal forward"] = complete(
+        {"$bag": [[["Decimal", "0.36"]]]}, [["total", "decimal128(38, 2)", True]], 1
+    )
+    joins = expected["cells"]["C26"]
+    # Only visits.n=1 matches a stay (1.00). The two NULLs do not match.
+    joins["decimal key forward"] = complete(
+        {"$bag": [[["Int", "1"]]]}, [["a", "int64", False]], 1
+    )
+    for sub in (
+        "right join forward",
+        "right join parameter forward",
+        "right join nul forward",
+    ):
+        blocker = joins[sub]["blockers"][0]
+        blocker[-1] = blocker[-1].replace(
+            "Decimal join keys,", "Decimal join keys of different precision or scale,"
+        )
+
+
+def write_expected(path: str) -> None:
+    expected = importlib.import_module(ORACLE).expected()
+    decimal_cases(expected)
+    Path(path).write_text(json.dumps(expected, indent=1) + "\n", encoding="utf-8")
+
+
 def run_main(args: argparse.Namespace) -> int:
     out = Path(args.out).resolve()
     out.mkdir(parents=True)
@@ -1061,7 +1090,7 @@ def run_main(args: argparse.Namespace) -> int:
             "-c",
             RUN,
             str(TESTS),
-            ORACLE,
+            Path(__file__).stem,
             str(out / "expected.json"),
         ],
         env=env,

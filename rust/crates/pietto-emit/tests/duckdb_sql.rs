@@ -159,6 +159,7 @@ fn predicate(v: &Value) -> Option<d::Predicate> {
 
 fn select(v: &Value) -> d::DuckDBSelect {
     d::DuckDBSelect {
+        decimal_sums: Default::default(),
         relation: s(get(v, "relation")),
         columns: arr(get(v, "columns"))
             .iter()

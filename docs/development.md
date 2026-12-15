@@ -915,6 +915,16 @@ that refused, or VOID, which keeps every output; a void or failed attempt
 is never rerun under its run id. No Docker, engine lock or network access
 is used.
 
+Preregistration v11 keeps the U2 cases, fixtures and checker. The public
+producer generates v8's expectations in isolation, then applies five
+explicit changes. C23 sums cents to `0.36` with nullable
+`decimal128(38, 2)`. C26 matches one pair on equal Decimal keys, giving
+the non-null integer 1. Its three unsupported right joins still fail
+with an updated suggestion about differing precision or scale. Freeze
+the new expectations and the current specification separately from the
+historical oracle's specification digest. Compare all other facts with
+the previous run, including the two recorded divergences.
+
 On every runner, `tests/test_harness_execution_api.py` regenerates the
 oracle in a fresh interpreter with no DuckDB and requires the checker to
 accept each unit's honest report and refuse every fabricated shape. The

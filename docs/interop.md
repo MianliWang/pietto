@@ -282,11 +282,13 @@ query forms compile on a PostgreSQL project. A MySQL project compiles them
 too, except the two aggregate forms, which it can block (`PIE-B1004` for
 `sum(v)` of an `Int`, `PIE-B1003` for `coalesce` of an aggregate). The DuckDB
 route admits direct reads of fields, `group by` keys and the aggregates
-`count`, `sum` of an `Int` field, `min` and `max`, filtered by comparisons in
-`where` and `having`, but no computed value other than `Int` and `Float`
-arithmetic in the final projection, so a `coalesce`, a conditional
-expression or `Float(...)` cannot be written there; the fix there is a
-`where`, or `to_pandas` or `to_polars`.
+`count`, `sum` of an `Int` field, `min` and `max`. With one source read and
+no joins, `sum` also accepts a direct `Decimal(p, s)` field and returns a
+nullable `decimal128(38, s)` column. The route admits comparisons in
+`where` and `having` and only `Int` and `Float` arithmetic as computed values
+in the final projection. For a `coalesce`, a conditional expression or
+`Float(...)`, filter the rows with `where` if that fits the query, or use
+`to_pandas` or `to_polars`.
 
 | | Refused | Why | What to do instead |
 | --- | --- | --- | --- |

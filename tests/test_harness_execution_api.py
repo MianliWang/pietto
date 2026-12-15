@@ -87,11 +87,12 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     """The public-entry port of the DuckDB matrix: each sub-case it leaves to
     the Python route is one of the frozen matrix, the frozen checker's honest
     U2 report passes its judge with only those left out, and one damaged
-    public fact fails it."""
+    public outcome, a duplicated Decimal match or a wrong sum type fails it."""
     run = tmp_path / "run"
     run.mkdir()
-    (run / "expected.json").write_text(duckdb_expected, encoding="utf-8")
     expected = json.loads(duckdb_expected)
+    duckdb_public.decimal_cases(expected)
+    (run / "expected.json").write_text(json.dumps(expected), encoding="utf-8")
     for cell, *sub in duckdb_public.PYTHON_ONLY_SUBS:
         assert all(name in expected["cells"][cell] for name in sub), (cell, sub)
     report = duckdb_native_check.honest(expected, "U2")
@@ -109,8 +110,21 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     assert unit["counts"]["PASS"] + unit["counts"]["PYTHON_ONLY"] == unit["declared"]
     first = next(r for r in report["records"] if r["cell"] == "C08")
     first["facts"]["O"][0] = "CANCELLED"
+    joined = next(r for r in report["records"] if r["sub"] == "decimal key forward")
+    assert joined["facts"]["rows"] == [[["Int", "1"]]]
+    joined["facts"]["rows"] *= 2
+    total = next(r for r in report["records"] if r["sub"] == "sum decimal forward")
+    assert total["facts"]["rows"] == [[["Decimal", "0.36"]]]
+    total["facts"]["schema"] = [["total", "decimal128(12, 2)", True]]
     code, unit = judged(report["records"])
-    assert (code, unit["not_pass"]) == (1, {f"C08 {first['sub']}": ["FAIL", ["O"]]})
+    assert (code, unit["not_pass"]) == (
+        1,
+        {
+            f"C08 {first['sub']}": ["FAIL", ["O"]],
+            "C23 sum decimal forward": ["FAIL", ["schema"]],
+            "C26 decimal key forward": ["FAIL", ["rows"]],
+        },
+    )
 
 
 def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_path):

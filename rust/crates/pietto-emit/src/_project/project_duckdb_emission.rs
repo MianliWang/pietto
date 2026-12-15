@@ -112,9 +112,6 @@ pub const TYPES: &[&str] = &[
 /// py: `_project/project_duckdb_emission.py:100`
 pub const HAVING_TYPES: &[&str] = &["Int", "Text", "Bool", "Float"];
 
-/// py: `_project/project_duckdb_emission.py:102`
-pub const KEYS: &[&str] = &["Int", "Text", "Bool", "Float", "Date", "Timestamp"];
-
 /// py: `_project/project_duckdb_emission.py:104`
 pub const _JOINS: &[(&str, &[&str])] = &[
     ("inner", &["INNER", "matched_pairs"]),
@@ -265,7 +262,7 @@ pub const _AGGREGATES: &[(&str, &[&[&str]])] = &[
             &["Decimal"],
         ],
     ),
-    ("sum", &[&["Int"]]),
+    ("sum", &[&["Int"], &["Decimal"]]),
     (
         "min",
         &[
@@ -316,8 +313,9 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
         "DuckDB emission admits duckdb.arrow source reads joined by inner or left joins on \
          equalities of fields of one type, such as inner join customers on orders.customer_id \
          == customers.id, then where, group by, having, select, order by and limit; right, full \
-         and cross joins, other on conditions, Decimal join keys, windows, qualify, distinct, \
-         set operations, relation lets and derived sources are not available on DuckDB",
+         and cross joins, other on conditions, Decimal join keys of different precision or \
+         scale, windows, qualify, distinct, set operations, relation lets and derived sources \
+         are not available on DuckDB",
     ),
     (
         "duckdb_source_count_not_admitted",
@@ -340,8 +338,9 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     (
         "duckdb_aggregate_not_admitted",
         "use count(), count(field), sum of an Int field, or min or max of an Int, Float, \
-         Decimal, Date or Timestamp field; other aggregates, sum or avg of a Float or a Decimal \
-         and aggregates of computed values are not available on DuckDB",
+         Decimal, Date or Timestamp field. With one source read and no joins, sum also \
+         accepts a Decimal field. Other aggregates and computed arguments are not available \
+         on DuckDB",
     ),
     (
         "duckdb_grouping_not_admitted",
@@ -1161,14 +1160,13 @@ impl<'a> _Values<'a> {
                         E::ProjectSQLMatchReference(m) => self.origin(&m.port),
                         _ => None,
                     }?;
-                    if !_type_name(&port).is_some_and(|name| KEYS.contains(&name.as_str())) {
-                        return None;
-                    }
                     ports.push(port);
                 }
                 let (left, right) = (self.index[ports[0].r#ref()], self.index[ports[1].r#ref()]);
                 let inside = |n: i64| start <= n && n < end;
-                if _type_name(&ports[0]) != _type_name(&ports[1])
+                // Compare the two declared types, including Decimal precision and scale.
+                // Unavailable evidence on either side prevents a match.
+                if self.kind(&ports[0])? != self.kind(&ports[1])?
                     || inside(left) == inside(right)
                     || left.max(right) >= end
                 {
@@ -1296,7 +1294,7 @@ impl<'a> _Values<'a> {
             return None;
         }
         let logical = _logical(&aggregate.value_type)?;
-        let expected = if matches!(function.as_str(), "min" | "max") {
+        let expected = if matches!(function.as_str(), "min" | "max" | "sum") {
             types[0]
                 .clone()
                 .expect("an admitted signature names its types")
@@ -1304,6 +1302,16 @@ impl<'a> _Values<'a> {
             "Int".to_owned()
         };
         if logical.0 != expected {
+            return None;
+        }
+        if function == "sum"
+            && expected == "Decimal"
+            && (!logical.1
+                || self.plan.sources.len() != 1
+                || self.plan.input_uses.len() != 1
+                || !self.plan.joins.is_empty()
+                || !matches!(self.kind(reads[0].as_ref()?)?, FieldKind::Decimal(..)))
+        {
             return None;
         }
         Some((function, reads.into_iter().next().flatten()))
@@ -2861,12 +2869,19 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
     let mut numbers: IndexMap<i64, i64> = IndexMap::new();
     let outputs = values.outputs();
     let mut columns = Vec::new();
+    let mut decimal_sums = std::collections::BTreeMap::new();
     for (export, (projection, port, owner)) in plan.exports.iter().zip(&outputs) {
         let (mut port, mut function, mut value) = (port.clone(), None, None);
         match owner {
             Some(owner @ Owner::Aggregate(_)) => (port, function) = values.value(owner),
             None if port.is_none() => value = values.computed(projection.as_ref(), &mut numbers)?,
             _ => {}
+        }
+        if function.as_deref() == Some("sum")
+            && let Some(source) = &port
+            && let Some(FieldKind::Decimal(_, scale)) = values.kind(source)
+        {
+            decimal_sums.insert(values.number(source), scale);
         }
         columns.push(Arc::new(DuckDBColumn {
             field: field(&port),
@@ -2931,6 +2946,7 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
     Ok(Arc::new(DuckDBSelect {
         relation: RELATION.to_owned(),
         columns,
+        decimal_sums,
         r#where,
         group_by,
         having,
@@ -3356,8 +3372,26 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                 ("domain", domain),
                 ("nullable", nullable.clone()),
             ]);
+        } else if column.function.as_deref() == Some("sum")
+            && let Some(&scale) = k.and_then(|field| artifact.ast.decimal_sums.get(&field))
+        {
+            // The native Decimal sum keeps its input scale and widens to 38 digits.
+            name = Some("Decimal".to_owned());
+            nullable = Value::Bool(true);
+            let decimal = |kind: &str| {
+                object([
+                    ("kind", string(kind)),
+                    ("precision", int(MAX_PRECISION)),
+                    ("scale", int(scale)),
+                ])
+            };
+            representation = object([
+                ("storage", decimal("arrow_decimal128")),
+                ("domain", decimal("decimal")),
+                ("nullable", nullable.clone()),
+            ]);
         } else if matches!(column.function.as_deref(), Some("count" | "sum")) || k.is_none() {
-            // A count or a sum is a signed 64-bit Int, a count never negative.
+            // A count or an Int sum is a signed 64-bit Int, a count never negative.
             (name, nullable) = match &logical {
                 Some((n, null)) => (Some(n.clone()), Value::Bool(*null)),
                 None => (None, Value::Null),
@@ -3822,6 +3856,7 @@ fn select_eq(left: &DuckDBSelect, right: &DuckDBSelect) -> bool {
         && left.order_by == right.order_by
         && left.limit == right.limit
         && left.joins == right.joins
+        && left.decimal_sums == right.decimal_sums
 }
 
 /// The exception classes `verify_artifact` turns into `False`.

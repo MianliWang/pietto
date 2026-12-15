@@ -1726,15 +1726,17 @@ short:
   imported (`0.2.3` adds `duckdb==2.0.1` and refuses another installed one,
   `2.0.0` from `0.2.2` included, with `PIE-R2002`). An emission contract whose
   target names `2.0.0` rather than `2.0.1` is BLOCKED with `PIE-B1003`.
-- **Query.** One `duckdb.arrow("key")` source of `Int`, `Text`, `Bool`,
+- **Query.** Read one `duckdb.arrow("key")` source of `Int`, `Text`, `Bool`,
   finite `Float`, `Date`, `Timestamp` and `Decimal(p, s)` fields, `p` at
-  most 38, or several joined to the first by `inner join` and `left join`
-  on equalities of fields of one type other than `Decimal`, read directly
-  or grouped with `count`, `sum`, `min` and `max`,
-  filtered in `where` and `having` by comparisons with literals and with
-  non-null parameters of those types (a `having` only of the first four),
-  joined by `and` and `or`, a `where` also with `not` and NULL tests, then
-  ordered and limited, compiled
+  most 38, or join several sources by `inner join` and `left join`
+  on equalities of fields of one type. Decimal keys must have the same
+  precision and scale. Read fields directly or group them with `count`,
+  `sum`, `min` and `max`. A `sum` takes a direct `Int` field. With one source
+  read and no joins, it also accepts a `Decimal(p, s)` field. The Decimal
+  result is nullable `decimal128(38, s)`. In `where` and `having`, compare
+  with literals and non-null parameters of those types (in `having` only
+  the first four). Combine tests with `and` and `or`. A `where` also accepts
+  `not` and NULL tests. Then order and limit the result. Compile
   with `--dialect duckdb` and `--literal-policy preserve`. The final
   projection may also add, subtract or multiply two `Int` or two `Float`
   values and take a `Float`'s sign
@@ -1768,8 +1770,9 @@ short:
   reads its result one batch at a time, so a result beyond `max_rows` or
   `max_bytes` stops at its first batch beyond them, and closes.
 - **Failures.** DuckDB errors become `AttemptFailed` with the existing codes
-  (`PIE-R3003`, also for a `sum` outside signed 64 bits or a statement beyond
-  the memory limit, `PIE-R3009` for a cancellation, `PIE-R3001` for the
+  (`PIE-R3003`, also for an `Int` sum outside signed 64 bits, a Decimal
+  sum that overflows during accumulation or in the final result, or a
+  statement beyond the memory limit, `PIE-R3009` for a cancellation, `PIE-R3001` for the
   deadline) and no DuckDB message. A `Float` `+`, `-` or `*` whose result is
   outside binary64 fails with `PIE-R3003` and the detail
   `DUCKDB_FLOAT_OVERFLOW`, and a `*` of two non-zero values that rounds to 0

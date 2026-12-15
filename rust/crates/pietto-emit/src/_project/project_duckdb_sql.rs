@@ -198,6 +198,8 @@ pub struct DuckDBJoin {
 pub struct DuckDBSelect {
     pub relation: String,
     pub columns: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBColumn>>,
+    /// Source ordinal to scale for native Decimal sums, including order-key restatements.
+    pub decimal_sums: std::collections::BTreeMap<i64, i64>,
     pub r#where: Option<crate::_project::project_duckdb_sql::Predicate>,
     pub group_by: Vec<i64>,
     pub having: Option<crate::_project::project_duckdb_sql::Predicate>,
@@ -337,7 +339,12 @@ impl Renderer<'_> {
         match function {
             None => self.emit(&column, "identifier", "column", inner),
             Some(function) => {
-                let texts = aggregate(function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
+                let texts: &[&str] =
+                    if function == "sum" && self.ast.decimal_sums.contains_key(&field) {
+                        &["sum(", ")"]
+                    } else {
+                        aggregate(function).unwrap_or_else(|| panic!("KeyError: {function:?}"))
+                    };
                 self.emit(texts[0], "syntax", "aggregate_open", outer);
                 self.emit(&column, "identifier", "column", inner);
                 self.emit(texts[1], "syntax", "aggregate_close", outer);
@@ -799,6 +806,22 @@ pub fn ast_rules_hold(
     }
     if !ast.columns.iter().map(|c| &c.label).eq(labels.iter()) {
         return false;
+    }
+    if !ast.decimal_sums.is_empty() {
+        let sums: std::collections::BTreeSet<_> = ast
+            .columns
+            .iter()
+            .filter(|column| column.function.as_deref() == Some("sum"))
+            .filter_map(|column| column.field)
+            .collect();
+        if !ast.joins.is_empty()
+            || ast
+                .decimal_sums
+                .iter()
+                .any(|(field, scale)| !sums.contains(field) || !(0..=MAX_PRECISION).contains(scale))
+        {
+            return false;
+        }
     }
     if ast.columns.iter().any(|c| {
         c.value

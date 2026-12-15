@@ -1507,6 +1507,166 @@ TYPED_ROWS = (
 TYPED_NAMES = ("id", "day", "at", "cost", "big")
 
 
+@pytest.mark.parametrize("join", ("inner", "left"))
+def test_decimal_join_keeps_exact_matches_multiplicity_and_nulls(
+    tmp_path: Path, join: str
+) -> None:
+    pa = _engine()
+    header = TYPED_HEADER + 'source later: Event = duckdb.arrow("later")\n'
+    document = contract(
+        source_entry(fields=TYPED_FIELDS), source_entry("later", TYPED_FIELDS)
+    )
+    body = (
+        "table result:\n    from orders\n"
+        f"    {join} join later on later.big == orders.big and orders.cost == later.cost\n"
+        "    select:\n        id = orders.id\n        other = later.id\n        amount = later.big\n"
+    )
+    query = joined(tmp_path / "p", body, header, document)
+    # Only the last digit differs. A binary64 equality would add a match.
+    near = Decimal("9999999999999999999999999999.9999999998")
+    same = TYPED_ROWS[1]
+    left = pa.concat_tables(
+        [events(pa, TYPED_ROWS).slice(0, 2), events(pa, (same, *TYPED_ROWS[2:]))]
+    )
+    right = (
+        TYPED_ROWS[0],
+        same,
+        same,
+        (*same[:-1], near),
+        (*TYPED_ROWS[2][:-2], Decimal("0.13"), Decimal("1E-10")),
+        TYPED_ROWS[3],
+    )
+    for rows in (right, ()):
+        handle = execution.execute(
+            query,
+            route="duckdb_arrow",
+            access=(
+                execution.DuckDBArrowInput("orders", left),
+                execution.DuckDBArrowInput("later", events(pa, rows)),
+            ),
+            premise=None,
+        )
+        expected = []
+        for a in left.to_pylist():
+            matches = [
+                b
+                for b in rows
+                if a["cost"] is not None and (a["cost"], a["big"]) == b[-2:]
+            ]
+            expected.extend(
+                {"id": a["id"], "other": b[0], "amount": b[-1]} for b in matches
+            )
+            if not matches and join == "left":
+                expected.append({"id": a["id"], "other": None, "amount": None})
+        assert bag(_rows(handle)) == bag(expected)
+        assert pa.schema(handle).field("amount") == pa.field(
+            "amount", pa.decimal128(38, 10), nullable=join == "left"
+        )
+
+
+def test_aggregating_a_decimal_join_checks_declared_keys_before_execution(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    header = TYPED_HEADER.replace(
+        "    big: Decimal(38, 10)", "    big: Decimal(38, 10)\n    key = unique(big)"
+    )
+    body = (
+        "table result:\n    from orders\n    let later = orders\n"
+        "    inner join later on later.big == orders.big\n"
+        "    select n = count()\n"
+    )
+    query = joined(
+        tmp_path / "p", body, header, contract(source_entry(fields=TYPED_FIELDS))
+    )
+    assert _rows(_handle(pa, query, events(pa, TYPED_ROWS))) == [{"n": 5}]
+    duplicate = events(pa, (*TYPED_ROWS, TYPED_ROWS[0]))
+    assert _refusal(query, access=execution.DuckDBArrowInput("orders", duplicate)) == (
+        "PIE-R1002",
+        "DUCKDB_ARROW_SCHEMA",
+    )
+
+
+def test_decimal_sums_group_filter_order_and_keep_null_groups(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    where id > 0\n    group by id\n"
+        "    select:\n        id\n        total = sum(cost)\n"
+        "    order by:\n        total desc\n"
+    )
+    query = compiled(tmp_path / "p", body, typed=True)
+    high = TYPED_ROWS[1]
+    null = TYPED_ROWS[3]
+    table = pa.concat_tables(
+        [
+            events(pa, (high, null, (0, *high[1:]))),
+            events(pa, (high, TYPED_ROWS[0], (2, *null[1:]))),
+        ]
+    )
+    rows, handle = run(pa, query, table)
+    assert rows == [
+        {"id": 4, "total": None},
+        {"id": 2, "total": Decimal("19999999999.98")},
+        {"id": 1, "total": Decimal("-9999999999.99")},
+    ]
+    assert pa.schema(handle).field("total") == pa.field("total", pa.decimal128(38, 2))
+    assert run(pa, query, events(pa, ()))[0] == []
+
+
+@pytest.mark.parametrize("precision,scale", ((1, 0), (1, 1), (19, 0), (38, 38)))
+def test_decimal_sums_keep_scale_and_return_null_for_no_values(
+    tmp_path: Path, precision: int, scale: int
+) -> None:
+    pa = _engine()
+    kind = f"Decimal({precision}, {scale})"
+    header = f'shape Line:\n    cost: {kind} | None\nsource orders: Line = duckdb.arrow("orders")\n'
+    document = contract(source_entry(fields=(("cost", kind, True),)))
+    query = joined(
+        tmp_path / "p",
+        "table result:\n    from orders\n    select total = sum(cost)\n",
+        header,
+        document,
+    )
+    edge = Decimal(f"{10**precision - 1}E-{scale}")
+    for values, expected in (((), None), ((None,), None), ((edge, None), edge)):
+        table = pa.table(
+            {"cost": pa.array(values, type=pa.decimal128(precision, scale))}
+        )
+        rows, handle = run(pa, query, table)
+        assert rows == [{"total": expected}]
+        assert pa.schema(handle) == pa.schema(
+            [pa.field("total", pa.decimal128(38, scale))]
+        )
+
+
+def test_decimal_sum_fails_on_final_or_intermediate_native_overflow(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    body = "table result:\n    from orders\n    select total = sum(big)\n"
+    query = compiled(tmp_path / "p", body, typed=True)
+    unit = Decimal("1E-10")
+    for edge, step in ((BIG, unit), (BIG.copy_negate(), unit.copy_negate())):
+        # The last sum fits mathematically but this reduction order exceeds HUGEINT.
+        for values in ((edge, step), (edge, edge, edge.copy_negate())):
+            table = events(
+                pa,
+                TYPED_ROWS[: len(values)],
+                big=pa.array(values, type=pa.decimal128(38, 10)),
+            )
+            handle = _handle(pa, query, table)
+            failure = _failed(handle).failure
+            assert (failure.code, failure.phase, failure.detail) == (
+                "PIE-R3003",
+                "query",
+                None,
+            )
+            assert "999999" not in str(failure)
+            assert (handle.outcome.end, handle.outcome.rows) == ("FAILED", 0)
+    rows, _ = run(pa, query, events(pa, TYPED_ROWS[:2]))
+    assert rows == [{"total": Decimal("0E-10")}]
+
+
 def _typed_rows(selected: tuple[str, ...] = TYPED_NAMES) -> list[dict[str, Any]]:
     return [
         {name: row[TYPED_NAMES.index(name)] for name in selected} for row in TYPED_ROWS
