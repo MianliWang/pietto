@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from pietto import _native
+
 
 if TYPE_CHECKING:
     from pietto.execution._handle import Outcome
@@ -25,145 +27,8 @@ __all__ = [
     "RequestRejected",
 ]
 
-# Every public code: (category, fixed explanation). docs/spec/diagnostics.md
-# documents exactly these codes.
-CODES = {
-    "PIE-R1001": (
-        "INPUT_MISSING",
-        "a required argument is None; Pietto never substitutes a default for it",
-    ),
-    "PIE-R1002": (
-        "INPUT_INVALID",
-        "an input has the wrong type or an unsupported value",
-    ),
-    "PIE-R1003": (
-        "ROUTE_REFUSED",
-        "the route is not available in this alpha or does not fit the compiled query",
-    ),
-    "PIE-R1004": (
-        "QUERY_NOT_EXECUTABLE",
-        "the verified query cannot be prepared for execution",
-    ),
-    "PIE-R1005": (
-        "CODE_IDENTITY",
-        "the installed Pietto or ANTLR runtime code is not the code the query was"
-        " compiled or accepted for, or its identity cannot be established",
-    ),
-    "PIE-R1006": (
-        "VALUE_REFUSED",
-        "the values do not fit the query's slots: their number differs, or a"
-        " value's exact type or range is not its slot's",
-    ),
-    "PIE-R1007": (
-        "BUNDLE_CONTENT",
-        "the bundle bytes are not the bytes the expected pin names",
-    ),
-    "PIE-R1008": (
-        "BUNDLE_NOT_ACCEPTED",
-        "the bundle bytes are malformed, fail verification, or name a producer or"
-        " compatibility other than the accepted ones",
-    ),
-    "PIE-R1009": (
-        "WORKSPACE_REFUSED",
-        "the saved-result workspace is absent, invalid, unqualified or not v7",
-    ),
-    "PIE-R1010": (
-        "OPERATION_REFUSED",
-        "the caller operation identity is invalid or conflicts with a recorded step",
-    ),
-    "PIE-R1999": (
-        "REQUEST_UNCLASSIFIED",
-        "the request was refused for a reason this alpha does not classify yet",
-    ),
-    "PIE-R2001": (
-        "DEPENDENCY_MISSING",
-        "a pinned dependency of the route is not installed;"
-        " install the selected route's documented extra",
-    ),
-    "PIE-R2002": (
-        "DRIVER_PROFILE",
-        "the importable driver or PyArrow is not the route's pinned distribution,"
-        " version and selected binary implementation, or is a copy from another"
-        " location; or the driver or PyArrow cannot be loaded",
-    ),
-    "PIE-R2003": (
-        "AMBIENT_ENVIRONMENT",
-        "a refused route environment variable is set; unset it for this process",
-    ),
-    "PIE-R2004": (
-        "CONNECTION_FAILED",
-        "the selected route's connection, TLS profile or authentication failed;"
-        " PostgreSQL requires TCP SCRAM-SHA-256, a password encrypted with"
-        " password_encryption='scram-sha-256', a first matching pg_hba.conf"
-        " scram-sha-256 line and, with a ca_file, a server certificate that this"
-        " CA verifies for the host; MySQL requires caching_sha2_password, TLS"
-        " and a caller CA that verifies server identity",
-    ),
-    "PIE-R2005": (
-        "TARGET_VERSION",
-        "the server is not the selected route's pinned version (PostgreSQL 18.6"
-        " or MySQL 8.4.12)",
-    ),
-    "PIE-R2006": (
-        "SESSION_CONTEXT",
-        "the session or its read-only transaction does not have the required settings",
-    ),
-    "PIE-R2007": (
-        "SOURCE_QUALIFICATION",
-        "a source relation does not qualify under the declared deployment premise",
-    ),
-    "PIE-R3001": ("DEADLINE", "the attempt reached its deadline (limits.seconds)"),
-    "PIE-R3002": (
-        "STATEMENT_TIMEOUT",
-        "the server canceled a statement at the 10 second statement limit",
-    ),
-    "PIE-R3003": (
-        "SERVER_ERROR",
-        "the server or the open connection reported an error",
-    ),
-    "PIE-R3004": (
-        "RESOURCE_LIMIT",
-        "a row or byte limit would be exceeded; the whole batch was refused,"
-        " not truncated",
-    ),
-    "PIE-R3005": (
-        "RESULT_CHECK",
-        "returned metadata or values do not match the result contract",
-    ),
-    "PIE-R3006": (
-        "FINALIZATION",
-        "the attempt could not commit or clean up at its end",
-    ),
-    "PIE-R3007": ("CONSUMER_ERROR", "the caller's code raised inside the with block"),
-    "PIE-R3008": (
-        "INTERRUPTED",
-        "a BaseException that is not an Exception, such as KeyboardInterrupt,"
-        " ended the attempt",
-    ),
-    "PIE-R3009": ("CANCELLED", "the caller cancelled the attempt before it completed"),
-    "PIE-R3999": (
-        "ATTEMPT_UNCLASSIFIED",
-        "the attempt failed for a reason this alpha does not classify yet",
-    ),
-    "PIE-R4001": (
-        "HANDLE_REUSED",
-        "a result handle runs one attempt once; call execute() again for another",
-    ),
-    "PIE-R4002": ("BATCH_CLOSED", "the batch is closed"),
-    "PIE-R4003": ("BATCH_TRANSFER", "the batch cannot be exported as requested"),
-    "PIE-R4004": (
-        "SCHEMA_EXPORT",
-        "the result schema cannot be exported: PyArrow is missing, is not the"
-        " pinned distribution or cannot be loaded, or the schema cannot be built;"
-        " the attempt is unchanged",
-    ),
-    "PIE-R5001": ("CLEANUP_FAILED", "a cleanup step failed"),
-    "PIE-R5002": (
-        "DROPPED_UNCLOSED",
-        "an open result handle was garbage-collected, or was still open at"
-        " interpreter exit, without close(); use it as a context manager",
-    ),
-}
+# Category and fixed explanation, shared with native execution.
+CODES = _native._execution_error_codes()
 
 
 @dataclass(frozen=True, slots=True)

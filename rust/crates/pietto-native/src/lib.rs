@@ -1054,6 +1054,16 @@ mod _native {
         pyo3::types::PyTuple::new(py, values)
     }
 
+    /// A fresh Python copy of the vocabulary used by native execution failures.
+    #[pyfunction]
+    fn _execution_error_codes(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+        let codes = pyo3::types::PyDict::new(py);
+        for &(code, entry) in pietto_execution::execution::_errors::CODES {
+            codes.set_item(code, (entry[0], entry[1]))?;
+        }
+        Ok(codes)
+    }
+
     /// Private test hook: panics, so a test can see fd 2 stay clean (blueprint 2.5 witness).
     #[pyfunction]
     fn _panic_witness() {

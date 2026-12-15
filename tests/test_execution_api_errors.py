@@ -8,6 +8,7 @@ import copy
 import importlib
 from pathlib import Path
 import pickle
+import re
 import shutil
 
 import pytest
@@ -16,12 +17,29 @@ import _pietto_execution_api as api
 import _pietto_execution_jobs_probe as workspace_probe
 import _pietto_project_package as package_tree
 import pietto.execution as execution
+from pietto import _native
 from pietto.compiler import compile_sql
 from pietto.execution import _errors as errors
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "pw-3a9d71-never-shown"
 HOST = "host-51b0.invalid"
+
+
+def test_error_vocabulary_matches_the_documented_categories():
+    spec = (ROOT / "docs/spec/diagnostics.md").read_text(encoding="utf-8")
+    categories = re.findall(r"^\| `(PIE-R\d+)` \| (\w+):", spec, re.MULTILINE)
+    copy_of_codes = _native._execution_error_codes()
+    copy_of_codes.clear()
+    assert errors.CODES == _native._execution_error_codes()
+    assert sorted(categories) == sorted(
+        (code, category) for code, (category, _) in errors.CODES.items()
+    )
+    for code, category in categories:
+        failure = errors.failure(code)
+        assert str(failure) == f"{code} {category}: {errors.CODES[code][1]}"
+    with pytest.raises(KeyError):
+        errors.failure("unknown")
 
 
 def test_access_never_shows_or_duplicates_the_password():

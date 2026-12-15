@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 from pietto.execution._access import (
     ExecutionLimits,
@@ -12,7 +11,6 @@ from pietto.execution._access import (
     PostgresAccess,
     PostgresDeploymentPremise,
 )
-from pietto.execution._errors import RequestRejected, failure
 from pietto.execution._query import CompiledQuery
 from pietto.execution._workspace import (
     OperationReply,
@@ -77,28 +75,6 @@ def _native_saved(reply, handle, fields):
         settlement,
         None if cleanup is None else handle(cleanup),
     )
-
-
-def _refuse(code, detail):
-    raise RequestRejected(failure(code, detail))
-
-
-def _values(query: Any, values: Any) -> Any:
-    if values is None:
-        return tuple(
-            slot.original.site.position.literal.value for slot in query._template.slots
-        )
-    return values
-
-
-def _parameters(parameters: Any) -> dict | None:
-    """A private copy of a caller's ``parameters``: None or a dict with string
-    keys (PIE-R1002 otherwise); names and values are checked by binding."""
-    if parameters is None:
-        return None
-    if type(parameters) is not dict or any(type(k) is not str for k in parameters):
-        _refuse("PIE-R1002", "PUBLIC_PARAMETERS_TYPE")
-    return dict(parameters)
 
 
 def save(

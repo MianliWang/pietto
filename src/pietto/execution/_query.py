@@ -172,8 +172,8 @@ def compile_query(
     root, the logical module, the declaration kind and name, the dialect
     (``postgres``, ``mysql``, ``duckdb`` or ``sqlite``), the project-relative emission
     contract and the literal policy (``preserve`` or ``bind-safe``).
-    Compiling reads the project files and the installed Pietto and ANTLR
-    runtime code; it never connects to a database or reads a schema. The
+    Compiling reads the project files and the installed Pietto code.
+    It never connects to a database or reads a schema. The
     whole contract is checked as the command checks it; the query is then
     compiled with its own contract: the canonical JSON of the sources it
     reads, in contract order, and every premise scoped to the statement, to

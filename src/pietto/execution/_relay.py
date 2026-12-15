@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pietto.execution._errors import RequestRejected, failure
 from pietto.execution._saved import _native_saved
 from pietto.execution._workspace import WorkspaceRef, _native
 
@@ -47,10 +46,6 @@ class RelayReply:
     terminal: str | None
     settlement: str | None
     cleanup: RelayCloseHandle | None = None
-
-
-def _refuse(detail):
-    raise RequestRejected(failure("PIE-R1002", detail))
 
 
 def relay_live(

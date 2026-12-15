@@ -20,7 +20,6 @@ from pietto.execution._access import (
 )
 from pietto.execution._errors import (
     Failure,
-    RequestRejected,
     failure,
 )
 
@@ -272,10 +271,6 @@ class ResultHandle:
         terminal winner are in ``outcome``; a late request is a no-op.
         """
         raise NotImplementedError
-
-
-def _refuse(code, detail):
-    return RequestRejected(failure(code, detail))
 
 
 def execute(
