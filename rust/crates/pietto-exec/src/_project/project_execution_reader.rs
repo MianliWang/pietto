@@ -73,6 +73,8 @@ pub struct MySQLColumnMeta {
     pub null_ok: Option<i64>,
     pub flags: i64,
     pub charset: i64,
+    /// Byte width from MySQL's ColumnDefinition41, including on an empty result.
+    pub column_length: u32,
 }
 
 /// The postgres_adbc route's schema dict of one column (`metadata`: hex key, hex value).
@@ -236,6 +238,36 @@ fn lookup<V: Copy>(table: &[(&str, V)], key: &str) -> Option<V> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
+/// Only the result binder can supply this pair, from the columns returned by
+/// verify_output for this output. Source and intermediate checks have no such witness.
+pub struct VerifiedResultColumn<'a> {
+    output: &'a GeneralOutput,
+    column: &'a OutputColumn,
+}
+
+fn uuid_value_window(output: &GeneralOutput, column: &OutputColumn) -> bool {
+    use pietto_emit::_project::project_scalar_meaning::{Meaning, compiled_output_origin};
+    use pietto_emit::py::ProjectSQLPlanVerificationOrCompiledSQLPlanVerification as Verification;
+    use pietto_results::_project::project_result_contract::Port;
+
+    let (
+        Verification::CompiledSQLPlanVerification(checked),
+        Port::Compiled(port),
+        Some(meaning @ Meaning::Entry(_)),
+    ) = (
+        &output.contract.authority,
+        &column.field.port,
+        &column.field.meaning,
+    )
+    else {
+        return false;
+    };
+    matches!(
+        compiled_output_origin(checked, output.contract.scalar_meaning.as_deref(), port),
+        Ok((Some(source), true)) if source.same(meaning)
+    )
+}
+
 /// py: `_project/project_execution_reader.py:80`
 /// Physical ABI observations only; configured value bounds remain requirements. Returns the
 /// protocol nullability.
@@ -246,7 +278,7 @@ pub fn check_native_column(
     label: &str,
     ordinal: i64,
     source_field: Option<&Arc<BoundField>>,
-    _guarded_output: Option<&Arc<GeneralOutput>>,
+    result: Option<VerifiedResultColumn<'_>>,
 ) -> Result<Option<bool>, Raise> {
     if !["postgres_rows", "postgres_adbc", "mysql_rows"].contains(&route) {
         return fail("EXECUTION_METADATA_ROUTE");
@@ -276,42 +308,48 @@ pub fn check_native_column(
                 return metadata_error();
             };
             let mut expected = lookup(CODES, &storage);
-            if let Some(output) = _guarded_output
-                && real.tag == "Text"
+            let text_blob = real.tag == "Text"
                 && ["my_varchar", "my_utf8mb4_text"].contains(&storage.as_str())
-                && meta.type_code == 252
-            {
-                if output.guarded.is_none() {
+                && meta.type_code == 252;
+            let uuid_window =
+                real.tag == "UUID" && storage == "my_uuid_bytes" && meta.type_code == 253;
+            if text_blob || uuid_window {
+                // Both exceptions belong to a particular verified result column. Source
+                // admission, intermediate checks and unrelated output slots stay exact.
+                let Some(VerifiedResultColumn { output, column }) = result else {
                     return metadata_error();
-                }
-                let columns = verify_output(
-                    output,
-                    &output.artifact,
-                    &output.contract,
-                    output.binding.as_ref(),
-                )?;
-                let found = columns.iter().any(|c| match c {
-                    Column::Output(c) => {
-                        c.realization
-                            .as_ref()
-                            .is_some_and(|r| std::ptr::eq(&**r, real))
-                            && c.ordinal == ordinal
-                            && c.label == label
-                            && match (&c.source_field, source_field) {
-                                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                                (None, None) => true,
-                                _ => false,
-                            }
+                };
+                if column.ordinal != ordinal
+                    || column.label != label
+                    || !column
+                        .realization
+                        .as_deref()
+                        .is_some_and(|r| std::ptr::eq(r, real))
+                    || !match (&column.source_field, source_field) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
                     }
-                    Column::Nested(_) => false,
-                });
-                if !found || meta.flags & 16 == 0 {
+                {
                     return metadata_error();
                 }
-                // Shared MySQL materialization can report projected UTF8 text as BLOB.
-                // Preserve the real metadata; collation and every scalar requirement below
-                // still apply. Source and unguarded ABI contracts stay exact.
-                expected = Some(252);
+                if text_blob {
+                    // Shared MySQL materialization can report projected UTF8 text as BLOB.
+                    if output.guarded.is_none() || meta.flags & 16 == 0 {
+                        return metadata_error();
+                    }
+                    expected = Some(252);
+                } else {
+                    // MySQL 8.4 reports a value window over BINARY(16) as binary VAR_STRING.
+                    // Keep the observed type. The reader still checks each non-NULL UUID.
+                    if meta.flags != 128
+                        || meta.column_length != 16
+                        || !uuid_value_window(output, column)
+                    {
+                        return metadata_error();
+                    }
+                    expected = Some(253);
+                }
             }
             let narrow = || -> Result<bool, Raise> {
                 Ok(storage == "my_signed_bool"
@@ -518,7 +556,6 @@ pub fn _bind_output(
         Some(metadata) if metadata.len() == width => metadata.iter().map(Some).collect(),
         _ => return metadata_error(),
     };
-    let guarded = output.guarded.is_some().then_some(output);
     let mut observations = Vec::new();
     let mut position = 0;
     for column in &columns {
@@ -542,7 +579,7 @@ pub fn _bind_output(
                         &column.label,
                         column.ordinal,
                         column.source_field.as_ref(),
-                        guarded,
+                        Some(VerifiedResultColumn { output, column }),
                     )?,
                 };
                 observations.push(Observed::Scalar(_observation(

@@ -195,6 +195,7 @@ pub fn native_meta(fields: &[Field]) -> Vec<NativeMeta> {
                 null_ok: Some(i64::from(f.null_ok)),
                 flags: i64::from(f.flags),
                 charset: i64::from(f.charset),
+                column_length: f.column_length,
             })
         })
         .collect()

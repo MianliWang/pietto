@@ -207,6 +207,7 @@ fn test_derived_date_result_uses_exact_carrier_and_lazy_date32() {
                 type_code: 10,
                 null_ok: Some(1),
                 flags: 0,
+                column_length: 0,
                 charset: 63,
             });
             assert_eq!(check("mysql_rows", &rows).expect("rows"), Some(true));

@@ -132,6 +132,7 @@ fn decode(meta: &Value) -> NativeMeta {
             type_code: int(&f[1]),
             null_ok: optional(&f[2], int),
             flags: int(&f[3]),
+            column_length: 0,
             charset: int(&f[4]),
         }),
         "adbc" => NativeMeta::Adbc(AdbcColumnMeta {
@@ -510,6 +511,72 @@ fn decoded(got: Result<(Vec<Vec<Row>>, Option<i64>), Raise>) -> Value {
             object(pairs)
         }
     }
+}
+
+/// MySQL reports BINARY(16) as STRING on the input projection and VAR_STRING
+/// on its LAG. Check both positions before any row can supply a UUID value.
+#[test]
+fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
+    use crate::forge::{artifact, contract, emission, supported};
+    use pietto_drivers::mysql::conversion::Field;
+    use pietto_exec::_project::project_execution_mysql_native::native_meta;
+    use pietto_exec::_project::project_execution_template::prepare_live_template;
+
+    let source = "shape Row:\n    id: Int\n    other: UUID | None\n\
+                  source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
+                  query result:\n    from rows\n    select:\n        direct = other\n\
+                  \x20       previous = lag(other) window(order by id)\n";
+    let contract = contract("mysql", 0, 100, None).replace(
+        r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
+        r#"{"kind": "my_uuid_bytes"}, "nullable": true, "domain": {"kind": "uuid", "encoding": "standard_bytes"}"#,
+    );
+    let outcome = emission(source, &contract, ProjectSQLLiteralPolicy::PreserveLiterals);
+    let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
+        .expect("compiled UUID window");
+    let output = prepare_output(&template.artifact.held(), None).expect("verified output");
+    let read = |direct, column_length, flags, charset, rows: &[Vec<Row>]| {
+        let fields = [
+            Field {
+                name: "direct".to_owned(),
+                type_code: direct,
+                null_ok: 1,
+                flags: 128,
+                charset: 63,
+                column_length: 16,
+            },
+            Field {
+                name: "previous".to_owned(),
+                type_code: 253,
+                null_ok: 1,
+                flags,
+                charset,
+                column_length,
+            },
+        ];
+        decode_native_rows(&output, "mysql_rows", Some(&native_meta(&fields)), rows)
+    };
+    let (_, rows) = read(254, 16, 128, 63, &[]).expect("empty UUID result");
+    assert!(rows.is_empty());
+    for (direct, width, flags, charset) in [
+        (253, 16, 128, 63),
+        (254, 15, 128, 63),
+        (254, 17, 128, 63),
+        (254, 16, 0, 63),
+        (254, 16, 144, 63),
+        (254, 16, 128, 309),
+    ] {
+        assert_py_err!(
+            read(direct, width, flags, charset, &[]),
+            ["ResultError"],
+            "^EXECUTION_METADATA$"
+        );
+    }
+    let short = [vec![Row::None, Row::Bytes(vec![0; 15])]];
+    assert_py_err!(
+        read(254, 16, 128, 63, &short),
+        ["ResultError"],
+        "^VALUE_DOMAIN$"
+    );
 }
 
 #[test]

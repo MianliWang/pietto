@@ -1316,6 +1316,7 @@ mod runtime {
                 type_code: int(&item[2]),
                 null_ok: Some(int(&item[3])),
                 flags: int(&item[4]),
+                column_length: 0,
                 charset: int(&item[5]),
             }),
             _ => NativeMeta::Adbc(AdbcColumnMeta {

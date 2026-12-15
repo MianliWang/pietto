@@ -2171,6 +2171,13 @@ or a successful semantic check alone establishes none of those premises.
   checks the actual catalog types of these columns before the query runs
   (`PIE-R2007`). There is no string, integer, binary, timezone, precision or
   implicit UUID fallback.
+- On MySQL, `lag`, `lead`, `first_value`, `last_value` and `nth_value`
+  over a UUID can return binary `VAR_STRING` metadata. The rows route
+  accepts this description only for a result traced through the window's
+  value to the same UUID source, with the binary flag, binary character
+  set and 16-byte width. The source still has to be `BINARY(16)` and each
+  non-NULL result must contain exactly 16 bytes. Ordering by a UUID alone
+  gives no such permission.
 - A query whose single-match requirements need runtime enforcement is blocked
   when compiled (`PIE-B1006`), as with `pietto emit-sql --project`.
 - Only the literals of a `bind-safe` query can take other values (see

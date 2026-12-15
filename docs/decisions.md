@@ -2607,3 +2607,11 @@ for unrelated work.
 Compare PostgreSQL, MySQL and DuckDB numeric behavior before extending
 the language. Keep the current accepted spellings, target refusals and
 precision rules during this review.
+
+## December 14, 2026 — MySQL UUID window values
+
+MySQL 8.4 returns a different protocol type for a UUID carried by a value
+window. The owner approved reading that result when the compiled value
+path proves the UUID's source and the binary metadata matches. Keep
+direct reads, source qualification and UUID byte checks unchanged. A
+general relaxation of binary columns could hide a wrong source type.

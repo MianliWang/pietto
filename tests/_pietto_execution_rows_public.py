@@ -180,6 +180,57 @@ def seven(target: str, precision: int, state: str) -> tuple[dict, str, str]:
     return {"main.pietto": source}, json.dumps(contract), "preserve_literals"
 
 
+def _mysql_uuid_windows():
+    """A direct UUID and its window values have different MySQL wire types."""
+    import _pietto_results_product as product
+
+    contract = json.loads(product.temporal_input("mysql"))
+    contract["environment"].append(
+        dict(key="identifier_case", scope="statement", value="lower_case_table_names=0")
+    )
+    source = contract["sources"][0]
+    source["fields"] = source["fields"][2:]
+    for index, field in enumerate(source["fields"]):
+        field["ordinal"] = index
+    header = """shape Row:
+    identifier: UUID
+    optional_identifier: UUID | None
+source rows: Row = mysql.table("rows")
+"""
+    mixed = """query result:
+    from rows
+    select:
+        identifier
+        prev = lag(optional_identifier) window(order by identifier)
+        following = lead(identifier) window(order by identifier)
+        first_id = first_value(identifier) window(order by identifier)
+        last_id = last_value(identifier) window(order by identifier)
+        second = nth_value(identifier, 2) window(order by identifier)
+"""
+    forwarded = """table ranked:
+    from rows
+    select previous = lag(identifier) window(order by identifier)
+query result:
+    from ranked
+    select previous
+"""
+    for variant, body in (
+        ("mixed", mixed),
+        ("forwarded", forwarded),
+        ("varbinary", mixed),
+    ):
+        source["relation"]["name"] = (
+            "uuid_wrong" if variant == "varbinary" else "uuid_rows"
+        )
+        yield (
+            "uuid_window",
+            variant,
+            {"main.pietto": header + body},
+            json.dumps(contract),
+            "preserve_literals",
+        )
+
+
 def cases(target: str) -> list[tuple[str, str, dict, str, str]]:
     """Every S06 case (S05's rows cases, R2 mixed/repeated, the seven cells)."""
     import _pietto_execution_source_assurance_cases as sa
@@ -195,6 +246,8 @@ def cases(target: str) -> list[tuple[str, str, dict, str, str]]:
             files = emission.source_files(item["source"])
             contract, policy = item["contract"], item.get("policy", "preserve_literals")
         found.append((case, variant, files, contract, policy))
+    if target == "mysql":
+        found.extend(_mysql_uuid_windows())
     return found
 
 
@@ -394,6 +447,21 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
 
                     _configure_tls(resource)
                 setup_target(resource)
+                if target == "mysql":
+                    from _pietto_execution_source_assurance_probe import manager
+
+                    for name, kind in (
+                        ("uuid_rows", "BINARY"),
+                        ("uuid_wrong", "VARBINARY"),
+                    ):
+                        manager(
+                            resource,
+                            f"CREATE TABLE phase66.{name} (identifier BINARY(16) NOT NULL, optional_identifier {kind}(16))",
+                        )
+                        manager(
+                            resource,
+                            f"INSERT INTO phase66.{name} VALUES (X'{1:032x}', X'{3:032x}'), (X'{2:032x}', NULL)",
+                        )
                 access, premise = target_inputs(resource)
                 work = directory / ("work-" + target)
                 work.mkdir(mode=0o700)
@@ -438,6 +506,13 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     """Expected Python rows and whether their order is declared."""
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
+    if case == "uuid_window":
+        a, b, c = (UUID(int=i) for i in (1, 2, 3))
+        if variant == "forwarded":
+            return [(None,), (a,)], False
+        if variant == "mixed":
+            return [(a, None, b, a, a, None), (b, c, None, a, b, b)], False
+        raise ValueError("a refused UUID source has no result rows")
     if case == "R2_mixed":
         rows = (
             [
@@ -474,6 +549,15 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+    if case == "uuid_window":
+        labels = (
+            ("previous",)
+            if variant == "forwarded"
+            else ("identifier", "prev", "following", "first_id", "last_id", "second")
+        )
+        return [
+            [name, "extension<arrow.uuid>", name != "identifier"] for name in labels
+        ]
     if case == "R2_seven":
         precision = int(variant.split("_")[0])
         scale = 4 if precision == 39 else 30
@@ -536,7 +620,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
         compiled = fact["compile"]
         want = (
             "VERIFIED"
-            if case.startswith("R2_")
+            if case.startswith("R2_") or case == "uuid_window"
             else emission.expected_status(case, variant, target)
         )
         if want != "VERIFIED":
@@ -546,6 +630,25 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             continue
         if compiled["status"] != "compiled":
             verdicts[key] = ["compile " + json.dumps(compiled)]
+            continue
+        if case == "uuid_window" and variant == "varbinary":
+            read = fact["routes"]["mysql_rows"]
+            error = read.get("raised") or {}
+            outcome = read.get("outcome", {})
+            refusal = [
+                "PIE-R2007",
+                "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION",
+                "admission",
+            ]
+            refused = (
+                [error.get(k) for k in ("code", "detail", "phase")] == refusal
+                and outcome.get("primary") == [*refusal, None, "ExecutionError"]
+                and outcome.get("end") == outcome.get("delivery") == "FAILED"
+                and outcome.get("transaction") == "ROLLBACK_ACK"
+                and outcome.get("rows") == outcome.get("batches") == 0
+                and read.get("rows") == []
+            )
+            verdicts[key] = [] if refused else ["UUID source qualification"]
             continue
         columns = compiled["columns"]
         rows, ordered = expected(target, case, variant, columns)

@@ -180,6 +180,40 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
     }
 
 
+def test_mysql_uuid_window_requires_source_refusal_before_delivery():
+    key = "uuid_window-varbinary"
+    error = {
+        "code": "PIE-R2007",
+        "detail": "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION",
+        "phase": "admission",
+    }
+    outcome = {
+        "end": "FAILED",
+        "delivery": "FAILED",
+        "transaction": "ROLLBACK_ACK",
+        "primary": list(error.values()) + [None, "ExecutionError"],
+        "rows": 0,
+        "batches": 0,
+    }
+    read = {"raised": error, "rows": [], "outcome": outcome}
+
+    def verdict(**changes):
+        fact = {
+            "compile": {"status": "compiled"},
+            "routes": {"mysql_rows": read | changes},
+        }
+        return rows_public.judge_target("mysql", {key: fact})[key]
+
+    assert verdict() == []
+    assert verdict(raised=None, outcome={"end": "COMPLETE"})
+    assert verdict(raised=error | {"phase": "query"})
+    assert verdict(raised=error | {"code": "PIE-R3005"})
+    assert verdict(raised=error | {"detail": "EXECUTION_METADATA"})
+    assert verdict(outcome=outcome | {"end": "COMPLETE"})
+    assert verdict(outcome=outcome | {"primary": None})
+    assert verdict(rows=[[None]])
+
+
 def test_mysql_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
     command = {"returncode": 0}
     install = {

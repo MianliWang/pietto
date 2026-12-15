@@ -446,6 +446,7 @@ fn parse_column(packet: &[u8]) -> Result<Field, MyError> {
         null_ok: !flags & 1,
         flags,
         charset,
+        column_length: u32::from_le_bytes([rest[3], rest[4], rest[5], rest[6]]),
     })
 }
 

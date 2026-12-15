@@ -263,6 +263,7 @@ fn meta(item: &Value) -> NativeMeta {
             type_code: int(&item[2]),
             null_ok: opt_int(&item[3]),
             flags: int(&item[4]),
+            column_length: 0,
             charset: int(&item[5]),
         }),
         _ => NativeMeta::Adbc(AdbcColumnMeta {

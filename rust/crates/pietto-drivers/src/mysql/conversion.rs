@@ -22,6 +22,8 @@ pub struct Field {
     pub flags: u16,
     /// The column's charset id (63 is `binary`).
     pub charset: u16,
+    /// ColumnDefinition41 column_length in bytes, retained alongside the driver tuple.
+    pub column_length: u32,
 }
 
 const BLOB_FLAG: u16 = 16;

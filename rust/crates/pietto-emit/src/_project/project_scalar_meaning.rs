@@ -863,6 +863,16 @@ pub fn _compiled_output_entry(
     bundle: Option<&ScalarMeaningBundle>,
     port: &CompiledSQLPort,
 ) -> Result<Option<Meaning>, CompiledMeaningError> {
+    Ok(compiled_output_origin(checked, bundle, port)?.0)
+}
+
+/// The resolved source and whether its value passed through a navigation or frame
+/// value function. Only the value edge counts, never a partition or sort key.
+pub fn compiled_output_origin(
+    checked: &CompiledSQLPlanVerification,
+    bundle: Option<&ScalarMeaningBundle>,
+    port: &CompiledSQLPort,
+) -> Result<(Option<Meaning>, bool), CompiledMeaningError> {
     use crate::_project::project_sql_emission_aggregation::{_py_at, _py_iter, _py_slice};
     use pietto_project_base::_project::project_compiled_schema::{
         NOW_OPERATOR, unnest_field_source,
@@ -870,7 +880,7 @@ pub fn _compiled_output_entry(
     let records = &checked.plan.ir.completed.root.records;
     let kind = port.field.evidence.resolved_type.name.as_str();
     if !matches!(kind, "Timestamp" | "UUID") {
-        return Ok(None);
+        return Ok((None, false));
     }
     let strict = bundle.is_some();
     // shortcut: a plan-path entry in a compiled bundle has no record address; `_sources` never
@@ -887,6 +897,7 @@ pub fn _compiled_output_entry(
         Value::Str(NOW_OPERATOR.0.to_owned()),
         Value::Str(NOW_OPERATOR.1.to_owned()),
     ]);
+    let mut value_window = false;
     let mut pending = vec![Value::Address(Address::new(
         &port.r#ref.kind,
         port.r#ref.position,
@@ -917,6 +928,13 @@ pub fn _compiled_output_entry(
                 let [role, argument] = <[Value; 2]>::try_from(_py_iter(&pair)?)
                     .map_err(|_| SchemaError::Python("ValueError"))?;
                 if matches!(role, Value::Str(role) if role == "value") {
+                    use crate::_project::project_sql_emission_windows::{FRAME_VALUE, NAVIGATION};
+                    if let Value::Str(function) = record.get("function")?
+                        && (NAVIGATION.contains(&function.as_str())
+                            || FRAME_VALUE.contains(&function.as_str()))
+                    {
+                        value_window = true;
+                    }
                     pending.push(argument);
                 }
             }
@@ -939,14 +957,14 @@ pub fn _compiled_output_entry(
                 Err(other) => return Err(other.into()),
             };
             let Some(source) = source else {
-                return Ok(_resolved(&found, false, kind, strict)?);
+                return Ok((_resolved(&found, false, kind, strict)?, false));
             };
             pending.push(Value::Address(source));
         } else {
-            return Ok(_resolved(&found, false, kind, strict)?);
+            return Ok((_resolved(&found, false, kind, strict)?, false));
         }
     }
-    Ok(_resolved(&found, true, kind, strict)?)
+    Ok((_resolved(&found, true, kind, strict)?, value_window))
 }
 
 /// Every ref a plan record outside `_CARRIERS` holds in a field (a tuple field counts its

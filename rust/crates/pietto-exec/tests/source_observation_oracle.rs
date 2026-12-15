@@ -115,6 +115,7 @@ fn meta(value: &Value) -> NativeMeta {
             type_code: int(&f[1]),
             null_ok: optional(&f[2], int),
             flags: int(&f[3]),
+            column_length: 0,
             charset: int(&f[4]),
         }),
         "adbc" => NativeMeta::Adbc(AdbcColumnMeta {
