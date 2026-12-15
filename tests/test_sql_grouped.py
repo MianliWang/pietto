@@ -394,9 +394,68 @@ def _unguarded_sum(data):
     return data
 
 
+@pytest.mark.parametrize("precision, scale", [(1, 1), (16, 0), (17, 2), (43, 30)])
+def test_mysql_decimal_sum_keeps_native_precision_and_scale(tmp_path, precision, scale):
+    source, contract = probe.mysql_decimal_sum(precision, scale)
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    assert public(data)["status"] == "VERIFIED"
+    result = document(data)
+    assert "SUM(" in result["sql"] and "CAST(" not in result["sql"]
+    assert column(result, "total")["representation"] == {
+        "storage": dict(kind="my_decimal", precision=precision + 22, scale=scale),
+        "nullable": True,
+        "domain": dict(kind="decimal", precision=precision + 22, scale=scale),
+    }
+    result["columns"][0]["representation"]["storage"]["precision"] -= 1
+    with pytest.raises(ValueError):
+        public(probe.encoded(result))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_key",
+        "nullable_key",
+        "other_key",
+        "composite",
+        "grouped",
+        "filtered",
+        "mixed",
+        "avg",
+        "44",
+        "55",
+    ],
+)
+def test_mysql_decimal_sum_requires_a_bounded_global_input(tmp_path, case):
+    precision = int(case) if case.isdigit() else 12
+    source, contract = probe.mysql_decimal_sum(precision, 2, nullable=False)
+    if case == "no_key":
+        source = source.replace("    pk = unique(id)\n", "")
+    elif case == "nullable_key":
+        source = source.replace("id: Int", "id: Int | None")
+        contract["sources"][0]["fields"][0]["representation"]["nullable"] = True
+    elif case == "other_key":
+        source = source.replace("unique(id)", "unique(money)")
+    elif case == "composite":
+        source = source.replace("unique(id)", "unique(id, money)")
+    elif case == "grouped":
+        source = source.replace("from rows", "from rows\n    group by id")
+    elif case == "filtered":
+        source = source.replace("from rows", "from rows\n    where id > 0")
+    elif case == "mixed":
+        source = source.replace("sum(money)", "sum(money), n = count()")
+    elif case == "avg":
+        source = source.replace("sum(money)", "avg(money)")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    assert public(data)["status"] == "BLOCKED"
+    assert [
+        (b["code"], b["subject"]["detail"]) for b in document(data)["blockers"]
+    ] == [("PIE-B1004", "decimal_aggregate_range_proof_missing")]
+
+
 @pytest.mark.parametrize("form", ("I1", "N2"))
 def test_the_public_decoder_refuses_an_unguarded_mysql_sum(tmp_path, form):
-    """S02, MC G1: the public decoder takes a MySQL SUM only as S02's
+    """S02, MC G1: the public decoder takes a MySQL Int SUM only as S02's
     guarded one. A form's public document with its guard cut down to a
     bare SUM(x) and its ranges moved, which no emitter writes and which
     returns MySQL's DECIMAL, is refused for that alone."""

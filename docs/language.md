@@ -638,7 +638,7 @@ first column give every rule.
 | `Float` equality ([Float values](#float-values)) | comparisons and GROUP BY; DISTINCT and set forms are project-only | as PostgreSQL; GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
-| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping), and over JOIN rows an argument holding a scalar call (PIE-B1003) outside two paired forms ([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
+| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal` outside the single whole-source sum with a non-null unique `Int` key and `p <= 43`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping), and over JOIN rows an argument holding a scalar call (PIE-B1003) outside two paired forms ([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | refused (PIE-B1003 `count_distinct_tuple_not_admitted_on_target`) outside eleven paired forms ([0.1.12](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms)) |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted_on_target`) |
 | `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | emitted as on PostgreSQL: `MIN(x)` and `MAX(x)` keep `DATETIME(6)`, microseconds kept, and `DATE`, NULL for an empty input; over a window refused (PIE-B1003), as every MySQL aggregate window outside the paired forms ([0.1.12](release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)) |
@@ -5723,8 +5723,39 @@ and a PostgreSQL contract.
 PostgreSQL project `sum` of a direct qualified `Decimal(p, s)` field uses
 `CAST(SUM(x) AS pg_catalog.numeric(p + 19, s))` when `p + 19 <= 65` and
 `s <= 30`; an oversized sum raises SQLSTATE 22003. This is a checked result
-carrier, not a source-cardinality proof. Other Decimal sum shapes, MySQL
-Decimal sums and project Decimal averages keep PIE-B1004
+carrier, not a source-cardinality proof.
+
+MySQL project SQL emits native `SUM(x)` for a single direct Decimal field
+of one source when the query or table selects that aggregate alone over
+the whole source. It takes no other clauses, parameters or intermediate
+relations. The input is `Decimal(p, s)`, nullable or non-null, with
+`p <= 43` and `s <= min(p, 30)`. The result is `Decimal(p + 22, s) | None`,
+NULL for an empty source or all NULL values. For example, the result here
+is `Decimal(34, 2) | None`.
+
+```pietto
+shape Order:
+    id: Int
+    amount: Decimal(12, 2) | None
+    order_key = unique(id)
+
+source orders: Order = mysql.table("orders")
+
+query revenue:
+    from orders
+    select total = sum(amount)
+```
+
+The source must declare a single-field unique key on a non-null `Int`.
+That key allows at most 2^64 rows. In units of the last decimal place,
+every partial sum has magnitude at most `2^64 * (10^p - 1)`, below
+`10^(p + 20)` in any order. The native result's `p + 22` digits fit the
+65-digit project limit. This proof relies on the declared key even for
+a view. As for other statements without a JOIN, `verify_keys=True`
+[does not scan the data](execution.md#declared-key-verification).
+
+In PostgreSQL and MySQL projects, other Decimal sum shapes and Decimal
+averages keep PIE-B1004
 `decimal_aggregate_range_proof_missing`. MySQL Float `sum`/`avg` still require
 a finite-result proof. PostgreSQL project SQL
 emits `sum` and `avg` of a finite `Float` as the single-file `SUM(x)` and

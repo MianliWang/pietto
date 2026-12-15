@@ -222,6 +222,7 @@ fn my(name: &str, type_code: i64, flags: i64, charset: i64) -> NativeMeta {
         null_ok: Some(1),
         flags,
         column_length: 0,
+        decimals: 0,
         charset,
     })
 }

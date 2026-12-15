@@ -92,6 +92,7 @@ fn text_conversion_matches_connector() {
             null_ok: 1,
             flags: int(field(case, "flags").expect("flags")) as u16,
             column_length: 0,
+            decimals: 0,
             charset: int(field(case, "charset").expect("charset")) as u16,
         };
         let data = hex(&text(field(case, "data").expect("data")));
@@ -135,6 +136,7 @@ fn binary_values_match_connector() {
                     null_ok: 1,
                     flags: int(&f[1]) as u16,
                     column_length: 0,
+                    decimals: 0,
                     charset: int(&f[2]) as u16,
                 }
             })

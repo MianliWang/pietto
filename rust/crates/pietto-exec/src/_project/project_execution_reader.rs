@@ -75,6 +75,7 @@ pub struct MySQLColumnMeta {
     pub charset: i64,
     /// Byte width from MySQL's ColumnDefinition41, including on an empty result.
     pub column_length: u32,
+    pub decimals: u8,
 }
 
 /// The postgres_adbc route's schema dict of one column (`metadata`: hex key, hex value).
@@ -699,6 +700,8 @@ pub fn _observation(
             });
         }
         "Decimal" => {
+            use pietto_emit::_project::project_sql_emission_inspection::InspectionColumn;
+
             let precision = int_of(real.domain.get("precision"))?;
             let scale = int_of(real.domain.get("scale"))?;
             if route == "postgres_rows"
@@ -709,6 +712,21 @@ pub fn _observation(
                         return metadata_error();
                     }
                 }
+            }
+            if let Some(NativeMeta::MySQL(meta)) = meta
+                && let InspectionColumn::Row(row) = &column.original
+                && row
+                    .column()
+                    .aggregate
+                    .as_ref()
+                    .and_then(|a| a.function.as_deref())
+                    == Some("sum")
+                && (meta.flags & 32 != 0
+                    || nullable != Some(true)
+                    || i64::from(meta.decimals) != scale
+                    || i64::from(meta.column_length) != precision + 1 + i64::from(scale > 0))
+            {
+                return metadata_error();
             }
             observation.decimal = Some(DecimalObservation { precision, scale });
         }

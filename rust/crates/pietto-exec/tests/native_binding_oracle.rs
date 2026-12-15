@@ -133,6 +133,7 @@ fn decode(meta: &Value) -> NativeMeta {
             null_ok: optional(&f[2], int),
             flags: int(&f[3]),
             column_length: 0,
+            decimals: 0,
             charset: int(&f[4]),
         }),
         "adbc" => NativeMeta::Adbc(AdbcColumnMeta {
@@ -513,6 +514,67 @@ fn decoded(got: Result<(Vec<Vec<Row>>, Option<i64>), Raise>) -> Value {
     }
 }
 
+/// A NULL sum cannot itself reveal a wrong precision, scale or signedness.
+#[test]
+fn mysql_decimal_sum_checks_native_width_and_scale_before_values() {
+    use crate::forge::{artifact, contract, emission, supported};
+    use pietto_drivers::mysql::conversion::Field;
+    use pietto_emit::_project::project_sql_emission_aggregation::mysql_compiled_spread_cell;
+    use pietto_exec::_project::project_execution_mysql_native::native_meta;
+    use pietto_exec::_project::project_execution_template::prepare_live_template;
+    use pietto_exec::py::ArtifactFields;
+
+    let source = "shape Row:\n    id: Int\n    other: Decimal(43, 30) | None\n    pk = unique(id)\n\
+                  source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
+                  query result:\n    from rows\n    select total = sum(other)\n";
+    let contract = contract("mysql", 0, 100, None).replace(
+        r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
+        r#"{"kind":"my_decimal","precision":43,"scale":30},"nullable":true,"domain":{"kind":"decimal","precision":43,"scale":30}"#,
+    );
+    let outcome = emission(source, &contract, ProjectSQLLiteralPolicy::PreserveLiterals);
+    let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
+        .expect("compiled Decimal sum");
+    // Replay must derive the bound from this source's records.
+    let ArtifactFields::Compiled(compiled) = template.artifact.fields() else {
+        panic!("expected compiled template")
+    };
+    let root = &compiled.request.verification.completed.root;
+    let entry = &root.records[&root.description.query];
+    assert!(
+        mysql_compiled_spread_cell(&root.records, entry)
+            .unwrap()
+            .is_some()
+    );
+    let mut unkeyed = root.records.clone();
+    unkeyed.retain(|address, _| address.kind != "source_unique");
+    assert!(
+        mysql_compiled_spread_cell(&unkeyed, entry)
+            .unwrap()
+            .is_none()
+    );
+    let output = prepare_output(&template.artifact.held(), None).expect("verified output");
+    let read = |column_length, decimals, flags: u16| {
+        let field = Field {
+            name: "total".to_owned(),
+            type_code: 246,
+            null_ok: !flags & 1,
+            flags,
+            charset: 63,
+            column_length,
+            decimals,
+        };
+        decode_native_rows(&output, "mysql_rows", Some(&native_meta(&[field])), &[])
+    };
+    read(67, 30, 0).expect("DECIMAL(65, 30) with sign and decimal point");
+    for (width, scale, flags) in [(66, 30, 0), (67, 29, 0), (67, 30, 32), (67, 30, 1)] {
+        assert_py_err!(
+            read(width, scale, flags),
+            ["ResultError"],
+            "^EXECUTION_METADATA$"
+        );
+    }
+}
+
 /// MySQL reports BINARY(16) as STRING on the input projection and VAR_STRING
 /// on its LAG. Check both positions before any row can supply a UUID value.
 #[test]
@@ -543,6 +605,7 @@ fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
                 flags: 128,
                 charset: 63,
                 column_length: 16,
+                decimals: 0,
             },
             Field {
                 name: "previous".to_owned(),
@@ -551,6 +614,7 @@ fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
                 flags,
                 charset,
                 column_length,
+                decimals: 0,
             },
         ];
         decode_native_rows(&output, "mysql_rows", Some(&native_meta(&fields)), rows)

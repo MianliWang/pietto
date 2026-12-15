@@ -149,10 +149,11 @@ Inside `sum` and `avg`, a `Decimal * Decimal` or `Decimal * Int` argument passes
 single-file `emit-sql` renders it on both targets as it renders a `Decimal`
 `+` or `-` argument, with no inserted cast: `sum(a * b)` emits
 `SUM(("a" * "b"))` on PostgreSQL and the same SQL with backtick-quoted names
-on MySQL. `emit-sql --project` emits only a direct qualified PostgreSQL
-`sum(Decimal(p,s))` under the E10 checked result cast; it still reports a
-computed Decimal sum such as `sum(a * b)`, every Decimal `avg`, and every
-MySQL Decimal sum BLOCKED. Each target computes a `Decimal * Decimal` product,
+on MySQL. For direct `sum(Decimal(p,s))`, `emit-sql --project` admits
+the E10 checked PostgreSQL cast and the
+[whole-source MySQL sum](../numeric-types.md#summing-money) under their
+respective conditions. A computed Decimal sum such as `sum(a * b)` and
+every Decimal `avg` remain BLOCKED in a project. Each target computes a `Decimal * Decimal` product,
 alone or inside `sum` and `avg`, with its own decimal arithmetic, so the two
 targets can return different values: MySQL rounds the product to at most 30
 fractional digits and, without a warning, can drop fractional digits of

@@ -24,6 +24,8 @@ pub struct Field {
     pub charset: u16,
     /// ColumnDefinition41 column_length in bytes, retained alongside the driver tuple.
     pub column_length: u32,
+    /// ColumnDefinition41 decimals, the exact scale for NEWDECIMAL.
+    pub decimals: u8,
 }
 
 const BLOB_FLAG: u16 = 16;

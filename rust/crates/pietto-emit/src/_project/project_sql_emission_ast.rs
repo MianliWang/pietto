@@ -6988,10 +6988,18 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
                     .argument
                     .as_ref()
                     .map(|argument| rows::realization_of(ast, argument, family).tag.clone());
+                let evidence = if family == "mysql"
+                    && column.function == "sum"
+                    && tag.as_deref() == Some("Decimal")
+                {
+                    // The source key proves SUM's bound. MySQL does no checked narrowing.
+                    Vec::new()
+                } else {
+                    grouping::aggregate_evidence(&column.function, tag.as_deref())
+                };
                 result.push(
-                    operated("aggregate", (&column.aggregate.r#ref()).into(), "R13").with_evidence(
-                        grouping::aggregate_evidence(&column.function, tag.as_deref()),
-                    ),
+                    operated("aggregate", (&column.aggregate.r#ref()).into(), "R13")
+                        .with_evidence(evidence),
                 );
                 for value in column
                     .argument

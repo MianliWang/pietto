@@ -465,7 +465,7 @@ MYSQL_SPREAD_FUNCTIONS = {
     "VAR_POP(": "pvariance",
     "STDDEV_POP(": "pstdev",
 }
-MYSQL_SPREAD_CELL_ROLES = (
+MYSQL_GLOBAL_CELL_ROLES = (
     "with",
     "cte_name",
     "cte_columns_open",
@@ -2575,6 +2575,35 @@ def aggregate_source(target, case, variant):
             + consumer.replace("from grouped", "from Alias"),
         }
     return AGGREGATE_BODIES[case, variant]
+
+
+def mysql_decimal_sum(precision, scale, *, nullable=True, relation="amounts"):
+    contract = json.loads(fixture("mysql")["contract"])
+    contract["environment"].append(
+        dict(key="identifier_case", scope="statement", value="lower_case_table_names=0")
+    )
+    source = contract["sources"][0]
+    source["relation"]["name"] = relation
+    key, amount = source["fields"][0], source["fields"][3]
+    key["column"] = "id"
+    key["representation"]["domain"].update(min=str(-(1 << 63)), max=str((1 << 63) - 1))
+    amount.update(ordinal=1, column="money")
+    amount["representation"]["nullable"] = nullable
+    for part in ("storage", "domain"):
+        amount["representation"][part].update(precision=precision, scale=scale)
+    source["fields"] = [key, amount]
+    return (
+        f"""shape Row:
+    id: Int
+    money: Decimal({precision}, {scale}){" | None" if nullable else ""}
+    pk = unique(id)
+source rows: Row = mysql.table("amounts")
+query result:
+    from rows
+    select total = sum(money)
+""",
+        contract,
+    )
 
 
 def _aggregate_representations(target):
@@ -7090,7 +7119,7 @@ def _decode_row_denominators(
 def _decode_fixed_public(document, limits):
     """Independent finite SELECT/WITH/leaf/sign grammar, including unused values."""
     family = document["target"]["family"]
-    mysql_spread_cell = (
+    mysql_global_cell = (
         family == "mysql"
         and not document["parameter_uses"]
         and not document["fixed_values"]
@@ -7099,7 +7128,7 @@ def _decode_fixed_public(document, limits):
             for item in document["ranges"]
             if item["role"] not in {"namespace", "qualifier"}
         )
-        == MYSQL_SPREAD_CELL_ROLES
+        == MYSQL_GLOBAL_CELL_ROLES
     )
     contract = document["request"]["contract"]
     premises = _public_premises(contract)
@@ -11184,8 +11213,11 @@ def _decode_fixed_public(document, limits):
             family == "mysql" and not root and spelling in MYSQL_SPREAD_FUNCTIONS
         )
         _need(spelling in AGGREGATE_SPELLINGS or mysql_spread, "aggregate spelling")
-        # S02, S03: a MySQL SUM is only the guarded one parsed above.
-        _need(family == "postgres" or spelling != "SUM(", "unguarded MySQL SUM")
+        # The only bare MySQL SUM is the direct, global Decimal aggregate.
+        _need(
+            family == "postgres" or spelling != "SUM(" or mysql_global_cell,
+            "unguarded MySQL SUM",
+        )
         # Only a PostgreSQL variance is CAST(VAR_SAMP(x) AS float8) or
         # VAR_POP, and only a deviation is under SQRT; a MySQL one is uncast.
         spread = family == "postgres" and (spelling, root) in SPREAD_FUNCTIONS
@@ -11411,6 +11443,7 @@ def _decode_fixed_public(document, limits):
         return {
             "aggregate": subject,
             "spelling": spelling,
+            "native_mysql_sum": family == "mysql" and spelling == "SUM(",
             "distinct": distinct,
             "argument": argument,
             "delimiter": delimiter,
@@ -11541,7 +11574,7 @@ def _decode_fixed_public(document, limits):
                     family == "postgres"
                     and argument["tag"] in {"Int", "Float"}
                     and result_cast == "pg_catalog.float8"
-                    or mysql_spread_cell
+                    or mysql_global_cell
                     and argument["tag"] == "Float"
                     and argument["storage"] == {"kind": "my_double"}
                     and argument["nullable"] is True
@@ -11557,7 +11590,7 @@ def _decode_fixed_public(document, limits):
                 "nullable": True,
                 "domain": {"kind": "finite_float", "format": "binary64"},
             }
-        if function == "sum" and family == "mysql":
+        if function == "sum" and family == "mysql" and not decimal_sum:
             # S02, S03: the guarded SUM, the only MySQL SUM aggregate_parse
             # takes, over a BIGINT or INT (a source field, MC G1, a count or
             # a guarded SUM), whose BIGINT arithmetic raises 1690 outside
@@ -11593,30 +11626,50 @@ def _decode_fixed_public(document, limits):
                 assert argument is not None
                 storage, domain = argument["storage"], argument["domain"]
                 precision, scale = storage.get("precision"), storage.get("scale")
+                mysql = family == "mysql"
+                kind = "my_decimal" if mysql else "pg_numeric"
+                if mysql:
+                    # The public contract shows the carrier. The key declaration
+                    # itself is checked on compilation and replay.
+                    _need(
+                        any(
+                            field["representation"]["nullable"] is False
+                            and field["representation"]["storage"]["kind"]
+                            in {"my_bigint", "my_int", "my_smallint"}
+                            for source in contract["sources"]
+                            for field in source["fields"]
+                        ),
+                        "MySQL Decimal SUM key carrier",
+                    )
                 _need(
-                    family == "postgres"
-                    and argument_cast is None
+                    argument_cast is None
                     and storage
-                    == {"kind": "pg_numeric", "precision": precision, "scale": scale}
+                    == {"kind": kind, "precision": precision, "scale": scale}
                     and domain
                     == {"kind": "decimal", "precision": precision, "scale": scale}
                     and type(precision) is int
                     and type(scale) is int
-                    and 0 <= scale <= precision <= 46
-                    and result_cast == f"pg_catalog.numeric({precision + 19}, {scale})",
+                    and 0 <= scale <= min(precision, 30)
+                    and 1 <= precision <= (43 if mysql else 46)
+                    and (
+                        mysql_global_cell and not grouped and result_cast is None
+                        if mysql
+                        else result_cast
+                        == f"pg_catalog.numeric({precision + 19}, {scale})"
+                    ),
                     "SUM Decimal cast",
                 )
                 return {
                     "tag": "Decimal",
                     "storage": {
-                        "kind": "pg_numeric",
-                        "precision": precision + 19,
+                        "kind": kind,
+                        "precision": precision + (22 if mysql else 19),
                         "scale": scale,
                     },
                     "nullable": True,
                     "domain": {
                         "kind": "decimal",
-                        "precision": precision + 19,
+                        "precision": precision + (22 if mysql else 19),
                         "scale": scale,
                     },
                 }
@@ -13031,6 +13084,12 @@ def _decode_fixed_public(document, limits):
                     argument = row_resolve(
                         node["argument"], incoming, alias, node["aggregate"]
                     )
+                    if family == "mysql" and node["function"] == "sum":
+                        _need(
+                            node.get("native_mysql_sum", False)
+                            == (argument["tag"] == "Decimal"),
+                            "unguarded MySQL SUM",
+                        )
                     if node["function"] == "string_agg":
                         _need(
                             "read" in argument and argument["tag"] == "Text",
@@ -13049,7 +13108,7 @@ def _decode_fixed_public(document, limits):
                         _need(
                             argument["tag"] == "Int"
                             or (
-                                family == "postgres"
+                                (family == "postgres" or mysql_global_cell)
                                 and node["function"] == "sum"
                                 and argument["tag"] == "Decimal"
                             )
@@ -13061,7 +13120,7 @@ def _decode_fixed_public(document, limits):
                             )
                             or (
                                 node["function"] in SPREAD_FUNCTIONS.values()
-                                and mysql_spread_cell
+                                and mysql_global_cell
                                 and argument["tag"] == "Float"
                             )
                             or (
@@ -13166,7 +13225,9 @@ def _decode_fixed_public(document, limits):
                     elif node["function"] == "sum" and argument["tag"] == "Decimal":
                         row_generated[requirement] = (
                             *row_generated[requirement][:4],
-                            [{"overflow": "target_checked_decimal_overflow"}],
+                            None
+                            if family == "mysql"
+                            else [{"overflow": "target_checked_decimal_overflow"}],
                         )
                     elif node["function"] == "sum" and family == "mysql":
                         # S02: the guard's checked BIGINT arithmetic, uncast.

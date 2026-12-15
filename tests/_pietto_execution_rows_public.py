@@ -219,12 +219,29 @@ query result:
     return {"main.pietto": header + body}, json.dumps(contract), "preserve_literals"
 
 
+# The text values keep their scale independently of Python's Decimal context.
+_MAX_AMOUNT = "9" * 13 + "." + "9" * 30
+_UNIT = "0." + "0" * 29 + "1"
+MYSQL_SUMS = {
+    "carry": (16, 0, ("9999999999999999", "1"), "10000000000000000"),
+    "negative": (17, 2, ("-999999999999999.99", "-0.01"), "-1000000000000000.00"),
+    "cancel": (43, 30, (_MAX_AMOUNT, _UNIT, "-" + _MAX_AMOUNT, None), _UNIT),
+    "empty": (43, 30, (), None),
+    "null": (16, 2, (None, None), None),
+}
+
+
 def case_names(target: str) -> tuple[tuple[str, str], ...]:
     from _pietto_execution_source_assurance_cases import CASES
 
     if target == "mysql":
-        return CASES + tuple(
-            ("uuid_window", variant) for variant in ("mixed", "forwarded", "varbinary")
+        return (
+            CASES
+            + tuple(
+                ("uuid_window", variant)
+                for variant in ("mixed", "forwarded", "varbinary")
+            )
+            + tuple(("decimal_sum", variant) for variant in MYSQL_SUMS)
         )
     return CASES
 
@@ -239,6 +256,16 @@ def write_cases(
     for index, (case, variant) in enumerate(names):
         if case == "uuid_window":
             files, contract, policy = _mysql_uuid_window(variant)
+        elif case == "decimal_sum":
+            precision, scale, _, _ = MYSQL_SUMS[variant]
+            source, declaration = emission.mysql_decimal_sum(
+                precision,
+                scale,
+                nullable=variant != "carry",
+                relation="amount_" + variant,
+            )
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "R2_seven":
             precision, state = variant.split("_")
             files, contract, policy = seven(target, int(precision), state)
@@ -440,6 +467,20 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                 if target == "mysql":
                     from _pietto_execution_source_assurance_probe import manager
 
+                    for variant, (precision, scale, values, _) in MYSQL_SUMS.items():
+                        table = "phase66.amount_" + variant
+                        required = " NOT NULL" if variant == "carry" else ""
+                        manager(
+                            resource,
+                            f"CREATE TABLE {table} (id BIGINT PRIMARY KEY,"
+                            f" money DECIMAL({precision},{scale}){required})",
+                        )
+                        if values:
+                            rows = ", ".join(
+                                f"({i}, {value or 'NULL'})"
+                                for i, value in enumerate(values)
+                            )
+                            manager(resource, f"INSERT INTO {table} VALUES {rows}")
                     for name, kind in (
                         ("uuid_rows", "BINARY"),
                         ("uuid_wrong", "VARBINARY"),
@@ -496,6 +537,9 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     """Expected Python rows and whether their order is declared."""
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
+    if case == "decimal_sum":
+        value = MYSQL_SUMS[variant][-1]
+        return [(None if value is None else Decimal(value),)], False
     if case == "uuid_window":
         a, b, c = (UUID(int=i) for i in (1, 2, 3))
         if variant == "forwarded":
@@ -539,6 +583,10 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+    if case == "decimal_sum":
+        precision, scale, _, _ = MYSQL_SUMS[variant]
+        width = 128 if precision <= 16 else 256
+        return [["total", f"decimal{width}({precision + 22}, {scale})", True]]
     if case == "uuid_window":
         labels = (
             ("previous",)
@@ -610,7 +658,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
         compiled = fact["compile"]
         want = (
             "VERIFIED"
-            if case.startswith("R2_") or case == "uuid_window"
+            if case.startswith("R2_") or case in {"uuid_window", "decimal_sum"}
             else emission.expected_status(case, variant, target)
         )
         if want != "VERIFIED":

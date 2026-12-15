@@ -891,7 +891,7 @@ pub fn result_realization(
         return (float8("pg_float8"), None);
     }
     if function == "sum" {
-        if family == "postgres"
+        if matches!(family, "postgres" | "mysql")
             && argument.is_some_and(|a| a.tag == "Decimal")
             && tag == "Decimal"
             && is_true
@@ -1173,9 +1173,28 @@ pub(crate) fn _py_at<'a>(
         .ok_or(SchemaError::Python("KeyError"))
 }
 
-/// py: `_project/project_sql_emission_aggregation.py:1253`
-/// Compiled replay's `mysql_spread_cell`, from the records alone: the one `aggregate_value`
-/// address in the cell, or None (see the Python docstring). Raises where Python raises.
+/// The same bound as `mysql_decimal_sum_key`, using only verified source records.
+fn mysql_compiled_decimal_sum_key(records: &_CompiledRecords, source: &Value) -> _Compiled<bool> {
+    for (address, key) in records {
+        if address.kind != "source_unique" || key.get("source")? != source {
+            continue;
+        }
+        let Some([field]) = key.get("fields")?.tuple() else {
+            continue;
+        };
+        let port = _py_at(records, field)?;
+        if port.get("owner")? == source
+            && matches!(port.get("logical")?.tuple(), Some([Value::Str(tag), Value::Str(nullability)])
+                if tag == "Int" && nullability == "non_null")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Compiled replay's single direct global aggregate over a source. MySQL
+/// Decimal SUM additionally needs the key proof on that exact source.
 pub fn mysql_compiled_spread_cell(
     records: &_CompiledRecords,
     entry: &Record,
@@ -1233,7 +1252,7 @@ pub fn mysql_compiled_spread_cell(
     let value = _py_at(records, &_py_first(stage.get("values")?)?)?;
     let arguments = value.get("arguments")?;
     if value.address.kind != "aggregate_value"
-        || !matches!(value.get("function")?, Value::Str(f) if SPREAD_FUNCTIONS.contains(&f.as_str()))
+        || !matches!(value.get("function")?, Value::Str(f) if f == "sum" || SPREAD_FUNCTIONS.contains(&f.as_str()))
         || !empty(value.get("order_by")?)
         || _py_len(arguments)? != 1
         || _py_kind(&_py_first(arguments)?)? != "read"
@@ -1253,6 +1272,13 @@ pub fn mysql_compiled_spread_cell(
         position: 0,
     };
     if records.contains_key(&parameter) {
+        return Ok(None);
+    }
+    if text(value.get("function")?, "sum")
+        && (!matches!(_py_at(records, read.get("port")?)?.get("logical")?.tuple(),
+                Some([Value::Str(tag), ..]) if tag == "Decimal")
+            || !mysql_compiled_decimal_sum_key(records, source)?)
+    {
         return Ok(None);
     }
     Ok(Some(value.address.clone()))
@@ -1483,6 +1509,7 @@ pub fn resolved_argument_problem(
     }
     if function == "sum" && tag == "Decimal" {
         if direct_reference
+            && (family == "postgres" || family == "mysql" && cell)
             && rows::decimal_sum_realization(family, realization, &BoolOrStr::Bool(true)).is_some()
         {
             return None;
@@ -1613,7 +1640,9 @@ pub fn result_cast(
     if function != "sum" || family == "postgres" && float_argument(argument) {
         return None;
     }
-    if family == "mysql" && argument.is_some_and(rows::mysql_s03_operand) {
+    if family == "mysql"
+        && argument.is_some_and(|a| a.tag == "Decimal" || rows::mysql_s03_operand(a))
+    {
         return None;
     }
     let (true, Some(realization)) = (family == "postgres", argument) else {
@@ -3411,9 +3440,8 @@ pub fn build_stage(
             } else {
                 let mysql_sum =
                     mysql_sums && function == "sum" && rows::mysql_sum_cell(ast, value, &current);
-                let cell = family == "mysql"
-                    && SPREAD_FUNCTIONS.contains(&function)
-                    && mysql_spread_cell(ast, &plan, value, &current);
+                let cell =
+                    family == "mysql" && mysql_global_cell(ast, &plan, value, function, &current);
                 argument_problem(
                     function, &current, family, mysql_sum, cell, ranked, mysql_s03, false,
                 )
@@ -3952,6 +3980,48 @@ pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
             (None, None) => true,
             _ => false,
         })
+}
+
+/// A non-null single-field Int key bounds the source (including a view)
+/// by 2^64 rows. Each partial sum then has fewer than 10^(p+20) scale
+/// units, inside the native p+22 carrier for every accumulation order.
+fn mysql_decimal_sum_key(plan: &ProjectSQLPlan) -> bool {
+    use pietto_project_core::_project::model::ProjectResolvedTypeKind;
+    use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
+    let [source] = plan.sources.as_slice() else {
+        return false;
+    };
+    source
+        .source
+        .active_properties
+        .relational
+        .keys
+        .iter()
+        .any(|key| {
+            let [class] = key.determinants.as_slice() else {
+                return false;
+            };
+            let [field] = class.members.as_slice() else {
+                return false;
+            };
+            key.strength == ProjectRowUniquenessStrength::Strict
+                && field.evidence.resolved_type.kind == ProjectResolvedTypeKind::Builtin
+                && field.evidence.resolved_type.name == "Int"
+        })
+}
+
+pub fn mysql_global_cell(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    aggregate: &Arc<ProjectSQLAggregate>,
+    function: &str,
+    argument: &rows::RowValue,
+) -> bool {
+    (SPREAD_FUNCTIONS.contains(&function)
+        || function == "sum"
+            && node_realization(argument).is_some_and(|a| a.tag == "Decimal")
+            && mysql_decimal_sum_key(plan))
+        && mysql_spread_cell(ast, plan, aggregate, argument)
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:1175`

@@ -11347,14 +11347,17 @@ pub fn decimal_sum_realization(
     nullable: &crate::py::BoolOrStr,
 ) -> Option<std::sync::Arc<Realization>> {
     let (precision, scale) = _decimal_parameters(family, value)?;
-    if family != "postgres" {
-        return None;
-    }
-    let result_precision = precision + 19;
+    let (kind, result_precision) = match family {
+        "postgres" => ("pg_numeric", precision + 19),
+        // The MySQL 8.4 SUM of a signed DECIMAL exposes 22 extra digits.
+        // The global aggregate's source key separately bounds every partial sum.
+        "mysql" if precision > 0 => ("my_decimal", precision + 22),
+        _ => return None,
+    };
     if result_precision > 65 || scale > 30 {
         return None;
     }
-    let mut storage = dict(&[("kind", "pg_numeric")]);
+    let mut storage = dict(&[("kind", kind)]);
     storage.insert("precision".to_owned(), int_value(result_precision));
     storage.insert("scale".to_owned(), int_value(scale));
     let mut domain = dict(&[("kind", "decimal")]);

@@ -4050,7 +4050,10 @@ pub fn _aggregate_result_realization(
     }
     if function == "sum" {
         // Q1: a PostgreSQL bigint narrowed by its checked CAST, NULL when empty.
-        if family == "postgres" && int_tag(argument, "Decimal") && tag == "Decimal" && nullable_true
+        if matches!(family, "postgres" | "mysql")
+            && int_tag(argument, "Decimal")
+            && tag == "Decimal"
+            && nullable_true
         {
             let argument = argument.expect("checked");
             return rows::decimal_sum_realization(family, argument, &BoolOrStr::Bool(true))
@@ -4587,8 +4590,7 @@ pub fn _verify_aggregate_body(
                     family,
                     mysql_sum,
                     family == "mysql"
-                        && grouping::SPREAD_FUNCTIONS.contains(&function)
-                        && grouping::mysql_spread_cell(ast, &plan, value, argument),
+                        && grouping::mysql_global_cell(ast, &plan, value, function, argument),
                     ranked,
                     mysql_sum,
                     false,

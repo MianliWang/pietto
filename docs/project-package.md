@@ -1574,8 +1574,18 @@ Decimal field with `p + 19 <= 65` and `s <= 30`. It is
 `CAST(SUM(x) AS pg_catalog.numeric(p + 19, s))`: PostgreSQL returns the exact
 carrier or raises SQLSTATE 22003 when the sum is too wide. Its R13 evidence is
 `{"overflow": "target_checked_decimal_overflow"}`. This cast does not claim a
-source-row count. `avg(Decimal)`, Decimal sums outside that carrier and MySQL
-Decimal sums remain fail-closed with `PIE-B1004`
+source-row count.
+
+MySQL project `sum(Decimal(p, s))` uses the native nullable
+`Decimal(p + 22, s)` result when `p <= 43`, `s <= 30` and the
+[whole-source form](language.md#aggregates-and-grouping) holds. Its
+single-field, non-null `Int` unique key bounds the number of source rows
+by 2^64. Every partial sum therefore needs at most `p + 20` digits at
+scale `s`. The source must satisfy the declared key. This proof needs
+no overflow cast or R13 checked-overflow evidence. The MySQL reader
+checks both precision and scale.
+
+`avg(Decimal)` and Decimal sums outside these rules fail with `PIE-B1004`
 (`decimal_aggregate_range_proof_missing`). MySQL keeps Float `sum`/`avg`
 fail-closed without a finite result proof.
 
