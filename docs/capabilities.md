@@ -3,7 +3,9 @@
 To check a particular query in a schema-version-2 project, use
 [`pietto capabilities`](spec/capability-report-v1.md) with its PostgreSQL
 or MySQL emission contract. It reports project checking and SQL emission
-separately.
+separately. For `BIGINT`, `NUMERIC` and `DECIMAL` columns, see
+[choosing numeric types](numeric-types.md) for the source type, storage
+and aggregate result on each target.
 
 This page shows, for each feature family, whether `check` accepts it and
 `emit-sql` emits it in a single file (`check FILE`, `emit-sql FILE --dialect
