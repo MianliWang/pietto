@@ -106,6 +106,9 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         "interop-scipy": [{"name": "scipy"}],
     }
     assert package["metadata"]["provides-extras"] == list(EXTRAS)
+    # Ruff follows the development lock independently of the runtime pins.
+    assert {"name": "ruff"} in package["dev-dependencies"]["dev"]
+    assert packages["ruff"]["version"]
     assert {
         name: packages[name]["version"]
         for name in (
@@ -122,7 +125,6 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
             "psycopg",
             "psycopg-binary",
             "pyarrow",
-            "ruff",
             "scipy",
             "typing-extensions",
         )
@@ -140,7 +142,6 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         "psycopg": "3.3.10",
         "psycopg-binary": "3.3.10",
         "pyarrow": "26.0.1",
-        "ruff": "0.17.7",
         "scipy": "1.18.1",
         "typing-extensions": "4.16.0",
     }
