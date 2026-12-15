@@ -260,40 +260,23 @@ def test_semantic_aggregate_result_typeclass_adjacent_matrix_is_locked() -> None
         for index, (_, _, name, nullability) in enumerate(accepted)
     }
 
-    for function, argument, code in (
-        ("count", "Any", "PIE-S2314"),
-        ("count", "Status", "PIE-S2314"),
-        ("count_distinct", None, "PIE-S2309"),
-        ("count_distinct", "Bytes", "PIE-S2314"),
-        ("count_distinct", "Json", "PIE-S2314"),
-        ("count_distinct", "Any", "PIE-S2314"),
-        ("count_distinct", "Status", "PIE-S2314"),
-        ("sum", None, "PIE-S2309"),
-        ("sum", "Text", "PIE-S2314"),
-        ("sum", "Date", "PIE-S2314"),
-        ("sum", "UUID", "PIE-S2314"),
-        ("avg", None, "PIE-S2309"),
-        ("avg", "Bool", "PIE-S2314"),
-        ("avg", "Timestamp", "PIE-S2314"),
-        ("min", None, "PIE-S2309"),
-        ("min", "Text", "PIE-S2314"),
-        ("min", "Bool", "PIE-S2314"),
-        ("min", "UUID", "PIE-S2314"),
-        ("max", None, "PIE-S2309"),
-        ("max", "Json", "PIE-S2314"),
-        ("max", "Any", "PIE-S2314"),
-        ("median", "Decimal", "PIE-S2314"),
-        ("variance", "Decimal", "PIE-S2314"),
+    # The semantic crate exercises the full refusal matrix. Keep the CLI
+    # diagnostic and the source range for each distinct cause here.
+    for expression, code, column, end in (
+        ("avg()", "PIE-S2309", 17, 22),
+        ("sum(label)", "PIE-S2314", 17, 27),
+        ("count(missing)", "PIE-S2102", 23, 30),
     ):
-        source = _typed_source(f"value = {_call(function, argument)}")
-        assert _error_codes(checked(source)) == [code], (function, argument)
-
-    # An argument of unknown type adds no aggregate refusal to its own.
-    for function in ("count", "count_distinct", "sum", "avg", "min", "max"):
-        source = _typed_source(f"value = {function}(missing)")
-        assert _error_codes(checked(source)) == ["PIE-S2102"], function
-    source = _typed_source("value = quantile(day, 0.5)")
-    assert _error_codes(checked(source)) == ["PIE-S2314"]
+        (error,) = checked(_typed_source(f"value = {expression}")).diagnostics
+        assert (error.severity, error.code) == ("error", code)
+        loc = error.location
+        assert loc is not None
+        assert (loc.line, loc.column, loc.end_line, loc.end_column) == (
+            21,
+            column,
+            21,
+            end,
+        )
 
 
 def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() -> None:

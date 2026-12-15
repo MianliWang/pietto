@@ -453,3 +453,70 @@ fn corpus_aggregate_facts() {
         failures[..failures.len().min(8)].join("\n")
     );
 }
+
+#[test]
+fn aggregate_arguments_fail_once_at_the_responsible_expression() {
+    let verify = |expression: &str, code: &str| {
+        let source = format!(
+            r#"enum Status:
+    active
+    paused
+shape Typed:
+    flag: Bool
+    whole: Int
+    ratio: Float
+    money: Decimal
+    label: Text
+    day: Date
+    moment: Timestamp
+    blob: Bytes
+    doc: Json
+    ident: UUID
+    anything: Any | None
+    state: Status
+source typed: Typed = postgres.table("typed")
+table typed_stats:
+    from typed
+    select:
+        value = {expression}
+"#
+        );
+        let (_, _, result) = crate::forge::analyze(&source, "main.pietto");
+        let found: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| (d.severity.value(), d.code.as_str()))
+            .collect();
+        assert_eq!(found, [("error", code)], "{expression}");
+    };
+    for call in ["count_distinct()", "sum()", "avg()", "min()", "max()"] {
+        verify(call, "PIE-S2309");
+    }
+    for call in [
+        "count(anything)",
+        "count(state)",
+        "count_distinct(blob)",
+        "count_distinct(doc)",
+        "count_distinct(anything)",
+        "count_distinct(state)",
+        "sum(label)",
+        "sum(day)",
+        "sum(ident)",
+        "avg(flag)",
+        "avg(moment)",
+        "min(label)",
+        "min(flag)",
+        "min(ident)",
+        "max(doc)",
+        "max(anything)",
+        "median(money)",
+        "variance(money)",
+        "quantile(day, 0.5)",
+    ] {
+        verify(call, "PIE-S2314");
+    }
+    // An unknown argument must not also trigger the aggregate's type diagnostic.
+    for function in ["count", "count_distinct", "sum", "avg", "min", "max"] {
+        verify(&format!("{function}(missing)"), "PIE-S2102");
+    }
+}
