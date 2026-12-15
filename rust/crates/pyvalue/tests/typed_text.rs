@@ -115,7 +115,7 @@ fn the_filesystem_codec_is_chosen_once() {
 #[test]
 fn json_text_checks_syntax_without_number_or_object_conversion() {
     use pyvalue::json_read::is_json_text;
-    assert!(is_json_text(&format!(r#" {{"x":{},"x":[1.23e9999,"雪",null]}} "#, "9".repeat(5000))));
+    assert!(is_json_text(&format!(r#" {{"x":{},"x":[1.23e9999,"{}",null]}} "#, "9".repeat(5000), '\u{96ea}')));
     assert!(is_json_text("null"));
     for bad in ["", "NaN", "-Infinity", "[1,]", "null null", "{\"x\":Infinity}", "[00]", "1e", "\"\\x\""] {
         assert!(!is_json_text(bad), "{bad}");

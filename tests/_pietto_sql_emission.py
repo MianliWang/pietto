@@ -2629,9 +2629,10 @@ query result:
                 )
             )
     elif variant == "navigation":
+        fallback = "\u96ea" * 22
         body = f"""    select:
         id
-        prev = lag(text, 1, "{"雪" * 22}") window(order by id)
+        prev = lag(text, 1, "{fallback}") window(order by id)
         following = lead(text, 1, "a'b") window(order by id)
     order by id
 """
