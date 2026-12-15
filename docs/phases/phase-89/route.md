@@ -202,6 +202,22 @@ alone improved to 0.769 but the total rose to 1.178. Revisit FULL
 only with evidence for joint matches and the cost of shared CTEs.
 These data checks leave the deferrals and the public option unchanged.
 
+### Propagating a key filter
+
+In the [72-cell chain comparison](../phase-88/route.md#testing-overlap-and-stale-inputs),
+placing the last input's integer range filter on every input (X) beat
+authored SQL in 15 cells and regressed in 56. With fresh facts the
+selector chose X six times. It beat both authored and reversed order in
+all six and the two-end filter in five. The ratios to authored SQL
+ranged from 0.355 to 0.775.
+
+Undetected changes in key frequencies added 12 choices, six slower than
+authored SQL. Separately, assuming every index still existed added 18
+choices, 16 slower, with a worst ratio of 33.039. The measured gain
+depends on index availability as well as overlap. Revisit this narrower
+rule with independently validated index and distribution evidence before
+offering it. The compiler makes no database observations.
+
 ## Deferrals
 
 "The optimizer-default Gate 1" is the Gate 1 of the release that turns the

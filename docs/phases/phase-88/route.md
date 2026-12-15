@@ -148,6 +148,29 @@ input distinguishes filter overlap and intermediate fan-out, then
 repeat the comparison on independent data including stale estimates.
 Keep authored order by default. No statistics interface is approved.
 
+### Testing overlap and stale inputs
+
+A further 72 PostgreSQL 18.6 cells compared authored order A, reversal C,
+the same filter at both ends H and that filter on every input X. The
+chains had 5, 9 or 11 inputs, two new seeds, four index layouts and three
+key populations. All four output bags matched an independent calculation
+before and after 15 paired rounds per cell. A win required a median
+planning plus execution time ratio at most 0.95 and 12 or more wins.
+A regression required at least 1.05 and 12 or more losses.
+
+The selector used exact synthetic key frequencies. It required retention
+at most 3%, a peak joined suffix at most 15% of the largest input and a
+peak joined prefix at least half that input. With no indexes and at least
+nine inputs it chose C. With all inputs indexed it chose
+[X](../phase-89/route.md#propagating-a-key-filter). Otherwise it kept A.
+Missing or known stale facts also kept A.
+
+All four fresh C choices beat A, taking 0.554 to 0.626 times as long.
+None beat H by the required margin. Reusing the narrow distribution for
+the other populations selected eight more C cases, four of which regressed
+against H. Reopen selection only with evidence that discriminates between
+these legal alternatives and bounds the effect of stale inputs.
+
 ## Deferrals
 
 | Item | Owner | Trigger | Latest point |
