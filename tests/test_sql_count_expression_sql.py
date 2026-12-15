@@ -24,12 +24,12 @@ BASE_SHAPE = (
     [
         (
             "amount_tax = count(amount + tax)",
-            'COUNT(("amount" + "tax"))',
+            'COUNT((CAST("amount" AS bigint) + "tax"))',
             "COUNT((`amount` + `tax`))",
         ),
         (
             "amount_one = count(amount + 1)",
-            'COUNT(("amount" + 1))',
+            'COUNT((CAST("amount" AS bigint) + 1))',
             "COUNT((`amount` + 1))",
         ),
         (
@@ -39,7 +39,7 @@ BASE_SHAPE = (
         ),
         (
             "modulo_amount = count(amount % tax)",
-            'COUNT(("amount" % "tax"))',
+            'COUNT((CAST("amount" AS bigint) % "tax"))',
             "COUNT((`amount` % `tax`))",
         ),
         (
@@ -98,7 +98,7 @@ def test_direct_renderers_render_count_expression_arguments(
             "postgres",
             "SELECT\n"
             '    "region" AS "region",\n'
-            '    COUNT(("amount" + "tax")) AS "amount_tax",\n'
+            '    COUNT((CAST("amount" AS bigint) + "tax")) AS "amount_tax",\n'
             '    COUNT(lower("status")) AS "lowered",\n'
             '    COUNT(("active" OR "optional_active")) AS "active_count"\n'
             'FROM "orders"\n'

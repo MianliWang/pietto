@@ -62,7 +62,7 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
             "min(amount) + 1",
             "Int",
             "unknown",
-            'MIN("amount") + 1',
+            'CAST(MIN("amount") AS bigint) + 1',
             "MIN(`amount`) + 1",
         ),
         (

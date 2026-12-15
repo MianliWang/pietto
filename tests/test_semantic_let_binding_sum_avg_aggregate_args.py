@@ -91,8 +91,8 @@ def test_grouped_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
             SOURCE_PREFIX,
             "postgres",
             (
-                'CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"',
-                'AVG(CAST((("amount" + "tax") - "discount") AS double precision)) '
+                'CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"',
+                'AVG(CAST(((CAST("amount" AS bigint) + "tax") - "discount") AS double precision)) '
                 'AS "average_net"',
             ),
             ('"gross"', '"net"', "WITH ", "FROM (SELECT"),

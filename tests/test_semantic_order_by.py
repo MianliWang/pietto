@@ -335,8 +335,8 @@ def test_select_lists_a_let_name_that_order_by_reads() -> None:
 
     # Before: PIE-S2329 refused selecting `total` without a new output name.
     assert postgres["artifacts"][0]["sql"] == (
-        'SELECT\n    "id" AS "id",\n    "id" * 2 AS "total"\nFROM "users"\n'
-        'ORDER BY\n    "id" * 2 DESC'
+        'SELECT\n    "id" AS "id",\n    CAST("id" AS bigint) * 2 AS "total"\nFROM "users"\n'
+        'ORDER BY\n    CAST("id" AS bigint) * 2 DESC'
     )
     assert mysql["artifacts"][0]["sql"] == (
         "SELECT\n    `id` AS `id`,\n    `id` * 2 AS `total`\nFROM `users`\n"
@@ -477,7 +477,7 @@ def test_let_key_of_an_input_field_beside_an_output_of_its_name_reads_the_field(
             "        created_at = id\n"
             "    order by:\n"
             "        later\n",
-            '"created_at" + 1 ASC',
+            'CAST("created_at" AS bigint) + 1 ASC',
             "`users`.`created_at` + 1 ASC",
         ),
         (
@@ -571,7 +571,7 @@ def test_mysql_qualifies_a_captured_field_inside_an_order_key() -> None:
     # PostgreSQL reads an input column for a name inside an expression.
     assert [artifact["sql"] for artifact in postgres["artifacts"]] == [
         'SELECT\n    "id" AS "id",\n    "id" AS "created_at"\nFROM "users"\n'
-        'ORDER BY\n    "created_at" + 1 DESC,\n    lower("email") ASC',
+        'ORDER BY\n    CAST("created_at" AS bigint) + 1 DESC,\n    lower("email") ASC',
         'SELECT\n    "email" AS "email",\n'
         '    CAST(SUM(CAST("created_at" AS pg_catalog.int8)) AS pg_catalog.int8) AS "created_at"\n'
         'FROM "users"\nGROUP BY\n    "email"\nORDER BY\n'
@@ -758,8 +758,8 @@ def test_captured_key_uses_the_name_from_already_gives_the_input() -> None:
 
 
 # Generated collisions: a key that reads an input field, directly or through
-# a `let`, is never left where a SELECT item would capture it, and a shape
-# that matches the table does not change the SQL. Before: over a source
+# a `let`, is never left where a SELECT item would capture it. A known
+# Int widens only for arithmetic on PostgreSQL. Before: over a source
 # without a shape the key stayed bare and the target sorted by the output.
 @pytest.mark.parametrize("shaped", (True, False), ids=("shape", "no-shape"))
 @pytest.mark.parametrize(
@@ -829,6 +829,12 @@ def test_input_key_is_never_captured_with_or_without_a_shape(
 
         emitted = emitter(_compile_ir(source + "    limit 1\n"))
 
+        if shaped and connector == "postgres":
+            projection = projection.replace(
+                '0 - "price"', 'CAST(0 AS bigint) - "price"'
+            )
+            if order == '"price" + 1':
+                order = 'CAST("price" AS bigint) + 1'
         assert emitted["diagnostics"] == []
         assert [artifact["sql"] for artifact in emitted["artifacts"]] == [
             f"SELECT\n    {quote}id{quote} AS {quote}id{quote},\n    {projection}\n"

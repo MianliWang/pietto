@@ -83,11 +83,11 @@ def test_table_and_query_supported_row_level_matrix_inline_expands(
     # The row-level let names never reach SQL: each use is inlined.
     assert sql == (
         "SELECT\n"
-        '    "amount" + "tax" AS "gross_value"\n'
+        '    CAST("amount" AS bigint) + "tax" AS "gross_value"\n'
         'FROM "orders"\n'
-        'WHERE ("amount" + "tax") > 0\n'
+        'WHERE (CAST("amount" AS bigint) + "tax") > 0\n'
         "ORDER BY\n"
-        '    "amount" + "tax" ASC'
+        '    CAST("amount" AS bigint) + "tax" ASC'
     )
 
 
@@ -110,7 +110,7 @@ def test_supported_grouped_where_remains_pre_aggregate_row_scope() -> None:
         '    "status" AS "status",\n'
         '    CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\n'
         'FROM "orders"\n'
-        'WHERE ("amount" + "tax") > 0\n'
+        'WHERE (CAST("amount" AS bigint) + "tax") > 0\n'
         "GROUP BY\n"
         '    "status"'
     )
@@ -131,10 +131,10 @@ def test_supported_dependency_and_qualified_input_matrix_inline_expands() -> Non
     # The row-level let names never reach SQL: each use is inlined.
     assert sql == (
         "SELECT\n"
-        '    ("orders"."amount" + "orders"."tax") - 5 AS "net_value"\n'
+        '    (CAST("orders"."amount" AS bigint) + "orders"."tax") - 5 AS "net_value"\n'
         'FROM "orders" AS "orders"\n'
         "ORDER BY\n"
-        '    ("orders"."amount" + "orders"."tax") - 5 ASC'
+        '    (CAST("orders"."amount" AS bigint) + "orders"."tax") - 5 ASC'
     )
 
 
@@ -143,8 +143,8 @@ def test_postgres_and_mysql_supported_matrix_emit_inline_sql() -> None:
     mysql_sql = _mysql_sql(SUPPORTED_RELATION)
 
     assert '"gross"' not in postgres_sql
-    assert '("amount" + "tax") > 0' in postgres_sql
-    assert '"amount" + "tax" AS "gross_value"' in postgres_sql
+    assert '(CAST("amount" AS bigint) + "tax") > 0' in postgres_sql
+    assert 'CAST("amount" AS bigint) + "tax" AS "gross_value"' in postgres_sql
     assert "WITH " not in postgres_sql.upper()
     assert "FROM (SELECT" not in postgres_sql.upper()
 

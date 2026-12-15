@@ -412,8 +412,13 @@ pub fn _render_expression_sql(expression: &ExpressionIR, nested: bool) -> SqlRes
             }
             _refuse_text_null_operand(&format!("operator {}", node.operator), &[&node.operand])?;
             let mut operand = _render_expression_sql(&node.operand, true)?;
-            // A negative literal gets parentheses: `--` may start a comment.
-            if operand.starts_with('-') || operand.starts_with('+') {
+            if node.operator == "-"
+                && _builtin_type_name(expression) == Some("Int")
+                && narrow_int(&node.operand) == Some(NarrowInt::Input)
+            {
+                operand = format!("CAST({operand} AS bigint)");
+            } else if operand.starts_with('-') || operand.starts_with('+') {
+                // A negative literal gets parentheses: `--` may start a comment.
                 operand = format!("({operand})");
             }
             let sql = format!("{operator}{operand}");
@@ -439,11 +444,13 @@ pub fn _render_expression_sql(expression: &ExpressionIR, nested: bool) -> SqlRes
                 &format!("operator {}", node.operator),
                 &[&node.left, &node.right],
             )?;
-            // PostgreSQL types a literal that fits 32 bits as integer, whose
-            // `+ - *` fail past them; Pietto's Int is bigint.
-            let widen = _WIDENED_OPERATORS.contains(&node.operator.as_str())
-                && _may_be_int4(&node.left)
-                && _may_be_int4(&node.right);
+            // One bigint operand selects a checked 64-bit operation. Widening
+            // the result would be too late, even inside an aggregate.
+            let widen = _builtin_type_name(expression) == Some("Int")
+                && _ARITHMETIC_OPERATORS.contains(&node.operator.as_str())
+                && matches!((narrow_int(&node.left), narrow_int(&node.right)),
+                    (Some(left), Some(right)) if node.operator != "/"
+                        || left == NarrowInt::Input || right == NarrowInt::Input);
             let mut left = _render_expression_sql(&node.left, !widen)?;
             if widen {
                 left = format!("CAST({left} AS bigint)");
@@ -473,36 +480,65 @@ pub const _NUMBER_SQL_TYPES: &[(&str, &str)] = &[
 
 pub const _ARITHMETIC_OPERATORS: &[&str] = &["+", "-", "*", "/", "%"];
 
-pub const _WIDENED_OPERATORS: &[&str] = &["+", "-", "*", "%"];
-
 /// py: `sql/expressions.py:423`: `range(-(1 << 31), 1 << 31)`.
 pub const _INT4: std::ops::Range<i128> = -(1 << 31)..(1 << 31);
 
-/// py: `sql/expressions.py:426`
-pub fn _may_be_int4(expression: &ExpressionIR) -> bool {
+/// A single file has no storage contract. An Int read from a column
+/// (including an upstream projection) may still be smallint or integer.
+/// Literal-only values here exclude the already widened -2147483648, so
+/// negation, abs and division on them cannot overflow an integer.
+#[derive(PartialEq, Eq)]
+enum NarrowInt {
+    Literal,
+    Input,
+}
+
+fn narrow_int(expression: &ExpressionIR) -> Option<NarrowInt> {
     if _builtin_type_name(expression) != Some("Int") {
-        return false;
+        return None;
     }
-    let values: Vec<&ExpressionIR> = match expression {
-        ExpressionIR::LiteralIR(_) => {
-            return int_value(expression).is_some_and(|value| _INT4.contains(&value));
+    let literal = |e| narrow_int(e) == Some(NarrowInt::Literal);
+    match expression {
+        ExpressionIR::LiteralIR(_) => _INT4
+            .contains(&int_value(expression)?)
+            .then_some(NarrowInt::Literal),
+        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => Some(NarrowInt::Input),
+        ExpressionIR::UnaryIR(node) if node.operator == "+" => narrow_int(&node.operand),
+        ExpressionIR::UnaryIR(node) if node.operator == "-" && literal(&node.operand) => {
+            Some(NarrowInt::Literal)
         }
-        ExpressionIR::UnaryIR(node) => return _may_be_int4(&node.operand),
-        ExpressionIR::BinaryIR(node) => {
-            return node.operator == "/" && _may_be_int4(&node.left) && _may_be_int4(&node.right);
+        ExpressionIR::BinaryIR(node)
+            if node.operator == "/" && literal(&node.left) && literal(&node.right) =>
+        {
+            Some(NarrowInt::Literal)
         }
-        ExpressionIR::ConditionalIR(node) => vec![&node.when_true, &node.when_false],
-        ExpressionIR::CallIR(call) if call.callee == "abs" || call.callee == "coalesce" => {
-            call.arguments.iter().collect()
+        ExpressionIR::ConditionalIR(node) => narrow_choice([&node.when_true, &node.when_false]),
+        ExpressionIR::CallIR(call) if call.callee == "abs" && literal(call.arguments.first()?) => {
+            Some(NarrowInt::Literal)
         }
+        ExpressionIR::CallIR(call) if call.callee == "coalesce" => narrow_choice(&call.arguments),
         ExpressionIR::CallIR(call) if call.callee == "nullif" => {
-            call.arguments.iter().take(1).collect()
+            narrow_choice(call.arguments.iter().take(1))
         }
-        _ => return false,
-    };
-    values
-        .into_iter()
-        .all(|value| _may_be_int4(value) || value.is_null_literal())
+        ExpressionIR::AggregateCallIR(call)
+            if ORDERED_VALUE_FUNCTIONS.contains(&call.function.as_str())
+                || matches!(call.function.as_str(), "min" | "max") =>
+        {
+            // MIN, MAX and an element of ARRAY_AGG retain the field's width.
+            narrow_int(call.arguments.first()?).filter(|kind| *kind == NarrowInt::Input)
+        }
+        _ => None,
+    }
+}
+
+fn narrow_choice<'a>(values: impl IntoIterator<Item = &'a ExpressionIR>) -> Option<NarrowInt> {
+    let mut result = NarrowInt::Literal;
+    for value in values {
+        if !value.is_null_literal() && narrow_int(value)? == NarrowInt::Input {
+            result = NarrowInt::Input;
+        }
+    }
+    Some(result)
 }
 
 /// py: `sql/expressions.py:459`
@@ -1437,7 +1473,7 @@ pub fn _render_extrema_aggregate(
             "PostgreSQL aggregate {function} result type does not match approved logical shape"
         )));
     }
-    if _may_be_int4(argument) {
+    if narrow_int(argument) == Some(NarrowInt::Literal) {
         // MIN and MAX of an integer are integer; Pietto's Int is bigint.
         return Ok(format!(
             "{function_name}(CAST({} AS bigint))",
@@ -1633,6 +1669,12 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         .map(|argument| _render_expression_sql(argument, true))
         .collect::<SqlResultOf<Vec<_>>>()?;
     Ok(match callee {
+        "abs"
+            if _builtin_type_name(&parent) == Some("Int")
+                && narrow_int(&arguments_ir[0]) == Some(NarrowInt::Input) =>
+        {
+            format!("abs(CAST({} AS bigint))", arguments[0])
+        }
         "matches" => format!("{} ~ {}", arguments[0], arguments[1]),
         "nullif" => {
             _refuse_text_null_beside_typed("nullif", &all_arguments)?;

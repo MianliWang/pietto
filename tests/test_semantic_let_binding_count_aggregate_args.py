@@ -119,7 +119,7 @@ def test_grouped_count_family_row_let_arguments_are_semantically_accepted() -> N
             SOURCE_PREFIX,
             "postgres",
             (
-                'COUNT((("amount" + "tax") - "discount")) AS "known_net"',
+                'COUNT(((CAST("amount" AS bigint) + "tax") - "discount")) AS "known_net"',
                 'COUNT(DISTINCT lower(trim("status"))) AS "unique_normalized"',
             ),
             ('"gross"', '"net"', '"normalized"', "WITH ", "FROM (SELECT"),

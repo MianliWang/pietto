@@ -140,11 +140,11 @@ def test_unknown_children_suppress_s2105_cascades(body: str) -> None:
 @pytest.mark.parametrize(
     ("value", "type_name", "postgres_sql", "mysql_sql"),
     [
-        ("n / m", "Int", '"n" / "m"', "`n` DIV `m`"),
+        ("n / m", "Int", 'CAST("n" AS bigint) / "m"', "`n` DIV `m`"),
         ("n / f", "Float", '"n" / "f"', "`n` / `f`"),
         ("f / n", "Float", '"f" / "n"', "`f` / `n`"),
         ("f / g", "Float", '"f" / "g"', "`f` / `g`"),
-        ("age / 2", "Int", '"age" / 2', "`age` DIV 2"),
+        ("age / 2", "Int", 'CAST("age" AS bigint) / 2', "`age` DIV 2"),
         ("ratio / 2", "Float", '"ratio" / 2', "`ratio` / 2"),
         ("n * 1.0 / m", "Float", '("n" * 1.0) / "m"', "(`n` * 1.0) / `m`"),
         (
@@ -165,7 +165,7 @@ def test_unknown_children_suppress_s2105_cascades(body: str) -> None:
         "cast-float",
     ),
 )
-def test_division_follows_sql_and_never_inserts_a_cast(
+def test_integer_division_truncates_and_widens_narrow_postgres_operands(
     value: str,
     type_name: str,
     postgres_sql: str,
@@ -189,9 +189,8 @@ def test_division_follows_sql_and_never_inserts_a_cast(
             f"        value = {value}\n"
         )
 
-    # Int / Int truncates toward zero as SQL does: PostgreSQL keeps its bare
-    # `/` (unchanged bytes) and MySQL, whose `/` gives DECIMAL, emits DIV; it
-    # warns that it truncates (PIE-S2106).
+    # Int / Int truncates toward zero with a bigint operand on PostgreSQL
+    # and DIV on MySQL. Only integer division warns (PIE-S2106).
     assert [(d.code, d.severity) for d in check(source("postgres"))] == (
         [("PIE-S2106", "warning")] if type_name == "Int" else []
     )

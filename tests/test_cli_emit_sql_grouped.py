@@ -145,7 +145,7 @@ EXPRESSION_ARGUMENT_NO_GROUP_SELECT_BODY = (
 
 EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
     "SELECT\n"
-    '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
     '    AVG(("score" * "weight")) AS "weighted",\n'
     '    COUNT(DISTINCT lower("status")) AS "normalized",\n'
     '    COUNT(DISTINCT lower(trim("status"))) AS "normalized_trimmed"\n'
@@ -164,7 +164,7 @@ EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
 EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL = (
     "SELECT\n"
     '    "region" AS "region",\n'
-    '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
     '    COUNT(DISTINCT lower(trim("status"))) AS "normalized"\n'
     'FROM "orders"\n'
     "GROUP BY\n"
@@ -182,7 +182,7 @@ EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL = (
 )
 
 POSTGRES_TOTAL_HAVING_SQL = EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL + (
-    '\nHAVING\n    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) > 1000'
+    '\nHAVING\n    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) > 1000'
 )
 
 MYSQL_TOTAL_HAVING_SQL = EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL + (
@@ -216,8 +216,8 @@ COUNT_EXPRESSION_NO_GROUP_SELECT_BODY = (
 
 COUNT_EXPRESSION_POSTGRES_NO_GROUP_SQL = (
     "SELECT\n"
-    '    COUNT(("amount" + "tax")) AS "amount_tax",\n'
-    '    COUNT(("amount" + 1)) AS "amount_one",\n'
+    '    COUNT((CAST("amount" AS bigint) + "tax")) AS "amount_tax",\n'
+    '    COUNT((CAST("amount" AS bigint) + 1)) AS "amount_one",\n'
     '    COUNT(lower("status")) AS "lowered",\n'
     '    COUNT(("active" AND TRUE)) AS "active_count"\n'
     'FROM "orders"'
@@ -235,7 +235,7 @@ COUNT_EXPRESSION_MYSQL_NO_GROUP_SQL = (
 COUNT_EXPRESSION_POSTGRES_GROUPED_SQL = (
     "SELECT\n"
     '    "region" AS "region",\n'
-    '    COUNT(("amount" + "tax")) AS "amount_tax",\n'
+    '    COUNT((CAST("amount" AS bigint) + "tax")) AS "amount_tax",\n'
     '    COUNT(lower("status")) AS "lowered",\n'
     '    COUNT(("active" OR "optional_active")) AS "active_count"\n'
     'FROM "orders"\n'
@@ -315,14 +315,14 @@ SOURCE_SHAPE = (
 GROUPED_ORDER_POSTGRES_SQL = (
     "SELECT\n"
     '    "region" AS "region",\n'
-    '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\n'
     'FROM "orders"\n'
     "GROUP BY\n"
     '    "region"\n'
     "HAVING\n"
-    '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
     "ORDER BY\n"
-    '    CAST(SUM(CAST(("amount" + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) DESC,\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) DESC,\n'
     '    "region" ASC\n'
     "LIMIT 10"
 )
@@ -345,16 +345,16 @@ GROUPED_ORDER_MYSQL_SQL = (
 NUMERIC_LITERAL_POSTGRES_SQL = (
     "SELECT\n"
     '    "region" AS "region",\n'
-    '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
     '    AVG(("score" * 2)) AS "average"\n'
     'FROM "orders"\n'
     "GROUP BY\n"
     '    "region"\n'
     "HAVING\n"
-    '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
     "ORDER BY\n"
     '    AVG(("score" * 2)) DESC,\n'
-    '    CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) ASC\n'
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) ASC\n'
     "LIMIT 10"
 )
 
@@ -1869,7 +1869,7 @@ def test_check_accepts_numeric_literal_aggregate_arguments(
             "postgres",
             "postgres.table",
             NUMERIC_LITERAL_POSTGRES_SQL,
-            'CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8)',
+            'CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8)',
             'AVG(("score" * 2))',
         ),
         (

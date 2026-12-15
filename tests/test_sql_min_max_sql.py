@@ -395,10 +395,11 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
     def q(name: str) -> str:
         return f"{quote}{name}{quote}"
 
+    amount = 'CAST("amount" AS bigint)' if dialect == "postgres" else q("amount")
     assert artifact["sql"] == (
         "SELECT\n"
         + (f"    {q('status')} AS {q('status')},\n" if grouped else "")
-        + f"    MAX(({q('amount')} * 2)) AS {q('high')},\n"
+        + f"    MAX(({amount} * 2)) AS {q('high')},\n"
         f"    MIN({q('score')}) AS {q('low')},\n"
         f"    MAX({q('price')}) AS {q('top')},\n"
         f"    MIN({q('placed')}) AS {q('first')},\n"

@@ -137,10 +137,10 @@ def test_no_group_select_and_order_by_still_inline_row_level_let() -> None:
     # The row-level let names never reach SQL: each use is inlined.
     assert sql == (
         "SELECT\n"
-        '    "amount" + "tax" AS "gross_value"\n'
+        '    CAST("amount" AS bigint) + "tax" AS "gross_value"\n'
         'FROM "orders"\n'
         "ORDER BY\n"
-        '    "amount" + "tax" ASC'
+        '    CAST("amount" AS bigint) + "tax" ASC'
     )
 
 
@@ -218,7 +218,7 @@ def test_supported_grouped_row_level_where_still_emits_inline_sql() -> None:
     )
 
     assert '"gross"' not in sql
-    assert '("amount" + "tax") > 0' in sql
+    assert '(CAST("amount" AS bigint) + "tax") > 0' in sql
     assert "WITH " not in sql.upper()
     assert "FROM (SELECT" not in sql.upper()
 

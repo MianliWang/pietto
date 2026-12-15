@@ -26,7 +26,10 @@ and `min(amount)` returns `0.00`.
   MySQL `BIGINT UNSIGNED` and DuckDB `HUGEINT` exceed this domain.
   Declaring a smaller range does not turn an unsigned column into a
   signed one. For a signed 32-bit column, keep `Int` and declare
-  `pg_int4` or `my_int` as appropriate.
+  `pg_int4` or `my_int` as appropriate. A PostgreSQL single file has
+  no such contract. It widens operands that could overflow early,
+  so `id + 1` on a 32-bit column can produce 2147483648. Reading `id`
+  directly keeps its storage width. A true 64-bit overflow still fails.
 - `Decimal(p, s)` has `p` total digits and `s` fractional digits.
   The type syntax admits `1 ≤ p ≤ 65` and `0 ≤ s ≤ p`. PostgreSQL and
   MySQL project contracts here require `s ≤ 30`. The DuckDB Arrow
@@ -48,22 +51,38 @@ and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 | Operation | PostgreSQL | MySQL | DuckDB over Arrow |
 | --- | --- | --- | --- |
 | `count(amount)`, `min(amount)`, `max(amount)` | Supported | Supported | Supported |
-| `sum(amount)` | Checked `numeric(31,2)` for this field | Blocked | Blocked |
+| `sum(amount)` | Checked `numeric(31,2)` | `DECIMAL(34,2)` with the key and query restrictions below | `decimal128(38,2)` with one source read and no joins |
 | `avg(amount)` | Blocked | Blocked | Blocked |
 | `sum` of a signed 64-bit field | Checked signed 64-bit result | Checked signed 64-bit result for [admitted forms](language.md#mysql-project-sumint-forms) | Checked signed 64-bit result |
 | `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Blocked |
 
-Three examples show why result types matter.
+### Summing money
 
-1. **Precision.** PostgreSQL project `sum` of an eligible direct decimal
-   field uses `p + 19` digits at scale `s`. Precision 46 fits the 65-digit
-   ceiling. Precision 47 exceeds it. An admitted sum can still overflow.
-2. **Range.** Adding 1 to 9223372036854775807 in a sum exceeds the
+For a whole-source sum, the example amounts give `10.00` on every
+admitted route. An empty input or all NULLs gives NULL. Preserve the
+target's result type when saving or transferring this value.
+
+- PostgreSQL checks the final sum against `Decimal(p + 19, s)`. Precision
+  46 fits the 65-digit ceiling. Precision 47 exceeds it.
+- MySQL requires a declared unique key on one non-null `Int`. For example,
+  add `invoice_key = unique(id)` to the shape above. The declaration must
+  hold for the source, including a view. Select only the sum directly
+  over that source, with no filter, parameters or other clauses. The
+  result uses `Decimal(p + 22, s)` for input precision up to 43.
+  [See the complete example](language.md#aggregates-and-grouping).
+- DuckDB uses `Decimal(38, s)`. Even if the final value fits, an
+  intermediate sum can overflow and fail the query. Equal-precision,
+  equal-scale Decimal fields can also serve as INNER or LEFT JOIN keys.
+  A Decimal sum over the joined rows remains unsupported.
+
+### Integer range and averages
+
+1. **Range.** Adding 1 to 9223372036854775807 in a sum exceeds the
    project `Int` result. A MySQL single file can return the exact larger
    `DECIMAL` from native `SUM`. A checked project sum raises an error.
    Without grouping, an ordinary sum over an empty input or only NULLs
    returns NULL.
-3. **Rounding.** The two ends of the `Int` range average to −0.5 exactly.
+2. **Rounding.** The two ends of the `Int` range average to −0.5 exactly.
    PostgreSQL and MySQL `avg(Int)` convert each input to binary64 first.
    The positive endpoint rounds up, so averaging this pair gives 0.0.
    Rounding the final result cannot recover the lost half.

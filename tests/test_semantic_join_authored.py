@@ -1031,8 +1031,8 @@ def test_single_file_join_reads_inside_def_arguments_resolve() -> None:
     )
     assert _located(source) == []
     sql = _sql(source)
-    assert '    "orders"."amount" + 1 AS "bumped"\n' in sql
-    assert 'WHERE ("r"."id" + 1) > 1' in sql
+    assert '    CAST("orders"."amount" AS bigint) + 1 AS "bumped"\n' in sql
+    assert 'WHERE (CAST("r"."id" AS bigint) + 1) > 1' in sql
 
 
 def test_single_file_join_equalities_follow_the_written_roles() -> None:
@@ -1217,7 +1217,9 @@ def test_join_dependency_fixpoint_types_forward_derived_targets(
         + "query q:\n    from orders\n    let target = second\n    cross join target\n    select:\n        n = target.plus + 1\nquery reader:\n    from q\n    select:\n        n\ntable second:\n    from first\n    select:\n        plus = base + 1\ntable first:\n    from customers\n    select:\n        base = id + 1\n"
     )
     assert check(source, "main.pietto", "--check-mode", mode).diagnostics == ()
-    assert '"target"."plus" + 1 AS "n"' in _sql(source, "--check-mode", mode)
+    assert 'CAST("target"."plus" AS bigint) + 1 AS "n"' in _sql(
+        source, "--check-mode", mode
+    )
 
 
 def test_join_fixpoint_keeps_self_join_occurrences_distinct() -> None:

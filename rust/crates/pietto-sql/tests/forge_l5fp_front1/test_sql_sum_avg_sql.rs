@@ -140,7 +140,7 @@ fn test_numeric_aggregate_casts_match_their_logical_types() {
             render_expression_sql,
             [
                 "AVG(CAST(\"amount\" AS double precision))",
-                "AVG(CAST((\"amount\" + 1) AS double precision))",
+                "AVG(CAST((CAST(\"amount\" AS bigint) + 1) AS double precision))",
                 "AVG(\"score\")",
                 "AVG(\"price\")",
                 "CAST(SUM(CAST(\"amount\" AS pg_catalog.int8)) AS pg_catalog.int8)",

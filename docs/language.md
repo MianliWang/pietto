@@ -1324,8 +1324,10 @@ write the input field with its input name, `order_lines.quantity`, or give the
 output another name. An output of that same field, such as `quantity`,
 `quantity = order_lines.quantity` or a `let` name bound to that field, reads
 the same value and is not ambiguous. Emission restates the SELECT output that
-a key names, as it inlines a `let` value, so `order by total` emits `ORDER BY
-"price_cents" * "quantity"`; a selected window result is ordered by its output
+a key names, as it inlines a `let` value. For two `Int` fields in a single
+PostgreSQL file, `order by total` emits
+`ORDER BY CAST("price_cents" AS bigint) * "quantity"`.
+A selected window result is ordered by its output
 name, or by its position in the SELECT list beside an unaliased item or, on
 MySQL, beside another output whose name differs from it only in case. Over an
 input row of unknown type, such as a source without a shape, no key is
@@ -1366,8 +1368,9 @@ as in `FROM "sales"."orders" ... ORDER BY
 looks every ORDER BY name up among the SELECT output names first, so on MySQL
 such an input field inside a key's expression is qualified the same way:
 `order by later` with `let later = amount + 1` and `select amount = id` emits
-``ORDER BY `orders`.`amount` + 1``, while PostgreSQL, which reads an input
-field inside an expression, emits `ORDER BY "amount" + 1`. On MySQL, a key
+``ORDER BY `orders`.`amount` + 1``. PostgreSQL reads the input field inside
+an expression. For `amount: Int` in a single file, it emits
+`ORDER BY CAST("amount" AS bigint) + 1`. On MySQL, a key
 that is an enum field over a MySQL `ENUM` column sorts by the column's
 declaration order, as a PostgreSQL enum sorts, but a key computed from enum
 values, such as `nullif(status, old_status)`, `coalesce(old_status, status)`
@@ -3738,20 +3741,34 @@ checks alike. A `def` body, typed with its declared parameter types, must
 still have its declared result type (PIE-S2402). A relation whose SELECT
 output is such an always-null number completes in a project as in a single
 file, so the relations that read it report their own errors.
-PostgreSQL types `length()` and an integer literal that fits 32 bits as
-`integer`, whose `+`, `-` and `*` fail beyond 32 bits, so single-file
-PostgreSQL SQL writes `len(s)` as `CAST(length(s) AS bigint)` and casts the
-left operand of an `Int` `+`, `-`, `*` or `%` whose two operands may both be
-`integer` (such a literal, or a sign, quotient, `abs`, `coalesce`, `nullif`
-or conditional of them): `1024 * 1024 * 1024 * 4` is `((CAST(1024 AS
-bigint) * 1024) * 1024) * 4`, a signed 64-bit `Int` as everywhere else.
-PostgreSQL reads `-2147483648` as the smallest `integer`, so single-file
-PostgreSQL SQL writes that literal as `CAST(-2147483648 AS bigint)`.
-PostgreSQL still computes in `integer` over an output that is such a value
-where another relation reads it (`x = 2147483647` read as `x + 1` or
-`max(x)`) and over `ntile`; the argument of `min` or `max` that may be
-`integer`, the value of a `let` name, is cast (`MAX(CAST(5 AS bigint))`
-after `let w = 5`).
+
+A single file has no storage contract. A PostgreSQL column declared as
+`Int` can be `smallint`, `integer` or `bigint`. When both operands of an
+`Int` operation can be narrower than `bigint`, single-file PostgreSQL SQL
+casts the left operand to `bigint` before `+`, `-`, `*` or `%`. It does
+the same for `/` over a potentially narrow column and casts such an
+operand before unary `-` or `abs`. For example, `qty + 1` becomes
+`CAST("qty" AS bigint) + 1`, so an `integer` value of 2147483647 gives
+2147483648. Inside `sum(qty * 2)` the multiplication itself uses `bigint`.
+Division still truncates toward zero. Division or remainder by zero and
+a result outside signed 64 bits can still raise a PostgreSQL error.
+
+The same rules apply to arithmetic on a column read from another
+relation, including a projected literal or an `ntile` result. A direct
+read, `min(qty)`, `max(qty)`, `lag(qty)` and the ordered aggregates
+`first(qty, order by id)` and `last(qty, order by id)` keep the column's
+width. In `max(qty) + 1` and `first(qty, order by id) + 1`, the cast
+widens the aggregate result before the addition. A field of unknown
+type gets no inferred storage width.
+
+PostgreSQL types `length()` and small integer literals as `integer`.
+Single-file SQL uses `CAST(length(s) AS bigint)` for `len(s)` and
+`CAST(-2147483648 AS bigint)` for the smallest `integer` literal.
+`1024 * 1024 * 1024 * 4` becomes `((CAST(1024 AS bigint) * 1024) * 1024) * 4`.
+A quotient such as `7 / 2` needs no cast. A `min` or `max` argument
+that can be a small integer literal through a `let` is cast as before
+(`MAX(CAST(5 AS bigint))` after `let w = 5`).
+
 SQL types an always-null number as Pietto does. Single-file SQL writes a
 `None` operand of `+`, `-`, `*`, `/` or `%` as a NULL of the type it takes,
 `CAST(NULL AS bigint)`, `numeric` or `double precision` on PostgreSQL and
@@ -4804,7 +4821,8 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
 - Expansion: each call becomes one parenthesized expression. An argument that
   the body uses n times is written n times in the SQL, as it would be by hand:
   with `def twice(x: Int | None) -> Int | None: return x + x`, the item
-  `d = twice(id + 1)` emits `("id" + 1) + ("id" + 1) AS "d"`. No inlined
+  `d = twice(id + 1)` for `id: Int` in a single PostgreSQL file emits
+  `(CAST("id" AS bigint) + 1) + (CAST("id" AS bigint) + 1) AS "d"`. No inlined
   function is volatile: a `def` body cannot read `now()` (PIE-S2387), a
   `random` or UUID generator is an unknown function (PIE-S2103), and an
   aggregate argument gives one value per group, so the results do not
@@ -5789,8 +5807,9 @@ fields of that value; `min` and `max` need no fan-out proof, over a field or a
 value that reads no joined field, such as `level = 3` or a header parameter. A single
 file accepts a `let` name of an `Int`, `Float`, `Decimal`, `Date` or
 `Timestamp` value as the whole argument of `min` or `max` too, as a project
-does, and inlines the value (PL.48 (3)): `max(w)` after `let w = qty * 2` is
-PostgreSQL's `MAX(("qty" * 2))`, as is `max(qty * 2)` over one known input.
+does, and inlines the value (PL.48 (3)). For `qty: Int` in a single
+PostgreSQL file, `max(w)` after `let w = qty * 2` emits
+`MAX((CAST("qty" AS bigint) * 2))`, as does `max(qty * 2)` over one known input.
 `max(w)` with `w = 3` is accepted (PostgreSQL's
 `MAX(CAST(3 AS bigint))`), although `max(3)` is PIE-S2315, and `min(w)` after
 `let w = day if open else None` for a `Date` field `day` is

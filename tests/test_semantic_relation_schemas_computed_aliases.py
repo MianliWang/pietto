@@ -179,7 +179,7 @@ def test_representative_postgres_and_mysql_sql_bytes_remain_exact() -> None:
     assert postgres["selected"] == (
         "SELECT\n"
         '    "rows"."text" AS "text",\n'
-        '    "count" + 1 AS "value"\n'
+        '    CAST("count" AS bigint) + 1 AS "value"\n'
         'FROM "rows" AS "rows"\n'
         'WHERE "rows"."active" = TRUE'
     )
@@ -218,7 +218,7 @@ def test_relationship_metadata_remains_outside_schema_ir_and_sql_behavior() -> N
     assert emitted_sql(source)["selected"] == (
         "SELECT\n"
         '    "rows"."id" AS "id",\n'
-        '    "count" + 1 AS "value"\n'
+        '    CAST("count" AS bigint) + 1 AS "value"\n'
         'FROM "rows" AS "rows"'
     )
 

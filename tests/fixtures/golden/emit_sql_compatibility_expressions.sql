@@ -11,15 +11,15 @@ SELECT
     "score" BETWEEN 1 AND 100 AS "ranged",
     "email" IS NOT NULL AS "not_null",
     +"score" AS "positive",
-    -"score" AS "negative",
-    "score" + 2 AS "added",
-    "score" - 2 AS "subtracted",
-    "score" * 2 AS "multiplied",
-    "score" / 2 AS "divided",
-    "score" % 2 AS "modulo",
+    -CAST("score" AS bigint) AS "negative",
+    CAST("score" AS bigint) + 2 AS "added",
+    CAST("score" AS bigint) - 2 AS "subtracted",
+    CAST("score" AS bigint) * 2 AS "multiplied",
+    CAST("score" AS bigint) / 2 AS "divided",
+    CAST("score" AS bigint) % 2 AS "modulo",
     "active" AND TRUE AS "conjunction",
     "active" OR FALSE AS "disjunction",
     "score" + (CAST(2 AS bigint) * 3) AS "precedence",
-    ("score" + 2) * 3 AS "grouped"
+    (CAST("score" AS bigint) + 2) * 3 AS "grouped"
 FROM "analytics"."metrics"
 WHERE (("age" >= 18) AND ("deleted_at" IS NULL)) OR ("email" ~ '.+@.+');

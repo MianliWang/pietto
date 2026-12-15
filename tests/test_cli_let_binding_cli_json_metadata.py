@@ -92,8 +92,8 @@ def test_supported_let_check_text_and_json_preserve_cli_contract(
             "postgres",
             SOURCE_PREFIX,
             '"gross"',
-            '("amount" + "tax") > 0',
-            '"amount" + "tax" AS "gross_value"',
+            '(CAST("amount" AS bigint) + "tax") > 0',
+            'CAST("amount" AS bigint) + "tax" AS "gross_value"',
         ),
         (
             "mysql",
@@ -202,8 +202,8 @@ def test_supported_let_emit_sql_output_writes_only_inline_sql(
     assert captured.out == ""
     assert captured.err == ""
     assert '"gross"' not in sql
-    assert '("amount" + "tax") > 0' in sql
-    assert '"amount" + "tax" AS "gross_value"' in sql
+    assert '(CAST("amount" AS bigint) + "tax") > 0' in sql
+    assert 'CAST("amount" AS bigint) + "tax" AS "gross_value"' in sql
     assert "WITH " not in sql.upper()
     assert "FROM (SELECT" not in sql.upper()
 

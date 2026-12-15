@@ -152,12 +152,12 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
             (
                 '+"amount" AS "plus_amount"',
                 '-"weight" AS "minus_weight"',
-                '"amount" + "tax" AS "int_total"',
+                'CAST("amount" AS bigint) + "tax" AS "int_total"',
                 '"amount" + "score" AS "mixed_total"',
                 '"price" + "discount" AS "decimal_total"',
                 '"price" - "discount" AS "decimal_delta"',
-                '"amount" % "tax" AS "modulo"',
-                'CAST(SUM(CAST(("amount" + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "literal_total"',
+                'CAST("amount" AS bigint) % "tax" AS "modulo"',
+                'CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "literal_total"',
                 'AVG(("score" * 2)) AS "literal_average"',
                 'SUM(("price" + "discount")) AS "decimal_total"',
                 'AVG(("price" - "discount")) AS "decimal_average"',
@@ -229,9 +229,9 @@ def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
             "        literal_total = sum(amount + 1)",
         )
     ).values()
-    assert '("amount" + "tax")' in sql
+    assert '(CAST("amount" AS bigint) + "tax")' in sql
     assert 'AVG(("price" - "discount")) AS "decimal_average"' in sql
-    assert '("amount" + 1)' in sql
+    assert '(CAST("amount" AS bigint) + 1)' in sql
 
 
 @pytest.mark.parametrize(

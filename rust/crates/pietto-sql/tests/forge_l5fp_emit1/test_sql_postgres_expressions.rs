@@ -197,8 +197,8 @@ fn test_int_arithmetic_of_32_bit_literals_is_computed_in_bigint() {
         ),
         (binary(lit(9), "%", lit(4)), "CAST(9 AS bigint) % 4"),
         (
-            binary(binary(lit(7), "/", lit(2)), "+", lit(1)),
-            "CAST(7 / 2 AS bigint) + 1",
+            binary(binary(lit(2147483647), "/", lit(1)), "+", lit(1)),
+            "CAST(2147483647 / 1 AS bigint) + 1",
         ),
         (
             binary(conditional, "*", lit(1000000000)),
@@ -226,7 +226,7 @@ fn test_int_arithmetic_of_32_bit_literals_is_computed_in_bigint() {
                 "*",
                 lit(2),
             ),
-            "NULLIF(\"n\", 5) * 2",
+            "CAST(NULLIF(\"n\", 5) AS bigint) * 2",
         ),
         (
             binary(
@@ -237,8 +237,8 @@ fn test_int_arithmetic_of_32_bit_literals_is_computed_in_bigint() {
             "CAST(NULLIF(5, \"n\") AS bigint) * 2",
         ),
         (binary(lit(7), "/", lit(2)), "7 / 2"),
-        (binary(n.clone(), "*", lit(2)), "\"n\" * 2"),
-        (binary(lit(2), "*", n), "2 * \"n\""),
+        (binary(n.clone(), "*", lit(2)), "CAST(\"n\" AS bigint) * 2"),
+        (binary(lit(2), "*", n), "CAST(2 AS bigint) * \"n\""),
         (binary(lit(1 << 31), "*", lit(2)), "2147483648 * 2"),
         (
             binary(negative(1 << 31), "*", lit(2)),
@@ -347,9 +347,8 @@ fn test_scalar_renderer_refuses_unapproved_typed_shapes() {
     }
 }
 
-/// tests/test_sql_postgres_expressions.py::test_division_renders_sql_division_without_a_cast
 #[test]
-fn test_division_renders_sql_division_without_a_cast() {
+fn division_widens_only_known_int_arithmetic() {
     let it = int_type();
     let left = Arc::new(FieldRefIR {
         span: sp(),
@@ -368,7 +367,7 @@ fn test_division_renders_sql_division_without_a_cast() {
     let render = |binary: BinaryIR| {
         render_expression_sql(&ExpressionIR::BinaryIR(Arc::new(binary))).unwrap()
     };
-    assert_eq!(render(integer.clone()), "\"n\" / 2");
+    assert_eq!(render(integer.clone()), "CAST(\"n\" AS bigint) / 2");
     let others = [
         BinaryIR {
             value_type: float_type(),

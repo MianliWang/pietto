@@ -79,7 +79,7 @@ POSTGRES_COUNT_FAMILY_FRAGMENTS = (
     'COUNT("payload") AS "payloads"',
     'COUNT("raw") AS "raws"',
     'COUNT("id") AS "ids"',
-    'COUNT(("amount" + "tax")) AS "amount_tax"',
+    'COUNT((CAST("amount" AS bigint) + "tax")) AS "amount_tax"',
     'COUNT(lower("status")) AS "lowered"',
     'COUNT(("active" AND TRUE)) AS "active_expr"',
     'COUNT(("active" OR "optional_active")) AS "optional_active_expr"',

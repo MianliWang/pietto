@@ -2624,3 +2624,23 @@ specific to an Arrow input key and a column name. Reusing field ordinals
 alone missed duplicate keys when two sources had different mappings.
 Keep all declarations, domain checks and refusal order. Retain the change
 only after comparing identical inputs and declarations across builds.
+
+## December 14, 2026 — Numeric operations and dependency checks
+
+The owner chose to widen potentially narrow PostgreSQL single-file
+`Int` operands before arithmetic. Leave direct reads and comparisons
+alone and preserve signed 64-bit overflow. The owner reviewed the
+complete expression fixture and accepted the seven casts on `score`.
+
+For project Decimal sums the owner chose the native result widths
+on MySQL and DuckDB. PostgreSQL keeps its checked cast. A common
+precision would obscure real differences in overflow and readback.
+The [numeric guide](numeric-types.md#summing-money) records the source
+and precision requirements. DuckDB may compare direct Decimal keys
+with equal precision and scale under the existing explicit JOIN rules.
+
+The owner approved reusing parsed PyArrow installation records within
+one check only when the record text is identical and measurements show
+a gain. Each module still requires fresh discovery, metadata and file
+checks in import order. Reusing a previous ownership decision could
+miss an installation change between imports.

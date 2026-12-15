@@ -162,7 +162,7 @@ def test_between_ir_renders_inclusive_predicate(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("operator", "expected"), [("+", '+"count"'), ("-", '-"count"')]
+    ("operator", "expected"), [("+", '+"count"'), ("-", '-CAST("count" AS bigint)')]
 )
 def test_unary_ir_renders_supported_operators(
     tmp_path: Path, operator: str, expected: str
@@ -173,11 +173,11 @@ def test_unary_ir_renders_supported_operators(
 @pytest.mark.parametrize(
     ("expression", "expected"),
     [
-        ("count + 2", '"count" + 2'),
-        ("count - 2", '"count" - 2'),
-        ("count * 2", '"count" * 2'),
+        ("count + 2", 'CAST("count" AS bigint) + 2'),
+        ("count - 2", 'CAST("count" AS bigint) - 2'),
+        ("count * 2", 'CAST("count" AS bigint) * 2'),
         ("Float(count) / 2.0", '(CAST("count" AS double precision)) / 2.0'),
-        ("count % 2", '"count" % 2'),
+        ("count % 2", 'CAST("count" AS bigint) % 2'),
         ("active and done", '"active" AND "done"'),
         ("active or done", '"active" OR "done"'),
     ],
@@ -186,6 +186,87 @@ def test_binary_ir_renders_supported_operators(
     tmp_path: Path, expression: str, expected: str
 ) -> None:
     assert _selected(tmp_path, f"a = {expression}") == [expected]
+
+
+def test_int_arithmetic_widens_before_each_narrow_operation() -> None:
+    sql = emitted_sql(
+        HEADER.replace("count: Int", "count: Int | None\n    pk = unique(id)")
+        + """    select:
+        count
+        shift = (count + 1) * 2
+        opposite = -coalesce(count, 0)
+        magnitude = abs(nullif(count, 0))
+        product = (count if active else age) * width
+        quotient = count / (-1)
+        zero = count % 0
+        other = 1 + count
+        empty = count + None
+        previous = lag(count) window(order by id)
+        high = 2147483647
+        precise = abs(amount)
+        approximate = -ratio
+query later:
+    from q
+    select:
+        first = high + 1
+        second = previous - 1
+query matched:
+    from rows
+    select seen = any(other.id + 1 == rows.id for other in rows)
+query extremes:
+    from rows
+    select:
+        lo = min(count)
+        hi = max(count)
+        bumped = max(count) + 1
+        opposite = -min(count)
+        earliest = first(count, order by id)
+        latest = last(count, order by id)
+        later = first(count, order by id) + 1
+        negative = -last(count, order by id)
+        magnitude = abs(nullif(first(count, order by id), None))
+"""
+    )
+    assert sql["q"] == (
+        "SELECT\n"
+        '    "count" AS "count",\n'
+        '    (CAST("count" AS bigint) + 1) * 2 AS "shift",\n'
+        '    -CAST(COALESCE("count", 0) AS bigint) AS "opposite",\n'
+        '    abs(CAST(NULLIF("count", 0) AS bigint)) AS "magnitude",\n'
+        '    CAST(CASE WHEN "active" THEN "count" ELSE "age" END AS bigint) * "width" AS "product",\n'
+        '    CAST("count" AS bigint) / (-1) AS "quotient",\n'
+        '    CAST("count" AS bigint) % 0 AS "zero",\n'
+        '    CAST(1 AS bigint) + "count" AS "other",\n'
+        '    "count" + CAST(NULL AS bigint) AS "empty",\n'
+        '    LAG("count") OVER (ORDER BY "id" ASC) AS "previous",\n'
+        '    2147483647 AS "high",\n'
+        '    abs("amount") AS "precise",\n'
+        '    -"ratio" AS "approximate"\n'
+        'FROM "rows"'
+    )
+    assert sql["later"].endswith(
+        "SELECT\n"
+        '    CAST("high" AS bigint) + 1 AS "first",\n'
+        '    CAST("previous" AS bigint) - 1 AS "second"\n'
+        'FROM "q"'
+    )
+    assert (
+        'WHERE (CAST("_pietto_value_1"."id" AS bigint) + 1) = "rows"."id"'
+        in sql["matched"]
+    )
+    assert sql["extremes"] == (
+        "SELECT\n"
+        '    MIN("count") AS "lo",\n'
+        '    MAX("count") AS "hi",\n'
+        '    CAST(MAX("count") AS bigint) + 1 AS "bumped",\n'
+        '    -CAST(MIN("count") AS bigint) AS "opposite",\n'
+        '    (ARRAY_AGG("count" ORDER BY "id" ASC))[1] AS "earliest",\n'
+        '    (ARRAY_AGG("count" ORDER BY "id" DESC))[1] AS "latest",\n'
+        '    CAST((ARRAY_AGG("count" ORDER BY "id" ASC))[1] AS bigint) + 1 AS "later",\n'
+        '    -CAST((ARRAY_AGG("count" ORDER BY "id" DESC))[1] AS bigint) AS "negative",\n'
+        '    abs(CAST(NULLIF((ARRAY_AGG("count" ORDER BY "id" ASC))[1], NULL) AS bigint)) AS "magnitude"\n'
+        'FROM "rows"'
+    )
 
 
 def test_postgres_distinct_precedes_order_and_limit() -> None:

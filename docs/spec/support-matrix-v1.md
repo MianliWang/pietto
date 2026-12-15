@@ -49,6 +49,12 @@ export, `to_scipy_coo`, `verify_keys` and `--rewrite-rules v1` (including
 its refusals) have **no release yet**. They wait for the first release
 that includes them. For these additions use the named
 [receipts](#receipts) below, even in a cell shared with an older feature.
+Single-file PostgreSQL integer widening, MySQL and DuckDB project
+Decimal sums and DuckDB same-type Decimal join keys also have **no
+release yet**. For their exact scope see the [numeric guide](../numeric-types.md).
+Use the numeric checks below for these additions. DuckDB v10 covers
+the earlier forms. The [v11 qualification](../development.md#duckdb-native-qualification)
+checks the new Decimal behavior on the candidate wheel.
 Other cells that name no release are `from 0.2.3`.
 
 ## Interpreters and platforms
@@ -241,10 +247,10 @@ contract page governs.
 | `Decimal` division | all projects | a SELECT item that reads the quotient: check `PIE-S2333` at the relation; a quotient elsewhere, as in a `where`, passes check and is BLOCKED `PIE-B1003`: `expression_evidence_unavailable` on PostgreSQL and MySQL, `duckdb_relation_shape_not_admitted` on DuckDB, `sqlite_relation_shape_not_admitted` on SQLite | [Emission rules](../project-package.md#emission-rules) |
 | `avg` of a `Decimal` | PostgreSQL and MySQL projects | grouped or whole-relation: BLOCKED `PIE-B1004` `decimal_aggregate_range_proof_missing`; in a window: PostgreSQL `PIE-B1004` `decimal_aggregate_range_proof_missing`, MySQL `PIE-B1003` `window_aggregate_approved_non_support_on_mysql` | [Aggregates and grouping](../language.md#aggregates-and-grouping), [Emission rules](../project-package.md#emission-rules) |
 | `round` of a `Float` with digits | all | check `PIE-S2104` | [Expressions](../language.md#expressions) |
-| `right`, `full` and `cross` JOINs, another `on` form, `Decimal` keys, `distinct` and a table that reads another | DuckDB | BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
+| `right`, `full` and `cross` JOINs, another `on` form, `Decimal` keys of different precision or scale, `distinct` and a table that reads another | DuckDB | BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | `/` and `%` (a `Decimal` division is refused as above), `Decimal` arithmetic and nested arithmetic in a SELECT item | DuckDB | BLOCKED `PIE-B1003` `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | Arithmetic outside a SELECT item | DuckDB | BLOCKED `PIE-B1003`: `duckdb_filter_not_admitted` in a `where`; `duckdb_aggregate_not_admitted` in an aggregate's argument; `duckdb_order_not_admitted` as an `order by` key, or `duckdb_relation_shape_not_admitted` (rule 5) when the key names an arithmetic output; `duckdb_relation_shape_not_admitted` in a `let`, a derived table or a JOIN `on`; in a `having`, check `PIE-S2327` as below | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
-| `sum` and `avg` of a `Float` or `Decimal`, and `avg` of an `Int` | DuckDB | BLOCKED `PIE-B1003` `duckdb_aggregate_not_admitted`; in a window, as every window, `duckdb_relation_shape_not_admitted` and `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
+| `sum` of a `Float`, `sum` of a `Decimal` over JOIN rows, and `avg` of an `Int`, `Float` or `Decimal` | DuckDB | BLOCKED `PIE-B1003` `duckdb_aggregate_not_admitted`. In a window, as for every window, `duckdb_relation_shape_not_admitted` and `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | A `having` over a `Date`, `Timestamp` or `Decimal` output | DuckDB | BLOCKED `PIE-B1003` `duckdb_filter_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | `UUID` and nested fields, `--literal-policy bind-safe`, and the other forms that the route's compile refusals list | DuckDB | BLOCKED with the detail that [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) gives | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | Bundles; saved results, relay, jobs and R2 | DuckDB | `PIE-R1004` `DUCKDB_BUNDLE_ENTRY`; `PIE-R1003` | [DuckDB Arrow route](../execution.md#duckdb-arrow-route) |
@@ -325,6 +331,7 @@ still the pure build's runs on `5233358b`).
 
 | Receipt | Build, interpreter and platform | Corpus | SQL or plan digest | Cells |
 | --- | --- | --- | --- | --- |
+| Numeric checks | CPython 3.13.13 on Linux x86-64, PostgreSQL 18.6, MySQL 8.4.12, DuckDB 2.0.1 with PyArrow 26.0.1 | [PostgreSQL expressions](../../tests/test_sql_postgres_expressions.py), [MySQL public rows](../../tests/_pietto_execution_rows_public.py) and [DuckDB Arrow execution](../../tests/test_execution_api_duckdb_arrow.py) | not bound | PostgreSQL `Int` operands, MySQL whole-source Decimal sums, DuckDB single-read Decimal sums and equal-type Decimal join keys |
 | CI | [natural exact-head CI `46996419168`](https://github.com/MianliWang/pietto/actions/runs/46996419168) on `5233358b`, green: `Compiler / Package 3.12`, the six `Runtime 3.12` partitions and `Python 3.12` on CPython 3.12.14, the same jobs on 3.13.15 and on 3.14.10, all on `ubuntu-latest`; `Windows 3.12`, `Windows 3.13` and `Windows 3.14` on `windows-latest` with 3.12.10, 3.13.15 and 3.14.10 | the test areas of each job in `.github/workflows/ci.yml` at that head; on Windows the parser, semantic, IR, plan, SQL, project, CLI and results tests, the `sqlite_file` route's tests, which there assert its refusal, and the package smoke without an extra | not bound | compiler and CLI, `check`, `emit-sql`, `lsp` and interop on Linux; compile-only on Windows |
 | Qualified 3.13 | the same run's `Qualified 3.13` job: uv's CPython 3.13.13 on `ubuntu-latest`, with the `arrow` extra | the files that apply the storage class or the SQLite class, and one R2 shape, `param_r2`, on `postgres_rows` and `postgres_adbc` against PostgreSQL 18.6, judged MATCHED | not bound | evidence beside Gate 2 for saved results, jobs, R2, `sqlite_file` and the PostgreSQL routes |
 | Targets | the same run's `Target postgres` and `Target mysql` jobs on CPython 3.13.15, against the images that `tests/phase66_target_pins.json` pins, and its `Target conformance aggregate` job, which verifies both receipts | the target manifest: 60 cases and 181 public documents per target ([explicit target conformance](../development.md#explicit-target-conformance)) | not bound | project `emit-sql` on PostgreSQL and MySQL |

@@ -69,7 +69,10 @@ def test_numeric_arithmetic_inside_where_comparison_is_locked() -> None:
 
     # The operand types inside `where` are the projection types locked above.
     assert diagnostics(source) == ()
-    assert 'WHERE ("amount" + "tax") > 100' in emitted_sql(source)["filtered"]
+    assert (
+        'WHERE (CAST("amount" AS bigint) + "tax") > 100'
+        in emitted_sql(source)["filtered"]
+    )
 
 
 @pytest.mark.parametrize(

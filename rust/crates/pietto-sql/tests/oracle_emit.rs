@@ -113,6 +113,10 @@ fn compare(
         };
         let expected = match lookup(expected, "raise") {
             Some(raise) => format!("raise {}\n", s_ref(raise)),
+            None if label == "postgres" => crate::oracle_expressions::postgres_expected(
+                s_ref(get(&record, "id")),
+                oracle_text(expected),
+            ),
             None => oracle_text(expected),
         };
         let actual = match actual {
@@ -245,6 +249,17 @@ fn handbuilt_calls_match_the_oracle() {
         let (arg, out) = (get(&record, "arg"), get(&record, "out"));
         let expected = match (lookup(out, "raise"), lookup(out, "ok")) {
             (Some(raise), _) => format!("raise {}\n", s_ref(raise)),
+            (None, Some(sql)) if s_ref(get(&record, "fn")) == "render_expression_sql" => {
+                // The hand-built Int SUM and COUNT arguments widen before
+                // arithmetic, including the qualified SUM argument.
+                format!("{}\n", s_ref(sql))
+                    .replace(
+                        "\"orders\".\"amount\" +",
+                        "CAST(\"orders\".\"amount\" AS bigint) +",
+                    )
+                    .replace("(\"amount\" +", "(CAST(\"amount\" AS bigint) +")
+                    .replace("(\"amount\" %", "(CAST(\"amount\" AS bigint) %")
+            }
             (None, Some(sql)) => format!("{}\n", s_ref(sql)),
             (None, None) => oracle_text(out),
         };
