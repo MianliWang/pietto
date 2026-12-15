@@ -5542,6 +5542,38 @@ const _SCALAR_KINDS: &[&str] = &[
     "join_value",
 ];
 
+/// One MySQL operation represents one expression occurrence. Repeated source
+/// expressions have separate records. Reusing a let reads its output port.
+/// Count only inputs to evaluation, never port, block-use or requirement
+/// metadata that points back to the same operation.
+fn mysql_operation_sites_are_unique(records: &_CompiledRecords) -> _Compiled<bool> {
+    let mut seen = std::collections::HashSet::new();
+    for record in records.values() {
+        // The expression roots checked by compiled verification, plus each
+        // operation's immediate inputs. Do not traverse shared upstream units.
+        let fields: &[&str] = match record.address.kind.as_str() {
+            "row" => &["values", "predicate"],
+            "join" => &["predicate"],
+            "aggregate_value" => &["arguments"],
+            "aggregate_order" => &["value"],
+            "operation" => &["operands"],
+            _ => continue,
+        };
+        for field in fields {
+            let value = record.get(field)?;
+            for input in value.tuple().unwrap_or_else(|| std::slice::from_ref(value)) {
+                if let Some(address) = input.address()
+                    && address.kind == "operation"
+                    && !seen.insert(address)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// `records[value]` for a record value: a KeyError unless it is the address of a record.
 fn _compiled_at_value<'a>(
     records: &'a _CompiledRecords,
@@ -6010,7 +6042,10 @@ pub fn derive_compiled_semantics(
         _ => "",
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
-    if family == "mysql" && !port.mysql_compiled_typed_cells(records, query)? {
+    if family == "mysql"
+        && (!port.mysql_compiled_typed_cells(records, query)?
+            || !mysql_operation_sites_are_unique(records)?)
+    {
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
     }
     let ranked = _ranked_values(port, records, query, family)?;
@@ -7782,7 +7817,9 @@ pub fn verify_compiled_semantics(
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
     need(
-        family != "mysql" || port.mysql_compiled_typed_cells(records, query)?,
+        family != "mysql"
+            || port.mysql_compiled_typed_cells(records, query)?
+                && mysql_operation_sites_are_unique(records)?,
         "SEMANTIC_DOMAIN",
     )?;
     let ranked = _ranked_values(port, records, query, family)?;

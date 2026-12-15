@@ -74,6 +74,7 @@ WITNESSES = {
     },
     "duckdb project": {
         (29, "broad"),
+        (38, "broad"),  # comparison over an optional Float
         (11, "broad"),
         (2, "narrow"),  # INNER JOIN
         (15, "broad"),  # LEFT JOIN with a Date field
@@ -325,6 +326,30 @@ def _arrow_table(pa: Any, case: forms.Case, source: str) -> Any:
     )
 
 
+def _duckdb_columns(case: forms.Case) -> list[tuple[str, str, str]]:
+    """Arrow needs a concrete nullable flag for each selected field.
+
+    Computations keep declared optionality and outer JOIN nulls. Only
+    direct reads benefit from an INNER JOIN's proof of non-null keys.
+    """
+    operands = case
+    if case.join and case.join[0] == "inner":
+        operands = replace(case, join=None)
+    columns = []
+    for name, expression in case.items:
+        tag = expression[0]
+        source = operands if tag in ("call", "neg") else case
+        kind, state = forms.typed(source, expression)
+        if tag in ("cmp", "arith"):
+            # Nullability v1 leaves these unknown. Either operand being
+            # NULL makes a strict comparison or arithmetic result NULL.
+            states = {forms.typed(operands, arg)[1] for arg in expression[2:]}
+            assert forms.UNKNOWN not in states
+            state = forms.NULLABLE if forms.NULLABLE in states else forms.NON_NULL
+        columns.append((name, kind, state))
+    return columns
+
+
 def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -> None:
     pa = pytest.importorskip("pyarrow", reason="the route needs PyArrow")
     duckdb = pytest.importorskip("duckdb", reason="the oracle needs the pinned duckdb")
@@ -343,8 +368,10 @@ def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -
     query = _compiled(case, root, "duckdb")
     records = None
     if query is not None:
-        if _columns(query.emission) != list(forms.expected_columns(case)):
-            routes.problems.append(f"duckdb project: {_columns(query.emission)}")
+        expected = _duckdb_columns(case)
+        columns = _columns(query.emission)
+        if columns != expected:
+            routes.problems.append(f"duckdb project: {columns} != {expected}")
         # One input per relation the statement reads, matched by name: a JOIN
         # form reads `u` as `r` beside `t` (D79.19).
         sources = ("t", "u") if case.form == "join" else ("t",)
@@ -359,12 +386,17 @@ def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -
             premise=None,
         )
         # The values are normalized below, so their Arrow types are read first.
-        types = [str(field.type) for field in pa.schema(handle)]
-        wanted_types = [
-            _RESULT_TYPES[kind] for _, kind, _ in forms.expected_columns(case)
+        schema = [
+            (field.name, str(field.type), _NULLABLE[field.nullable])
+            for field in pa.schema(handle)
         ]
-        if types != wanted_types:
-            routes.problems.append(f"duckdb project: types {types}")
+        wanted_schema = [
+            (name, _RESULT_TYPES[kind], state) for name, kind, state in expected
+        ]
+        if schema != wanted_schema:
+            routes.problems.append(
+                f"duckdb project: schema {schema} != {wanted_schema}"
+            )
         with handle as result:
             records = [
                 tuple(row.values())

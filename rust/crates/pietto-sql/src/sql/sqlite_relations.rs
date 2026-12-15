@@ -649,7 +649,7 @@ pub fn _value_type(type_ref: &TypeRefIR, subject: &str) -> SqlResultOf<()> {
         || !_VALUE_TYPES.contains(&type_ref.canonical_name.as_str())
     {
         return Err(sqlite_error(format!(
-            "SQLite single-file SQL expects Int, Text, Bool or Float in this position. {subject} has type {}",
+            "SQLite single-file SQL cannot use {subject} of type {} here. Use Int, Text, Bool or Float for general expressions",
             type_ref.declared_name
         )));
     }

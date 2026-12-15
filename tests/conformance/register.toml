@@ -4634,6 +4634,41 @@ authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase9
 reason = "C24 int-sign-forward now emits and returns ten signed rows. The remaining C22, C23 and C24 refusal examples keep their original outcomes with suggestions that reflect the supported expressions and source fields. See docs/development.md, DuckDB native qualification v14."
 
 [[row]]
+id = "RG-R-25"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.cli::h-1ab494ff7e8d::harvest/bf09762f0a6ffe0d::E0",
+    "api.cli::h-6f3bdf21128c::harvest/bf09762f0a6ffe0d::E0",
+    "api.cli::h-9d86037e8786::harvest/bf09762f0a6ffe0d::E0",
+    "api.cli::h-aa21a8ee0454::harvest/bf09762f0a6ffe0d::E0",
+]
+match = { count = 4, ids_sha256 = "952c089f7b26bf39ca202803b15878981f6abab899a3919e7103e09261260db1" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "A malformed project contract still exits 2 at the same storage paths. The SQLite choices now include sqlite_blob and the DuckDB choices include arrow_binary and arrow_json_utf8."
+
+[[row]]
+id = "RG-R-26"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "file.emit-sql.sqlite::h-27d7078bf7f9::harvest/da3e0d4cbd5fd8e2::E0",
+    "file.emit-sql.sqlite::json-h-4b8a70d051d1::harvest/9794fe5cf450c89e::E0",
+    "file.emit-sql.sqlite::json-h-6b3050e624cb::harvest/5b792b792350208b::E0",
+    "file.emit-sql.sqlite::json-h-7fff6292108a::harvest/8d9eb04619946b7c::E0",
+    "file.emit-sql.sqlite::json-h-afeadd3d9812::harvest/f65aa03fda944e8a::E0",
+    "file.emit-sql.sqlite::json-h-bd6f03c2c85d::harvest/da3e0d4cbd5fd8e2::E0",
+    "file.emit-sql.sqlite::json-h-bf2c5dd4a03f::harvest/2528e772b19ec3db::E0",
+    "file.emit-sql.sqlite::json-h-d2659657c0a9::harvest/74caa7887661fe4d::E0",
+    "file.emit-sql.sqlite::json-h-db74fe94f69f::harvest/1284f5e9dfa69da0::E0",
+]
+match = { count = 9, ids_sha256 = "46f7344a638fe6badf7c3c9dab445ddb0bf058cee1c32f317057361ab6882111" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "Single-file SQLite still refuses Date and Decimal with PIE-B1000 at the same field and exits 1. The message describes support at that position since SQLite also accepts direct Bytes fields."
+
+[[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

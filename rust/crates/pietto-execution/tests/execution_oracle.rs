@@ -1959,10 +1959,32 @@ fn execution_matches_the_oracle() {
                         .map(string)
                         .collect::<Vec<_>>()
                 };
-                assert_eq!(
-                    _sqlite::CALLS.iter().cloned().collect::<Vec<_>>(),
-                    strings("sqlite_calls")
-                );
+                // Keep the authorizer check independent of the emitter's tables. The
+                // oracle predates these scalar and window calls. Both contains and
+                // starts_with use instr, while concat and same_value use operators.
+                let mut calls = strings("sqlite_calls");
+                for name in [
+                    "coalesce",
+                    "instr",
+                    "length",
+                    "nullif",
+                    "replace",
+                    "sign",
+                    "substr",
+                    "trim",
+                    "cume_dist",
+                    "first_value",
+                    "lag",
+                    "last_value",
+                    "lead",
+                    "nth_value",
+                    "ntile",
+                    "percent_rank",
+                ] {
+                    calls.push(name.to_owned());
+                }
+                calls.sort_unstable();
+                assert_eq!(_sqlite::CALLS.iter().cloned().collect::<Vec<_>>(), calls);
                 let pairs = |key| {
                     items(get(&line, key))
                         .iter()
@@ -1972,12 +1994,15 @@ fn execution_matches_the_oracle() {
                 let owned = |(name, value): (&str, Option<&str>)| {
                     (name.to_owned(), value.map(str::to_owned))
                 };
+                let mut tags = pairs("sqlite_tags");
+                tags.push(owned(("sqlite_blob", Some("Bytes"))));
+                tags.sort_unstable();
                 assert_eq!(
                     _sqlite::_TAGS
                         .iter()
                         .map(|(kind, tag)| owned((kind, Some(tag))))
                         .collect::<Vec<_>>(),
-                    pairs("sqlite_tags")
+                    tags
                 );
                 assert_eq!(
                     _duckdb::READ_BACK

@@ -249,6 +249,7 @@ ADMITTED = {
         "        b = coalesce(word, label)\n        c = nullif(cutoff, id)\n"
         "        d = sign(cutoff - id)\n        e = trim(word)\n"
     ),
+    "matches_argument": "    where matches(label, word)\n    select:\n        id\n",
 }
 
 
@@ -290,10 +291,6 @@ REFUSED = {
     "concat_argument": (
         "    select:\n        id\n        c = concat(label, word)\n",
         [(POSITION, 5, 27)],
-    ),
-    "matches_argument": (
-        "    where matches(label, word)\n    select:\n        id\n",
-        [(POSITION, 3, 26)],
     ),
     "group_key": (
         "    group by:\n        cutoff\n    select:\n        n = count()\n",
@@ -908,18 +905,27 @@ def test_relation_lets_of_an_entry_query_read_its_header(tmp_path: Path) -> None
     ] == [("PIE-S2346", 1, 9), ("PIE-S2346", 1, 22), ("PIE-S2345", 2, 5)]
 
 
+def _relation_let_body(clauses: str) -> str:
+    return (
+        HEADER_QUERY.splitlines()[0]
+        + "\n    let a:\n        from rows\n"
+        + "".join("    " + line + "\n" for line in clauses.splitlines())
+        + "    from a\n    select:\n        one = 1\n"
+    )
+
+
+def test_relation_let_accepts_a_header_pattern_in_matches(tmp_path: Path) -> None:
+    body = _relation_let_body(ADMITTED["matches_argument"])
+    assert _check(_project(tmp_path, body)) == (0, [])
+
+
 @pytest.mark.parametrize(("clauses", "expected"), REFUSED.values(), ids=tuple(REFUSED))
 def test_a_relation_let_reads_the_header_under_the_same_position_rules(
     tmp_path: Path, clauses: str, expected: list[tuple[str, int, int]]
 ) -> None:
     """Every refused position of the entry body is refused inside its let,
     one line lower and one block deeper."""
-    body = (
-        HEADER_QUERY.splitlines()[0]
-        + "\n    let a:\n        from rows\n"
-        + "".join("    " + line + "\n" for line in clauses.splitlines())
-        + "    from a\n    select:\n        one = 1\n"
-    )
+    body = _relation_let_body(clauses)
     shifted = [(code, line + 1, column + 4) for code, line, column in expected]
     assert _check(_project(tmp_path, body)) == (1, shifted)
 

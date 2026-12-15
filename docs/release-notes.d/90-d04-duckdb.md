@@ -1,8 +1,10 @@
+### DuckDB Arrow supports more predicates, expressions, aggregates and joins
+
 - DuckDB Arrow projects can use `select distinct`, `count_distinct` of one
   or more direct fields, same-type field comparisons, Boolean tests,
   inclusive ranges and value lists. A multi-field count skips a row when
   any argument is NULL. A distinct result can order by selected fields.
-- DuckDB also emits one level of [scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)
+- DuckDB also emits one level of [scalar expressions](../spec/duckdb-arrow-route-v1.md#scalar-expressions)
   over fields or group keys, including date and time extraction, text
   operations, NULL handling, conditionals and integer conversions. Boolean
   calls can filter source rows. Refusal hints for relations, projections,
