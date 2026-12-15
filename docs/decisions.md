@@ -2615,3 +2615,12 @@ window. The owner approved reading that result when the compiled value
 path proves the UUID's source and the binary metadata matches. Keep
 direct reads, source qualification and UUID byte checks unchanged. A
 general relaxation of binary columns could hide a wrong source type.
+
+## December 14, 2026 — Repeated DuckDB key checks
+
+For one capture the owner approved sharing a successful key check only
+over the same ordered list of copied physical columns. Each copy is
+specific to an Arrow input key and a column name. Reusing field ordinals
+alone missed duplicate keys when two sources had different mappings.
+Keep all declarations, domain checks and refusal order. Retain the change
+only after comparing identical inputs and declarations across builds.

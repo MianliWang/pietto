@@ -612,8 +612,8 @@ once, and it is copied once (D79.19, D79.29).
    disjoint from the caller's; a copy that shares one breaks an internal
    invariant, not a rule about the input, so `execute()` refuses it with the
    unclassified `PIE-R1999` `DUCKDB_ARROW_CAPTURE_COPY`, which is not one of
-   the input refusals above and which the pinned PyArrow's copy is not
-   expected to reach (see [pin facts](#pin-facts)).
+   the input refusals above. The Rust reader builds a fresh array from
+   the selected chunks with Arrow's `MutableArrayData`.
 
 6. **Declared keys** (D79.24). When the
    statement has a JOIN and an aggregate, each source read's every declared
@@ -622,10 +622,14 @@ once, and it is copied once (D79.19, D79.29).
    Pietto's `==`: no two rows have equal values in every field of the key,
    where a `Float` `-0.0` equals `0.0` and `Text` compares by code point, and
    a row with a NULL in a field of the key is left out (NULLS_DISTINCT,
-   [shapes](../language.md)). Otherwise `DUCKDB_ARROW_SCHEMA`. The check
-   sorts each key's copied columns with PyArrow, outside `memory_limit`,
-   before anything connects. A statement without a JOIN or without an
-   aggregate checks no key.
+   [shapes](../language.md)). Otherwise `DUCKDB_ARROW_SCHEMA`. Before
+   connecting, the Rust reader checks each key on the copied columns
+   using a hash set outside `memory_limit`. Within one capture, another
+   declaration of the same ordered sequence of copied columns can reuse a
+   successful check. An input name and a physical column name together
+   identify a copy. Each source still checks its own fields and domains.
+   No check carries over to another execution. A statement without a JOIN
+   or without an aggregate checks no key.
 
 Because the bytes are measured over the selected columns, the schema check
 comes before the byte limit: a table whose selected columns exceed 256 MiB
@@ -766,7 +770,7 @@ more memory fails with `PIE-R3003` (`OutOfMemoryException` on `2.0.1`), and
 nothing spills. The reader holds one batch at a time outside
 `memory_limit`, so besides the caller's tables and the batches that the
 caller keeps, one `execute()` holds at its peak the copies of at most 256 MiB
-together, the sorted key columns of the declared key check while it runs,
+together, the key check's hash set and encoded values while it runs,
 at most 1 GiB in DuckDB and one batch in flight, of at most `batch_bytes`
 once it is delivered (*derived*). A result that would cross `max_rows` or
 `max_bytes` stops at the batch that crosses it, however large the whole
@@ -778,7 +782,8 @@ process once `execute()` had returned, within the bound of 1 GiB, one batch of `
 of margin (1,180,672 KiB); and the capture with the declared key check of
 1,048,576 rows peaked at most 446,444 KiB above the process before
 `execute()`, within the selected bytes, twice the key's bytes, 8 bytes a
-row and the same margin.
+row and the same margin. That capture measurement used the earlier
+PyArrow key sort. It does not bound the Rust hash set.
 
 Until the second tier, the route read the whole result with
 `to_arrow_table()` before cutting its batches, outside `memory_limit` and

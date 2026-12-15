@@ -830,6 +830,61 @@ def test_a_self_join_that_aggregates_checks_the_key_of_each_read(
     assert len(_rows(handle)) == len(PARENTED) + 1
 
 
+def test_join_keys_follow_the_physical_columns_of_each_capture(tmp_path: Path) -> None:
+    """Two reads share a composite key, one changes its second column and
+    one reads the same ordinals from a different input."""
+    pa = _pyarrow()
+    header = """shape Item:
+    id: Int
+    seq: Int
+    key = unique(id, seq)
+source base: Item = duckdb.arrow("shared")
+source limited: Item = duckdb.arrow("shared")
+source mapped: Item = duckdb.arrow("shared")
+source later: Item = duckdb.arrow("later")
+"""
+    body = """query result:
+    from base
+    inner join limited on base.id == limited.id and base.seq == limited.seq
+    inner join mapped on base.id == mapped.id and base.seq == mapped.seq
+    inner join later on base.id == later.id and base.seq == later.seq
+    select n = count()
+"""
+    fields = (("id", "Int", False), ("seq", "Int", False))
+    base, limited, mapped = (
+        source_entry(name, fields, "shared") for name in ("base", "limited", "mapped")
+    )
+    limited["fields"][0]["representation"]["domain"]["max"] = "2"
+    mapped["fields"][1]["column"] = "alternate"
+    document = contract(base, limited, mapped, source_entry("later", fields))
+    query = joined(tmp_path / "p", body, header, document)
+
+    # Each component repeats, but the complete keys are unique.
+    valid = {"id": (1, 2, 2), "seq": (1, 1, 2)}
+    shared = valid | {"alternate": valid["seq"]}
+
+    def inputs(
+        first: dict[str, tuple[int, ...]], second: dict[str, tuple[int, ...]]
+    ) -> tuple[Any, ...]:
+        return (
+            execution.DuckDBArrowInput("shared", pa.table(first)),
+            execution.DuckDBArrowInput("later", pa.table(second)),
+        )
+
+    execution.execute(
+        query, route="duckdb_arrow", access=inputs(shared, valid), premise=None
+    ).close()
+    schema = ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    duplicate = (1, 1, 1)
+    for read, access in {
+        "base": inputs(shared | {"seq": duplicate}, valid),
+        "mapped": inputs(shared | {"alternate": duplicate}, valid),
+        "later": inputs(shared, valid | {"seq": duplicate}),
+        "limited": inputs(shared | {"id": (1, 2, 3)}, valid),
+    }.items():
+        assert _refusal(query, access=access) == schema, read
+
+
 def test_each_operator_returns_the_oracle_bag_and_keeps_its_values(
     tmp_path: Path,
 ) -> None:

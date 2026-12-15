@@ -498,9 +498,11 @@ pub fn capture(
         DataType,
     );
     let mut selected: Vec<Selected<'_>> = Vec::new();
+    let mut layouts = Vec::with_capacity(sources.len());
     for source in sources {
         let input = table(&source.key)?;
         let schema = input.fields();
+        let mut slots = Vec::with_capacity(source.fields.len());
         for field in &source.fields {
             let found: Vec<usize> = (schema.iter().enumerate())
                 .filter(|(_, (name, _))| name.as_deref() == Some(field.column.as_str()))
@@ -514,10 +516,17 @@ pub fn capture(
                 return Ok(Err(SCHEMA));
             }
             let place = (source.key.as_str(), field.column.as_str());
-            if !selected.iter().any(|(seen, ..)| *seen == place) {
-                selected.push((place, input, index, input.chunks(index), expected));
-            }
+            let slot = selected
+                .iter()
+                .position(|(seen, ..)| *seen == place)
+                .unwrap_or_else(|| {
+                    let slot = selected.len();
+                    selected.push((place, input, index, input.chunks(index), expected));
+                    slot
+                });
+            slots.push(slot);
         }
+        layouts.push((source, slots));
     }
     let bytes: i128 = (selected.iter())
         .map(|(_, input, index, ..)| i128::from(input.nbytes(*index)))
@@ -525,14 +534,9 @@ pub fn capture(
     if bytes > i128::from(patched("_duckdb.MAX_BYTES", MAX_BYTES)) {
         return Ok(Err("DUCKDB_ARROW_CAPTURE_LIMIT"));
     }
-    let column = |key: &str, name: &str| {
-        (selected.iter())
-            .position(|((k, c), ..)| *k == key && *c == name)
-            .unwrap_or_default() // every source field was selected above
-    };
-    for source in sources {
-        for field in &source.fields {
-            let (_, _, _, chunks, _) = &selected[column(&source.key, &field.column)];
+    for (source, slots) in &layouts {
+        for (field, &slot) in source.fields.iter().zip(slots) {
+            let (_, _, _, chunks, _) = &selected[slot];
             if !_admitted(field, chunks)? {
                 return Ok(Err(SCHEMA));
             }
@@ -541,20 +545,26 @@ pub fn capture(
     let copies = (selected.iter())
         .map(|(_, _, _, chunks, expected)| _copy(chunks, expected))
         .collect::<Result<Vec<_>, _>>()?;
+    // A slot identifies one owned copy of (input key, physical column) in this capture.
+    // Keep key order and repetitions. Each declaration still passed its own domain checks.
+    let mut verified = std::collections::HashSet::new();
     let mut owned = Vec::new();
-    for source in sources {
-        let columns: Vec<ArrayRef> = (source.fields.iter())
-            .map(|field| copies[column(&source.key, &field.column)].clone())
-            .collect();
+    for (source, slots) in layouts {
         for key in &source.unique {
-            let keyed = key
+            let physical = key
                 .iter()
-                .map(|&k| _at(&columns, k))
+                .map(|&k| _at(&slots, k).copied())
                 .collect::<Result<Vec<_>, _>>()?;
+            if verified.contains(&physical) {
+                continue;
+            }
+            let keyed: Vec<_> = physical.iter().map(|&i| &copies[i]).collect();
             if !_unique(&keyed) {
                 return Ok(Err(SCHEMA));
             }
+            verified.insert(physical);
         }
+        let columns: Vec<ArrayRef> = slots.into_iter().map(|i| copies[i].clone()).collect();
         let start: usize = sources[..owned.len()]
             .iter()
             .map(|item| item.fields.len())
