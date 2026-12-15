@@ -13,7 +13,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MYSQL_SOURCE = REPO_ROOT / (
     "tests/fixtures/mysql/compatibility_ordering_metadata.pietto"
 )
-MYSQL_FAILURES = REPO_ROOT / "tests/fixtures/mysql/compatibility_failures.pietto"
 MYSQL_SQL_GOLDEN = REPO_ROOT / (
     "tests/fixtures/golden/emit_mysql_compatibility_ordering_metadata.sql"
 )
@@ -61,10 +60,44 @@ def test_mysql_json_cli_matches_structural_v1_golden(
     assert document["dialect"] == "mysql"
 
 
+@pytest.fixture
+def mysql_failure(tmp_path: Path) -> Path:
+    """One unsupported Int deviation, three valid artifacts including a CTE."""
+    path = tmp_path / "mixed.pietto"
+    path.write_text(
+        """shape User:
+    age: Int
+    email: Text | None
+
+source users: User = mysql.table("users")
+
+table first_bad:
+    from users
+    select spread = stddev(age)
+
+table first_ok:
+    from users
+    select email
+
+table also_ok:
+    from users
+    where email like "%@%"
+    select email
+
+query second_ok:
+    from first_ok
+    select email
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
 def test_mysql_backend_diagnostics_use_exit_one_and_preserve_order(
+    mysql_failure: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert cli.main(["emit-sql", str(MYSQL_FAILURES), "--dialect", "mysql"]) == 1
+    assert cli.main(["emit-sql", str(mysql_failure), "--dialect", "mysql"]) == 1
 
     captured = capsys.readouterr()
     # second_ok defines first_ok, the table it reads, as a CTE.
@@ -80,13 +113,14 @@ def test_mysql_backend_diagnostics_use_exit_one_and_preserve_order(
 
 
 def test_mysql_json_backend_failure_preserves_artifacts_and_diagnostics(
+    mysql_failure: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert (
         cli.main(
             [
                 "emit-sql",
-                str(MYSQL_FAILURES),
+                str(mysql_failure),
                 "--dialect",
                 "mysql",
                 "--format=json",
@@ -103,7 +137,7 @@ def test_mysql_json_backend_failure_preserves_artifacts_and_diagnostics(
     diagnostics = cast(list[dict[str, object]], document["diagnostics"])
     assert [artifact["name"] for artifact in artifacts] == [
         "first_ok",
-        "second_bad",
+        "also_ok",
         "second_ok",
     ]
     assert [diagnostic["code"] for diagnostic in diagnostics] == [
@@ -173,6 +207,7 @@ def test_mysql_json_output_file_uses_existing_v1_contract(
 
 
 def test_mysql_backend_failure_does_not_replace_output(
+    mysql_failure: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -183,7 +218,7 @@ def test_mysql_backend_failure_does_not_replace_output(
         cli.main(
             [
                 "emit-sql",
-                str(MYSQL_FAILURES),
+                str(mysql_failure),
                 "--dialect",
                 "mysql",
                 "--output",

@@ -204,7 +204,7 @@ const PREAGGREGATE_ROLES: &[&str] = &[
     "scalar_call",
     "cast",
 ];
-const LOGICAL_TAGS: &[&str] = &[
+const CHILD_TAGS: &[&str] = &[
     "Int",
     "Bool",
     "Float",
@@ -1331,9 +1331,7 @@ pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<
         let output_logical = output.get("logical")?;
         let ok = field.address.kind == "field"
             && logical.tuple().is_some_and(|l| {
-                l.len() == 2
-                    && is_in(&l[0], LOGICAL_TAGS)
-                    && is_in(&l[1], &["non_null", "nullable"])
+                l.len() == 2 && is_in(&l[0], CHILD_TAGS) && is_in(&l[1], &["non_null", "nullable"])
             })
             && points(output.get("owner")?, &unnest.address)
             && *output.get("ordinal")? == Value::Int(index as i64)
@@ -1820,7 +1818,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 let logical = get("logical")?;
                 let parts = logical.tuple().filter(|l| {
                     l.len() == 2
-                        && is_in(&l[0], LOGICAL_TAGS)
+                        && (is_in(&l[0], CHILD_TAGS) || is_in(&l[0], &["Bytes", "Json"]))
                         && is_in(&l[1], &["non_null", "nullable", "unknown"])
                 });
                 let Some([tag, nullability]) = parts else {
@@ -3107,6 +3105,7 @@ fn verify_operation_record(refs: &Refs<'_>, record: &Record) -> R<()> {
                 "substr",
                 "replace",
                 "contains",
+                "matches",
                 "starts_with",
                 "ends_with",
                 "coalesce",

@@ -123,12 +123,22 @@ pub const CORE: &[(&str, &str, i64)] = &[
 /// py: `_project/project_postgres_source_assurance_verification.py:92`
 pub const TYPE_PROFILE: &[(i64, &str, [&str; 4])] = &[
     (16, "bool", ["boolin", "boolout", "boolrecv", "boolsend"]),
+    (
+        17,
+        "bytea",
+        ["byteain", "byteaout", "bytearecv", "byteasend"],
+    ),
     (19, "name", ["namein", "nameout", "namerecv", "namesend"]),
     (20, "int8", ["int8in", "int8out", "int8recv", "int8send"]),
     (21, "int2", ["int2in", "int2out", "int2recv", "int2send"]),
     (23, "int4", ["int4in", "int4out", "int4recv", "int4send"]),
     (25, "text", ["textin", "textout", "textrecv", "textsend"]),
     (26, "oid", ["oidin", "oidout", "oidrecv", "oidsend"]),
+    (
+        114,
+        "json",
+        ["json_in", "json_out", "json_recv", "json_send"],
+    ),
     (
         700,
         "float4",
@@ -183,6 +193,11 @@ pub const TYPE_PROFILE: &[(i64, &str, [&str; 4])] = &[
         2950,
         "uuid",
         ["uuid_in", "uuid_out", "uuid_recv", "uuid_send"],
+    ),
+    (
+        3802,
+        "jsonb",
+        ["jsonb_in", "jsonb_out", "jsonb_recv", "jsonb_send"],
     ),
 ];
 

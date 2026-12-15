@@ -980,9 +980,7 @@ fn test_a_nul_cannot_spell_a_replaced_s25_name() {
 
 /// tests/test_sql_join_emission.py::test_mysql_keeps_main_output_for_a_file_that_is_not_a_paired_form
 ///
-/// L5-FORGE-INDEX Q2 (a): the Python test computes main's output with `mysql_paired.FORMS`
-/// emptied; the CLI keeps main's result exactly when `emit_paired` gives None (`cli.rs`
-/// `unwrap_or(result)`), so each changed file must give None while main refuses `q`.
+/// Only the layout variants can pass both the source and emitted SQL checks.
 #[test]
 fn test_mysql_keeps_main_output_for_a_file_that_is_not_a_paired_form() {
     use pietto_sql::sql::mysql_paired::emit_paired;
@@ -997,9 +995,24 @@ fn test_mysql_keeps_main_output_for_a_file_that_is_not_a_paired_form() {
         let result = pietto_sql::sql::mysql::emit_mysql_sql(&script_ir, false).unwrap();
         let messages: Vec<_> = result.diagnostics.iter().map(|d| super::text(d)).collect();
         assert!(messages.contains(&main.as_str()), "{name:?}: {messages:?}");
+        let pyvalue::json::Key::Str(label) = name else {
+            panic!("fixture key")
+        };
+        let layout = matches!(
+            label.as_str(),
+            Some(
+                "comment"
+                    | "two_spaces"
+                    | "blank_line_of_spaces"
+                    | "trailing_space"
+                    | "trailing_tab"
+                    | "crlf"
+                    | "bom"
+            )
+        );
         assert_eq!(
-            emit_paired(&script_ir, Some(&source)).unwrap(),
-            None,
+            emit_paired(&script_ir, Some(&source)).unwrap().is_some(),
+            layout,
             "{name:?}"
         );
     }

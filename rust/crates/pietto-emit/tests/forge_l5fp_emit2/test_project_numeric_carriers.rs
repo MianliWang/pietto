@@ -158,7 +158,6 @@ fn binary(
         false,
         false,
         false,
-        false,
     )
 }
 
@@ -185,7 +184,6 @@ fn verified(
         options.floats,
         options.rows_both_sides,
         None,
-        false,
         false,
         false,
         false,
@@ -257,19 +255,14 @@ fn test_decimal_carrier_boundaries_fail_closed() {
         let left = decimal(family, 10, 2);
         let mismatched = decimal(family, 12, 3);
         let realized = binary(family, "+", "Decimal", false, &left, &mismatched, &direct);
-        if family == "postgres" {
-            let realized = realized.expect("a postgres sum");
-            assert_eq!(
-                realized.domain,
-                dict_of(&[
-                    ("kind", text("decimal")),
-                    ("precision", int(13)),
-                    ("scale", int(3))
-                ])
-            );
-        } else {
-            assert_eq!(refused(realized), ("PIE-B1003", "decimal_scale_mismatch"));
-        }
+        assert_eq!(
+            realized.expect("different scales").domain,
+            dict_of(&[
+                ("kind", text("decimal")),
+                ("precision", int(13)),
+                ("scale", int(3))
+            ])
+        );
         for (operands, label) in [
             ((decimal(family, 65, 0), decimal(family, 1, 0)), "too wide"),
             (
@@ -516,13 +509,23 @@ fn test_the_comparison_row_read_fact_is_required() {
 /// tests/test_project_numeric_carriers.py::test_decimal_int_product_uses_its_own_digits_bound
 #[test]
 fn test_decimal_int_product_uses_its_own_digits_bound() {
-    for (precision, scale) in [(9, 2), (46, 30), (47, 30)] {
+    for (precision, scale) in [(9, 2), (45, 30), (46, 30), (47, 30)] {
         for reverse in [false, true] {
-            for names in [["decimal", "int"], ["decimal_parameter", "int_parameter"]] {
-                let (mut left, mut right) = (
-                    decimal("postgres", precision, scale),
-                    physical_integer("pg_int8"),
-                );
+            for (family, origin, kind, digits, storage_kind) in [
+                ("postgres", "int", "pg_int8", 19, "pg_numeric"),
+                ("postgres", "int_parameter", "pg_int8", 19, "pg_numeric"),
+                ("mysql", "int", "my_bigint", 19, "my_decimal"),
+                ("mysql", "int", "my_int", 10, "my_decimal"),
+                ("mysql", "int", "my_smallint", 5, "my_decimal"),
+                ("mysql", "int_parameter", "my_signed_int", 20, "my_decimal"),
+            ] {
+                let names = if origin == "int" {
+                    ["decimal", origin]
+                } else {
+                    ["decimal_parameter", origin]
+                };
+                let (mut left, mut right) =
+                    (decimal(family, precision, scale), physical_integer(kind));
                 let mut names = names;
                 if reverse {
                     (left, right) = (right, left);
@@ -533,9 +536,9 @@ fn test_decimal_int_product_uses_its_own_digits_bound() {
                     origins: Some(&named),
                     ..Options::default()
                 };
-                let realized = binary("postgres", "*", "Decimal", true, &left, &right, &options);
+                let realized = binary(family, "*", "Decimal", true, &left, &right, &options);
                 let checked = verified(
-                    "postgres",
+                    family,
                     "binary",
                     Some("*"),
                     "Decimal",
@@ -543,7 +546,7 @@ fn test_decimal_int_product_uses_its_own_digits_bound() {
                     &[&left, &right],
                     &options,
                 );
-                if precision > 46 {
+                if precision + digits > 65 {
                     assert_eq!(
                         refused(realized),
                         ("PIE-B1002", "decimal_result_outside_physical_range")
@@ -555,8 +558,8 @@ fn test_decimal_int_product_uses_its_own_digits_bound() {
                 assert_eq!(
                     realized.storage,
                     dict_of(&[
-                        ("kind", text("pg_numeric")),
-                        ("precision", int(precision + 19)),
+                        ("kind", text(storage_kind)),
+                        ("precision", int(precision + digits)),
                         ("scale", int(scale)),
                     ])
                 );

@@ -30,7 +30,6 @@ use pietto_emit::_project::project_sql_emission_contract::{
 };
 use pietto_emit::_project::project_sql_emission_joins::{self as joining, JoinOutput};
 use pietto_emit::_project::project_sql_emission_nested::{self as collecting, GroupColumn};
-use pietto_emit::_project::project_sql_emission_paired as pairing;
 use pietto_emit::_project::project_sql_emission_rendering::render_row_sql;
 use pietto_emit::_project::project_sql_emission_results::{
     PortObject, ResultGroupColumn, RowResultBody, build_compiled_result_body,
@@ -357,9 +356,7 @@ pub type GuardScope = (
 pub type Emitted = (Arc<CompiledEmissionArtifactBase>, Option<GuardScope>);
 
 /// py: `_project/project_compiled_lowering.py:60`. `named` (header values) `None` emits the
-/// unbound template. Rule two (Phase77 Wave A): records of a paired form emit their form's SQL,
-/// names aside, or else what they emit with the pairing closed, as before. `exec` checks a
-/// guarded root's scope (`verify_scope`).
+/// unbound template. `exec` checks a guarded root's scope.
 pub fn emit_compiled(
     root: &Arc<CompiledProjectInput>,
     values: &[PyValue],
@@ -372,19 +369,7 @@ pub fn emit_compiled(
     );
     // py: `@entry`: join the caller's verification scope, or open one for this call.
     pietto_project_base::_project::project_verification_scope::entry(|| {
-        let records: Records = (root.description.records())
-            .map(|r| (r.address.clone(), r.clone()))
-            .collect();
-        let Some(form) = pairing::compiled_form(&records) else {
-            return _emit_compiled(root, values, named, exec);
-        };
-        if let Ok(emitted) = _emit_compiled(root, values, named, exec)
-            && std::str::from_utf8(&emitted.0.rendered.sql)
-                .is_ok_and(|sql| pairing::sql_form(sql, form))
-        {
-            return Ok(emitted);
-        }
-        pairing::closed(|| _emit_compiled(root, values, named, exec))
+        _emit_compiled(root, values, named, exec)
     })
 }
 

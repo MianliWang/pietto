@@ -611,3 +611,35 @@ fn appended_gives_the_buffers_of_the_package_s_reader() {
     assert_eq!((data.len(), data.null_count()), (8, 0));
     assert_eq!(seen(&data)[0], "ff");
 }
+
+#[test]
+fn byte_and_json_results_verify_distinct_domains() {
+    let make = |tag: &str| facts(vec![("item".into(), tag.into(), true, None)]);
+    let json = make("Json");
+    let text = make("Text");
+    let bytes = make("Bytes");
+    let schema = result_schema(&json).expect("JSON text schema");
+    let batch = |value: &str| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![None, Some(value)]))],
+        )
+        .expect("string batch")
+    };
+    let valid = batch("null");
+    assert!(bind_duckdb_result(&valid, &json).is_ok());
+    assert!(bind_duckdb_result(&valid, &bytes).is_err());
+    let wrong = batch("[NaN]");
+    assert!(bind_duckdb_result(&wrong, &text).is_ok());
+    assert!(bind_duckdb_result(&wrong, &json).is_err());
+    let binary = RecordBatch::try_new(
+        result_schema(&bytes).expect("binary schema"),
+        vec![Arc::new(arrow_array::BinaryArray::from(vec![
+            None,
+            Some(&b"\xff\x00"[..]),
+        ]))],
+    )
+    .expect("binary batch");
+    assert!(bind_duckdb_result(&binary, &bytes).is_ok());
+    assert!(bind_duckdb_result(&binary, &json).is_err());
+}

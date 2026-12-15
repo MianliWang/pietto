@@ -199,6 +199,9 @@ const CODES: &[(&str, i64)] = &[
     ("pg_bool", 16),
     ("pg_float8", 701),
     ("pg_text", 25),
+    ("pg_bytea", 17),
+    ("pg_json", 114),
+    ("pg_jsonb", 3802),
     ("pg_numeric", 1700),
     ("pg_date", 1082),
     ("pg_timestamp", 1114),
@@ -216,6 +219,9 @@ const CODES: &[(&str, i64)] = &[
     ("my_date", 10),
     ("my_datetime", 12),
     ("my_uuid_bytes", 254),
+    ("my_blob", 252),
+    ("my_varbinary", 253),
+    ("my_json", 245),
 ];
 
 /// The Arrow type of each storage on postgres_adbc.
@@ -226,6 +232,9 @@ const ARROW_TYPES: &[(&str, &str)] = &[
     ("pg_bool", "bool"),
     ("pg_float8", "double"),
     ("pg_text", "string"),
+    ("pg_bytea", "binary"),
+    ("pg_json", "extension<arrow.json>"),
+    ("pg_jsonb", "extension<arrow.json>"),
     (
         "pg_numeric",
         "extension<arrow.opaque[storage_type=string, type_name=numeric, vendor_name=PostgreSQL]>",
@@ -246,26 +255,22 @@ pub struct VerifiedResultColumn<'a> {
     column: &'a OutputColumn,
 }
 
-fn uuid_value_window(output: &GeneralOutput, column: &OutputColumn) -> bool {
+fn uuid_variable_result(output: &GeneralOutput, column: &OutputColumn) -> bool {
     use pietto_emit::_project::project_scalar_meaning::{Meaning, compiled_output_origin};
     use pietto_emit::py::ProjectSQLPlanVerificationOrCompiledSQLPlanVerification as Verification;
     use pietto_results::_project::project_result_contract::Port;
 
-    let (
-        Verification::CompiledSQLPlanVerification(checked),
-        Port::Compiled(port),
-        Some(meaning @ Meaning::Entry(_)),
-    ) = (
+    let (Verification::CompiledSQLPlanVerification(checked), Port::Compiled(port), Some(meaning)) = (
         &output.contract.authority,
         &column.field.port,
         &column.field.meaning,
-    )
-    else {
+    ) else {
         return false;
     };
     matches!(
         compiled_output_origin(checked, output.contract.scalar_meaning.as_deref(), port),
-        Ok((Some(source), true)) if source.same(meaning)
+        Ok((Some(source), window)) if source.same(meaning)
+            && matches!((&source, window), (Meaning::Entry(_), true) | (Meaning::UuidParameter(_), false))
     )
 }
 
@@ -312,9 +317,9 @@ pub fn check_native_column(
             let text_blob = real.tag == "Text"
                 && ["my_varchar", "my_utf8mb4_text"].contains(&storage.as_str())
                 && meta.type_code == 252;
-            let uuid_window =
+            let uuid_variable =
                 real.tag == "UUID" && storage == "my_uuid_bytes" && meta.type_code == 253;
-            if text_blob || uuid_window {
+            if text_blob || uuid_variable {
                 // Both exceptions belong to a particular verified result column. Source
                 // admission, intermediate checks and unrelated output slots stay exact.
                 let Some(VerifiedResultColumn { output, column }) = result else {
@@ -341,12 +346,10 @@ pub fn check_native_column(
                     }
                     expected = Some(252);
                 } else {
-                    // MySQL 8.4 reports a value window over BINARY(16) as binary VAR_STRING.
+                    // MySQL 8.4 reports UUID_TO_BIN and a value window over
+                    // BINARY(16) as binary VAR_STRING.
                     // Keep the observed type. The reader still checks each non-NULL UUID.
-                    if meta.flags != 128
-                        || meta.column_length != 16
-                        || !uuid_value_window(output, column)
-                    {
+                    if meta.flags != 128 || !uuid_variable_result(output, column) {
                         return metadata_error();
                     }
                     expected = Some(253);
@@ -397,9 +400,30 @@ pub fn check_native_column(
                 }
             }
             if (real.tag == "Text" && meta.charset != 309)
-                || (real.tag == "UUID" && meta.charset != 63)
+                || (real.tag == "UUID" && (meta.charset != 63 || meta.column_length != 16))
             {
                 return metadata_error();
+            }
+            if matches!(real.tag.as_str(), "Bytes" | "Json") {
+                // BLOB shares its type code with TEXT and VARBINARY with
+                // VARCHAR. MySQL can describe JSON in the binary charset
+                // or in utf8mb4_0900_bin with its four-byte character width.
+                let (charset, width, blob) = match (real.tag.as_str(), storage.as_str()) {
+                    ("Bytes", "my_blob") => (63, 65535, true),
+                    ("Bytes", "my_varbinary") => (63, int_of(real.storage.get("length"))?, false),
+                    ("Json", "my_json") if meta.charset == 309 => {
+                        (309, i64::from(u32::MAX - 3), true)
+                    }
+                    ("Json", "my_json") => (63, i64::from(u32::MAX), true),
+                    _ => return metadata_error(),
+                };
+                if meta.charset != charset
+                    || meta.flags & 128 == 0
+                    || (meta.flags & 16 != 0) != blob
+                    || i64::from(meta.column_length) != width
+                {
+                    return metadata_error();
+                }
             }
             match meta.null_ok {
                 None => None,
@@ -422,18 +446,21 @@ pub fn check_native_column(
                 "Decimal" => Some("numeric"),
                 "UUID" => Some("uuid"),
                 "Date" => Some("date"),
+                "Bytes" => Some("bytea"),
+                "Json" if storage == "pg_json" => Some("json"),
+                "Json" if storage == "pg_jsonb" => Some("jsonb"),
                 _ => None,
             };
             if let Some(typename) = typename {
                 // The pinned driver names each column's type as POSTGRESQL:type; only an opaque
                 // column (numeric) also has ADBC:postgresql:typname.
                 let key = hex(b"POSTGRESQL:type");
-                let found = meta
+                let mut found = meta
                     .metadata
                     .iter()
-                    .find(|(k, _)| *k == key)
+                    .filter(|(k, _)| *k == key)
                     .map(|(_, v)| v);
-                if found != Some(&hex(typename.as_bytes())) {
+                if found.next() != Some(&hex(typename.as_bytes())) || found.next().is_some() {
                     return metadata_error();
                 }
             }
@@ -496,10 +523,24 @@ pub fn bind_duckdb_result(
     if names(&batch.schema()) != names(&schema) {
         return fail("DUCKDB_RESULT_CHECK");
     }
-    for (column, field) in batch.columns().iter().zip(schema.fields()) {
+    for ((column, field), (_, tag, _, _)) in batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .zip(&facts.result)
+    {
         if column.data_type() != field.data_type()
             || (!field.is_nullable() && column.null_count() != 0)
             || column.to_data().validate_full().is_err()
+        {
+            return fail("DUCKDB_RESULT_CHECK");
+        }
+        if tag == "Json"
+            && !column
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+                .all(pyvalue::json_read::is_json_text)
         {
             return fail("DUCKDB_RESULT_CHECK");
         }
@@ -672,7 +713,8 @@ pub fn _observation(
         ("Bool", "postgres") => "bool",
         ("Bool", _) => "int01",
         ("Float", _) => "float",
-        ("Text", _) => "str",
+        ("Text" | "Json", _) => "str",
+        ("Bytes", _) => "bytes",
         ("Decimal", _) => "decimal",
         ("Date", _) => "date",
         ("Timestamp", _) => "datetime",
@@ -682,6 +724,10 @@ pub fn _observation(
     };
     let mut observation = ProducerObservation::new(column.ordinal, &column.label, family, &storage);
     match real.tag.as_str() {
+        "Bytes" if storage == "my_blob" => observation.upper = Some(65535),
+        "Bytes" if storage == "my_varbinary" => {
+            observation.upper = Some(int_of(real.storage.get("length"))?);
+        }
         "Int" => {
             observation.lower = Some(int_of(real.domain.get("min"))?);
             observation.upper = Some(int_of(real.domain.get("max"))?);
@@ -765,7 +811,7 @@ fn plain_decimal(value: &PyStr) -> bool {
 
 /// py: `_project/project_execution_reader.py:469`
 /// Closed lossless transport conversions, never inferred from result labels: the producer and
-/// each row's values (a MySQL Text's bytes as text, an ADBC Decimal's text as a Decimal).
+/// each row's values (MySQL Text or Json bytes as UTF-8, ADBC Decimal text as a Decimal).
 pub fn decode_native_rows(
     output: &Arc<GeneralOutput>,
     route: &str,
@@ -800,10 +846,12 @@ pub fn decode_native_rows(
                 ("postgres_adbc", "Decimal", value) if !matches!(value, Value::None) => {
                     return carrier();
                 }
-                ("mysql_rows", "Text", Value::Bytes(bytes)) => match std::str::from_utf8(bytes) {
-                    Ok(text) => Value::Str(PyStr::from(text)),
-                    Err(_) => return carrier(),
-                },
+                ("mysql_rows", "Text" | "Json", Value::Bytes(bytes)) => {
+                    match std::str::from_utf8(bytes) {
+                        Ok(text) => Value::Str(PyStr::from(text)),
+                        Err(_) => return carrier(),
+                    }
+                }
                 _ => value.clone(),
             };
             // The original scalar validator owns meaning, precision and range.

@@ -631,3 +631,58 @@ def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
     }
     texts = [probe.S03N_FORM_SQL[name, target] for name in probe.S03N_FORMS]
     assert len(set(texts)) == len(texts)
+
+
+@pytest.mark.parametrize("variant", ["mixed", "window"])
+def test_mysql_counts_and_narrow_window_results(tmp_path, variant):
+    source, contract = probe.mysql_analytics(variant)
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = document(data)
+    assert result["status"] == "VERIFIED", result
+    sql = result["sql"]
+    if variant == "mixed":
+        assert public(data)["status"] == "VERIFIED"
+        assert sql.count("COUNT(CASE WHEN ") == 3
+        assert "COUNT(DISTINCT " in sql
+        assert [c["logical_type"]["name"] for c in result["columns"]] == [
+            "Int",
+            "Bool",
+            "Bool",
+            "Int",
+        ]
+        assert all(c["nullable"] is False for c in result["columns"])
+    else:
+        assert "CAST(MIN(" in sql and "CAST(MAX(" in sql
+        assert sql.count(" AS SIGNED)") == 2
+        assert column(result, "id")["representation"]["storage"] == {"kind": "my_int"}
+        for label in ("least_qty", "last_id"):
+            assert column(result, label)["representation"]["storage"] == {
+                "kind": "my_signed_int"
+            }
+            assert column(result, label)["nullable"] is True
+
+
+@pytest.mark.parametrize(
+    "expression, detail",
+    [
+        ("count_distinct(label, ratio)", "count_distinct_tuple_not_admitted_on_target"),
+        ("count_distinct(flag, amount)", "count_distinct_tuple_not_admitted_on_target"),
+        (
+            "sum(rid) window(order by rid)",
+            "window_aggregate_approved_non_support_on_mysql",
+        ),
+        (
+            "avg(rid) window(order by rid)",
+            "window_aggregate_approved_non_support_on_mysql",
+        ),
+    ],
+)
+def test_mysql_counts_do_not_expand_other_function_domains(
+    tmp_path, expression, detail
+):
+    body = f"query result:\n    from agg\n    select x = {expression}\n"
+    result = document(emit_source(tmp_path, "mysql", body))
+    assert result["status"] == "BLOCKED"
+    assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
+        ("PIE-B1003", detail)
+    ]

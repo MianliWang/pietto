@@ -96,7 +96,7 @@ fn test_a_compiled_source_without_fields_is_refused() {
 /// bypass, the joined sites' own source is blocked (`main.status == "BLOCKED"`).
 #[test]
 fn test_a_compiled_joined_site_keeps_its_limits() {
-    const JOINED_SITES: [&str; 9] = [
+    const JOINED_SITES: [&str; 7] = [
         "where_chain",
         "where_conditional",
         "where_call",
@@ -104,8 +104,6 @@ fn test_a_compiled_joined_site_keeps_its_limits() {
         "on_membership",
         "joined_qualify",
         "reader_qualify",
-        "reader_where_chain",
-        "reader_let_membership",
     ];
     replayed(
         "test_a_compiled_joined_site_keeps_its_limits",
@@ -117,6 +115,11 @@ fn test_a_compiled_joined_site_keeps_its_limits() {
         if JOINED_SITES.iter().any(|site| name == format!("'{site}'")) {
             assert_eq!(statuses, ["BLOCKED"], "{name}");
             blocked += 1;
+        } else if matches!(
+            name.as_str(),
+            "'reader_where_chain'" | "'reader_let_membership'"
+        ) {
+            assert_eq!(statuses, ["VERIFIED"], "{name}");
         }
     }
     assert!(blocked > 0, "no joined site case");
@@ -340,23 +343,13 @@ fn test_retained_unselected_requests_rederive_without_execution_or_source() {
     }
 }
 
-// ---- MySQL paired forms (`_pietto_sql_paired`): the readers each check calls itself ----
-//
-// Projects: `stage2/prep/l5fp-plan1/dump_paired.py` (0.2.3 oracle) wrote each form's files, its
-// kind and policy and the oracle's blockers under `pairing.closed()` (`_kept(form)`) into
-// `tests/fixtures/forge_l5fp_plan1/paired.json`. Python's `_not_from` (a pairing reader that
-// finds no form when one named function calls it, `sys._getframe(1)`) and its module stubs
-// (`windowing.pairing = SimpleNamespace(...)`) are pietto-emit's `forge-hooks` reader patches
-// `pairing.<reader>`, answering by the innermost caller frame
-// (`pietto_project_core::_project::forge_hooks::frame`, `<python module>.<function>`).
-
+// Original MySQL examples exercise the same verifier and compiled-record
+// checks as other statements, independently of their source text.
 mod paired {
-    use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use pietto_emit::_project::forge_hooks::{Patch, patch};
     use pietto_execution::execution::_query::{
         CompileQueryError, QueryBundle, compile_query, export_bundle,
     };
@@ -366,7 +359,7 @@ mod paired {
     use pyvalue::json::Value as Json;
     use pyvalue::json_read::{Hooks, loads};
 
-    use crate::forge_l5fp_plan1::lane::{get, list, supported, text};
+    use crate::forge_l5fp_plan1::lane::{get, supported, text};
 
     fn fixture() -> &'static Json {
         static FIXTURE: OnceLock<Json> = OnceLock::new();
@@ -388,13 +381,6 @@ mod paired {
     /// `_policy(form)`.
     pub fn policy(n: usize) -> String {
         text(get(form(n), "policy"))
-    }
-
-    /// `_kept(form)`: the oracle's blockers of the form under `pairing.closed()`.
-    pub fn kept(n: usize) -> Vec<(String, String)> {
-        (list(get(form(n), "closed")).iter())
-            .map(|b| (text(&list(b)[0]), text(&list(b)[1])))
-            .collect()
     }
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -506,97 +492,14 @@ mod paired {
         assert_ne!(out, payload);
         out
     }
-
-    thread_local! {
-        static TARGET: Cell<&'static str> = const { Cell::new("") };
-        static FORM: Cell<usize> = const { Cell::new(0) };
-        static CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    type Reader = fn(&str) -> Option<Option<usize>>;
-
-    fn not_from_reader(caller: &str) -> Option<Option<usize>> {
-        (caller == TARGET.get()).then(|| {
-            CALLS.set(CALLS.get() + 1);
-            None
-        })
-    }
-
-    /// `_not_from(monkeypatch, reader, filename, function)`: `pairing.<reader>` finds no form when
-    /// `function` (`<python module>.<function>`) calls it; the count of those calls.
-    pub fn not_from(reader: &'static str, function: &'static str) -> Patch {
-        TARGET.set(function);
-        CALLS.set(0);
-        patch(reader, not_from_reader as Reader)
-    }
-
-    pub fn calls() -> usize {
-        CALLS.get()
-    }
-
-    fn module_reader(caller: &str) -> Option<Option<usize>> {
-        caller.starts_with(TARGET.get()).then(|| Some(FORM.get()))
-    }
-
-    /// `<module>.pairing = SimpleNamespace(<reader>=lambda _: form, ...)`: `reader` answers `form`
-    /// to every function of `module` (`project_sql_emission_windows.`), the real one elsewhere.
-    pub fn module_form(reader: &'static str, module: &'static str, form: usize) -> Patch {
-        TARGET.set(module);
-        FORM.set(form);
-        patch(reader, module_reader as Reader)
-    }
-
-    fn fooled_reader(caller: &str) -> Option<Option<usize>> {
-        use pietto_emit::_project::project_sql_emission_rows::AS_MAIN;
-        (caller == TARGET.get() && !AS_MAIN.with(Cell::get)).then(|| Some(FORM.get()))
-    }
-
-    /// `test_mysql_each_compiled_s17_check_refuses_a_bundle_by_itself`'s reader: `form` when
-    /// `function` calls `compiled_form` outside `rows.AS_MAIN`, the real one otherwise.
-    pub fn fooled(function: &'static str, form: usize) -> Patch {
-        TARGET.set(function);
-        FORM.set(form);
-        patch("pairing.compiled_form", fooled_reader as Reader)
-    }
 }
-
-const PAIRED_MAIN: &str = "PIE-B1008";
-
-/// `_S14_LAW`: the compiled replay's S14 law.
-fn s14_law(form: usize) -> &'static str {
-    match form {
-        30 => "COMPILED_AGGREGATE_ARGUMENT",
-        _ => "COMPILED_OPERATOR",
-    }
-}
-
-/// `_S17_LAW.get(form, "COMPILED_PHYSICAL_DOMAIN")`: main's refusal of an S17 bundle.
-fn s17_law(form: usize) -> &'static str {
-    match form {
-        41 | 42 => "COMPILED_UNARY_DOMAIN",
-        _ => "COMPILED_PHYSICAL_DOMAIN",
-    }
-}
-
-fn refusal(code: &str, detail: &str) -> (String, Option<String>) {
-    (code.to_owned(), Some(detail.to_owned()))
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_paired_statement_without_its_sql_keeps_the_main_output
-///
-/// `pairing.sql_form` answering False and `emission.verify_project_sql_emission` refusing
-/// (`EmissionVerification(("forced",))`) each leave main's document.
 #[test]
-fn test_mysql_paired_statement_without_its_sql_keeps_the_main_output() {
+fn test_mysql_live_verifier_rejection_never_returns_sql() {
     use pietto_emit::_project::forge_hooks::patch;
     use pietto_emit::_project::project_sql_emission::EmissionArtifact;
     use pietto_emit::_project::project_sql_emission_contract::PreparedEmission;
-    use pietto_emit::_project::project_sql_emission_paired::closed;
     use pietto_emit::_project::project_sql_emission_verification::EmissionVerification;
     use std::sync::Arc;
-    fn no_sql(_: &str, _: usize) -> Option<bool> {
-        Some(false)
-    }
     fn forced(_: &Arc<dyn EmissionArtifact>, _: &Arc<PreparedEmission>) -> EmissionVerification {
         EmissionVerification {
             issues: vec!["forced".to_owned()],
@@ -606,18 +509,16 @@ fn test_mysql_paired_statement_without_its_sql_keeps_the_main_output() {
     for form in [1, 3, 7, 17, 25, 28, 30, 31, 32, 37, 41, 45] {
         let (kind, policy) = (paired::kind(form), paired::policy(form));
         let root = paired::project(form, None);
-        let before = closed(|| paired::compile(&root, &kind, &policy));
-        assert_eq!(paired::blockers(&before.1), paired::kept(form), "{form}");
-        {
-            let _sql = patch(
-                "pairing.sql_form",
-                no_sql as fn(&str, usize) -> Option<bool>,
-            );
-            assert_eq!(paired::compile(&root, &kind, &policy), before, "{form}");
-        }
         {
             let _verify = patch("emission.verify_project_sql_emission", forced as Verify);
-            assert_eq!(paired::compile(&root, &kind, &policy), before, "{form}");
+            let (status, document) = paired::compile(&root, &kind, &policy);
+            assert_eq!(status, "BLOCKED");
+            assert_eq!(
+                paired::blockers(&document),
+                [("PIE-B1008".to_owned(), "forced".to_owned())],
+                "{form}"
+            );
+            assert!(!std::str::from_utf8(&document).unwrap().contains("\"sql\":"));
         }
         assert_eq!(
             paired::compile(&root, &kind, &policy).0,
@@ -628,246 +529,38 @@ fn test_mysql_paired_statement_without_its_sql_keeps_the_main_output() {
     }
 }
 
-/// tests/test_execution_compiled_families.py::test_mysql_live_verifier_pairs_the_statement_itself
+/// Correct outer pins do not make an ill-typed operation, an impossible
+/// integer literal or a stale window result a valid compiled bundle.
 #[test]
-fn test_mysql_live_verifier_pairs_the_statement_itself() {
+fn test_mysql_replay_checks_operations_independently_of_content_pins() {
     for (form, old, new) in [
-        (1, "\"雪\"", "\"雨\""),
-        (
-            6,
-            "            order by k\n",
-            "            order by k desc\n",
-        ),
+        (7, "\"min\"", "\"count\""),
+        (30, "\"lower\"", "\"abs\""),
+        (40, "[\"Int\",\"2\"]", "[\"Int\",\"9223372036854775808\"]"),
+        (41, "\"-\"", "\"not\""),
     ] {
-        let root = paired::project(form, Some((old, new)));
-        let _stub = paired::module_form(
-            "pairing.project_form",
-            "project_sql_emission_windows.",
-            form,
-        );
-        let (_, document) = paired::compile(&root, &paired::kind(form), "preserve");
-        assert_eq!(
-            paired::blockers(&document),
-            [(PAIRED_MAIN.to_owned(), "plan_ast_correspondence".to_owned())],
-            "{form}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// The live `_not_from` rows: each `(form, function)` keeps the `closed()` document.
-fn live_not_from(cases: &[(usize, &'static str)], with_policy: bool) {
-    use pietto_emit::_project::project_sql_emission_paired::closed;
-    for &(form, function) in cases {
-        let kind = paired::kind(form);
-        let policy = if with_policy {
-            paired::policy(form)
-        } else {
-            "preserve".to_owned()
-        };
         let root = paired::project(form, None);
-        let before = closed(|| paired::compile(&root, &kind, &policy));
-        let _reader = paired::not_from("pairing.project_form", function);
-        assert_eq!(
-            paired::compile(&root, &kind, &policy),
-            before,
-            "{form} {function}"
-        );
-        assert!(paired::calls() > 0, "{form} {function}: never called");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// The compiled `_not_from` rows: each `(form, function)` bundle keeps main's refusal.
-fn compiled_not_from(cases: &[(usize, &'static str, &str)], with_policy: bool) {
-    for &(form, function, detail) in cases {
-        let kind = paired::kind(form);
-        let policy = if with_policy {
-            paired::policy(form)
-        } else {
-            "preserve".to_owned()
-        };
-        let root = paired::project(form, None);
-        let bundle = paired::bundle(&root, &kind, &policy);
-        let _reader = paired::not_from("pairing.compiled_form", function);
-        assert_eq!(
-            paired::load_refusal(&bundle, &bundle.payload),
-            refusal("PIE-R1004", detail),
-            "{form} {function}"
-        );
-        assert!(paired::calls() > 0, "{form} {function}: never called");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_each_live_aggregate_check_pairs_the_statement_itself
-#[test]
-fn test_mysql_each_live_aggregate_check_pairs_the_statement_itself() {
-    let mut cases = Vec::new();
-    for function in [
-        "project_sql_emission_aggregation.value_column",
-        "project_sql_emission_verification._verify_aggregate_body",
-    ] {
-        cases.extend([3, 17, 25].map(|form| (form, function)));
-    }
-    live_not_from(&cases, false);
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_each_compiled_aggregate_check_pairs_the_bundle_itself
-#[test]
-fn test_mysql_each_compiled_aggregate_check_pairs_the_bundle_itself() {
-    let mut cases = Vec::new();
-    for function in [
-        "project_completed_semantics.derive_compiled_semantics",
-        "project_sql_emission_aggregation.build_compiled_stage",
-        "project_compiled_verification.verify_unit_body",
-        "project_completed_semantics.verify_compiled_semantics",
-    ] {
-        cases.extend([3, 17, 25].map(|form| (form, function, "COMPILED_AGGREGATE_ARGUMENT")));
-    }
-    compiled_not_from(&cases, false);
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_each_live_join_shape_check_pairs_the_statement_itself
-#[test]
-fn test_mysql_each_live_join_shape_check_pairs_the_statement_itself() {
-    let mut cases = Vec::new();
-    for function in [
-        "project_sql_emission_ast._emission_blockers",
-        "project_sql_emission_verification.verify_row_query",
-    ] {
-        cases.extend([28, 30, 31].map(|form| (form, function)));
-    }
-    live_not_from(&cases, true);
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_compiled_s14_law_pairs_the_bundle_itself
-#[test]
-fn test_mysql_compiled_s14_law_pairs_the_bundle_itself() {
-    let derive = "project_completed_semantics.derive_compiled_semantics";
-    compiled_not_from(
-        &[28, 30, 31].map(|form| (form, derive, s14_law(form))),
-        true,
-    );
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_each_live_s17_check_pairs_the_statement_itself
-#[test]
-fn test_mysql_each_live_s17_check_pairs_the_statement_itself() {
-    let mut cases = Vec::new();
-    cases.extend([32, 35, 36, 40, 43, 44].map(|f| (f, "project_sql_emission_rows._binary")));
-    cases.extend([41, 43].map(|f| (f, "project_sql_emission_rows.build_row_value")));
-    cases.extend(
-        [32, 36, 38, 41, 42, 44, 45]
-            .map(|f| (f, "project_sql_emission_verification._row_realization")),
-    );
-    live_not_from(&cases, false);
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_each_compiled_s17_check_pairs_the_bundle_itself
-#[test]
-fn test_mysql_each_compiled_s17_check_pairs_the_bundle_itself() {
-    let mut cases = Vec::new();
-    for function in [
-        "project_completed_semantics.derive_compiled_semantics",
-        "project_completed_semantics.verify_compiled_semantics",
-    ] {
-        cases.extend([32, 36, 38, 41, 43, 44, 45].map(|form| (form, function, s17_law(form))));
-    }
-    compiled_not_from(&cases, false);
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_live_verifier_pairs_an_s17_statement_itself
-#[test]
-fn test_mysql_live_verifier_pairs_an_s17_statement_itself() {
-    for (form, old, new) in [(40, "cash * 2", "cash * 3"), (41, "= -cash", "= -(-cash)")] {
-        let root = paired::project(form, Some((old, new)));
-        let _stub = paired::module_form("pairing.project_form", "project_sql_emission_rows.", form);
-        let (_, document) = paired::compile(&root, "table", "preserve");
-        assert_eq!(
-            paired::blockers(&document),
-            [(PAIRED_MAIN.to_owned(), "plan_ast_correspondence".to_owned())],
-            "{form}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_each_compiled_s17_check_refuses_a_bundle_by_itself
-///
-/// The verifier's finding of a derivation it does not confirm has no public detail
-/// (`("PIE-R1999", None)`).
-#[test]
-fn test_mysql_each_compiled_s17_check_refuses_a_bundle_by_itself() {
-    for function in [
-        "project_completed_semantics.derive_compiled_semantics",
-        "project_completed_semantics.verify_compiled_semantics",
-    ] {
-        for (form, old, new) in [
-            (40, "[\"Int\",\"2\"]", "[\"Int\",\"3\"]"),
-            (41, "c_cash", "c_\u{212a}"),
-        ] {
-            let root = paired::project(form, None);
-            let bundle = paired::bundle(&root, &paired::kind(form), "preserve");
-            let payload = paired::replaced(&bundle.payload, old, new);
-            let _reader = paired::fooled(function, form);
-            let expected = if function.ends_with("derive_compiled_semantics") {
-                ("PIE-R1999".to_owned(), None)
+        let bundle = paired::bundle(&root, &paired::kind(form), &paired::policy(form));
+        let payload = paired::replaced(&bundle.payload, old, new);
+        let (code, detail) = paired::load_refusal(&bundle, &payload);
+        if form == 40 || form == 41 {
+            assert_eq!(code, "PIE-R1008");
+            let expected = if form == 40 {
+                "COMPILED_SCALAR"
             } else {
-                refusal("PIE-R1004", s17_law(form))
+                "COMPILED_OPERATOR"
             };
-            assert_eq!(
-                paired::load_refusal(&bundle, &payload),
-                expected,
-                "{form} {function}"
-            );
-            let _ = std::fs::remove_dir_all(&root);
-        }
-    }
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_paired_bundle_failing_open_loads_as_main
-///
-/// Python's `sql_form` raising `RuntimeError("forced")` is type-enforced away (`sql_form -> bool`;
-/// the open load's other outcomes are `Err`s, `if let Ok` in `load_compiled`): the reader
-/// answering False takes the same closed load.
-#[test]
-fn test_mysql_paired_bundle_failing_open_loads_as_main() {
-    use pietto_emit::_project::forge_hooks::patch;
-    fn fail(_: &str, _: usize) -> Option<bool> {
-        Some(false)
-    }
-    for form in [1, 7] {
-        let root = paired::project(form, None);
-        let bundle = paired::bundle(&root, &paired::kind(form), "preserve");
-        let _fail = patch("pairing.sql_form", fail as fn(&str, usize) -> Option<bool>);
-        // `paired_forms.S16` is forms 0 to 2.
-        let detail = if form < 3 {
-            "COMPILED_WINDOW_STATIC"
+            assert_eq!(detail.as_deref(), Some(expected));
         } else {
-            "COMPILED_WINDOW_FUNCTION"
-        };
-        assert_eq!(
-            paired::load_refusal(&bundle, &bundle.payload),
-            refusal("PIE-R1008", detail),
-            "{form}"
+            assert_eq!(code, "PIE-R1004", "{form}: {detail:?}");
+        }
+        assert!(
+            detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("COMPILED_"))
         );
         let _ = std::fs::remove_dir_all(&root);
     }
-}
-
-/// tests/test_execution_compiled_families.py::test_mysql_compiled_window_stage_pairs_the_bundle_itself
-#[test]
-fn test_mysql_compiled_window_stage_pairs_the_bundle_itself() {
-    let root = paired::project(7, None);
-    let bundle = paired::bundle(&root, &paired::kind(7), "preserve");
-    let payload = paired::replaced(&bundle.payload, "\"min\"", "\"max\"");
-    let _stub = paired::module_form("pairing.compiled_form", "project_sql_emission_windows.", 7);
-    assert_eq!(
-        paired::load_refusal(&bundle, &payload),
-        refusal("PIE-R1004", "COMPILED_WINDOW_AGGREGATE_CASTS")
-    );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 thread_local! {

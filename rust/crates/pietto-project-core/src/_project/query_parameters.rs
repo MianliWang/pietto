@@ -67,6 +67,7 @@ pub const _VALUE_ARGUMENTS: &[(&str, Option<&[usize]>)] = &[
     ("upper", Some(&[0])),
     ("trim", Some(&[0])),
     ("contains", Some(&[0, 1])),
+    ("matches", Some(&[0, 1])),
     ("starts_with", Some(&[0])),
     ("ends_with", Some(&[0])),
     ("nullif", Some(&[0, 1])),

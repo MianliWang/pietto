@@ -1665,9 +1665,8 @@ fn native_context_binds_packet_capacity_and_rejects_retry_mutation() {
     assert_eq!(owner.context.as_ref().map(Vec::len), Some(15));
 }
 
-/// The row query whose result also selects `upper(text)`: a Text operation whose result can
-/// grow past its input.
-fn upper_artifact() -> Artifact {
+/// A Text operation whose result can grow past its input.
+fn growing_text_artifact(expression: &str) -> Artifact {
     let from = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/corpus/project/A_window_frame/rows/mysql");
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mysql_scripted/upper");
@@ -1679,7 +1678,7 @@ fn upper_artifact() -> Artifact {
     let main = std::fs::read_to_string(from.join("main.pietto")).expect("main");
     std::fs::write(
         root.join("main.pietto"),
-        main + "        shout = upper(text)\n",
+        format!("{main}        shout = {expression}\n"),
     )
     .expect("main");
     let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
@@ -1703,27 +1702,29 @@ fn upper_artifact() -> Artifact {
 /// operation identity is the artifact's own, immutable here: no retry can swap it.)
 #[test]
 fn packet_premise_rejects_tiny_capacity_and_retains_exact_operation_identity() {
-    let artifact = upper_artifact();
-    let probe = owner(&artifact, 3306, ExecutionLimits::default());
-    let needs = mysql_text_packet_requirements(&probe)
-        .map_err(|e| raised(&e))
-        .expect("needs");
-    let [(_, need)] = needs[..] else {
-        panic!("one growing operation: {}", needs.len())
-    };
-    for (capacity, admitted) in [(need - 1, false), (need, true)] {
-        let mut w = world(&artifact);
-        w.packet = capacity;
-        w.result
-            .push(col("shout", VAR_STRING, NOT_NULL, UTF8MB4_BIN));
-        let server = Server::start(w, healthy());
-        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
-        let opened = owner.open();
-        if admitted {
-            opened.map_err(|e| raised(&e)).expect("admitted");
-            owner.close();
-        } else {
-            assert_eq!(code(opened), exec("MYSQL_TEXT_PACKET_CAPACITY"));
+    for expression in ["upper(text)", "concat(text, text)"] {
+        let artifact = growing_text_artifact(expression);
+        let probe = owner(&artifact, 3306, ExecutionLimits::default());
+        let needs = mysql_text_packet_requirements(&probe)
+            .map_err(|e| raised(&e))
+            .expect("needs");
+        let [(_, need)] = needs[..] else {
+            panic!("one growing operation: {}", needs.len())
+        };
+        for (capacity, admitted) in [(need - 1, false), (need, true)] {
+            let mut w = world(&artifact);
+            w.packet = capacity;
+            w.result
+                .push(col("shout", VAR_STRING, NOT_NULL, UTF8MB4_BIN));
+            let server = Server::start(w, healthy());
+            let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+            let opened = owner.open();
+            if admitted {
+                opened.map_err(|e| raised(&e)).expect("admitted");
+                owner.close();
+            } else {
+                assert_eq!(code(opened), exec("MYSQL_TEXT_PACKET_CAPACITY"));
+            }
         }
     }
 }

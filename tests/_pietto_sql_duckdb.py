@@ -31,6 +31,8 @@ REPRESENTATIONS = {
         "storage": {"kind": "arrow_float64"},
         "domain": {"kind": "finite_float", "format": "binary64"},
     },
+    "Bytes": {"storage": {"kind": "arrow_binary"}, "domain": {"kind": "bytes"}},
+    "Json": {"storage": {"kind": "arrow_json_utf8"}, "domain": {"kind": "json"}},
     "Date": {"storage": {"kind": "arrow_date32"}, "domain": {"kind": "date"}},
     "Timestamp": {
         "storage": {"kind": "arrow_timestamp_us"},
@@ -140,6 +142,34 @@ def representation(kind: str) -> dict[str, Any]:
             "domain": {"kind": "decimal"} | pair,
         }
     return copy.deepcopy(REPRESENTATIONS[kind])
+
+
+DATA_FIELDS = (
+    ("id", "Int", False),
+    ("payload", "Bytes", True),
+    ("other", "Bytes", False),
+    ("doc", "Json", True),
+)
+DATA_HEADER = """shape Packet:
+    id: Int
+    payload: Bytes | None
+    other: Bytes
+    doc: Json | None
+
+source orders: Packet = duckdb.arrow("orders")
+"""
+DATA_BODY = """table result:
+    from orders
+    select:
+        id
+        payload
+        doc
+        equal = payload == other
+        different = payload != other
+        no_data = payload is None
+        no_doc = doc is None
+    order by id
+"""
 
 
 # Two more sources: `customers`, whose shape declares a unique key, and

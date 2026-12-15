@@ -1045,9 +1045,79 @@ def decimal_cases(expected: dict) -> None:
         )
 
 
+def current_cases(expected: dict) -> None:
+    """Apply bounded integer sign, RIGHT JOIN and current rules 5, 7 and 10."""
+    decimal_cases(expected)
+    cells = expected["cells"]
+    blocker = cells["C23"]["field beyond 38 digits forward"]["blockers"][0]
+    blocker[-1] = blocker[-1].replace(
+        "Date and Timestamp fields", "Date, Timestamp, Bytes and Json fields"
+    )
+    # TA.a is nullable with symmetric bounds of ±2**62.
+    rows = [
+        [["Int", str(identifier)], None if a is None else ["Int", str(-a)]]
+        for identifier, a, *_ in cases.T2_TABLES["TA"][1]
+    ]
+    cells["C24"]["int sign forward"] = importlib.import_module(ORACLE).complete(
+        {"$bag": rows}, [["id", "int64", False], ["t", "int64", True]], 1
+    )
+    # JO.amount matches JC.id at 5 (twice), 10 and 15. Customers 1
+    # and 20 have no orders. Preserve every unmatched customer.
+    oracle = importlib.import_module(ORACLE)
+    joined = [
+        cases.encode_row((identifier, name))
+        for identifier, name in (
+            (None, "p"),
+            (1, "a"),
+            (5, "a"),
+            (2, "x"),
+            (3, "c"),
+            (None, "a"),
+        )
+    ]
+    right = oracle.complete(
+        {"$bag": joined}, [["id", "int64", True], ["name", "string", False]], 1
+    )
+    right["O"] = oracle._joined_outcome(
+        cases.C26["right join forward"], right["O"], 1, len(joined)
+    )
+    cells["C26"]["right join forward"] = right
+    for sub in ("right join parameter forward", "right join nul forward"):
+        blocker = cells["C26"][sub]["blockers"][0]
+        blocker[-1] = (
+            blocker[-1]
+            .replace("windows, qualify, distinct,", "windows, qualify,")
+            .replace(
+                "by inner or left joins on",
+                "by cross joins or by inner, left, right or full joins on",
+            )
+            .replace(
+                "right, full and cross joins, other on conditions,",
+                "asof joins take a backward time test and optional equality keys. Other on conditions,",
+            )
+        )
+    for group, subs in (
+        ("C22", ("A1", "A2", "A3", "A4", "B1", "T1", "T2", "T3")),
+        (
+            "C24",
+            (
+                "inf minus inf forward",
+                "division forward",
+                "mixed forward",
+            ),
+        ),
+    ):
+        for sub in subs:
+            blocker = cells[group][sub]["blockers"][0]
+            blocker[-1] = blocker[-1].replace(
+                "other computed values are not available on DuckDB",
+                "for a scalar projection use a supported call such as year(day) or len(note)",
+            )
+
+
 def write_expected(path: str) -> None:
     expected = importlib.import_module(ORACLE).expected()
-    decimal_cases(expected)
+    current_cases(expected)
     Path(path).write_text(json.dumps(expected, indent=1) + "\n", encoding="utf-8")
 
 

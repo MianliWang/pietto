@@ -100,3 +100,58 @@ def test_mysql_variant_that_is_another_form_emits_it(tmp_path, form, edit, other
         paired_forms.project(tmp_path / "other", other), kind=_kind(other)
     )
     assert json.loads(result.document)["sql"] == json.loads(expected.document)["sql"]
+
+
+@pytest.mark.parametrize("form", range(len(paired_forms.FORMS)))
+def test_mysql_expressions_ignore_unrelated_source_text(tmp_path, form):
+    """Changing comments and unrelated definitions leaves the selected SQL intact."""
+    directory = paired_forms.project(tmp_path / "p", form)
+    policy = "bind-safe" if form in paired_forms.BIND_SAFE else "preserve"
+    base = _paired_compile(directory, kind=_kind(form), policy=policy)
+    assert base.status == "VERIFIED", base.document
+    main = directory / "main.pietto"
+    source = main.read_text(encoding="utf-8")
+    main.write_text(
+        "# review\n" + source + "\nshape Unused:\n    value: Int\n", encoding="utf-8"
+    )
+    (directory / "extra.pietto").write_text(
+        "shape More:\n    ok: Bool\n", encoding="utf-8"
+    )
+    changed = _paired_compile(directory, kind=_kind(form), policy=policy)
+    assert changed.status == "VERIFIED", changed.document
+    assert json.loads(changed.document)["sql"] == json.loads(base.document)["sql"]
+    _assert_mysql_replays(directory, _kind(form), "q16", policy)
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+def test_mysql_round_replays_signed_literal_operands(tmp_path, policy):
+    import _pietto_sql_emission as probe
+
+    source, contract = probe.mysql_rounding(
+        "bind_safe_literals" if policy == "bind-safe" else "preserve_literals"
+    )
+    probe.write_case(tmp_path, source)
+    (tmp_path / "contract.json").write_bytes(probe.encoded(contract))
+    _assert_mysql_replays(tmp_path, "query", "result", policy)
+
+
+def _assert_mysql_replays(directory, kind, name, policy):
+    from pietto import execution
+
+    query = execution.compile_query(
+        str(directory),
+        module="main.pietto",
+        kind=kind,
+        name=name,
+        dialect="mysql",
+        emission_contract="contract.json",
+        literal_policy=policy,
+    )
+    bundle = execution.export_bundle(query)
+    loaded = execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    assert execution.export_bundle(loaded).payload == bundle.payload

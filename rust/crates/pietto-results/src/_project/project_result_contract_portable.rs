@@ -860,9 +860,14 @@ impl<'a> _Projection<'a> {
             (key("type_resolution"), self.resolution(shape.declared)?),
         ]);
         let mut described = self.obj(pairs)?;
-        // A verified leaf has a meaning only from a bundle entry or the clock.
+        // Keep a header ordinal distinct from a source entry ordinal.
         match &leaf.meaning {
             Some(Meaning::Clock) => assign(&mut described, "meaning", text("statement_clock")),
+            Some(Meaning::UuidParameter(n)) => assign(
+                &mut described,
+                "meaning",
+                text(format!("uuid_parameter:{n}")),
+            ),
             Some(Meaning::Entry(entry)) => assign(&mut described, "meaning", int(entry.ordinal)),
             None => {}
         }

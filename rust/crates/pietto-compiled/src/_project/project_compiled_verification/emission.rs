@@ -20,7 +20,6 @@ use pietto_emit::_project::project_sql_emission_contract::{
 };
 use pietto_emit::_project::project_sql_emission_joins::JoinOutput;
 use pietto_emit::_project::project_sql_emission_nested::{self as collecting, CollectColumn};
-use pietto_emit::_project::project_sql_emission_paired as pairing;
 use pietto_emit::_project::project_sql_emission_results::PortObject;
 use pietto_emit::_project::project_sql_emission_rows::{
     self as rows, PlanRef, Realization, RowOriginal, RowValue, StageColumn,
@@ -2310,9 +2309,6 @@ impl<'a> Emission<'a> {
             .map(|a| addr(a).cloned())
             .collect::<R<_>>()?;
         let order_by = items(value.get("order_by")?)?;
-        let compiled_form = pairing::compiled_form(cx.records).is_some();
-        // A MySQL distinct-tuple count reads only in a paired form (only S11's hold one).
-        let paired = function == "count_distinct_tuple" && compiled_form;
         let expected_arguments = if column.argument.is_none() {
             0
         } else if ["string_agg", "quantile", "filtered_sum"].contains(&function) {
@@ -2328,10 +2324,8 @@ impl<'a> Emission<'a> {
         for (address, extra) in arguments.iter().skip(1).zip(&column.extra_arguments) {
             self.scalar(extra, address, Some(producer), Some(r#use), None)?;
             need(
-                grouping::argument_problem(
-                    function, extra, family, false, false, false, false, paired,
-                )
-                .is_none(),
+                grouping::argument_problem(function, extra, family, false, false, false, false)
+                    .is_none(),
                 "EMISSION_AGGREGATE_ARGUMENT",
             )?;
         }
@@ -2354,7 +2348,6 @@ impl<'a> Emission<'a> {
                     argument,
                     test,
                     family,
-                    compiled_form,
                     self.mysql_s03.contains(expression),
                     self.mysql_sums.contains(expression),
                 )
@@ -2368,7 +2361,6 @@ impl<'a> Emission<'a> {
                     self.spread_cell.as_ref() == Some(expression),
                     ranked,
                     self.mysql_s03.contains(expression),
-                    paired,
                 )
                 .is_none()
             };

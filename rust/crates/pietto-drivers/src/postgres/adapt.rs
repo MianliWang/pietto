@@ -352,13 +352,35 @@ fn utc_zone(key: &str) -> bool {
 
 fn parse_bytea(data: &[u8]) -> Result<Vec<u8>, PgError> {
     let Some(hex) = data.strip_prefix(b"\\x") else {
-        return Err(PgError::client(
-            "NotImplementedError",
-            "bytea escape format is not ported",
-        ));
+        // bytea_output=escape doubles a backslash and writes non-printable
+        // bytes as a backslash followed by exactly three octal digits.
+        let mut bytes = Vec::with_capacity(data.len());
+        let mut input = data;
+        while let Some((&byte, rest)) = input.split_first() {
+            input = rest;
+            bytes.push(match byte {
+                b'\\' => match rest {
+                    [b'\\', tail @ ..] => {
+                        input = tail;
+                        b'\\'
+                    }
+                    [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', tail @ ..] => {
+                        input = tail;
+                        (a - b'0') * 64 + (b - b'0') * 8 + (c - b'0')
+                    }
+                    _ => return Err(data_error("bad bytea escape")),
+                },
+                b' '..=b'~' => byte,
+                _ => return Err(data_error("bad bytea character")),
+            });
+        }
+        return Ok(bytes);
     };
     if hex.len() % 2 != 0 {
         return Err(data_error("odd-length bytea"));
+    }
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return Err(data_error("bad hex"));
     }
     hex.chunks(2)
         .map(|p| {
@@ -425,6 +447,9 @@ pub fn load(oid: u32, data: &[u8], tz: &Tz) -> Result<Value, PgError> {
                 .map_err(|_| data_error("invalid uuid"))?,
         ),
         17 => Value::Bytes(parse_bytea(data)?),
+        // Preserve the server's text, including whitespace, object key order
+        // and the JSON token null. SQL NULL is handled before this loader.
+        114 | 3802 => Value::Str(PyStr::from(utf8(data)?)),
         _ if element_of(oid).is_some() => load_array(data, element_of(oid).unwrap_or(25), tz)?,
         _ if text_loaded(oid) => Value::Str(PyStr::from(utf8(data)?)),
         _ => Value::Unported {

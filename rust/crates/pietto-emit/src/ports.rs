@@ -11,9 +11,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use pietto_project_base::_project::project_compiled_schema::{
-    Address, Record, Records, SchemaError, Value,
-};
+use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
 use pietto_project_core::_project::project_completed_semantics::{
     _Compiled, _CompiledRecords, CompiledScalarFact,
 };
@@ -114,7 +112,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         cell: bool,
         ranked: bool,
         mysql_s03: bool,
-        paired: bool,
     ) -> Option<(String, String)> {
         crate::_project::project_sql_emission_aggregation::resolved_argument_problem(
             function,
@@ -125,7 +122,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             cell,
             ranked,
             mysql_s03,
-            paired,
         )
     }
     fn resolved_filtered_problem(
@@ -133,12 +129,11 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         function: &str,
         inputs: &[(String, Option<Arc<Realization>>)],
         family: &str,
-        paired: bool,
         mysql_s03: bool,
         mysql_sum: bool,
     ) -> Option<(String, String)> {
         crate::_project::project_sql_emission_aggregation::resolved_filtered_problem(
-            function, inputs, family, paired, mysql_s03, mysql_sum,
+            function, inputs, family, mysql_s03, mysql_sum,
         )
     }
     fn result_realization(
@@ -166,13 +161,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     ) -> _Compiled<bool> {
         crate::_project::project_sql_emission_joins::compiled_joined_sited(records, executable)
     }
-    fn compiled_sited_problem(
-        &self,
-        records: &_CompiledRecords,
-        executable: &HashSet<Address>,
-    ) -> _Compiled<Option<String>> {
-        crate::_project::project_sql_emission_joins::compiled_sited_problem(records, executable)
-    }
     fn resolved_port_realization(
         &self,
         tag: &str,
@@ -192,9 +180,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             Ok(realized) => (Some(realized), None),
             Err((code, detail)) => (None, Some((code.to_owned(), detail.to_owned()))),
         }
-    }
-    fn compiled_form(&self, records: &Records) -> Option<usize> {
-        crate::_project::project_sql_emission_paired::compiled_form(records)
     }
     fn literal_representation(
         &self,
@@ -312,13 +297,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     > {
         crate::_project::project_sql_emission_rows::mysql_compiled_float_statement(records, entry)
     }
-    fn mysql_compiled_scalar_cells(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<indexmap::IndexMap<Address, Cell>> {
-        crate::_project::project_sql_emission_rows::mysql_compiled_scalar_cells(records, entry)
-    }
     fn mysql_compiled_typed_cells(
         &self,
         records: &_CompiledRecords,
@@ -411,7 +389,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         mysql_remainder: bool,
         mysql_division: bool,
         mysql_float: bool,
-        paired: bool,
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_binary_realization(
             family,
@@ -427,7 +404,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             mysql_remainder,
             mysql_division,
             mysql_float,
-            paired,
         )
     }
     fn resolved_cast_realization(
@@ -512,7 +488,7 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         static_values: Option<&[Option<(String, PyValue)>]>,
         rows_both_sides: bool,
         float_cell: Option<&Cell>,
-        cell: Option<&Cell>,
+        leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved {
         let symbol = pietto_ir::ir::model::SymbolId {
@@ -528,7 +504,7 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             static_values,
             rows_both_sides,
             float_cell,
-            cell,
+            leaf_operands,
             mysql_checked,
         )
     }
@@ -628,7 +604,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         mysql_remainder: bool,
         mysql_division: bool,
         mysql_float: bool,
-        paired: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // An input fact without a realization: Python's AttributeError on its `.tag`.
         let operands = operands
@@ -657,7 +632,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             mysql_remainder,
             mysql_division,
             mysql_float,
-            paired,
         )
         .map(Arc::new)
     }

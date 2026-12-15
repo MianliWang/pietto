@@ -83,8 +83,6 @@ pub struct Seen {
     pub placeholders: Vec<usize>,
     /// Every value `rows._operands` built.
     pub operands: Vec<RowValue>,
-    /// `rows.mysql_scalar_cell(plan, expression, values)`.
-    pub scalar_cell: Vec<(PlanExpr, Vec<RowValue>)>,
 }
 
 thread_local! {
@@ -100,7 +98,7 @@ type CellLaw = fn(&Ast, &ProjectSQLPlan, &PlanExpr, &[RowValue]);
 /// `build()` with every spy installed, and what the laws saw.
 pub fn spying<T>(build: impl FnOnce() -> T) -> (T, Seen) {
     SEEN.with(|seen| *seen.borrow_mut() = Seen::default());
-    let spies: [Patch; 6] = [
+    let spies: [Patch; 5] = [
         patch::<CellLaw>("rows.mysql_checked_cell", |_, _, expression, values| {
             record(|seen| {
                 seen.checked_cell
@@ -126,9 +124,6 @@ pub fn spying<T>(build: impl FnOnce() -> T) -> (T, Seen) {
             if let Ok(values) = values {
                 record(|seen| seen.operands.extend(values.iter().cloned()));
             }
-        }),
-        patch::<CellLaw>("rows.mysql_scalar_cell", |_, _, expression, values| {
-            record(|seen| seen.scalar_cell.push((expression.clone(), values.to_vec())));
         }),
     ];
     let built = build();

@@ -18,6 +18,9 @@ import pytest
 
 from _pietto_repo_facts import REPOSITORY_FACTS
 from _pietto_sql_duckdb import (
+    DATA_BODY,
+    DATA_FIELDS,
+    DATA_HEADER,
     FIELDS,
     HEADER,
     INT,
@@ -37,6 +40,7 @@ from _pietto_sql_duckdb import (
     filtered,
     joined_contract,
     narrowed,
+    representation,
     source_entry,
     statement,
     write,
@@ -181,6 +185,15 @@ FILTER_FORMS = {
         "note is not None or not (ok == True)",
         '"c2" IS NOT NULL OR (NOT "c3" = TRUE)',
     ),
+    "two_reads": ("amount >= id", '"c1" >= "c0"'),
+    "boolean": ("not ok", 'NOT "c3"'),
+    "bounds": ("id <= amount <= 10", '"c1" BETWEEN "c0" AND CAST(10 AS BIGINT)'),
+    "negated_list": (
+        "id not in (amount, 4, None)",
+        '"c0" NOT IN ("c1", CAST(4 AS BIGINT), NULL)',
+    ),
+    "empty_list": ("id in ()", "FALSE"),
+    "empty_negated_list": ("id not in ()", "TRUE"),
     "literal_on_the_left": ("-5 < amount", 'CAST(-5 AS BIGINT) < "c1"'),
 }
 
@@ -196,6 +209,47 @@ def test_literals_keep_their_type_and_sign(tmp_path: Path, case: str) -> None:
     assert (status, document["sql"]) == ("VERIFIED", prefix + sql)
     assert document["format"] == "pietto.sql-emission.v1"
     assert document["parameter_uses"] == []
+
+
+def test_distinct_filter_and_order_bind_the_written_fields(tmp_path: Path) -> None:
+    body = (
+        "query result(lo: Int, hi: Int):\n    from orders\n"
+        "    where ok and lo <= amount <= hi and id in (hi, lo)\n"
+        "    select distinct c0 = note, amount\n    order by note\n    limit 5\n"
+    )
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED"
+    assert doc["sql"] == (
+        'SELECT DISTINCT "c2" AS "c0", "c1" AS "amount" FROM temp.main."pietto_arrow_0"'
+        ' WHERE ("c3" AND "c1" BETWEEN CAST($1 AS BIGINT) AND CAST($2 AS BIGINT))'
+        ' AND "c0" IN (CAST($2 AS BIGINT), CAST($1 AS BIGINT))'
+        ' ORDER BY "pietto_arrow_0"."c2" ASC NULLS LAST LIMIT 5'
+    )
+    assert doc["ranges"][1]["subject"]["kind"] == "distinct"
+    assert [u["server_index"] for u in doc["parameter_uses"]] == [1, 2, 2, 1]
+
+
+def test_counts_of_distinct_tuples_keep_all_sources(tmp_path: Path) -> None:
+    body = (
+        "table result:\n    from orders\n    group by ok\n"
+        "    select ok, n = count_distinct(note, price), k = count_distinct(id)\n"
+        "    having n > 0\n    order by n\n"
+    )
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED"
+    pair = 'count(DISTINCT row("c2", "c4")) FILTER (WHERE "c2" IS NOT NULL AND "c4" IS NOT NULL)'
+    sql = doc["sql"]
+    assert pair in sql
+    assert sql.count(pair.replace('"c', '"pietto_arrow_0"."c')) == 2
+    assert 'count(DISTINCT "c0")' in sql
+    n, k = doc["columns"][1:]
+    assert n["representation"] == k["representation"]
+    assert n["representation"]["domain"]["min"] == "0"
+    assert n["nullable"] is k["nullable"] is False
+    assert n["correspondence"]["field"] is None
+    assert k["correspondence"]["field"] == 0
+    refs = [r["subject"] for r in doc["ranges"] if r["role"] == "column"]
+    assert refs[1:3] == refs[3:5] and refs[1] != refs[2]
 
 
 def test_a_projection_names_only_pietto_owned_identifiers(tmp_path: Path) -> None:
@@ -483,13 +537,123 @@ def _selected(value: str, parameters: str = "") -> str:
     return f"{head}\n    from orders\n    select:\n        id\n        {value}\n"
 
 
+def test_int_boundaries_and_zero_divisors(tmp_path: Path) -> None:
+    body = _selected("q = amount / 1\n        r = amount % -1")
+    status, doc = emit(write(tmp_path / "safe", body, contract()), body)
+    assert status == "VERIFIED"
+    assert '"c1" // CAST(1 AS BIGINT)' in doc["sql"]
+    assert doc["columns"][2]["representation"]["domain"] == {
+        "kind": "int_range",
+        "min": "0",
+        "max": "0",
+    }
+    for k, value in enumerate(("-amount", "amount / -1", "amount % id", "amount / id")):
+        body = _selected("x = " + value)
+        status, doc = emit(write(tmp_path / str(k), body, contract()), body)
+        assert status == "BLOCKED"
+        assert ("PIE-B1003", "duckdb_projection_not_admitted") in blockers(doc)
+
+
+def test_aggregate_guards_repeat_the_argument_origin(tmp_path: Path) -> None:
+    body = "table result:\n    from orders\n    select n = avg(id), f = sum(price), s = stddev(price)\n"
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED"
+    assert doc["sql"].count("CASE WHEN NOT isfinite(") == 3
+    for call in ('avg(CAST("c0" AS DOUBLE))', 'sum("c4")', 'stddev_samp("c4")'):
+        assert doc["sql"].count(call) == 2
+    assert all(
+        c["nullable"]
+        and c["representation"]["domain"]
+        == {"kind": "finite_float", "format": "binary64"}
+        for c in doc["columns"]
+    )
+    refs = [r["subject"] for r in doc["ranges"] if r["role"] == "column"]
+    assert refs[::2] == refs[1::2] and len(refs) == 6
+
+
+@pytest.mark.parametrize("call", ("stddev", "variance", "pvariance", "pstdev"))
+def test_integer_statistics_do_not_round_inputs_to_double(
+    tmp_path: Path, call: str
+) -> None:
+    body = f"table result:\n    from orders\n    select t = {call}(amount)\n"
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert (status, blockers(doc)) == (
+        "BLOCKED",
+        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+    )
+
+
+def test_abs_reuses_the_source_integer_range_proof(tmp_path: Path) -> None:
+    body = _selected("v = abs(id)")
+    status, doc = emit(write(tmp_path / "p", body, _bounded()), body)
+    assert status == "VERIFIED"
+    assert doc["columns"][1]["representation"]["domain"] == {
+        "kind": "int_range",
+        "min": "0",
+        "max": "5",
+    }
+    status, doc = emit(write(tmp_path / "q", body, contract()), body)
+    assert status == "BLOCKED"
+    assert blockers(doc) == [("PIE-B1003", "duckdb_arithmetic_range_not_proved")]
+
+
+def test_scalar_parameters_and_tokens_follow_sql_order(tmp_path: Path) -> None:
+    body = (
+        "query result(minimum: Int, fallback: Int):\n"
+        "    from orders\n    where id >= minimum\n"
+        "    select t = amount if ok else fallback, s = Text(amount), zero = nullif(amount, minimum)\n"
+    )
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED"
+    assert doc["sql"] == (
+        'SELECT CASE WHEN "c3" THEN "c1" ELSE CAST($1 AS BIGINT) END AS "t", '
+        'CAST("c1" AS VARCHAR) AS "s", nullif("c1", CAST($2 AS BIGINT)) AS "zero" '
+        'FROM temp.main."pietto_arrow_0" WHERE "c0" >= CAST($2 AS BIGINT)'
+    )
+    assert [u["server_index"] for u in doc["parameter_uses"]] == [1, 2, 2]
+    assert [u["owner"]["parameter"] for u in doc["parameter_uses"]] == [1, 0, 0]
+    assert [c["nullable"] for c in doc["columns"]] == [False, False, True]
+    assert all(c["correspondence"]["computed"] for c in doc["columns"])
+
+
+def test_group_key_scalars_and_distinct_calls(tmp_path: Path) -> None:
+    for i, selection in enumerate(
+        (
+            "group by note\n    select note, size = len(note), n=count()",
+            "select distinct size = len(note)",
+        )
+    ):
+        body = f"table result:\n    from orders\n    {selection}\n"
+        status, doc = emit(write(tmp_path / str(i), body, contract()), body)
+        assert status == "VERIFIED"
+        assert 'length("c2") AS "size"' in doc["sql"]
+        assert doc["sql"].startswith("SELECT DISTINCT ") == bool(i)
+
+
+@pytest.mark.parametrize(
+    "expr", ("coalesce(cost, big)", "len(trim(note))", 'lpad(note, amount, "0")')
+)
+def test_scalar_projection_requires_direct_exact_inputs(
+    tmp_path: Path, expr: str
+) -> None:
+    body = _selected("x = " + expr)
+    root = (
+        _typed(tmp_path / "p", body, contract(source_entry(fields=TYPED_FIELDS)))
+        if "cost" in expr
+        else write(tmp_path / "p", body, contract())
+    )
+    status, doc = emit(root, body)
+    assert status == "BLOCKED"
+    assert blockers(doc) == [("PIE-B1003", "duckdb_projection_not_admitted")]
+
+
 # Each refused value is on line 14, after `id`, but the aggregate's on 13.
 ARITHMETIC_REFUSALS = {
     "beyond_signed_64": (_selected("t = amount * 10000000000000000"), "range"),
     "int_parameter": (_selected("t = amount + k", "k: Int"), "range"),
     "mixed_types": (_selected("t = amount + 1.5"), "projection"),
     "nested": (_selected("t = amount + id + 1"), "projection"),
-    "int_sign": (_selected("t = -amount"), "projection"),
+    "unsafe_division": (_selected("t = id / amount"), "projection"),
     # A value that reads no field is a constant, as `t = 1.5` is.
     "signed_literal": (_selected("t = -1.5"), "projection"),
     "literals": (_selected("t = 1 + 2"), "projection"),
@@ -520,24 +684,54 @@ def test_unadmitted_arithmetic_is_blocked(tmp_path: Path, case: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("expr", "parameters", "precision", "scale"),
+    (
+        ("cost + cost", "", 13, 2),
+        ("cost * cost", "", 24, 4),
+        ("cost * 2", "", 31, 2),
+        ("+cost", "", 12, 2),
+        ("-cost", "", 12, 2),
+        ("id * cost", "", 31, 2),
+        ("cost - id", "", 22, 2),
+        ("cost + p", "p: Decimal(12, 2)", 13, 2),
+        ("cost * p", "p: Decimal(18, 5)", 30, 7),
+        ("cost + p", "p: Decimal(8, 5)", 16, 5),
+    ),
+)
+def test_decimal_arithmetic_proves_exact_arrow_shape(
+    tmp_path: Path, expr: str, parameters: str, precision: int, scale: int
+) -> None:
+    body = _selected("t = " + expr, parameters)
+    status, doc = emit(_typed(tmp_path / "p", body), body)
+    assert status == "VERIFIED"
+    column = doc["columns"][1]
+    shape = dict(precision=precision, scale=scale)
+    assert column["logical_type"]["parameters"] == shape
+    assert column["representation"] == dict(
+        storage=dict(kind="arrow_decimal128", **shape),
+        domain=dict(kind="decimal", **shape),
+        nullable=True,
+    )
+    if "*" in expr or " + " in expr or " - " in expr:
+        assert doc["sql"].count(" AS DECIMAL(38,") == 2
+        assert f' AS DECIMAL({precision},{scale})) AS "t"' in doc["sql"]
+
+
+@pytest.mark.parametrize(
     ("value", "parameters"),
     (
-        ("cost + cost", ""),
         ("big - big", ""),
-        ("cost * cost", ""),
         ("cost + big", ""),
-        ("cost * 2", ""),
-        ("-cost", ""),
-        ("cost + p", "p: Decimal(12, 2)"),
+        ("big * 2", ""),
+        ("cost * big", ""),
+        ("big + p", "p: Decimal(12, 2)"),
     ),
 )
 def test_decimal_arithmetic_is_refused_at_the_result_field(
     tmp_path: Path, value: str, parameters: str
 ) -> None:
-    """Arithmetic takes `Int` or `Float` operands only: a `Decimal` field
-    beside itself, another `Decimal`, an `Int` literal or a `Decimal`
-    parameter, or under a sign, is rule 7's at the result field, and the
-    parameter that only it reads is rule 9's too."""
+    """A result outside Decimal128 stays refused. A parameter that only
+    the unsupported operation reads keeps the independent rule 9 blocker."""
     body = _selected(f"t = {value}", parameters)
     status, document = emit(_typed(tmp_path / "p", body), body)
     expected = [("PIE-B1003", "duckdb_projection_not_admitted")]
@@ -711,9 +905,6 @@ SHAPE_REFUSED = ("PIE-B1003", "duckdb_relation_shape_not_admitted")
 @pytest.mark.parametrize(
     "join",
     (
-        "right join customers on orders.amount == customers.id",
-        "full join customers on orders.amount == customers.id",
-        "cross join customers",
         "inner join customers on orders.amount < customers.id",
         "inner join customers on orders.amount != customers.id",
         "inner join customers on orders.amount == orders.id",
@@ -832,12 +1023,13 @@ _LEFT = "left join buyers on buyers.id == orders.id"
             23,
         ),
         ((f"where {_ANY}",), (21, 11), 21),
-        # A refused JOIN before it is the first refused stage.
         (
             ("right join buyers on buyers.id == orders.id", f"where {_ANY}"),
-            (21, 5),
+            (22, 11),
             22,
         ),
+        # A refused JOIN before it is the first refused stage.
+        (("right join buyers on buyers.id < orders.id", f"where {_ANY}"), (21, 5), 22),
     ),
 )
 def test_an_any_filter_is_rule_5_at_the_any(
@@ -927,25 +1119,112 @@ CHAINED = """table result:
 """
 
 
-@pytest.mark.parametrize(("first", "second"), (("inner", "left"), ("left", "inner")))
-def test_arithmetic_is_nullable_by_the_kind_of_its_own_reads_join(
+@pytest.mark.parametrize(
+    ("first", "second"),
+    (
+        ("inner", "left"),
+        ("left", "inner"),
+        ("left", "right"),
+        ("full", "left"),
+        ("inner", "full"),
+        ("right", "inner"),
+    ),
+)
+def test_arithmetic_follows_outer_nulls_across_join_stages(
     tmp_path: Path, first: str, second: str
 ) -> None:
-    """In a chain of JOINs, arithmetic over a read is nullable when that
-    read's own JOIN is a LEFT JOIN, whatever the kind of the JOIN before or
-    after it."""
-    body = CHAINED.format(first, second)
+    """Extending a prefix makes all earlier reads nullable, including the first."""
+    body = (
+        CHAINED.format(first, second)
+        + "        cid = customers.id\n        bid = buyers.id\n"
+    )
     document = narrowed(joined_contract())
     status, emitted = emit(write(tmp_path / "p", body, document, JOINED_HEADER), body)
     assert status == "VERIFIED", emitted
+    prefix = second in ("right", "full")
+    orders = first in ("right", "full") or prefix
+    customers = first in ("left", "full") or prefix
+    buyers = second in ("left", "full")
+    expected = {
+        "id": orders,
+        "c": orders or customers,
+        "b": orders or buyers,
+        "cid": customers,
+        "bid": buyers,
+    }
     assert [
         (c["label"], c["nullable"], c["representation"]["nullable"])
         for c in emitted["columns"]
-    ] == [
-        ("id", False, False),
-        ("c", first == "left", first == "left"),
-        ("b", second == "left", second == "left"),
-    ]
+    ] == [(name, flag, flag) for name, flag in expected.items()]
+    assert emitted["sql"].endswith(
+        f' {first.upper()} JOIN temp.main."pietto_arrow_1" ON "c5" = "c1"'
+        f' {second.upper()} JOIN temp.main."pietto_arrow_2" ON "c8" = "c0"'
+    )
+
+
+def test_cross_join_has_no_on_or_predicate_subject(tmp_path: Path) -> None:
+    body = """table result:
+    from orders
+    cross join customers
+    select:
+        id = orders.id
+        cid = customers.id
+"""
+    status, emitted = _joined(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"] == (
+        'SELECT "c0" AS "id", "c5" AS "cid" FROM temp.main."pietto_arrow_0"'
+        ' CROSS JOIN temp.main."pietto_arrow_1"'
+    )
+    assert not any(c["nullable"] for c in emitted["columns"])
+
+
+def test_asof_uses_both_authored_and_later_reads_in_order(tmp_path: Path) -> None:
+    header = (
+        TYPED_HEADER.replace(
+            "    big: Decimal(38, 10)",
+            "    big: Decimal(38, 10)\n    key = unique(id, at)",
+        )
+        + 'source later: Event = duckdb.arrow("later")\n'
+    )
+    body = """table result:
+    from orders
+    asof left join later on later.id == orders.id and later.at <= orders.at
+    select id = orders.id, matched = later.id
+"""
+    for limit in (29, 28):
+        document = contract(
+            source_entry(fields=TYPED_FIELDS),
+            source_entry("later", fields=TYPED_FIELDS),
+        )
+        # Two source/prelude nodes, four output nodes, two JOIN nodes,
+        # seven ON nodes, AND NOT ANY and its eleven-node predicate.
+        document["environment"].append(statement("resource_limits", {"nodes": limit}))
+        root = write(tmp_path / str(limit), body, document, header)
+        status, emitted = emit(root, body)
+        if limit == 28:
+            assert status == "BLOCKED"
+            assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
+            continue
+        assert status == "VERIFIED", emitted
+        sql = emitted["sql"]
+        assert sql == (
+            'SELECT "c0" AS "id", "c5" AS "matched" FROM temp.main."pietto_arrow_0"'
+            ' LEFT JOIN temp.main."pietto_arrow_1" ON "c5" = "c0" AND "c7" <= "c2"'
+            ' AND NOT EXISTS (SELECT 1 FROM temp.main."pietto_arrow_1" AS "later" WHERE '
+            '"pietto_arrow_0"."c0" = "later"."c5" AND "pietto_arrow_0"."c2" >= "later"."c7"'
+            ' AND "later"."c7" > "pietto_arrow_1"."c7")'
+        )
+        spans = emitted["ranges"]
+        assert [(r["start"], r["end"]) for r in spans] == list(
+            zip(
+                [0] + [r["end"] for r in spans[:-1]],
+                [r["start"] for r in spans[1:]] + [len(sql)],
+            )
+        )
+        reads = [r for r in spans if sql[r["start"] : r["end"]] == '"pietto_arrow_1"']
+        assert len(reads) == 2 and reads[0]["subject"] == reads[1]["subject"]
+        assert [c["nullable"] for c in emitted["columns"]] == [False, True]
 
 
 @pytest.mark.parametrize("key", ("day", "at", "cost", "big"))
@@ -1060,12 +1339,13 @@ def test_field_rules_report_their_first_field_in_rule_order(
 
 B2_SUGGESTIONS = {
     "duckdb_relation_shape_not_admitted": (
-        "DuckDB emission admits duckdb.arrow source reads joined by inner or"
-        " left joins on equalities of fields of one type, such as inner join"
+        "DuckDB emission admits duckdb.arrow source reads joined by cross joins or"
+        " by inner, left, right or full joins on equalities of fields of one type, such as inner join"
         " customers on orders.customer_id == customers.id, then where, group"
-        " by, having, select, order by and limit; right, full and cross joins,"
-        " other on conditions, Decimal join keys of different precision or scale,"
-        " windows, qualify, distinct,"
+        " by, having, select, order by and limit;"
+        " asof joins take a backward time test and optional equality keys."
+        " Other on conditions, Decimal join keys of different precision or scale,"
+        " windows, qualify,"
         " set operations, relation lets and derived sources are not available"
         " on DuckDB"
     ),
@@ -1081,8 +1361,8 @@ B2_SUGGESTIONS = {
         "select source fields directly, or group by keys and aggregates of"
         " fields, such as select: customer, total = sum(amount), or add,"
         " subtract or multiply two Int or two Float values, one at least a"
-        " field or key, such as net = price - discount; other computed values"
-        " are not available on DuckDB"
+        " field or key, such as net = price - discount; for a scalar projection use a"
+        " supported call such as year(day) or len(note)"
     ),
     "duckdb_arithmetic_range_not_proved": (
         "narrow the int_range of each Int field this value reads so that"
@@ -1091,7 +1371,7 @@ B2_SUGGESTIONS = {
         " may hold any signed 64-bit value"
     ),
     "duckdb_aggregate_not_admitted": (
-        "use count(), count(field), sum of an Int field, or min or max of an Int,"
+        "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int,"
         " Float, Decimal, Date or Timestamp field. With one source read and no"
         " joins, sum also accepts a Decimal field. Other aggregates and computed"
         " arguments are not available on DuckDB"
@@ -1118,7 +1398,7 @@ B2_SUGGESTIONS = {
         " comparison or in selected arithmetic"
     ),
     "duckdb_field_type_not_admitted": (
-        "DuckDB emission reads Int, Text, Bool, Float, Date and Timestamp fields"
+        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, Bytes and Json fields"
         " and Decimal(p, s) fields with p at most 38"
     ),
 }
@@ -1180,7 +1460,8 @@ def test_bind_safe_and_other_families_are_blocked(tmp_path: Path) -> None:
             FIELD0 + "/storage",
             {"kind": "pg_int8"},
             "Storage kind must be one of: arrow_int64, arrow_bool, arrow_string,"
-            " arrow_float64, arrow_date32, arrow_timestamp_us, arrow_decimal128.",
+            " arrow_float64, arrow_date32, arrow_timestamp_us, arrow_decimal128,"
+            " arrow_binary, arrow_json_utf8.",
         ),
     ),
 )
@@ -1573,6 +1854,9 @@ TYPED_REFUSALS = {
             ("decimal_scale_beyond_38", "big > 0.00000000001"),
         )
     },
+    "incompatible_decimal_columns": ("where cost > big", "", FILTER),
+    "incompatible_decimal_list": ("where cost in (big, 0)", "", FILTER),
+    "incompatible_decimal_bounds": ("where big <= cost <= 1", "", FILTER),
     "decimal_parameter_of_another_scale": (
         "where cost > other",
         "other: Decimal(12, 3)",
@@ -1751,3 +2035,113 @@ def test_compile_query_is_built_from_the_verified_document(tmp_path: Path) -> No
 
 
 # Arithmetic columns that break a rule of the route's SQL.
+
+
+def test_data_columns_retain_distinct_domains_through_projection(
+    tmp_path: Path,
+) -> None:
+    document = contract(source_entry(fields=DATA_FIELDS))
+    status, emitted = emit(
+        write(tmp_path / "p", DATA_BODY, document, DATA_HEADER), DATA_BODY
+    )
+    assert status == "VERIFIED", emitted
+    assert [c["logical_type"]["name"] for c in emitted["columns"]] == [
+        "Int",
+        "Bytes",
+        "Json",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool",
+    ]
+    assert [c["nullable"] for c in emitted["columns"]] == [
+        False,
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert [c["representation"] for c in emitted["columns"][1:3]] == [
+        {
+            "storage": {"kind": "arrow_binary"},
+            "nullable": True,
+            "domain": {"kind": "bytes"},
+        },
+        {
+            "storage": {"kind": "arrow_json_utf8"},
+            "nullable": True,
+            "domain": {"kind": "json"},
+        },
+    ]
+    for i, wrong_kind in ((1, "Text"), (3, "Text"), (3, "Bytes")):
+        wrong = contract(source_entry(fields=DATA_FIELDS))
+        wrong["sources"][0]["fields"][i]["representation"] = representation(
+            wrong_kind
+        ) | {"nullable": True}
+        status, emitted = emit(
+            write(tmp_path / f"p{i}{wrong_kind}", DATA_BODY, wrong, DATA_HEADER),
+            DATA_BODY,
+        )
+        assert (status, blockers(emitted)) == (
+            "BLOCKED",
+            [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+        )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    (
+        "where doc == doc\n    select id",
+        "where doc != doc\n    select id",
+        "select equal = doc == doc",
+        "select equal = same_value(doc, doc)",
+        "group by doc\n    select doc, n = count()",
+        "select distinct doc",
+        "select doc\n    order by doc",
+        "select n = count_distinct(doc)",
+        "where payload < other\n    select id",
+        "where payload == doc\n    select id",
+    ),
+)
+def test_json_has_no_implicit_text_comparison_or_quotient(
+    tmp_path: Path, tail: str
+) -> None:
+    body = f"table result:\n    from orders\n    {tail}\n"
+    document = contract(source_entry(fields=DATA_FIELDS))
+    status, emitted = emit(write(tmp_path / "p", body, document, DATA_HEADER), body)
+    assert status == "BLOCKED", emitted
+    assert not emitted.get("sql")
+    assert emitted.get("diagnostics") or blockers(emitted)
+
+
+def test_join_aggregate_cannot_compare_a_json_key_implicitly(tmp_path: Path) -> None:
+    body = """table result:
+    from orders
+    let other_read = orders
+    inner join other_read on orders.id == other_read.id
+    select n = count()
+"""
+    # Aggregation would check even an unrelated declared unique key.
+    header = DATA_HEADER.replace(
+        "    doc: Json | None", "    doc: Json | None\n    key = unique(doc)"
+    )
+    document = contract(source_entry(fields=DATA_FIELDS))
+    status, emitted = emit(write(tmp_path / "p", body, document, header), body)
+    assert status == "BLOCKED" and not emitted.get("sql")
+    assert blockers(emitted) == [SHAPE_REFUSED]
+
+
+def test_regex_is_an_explicit_duckdb_call_with_real_bound_parameters(
+    tmp_path: Path,
+) -> None:
+    body = """query result(pattern: Text):
+    from orders
+    where matches(note, pattern)
+    select hit = matches(note, pattern)
+"""
+    status, emitted = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"].count('regexp_matches("c2", CAST($1 AS VARCHAR))') == 2
+    assert [p["server_index"] for p in emitted["parameter_uses"]] == [1, 1]

@@ -274,8 +274,6 @@ const NOW_SQL: &str = "(statement_timestamp() AT TIME ZONE 'UTC')";
 /// progress file.
 #[test]
 fn test_now_is_one_utc_statement_snapshot_evaluated_at_execution() {
-    use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::status_and_blockers;
-
     let all = cases(
         FIXTURE,
         FILE,
@@ -285,31 +283,31 @@ fn test_now_is_one_utc_statement_snapshot_evaluated_at_execution() {
     for (id, calls) in all {
         let target = param(&id, &["postgres", "mysql"]);
         let case = build_case(&calls[0]);
-        if target == "mysql" {
-            assert!(case.outcome.status == "BLOCKED" && case.outcome.artifact.is_none());
-            assert_eq!(
-                status_and_blockers(&document(&case)).1,
-                [(
-                    "PIE-B1003".to_owned(),
-                    "scalar_call_signature_not_admitted".to_owned()
-                )],
-                "{id}"
-            );
-            continue;
-        }
         assert!(verified(&case), "{id}");
         let sql = std::str::from_utf8(&case.artifact().rendered.sql).expect("UTF-8");
-        assert_eq!(sql.matches(NOW_SQL).count(), 3, "{id}");
-        assert!(
-            sql.contains(&format!("WHERE (\"s0\".\"stamp\" <= {NOW_SQL})")),
-            "{id}"
-        );
-        assert!(
-            sql.contains(&format!(
-                "{NOW_SQL} AS \"seen\", CAST({NOW_SQL} AS date) AS \"day\""
-            )),
-            "{id}"
-        );
+        if target == "mysql" {
+            assert_eq!(sql.matches("UTC_TIMESTAMP(6)").count(), 3, "{id}");
+            assert!(
+                sql.contains("WHERE (`s0`.`stamp` <= UTC_TIMESTAMP(6))"),
+                "{id}"
+            );
+            assert!(
+                sql.contains("UTC_TIMESTAMP(6) AS `seen`, DATE(UTC_TIMESTAMP(6)) AS `day`"),
+                "{id}"
+            );
+        } else {
+            assert_eq!(sql.matches(NOW_SQL).count(), 3, "{id}");
+            assert!(
+                sql.contains(&format!("WHERE (\"s0\".\"stamp\" <= {NOW_SQL})")),
+                "{id}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "{NOW_SQL} AS \"seen\", CAST({NOW_SQL} AS date) AS \"day\""
+                )),
+                "{id}"
+            );
+        }
         let public = document(&case);
         let Value::Array(columns) = field(&public, "columns") else {
             panic!("columns")
@@ -328,95 +326,32 @@ fn test_now_is_one_utc_statement_snapshot_evaluated_at_execution() {
     }
 }
 
-/// `getattr(expression, "callee_symbol", None)`.
-fn callee_symbol(
-    expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
-) -> Option<&pietto_ir::ir::model::SymbolId> {
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
-    match expression {
-        E::ProjectSQLScalarCall(call) => Some(&*call.callee_symbol),
-        E::ProjectSQLAggregateArgumentCall(call) => Some(&*call.callee_symbol),
-        _ => None,
-    }
-}
-
-/// tests/test_sql_project_scalar_expressions.py::test_mysql_lpad_and_now_cell_laws_keep_their_own_conditions
-///
-/// The laws are asked directly over the recorded worlds' real plans; the `forge-hooks` spies
-/// stand for Python's `spied_operands` and `spied` (`rows._operands`, `rows.mysql_scalar_cell`).
+/// A change in clause or neighboring expression no longer invalidates
+/// a call with the same proven inputs. Keep the old statement witnesses.
 #[test]
-fn test_mysql_lpad_and_now_cell_laws_keep_their_own_conditions() {
-    use pietto_emit::_project::project_sql_emission_rows::{
-        RowValue, mysql_operand_kind, mysql_scalar_place,
-    };
-    use pietto_ir::ir::model::SymbolNamespace;
-
-    use crate::forge::plan_of;
-    use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::spying;
-
-    let function = "test_mysql_lpad_and_now_cell_laws_keep_their_own_conditions";
-    let groups = cases(FIXTURE, FILE, function);
-    assert_eq!(groups.len(), 10);
-    for (id, calls) in &groups {
-        let guard = id
-            .trim_start_matches('[')
-            .split('-')
-            .next()
-            .expect("a guard");
-        let kind = match guard {
-            "grouped_select" | "ordered_capture_body" | "limited_capture_body" => "place",
-            "joined_or_named_column" => "operand",
-            "grouped_key" => "grouped",
-            other => panic!("guard {other}"),
+fn mysql_scalar_calls_use_their_own_arguments() {
+    for (id, calls) in cases(
+        FIXTURE,
+        FILE,
+        "test_mysql_lpad_and_now_cell_laws_keep_their_own_conditions",
+    ) {
+        let case = build_case(&calls[0]);
+        let refusal = if id.starts_with("[grouped_select-") {
+            Some("aggregate_composition_not_admitted_on_target")
+        } else if id.contains("_capture_body-") {
+            Some("mysql_correlated_order_or_limit_read_not_admitted")
+        } else {
+            None
         };
-        let (case, seen) = spying(|| build_case(&calls[0]));
-        if kind == "grouped" {
-            assert_eq!(
-                case.outcome.status, "VERIFIED",
-                "{id}: {:?}",
-                case.outcome.blockers
-            );
-            let reads: Vec<&RowValue> = (seen.operands.iter())
-                .filter(|value| {
-                    matches!(value, RowValue::SQLStageReference(read) if read.column.aggregate.is_some())
-                })
-                .collect();
-            assert!(!reads.is_empty(), "{id}");
-            for read in reads {
-                let RowValue::SQLStageReference(column) = read else {
-                    unreachable!()
-                };
-                assert!(column.column.field.is_some(), "{id}");
-                assert_eq!(mysql_operand_kind(read), "other", "{id}");
-            }
-            continue;
-        }
-        assert_eq!(case.outcome.status, "BLOCKED", "{id}");
-        if kind == "operand" {
-            let asked: Vec<&Vec<RowValue>> = (seen.scalar_cell.iter())
-                .filter(|(expression, _)| {
-                    callee_symbol(expression).is_some_and(|symbol| symbol.name == "lpad")
-                })
-                .map(|(_, values)| values)
-                .collect();
-            assert!(!asked.is_empty(), "{id}");
-            for values in asked {
-                assert_eq!(mysql_operand_kind(&values[0]), "other", "{id}");
-            }
-            continue;
-        }
-        let plan = plan_of(&case);
-        let calls: Vec<_> = (plan.expressions.iter())
-            .filter(|expression| {
-                callee_symbol(expression).is_some_and(|symbol| {
-                    symbol.namespace == SymbolNamespace::Callable
-                        && matches!(symbol.name.as_str(), "lpad" | "now")
-                })
-            })
-            .collect();
-        assert!(!calls.is_empty(), "{id}");
-        for call in calls {
-            assert_eq!(mysql_scalar_place(&case.ast, &plan, call), None, "{id}");
+        if let Some(detail) = refusal {
+            assert!(case.outcome.artifact.is_none(), "{id}");
+            let [blocker] = case.outcome.blockers.as_slice() else {
+                panic!("{id}: {:?}", case.outcome.blockers);
+            };
+            assert_eq!(blocker.code, "PIE-B1003");
+            assert_eq!(blocker.detail, detail, "{id}");
+        } else {
+            assert!(verified(&case), "{id}: {:?}", case.outcome.blockers);
         }
     }
 }

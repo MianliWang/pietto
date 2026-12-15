@@ -62,6 +62,7 @@ pub const HEADER_PHYSICAL: &[(&str, &[(&str, &str)])] = &[
             ("Decimal", "my_decimal"),
             ("Date", "my_date"),
             ("Timestamp", "my_datetime"),
+            ("UUID", "my_uuid_bytes"),
         ],
     ),
 ];
@@ -1036,6 +1037,11 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
 pub fn anchor_suffix(physical: &str, storage: Option<(i64, i64)>) -> Result<String, Raised> {
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::hit("project_sql_emission_parameters.anchor_suffix");
+    if physical == "my_uuid_bytes" {
+        // The native parameter carries a canonical UUID string. Swap flag
+        // zero retains all sixteen bytes in standard order.
+        return Ok(", 0)".to_owned());
+    }
     let find = |table: &[(&str, &'static str)]| {
         table
             .iter()

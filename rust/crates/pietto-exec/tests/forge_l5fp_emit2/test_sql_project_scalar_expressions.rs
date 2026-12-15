@@ -80,8 +80,8 @@ fn not_null(column: &Value) -> bool {
 
 /// tests/test_sql_project_scalar_expressions.py::test_now_is_one_utc_statement_snapshot_evaluated_at_execution
 ///
-/// The compiled bundle and live template half; the emission half (MySQL's refusal, PostgreSQL's
-/// SQL and columns) is pietto-emit's `forge_l5fp_emit2` test of the same name.
+/// Check the compiled bundle and live template for both targets. The corresponding
+/// pietto-emit test checks SQL and column metadata.
 #[test]
 fn test_now_is_one_utc_statement_snapshot_evaluated_at_execution() {
     let all = cases(
@@ -89,17 +89,22 @@ fn test_now_is_one_utc_statement_snapshot_evaluated_at_execution() {
         "test_now_is_one_utc_statement_snapshot_evaluated_at_execution",
     );
     assert_eq!(all.len(), 2);
-    for (id, calls) in all.iter().filter(|(id, _)| target(id) == "postgres") {
+    for (id, calls) in &all {
+        let clock = if target(id) == "postgres" {
+            NOW_SQL
+        } else {
+            "UTC_TIMESTAMP(6)"
+        };
         let outcome = emit(&calls[0]);
         assert_verified(&outcome, id);
         let live = artifact(&outcome);
         let sql = sql_of(&live);
         assert_eq!(
-            String::from_utf8_lossy(&sql).matches(NOW_SQL).count(),
+            String::from_utf8_lossy(&sql).matches(clock).count(),
             3,
             "{id}"
         );
-        assert_eq!(compiled(&live).0, "postgres", "{id}");
+        assert_eq!(compiled(&live).0, target(id), "{id}");
         let template = prepare_live_template(&live, None, None, &supported())
             .unwrap_or_else(|_| panic!("prepare_live_template"));
         assert_eq!(sql_of(&template.artifact), sql, "{id}");

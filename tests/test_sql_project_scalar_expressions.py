@@ -27,9 +27,159 @@ def emit(tmp_path, target, body, policy="preserve_literals", *, imported=None):
     return probe.compile_case(tmp_path, source, item["contract"], policy)
 
 
-# PostgreSQL project SQL also joins Text; MySQL project SQL refuses `concat`
-# (test_mysql_project_sql_refuses_concat).
-POSTGRES_TEXT_GROWTH_BODY = """table result:
+def _verify_execution_replay(tmp_path, target, kind, policy="preserve_literals"):
+    from pietto import execution
+
+    query = execution.compile_query(
+        tmp_path,
+        module="main.pietto",
+        kind=kind,
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+        literal_policy="preserve" if policy == "preserve_literals" else "bind-safe",
+    )
+    bundle = execution.export_bundle(query)
+    loaded = execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    assert execution.export_bundle(loaded).payload == bundle.payload
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+@pytest.mark.parametrize(
+    ("storage", "width", "digits"),
+    (("my_smallint", 16, 5), ("my_int", 32, 10), ("my_bigint", 64, 19)),
+)
+def test_mysql_decimal_expressions_follow_physical_width(
+    tmp_path, policy, storage, width, digits
+):
+    source, contract = probe.mysql_arithmetic(policy)
+    key = contract["sources"][0]["fields"][0]["representation"]
+    key["storage"]["kind"] = storage
+    key["domain"].update(min=str(-(1 << (width - 1))), max=str((1 << (width - 1)) - 1))
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
+    result = json.loads(data)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count("?") == (2 if policy == "bind_safe_literals" else 0)
+    assert probe.decode_public(data) == result
+    fields = [c["representation"] for c in result["columns"][1:]]
+    expected = [
+        (11, 3),
+        (11, 3),
+        (9 + digits, 2),
+        (max(7, digits) + 3, 2),
+        (9, 2),
+        (9, 2),
+        (29, 2),
+        (23, 2),
+    ]
+    for field, (precision, scale) in zip(fields, expected, strict=True):
+        assert field["storage"] == dict(
+            kind="my_decimal", precision=precision, scale=scale
+        )
+        assert field["domain"] == dict(kind="decimal", precision=precision, scale=scale)
+    # Binary arithmetic retains the semantic unknown. Signs preserve the
+    # source's declared nullability, and both map to nullable Arrow fields.
+    assert [field["nullable"] for field in fields] == ["unknown"] * 4 + [True, True] + [
+        "unknown"
+    ] * 2
+
+
+@pytest.mark.parametrize(
+    ("precision", "factor", "digits"),
+    ((45, "2", 20), (46, "2", 20), (46, "id", 19), (47, "id", 19)),
+)
+def test_mysql_decimal_product_never_silently_caps_precision(
+    tmp_path, precision, factor, digits
+):
+    source, contract = probe.mysql_decimal_sum(precision, 30)
+    source = source.replace("sum(money)", f"{factor} * money")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    if precision + digits > 65:
+        assert result["status"] == "BLOCKED"
+        blocker = result["blockers"][0]
+        assert blocker["code"] == "PIE-B1002"
+        assert blocker["subject"]["detail"] == "decimal_result_outside_physical_range"
+    else:
+        assert result["status"] == "VERIFIED"
+        assert result["columns"][0]["representation"]["storage"] == dict(
+            kind="my_decimal", precision=65, scale=30
+        )
+
+
+def test_mysql_decimal_uses_native_width_of_a_signed_header_parameter(tmp_path):
+    source, contract = probe.mysql_decimal_sum(9, 2)
+    source = source.replace("query result:", "query result(factor: Int):").replace(
+        "total = sum(money)", "a = money + factor, b = factor * money"
+    )
+    contract["environment"].append(
+        dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+    )
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count("CAST(? AS SIGNED)") == 2
+    assert [c["representation"]["storage"]["precision"] for c in result["columns"]] == [
+        23,
+        29,
+    ]
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_decimal_round_anchors_scale_and_float_round_handles_ties(
+    tmp_path, policy
+):
+    source, contract = probe.mysql_rounding(policy)
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
+    result = json.loads(data)
+    assert result["status"] == "VERIFIED"
+    sql = result["sql"]
+    assert sql.count("CAST(ROUND(") == 4
+    assert sql.count("TRUNCATE(") == 9
+    assert sql.count("(-CAST(2.5e0 AS DOUBLE))") == 5
+    assert sql.count("(+CAST(3.5e0 AS DOUBLE))") == 5
+    assert probe.decode_public(data) == result
+    # The scale is structural, even in a bind-safe query.
+    assert "?" not in sql
+    fields = [c["representation"] for c in result["columns"][1:]]
+    assert all(f["nullable"] is True for f in fields[:5])
+    assert all(f["nullable"] is False for f in fields[5:])
+    assert all(f["storage"] == {"kind": "my_double"} for f in fields[4:])
+    for field, (p, s) in zip(fields[:4], [(8, 0), (9, 1), (8, 0), (9, 2)], strict=True):
+        assert field["storage"] == dict(kind="my_decimal", precision=p, scale=s)
+        assert field["domain"] == dict(kind="decimal", precision=p, scale=s)
+        assert f" AS DECIMAL({p},{s}))" in sql
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_float_round_reuses_one_literal_site(tmp_path, policy):
+    source, contract = probe.mysql_rounding(policy)
+    source = source.replace("round(ratio)", "round(1.5)")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
+    result = probe.decode_public(data)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count("CAST(1.5e0 AS DOUBLE)") == 5
+    assert not result["parameter_uses"]
+
+
+def test_mysql_float_round_rejects_repeated_nested_calls(tmp_path):
+    source, contract = probe.mysql_rounding("preserve_literals")
+    source = source.replace("round(ratio)", "round(round(ratio))")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    assert result["status"] == "BLOCKED"
+    assert (
+        result["blockers"][0]["subject"]["detail"]
+        == "scalar_call_signature_not_admitted"
+    )
+
+
+TEXT_GROWTH_BODY = """table result:
     from rows
     let joined = concat(text, "雪é", text)
     select:
@@ -41,41 +191,62 @@ POSTGRES_TEXT_GROWTH_BODY = """table result:
 
 
 @pytest.mark.parametrize(
-    ("body", "location"),
+    ("body", "widths"),
     (
-        # At the first refused statement part: the let, before `nulled`.
-        (POSTGRES_TEXT_GROWTH_BODY, (10, 5)),
+        (TEXT_GROWTH_BODY, (130, 64)),
         (
             'table result:\n    from rows\n    where concat(text, "-") == "x"\n'
             "    select:\n        id\n",
-            (10, 5),
+            (65,),
         ),
-        # At the select item whose inlined def body calls it.
         (
             'def tag(x: Text) -> Text: return concat(x, "-")\n'
             "table result:\n    from rows\n    select:\n        tagged = tag(text)\n",
-            (12, 9),
+            (65,),
         ),
     ),
     ids=("let_and_select", "where", "def_body"),
 )
-def test_mysql_project_sql_refuses_concat(tmp_path, body, location):
-    """MySQL types a CONCAT from its arguments' storage lengths and counts a
-    literal's UTF-8 bytes, not from the declared widths, so MySQL project SQL
-    refuses `concat`, as it refuses `round` and `date_trunc`; single-file
-    MySQL SQL renders CONCAT."""
-    _, data = emit(tmp_path, "mysql", body)
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_mysql_concat_declares_the_sum_of_character_bounds(
+    tmp_path, body, widths, policy
+):
+    """A UTF-8 literal can take several bytes per character. The cast gives
+    the declared character bound even when the storage is wider."""
+    _, data = emit(tmp_path, "mysql", body, policy)
     document = json.loads(data)
-    assert document["status"] == "BLOCKED" and document["diagnostics"] == []
-    assert [
-        (
-            b["code"],
-            b["subject"]["detail"],
-            b["location"]["line"],
-            b["location"]["column"],
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert document["sql"].count("CAST(CONCAT(") == len(widths)
+    for width in widths:
+        assert (
+            f"AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+            in document["sql"]
         )
-        for b in document["blockers"]
-    ] == [("PIE-B1003", "scalar_call_signature_not_admitted", *location)]
+    if body == TEXT_GROWTH_BODY:
+        joined, nulled = [
+            column["representation"] for column in document["columns"][-2:]
+        ]
+        assert [r["domain"]["max_characters"] for r in (joined, nulled)] == [130, 64]
+        assert [r["storage"] for r in (joined, nulled)] == [
+            {"kind": "my_varchar", "length": width} for width in widths
+        ]
+
+
+def test_mysql_concat_requires_a_result_width_that_fits_its_carrier(tmp_path):
+    body = "table result:\n    from rows\n    select joined = concat(text, text)\n"
+    item = probe.parameterized_fixture(
+        "mysql", body, "preserve_literals", protocol=False
+    )
+    contract = json.loads(item["contract"])
+    text = contract["sources"][0]["fields"][2]["representation"]
+    text["storage"]["length"] = 8192
+    text["domain"]["max_characters"] = 8192
+    _, data = probe.compile_case(tmp_path, item["source"], json.dumps(contract))
+    document = json.loads(data)
+    assert document["status"] == "BLOCKED" and "sql" not in document
+    assert [b["subject"]["detail"] for b in document["blockers"]] == [
+        "scalar_call_signature_not_admitted"
+    ]
 
 
 ADD_MONTHS_BODY = """    from rows
@@ -86,22 +257,60 @@ ADD_MONTHS_BODY = """    from rows
 """
 
 
-def test_mysql_project_sql_refuses_add_months(tmp_path):
-    """MySQL project SQL refuses `add_months` until a run of its own SQL
-    admits it (D77.07); single-file MySQL SQL renders DATE_ADD."""
+def test_mysql_project_sql_adds_months_from_literals_and_fields(tmp_path):
     _, dated = probe.temporal_case(tmp_path, "mysql", ADD_MONTHS_BODY)
-    assert public_blockers(dated) == [
-        ("PIE-B1003", "scalar_call_signature_not_admitted", line, 9)
-        for line in (12, 13, 14)
+    result = json.loads(dated)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count("DATE_ADD(") == result["sql"].count(" MONTH)") == 3
+    for column in result["columns"]:
+        assert column["representation"]["storage"] == {"kind": "my_date"}
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_calendar_calls_keep_each_operand_once(tmp_path, policy):
+    body = """    from rows
+    select:
+        yr = date_trunc("year", d)
+        mo = date_trunc("month", d2)
+        dy = date_trunc("day", d)
+        start = date_trunc("year", ts)
+        mid = date_trunc("month", ts)
+        midnight = date_trunc("day", ts)
+        hr = date_trunc("hour", ts2)
+        mn = date_trunc("minute", ts2)
+        nested = date_trunc("day", date_trunc("minute", ts))
+"""
+    protocol = dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+    _, data = probe.temporal_case(
+        tmp_path,
+        "mysql",
+        body,
+        policy,
+        environment=(protocol,) if policy == "bind_safe_literals" else (),
+    )
+    result = json.loads(data)
+    assert result["status"] == "VERIFIED"
+    sql = result["sql"]
+    assert sql.count("DATE_FORMAT(") == 10
+    assert sql.count(" AS DATE) END") == 3
+    assert sql.count(" AS DATETIME(6)) END") == 7
+    # The unit is structural, including under the bind-safe policy.
+    assert sql.count("CASE CAST(X'") == 10 and "?" not in sql
+    assert [column["representation"]["nullable"] for column in result["columns"]] == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+        True,
+        True,
+        False,
     ]
 
 
-# MySQL project lpad and now() outside their cells, each (world, policy,
-# body) (_pietto_sql_emission.LPAD_NOW_REFUSALS).
-LPAD_NOW_REFUSALS = probe.LPAD_NOW_REFUSALS
-# Each MySQL refusal as main reports it: the blocker (by _LPAD_NOW_BLOCKERS
-# key), its location (line, column, end line, end column) and its subject
-# reference.
+# Each body exercises the same operand and result rules in a different clause.
+LPAD_NOW_CASES = probe.LPAD_NOW_CASES
 LPAD_NOW_REFUSAL_BLOCKERS = {
     "width_257": [("signature", 12, 9, 12, 33, "projection", 1)],
     "width_16384": [("signature", 12, 9, 12, 35, "projection", 1)],
@@ -109,147 +318,24 @@ LPAD_NOW_REFUSAL_BLOCKERS = {
     "width_unary_plus": [("signature", 12, 9, 12, 32, "projection", 1)],
     "width_field": [("signature", 12, 9, 12, 32, "projection", 1)],
     "width_conditional": [("signature", 12, 9, 12, 48, "projection", 1)],
-    "width_let": [("signature", 13, 9, 13, 31, "projection", 1)],
     "width_def_300": [("signature", 13, 9, 13, 28, "projection", 1)],
-    "text_let_computed": [("signature", 13, 9, 13, 28, "projection", 1)],
-    "text_let_literal": [("signature", 13, 9, 13, 28, "projection", 1)],
-    "text_alias_of_computed": [("signature", 14, 9, 14, 28, "projection", 1)],
     "text_conditional": [("signature", 12, 9, 12, 50, "projection", 1)],
     "text_coalesce": [("signature", 12, 9, 12, 46, "projection", 1)],
     "text_capture_read": [("signature", 19, 9, 19, 47, "projection", 2)],
-    "lpad_in_let": [("signature", 10, 5, 10, 31, "let_value", 0)],
     "grouped_lpad": [("aggregate", 13, 13, 13, 31, "projection", 0)],
     "grouped_now": [("aggregate", 13, 13, 13, 18, "projection", 0)],
     "grouped_having": [("aggregate", 13, 13, 13, 31, "projection", 0)],
-    "grouped_without_aggregate": [
-        ("unsuccessful", 8, 1, 13, 31, "selected_plan", 0),
-        ("unavailable", 8, 1, 13, 31, "selected_plan", 0),
-        ("group", 10, 5, 10, 18, "selected_plan", 0),
-    ],
-    "lpad_where": [("signature", 10, 5, 10, 40, "filter", 0)],
-    "now_where": [("signature", 10, 5, 10, 42, "filter", 0)],
-    "order_other": [("signature", 12, 9, 12, 31, "projection", 1)],
     "order_names_the_item": [("order", 13, 5, 13, 15, "selected_plan", 0)],
-    "limit_only": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "limit_only_now": [("signature", 12, 9, 12, 18, "projection", 1)],
-    "distinct": [
-        ("signature", 12, 9, 12, 31, "projection", 1),
-        ("signature", 13, 9, 13, 18, "projection", 2),
-    ],
-    "join_inner": [
-        ("signature", 14, 9, 14, 36, "projection", 1),
-        ("signature", 15, 9, 15, 18, "projection", 2),
-    ],
-    "join_left": [("signature", 14, 9, 14, 36, "projection", 1)],
-    "upstream_cell": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "union_operands": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "capture_body_lpad": [("signature", 16, 13, 16, 36, "projection", 1)],
-    "upstream_named": [
-        ("signature", 18, 9, 18, 31, "projection", 3),
-        ("signature", 19, 9, 19, 18, "projection", 4),
-    ],
-    "relation_let_from": [("signature", 17, 9, 17, 31, "projection", 3)],
-    "union_input": [("signature", 27, 9, 27, 31, "projection", 5)],
     "nested_lpad": [("signature", 12, 9, 12, 45, "projection", 1)],
-    "lower_of_lpad": [("signature", 12, 9, 12, 38, "projection", 1)],
-    "concat_of_lpad": [("signature", 12, 9, 12, 44, "projection", 1)],
-    "len_of_lpad": [("signature", 12, 9, 12, 36, "projection", 1)],
-    "compare_in_select": [("signature", 12, 9, 12, 38, "projection", 1)],
-    "now_compare": [("signature", 12, 9, 12, 26, "projection", 1)],
-    "hour_of_now": [("signature", 13, 9, 13, 24, "projection", 1)],
-    "minute_of_now": [("signature", 13, 9, 13, 26, "projection", 1)],
-    "date_of_conditional_now": [("signature", 13, 9, 13, 45, "projection", 1)],
-    "date_of_coalesce_now": [("signature", 13, 9, 13, 42, "projection", 1)],
-    # Rule two (D77.37): a cell's statement refused for another form reports
-    # main's whole list, the cells' PIE-B1003 included (main `d068b0cb`).
-    "cells_beside_concat": [
-        ("signature", 12, 9, 12, 31, "projection", 1),
-        ("signature", 13, 9, 13, 18, "projection", 2),
-        ("signature", 14, 9, 14, 30, "projection", 3),
-    ],
     "mixed_multi": [
         ("signature", 19, 9, 19, 38, "projection", 2),
         ("signature", 20, 9, 20, 47, "projection", 3),
-        ("signature", 21, 9, 21, 18, "projection", 4),
-        ("signature", 22, 9, 22, 41, "projection", 5),
     ],
-    "qualify_lpad_field": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "qualify_lpad_literal_bind_safe": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "qualify_now": [("signature", 12, 9, 12, 18, "projection", 1)],
-    "qualify_date_of_now": [("signature", 12, 9, 12, 27, "projection", 1)],
-    "qualify_where_nullable": [("signature", 13, 9, 13, 31, "projection", 1)],
-    "qualify_selected_window": [("signature", 13, 9, 13, 18, "projection", 1)],
-    "exists_where": [
-        ("signature", 20, 9, 20, 32, "projection", 2),
-        ("signature", 21, 9, 21, 18, "projection", 3),
-    ],
-    "scalar_where": [("signature", 21, 9, 21, 32, "projection", 3)],
-    "in_where": [("signature", 18, 9, 18, 32, "projection", 2)],
-    "any_where": [("signature", 14, 9, 14, 32, "projection", 1)],
-    "exists_select": [("signature", 20, 9, 20, 32, "projection", 3)],
-    "in_select": [("signature", 18, 9, 18, 32, "projection", 3)],
-    "any_select": [("signature", 14, 9, 14, 32, "projection", 2)],
-    "scalar_read_without_capture": [("signature", 19, 9, 19, 32, "projection", 3)],
-    "capture_beside_where": [("signature", 22, 9, 22, 32, "projection", 4)],
-    "capture_beside_row_let": [("signature", 22, 9, 22, 28, "projection", 4)],
-    "capture_read_inside_an_item": [("signature", 21, 9, 21, 32, "projection", 4)],
-    "capture_reads_no_captured_field": [
-        ("signature", 20, 9, 20, 32, "projection", 4),
-        ("signature", 21, 9, 21, 19, "projection", 5),
-    ],
-    "capture_reads_an_upstream": [
-        ("signature", 27, 9, 27, 32, "projection", 6),
-        ("signature", 28, 9, 28, 19, "projection", 7),
-    ],
-    "capture_reads_a_relation_let": [("signature", 26, 9, 26, 32, "projection", 6)],
-    "capture_reads_an_upstream_window": [("signature", 27, 9, 27, 32, "projection", 5)],
-    "capture_reads_an_upstream_qualify": [
-        ("signature", 27, 9, 27, 32, "projection", 5),
-        ("signature", 28, 9, 28, 19, "projection", 6),
-    ],
-    "capture_reads_an_upstream_distinct": [
-        ("signature", 26, 9, 26, 32, "projection", 5),
-    ],
-    "capture_reads_an_upstream_limit": [("signature", 28, 9, 28, 32, "projection", 5)],
     "capture_body_order_limit": [
         ("correlated", 21, 13, 21, 33, "expression_block_use", 0)
     ],
     "capture_body_limit_only": [
         ("correlated", 20, 13, 20, 33, "expression_block_use", 0)
-    ],
-    "header_parameter_in_where": [("signature", 13, 9, 13, 31, "projection", 1)],
-    "header_parameter_in_where_now": [("signature", 13, 9, 13, 18, "projection", 1)],
-    "header_parameter_unread": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "bind_safe_where": [("signature", 13, 9, 13, 31, "projection", 1)],
-    "bind_safe_select_literal": [("signature", 12, 9, 12, 31, "projection", 1)],
-    "bind_safe_context": [
-        ("signature", 15, 9, 15, 28, "projection", 1),
-        ("signature", 16, 9, 16, 29, "projection", 2),
-        ("signature", 18, 9, 18, 19, "projection", 4),
-        ("signature", 19, 9, 19, 27, "projection", 5),
-    ],
-    "bind_safe_capture_context": [
-        ("signature", 20, 9, 20, 32, "projection", 4),
-        ("signature", 21, 9, 21, 19, "projection", 5),
-        ("signature", 22, 9, 22, 27, "projection", 6),
-    ],
-    "having_ungrouped": [
-        ("unsuccessful", 8, 1, 14, 15, "selected_plan", 0),
-        ("unavailable", 8, 1, 14, 15, "selected_plan", 0),
-        ("satisfying", 13, 5, 14, 15, "selected_plan", 0),
-    ],
-    "global_aggregate": [
-        ("unsuccessful", 8, 1, 13, 18, "selected_plan", 0),
-        ("unavailable", 8, 1, 13, 18, "selected_plan", 0),
-    ],
-    "global_aggregate_window": [
-        ("unsuccessful", 8, 1, 13, 31, "selected_plan", 0),
-        ("unavailable", 8, 1, 13, 31, "selected_plan", 0),
-    ],
-    "grouped_window": [
-        ("unsuccessful", 8, 1, 14, 31, "selected_plan", 0),
-        ("unavailable", 8, 1, 14, 31, "selected_plan", 0),
-        ("group", 10, 5, 10, 18, "selected_plan", 0),
     ],
 }
 # The PostgreSQL refusals of the same bodies (every other one is VERIFIED).
@@ -332,14 +418,10 @@ _LPAD_NOW_BLOCKERS = {
 
 
 @pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize("name", LPAD_NOW_REFUSALS)
-def test_mysql_project_lpad_and_now_outside_their_cells_stay_refused(
-    tmp_path, name, target
-):
-    """Every other MySQL project `lpad` and `now()` keeps main's refusal,
-    object for object, and so does a query that holds a cell beside another
-    refused form (rule two, D77.37). PostgreSQL keeps main's outcome."""
-    world, policy, body = LPAD_NOW_REFUSALS[name]
+@pytest.mark.parametrize("name", LPAD_NOW_CASES)
+def test_project_lpad_and_now_keep_other_blockers(tmp_path, name, target):
+    """Check the remaining blockers and each successful emission."""
+    world, policy, body = LPAD_NOW_CASES[name]
     _, data = probe.lpad_now_world(tmp_path, world, target, body, policy)
     document = json.loads(data)
     assert [
@@ -357,6 +439,14 @@ def test_mysql_project_lpad_and_now_outside_their_cells_stay_refused(
             (item["code"], item["subject"]["detail"])
             for item in document.get("blockers", [])
         ] == expected
+        return
+    if name not in LPAD_NOW_REFUSAL_BLOCKERS:
+        assert document["status"] == "VERIFIED"
+        if "now()" in body:
+            assert "UTC_TIMESTAMP(6)" in document["sql"]
+        if "lpad(" in body:
+            assert "LPAD(" in document["sql"]
+        assert document["sql"]
         return
     assert document["status"] == "BLOCKED" and "sql" not in document
     assert document["blockers"] == [
@@ -394,3 +484,218 @@ def public_blockers(data):
         )
         for item in document["blockers"]
     ]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_bool_equality_and_null_safe_comparison_keep_distinct_nullability(
+    tmp_path, target, policy
+):
+    _, data = emit(
+        tmp_path,
+        target,
+        "table result:\n    from rows\n    where flag == True\n"
+        "    select eq = flag == flag, ne = flag != False, safe = same_value(flag, flag)\n",
+        policy,
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc["blockers"]
+    assert [c["representation"]["nullable"] for c in doc["columns"]] == [
+        "unknown",
+        "unknown",
+        False,
+    ]
+    assert ("IS NOT DISTINCT FROM" if target == "postgres" else "<=>") in doc["sql"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_project_boolean_order_and_one_null_bound_replay(tmp_path, target, policy):
+    _, data = emit(
+        tmp_path,
+        target,
+        "table result:\n    from rows\n"
+        "    select lo = None <= id <= 1, hi = 1 <= id <= None, "
+        "inside = False <= flag <= True, lt = flag < True, le = flag <= False, "
+        "gt = flag > False, ge = flag >= True\n",
+        policy,
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert doc["sql"].count(" BETWEEN ") == 3
+    _verify_execution_replay(tmp_path, target, "table", policy)
+
+
+@pytest.mark.parametrize("expression", ["None <= id <= None", "False <= id <= True"])
+def test_project_between_requires_a_matching_typed_bound(tmp_path, expression):
+    _, data = emit(
+        tmp_path,
+        "postgres",
+        f"table result:\n    from rows\n    select ok = {expression}\n",
+    )
+    document = json.loads(data)
+    assert [d["code"] for d in document["diagnostics"]] == ["PIE-S2105"]
+    assert "sql" not in document
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_matches_uses_each_engines_native_regular_expression(tmp_path, target, policy):
+    body = """query result:
+    from rows
+    where matches(text, "é|中")
+    select:
+        id
+        found = matches(text, "^a")
+"""
+    _, data = emit(tmp_path, target, body, policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    sql = doc["sql"]
+    if target == "postgres":
+        assert sql.count(" ~ ") == 2
+    else:
+        assert sql.count("REGEXP_LIKE(") == sql.count(", 'c')") == 2
+    assert doc["columns"][1]["logical_type"]["name"] == "Bool"
+    assert doc["columns"][1]["nullable"] == "unknown"
+    assert probe.decode_public(data) == doc
+    _verify_execution_replay(tmp_path, target, "query", policy)
+
+
+def opaque_columns(target, body, binary, document):
+    case = probe.parameterized_fixture(
+        target, body, "preserve_literals", protocol=False
+    )
+    source = (
+        "shape Row:\n    id: Int\n    bin1: Bytes | None\n    bin2: Bytes | None\n"
+        "    doc: Json | None\nsource rows:"
+        + case["source"].split("source rows:", 1)[1]
+    )
+    contract = json.loads(case["contract"])
+    fields = contract["sources"][0]["fields"]
+    del fields[1:]
+    for name, domain, kind in (
+        ("bin1", "bytes", binary),
+        ("bin2", "bytes", binary),
+        ("doc", "json", document),
+    ):
+        storage = {"kind": kind}
+        if kind == "my_varbinary":
+            storage["length"] = 16
+        fields.append(
+            dict(
+                column=name,
+                name=name,
+                ordinal=len(fields),
+                representation=dict(
+                    storage=storage, domain={"kind": domain}, nullable=True
+                ),
+            )
+        )
+    return source, contract
+
+
+@pytest.mark.parametrize(
+    ("target", "binary", "document"),
+    [
+        ("postgres", "pg_bytea", "pg_json"),
+        ("postgres", "pg_bytea", "pg_jsonb"),
+        ("mysql", "my_blob", "my_json"),
+        ("mysql", "my_varbinary", "my_json"),
+    ],
+)
+def test_binary_and_json_keep_distinct_domains_through_replay(
+    tmp_path, target, binary, document
+):
+    source, contract = opaque_columns(
+        target,
+        "table result:\n    from rows\n"
+        "    select bin1, doc, a = doc is None, b = bin1 is not None, "
+        "eq = bin1 == bin2, ne = bin1 != bin2\n",
+        binary,
+        document,
+    )
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    fields = doc["columns"]
+    assert [field["logical_type"]["name"] for field in fields] == [
+        "Bytes",
+        "Json",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Bool",
+    ]
+    assert [field["representation"]["storage"]["kind"] for field in fields[:2]] == [
+        binary,
+        document,
+    ]
+    assert [field["representation"]["domain"] for field in fields[:2]] == [
+        {"kind": "bytes"},
+        {"kind": "json"},
+    ]
+    _verify_execution_replay(tmp_path, target, "table")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "expression",
+    ["doc == doc", "bin1 < bin2", 'bin1 == "x"', "count_distinct(doc)"],
+)
+def test_no_json_comparison_or_implicit_binary_conversion(tmp_path, target, expression):
+    source, contract = opaque_columns(
+        target,
+        f"table result:\n    from rows\n    select x = {expression}\n",
+        "pg_bytea" if target == "postgres" else "my_blob",
+        "pg_jsonb" if target == "postgres" else "my_json",
+    )
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    assert result["status"] == "BLOCKED" and "sql" not in result
+    assert result.get("diagnostics") or result.get("blockers")
+
+
+@pytest.mark.parametrize(
+    ("field", "part", "invalid"),
+    [
+        (1, "domain", {"kind": "json"}),
+        (3, "storage", {"kind": "my_blob"}),
+        (1, "storage", {"kind": "pg_bytea"}),
+        (1, "storage", {"kind": "my_varbinary", "length": 65536}),
+        (1, "storage", {"kind": "my_varbinary", "length": True}),
+    ],
+)
+def test_opaque_fields_require_matching_target_and_representation(
+    tmp_path, field, part, invalid
+):
+    source, contract = opaque_columns(
+        "mysql",
+        "table result:\n    from rows\n    select bin1, doc\n",
+        "my_blob",
+        "my_json",
+    )
+    contract["sources"][0]["fields"][field]["representation"][part] = invalid
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    assert result["status"] in {"BLOCKED", "INPUT_REJECTED"}
+    assert "sql" not in result
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_matches_binds_text_and_pattern_as_values(tmp_path, target):
+    body = """query result(value: Text, pattern: Text):
+    from rows
+    select id, found = matches(value, pattern)
+"""
+    item = probe.parameterized_fixture(target, body)
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"])
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert [use["server_index"] for use in doc["parameter_uses"]] == [1, 2]
+    if target == "postgres":
+        assert "$1" in doc["sql"] and "$2" in doc["sql"] and " ~ " in doc["sql"]
+    else:
+        assert doc["sql"].count("?") == 2 and "REGEXP_LIKE(" in doc["sql"]
+    assert probe.decode_public(data) == doc
+    _verify_execution_replay(tmp_path, target, "query")

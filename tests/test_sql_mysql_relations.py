@@ -13,7 +13,7 @@ SOURCE = (
 )
 
 
-def test_matches_relation_fails_closed_without_approximation(tmp_path: Path) -> None:
+def test_matches_relation_uses_case_sensitive_native_regexp(tmp_path: Path) -> None:
     run = cli_public.emit_sql(
         tmp_path,
         SOURCE + "table matching:\n"
@@ -26,12 +26,7 @@ def test_matches_relation_fails_closed_without_approximation(tmp_path: Path) -> 
         "json",
     )
 
-    assert run.code == 1
-    assert run.json["artifacts"] == []
-    assert [(d["code"], d["message"]) for d in run.json["diagnostics"]] == [
-        (
-            "PIE-B1000",
-            "MySQL SQL emission is not implemented for RelationIR: matching."
-            " Unsupported MySQL function call: matches",
-        )
-    ]
+    assert run.code == 0, run.json
+    assert run.json["diagnostics"] == []
+    (artifact,) = run.json["artifacts"]
+    assert "WHERE REGEXP_LIKE(`email`, '@', 'c')" in artifact["sql"]

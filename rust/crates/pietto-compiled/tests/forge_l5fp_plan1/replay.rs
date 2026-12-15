@@ -377,6 +377,15 @@ pub fn replay_hooked(
         assert_eq!(status, "ok", "{function}[{c}]: the oracle run failed");
         counts.cases += 1;
         let events = list(get(case, "events"));
+        // A WHERE or LET in a MySQL reader of JOIN output now admits
+        // the same expression as a reader of a single source. The original
+        // build recorded the SQL even though replay used to refuse it.
+        let independent_reader = function == "test_a_compiled_joined_site_keeps_its_limits"
+            && text(get(get(case, "params"), "target")) == "'mysql'"
+            && matches!(
+                text(get(get(case, "params"), "name")).as_str(),
+                "'reader_where_chain'" | "'reader_let_membership'"
+            );
         let mut bases: Vec<Option<Base>> = Vec::new();
         let mut roots: Vec<Option<Arc<CompiledProjectInput>>> = Vec::new();
         let mut derived: Vec<Option<Arc<CompiledCompletedSemanticResult>>> = Vec::new();
@@ -546,6 +555,7 @@ pub fn replay_hooked(
                         let found = bundle(&raw, &pin, &producer, &digest, &supported_);
                         let outcome = get(event, "outcome");
                         let wanted = match outcome {
+                            _ if independent_reader => Ok(()),
                             Json::Str(_) => Ok(()),
                             _ => Err((text(get(outcome, "code")), text(get(outcome, "detail")))),
                         };
@@ -598,7 +608,11 @@ pub fn replay_hooked(
                         .unwrap_or_else(|| panic!("{at}: root"));
                     let candidate = emit_compiled(target, &values, named.as_deref(), &Exec);
                     let found = raised(&candidate);
-                    let wanted = expected(get(event, "outcome"));
+                    let wanted = if independent_reader {
+                        None
+                    } else {
+                        expected(get(event, "outcome"))
+                    };
                     assert!(
                         same(&found, &wanted),
                         "{at}: emit: rust {found:?} oracle {wanted:?}"
@@ -606,7 +620,14 @@ pub fn replay_hooked(
                     if let Ok((candidate, _)) = candidate {
                         assert_eq!(
                             String::from_utf8_lossy(&candidate.rendered.sql),
-                            text(get(event, "sql")),
+                            text(get(
+                                if independent_reader {
+                                    &events[0]
+                                } else {
+                                    event
+                                },
+                                "sql"
+                            )),
                             "{at}: emitted SQL"
                         );
                         counts.emitted.push(candidate);

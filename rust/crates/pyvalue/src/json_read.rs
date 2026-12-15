@@ -309,6 +309,22 @@ pub fn loads(s: &PyStr, hooks: &mut Hooks<'_>) -> Result<Value, PyError> {
     decode_document(s, hooks)
 }
 
+/// Check one complete JSON value without converting numbers or building
+/// containers. Database text can contain repeated keys and integer literals
+/// wider than the interpreter's conversion limit. Callers retain the input.
+#[must_use]
+pub fn is_json_text(text: &str) -> bool {
+    let mut hooks = Hooks {
+        parse_int: Box::new(|_| Ok(Value::Null)),
+        parse_float: Box::new(|_| Ok(Value::Null)),
+        parse_constant: Box::new(|_| Err(PyError::new(PyErrorKind::ValueError, "Non-JSON constant".to_owned()))),
+        ..Hooks::default()
+    };
+    let cps: Vec<u32> = text.chars().map(u32::from).collect();
+    let doc = Doc { cps: &cps };
+    scan::<false>(&doc, doc.skip_ws(0), &mut hooks).is_ok_and(|(_, end)| doc.skip_ws(end) == cps.len())
+}
+
 /// `json.loads(b, ...)` for `bytes`: `b.decode(json.detect_encoding(b),
 /// "surrogatepass")`, then the `str` scanner without its BOM check.
 ///
@@ -339,7 +355,7 @@ fn decode_document(s: &PyStr, hooks: &mut Hooks<'_>) -> Result<Value, PyError> {
     let cps: Vec<u32> = s.code_points().collect();
     let doc = Doc { cps: &cps };
     let start = doc.skip_ws(0);
-    let (value, end) = match scan(&doc, start, hooks) {
+    let (value, end) = match scan::<true>(&doc, start, hooks) {
         Ok(found) => found,
         Err(Fail::Stop(pos)) => return Err(doc.error("Expecting value", pos)),
         Err(Fail::Raise(e)) => return Err(e),
@@ -381,7 +397,7 @@ fn constant(hooks: &mut Hooks<'_>, name: &str, open: usize) -> Result<Value, PyE
 }
 
 /// `scan_once_unicode`, iteratively: one explicit frame per open container.
-fn scan(doc: &Doc<'_>, start: usize, hooks: &mut Hooks<'_>) -> Result<(Value, usize), Fail> {
+fn scan<const BUILD: bool>(doc: &Doc<'_>, start: usize, hooks: &mut Hooks<'_>) -> Result<(Value, usize), Fail> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut idx = start;
     'scan: loop {
@@ -432,10 +448,12 @@ fn scan(doc: &Doc<'_>, start: usize, hooks: &mut Hooks<'_>) -> Result<(Value, us
                 Some(Frame::Array(_)) => (']', "array"),
                 Some(Frame::Object(..)) => ('}', "object"),
             };
-            match stack.last_mut() {
-                Some(Frame::Array(items)) => items.push(val),
-                Some(Frame::Object(pairs, key)) => pairs.push((std::mem::take(key), val)),
-                None => unreachable!("checked above"),
+            if BUILD {
+                match stack.last_mut() {
+                    Some(Frame::Array(items)) => items.push(val),
+                    Some(Frame::Object(pairs, key)) => pairs.push((std::mem::take(key), val)),
+                    None => unreachable!("checked above"),
+                }
             }
             let i = doc.skip_ws(next);
             if doc.is(i, close) {

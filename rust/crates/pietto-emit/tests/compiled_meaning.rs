@@ -70,6 +70,7 @@ fn meaning(item: Option<&Meaning>) -> String {
     match item {
         None => "None".to_owned(),
         Some(Meaning::Clock) => "clock".to_owned(),
+        Some(Meaning::UuidParameter(n)) => format!("uuid_parameter:{n}"),
         Some(Meaning::Entry(entry)) => format!("entry:{}", entry.ordinal),
     }
 }

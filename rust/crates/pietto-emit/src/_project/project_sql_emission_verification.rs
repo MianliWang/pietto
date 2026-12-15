@@ -2392,7 +2392,6 @@ pub fn _row_realization(
         "project_sql_emission_verification._row_realization",
     );
     let _frame = crate::frames::enter("_row_realization");
-    use crate::_project::project_sql_emission_paired as pairing;
     let kind = match expression {
         E::ProjectSQLIsNull(_) => "null_test",
         E::ProjectSQLComparison(_) => "comparison",
@@ -2438,12 +2437,6 @@ pub fn _row_realization(
                 .iter()
                 .map(|value| rows::_static_literal_value(ast, value))
                 .collect();
-            let cell = if mysql {
-                let plan = request.plan().map_err(|_| "ValueError")?;
-                rows::mysql_scalar_cell(ast, &plan, expression, operand_values)
-            } else {
-                None
-            };
             // S01: emission's blockers, which verification re-derives first, leave a MySQL
             // target-checked `abs` only in its cell.
             rows::resolved_scalar_call_realization(
@@ -2455,7 +2448,7 @@ pub fn _row_realization(
                 Some(statics.as_slice()),
                 rows_both_sides,
                 float_cell.as_ref(),
-                cell.as_ref(),
+                rows::repeatable_scalar_operands(ast, operand_values),
                 mysql,
             )
         }
@@ -2539,8 +2532,6 @@ pub fn _row_realization(
                 mysql && binary,
                 mysql && binary,
                 mysql_float,
-                // This reader's own S17 pairing check.
-                tag == "Decimal" && pairing::project_form(request).is_some(),
             )
             .map(Arc::new);
         }
@@ -2779,8 +2770,7 @@ pub fn _mysql_division_operands(operands: &[&Realization]) -> bool {
 ///
 /// A comparison requires `rows_both_sides` and takes `float_cell` (see the shared comparison
 /// law). `mysql_checked` marks an S01 cell, `mysql_remainder` an S15 one, `mysql_division` an
-/// R08 one and `mysql_float` an MC E4 one, which its caller derives. MySQL takes the Decimal
-/// operations of an S17 form only when `paired` (`project_sql_emission_paired`). `Err` is the
+/// R08 one and `mysql_float` an MC E4 one, which its caller derives. `Err` is the
 /// raised exception: a `ValueError`'s message (a comparison's problem detail), or the name of
 /// another one.
 pub fn resolved_row_realization(
@@ -2799,7 +2789,6 @@ pub fn resolved_row_realization(
     mysql_remainder: bool,
     mysql_division: bool,
     mysql_float: bool,
-    paired: bool,
 ) -> Result<Realization, &'static str> {
     // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
     #[cfg(feature = "forge-hooks")]
@@ -2885,11 +2874,23 @@ pub fn resolved_row_realization(
         let [first, lower, upper] = operands else {
             return Err("unpack");
         };
-        let bounds = [lower, upper];
         if tag != "Bool"
-            || !rows::COMPARABLE.contains(&first.tag.as_str()) && first.tag != "UUID"
+            || !rows::COMPARABLE.contains(&first.tag.as_str())
+                && !matches!(first.tag.as_str(), "UUID" | "Bool")
             || lower.tag != first.tag
             || upper.tag != first.tag
+            || rows::_typed_null(first)
+            || rows::_typed_null(lower) && rows::_typed_null(upper)
+        {
+            return Err("between domain");
+        }
+        let bounds: Vec<_> = [lower, upper]
+            .into_iter()
+            .filter(|v| !rows::_typed_null(v))
+            .collect();
+        if first.tag == "Bool"
+            && (!rows::bool_carrier(family, first)
+                || bounds.iter().any(|v| !rows::bool_carrier(family, v)))
         {
             return Err("between domain");
         }
@@ -2916,8 +2917,8 @@ pub fn resolved_row_realization(
             return Err("temporal or UUID between carrier");
         }
         if first.tag == "Float"
-            && ![first, lower, upper]
-                .iter()
+            && !std::iter::once(first)
+                .chain(bounds.iter().copied())
                 .all(|v| _float_carrier(v, Some(family), true))
         {
             return Err("float between carrier");
@@ -2977,11 +2978,11 @@ pub fn resolved_row_realization(
                 if all_decimal && from_parameter && left_scale == right_scale {
                     return Err("decimal direct source operands");
                 }
-                let mysql = family != "postgres" && !paired;
-                if mysql && operands.iter().any(|item| item.tag == "Int") {
+                let other = !matches!(family, "postgres" | "mysql");
+                if other && operands.iter().any(|item| item.tag == "Int") {
                     return Err("decimal int target");
                 }
-                if mysql && left_scale != right_scale {
+                if other && left_scale != right_scale {
                     return Err("decimal scale mismatch");
                 }
                 let scale = left_scale.max(right_scale);
@@ -2991,15 +2992,18 @@ pub fn resolved_row_realization(
                 )
             }
             Some("*") if !all_decimal && operands.iter().any(|item| item.tag == "Decimal") => {
-                if family != "postgres" && !paired {
+                if !matches!(family, "postgres" | "mysql") {
                     return Err("decimal int target");
                 }
-                let (precision, scale) = if left.tag == "Decimal" {
-                    (left_precision, left_scale)
+                let (precision, scale, digits) = if left.tag == "Decimal" {
+                    (left_precision, left_scale, right_precision)
                 } else {
-                    (right_precision, right_scale)
+                    (right_precision, right_scale, left_precision)
                 };
-                (precision + 19, scale)
+                (
+                    precision + if family == "mysql" { digits } else { 19 },
+                    scale,
+                )
             }
             Some("*") if from_parameter => return Err("decimal direct source operands"),
             Some("*") if all_decimal => {
@@ -3035,7 +3039,7 @@ pub fn resolved_row_realization(
     if kind == "unary" && tag == "Decimal" {
         let inner = match operands {
             [inner]
-                if !(family != "postgres" && !paired)
+                if matches!(family, "postgres" | "mysql")
                     && matches!(operator, Some("+" | "-"))
                     && rows::_decimal_parameters(family, inner).is_some() =>
             {
@@ -3691,6 +3695,14 @@ pub fn resolved_window_value_result(
         if default.is_some_and(|d| d != "NULL") && width.is_none() {
             return Err("window Text default");
         }
+        let mut storage = carrier.storage.clone();
+        if family == "mysql"
+            && let Some(token) = default.filter(|d| *d != "NULL")
+        {
+            let length =
+                windowing::mysql_default_length(carrier, token).ok_or("window Text default")?;
+            storage.insert("length".to_owned(), rows::int_value(length));
+        }
         let mut domain = carrier.domain.clone();
         if let Some(width) = width {
             let current = match domain.get("max_characters") {
@@ -3702,13 +3714,7 @@ pub fn resolved_window_value_result(
                 int_value(current.max(width.into())),
             );
         }
-        return Ok(Realization::new(
-            tag,
-            carrier.storage.clone(),
-            nullable,
-            domain,
-            None,
-        ));
+        return Ok(Realization::new(tag, storage, nullable, domain, None));
     }
     if tag != "Int" {
         return Ok(Realization::new(
@@ -3976,8 +3982,7 @@ pub fn _aggregate_result_realization(
         ));
     }
     if grouping::GROUP_TEST_FUNCTIONS.contains(&function) {
-        // A target count compared with 0: a computed Bool, never NULL. Its argument law admits
-        // MySQL only in a paired S10 form.
+        // A target count compared with 0 gives a computed Bool, never NULL.
         let Some(kind) = lookup(rows::BOOL_RESULT).filter(|_| tag == "Bool" && nullable_false)
         else {
             return Err("group test result domain");
@@ -4133,10 +4138,8 @@ pub fn _aggregate_result_realization(
     if tag != carrier.tag || !nullable_true {
         return Err("extrema result domain");
     }
-    // A grouped MySQL MIN or MAX of a SMALLINT or INT, whatever its source, is cast to SIGNED
-    // (PL.67, PL.73); one over a window keeps its carrier.
+    // Both grouped and windowed MySQL extrema of narrow integers use SIGNED.
     let widened = family == "mysql"
-        && !window
         && carrier.tag == "Int"
         && ["my_smallint", "my_int"]
             .iter()
@@ -4317,7 +4320,6 @@ pub fn _verify_aggregate_body(
     );
     use crate::_project::project_sql_emission_aggregation::{AggregateOrigin, StageKey};
     use crate::_project::project_sql_emission_ast::RowColumn;
-    use crate::_project::project_sql_emission_paired as pairing;
     use pietto_plan::_project::project_sql_plan_aggregation::{self as plan_aggregation, GroupKey};
     use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as StageKeyOf;
     use pietto_semantic::semantic::source_connectors::identifier_valid;
@@ -4481,7 +4483,6 @@ pub fn _verify_aggregate_body(
     let ranked = family == "mysql"
         && grouping::ranked_statement(ast, &plan)
         && grouping::ranked_inputs(ast, &plan, columns, keys, values, reference_type);
-    let paired = pairing::project_form(request).is_some();
     let verify = |state: &mut State, value: &RowValue, reference: &Arc<Ref>| {
         _verify_row_value(
             ast,
@@ -4534,16 +4535,13 @@ pub fn _verify_aggregate_body(
             let members: Vec<&RowValue> = std::iter::once(argument)
                 .chain(&column.extra_arguments)
                 .collect();
-            if family != "postgres" && !paired || members.len() != value.arguments.len() {
+            if members.len() != value.arguments.len() {
                 return Err("count_distinct_tuple arguments");
             }
             for (member, expected) in members.iter().zip(&value.arguments) {
                 verify(state, member, expected)?;
-                // The gate above is this reader's pairing check.
-                if grouping::argument_problem(
-                    function, member, family, false, false, false, false, true,
-                )
-                .is_some()
+                if grouping::argument_problem(function, member, family, false, false, false, false)
+                    .is_some()
                 {
                     return Err("count_distinct_tuple argument domain");
                 }
@@ -4579,7 +4577,6 @@ pub fn _verify_aggregate_body(
                     argument,
                     column.delimiter.as_ref().unwrap_or(argument),
                     family,
-                    paired,
                     // S03: emission's blockers, which verification re-derives first, leave a
                     // MySQL conditional sum only in its cell.
                     family == "mysql",
@@ -4598,7 +4595,6 @@ pub fn _verify_aggregate_body(
                         && grouping::mysql_global_cell(ast, &plan, value, function, argument),
                     ranked,
                     mysql_sum,
-                    false,
                 )
             };
             if problem.is_some() {
@@ -4937,7 +4933,6 @@ pub fn _verify_window_column(
         "project_sql_emission_verification._verify_window_column",
     );
     use crate::_project::project_sql_emission_ast::{RowColumn, scalar_columns};
-    use crate::_project::project_sql_emission_paired as pairing;
     use pietto_plan::_project::project_sql_plan_windows::{
         FrameValue, Navigation, ProjectSQLWindowArgumentRole as ArgumentRole,
     };
@@ -4963,8 +4958,7 @@ pub fn _verify_window_column(
         return Ok(false);
     }
     let aggregate = windowing::AGGREGATE.contains(&function);
-    let paired = pairing::project_form(request).is_some();
-    if aggregate && family != "postgres" && !paired {
+    if aggregate && !windowing::aggregate_target(family, function) {
         return Ok(false);
     }
     let Some(policy) = policies.get(&window.r#ref) else {
@@ -5030,7 +5024,6 @@ pub fn _verify_window_column(
         &scalar_columns(columns),
         Some(family),
         Some(&mut native),
-        paired,
     ) else {
         return Ok(false);
     };
@@ -5056,14 +5049,16 @@ pub fn _verify_window_column(
         None
     };
     // MySQL sends a rank or bucket as BIGINT UNSIGNED; it is cast to SIGNED.
-    let result_cast =
-        if family == "mysql" && ["row_number", "rank", "dense_rank", "ntile"].contains(&function) {
-            Some("SIGNED")
-        } else if function == "sum" {
-            Some("pg_catalog.int8")
-        } else {
-            None
-        };
+    let result_cast = if family == "mysql"
+        && ["row_number", "rank", "dense_rank", "ntile"].contains(&function)
+        || grouping::mysql_widened_extremum(family, function, control_realization)
+    {
+        Some("SIGNED")
+    } else if function == "sum" {
+        Some("pg_catalog.int8")
+    } else {
+        None
+    };
     if column.argument_cast != argument_cast || column.result_cast.as_deref() != result_cast {
         return Ok(false);
     }
@@ -10126,8 +10121,6 @@ fn _verify_row_query(
                     &plan,
                     &request.family,
                     &rows::nullsafe_join_calls(ast, request),
-                    // This reader's own S14 pairing check.
-                    crate::_project::project_sql_emission_paired::project_form(request).is_some(),
                 )
             } else {
                 admitted_row_shape(ast, &plan)
@@ -11566,6 +11559,7 @@ mod row_bytes {
                 ("trim", "TRIM"),
                 ("len", "CHAR_LENGTH"),
                 ("replace", "REPLACE"),
+                ("concat", "CONCAT"),
                 ("abs", "ABS"),
                 ("nullif", "NULLIF"),
                 ("coalesce", "COALESCE"),
@@ -12199,7 +12193,12 @@ mod row_bytes {
                     .clone(),
                 _ => return Err("AttributeError: parameter"),
             };
-            self.syn("anchor_open", &reference, "CAST(")?;
+            let opening = if self.family == "mysql" && tag == "UUID" {
+                "UUID_TO_BIN("
+            } else {
+                "CAST("
+            };
+            self.syn("anchor_open", &reference, opening)?;
             let placeholder = if self.pg() {
                 format!("${}", value.r#use.server_index)
             } else {
@@ -12509,6 +12508,39 @@ mod row_bytes {
                     self.syn("scalar_call_open", &reference, opening)?;
                     self.syn("scalar_call_close", &reference, ")")?;
                 }
+                "round" if self.family == "mysql" && tag == "Decimal" => {
+                    let (p, s) = rows::_decimal_parameters(self.family, &value.realization)
+                        .ok_or("ValueError: Decimal round")?;
+                    self.syn("scalar_call_open", &reference, "CAST(ROUND(")?;
+                    self.scalar(at(0)?, alias)?;
+                    match operands.len() {
+                        1 => {}
+                        2 => {
+                            self.syn("scalar_call_separator", &reference, ", ")?;
+                            self.scalar(at(1)?, alias)?;
+                        }
+                        _ => return Err("ValueError: scalar call arity"),
+                    }
+                    self.syn(
+                        "scalar_call_close",
+                        &reference,
+                        &format!(") AS DECIMAL({p},{s}))"),
+                    )?;
+                }
+                "round" if self.family == "mysql" && tag == "Float" && operands.len() == 1 => {
+                    self.syn("scalar_call_open", &reference, "(CASE WHEN ABS(")?;
+                    self.scalar(at(0)?, alias)?;
+                    for separator in [
+                        " - TRUNCATE(",
+                        ", 0)) >= 0.5 THEN TRUNCATE(",
+                        ", 0) + CASE WHEN ",
+                        " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
+                    ] {
+                        self.syn("scalar_call_separator", &reference, separator)?;
+                        self.scalar(at(0)?, alias)?;
+                    }
+                    self.syn("scalar_call_close", &reference, ", 0) END)")?;
+                }
                 "round" => {
                     if !pg {
                         return Err(family_error);
@@ -12579,6 +12611,8 @@ mod row_bytes {
                             ", ",
                             ") END",
                         ];
+                    } else if self.family == "mysql" && name == "add_months" {
+                        texts = &["DATE_ADD(", ", INTERVAL ", " MONTH)"];
                     } else if !pg {
                         return Err(family_error);
                     }
@@ -12598,6 +12632,25 @@ mod row_bytes {
                             self.scalar(at(positions[index])?, alias)?;
                         }
                     }
+                }
+                "date_trunc" if self.family == "mysql" && operands.len() == 2 => {
+                    let literal = rows::_static_literal_value(self.ast, at(0)?);
+                    let (unit, format) =
+                        rows::mysql_truncation_format(&literal).ok_or(family_error)?;
+                    let target = if tag == "Date" { "DATE" } else { "DATETIME(6)" };
+                    self.syn("scalar_call_open", &reference, "CASE ")?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn(
+                        "scalar_call_separator",
+                        &reference,
+                        &format!(" WHEN '{unit}' THEN CAST(DATE_FORMAT("),
+                    )?;
+                    self.scalar(at(1)?, alias)?;
+                    self.syn(
+                        "scalar_call_close",
+                        &reference,
+                        &format!(", '{format}') AS {target}) END"),
+                    )?;
                 }
                 "date_trunc" => {
                     if !pg || operands.len() != 2 {
@@ -12673,6 +12726,28 @@ mod row_bytes {
                     self.scalar(at(1)?, alias)?;
                     self.syn("scalar_call_close", &reference, ")")?;
                 }
+                "matches" => {
+                    if operands.len() != 2 {
+                        return Err("ValueError: scalar call arity");
+                    }
+                    self.syn(
+                        "scalar_call_open",
+                        &reference,
+                        if pg { "(" } else { "REGEXP_LIKE(" },
+                    )?;
+                    self.scalar(at(0)?, alias)?;
+                    self.syn(
+                        "scalar_call_separator",
+                        &reference,
+                        if pg { " ~ " } else { ", " },
+                    )?;
+                    self.scalar(at(1)?, alias)?;
+                    self.syn(
+                        "scalar_call_close",
+                        &reference,
+                        if pg { ")" } else { ", 'c')" },
+                    )?;
+                }
                 "contains" | "starts_with" | "ends_with" => {
                     if operands.len() != 2 {
                         return Err("ValueError: scalar call arity");
@@ -12725,14 +12800,33 @@ mod row_bytes {
                     let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {
                         return Err("ValueError: scalar call spelling");
                     };
-                    let (opening, closing) =
-                        if name == "nullif" && self.family == "mysql" && tag == "Timestamp" {
-                            // MySQL types this NULLIF as VARCHAR; the cast of its
-                            // text is the DATETIME(6) the realization claims.
-                            ("CAST(CAST(NULLIF(".to_owned(), ") AS CHAR) AS DATETIME(6))")
-                        } else {
-                            (format!("{spelling}("), ")")
+                    let (opening, closing) = if name == "concat" && self.family == "mysql" {
+                        // CONCAT metadata depends on storage widths and literal bytes.
+                        let Some(width) = value
+                            .realization
+                            .domain
+                            .get("max_characters")
+                            .and_then(rows::int_wide)
+                            .filter(|w| (0..=16383).contains(w))
+                        else {
+                            return Err("ValueError: concat width");
                         };
+                        (
+                            "CAST(CONCAT(".to_owned(),
+                            format!(
+                                ") AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+                            ),
+                        )
+                    } else if name == "nullif" && self.family == "mysql" && tag == "Timestamp" {
+                        // MySQL types this NULLIF as VARCHAR; the cast of its
+                        // text is the DATETIME(6) the realization claims.
+                        (
+                            "CAST(CAST(NULLIF(".to_owned(),
+                            ") AS CHAR) AS DATETIME(6))".to_owned(),
+                        )
+                    } else {
+                        (format!("{spelling}("), ")".to_owned())
+                    };
                     self.syn("scalar_call_open", &reference, &opening)?;
                     let separator = if spelling.is_empty() { " || " } else { ", " };
                     for position in 0..operands.len() {
@@ -12741,7 +12835,7 @@ mod row_bytes {
                         }
                         self.operand(value, position, alias)?;
                     }
-                    self.syn("scalar_call_close", &reference, closing)?;
+                    self.syn("scalar_call_close", &reference, &closing)?;
                 }
             }
             self.span("scalar_call", &reference, start);

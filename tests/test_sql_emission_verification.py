@@ -23,6 +23,27 @@ import _pietto_sql_emission as probe
 import _pietto_target_conformance_cases as cases
 
 TARGETS = ("postgres", "mysql")
+
+
+@pytest.mark.parametrize("default", ["雪" * 22, "😺" * 128, "a" * 513])
+def test_mysql_text_navigation_checks_physical_and_logical_widths(tmp_path, default):
+    source, contract = probe.mysql_analytics("navigation")
+    source = source.replace("雪" * 22, default)
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = json.loads(data)
+    if len(default.encode()) > 512:
+        assert result["status"] == "BLOCKED"
+        assert (
+            result["blockers"][0]["subject"]["detail"]
+            == "window_default_literal_kind_not_realized_yet"
+        )
+        return
+    assert result["status"] == "VERIFIED"
+    prev = result["columns"][1]["representation"]
+    assert prev["storage"] == {"kind": "my_varchar", "length": len(default.encode())}
+    assert prev["domain"]["max_characters"] == max(len(default), 64)
+
+
 I64_MAX = (1 << 63) - 1
 BOUNDARY_WIDE = ("PIE-B1002", "window_range_boundary_out_of_signed64_range")
 # A frame offset that is not a nonnegative Int literal up to signed64 fails the
@@ -173,11 +194,6 @@ def test_row_window_keys_equal_explicit_let_staging(target, position):
             call = "count(id)" if position == "aggregate" else "row_number()"
             body += f"        w = {call} {spec}\n"
         result = _build(_item(target, body, key=_int_key(target, -100, 100, width=16)))
-        if target == "mysql" and position == "aggregate":
-            assert _refusal(result) == [
-                ("PIE-B1003", "window_aggregate_approved_non_support_on_mysql")
-            ]
-            return None
         return _sql(result)
 
     assert sql(False) == sql(True)

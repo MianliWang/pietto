@@ -15,7 +15,7 @@ use crate::_project::project_completed_semantics::{
     _Compiled, _CompiledRecords, CompiledScalarFact,
 };
 use crate::py::BoolOrStr;
-use pietto_project_base::_project::project_compiled_schema::{Address, Record, Records, Value};
+use pietto_project_base::_project::project_compiled_schema::{Address, Record, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -128,7 +128,6 @@ pub trait CompletionPort: Send + Sync {
         cell: bool,
         ranked: bool,
         mysql_s03: bool,
-        paired: bool,
     ) -> Option<(String, String)>;
     /// `pietto._project.project_sql_emission_aggregation.resolved_filtered_problem` (called from `project_completed_semantics:3998`, `project_completed_semantics:5516`)
     fn resolved_filtered_problem(
@@ -136,7 +135,6 @@ pub trait CompletionPort: Send + Sync {
         function: &str,
         inputs: &[(String, Option<Arc<Realization>>)],
         family: &str,
-        paired: bool,
         mysql_s03: bool,
         mysql_sum: bool,
     ) -> Option<(String, String)>;
@@ -159,12 +157,6 @@ pub trait CompletionPort: Send + Sync {
         records: &_CompiledRecords,
         executable: &HashSet<Address>,
     ) -> _Compiled<bool>;
-    /// `pietto._project.project_sql_emission_joins.compiled_sited_problem` (called from `project_completed_semantics:3646`): a `CompiledError` category or None
-    fn compiled_sited_problem(
-        &self,
-        records: &_CompiledRecords,
-        executable: &HashSet<Address>,
-    ) -> _Compiled<Option<String>>;
     /// `pietto._project.project_sql_emission_joins.resolved_port_realization` (called from `project_completed_semantics:4143`, `project_completed_semantics:5648`)
     fn resolved_port_realization(
         &self,
@@ -174,8 +166,6 @@ pub trait CompletionPort: Send + Sync {
         outer: bool,
         proved: bool,
     ) -> (Option<Arc<Realization>>, Option<(String, String)>);
-    /// `pietto._project.project_sql_emission_paired.compiled_form` (called from `project_completed_semantics:3583`, `project_completed_semantics:4995`)
-    fn compiled_form(&self, records: &Records) -> Option<usize>;
     // `pietto._project.project_sql_emission_parameters.PHYSICAL` (a value; called from `project_completed_semantics:4278`)
     /// `pietto._project.project_sql_emission_parameters.literal_representation` (called from `project_completed_semantics:3585`, `project_completed_semantics:4999`): the `{storage, nullable, domain}` dict
     fn literal_representation(
@@ -273,12 +263,6 @@ pub trait CompletionPort: Send + Sync {
     ) -> crate::_project::project_completed_semantics::_Compiled<
         std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
     >;
-    /// `pietto._project.project_sql_emission_rows.mysql_compiled_scalar_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
-    fn mysql_compiled_scalar_cells(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<indexmap::IndexMap<Address, Cell>>;
     /// `pietto._project.project_sql_emission_rows.mysql_compiled_typed_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn mysql_compiled_typed_cells(
         &self,
@@ -340,7 +324,6 @@ pub trait CompletionPort: Send + Sync {
         mysql_remainder: bool,
         mysql_division: bool,
         mysql_float: bool,
-        paired: bool,
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_cast_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn resolved_cast_realization(
@@ -399,7 +382,7 @@ pub trait CompletionPort: Send + Sync {
         static_values: Option<&[Option<(String, PyValue)>]>,
         rows_both_sides: bool,
         float_cell: Option<&Cell>,
-        cell: Option<&Cell>,
+        leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.scalar_read_realization` (called from `project_completed_semantics:3584`)
@@ -464,7 +447,6 @@ pub trait CompletionPort: Send + Sync {
         mysql_remainder: bool,
         mysql_division: bool,
         mysql_float: bool,
-        paired: bool,
     ) -> Result<Arc<Realization>, &'static str>;
     /// `pietto._project.project_sql_emission_verification.resolved_set_column_realization` (called from `project_completed_semantics:5735`); `reads` are the input facts' realizations
     fn resolved_set_column_realization(

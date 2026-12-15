@@ -575,28 +575,222 @@ fn mysql_decimal_sum_checks_native_width_and_scale_before_values() {
     }
 }
 
-/// MySQL reports BINARY(16) as STRING on the input projection and VAR_STRING
-/// on its LAG. Check both positions before any row can supply a UUID value.
+#[test]
+fn binary_and_json_metadata_must_match_the_declared_native_type() {
+    use pietto_emit::_project::project_sql_emission_rows::{Realization, dict, int_value};
+    use pietto_emit::py::BoolOrStr;
+    use pietto_exec::_project::project_execution_reader::check_native_column;
+
+    let read = |tag: &str, kind: &str, route, meta| {
+        let mut storage = dict(&[("kind", kind)]);
+        if kind == "my_varbinary" {
+            storage.insert("length".to_owned(), int_value(16));
+        }
+        let real = Realization::new(
+            tag,
+            storage,
+            BoolOrStr::Bool(true),
+            dict(&[("kind", &tag.to_lowercase())]),
+            None,
+        );
+        check_native_column(&real, route, &meta, "data", 0, None, None)
+    };
+    for (tag, kind, code, width, flags) in [
+        ("Bytes", "my_varbinary", 253, 16, 128),
+        ("Bytes", "my_blob", 252, 65535, 144),
+        ("Json", "my_json", 245, u32::MAX, 144),
+    ] {
+        let mysql = |type_code, column_length, flags, charset| {
+            let meta = NativeMeta::MySQL(MySQLColumnMeta {
+                name: "data".to_owned(),
+                type_code,
+                column_length,
+                null_ok: Some(1),
+                flags,
+                charset,
+                decimals: 0,
+            });
+            read(tag, kind, "mysql_rows", meta)
+        };
+        assert_eq!(mysql(code, width, flags, 63).unwrap(), Some(true));
+        if tag == "Json" {
+            let utf8_width = u32::MAX - 3;
+            mysql(code, utf8_width, flags, 309).unwrap();
+            for refused in [
+                mysql(code, utf8_width, flags, 63),
+                mysql(code, utf8_width, flags ^ 128, 309),
+                mysql(code, utf8_width, flags ^ 16, 309),
+            ] {
+                assert_py_err!(refused, ["ResultError"], "^EXECUTION_METADATA$");
+            }
+        }
+        for refused in [
+            mysql(254, width, flags, 63),
+            mysql(code, width - 1, flags, 63),
+            mysql(code, width, flags ^ 16, 63),
+            mysql(code, width, flags ^ 128, 63),
+            mysql(code, width, flags, 309),
+        ] {
+            assert_py_err!(refused, ["ResultError"], "^EXECUTION_METADATA$");
+        }
+    }
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for (tag, kind, oid, arrow, typename) in [
+        ("Bytes", "pg_bytea", 17, "binary", "bytea"),
+        ("Json", "pg_json", 114, "extension<arrow.json>", "json"),
+        ("Json", "pg_jsonb", 3802, "extension<arrow.json>", "jsonb"),
+    ] {
+        let pg = |type_code| {
+            let meta = NativeMeta::Postgres(PgColumnMeta {
+                name: "data".to_owned(),
+                type_code,
+                null_ok: None,
+                precision: None,
+                scale: None,
+                display_size: None,
+                internal_size: None,
+            });
+            read(tag, kind, "postgres_rows", meta)
+        };
+        let adbc = |r#type: &str, names: &[&str]| {
+            let meta = NativeMeta::Adbc(AdbcColumnMeta {
+                ordinal: 0,
+                name: "data".to_owned(),
+                r#type: r#type.to_owned(),
+                metadata: names
+                    .iter()
+                    .map(|name| (hex("POSTGRESQL:type"), hex(name)))
+                    .collect(),
+                nullable: Some(true),
+            });
+            read(tag, kind, "postgres_adbc", meta)
+        };
+        pg(oid).unwrap();
+        adbc(arrow, &[typename]).unwrap();
+        let other = if oid == 114 { 3802 } else { 114 };
+        let wrong = if oid == 114 { "jsonb" } else { "json" };
+        for refused in [
+            pg(other),
+            adbc("string", &[typename]),
+            adbc(arrow, &[wrong]),
+            adbc(arrow, &[]),
+            adbc(arrow, &[typename, wrong]),
+        ] {
+            assert_py_err!(refused, ["ResultError"], "^EXECUTION_METADATA$");
+        }
+    }
+}
+
+#[test]
+fn mysql_binary_and_json_payloads_are_checked_even_after_metadata_passes() {
+    use crate::forge::{artifact, contract, emission, supported};
+    use pietto_exec::_project::project_execution_template::prepare_live_template;
+
+    for (tag, storage, type_code, flags, column_length) in [
+        ("Bytes", r#"{"kind": "my_blob"}"#, 252, 144, 65535),
+        (
+            "Bytes",
+            r#"{"kind": "my_varbinary", "length": 16}"#,
+            253,
+            128,
+            16,
+        ),
+        ("Json", r#"{"kind": "my_json"}"#, 245, 144, u32::MAX),
+    ] {
+        let source = format!(
+            "shape Row:\n    id: Int\n    other: {tag} | None\n\
+                  source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
+                  query result:\n    from rows\n    select other\n"
+        );
+        let contract = contract("mysql", 0, 100, None).replace(
+            r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
+            &format!(r#"{storage}, "nullable": true, "domain": {{"kind": "{}"}}"#, tag.to_lowercase()),
+        );
+        let outcome = emission(
+            &source,
+            &contract,
+            ProjectSQLLiteralPolicy::PreserveLiterals,
+        );
+        let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
+            .expect("compiled binary field");
+        let output = prepare_output(&template.artifact.held(), None).expect("verified output");
+        let meta = NativeMeta::MySQL(MySQLColumnMeta {
+            name: "other".to_owned(),
+            type_code,
+            flags,
+            charset: 63,
+            column_length,
+            decimals: 0,
+            null_ok: Some(1),
+        });
+        let read = |bytes| {
+            let rows = [vec![Row::Bytes(bytes)]];
+            decode_native_rows(
+                &output,
+                "mysql_rows",
+                Some(std::slice::from_ref(&meta)),
+                &rows,
+            )
+        };
+        if tag == "Json" {
+            let (_, rows) = read(b"null".to_vec()).unwrap();
+            assert!(matches!(&rows[0][0], Row::Str(s) if s.as_str() == Some("null")));
+            assert_py_err!(read(vec![0xff]), ["ResultError"], "^EXECUTION_CARRIER$");
+            assert_py_err!(read(b"[}".to_vec()), ["ResultError"], "^VALUE_DOMAIN$");
+            continue;
+        }
+        read(vec![0xff; column_length as usize]).unwrap();
+        assert_py_err!(
+            read(vec![0xff; column_length as usize + 1]),
+            ["ResultError"],
+            "^VALUE_DOMAIN$"
+        );
+    }
+}
+
+/// A source remains STRING next to a VAR_STRING result. A UUID window
+/// or direct UUID parameter authorizes only its own output position.
 #[test]
 fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
+    mysql_uuid_metadata("", "lag(other) window(order by id)");
+}
+
+#[test]
+fn mysql_uuid_parameter_metadata_is_specific_to_its_column_even_without_rows() {
+    mysql_uuid_metadata("(wanted: UUID | None)", "wanted");
+}
+
+fn mysql_uuid_metadata(header: &str, expression: &str) {
     use crate::forge::{artifact, contract, emission, supported};
     use pietto_drivers::mysql::conversion::Field;
     use pietto_exec::_project::project_execution_mysql_native::native_meta;
     use pietto_exec::_project::project_execution_template::prepare_live_template;
 
-    let source = "shape Row:\n    id: Int\n    other: UUID | None\n\
-                  source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
-                  query result:\n    from rows\n    select:\n        direct = other\n\
-                  \x20       previous = lag(other) window(order by id)\n";
+    let source = format!(
+        "shape Row:
+    id: Int
+    other: UUID | None
+source rows: Row = mysql.table(\"opaque.result.fixture\")
+query result{header}:
+    from rows
+    select:
+        direct = other
+        derived = {expression}
+"
+    );
     let contract = contract("mysql", 0, 100, None).replace(
         r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
         r#"{"kind": "my_uuid_bytes"}, "nullable": true, "domain": {"kind": "uuid", "encoding": "standard_bytes"}"#,
     );
-    let outcome = emission(source, &contract, ProjectSQLLiteralPolicy::PreserveLiterals);
+    let outcome = emission(
+        &source,
+        &contract,
+        ProjectSQLLiteralPolicy::PreserveLiterals,
+    );
     let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
-        .expect("compiled UUID window");
+        .expect("compiled UUID query");
     let output = prepare_output(&template.artifact.held(), None).expect("verified output");
-    let read = |direct, column_length, flags, charset, rows: &[Vec<Row>]| {
+    let read = |direct, direct_width, column_length, flags, charset, rows: &[Vec<Row>]| {
         let fields = [
             Field {
                 name: "direct".to_owned(),
@@ -604,11 +798,11 @@ fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
                 null_ok: 1,
                 flags: 128,
                 charset: 63,
-                column_length: 16,
+                column_length: direct_width,
                 decimals: 0,
             },
             Field {
-                name: "previous".to_owned(),
+                name: "derived".to_owned(),
                 type_code: 253,
                 null_ok: 1,
                 flags,
@@ -619,25 +813,28 @@ fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
         ];
         decode_native_rows(&output, "mysql_rows", Some(&native_meta(&fields)), rows)
     };
-    let (_, rows) = read(254, 16, 128, 63, &[]).expect("empty UUID result");
+    let (_, rows) = read(254, 16, 16, 128, 63, &[]).expect("empty UUID result");
     assert!(rows.is_empty());
-    for (direct, width, flags, charset) in [
-        (253, 16, 128, 63),
-        (254, 15, 128, 63),
-        (254, 17, 128, 63),
-        (254, 16, 0, 63),
-        (254, 16, 144, 63),
-        (254, 16, 128, 309),
+    for (direct, direct_width, width, flags, charset) in [
+        (253, 16, 16, 128, 63),
+        (254, 0, 16, 128, 63),
+        (254, 15, 16, 128, 63),
+        (254, 17, 16, 128, 63),
+        (254, 16, 15, 128, 63),
+        (254, 16, 17, 128, 63),
+        (254, 16, 16, 0, 63),
+        (254, 16, 16, 144, 63),
+        (254, 16, 16, 128, 309),
     ] {
         assert_py_err!(
-            read(direct, width, flags, charset, &[]),
+            read(direct, direct_width, width, flags, charset, &[]),
             ["ResultError"],
             "^EXECUTION_METADATA$"
         );
     }
     let short = [vec![Row::None, Row::Bytes(vec![0; 15])]];
     assert_py_err!(
-        read(254, 16, 128, 63, &short),
+        read(254, 16, 16, 128, 63, &short),
         ["ResultError"],
         "^VALUE_DOMAIN$"
     );

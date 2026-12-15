@@ -1307,7 +1307,7 @@ _PRESERVE, _BIND_SAFE = "preserve_literals", "bind_safe_literals"
 # capturing let reads (O), header and server parameters (P) and aggregates
 # (Q). Each is (world, policy, body). The positions where checking refuses
 # now() (PIE-S2387) are the semantic owner's.
-LPAD_NOW_REFUSALS = {
+LPAD_NOW_CASES = {
     "width_257": ("rows", _PRESERVE, _rows("id", 'p = lpad(text, 257, "0")')),
     "width_16384": ("rows", _PRESERVE, _rows("id", 'p = lpad(text, 16384, "0")')),
     "width_negative": ("rows", _PRESERVE, _rows("id", 'p = lpad(text, -3, "0")')),
@@ -2577,6 +2577,87 @@ def aggregate_source(target, case, variant):
     return AGGREGATE_BODIES[case, variant]
 
 
+def mysql_analytics(variant):
+    """Source, contract and projected results for one MySQL aggregate test."""
+    contract = json.loads(fixture("mysql")["contract"])
+    contract["environment"].append(
+        dict(key="identifier_case", scope="statement", value="lower_case_table_names=0")
+    )
+    flag, text = contract["sources"][0]["fields"][1:3]
+    flag["column"], text["column"] = "flag", "text"
+    del flag["ordinal"], text["ordinal"]
+    fields = [
+        _int_field(
+            "mysql",
+            "id",
+            "id",
+            nullable=False,
+            low=-(1 << 31),
+            high=(1 << 31) - 1,
+            width=32,
+        ),
+        _int_field(
+            "mysql", "qty", "qty", nullable=True, low=-32768, high=32767, width=16
+        ),
+        flag,
+        text,
+    ]
+    contract["sources"] = [_declared_source("mysql", "rows", "analytics", fields)]
+    header = """shape Row:
+    id: Int
+    qty: Int | None
+    flag: Bool | None
+    text: Text
+source rows: Row = mysql.table("phase66.analytics")
+query result:
+    from rows
+"""
+    if variant in ("strings", "strings_bound"):
+        body = """    select:
+        id
+        joined = concat(text, "雪é", text)
+        padded = lpad(text, 2, "雪")
+        missing = concat(text, None)
+        ordered = flag < True
+        same = same_value(flag, flag)
+    order by id
+"""
+        if variant == "strings_bound":
+            contract["environment"].append(
+                dict(
+                    key="parameter_protocol", scope="statement", value="mysql_prepared"
+                )
+            )
+    elif variant == "navigation":
+        body = f"""    select:
+        id
+        prev = lag(text, 1, "{"雪" * 22}") window(order by id)
+        following = lead(text, 1, "a'b") window(order by id)
+    order by id
+"""
+    elif variant == "window":
+        body = """    let prior = window(order by id rows between 1 preceding and 1 preceding)
+    select:
+        id
+        n = count() window prior
+        present = count(qty) window prior
+        least_qty = min(qty) window prior
+        last_id = max(id) window prior
+    order by id
+"""
+    else:
+        body = (
+            ("    where id < 0\n" if variant == "empty" else "")
+            + """    select:
+        n = sum(1 for r in group if r.flag)
+        passed = any(r.flag for r in group)
+        unanimous = all(r.flag for r in group)
+        pairs = count_distinct(text, flag)
+"""
+        )
+    return header + body, contract
+
+
 def mysql_decimal_sum(precision, scale, *, nullable=True, relation="amounts"):
     contract = json.loads(fixture("mysql")["contract"])
     contract["environment"].append(
@@ -2604,6 +2685,59 @@ query result:
 """,
         contract,
     )
+
+
+def mysql_arithmetic(policy: str):
+    source, contract = mysql_decimal_sum(9, 2, relation="arithmetic")
+    fields = contract["sources"][0]["fields"]
+    rate = deepcopy(fields[1])
+    rate.update(ordinal=2, name="rate", column="rate")
+    for part in ("storage", "domain"):
+        rate["representation"][part].update(precision=7, scale=3)
+    fields.append(rate)
+    if policy == "bind_safe_literals":
+        contract["environment"].append(
+            dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+        )
+    source = source.replace("    pk =", "    rate: Decimal(7, 3) | None\n    pk =")
+    body = """    select:
+        id
+        plus = money + rate
+        minus = rate - money
+        extended = money * id
+        adjusted = id + money
+        credit = -money
+        debit = +money
+        twice = money * 2
+        more = 1 + money
+    order by id
+"""
+    return source.replace("    select total = sum(money)\n", body), contract
+
+
+def mysql_rounding(policy: str):
+    source, contract = mysql_decimal_sum(9, 2, relation="rounding")
+    ratio = json.loads(fixture("mysql")["contract"])["sources"][0]["fields"][4]
+    ratio.update(ordinal=2, column="ratio")
+    ratio["representation"]["nullable"] = True
+    contract["sources"][0]["fields"].append(ratio)
+    if policy == "bind_safe_literals":
+        contract["environment"].append(
+            dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+        )
+    source = source.replace("    pk =", "    ratio: Float | None\n    pk =")
+    body = """    select:
+        id
+        units = round(money)
+        tenths = round(money, 1)
+        tens = round(money, -1)
+        cents = round(money, 30)
+        nearest = round(ratio)
+        lower_tie = round(-2.5)
+        upper_tie = round(+3.5)
+    order by id
+"""
+    return source.replace("    select total = sum(money)\n", body), contract
 
 
 def _aggregate_representations(target):
@@ -4989,8 +5123,10 @@ ROW_DOMAIN_RELATIONS = {
 def _int_field(target, name, column, *, nullable, low, high, width=64):
     storage = {
         ("postgres", 16): "pg_int2",
+        ("postgres", 32): "pg_int4",
         ("postgres", 64): "pg_int8",
         ("mysql", 16): "my_smallint",
+        ("mysql", 32): "my_int",
         ("mysql", 64): "my_bigint",
     }[target, width]
     return {
@@ -5274,6 +5410,7 @@ MIGRATED_TO_SUCCESS = (
     # containing blocked or later is not outcome authority.
     ("O_named_later", "self_join"),
     ("V_row_blocked", "match_join"),
+    ("V_row_blocked", "bool_comparison"),
     # Slice10 realizes the three relation ORDER carriers these inputs retained
     # for structural inspection only; their source purpose is unchanged history.
     ("O_named_later", "order_ordinary"),
@@ -5350,7 +5487,7 @@ PER_TARGET_STATUS = {
                 "sum_float",
                 "avg_float",
                 "inline_arguments",
-                # MySQL keeps a project COUNT(DISTINCT a, b) refused.
+                # A Float member has no MySQL DISTINCT comparison proof.
                 "count_distinct_tuple",
             )
         ),
@@ -5667,12 +5804,17 @@ def _contract_shape(contract):
             "pg_bool",
             "pg_text",
             "pg_uuid",
+            "pg_bytea",
+            "pg_json",
+            "pg_jsonb",
             "pg_float8",
             "my_smallint",
             "my_int",
             "my_bigint",
             "my_bool01",
             "my_uuid_bytes",
+            "my_blob",
+            "my_json",
             "my_double",
             "pg_date",
             "my_date",
@@ -5683,6 +5825,7 @@ def _contract_shape(contract):
             "pg_numeric": {"kind", "precision", "scale"},
             "my_decimal": {"kind", "precision", "scale"},
             "my_varchar": {"kind", "length"},
+            "my_varbinary": {"kind", "length"},
             "pg_timestamp": {"kind", "fractional_seconds"},
             "my_datetime": {"kind", "fractional_seconds"},
         }
@@ -5696,6 +5839,8 @@ def _contract_shape(contract):
         "uuid": {"kind", "encoding"},
         "finite_float": {"kind", "format"},
         "date": {"kind"},
+        "bytes": {"kind"},
+        "json": {"kind"},
     }
     for source in _records(contract["sources"]):
         _keys(source, ("selector", "relation", "scan", "fields", "premises"))
@@ -5799,6 +5944,12 @@ def _field_compatibility(representation, family):
         "my_datetime": "Timestamp",
         "pg_uuid": "UUID",
         "my_uuid_bytes": "UUID",
+        "pg_bytea": "Bytes",
+        "pg_json": "Json",
+        "pg_jsonb": "Json",
+        "my_blob": "Bytes",
+        "my_varbinary": "Bytes",
+        "my_json": "Json",
         "pg_date": "Date",
         "my_date": "Date",
     }
@@ -5818,6 +5969,8 @@ def _field_compatibility(representation, family):
             "Float": "finite_float",
             "Timestamp": "timestamp",
             "UUID": "uuid",
+            "Bytes": "bytes",
+            "Json": "json",
             "Date": "date",
         }[tag],
         "physical storage and value domain disagree",
@@ -5879,6 +6032,11 @@ def _field_compatibility(representation, family):
                 "fractional_seconds": 6,
             },
             "unsupported timestamp storage",
+        )
+    elif kind == "my_varbinary":
+        _need(
+            type(storage["length"]) is int and 1 <= storage["length"] <= 65535,
+            "unsupported varbinary width",
         )
     elif tag == "UUID":
         _need(
@@ -8906,7 +9064,15 @@ def _decode_fixed_public(document, limits):
                     "COALESCE(": "coalesce",
                 },
             }[family]
-            if opening == "round(" and family == "postgres":
+            round_cast = None
+            if opening == "CAST(ROUND(" and family == "mysql":
+                operands = [row_parse(block, port_kind)]
+                if peek() == "scalar_call_separator":
+                    take("syntax", "scalar_call_separator", ", ", original)
+                    operands.append(row_parse(block, port_kind))
+                _, round_cast = take("syntax", "scalar_call_close", subject=original)
+                name, close = "round", None
+            elif opening == "round(" and family == "postgres":
                 operands = [row_parse(block, port_kind)]
                 if peek() == "scalar_call_separator":
                     take("syntax", "scalar_call_separator", ", CAST(", original)
@@ -8921,22 +9087,36 @@ def _decode_fixed_public(document, limits):
                 else:
                     close = ")"
                 name = "round"
-            elif opening == "(CASE WHEN abs((" and family == "postgres":
+            elif (family, opening) in {
+                ("postgres", "(CASE WHEN abs(("),
+                ("mysql", "(CASE WHEN ABS("),
+            }:
                 operands = [row_parse(block, port_kind)]
                 separators = (
-                    ") - trunc(",
-                    ") ) >= 0.5 THEN trunc(",
-                    " ) + (CASE WHEN ",
-                    " < 0 THEN -1.0 ELSE 1.0 END) ELSE trunc(",
+                    (
+                        ") - trunc(",
+                        ") ) >= 0.5 THEN trunc(",
+                        " ) + (CASE WHEN ",
+                        " < 0 THEN -1.0 ELSE 1.0 END) ELSE trunc(",
+                    )
+                    if family == "postgres"
+                    else (
+                        " - TRUNCATE(",
+                        ", 0)) >= 0.5 THEN TRUNCATE(",
+                        ", 0) + CASE WHEN ",
+                        " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
+                    )
                 )
                 for separator in separators:
                     take("syntax", "scalar_call_separator", separator, original)
                     repeated = row_parse(block, port_kind, repeated=True)
                     _need(
-                        repeated["expression"] == operands[0]["expression"],
+                        repeated["kind"] == operands[0]["kind"]
+                        and node_expression(repeated) == node_expression(operands[0]),
                         "Float round repeated operand",
                     )
-                name, close = "round", " ) END)"
+                name = "round"
+                close = " ) END)" if family == "postgres" else ", 0) END)"
             elif (
                 opening in {"CAST(date_trunc(", "date_trunc("} and family == "postgres"
             ):
@@ -9007,8 +9187,7 @@ def _decode_fixed_public(document, limits):
                 _need(family == "mysql", "now family")
                 operands, name, close = [], "now", ")"
             elif opening == "(":
-                # PostgreSQL `concat` and `same_value` both open with `(`; the
-                # separator after the first operand tells them apart.
+                # PostgreSQL concat, same_value and matches differ at the separator.
                 operands = [row_parse(block, port_kind)]
                 if (
                     family == "postgres"
@@ -9020,6 +9199,14 @@ def _decode_fixed_public(document, limits):
                         operands.append(row_parse(block, port_kind))
                     _need(len(operands) >= 2, "concat arity")
                     name, close = "concat", ")"
+                elif (
+                    family == "postgres"
+                    and cursor < len(lexical)
+                    and lexical[cursor][1] == " ~ "
+                ):
+                    take("syntax", "scalar_call_separator", " ~ ", original)
+                    operands.append(row_parse(block, port_kind))
+                    name, close = "matches", ")"
                 else:
                     take(
                         "syntax",
@@ -9029,6 +9216,11 @@ def _decode_fixed_public(document, limits):
                     )
                     operands.append(row_parse(block, port_kind))
                     name, close = "same_value", ")"
+            elif opening == "REGEXP_LIKE(" and family == "mysql":
+                first = row_parse(block, port_kind)
+                take("syntax", "scalar_call_separator", ", ", original)
+                operands = [first, row_parse(block, port_kind)]
+                name, close = "matches", ", 'c')"
             elif opening in {"(strpos(", "(INSTR("}:
                 _need(opening == ("(strpos(" if family == "postgres" else "(INSTR("))
                 first = row_parse(block, port_kind)
@@ -9157,6 +9349,7 @@ def _decode_fixed_public(document, limits):
                 "operands": operands,
                 "widened": name == "abs" and widened,
                 "text_cast": opening == "CAST(CAST(NULLIF(",
+                "round_cast": round_cast,
             }
         if role == "exists_open":
             # An existence read of one complete named producer terminal; a
@@ -9952,7 +10145,12 @@ def _decode_fixed_public(document, limits):
             return None if literal is None else literal.get("value")
 
         def comparison_pair(left, right, operator):
-            if left["tag"] == "UUID":
+            if left["tag"] == "Bytes":
+                _need(
+                    operator in {" = ", " <> "} and right["tag"] == "Bytes",
+                    "binary equality pair",
+                )
+            elif left["tag"] == "UUID":
                 # Q3: a UUID orders by its unsigned big-endian bytes: the
                 # PostgreSQL uuid order and the MySQL BINARY(16) order.
                 _need(
@@ -10005,28 +10203,30 @@ def _decode_fixed_public(document, limits):
                     "domain": {"kind": "timestamp"},
                 }
             if name == "round":
-                _need(family == "postgres", "round family")
+                _need(family in {"postgres", "mysql"}, "round family")
                 value = operands[0]
                 if value["tag"] == "Float":
+                    kind = "pg_float8" if family == "postgres" else "my_double"
                     _need(
                         len(operands) == 1
-                        and value["storage"] == {"kind": "pg_float8"}
+                        and value["storage"] == {"kind": kind}
                         and value["domain"]
                         == {"kind": "finite_float", "format": "binary64"},
                         "Float round carrier",
                     )
                     return {
                         "tag": "Float",
-                        "storage": {"kind": "pg_float8"},
+                        "storage": {"kind": kind},
                         "nullable": nullable,
                         "domain": {"kind": "finite_float", "format": "binary64"},
                     }
                 _need(value["tag"] == "Decimal", "Decimal round operand")
                 parameters = value["domain"]
+                kind = "pg_numeric" if family == "postgres" else "my_decimal"
                 _need(
                     value["storage"]
                     == {
-                        "kind": "pg_numeric",
+                        "kind": kind,
                         "precision": parameters.get("precision"),
                         "scale": parameters.get("scale"),
                     }
@@ -10059,10 +10259,16 @@ def _decode_fixed_public(document, limits):
                     and 0 <= result_scale <= min(result_precision, 30),
                     "Decimal round result carrier",
                 )
+                if family == "mysql":
+                    _need(
+                        node["round_cast"]
+                        == f") AS DECIMAL({result_precision},{result_scale}))",
+                        "Decimal round cast",
+                    )
                 return {
                     "tag": "Decimal",
                     "storage": {
-                        "kind": "pg_numeric",
+                        "kind": kind,
                         "precision": result_precision,
                         "scale": result_scale,
                     },
@@ -10181,13 +10387,16 @@ def _decode_fixed_public(document, limits):
                 _need(len(operands) == 2, "same_value arity")
                 comparison_pair(operands[0], operands[1], " = ")
                 return row_bool(False)
-            if name in {"contains", "starts_with", "ends_with"} and len(operands) == 2:
+            if (
+                name in {"contains", "starts_with", "ends_with", "matches"}
+                and len(operands) == 2
+            ):
                 _need(
                     operands[0]["tag"] == operands[1]["tag"] == "Text",
                     "Text predicate operands",
                 )
                 text_carrier_result(operands)
-                return row_bool(nullable)
+                return row_bool("unknown" if name == "matches" else nullable)
             # MySQL types a NULLIF of DATETIMEs as VARCHAR: only that call, and
             # every such call, casts its text back to DATETIME(6).
             _need(
@@ -10378,7 +10587,7 @@ def _decode_fixed_public(document, limits):
 
         if node["kind"] == "sign":
             if operands[0]["tag"] == "Decimal":
-                _need(family == "postgres", "Decimal sign target")
+                _need(family in {"postgres", "mysql"}, "Decimal sign target")
                 result = {
                     "tag": "Decimal",
                     "storage": operands[0]["storage"],
@@ -10468,25 +10677,35 @@ def _decode_fixed_public(document, limits):
                     low, high = row_interval(item)
                     if "value" in item:
                         _need(low == high, "Int literal digits")
-                        return max(1, len(str(abs(low)))), 0
-                    return {"pg_int2": 5, "pg_int4": 10, "pg_int8": 19}[
-                        item["storage"]["kind"]
-                    ], 0
+                        return (20 if family == "mysql" else len(str(abs(low)))), 0
+                    return {
+                        "pg_int2": 5,
+                        "pg_int4": 10,
+                        "pg_int8": 19,
+                        "my_smallint": 5,
+                        "my_int": 10,
+                        "my_bigint": 19,
+                        "my_signed_int": 20,
+                    }[item["storage"]["kind"]], 0
 
                 lp, ls = digits(left)
                 rp, rs = digits(right)
                 if node["operator"] in {" + ", " - "}:
-                    _need(family == "postgres" or ls == rs, "Decimal scale")
+                    _need(family in {"postgres", "mysql"} or ls == rs, "Decimal scale")
                     scale = max(ls, rs)
                     precision = max(lp - ls, rp - rs) + 1 + scale
                 elif node["operator"] == " * " and {
                     item["tag"] for item in operands
                 } == {"Decimal", "Int"}:
-                    _need(family == "postgres", "Decimal product target")
+                    _need(family in {"postgres", "mysql"}, "Decimal product target")
                     precision, scale = (
                         (lp, ls) if left["tag"] == "Decimal" else (rp, rs)
                     )
-                    precision += 19
+                    precision += (
+                        19
+                        if family == "postgres"
+                        else (rp if left["tag"] == "Decimal" else lp)
+                    )
                 else:
                     _need(node["operator"] == " * ", "Decimal operator")
                     precision, scale = lp + rp, ls + rs
@@ -11190,7 +11409,7 @@ def _decode_fixed_public(document, limits):
                 "function": "filtered_sum",
                 "extra_arguments": [],
             }
-        # A PostgreSQL test of a group is (COUNT(CASE ...) > 0) or = 0.
+        # A test of a group is (COUNT(CASE ...) > 0) or = 0.
         tested = peek() == "aggregate_test_open"
         if tested:
             take("syntax", "aggregate_test_open", "(", subject)
@@ -11274,7 +11493,7 @@ def _decode_fixed_public(document, limits):
             # of a sum in the delimiter slot.
             counted = spelling == "COUNT("
             _need(
-                family == "postgres"
+                (family == "postgres" or family == "mysql" and counted)
                 and spelling in {"COUNT(", "SUM("}
                 and zero is not counted
                 and (result_cast is None) is counted,
@@ -11394,6 +11613,12 @@ def _decode_fixed_public(document, limits):
                 if has_argument_cast:
                     take("syntax", "aggregate_argument_cast_open", "CAST(", subject)
                 argument = row_parse(block)
+                if family == "mysql" and distinct and peek() == "aggregate_separator":
+                    _need(not has_argument_cast, "native distinct field")
+                    function = "count_distinct_tuple"
+                    while peek() == "aggregate_separator":
+                        take("syntax", "aggregate_separator", ", ", subject)
+                        extra_arguments.append(row_parse(block))
                 if not has_argument_cast and peek() == "aggregate_argument_cast_close":
                     _need(False, "aggregate argument cast close")
                 if has_argument_cast:
@@ -11496,20 +11721,14 @@ def _decode_fixed_public(document, limits):
         if function in {"group_any", "group_all"}:
             # A count of a Bool test compared with 0: a computed Bool, never NULL.
             _need(
-                family == "postgres"
-                and argument is not None
+                argument is not None
                 and argument["tag"] == "Bool"
                 and argument_cast is None
                 and delimiter is None
                 and not order_by,
                 "group test arguments",
             )
-            return {
-                "tag": "Bool",
-                "storage": {"kind": "pg_bool"},
-                "nullable": False,
-                "domain": {"kind": "bool01"},
-            }
+            return row_bool(False)
         if function in {"filtered_count", "filtered_sum"}:
             # Never NULL: a count bounded by the count premise, a sum by its
             # checked bigint CAST, 0 when no row's test is True.
@@ -11519,7 +11738,7 @@ def _decode_fixed_public(document, limits):
             # (MC G7) an INT, uncast.
             guarded = family == "mysql" and not counted
             _need(
-                (family == "postgres" or guarded)
+                (family == "postgres" or counted or guarded)
                 and argument is not None
                 and test is not None
                 and test["tag"] == "Bool"
@@ -11536,7 +11755,9 @@ def _decode_fixed_public(document, limits):
             low = 0 if counted else -(1 << 63)
             return {
                 "tag": "Int",
-                "storage": {"kind": "my_signed_int" if guarded else "pg_int8"},
+                "storage": {
+                    "kind": "my_signed_int" if guarded else COUNT_STORAGE[family]
+                },
                 "nullable": False,
                 "domain": {
                     "kind": "int_range",
@@ -13169,7 +13390,6 @@ def _decode_fixed_public(document, limits):
                             or (
                                 node["function"]
                                 in {"filtered_count", "group_any", "group_all"}
-                                and family == "postgres"
                                 and argument["tag"] == "Bool"
                             ),
                             "aggregate argument carrier",
@@ -13185,17 +13405,30 @@ def _decode_fixed_public(document, limits):
                     row_resolve(value, incoming, alias, node["aggregate"])
                     for value in node["extra_arguments"]
                 ]
-                for member in extras:
-                    # A field of a distinct-tuple count, as count_distinct(x).
-                    _need(
-                        "read" in member
-                        and (
-                            member["tag"] in {"Int", "Timestamp", "Date", "UUID"}
-                            or family == "postgres"
-                            and member["tag"] in {"Float", "Decimal", "Text", "Bool"}
-                        ),
-                        "count_distinct_tuple field carrier",
-                    )
+                if node["function"] == "count_distinct_tuple":
+                    for member in [argument, *extras]:
+                        _need(
+                            "read" in member
+                            and (
+                                member["tag"] in {"Int", "Bool"}
+                                or family == "postgres"
+                                and member["tag"]
+                                in {
+                                    "Timestamp",
+                                    "Date",
+                                    "UUID",
+                                    "Float",
+                                    "Decimal",
+                                    "Text",
+                                }
+                                or family == "mysql"
+                                and member["tag"] == "Text"
+                                and member["storage"]["kind"] == "my_varchar"
+                                and member["domain"]["collation"] == "utf8mb4_0900_bin"
+                                and member["domain"]["padding"] == "NO PAD"
+                            ),
+                            "count_distinct_tuple field carrier",
+                        )
                 order_by = [
                     (
                         row_resolve(value, incoming, alias, node["aggregate"]),
@@ -16349,6 +16582,7 @@ PARAMETER_PHYSICAL = {
         "Decimal": "my_decimal",
         "Date": "my_date",
         "Timestamp": "my_datetime",
+        "UUID": "my_uuid_bytes",
     },
 }
 BINDING_OBLIGATION_KINDS = frozenset({"int_range_representable", "text_result_width"})

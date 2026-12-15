@@ -173,3 +173,67 @@ def test_names_are_backtick_quoted_and_literals_unsigned(
         "FROM `odd``name \u00e9`;\n",
         "",
     )
+
+
+def test_distinct_and_nullable_membership_are_emitted_together(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "filters.pietto"
+    path.write_text(
+        HEADER + "query names:\n    from users\n"
+        '    where 0 <= id <= 10 and name in ("a", "B")\n'
+        "    select distinct label = name, active\n"
+        "    order by label desc, active\n    limit 2\n"
+        "query scores:\n    from users\n"
+        "    where score not in (0.0, None)\n"
+        "    select n = count_distinct(score)\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["emit-sql", str(path), "--dialect", "sqlite"]) == 0
+    sql = capsys.readouterr().out
+    assert "SELECT DISTINCT\n" in sql
+    assert "`users`.`id` BETWEEN 0 AND 10" in sql
+    assert "`users`.`name` IN ('a', 'B')" in sql
+    assert "DESC NULLS FIRST" in sql and "LIMIT 2" in sql
+    assert "`users`.`score` NOT IN (0.0, NULL)" in sql
+    assert "COUNT(DISTINCT `users`.`score`)" in sql
+
+
+@pytest.mark.parametrize(
+    ("condition", "code"),
+    [("score in (1, 2)", "PIE-S2105"), ("0 <= score <= 10", "PIE-B1000")],
+)
+def test_filter_does_not_coerce_wide_integer_options_to_float(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], condition: str, code: str
+) -> None:
+    path = tmp_path / "mixed.pietto"
+    path.write_text(
+        HEADER + f"query q:\n    from users\n    where {condition}\n    select id\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["emit-sql", str(path), "--dialect", "sqlite"]) == 1
+    captured = capsys.readouterr()
+    assert code in captured.err and not captured.out
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "lower(name)",
+        "upper(name)",
+        "len(name)",
+        "substr(name, 2, 1)",
+        'replace(name, name, "a")',
+    ],
+)
+def test_text_calls_require_their_unicode_and_nul_guarantees(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], expression: str
+) -> None:
+    path = tmp_path / "text.pietto"
+    path.write_text(
+        HEADER + f"query q:\n    from users\n    select v = {expression}\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["emit-sql", str(path), "--dialect", "sqlite"]) == 1
+    captured = capsys.readouterr()
+    assert "PIE-B1000" in captured.err and not captured.out

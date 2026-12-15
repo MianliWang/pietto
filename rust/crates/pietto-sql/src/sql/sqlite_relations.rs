@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, ExpressionIR, FieldId, NullabilityIR, OrderDirectionIR, OrderItemIR,
+    AggregateCallIR, CallIR, ExpressionIR, FieldId, NullabilityIR, OrderDirectionIR, OrderItemIR,
     ProjectionIR, RelationIR, SourceIR, StaticValue, SymbolId, TypeKindIR, TypeRefIR,
 };
 
-use crate::sql::relations::Sources;
+use crate::sql::relations::{Sources, select_keyword};
 use crate::sql::render::{SqlError, SqlResultOf};
 use crate::sql::sqlite_render::{quote_identifier, render_literal, sqlite_error};
 
@@ -17,8 +17,6 @@ use crate::sql::sqlite_render::{quote_identifier, render_literal, sqlite_error};
 pub const _VALUE_TYPES: &[&str] = &["Int", "Text", "Bool", "Float"];
 /// py: `sql/sqlite_relations.py:53`
 pub const _EXTREMA_TYPES: &[&str] = &["Int", "Float"];
-/// py: `sql/sqlite_relations.py:54`
-pub const _DISTINCT_TYPES: &[&str] = &["Int", "Text", "Bool"];
 /// py: `sql/sqlite_relations.py:55`
 pub const _COMPARISONS: &[(&str, &str)] = &[
     ("==", "="),
@@ -47,10 +45,6 @@ pub fn _directions(direction: OrderDirectionIR) -> &'static str {
 pub fn _forms(expression: &ExpressionIR) -> &'static str {
     match expression {
         ExpressionIR::AnyFieldIR(_) | ExpressionIR::ExistsIR(_) => "`any(...)` read",
-        ExpressionIR::BetweenIR(_) => "range comparison",
-        ExpressionIR::CastIR(_) => "cast",
-        ExpressionIR::ConditionalIR(_) => "conditional expression",
-        ExpressionIR::MembershipIR(_) => "`in` test",
         ExpressionIR::WindowCallIR(_) | ExpressionIR::AggregateWindowCallIR(_) => "window",
         other => other.class_name(),
     }
@@ -63,11 +57,16 @@ fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
         .map(|(_, value)| *value)
 }
 
+fn null_literal(expression: &ExpressionIR) -> bool {
+    matches!(expression, ExpressionIR::LiteralIR(literal) if matches!(literal.value, StaticValue::None))
+}
+
+fn typed_or_null(expression: &ExpressionIR, expected: &str) -> bool {
+    null_literal(expression) || expression.value_type().canonical_name == expected
+}
+
 /// py: `sql/sqlite_relations.py:78`: one relation of the subset as a SELECT over its source.
 pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlResultOf<String> {
-    if relation.distinct.is_some() {
-        return Err(sqlite_error("single-file DISTINCT requires PostgreSQL"));
-    }
     if !relation.inputs.is_empty() || !relation.joins.is_empty() {
         return Err(_unsupported("JOIN"));
     }
@@ -106,13 +105,21 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
             .projections
             .iter()
             .any(|projection| matches!(projection.expression, ExpressionIR::AggregateCallIR(_)));
+    if relation.distinct.is_some()
+        && relation
+            .projections
+            .iter()
+            .any(|p| p.expression.value_type().canonical_name == "Bytes")
+    {
+        return Err(_unsupported("Bytes DISTINCT"));
+    }
     let projection_sql = relation
         .projections
         .iter()
         .map(|projection| statement.projection(projection, aggregated.then_some(&group_fields[..])))
         .collect::<SqlResultOf<Vec<_>>>()?;
     let mut lines = vec![
-        "SELECT".to_owned(),
+        select_keyword(relation).to_owned(),
         projection_sql
             .iter()
             .map(|sql| format!("    {sql}"))
@@ -168,6 +175,19 @@ pub fn render_sqlite_relation(relation: &RelationIR, sources: &Sources) -> SqlRe
             .order_by
             .iter()
             .map(|item| {
+                // Use the output position for an alias, so a case-insensitive
+                // SQLite lookup cannot bind it to another spelling.
+                if relation.distinct.is_some()
+                    && let ExpressionIR::FieldRefIR(key) = &item.expression
+                    && key.field.is_none()
+                    && key.qualifier.is_empty()
+                    && let Some(index) = relation
+                        .projections
+                        .iter()
+                        .position(|p| p.name.as_deref() == Some(key.name.as_str()))
+                {
+                    return Ok(format!("    {} {}", index + 1, _directions(item.direction)));
+                }
                 Ok(format!(
                     "    {}",
                     statement.order_item(item, orderable.as_deref())?
@@ -231,7 +251,7 @@ impl _Statement {
         };
         let expression = &projection.expression;
         let sql = match (group_fields, expression) {
-            (None, _) => self.expression(expression, false, None)?,
+            (None, _) => self.render_value(expression, false, None, true)?,
             (Some(_), ExpressionIR::AggregateCallIR(call)) => self._aggregate(call)?,
             (Some(_), ExpressionIR::LiteralIR(_)) => self.expression(expression, false, None)?,
             (Some(fields), ExpressionIR::FieldRefIR(field))
@@ -292,6 +312,16 @@ impl _Statement {
         nested: bool,
         keys: Option<&[Arc<FieldId>]>,
     ) -> SqlResultOf<String> {
+        self.render_value(expression, nested, keys, false)
+    }
+
+    fn render_value(
+        &self,
+        expression: &ExpressionIR,
+        nested: bool,
+        keys: Option<&[Arc<FieldId>]>,
+        bytes_field: bool,
+    ) -> SqlResultOf<String> {
         let sql = match expression {
             ExpressionIR::AggregateCallIR(call) if keys.is_some() => {
                 return self._aggregate(call);
@@ -312,7 +342,12 @@ impl _Statement {
                         ));
                     }
                 };
-                _value_type(&reference.value_type, &format!("field {}", field.name))?;
+                if !(bytes_field
+                    && reference.value_type.canonical_kind == TypeKindIR::Builtin
+                    && reference.value_type.canonical_name == "Bytes")
+                {
+                    _value_type(&reference.value_type, &format!("field {}", field.name))?;
+                }
                 if keys.is_some_and(|keys| !keys.contains(field)) {
                     return Err(sqlite_error(
                         "SQLite output of an aggregated relation must be a GROUP BY key, an aggregate or a literal",
@@ -331,19 +366,35 @@ impl _Statement {
                 let Some(operator) = lookup(_COMPARISONS, &comparison.operator) else {
                     return Err(_unsupported(&format!("operator {}", comparison.operator)));
                 };
-                let left = self.expression(&comparison.left, true, keys)?;
-                let right = self.expression(&comparison.right, true, keys)?;
-                let types = (
-                    &comparison.left.value_type().canonical_name,
-                    &comparison.right.value_type().canonical_name,
-                );
-                if types.0 != types.1 {
-                    return Err(sqlite_error(format!(
-                        "SQLite single-file SQL compares only values of one type; this comparison has {} and {}",
-                        types.0, types.1
-                    )));
-                }
+                let bytes = matches!(operator, "=" | "<>")
+                    && comparison.left.value_type().canonical_name == "Bytes"
+                    && comparison.right.value_type().canonical_name == "Bytes";
+                let left = self.render_value(&comparison.left, true, keys, bytes)?;
+                let right = if bytes {
+                    self.render_value(&comparison.right, true, keys, true)?
+                } else {
+                    self.comparison_operand(&comparison.left, &comparison.right, keys)?
+                };
                 format!("{left} {operator} {right}")
+            }
+            ExpressionIR::BetweenIR(range) => {
+                let value = self.expression(&range.value, true, keys)?;
+                let lower = self.comparison_operand(&range.value, &range.lower, keys)?;
+                let upper = self.comparison_operand(&range.value, &range.upper, keys)?;
+                format!("{value} BETWEEN {lower} AND {upper}")
+            }
+            ExpressionIR::MembershipIR(test) => {
+                let value = self.expression(&test.value, true, keys)?;
+                if test.options.is_empty() {
+                    return Ok(if test.negated { "1" } else { "0" }.to_owned());
+                }
+                let options = test
+                    .options
+                    .iter()
+                    .map(|item| self.comparison_operand(&test.value, item, keys))
+                    .collect::<SqlResultOf<Vec<_>>>()?;
+                let operator = if test.negated { "NOT IN" } else { "IN" };
+                format!("{value} {operator} ({})", options.join(", "))
             }
             ExpressionIR::BinaryIR(binary) => {
                 let Some(operator) = lookup(_CONNECTIVES, &binary.operator) else {
@@ -354,12 +405,41 @@ impl _Statement {
                 format!("{left} {operator} {right}")
             }
             ExpressionIR::UnaryIR(unary) => {
-                if unary.operator != "not" {
-                    return Err(sqlite_error(
-                        "SQLite single-file SQL has no arithmetic yet; a sign before a number is arithmetic too",
-                    ));
+                let arg = &unary.operand;
+                match (
+                    unary.operator.as_str(),
+                    arg.value_type().canonical_name.as_str(),
+                ) {
+                    ("not", _) => format!("NOT {}", self.expression(arg, true, keys)?),
+                    ("+", "Float" | "Int") => format!("+{}", self.expression(arg, true, keys)?),
+                    ("-", "Float") => format!("-1.0 * {}", self.expression(arg, true, keys)?),
+                    ("-", "Int")
+                        if let ExpressionIR::LiteralIR(literal) = arg
+                            && let StaticValue::Int(n) = literal.value
+                            && (0..=i128::from(i64::MAX) + 1).contains(&n) =>
+                    {
+                        format!("-{n}")
+                    }
+                    _ => {
+                        return Err(sqlite_error(
+                            "SQLite single-file SQL cannot prove that negating this Int stays in signed 64 bits",
+                        ));
+                    }
                 }
-                format!("NOT {}", self.expression(&unary.operand, true, keys)?)
+            }
+            ExpressionIR::CastIR(cast) => {
+                let target = match (
+                    cast.value.value_type().canonical_name.as_str(),
+                    cast.value_type.canonical_name.as_str(),
+                ) {
+                    ("Int", "Float") => "REAL",
+                    ("Int", "Text") => "TEXT",
+                    _ => return Err(_unsupported("cast")),
+                };
+                format!(
+                    "CAST({} AS {target})",
+                    self.expression(&cast.value, true, keys)?
+                )
             }
             ExpressionIR::IsNullIR(test) => {
                 let operator = if test.negated {
@@ -367,17 +447,110 @@ impl _Statement {
                 } else {
                     "IS NULL"
                 };
-                format!("{} {operator}", self.expression(&test.value, true, keys)?)
+                format!(
+                    "{} {operator}",
+                    self.render_value(&test.value, true, keys, true)?
+                )
             }
             ExpressionIR::AggregateCallIR(_) => {
                 return Err(_unsupported("aggregate inside an expression"));
             }
-            ExpressionIR::CallIR(call) => {
-                return Err(_unsupported(&format!("function {}", call.callee)));
+            ExpressionIR::ConditionalIR(conditional) => {
+                _value_type(&conditional.value_type, "a conditional")?;
+                let tag = &conditional.value_type.canonical_name;
+                if !typed_or_null(&conditional.condition, "Bool")
+                    || !typed_or_null(&conditional.when_true, tag)
+                    || !typed_or_null(&conditional.when_false, tag)
+                {
+                    return Err(_unsupported("conditional expression"));
+                }
+                let condition = self.option(&conditional.condition, keys)?;
+                let yes = self.option(&conditional.when_true, keys)?;
+                let no = self.option(&conditional.when_false, keys)?;
+                format!("CASE WHEN {condition} THEN {yes} ELSE {no} END")
             }
+            ExpressionIR::CallIR(call) => self.scalar(call, keys)?,
             other => return Err(_unsupported(_forms(other))),
         };
         Ok(if nested { format!("({sql})") } else { sql })
+    }
+
+    /// Only allow a bare NULL where its enclosing expression supplies the type.
+    fn option(&self, arg: &ExpressionIR, keys: Option<&[Arc<FieldId>]>) -> SqlResultOf<String> {
+        if null_literal(arg) {
+            return Ok("NULL".to_owned());
+        }
+        self.expression(arg, true, keys)
+    }
+
+    fn scalar(&self, call: &CallIR, keys: Option<&[Arc<FieldId>]>) -> SqlResultOf<String> {
+        let name = call.callee.as_str();
+        let refused = || _unsupported(&format!("function {name}"));
+        let args = call.arguments.as_slice();
+        let admitted = match (name, args) {
+            ("abs", [arg]) => arg.value_type().canonical_name == "Float",
+            ("sign", [arg]) => arg.value_type().canonical_name == "Int",
+            ("coalesce", [_, _, ..]) => {
+                args.len() <= 1000
+                    && args
+                        .iter()
+                        .all(|arg| typed_or_null(arg, &call.value_type.canonical_name))
+            }
+            ("concat", [_, _, ..]) => args.len() <= 500,
+            ("same_value" | "nullif", [lhs, rhs]) => {
+                (name == "nullif" && args.iter().any(null_literal))
+                    || lhs.value_type().canonical_name == rhs.value_type().canonical_name
+            }
+            ("trim", [_]) | ("contains" | "starts_with", [_, _]) => true,
+            // Only literals exclude embedded NUL in single-file mode.
+            ("len", [ExpressionIR::LiteralIR(_)])
+            | ("substr", [ExpressionIR::LiteralIR(_), _, _])
+            | ("replace", [_, ExpressionIR::LiteralIR(_), _]) => true,
+            _ => false,
+        };
+        if !admitted {
+            return Err(refused());
+        }
+        _value_type(&call.value_type, "a function result")?;
+        let sql = args
+            .iter()
+            .map(|arg| self.option(arg, keys))
+            .collect::<SqlResultOf<Vec<_>>>()?;
+        Ok(match name {
+            "sign" => format!("SIGN({})", sql[0]),
+            "abs" => format!("ABS({}) + 0.0", sql[0]),
+            "coalesce" => format!("COALESCE({})", sql.join(", ")),
+            "nullif" => format!("NULLIF({}, {})", sql[0], sql[1]),
+            "same_value" => format!("{} IS NOT DISTINCT FROM {}", sql[0], sql[1]),
+            "concat" => concat(&sql),
+            "trim" => format!("TRIM({})", sql[0]),
+            "len" => format!("LENGTH({})", sql[0]),
+            "substr" => format!("SUBSTR({})", sql.join(", ")),
+            "replace" => format!("REPLACE({})", sql.join(", ")),
+            "contains" => format!("INSTR({}, {}) > 0", sql[0], sql[1]),
+            "starts_with" => format!("INSTR({}, {}) = 1", sql[0], sql[1]),
+            _ => return Err(refused()),
+        })
+    }
+
+    fn comparison_operand(
+        &self,
+        value: &ExpressionIR,
+        operand: &ExpressionIR,
+        keys: Option<&[Arc<FieldId>]>,
+    ) -> SqlResultOf<String> {
+        if null_literal(operand) {
+            return Ok("NULL".to_owned());
+        }
+        let sql = self.expression(operand, true, keys)?;
+        let left = &value.value_type().canonical_name;
+        let right = &operand.value_type().canonical_name;
+        if left != right {
+            return Err(sqlite_error(format!(
+                "SQLite single-file SQL compares only values of one type; this comparison has {left} and {right}"
+            )));
+        }
+        Ok(sql)
     }
 
     /// One `count`, `count_distinct`, `min`, `max` or `avg` over a field of the source.
@@ -423,11 +596,6 @@ impl _Statement {
         let argument_sql = self.expression(argument, false, None)?;
         let argument_type = argument.value_type().canonical_name.as_str();
         if function == "count_distinct" {
-            if !_DISTINCT_TYPES.contains(&argument_type) {
-                return Err(sqlite_error(
-                    "SQLite aggregate count_distinct supports only Int, Text and Bool fields",
-                ));
-            }
             if !builtin("Int", NullabilityIR::NonNull) {
                 return Err(sqlite_error(
                     "SQLite aggregate count_distinct violates its IR contract",
@@ -466,13 +634,22 @@ impl _Statement {
     }
 }
 
+// Keep nested calls logarithmic in arity for SQLite's expression-depth limit.
+fn concat(args: &[String]) -> String {
+    if args.len() <= 4 {
+        return args.join(" || ");
+    }
+    let (left, right) = args.split_at(args.len() / 2);
+    format!("({}) || ({})", concat(left), concat(right))
+}
+
 /// py: `sql/sqlite_relations.py:368`
 pub fn _value_type(type_ref: &TypeRefIR, subject: &str) -> SqlResultOf<()> {
     if type_ref.canonical_kind != TypeKindIR::Builtin
         || !_VALUE_TYPES.contains(&type_ref.canonical_name.as_str())
     {
         return Err(sqlite_error(format!(
-            "SQLite single-file SQL reads only Int, Text, Bool and Float values; {subject} has type {}",
+            "SQLite single-file SQL expects Int, Text, Bool or Float in this position. {subject} has type {}",
             type_ref.declared_name
         )));
     }

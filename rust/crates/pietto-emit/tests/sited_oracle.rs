@@ -1,6 +1,5 @@
-//! The compiled SITED readers of `project_sql_emission_joins` (`compiled_joined_sited`,
-//! `compiled_sited_problem`) against the oracle dump `tools/emit2/dump_sited.py`: generated
-//! record maps x executable sets. A line lists every answer Python can give over the iteration
+//! The compiled JOIN site reader against the oracle dump `tools/emit2/dump_sited.py`.
+//! Generated record maps x executable sets. A line lists every answer Python can give over the iteration
 //! orders of `executable` (its set order follows the hash seed); Rust's hash order gives one.
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -80,20 +79,11 @@ fn sited_readers_match_the_oracle() {
         let joined = shown(joining::compiled_joined_sited(&records, &executable), |b| {
             Json::Bool(*b)
         });
-        let problem = shown(
-            joining::compiled_sited_problem(&records, &executable),
-            |p| {
-                p.as_deref()
-                    .map_or(Json::Null, |c| Json::Str(pyvalue::PyStr::from(c)))
-            },
+        let answers = array(get(&line, "joined"));
+        assert!(
+            answers.contains(&joined),
+            "joined: {joined:?} not in {answers:?}\n{raw}"
         );
-        for (got, key) in [(joined, "joined"), (problem, "problem")] {
-            let answers = array(get(&line, key));
-            assert!(
-                answers.contains(&got),
-                "{key}: {got:?} not in {answers:?}\n{raw}"
-            );
-        }
         cases += 1;
     }
     assert!(cases > 3000, "{cases}");

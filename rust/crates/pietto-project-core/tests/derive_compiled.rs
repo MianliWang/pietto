@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, Record, Records, SchemaError, Value, content_pin, decode, encode,
+    Address, Description, Record, SchemaError, Value, content_pin, decode, encode,
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::project_completed_semantics::{
@@ -141,7 +141,6 @@ impl CompletionPort for Stub {
         cell: bool,
         ranked: bool,
         mysql_s03: bool,
-        paired: bool,
     ) -> Option<(String, String)> {
         None
     }
@@ -150,7 +149,6 @@ impl CompletionPort for Stub {
         function: &str,
         inputs: &[(String, Option<Arc<Realization>>)],
         family: &str,
-        paired: bool,
         mysql_s03: bool,
         mysql_sum: bool,
     ) -> Option<(String, String)> {
@@ -179,13 +177,6 @@ impl CompletionPort for Stub {
     ) -> _Compiled<bool> {
         Ok(false)
     }
-    fn compiled_sited_problem(
-        &self,
-        records: &_CompiledRecords,
-        executable: &HashSet<Address>,
-    ) -> _Compiled<Option<String>> {
-        Ok(None)
-    }
     fn resolved_port_realization(
         &self,
         tag: &str,
@@ -195,9 +186,6 @@ impl CompletionPort for Stub {
         proved: bool,
     ) -> (Option<Arc<Realization>>, Option<(String, String)>) {
         (Some(dummy()), None)
-    }
-    fn compiled_form(&self, records: &Records) -> Option<usize> {
-        None
     }
     fn literal_representation(
         &self,
@@ -317,13 +305,6 @@ impl CompletionPort for Stub {
     > {
         Ok(BTreeSet::new())
     }
-    fn mysql_compiled_scalar_cells(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<indexmap::IndexMap<Address, Cell>> {
-        Ok(indexmap::IndexMap::new())
-    }
     fn mysql_compiled_typed_cells(
         &self,
         records: &_CompiledRecords,
@@ -393,7 +374,6 @@ impl CompletionPort for Stub {
         mysql_remainder: bool,
         mysql_division: bool,
         mysql_float: bool,
-        paired: bool,
     ) -> RowResolved {
         Ok(dummy())
     }
@@ -458,7 +438,7 @@ impl CompletionPort for Stub {
         static_values: Option<&[Option<(String, PyValue)>]>,
         rows_both_sides: bool,
         float_cell: Option<&Cell>,
-        cell: Option<&Cell>,
+        leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved {
         Ok(dummy())
@@ -539,7 +519,6 @@ impl CompletionPort for Stub {
         mysql_remainder: bool,
         mysql_division: bool,
         mysql_float: bool,
-        paired: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // What the stub's derive-route answers give for the same operation.
         Ok(match (kind, tag, operands) {

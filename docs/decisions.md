@@ -2644,3 +2644,36 @@ one check only when the record text is identical and measurements show
 a gain. Each module still requires fresh discovery, metadata and file
 checks in import order. Reusing a previous ownership decision could
 miss an installation change between imports.
+
+## Dialect coverage before Phase91
+
+On December 15, 2026 the owner prioritized reducing dialect refusals before
+starting another phase. Work through direct keys and predicates, MySQL
+aggregate and window expressions, temporal and string functions, numeric
+results, relational operators, then engine-specific types and operations.
+Use existing syntax and preserve explicit row multiplicity. Qualify each
+target independently. A supported operator depends on its operands,
+position and physical representation. Comments, whitespace and unrelated
+definitions do not qualify an expression. Recovery retains separate checks.
+
+For MySQL Decimal products use the native precision of each rendered
+operand. A signed parameter or literal cast to SIGNED contributes 20 digits.
+For instance, `Decimal(9, 2)` times such a parameter produces
+`Decimal(29, 2)`. SQL stays unchanged and the result schema changes.
+Refuse a product exceeding 65 digits before execution.
+
+The SQLite reader admits the fixed built-in function names that the
+renderer uses for verified expressions. Its existing read-only restrictions
+continue to apply. No Pietto expression supplies a function name to the
+reader.
+
+For project sources the owner chose binary reads, equality and null
+tests on all four targets, plus `Json` reads and null tests on PostgreSQL,
+MySQL and DuckDB. Preserve the engine's JSON text and the separate SQL
+null bitmap. Implicit comparisons would depend on representation and
+could disagree on duplicate keys. Regular expression searches use each
+selected engine's own pattern rules. SQLite has no such builtin here.
+
+For MySQL UUID parameters accept the observed binary type code 253 only
+with proof of parameter origin and a sixteen-byte value. A direct UUID
+column still requires 254. The existing window result checks stay separate.

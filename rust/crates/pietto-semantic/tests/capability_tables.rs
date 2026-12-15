@@ -827,20 +827,23 @@ fn scalar_function_facts_are_found() {
     }
 }
 
-/// py: `test_mysql_gaps_are_provenance_not_generic_fact_support`
 #[test]
-fn mysql_gaps_are_provenance_not_generic_support() {
-    let gaps = ["round", "date_trunc", "concat", "lpad", "add_months"];
-    let mut facts: Vec<&Fact> = sig::_SCALAR_FUNCTION_FACTS
+fn mysql_scalar_lowerings_and_conversion_gap_have_distinct_provenance() {
+    let lowered = ["round", "date_trunc", "concat", "lpad", "add_months"];
+    for fact in sig::_SCALAR_FUNCTION_FACTS
         .iter()
-        .filter(|f| gaps.contains(&operation_of(f)))
-        .collect();
-    facts.push(&sig::_CONVERSION_FACTS[1]);
-    for fact in facts {
+        .filter(|f| lowered.contains(&operation_of(f)))
+    {
         assert_eq!(backend_scopes(fact), PG_THEN_MYSQL, "{fact:?}");
-        let reasons: Vec<Option<Rc>> = backends(fact).iter().map(|e| e.reason).collect();
-        assert_eq!(reasons, [None, Some(Rc::DialectLoweringGap)], "{fact:?}");
+        assert!(
+            backends(fact).iter().all(|e| e.reason.is_none()),
+            "{fact:?}"
+        );
     }
+    let cast = &sig::_CONVERSION_FACTS[1];
+    assert_eq!(backend_scopes(cast), PG_THEN_MYSQL);
+    let reasons: Vec<Option<Rc>> = backends(cast).iter().map(|e| e.reason).collect();
+    assert_eq!(reasons, [None, Some(Rc::DialectLoweringGap)]);
 }
 
 /// py: `test_scalar_catalog_excludes_aggregates_connectors_and_user_callables`
@@ -886,10 +889,8 @@ fn like_and_matches_backend_ledgers_are_scoped() {
     for fact in [matches, like] {
         assert_eq!((&fact.key.dialect, &fact.key.extension), (&None, &None));
         assert_eq!(backend_scopes(fact), PG_THEN_MYSQL);
+        assert!(backends(fact).iter().all(|e| e.reason.is_none()));
     }
-    let reasons: Vec<Option<Rc>> = backends(matches).iter().map(|e| e.reason).collect();
-    assert_eq!(reasons, [None, Some(Rc::DialectLoweringGap)]);
-    assert!(backends(like).iter().all(|e| e.reason.is_none()));
 }
 
 /// py: `test_omitted_operator_family_remains_incomplete`

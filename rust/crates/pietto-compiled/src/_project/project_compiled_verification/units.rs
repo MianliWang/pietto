@@ -598,7 +598,6 @@ pub fn verify_compiled_window_stage(
         "project_compiled_verification.check_spec",
     );
     let family = cx.request.family.as_str();
-    let records = cx.records;
     let Some(stage) = &body.window else {
         return need(false, "WINDOW_STAGE").map_err(Into::into);
     };
@@ -645,8 +644,6 @@ pub fn verify_compiled_window_stage(
         "WINDOW_COLUMN_INVENTORY",
     )?;
     let outputs = items(record.get("outputs")?)?;
-    let paired =
-        pietto_emit::_project::project_sql_emission_paired::compiled_form(records).is_some();
     for column in &stage.columns {
         let port = cx.rec(get(&outputs, column.ordinal)?)?;
         let value = cx.rec(port.get("source")?)?;
@@ -754,35 +751,25 @@ pub fn verify_compiled_window_stage(
                 && actual.domain == expected.domain,
             "WINDOW_REALIZATION",
         )?;
-        // An aggregate over a window: PostgreSQL or a paired MySQL form, R13's argument law
-        // and Q1's casts; a MySQL rank or bucket is cast to SIGNED; no other window casts.
         let aggregate_ok = !windowing::AGGREGATE.contains(&function)
-            || ((family == "postgres" || paired) && column.arguments.iter().all(|argument| {
-                let realization = argument
-                    .read
-                    .as_ref()
-                    .and_then(|r| r.realization.as_deref());
-                pietto_emit::_project::project_sql_emission_aggregation::resolved_argument_problem(
-                    function,
-                    true,
-                    realization,
-                    family,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                )
-                .is_none()
-            }));
+            || (windowing::aggregate_target(family, function)
+                && windowing::aggregate_argument_problem(family, function, &column.arguments)
+                    .is_none());
         let argument_cast = match function {
             "sum" => Some("pg_catalog.int8"),
             "avg" => Some("pg_catalog.float8"),
             _ => None,
         };
+        let argument = column
+            .arguments
+            .first()
+            .and_then(|arg| arg.read.as_ref())
+            .and_then(|read| read.realization.as_deref());
         let result_cast = if family == "mysql"
             && ["row_number", "rank", "dense_rank", "ntile"].contains(&function)
-        {
+            || pietto_emit::_project::project_sql_emission_aggregation::mysql_widened_extremum(
+                family, function, argument,
+            ) {
             Some("SIGNED")
         } else if function == "sum" {
             Some("pg_catalog.int8")

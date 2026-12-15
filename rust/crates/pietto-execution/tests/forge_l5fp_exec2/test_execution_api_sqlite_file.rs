@@ -697,6 +697,49 @@ fn test_compile_query_compiles_a_join() {
             "{c:?}"
         );
     }
+    let function = |name, inner| AuthCall {
+        action: rusqlite::ffi::SQLITE_FUNCTION,
+        arg1: None,
+        arg2: Some(name),
+        database: None,
+        inner,
+    };
+    for name in [
+        "coalesce",
+        "nullif",
+        "trim",
+        "length",
+        "substr",
+        "replace",
+        "instr",
+        "sign",
+        "ntile",
+        "lag",
+        "lead",
+        "percent_rank",
+        "cume_dist",
+        "first_value",
+        "last_value",
+        "nth_value",
+    ] {
+        assert!(SQLiteAttempt::_authorize(
+            &attempt.state,
+            &facts,
+            &function(name, None)
+        ));
+        assert!(!SQLiteAttempt::_authorize(
+            &attempt.state,
+            &facts,
+            &function(name, Some("view"))
+        ));
+    }
+    for name in ["user_defined", "trim_suffix", "instr2", "load_extension"] {
+        assert!(!SQLiteAttempt::_authorize(
+            &attempt.state,
+            &facts,
+            &function(name, None)
+        ));
+    }
 }
 
 /// tests/test_execution_api_sqlite_file.py::test_request_checks_refuse_in_order_before_any_file_opens

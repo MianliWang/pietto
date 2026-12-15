@@ -268,10 +268,9 @@ pub fn SITED(expression: &ProjectSQLExpression) -> bool {
 }
 
 /// py: `_project/project_sql_emission_joins.py:140`
-/// A JOIN plan renders these forms at a joined SELECT item; PostgreSQL (or a MySQL statement
-/// paired with an S14 form) also in a definition with no JOIN of its own and inside an
-/// aggregate argument.
-pub fn sited_admitted(expression: &ProjectSQLExpression, family: &str, paired: bool) -> bool {
+/// A JOIN elsewhere in the statement does not restrict expressions in an
+/// independent body or in aggregate arguments. Direct joined sites stay narrower.
+pub fn sited_admitted(expression: &ProjectSQLExpression, family: &str) -> bool {
     use pietto_plan::_project::project_sql_plan_expressions::{
         ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
     };
@@ -279,7 +278,7 @@ pub fn sited_admitted(expression: &ProjectSQLExpression, family: &str, paired: b
     if let Site::ProjectSQLJoinedSite(site) = &site {
         return SITED(expression) && site.role == Role::Select;
     }
-    if family != "postgres" && !paired {
+    if !rows::extended_expressions(family) {
         return false;
     }
     matches!(expression, E::ProjectSQLAggregateArgumentCall(_))
@@ -415,53 +414,14 @@ pub fn compiled_joined_sited(
     Ok(false)
 }
 
-/// py: `_project/project_sql_emission_joins.py:222`
-/// `sited_admitted` for MySQL compiled records at the S14 positions: a `CompiledError`
-/// category, or None (see the Python docstring).
-pub fn compiled_sited_problem(
-    records: &_CompiledRecords,
-    executable: &HashSet<Address>,
-) -> _Compiled<Option<String>> {
-    let joined = joined_owners(records, executable)?;
-    if joined.is_empty() {
-        return Ok(None);
-    }
-    for record in records.values() {
-        let kind = record.address.kind.as_str();
-        if !executable.contains(&record.address) {
-            continue;
-        }
-        if kind == "aggregate_value" {
-            // `list(arguments)`: a str lists characters, which hold nothing.
-            let arguments = match record.get("arguments")? {
-                Value::Tuple(items) => items.as_slice(),
-                Value::Str(_) => &[],
-                _ => return Err(SchemaError::Python("TypeError")),
-            };
-            if _holds(records, arguments, &["scalar_call"], &[])? {
-                return Ok(Some("COMPILED_AGGREGATE_ARGUMENT".to_owned()));
-            }
-        }
-        if kind == "row"
-            && !joined.contains(&record.get("owner")?)
-            && _holds(records, &record.values, SITED_ROLES, &[])?
-        {
-            return Ok(Some("COMPILED_OPERATOR".to_owned()));
-        }
-    }
-    Ok(None)
-}
-
-/// py: `_project/project_sql_emission_joins.py:247`
-/// Ordered JOIN chains over admitted inputs with the existing row tail; `paired` as for
-/// `sited_admitted`. `nullsafe` holds the refs of the JOIN `on` `same_value` calls a cell
+/// Ordered JOIN chains over admitted inputs with the existing row tail.
+/// `nullsafe` holds the refs of the JOIN `on` `same_value` calls a cell
 /// admits (rows.nullsafe_join_calls); every other call keeps its limits.
 pub fn admitted_join_shape(
     ast: &Ast,
     plan: &ProjectSQLPlan,
     family: &str,
     nullsafe: &HashSet<Arc<Ref>>,
-    paired: bool,
 ) -> bool {
     if plan.joins.is_empty() || !resulting::boundaries_admitted(plan) {
         return false;
@@ -492,7 +452,7 @@ pub fn admitted_join_shape(
                 | E::ProjectSQLElementReference(_)
                 | E::ProjectSQLResultReference(_)
                 | E::ProjectSQLWindowReference(_)
-        ) && !sited_admitted(expression, family, paired)
+        ) && !sited_admitted(expression, family)
             && !nullsafe.contains(expression.r#ref())
     }) {
         return false;

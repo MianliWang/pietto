@@ -274,6 +274,7 @@ fn _valid(array: &dyn Array) -> bool {
                             .is_ok()
                 })
         }
+        DataType::Binary => array.to_data().validate_full().is_ok(),
         DataType::Decimal128(precision, _) => {
             let bound = 10_i128.pow(u32::from(*precision));
             array
@@ -316,6 +317,13 @@ pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool,
         }
         "Float" => _values::<Float64Type>(column).all(f64::is_finite),
         // A NUL is one code point like any other: it reaches DuckDB and the caller unchanged.
+        "Json" => column.iter().all(|chunk| {
+            chunk
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+                .all(pyvalue::json_read::is_json_text)
+        }),
         "Text" => {
             let longest = (column.iter())
                 .filter_map(|chunk| chunk.as_string_opt::<i32>())
@@ -428,6 +436,11 @@ pub fn _unique(columns: &[&ArrayRef]) -> bool {
                     let text = any.as_string::<i32>().value(row).as_bytes();
                     key.extend(text.len().to_le_bytes());
                     key.extend(text);
+                }
+                DataType::Binary => {
+                    let bytes = any.as_binary::<i32>().value(row);
+                    key.extend(bytes.len().to_le_bytes());
+                    key.extend(bytes);
                 }
                 DataType::Boolean => key.push(u8::from(any.as_boolean().value(row))),
                 DataType::Date32 => {

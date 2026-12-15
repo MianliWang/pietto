@@ -15,7 +15,7 @@ import pickle
 import subprocess
 import sys
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,11 @@ from _pietto_execution_duckdb import (
     run,
 )
 from _pietto_sql_duckdb import (
+    DATA_BODY,
+    DATA_FIELDS,
+    DATA_HEADER,
     GROUPED,
+    HEADER,
     JOINED,
     JOINED_GROUPED,
     JOINED_HEADER,
@@ -410,6 +414,195 @@ def _inputs(pa: Any, *names: str, **tables: Any) -> tuple[Any, ...]:
     `customers` by default."""
     built = {"orders": orders(pa), "customers": customers(pa)} | tables
     return tuple(execution.DuckDBArrowInput(name, built[name]) for name in names)
+
+
+@pytest.mark.parametrize("kind", ("right", "full", "cross"))
+def test_outer_and_cross_join_bags_with_unmatched_and_empty_inputs(
+    tmp_path: Path, kind: str
+) -> None:
+    pa = _engine()
+    on = "" if kind == "cross" else " on orders.amount == customers.id"
+    body = (
+        "table result:\n    from orders\n"
+        f"    {kind} join customers{on}\n"
+        "    select:\n        id = orders.id\n        name = customers.name\n"
+    )
+    query = joined(tmp_path / "p", body)
+    for left, right in ((ROWS[:2] * 2, CUSTOMERS[:2] * 2), ((), CUSTOMERS), (ROWS, ())):
+        inputs = _inputs(
+            pa,
+            "orders",
+            "customers",
+            orders=orders(pa, left),
+            customers=customers(pa, right),
+        )
+        handle = execution.execute(
+            query, route="duckdb_arrow", access=inputs, premise=None
+        )
+        with handle as result:
+            rows = [
+                row for batch in result for row in pa.record_batch(batch).to_pylist()
+            ]
+        expected = [
+            {"id": order[0], "name": customer[1]}
+            for order in left
+            for customer in right
+            if kind == "cross" or order[1] == customer[0]
+        ]
+        if kind in ("right", "full"):
+            expected.extend(
+                {"id": None, "name": c[1]}
+                for c in right
+                if all(o[1] != c[0] for o in left)
+            )
+        if kind == "full":
+            expected.extend(
+                {"id": o[0], "name": None}
+                for o in left
+                if all(o[1] != c[0] for c in right)
+            )
+        assert bag(rows) == bag(expected)
+
+
+def test_right_join_extends_every_prior_read_after_left_join(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    left join customers on customers.id == orders.amount
+    right join buyers on buyers.id == orders.id
+    select:
+        id = orders.id
+        cid = customers.id
+        customer = upper(customers.name)
+        bid = buyers.id
+"""
+    query = joined(tmp_path / "p", body)
+    inputs = _inputs(pa, "orders", "customers")
+    handle = execution.execute(query, route="duckdb_arrow", access=inputs, premise=None)
+    with handle as result:
+        rows = [row for batch in result for row in pa.record_batch(batch).to_pylist()]
+    assert sorted((r["bid"], r["id"], r["cid"], r["customer"]) for r in rows) == [
+        (1, 1, 5, "A"),
+        (5, 5, None, None),
+        (10, None, None, None),
+        (15, None, None, None),
+    ]
+
+
+@pytest.mark.parametrize("kind", ("inner", "left"))
+def test_asof_chooses_the_latest_matching_time_and_preserves_ties(
+    tmp_path: Path, kind: str
+) -> None:
+    pa = _engine()
+    header = (
+        TYPED_HEADER.replace(
+            "    big: Decimal(38, 10)",
+            "    big: Decimal(38, 10)\n    key = unique(id, at)",
+        )
+        + 'source later: Event = duckdb.arrow("later")\n'
+    )
+    document = contract(
+        source_entry(fields=TYPED_FIELDS), source_entry("later", fields=TYPED_FIELDS)
+    )
+    body = f"""table result:
+    from orders
+    asof {kind} join later on orders.id == later.id and orders.at >= later.at
+    select id = orders.id, matched = later.id, amount = later.cost
+"""
+
+    def event(identifier: int, tick: int, cost: int | None = None) -> tuple:
+        return (
+            identifier,
+            None,
+            datetime(2026, 1, 1, 0, 0, 0, tick),
+            None if cost is None else Decimal(cost),
+            Decimal(0),
+        )
+
+    # Without an aggregate, the unique declaration is unchecked. Preserve
+    # both latest ties for each occurrence of the duplicated earlier row.
+    left = events(pa, (event(1, 5), event(1, 5), event(2, 4), event(3, 4), event(4, 3)))
+    right = events(
+        pa,
+        (
+            event(1, 3, 7),
+            event(1, 5, 8),
+            event(1, 5, -1),
+            event(1, 6, 11),
+            event(2, 3),
+            event(3, 5, 20),
+        ),
+    )
+    inputs = _inputs(pa, "orders", "later", orders=left, later=right)
+
+    def read(name: str, text: str) -> list:
+        query = joined(tmp_path / name, text, header, document)
+        handle = execution.execute(
+            query, route="duckdb_arrow", access=inputs, premise=None
+        )
+        with handle as result:
+            return [
+                tuple(row.values())
+                for batch in result
+                for row in pa.record_batch(batch).to_pylist()
+            ]
+
+    expected = [(1, 1, Decimal(8)), (1, 1, Decimal(-1))] * 2 + [(2, 2, None)]
+    if kind == "left":
+        expected += [(3, None, None), (4, None, None)]
+    assert sorted(read("rows", body)) == sorted(expected)
+    # A post-filter cannot fall back to an earlier row.
+    filtered = body.replace("    select", "    where later.cost > 0.00\n    select")
+    assert read("filtered", filtered) == [(1, 1, Decimal(8))] * 2
+    aggregated = body.split("    select")[0] + "    select n = count()\n"
+    query = joined(tmp_path / "aggr", aggregated, header, document)
+    distinct = _inputs(
+        pa, "orders", "later", orders=events(pa, (event(1, 5),)), later=right
+    )
+    assert _refusal(query, access=distinct) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+
+
+def test_asof_without_keys_excludes_null_dates_and_accepts_reversed_time(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    header = (
+        TYPED_HEADER.replace(
+            "    big: Decimal(38, 10)",
+            "    big: Decimal(38, 10)\n    key = unique(day)",
+        )
+        + 'source later: Event = duckdb.arrow("later")\n'
+    )
+    document = contract(
+        source_entry(fields=TYPED_FIELDS), source_entry("later", fields=TYPED_FIELDS)
+    )
+    body = """table result:
+    from orders
+    asof left join later on later.day <= orders.day
+    select id = orders.id, matched = later.id
+"""
+
+    def event(identifier: int, day: int | None) -> tuple:
+        return (
+            identifier,
+            None if day is None else date(2026, 1, day),
+            datetime(2026, 1, 1),
+            None,
+            Decimal(0),
+        )
+
+    query = joined(tmp_path / "p", body, header, document)
+    left = events(pa, (event(1, None), event(2, 2), event(3, 4)))
+    right = events(pa, (event(4, None), event(5, 3), event(6, 1)))
+    inputs = _inputs(pa, "orders", "later", orders=left, later=right)
+    handle = execution.execute(query, route="duckdb_arrow", access=inputs, premise=None)
+    with handle as result:
+        rows = [
+            tuple(row.values())
+            for batch in result
+            for row in pa.record_batch(batch).to_pylist()
+        ]
+    assert sorted(rows) == [(1, None), (2, 6), (3, 5)]
 
 
 def test_a_float_join_key_matches_minus_zero_and_zero(tmp_path: Path) -> None:
@@ -949,6 +1142,179 @@ PREDICATED_PARAMETERS = (
 )
 
 
+def test_distinct_values_keep_nulls_and_negative_zero(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    select distinct note, price\n"
+        "    order by note\n    limit 3\n"
+    )
+    query = compiled(tmp_path / "p", body)
+    data = ((1, 1, None, True, -0.0), (2, 1, "é", False, 0.0), (3, 2, "é", True, -0.0))
+    rows, _ = run(pa, query, orders(pa, data * 2))
+    assert rows == [{"note": "é", "price": 0.0}, {"note": None, "price": -0.0}]
+    assert math.copysign(1, rows[1]["price"]) == -1
+
+
+def test_count_distinct_skips_any_null_component(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n"
+        "    select n = count_distinct(note), pairs = count_distinct(note, price)\n"
+    )
+    query = compiled(tmp_path / "p", body)
+    data = (
+        (1, 1, None, True, 1.0),
+        (2, 1, "é", True, -0.0),
+        (3, 1, "é", False, 0.0),
+        (4, 1, "é", True, 2.0),
+        (5, 1, "é ", True, 2.0),
+    )
+    for subset, n, pairs in (((), 0, 0), (data[:1], 0, 0), (data * 2, 2, 3)):
+        rows, handle = run(pa, query, orders(pa, subset))
+        assert rows == [{"n": n, "pairs": pairs}]
+        assert pa.schema(handle) == pa.schema(
+            [pa.field(label, pa.int64(), nullable=False) for label in ("n", "pairs")]
+        )
+
+
+def test_distinct_tuple_in_having_and_order(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    group by ok\n"
+        "    select ok, n = count_distinct(price, note)\n"
+        "    having n > 0\n    order by n\n"
+    )
+    rows, _ = run(pa, compiled(tmp_path / "p", body), orders(pa, ROWS * 2))
+    assert rows == [{"ok": False, "n": 1}, {"ok": True, "n": 3}]
+
+
+def test_direct_filters_keep_sql_three_valued_logic(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "query result(hi: Int):\n    from orders\n"
+        "    where ok and id <= amount <= hi and id in (1, 3, None)\n"
+        "    select id\n    order by id\n"
+    )
+    query = compiled(tmp_path / "p", body)
+    rows, _ = run(pa, query, orders(pa), parameters={"hi": 15})
+    assert rows == [{"id": 1}, {"id": 3}]
+    negated = compiled(tmp_path / "q", body.replace("id in", "id not in"))
+    assert run(pa, negated, orders(pa), parameters={"hi": 15})[0] == []
+
+
+def test_text_calls_keep_nulls_unicode_spaces_and_empty_text(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    select:
+        n = len(note)
+        cleaned = trim(note)
+        lo = lower(note)
+        hi = upper(note)
+        piece = substr(note, 2, 2)
+        changed = replace(note, "é", "'a")
+        title = concat(note, "!", note)
+        found = contains(note, "é")
+        head = starts_with(note, "a")
+        tail = ends_with(note, "e")
+    order by id
+"""
+    notes = (None, "", "  é👀 ", "\tadvice\t", "ace")
+    data = tuple((k, 0, text, False, 0.0) for k, text in enumerate(notes))
+    rows, _ = run(pa, compiled(tmp_path / "p", body), orders(pa, data))
+    assert all(v is None for v in rows[0].values())
+    for row, text in zip(rows[1:], notes[1:], strict=True):
+        assert text is not None
+        assert row == dict(
+            n=len(text),
+            cleaned=text.strip(" "),
+            lo=text.lower(),
+            hi=text.upper(),
+            piece=text[1:3],
+            changed=text.replace("é", "'a"),
+            title=f"{text}!{text}",
+            found="é" in text,
+            head=text.startswith("a"),
+            tail=text.endswith("e"),
+        )
+
+
+def test_lpad_does_not_shorten_text_and_comparisons_project_nulls(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    select:
+        padded = lpad(note, 3, "😄")
+        original = lpad(note, -1, "x")
+        same = note == "é"
+        signed = amount < id
+    order by id
+"""
+    notes = (None, "", "é", "aé👀z")
+    data = tuple((k, 1, text, False, 0.0) for k, text in enumerate(notes))
+    rows, _ = run(pa, compiled(tmp_path / "p", body), orders(pa, data))
+    for k, row in enumerate(rows):
+        text = notes[k]
+        assert row == dict(
+            padded=None if text is None else text.rjust(3, "😄"),
+            original=text,
+            same=None if text is None else text == "é",
+            signed=1 < k,
+        )
+
+
+def test_scalar_nullability_conversion_and_choice(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    select:\n"
+        '        v = coalesce(None, note, "none")\n        q = nullif(note, "")\n'
+        "        missing = note is None\n        present = note is not None\n"
+        '        eq = same_value(note, "a")\n        choice = price if ok else None\n'
+        "        s = Text(amount)\n        n = Float(amount)\n        mag = abs(price)\n        i = sign(amount)\n"
+        "    order by id\n"
+    )
+    rows, handle = run(pa, compiled(tmp_path / "p", body), orders(pa))
+    assert [f.nullable for f in pa.schema(handle)] == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    for row, (_, amount, note, ok, price) in zip(rows, ROWS, strict=True):
+        assert row == dict(
+            v="none" if note is None else note,
+            q=note or None,
+            missing=note is None,
+            present=note is not None,
+            eq=note == "a",
+            choice=price if ok else None,
+            s=str(amount),
+            n=float(amount),
+            mag=abs(price),
+            i=1 if amount > 0 else -1,
+        )
+
+
+def test_boolean_calls_filter_nulls_and_keep_literal_percent(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n"
+        '    where starts_with(note, "%") or not same_value(note, note)\n'
+        "    select id\n"
+    )
+    data = ((1, 0, "%é", False, 1.0), (2, 0, "", False, 1.0), (3, 0, None, True, 0.0))
+    rows, _ = run(pa, compiled(tmp_path / "p", body), orders(pa, data))
+    assert rows == [{"id": 1}]
+
+
 def test_predicates_return_the_three_valued_oracle_bag(tmp_path: Path) -> None:
     """PREDICATED over ROWS for each parameter set, against its oracle in
     three-valued logic computed before the run, for both input orders."""
@@ -1341,6 +1707,121 @@ def _bits(value: Any) -> Any:
     return value.hex() if type(value) is float else value
 
 
+def test_checked_averages_sums_and_float_statistics(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    select:
+        mean_int = avg(a)
+        mean = avg(x)
+        total = sum(x)
+        sample = variance(x)
+        population = pvariance(x)
+        deviation = stddev(x)
+        spread = pstdev(x)
+"""
+    query, table = _pair(pa, tmp_path, body)
+    missing = (1, None, None, None, None)
+    for rows in ((), (missing,)):
+        result, handle = run(pa, query, table(rows))
+        assert len(result) == 1 and all(v is None for v in result[0].values())
+        assert all(f.nullable and f.type == pa.float64() for f in pa.schema(handle))
+    one = (2, 1, 0, -0.0, 0.0)
+    result, _ = run(pa, query, table((one, missing)))
+    assert result == [
+        dict(
+            mean_int=1.0,
+            mean=0.0,
+            total=0.0,
+            sample=None,
+            population=0.0,
+            deviation=None,
+            spread=0.0,
+        )
+    ]
+    data = (missing, (2, -3, 0, -1.0, 0.0), (3, 4, 0, 3.0, 0.0), (4, 2, 0, 1.0, 0.0))
+    expected = dict(
+        mean_int=1.0,
+        mean=1.0,
+        total=3.0,
+        sample=4.0,
+        population=8 / 3,
+        deviation=2.0,
+        spread=math.sqrt(8 / 3),
+    )
+    for sample in (data, data[::-1]):
+        result, _ = run(pa, query, table(sample))
+        assert result[0] == pytest.approx(expected)
+
+
+def test_int_average_rounds_before_accumulation_and_repeats_in_having(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    where id > 0
+    group by ok
+    select ok, mean = avg(amount), s = sum(price)
+    having mean >= 0.0
+    order by mean
+"""
+    data = (
+        (0, 1, None, True, 1.0),
+        (1, -(2**63), None, True, 2.0),
+        (2, 2**63 - 1, None, True, 3.0),
+        (3, 2, None, False, 4.0),
+    )
+    rows, handle = run(pa, compiled(tmp_path / "p", body), orders(pa, data))
+    assert rows == [dict(ok=True, mean=0.0, s=5.0), dict(ok=False, mean=2.0, s=4.0)]
+    assert pa.schema(handle).field("mean").type == pa.float64()
+
+
+@pytest.mark.parametrize(
+    ("call", "second"),
+    (("sum", 1.0), ("avg", 1.0), ("variance", -1.0), ("stddev", -1.0)),
+)
+def test_nonfinite_float_aggregates_fail_closed(
+    tmp_path: Path, call: str, second: float
+) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "p",
+        f"table result:\n    from orders\n    select t = {call}(price)\n",
+    )
+    data = ((1, 0, None, True, 1e308), (2, 1, None, True, second * 1e308))
+    failure = _failed(_handle(pa, query, orders(pa, data))).failure
+    assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
+
+
+def test_signed_int_division_and_remainder_follow_the_dividend(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    select:
+        pos = +a
+        neg = -a
+        quotient = a / -3
+        rest = a % -3
+        positive = a / 3
+        remainder = a % 3
+    order by id
+"""
+    query, table = _pair(pa, tmp_path, body)
+    values = (7, -7, 0, None, -ROOT_63)
+    data = tuple((k, x, None, None, None) for k, x in enumerate(values))
+    rows, _ = run(pa, query, table(data))
+    for row, x in zip(rows, values, strict=True):
+        if x is None:
+            assert all(v is None for v in row.values())
+        else:
+            q = (abs(x) // 3) * (-1 if x < 0 else 1)
+            r = x - q * 3
+            assert row == dict(
+                pos=x, neg=-x, quotient=-q, rest=r, positive=q, remainder=r
+            )
+
+
 def test_arithmetic_returns_the_oracle_values(tmp_path: Path) -> None:
     """Python's exact Int and binary64 results, the sign of every zero,
     subnormal products and NULL operands included, for both input orders."""
@@ -1505,6 +1986,78 @@ TYPED_ROWS = (
     ),
 )
 TYPED_NAMES = ("id", "day", "at", "cost", "big")
+
+
+def test_decimal_products_widen_before_multiplying(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """query result(k: Decimal(16, 4)):
+    from orders
+    select:
+        doubled = cost + cost
+        difference = cost - k
+        squared = cost * cost
+        scaled = cost * k
+        amount = id * cost
+        reversed = -cost
+        whole = +big
+    order by id
+"""
+    query = compiled(tmp_path / "p", body, typed=True)
+    inputs = (
+        (-(2**63), *TYPED_ROWS[0][1:]),
+        *TYPED_ROWS[1:-1],
+        (2**63 - 1, *TYPED_ROWS[-1][1:]),
+    )
+    k = Decimal("-999999999999.9999")
+    rows, handle = run(pa, query, events(pa, inputs), parameters={"k": k})
+    assert [f.type for f in pa.schema(handle)] == [
+        pa.decimal128(p, s)
+        for p, s in ((13, 2), (17, 4), (24, 4), (28, 6), (31, 2), (12, 2), (38, 10))
+    ]
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for row, (identifier, _, _, cost, big) in zip(rows, inputs, strict=True):
+            assert row["whole"] == big
+            if cost is None:
+                assert all(v is None for key, v in row.items() if key != "whole")
+            else:
+                assert row == dict(
+                    doubled=cost + cost,
+                    difference=cost - k,
+                    squared=cost * cost,
+                    scaled=cost * k,
+                    amount=identifier * cost,
+                    reversed=-cost,
+                    whole=big,
+                )
+
+
+def test_temporal_and_decimal_calls_keep_exact_values(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    select:\n"
+        "        y = year(day)\n        m = month(at)\n        d = day(at)\n"
+        "        h = hour(at)\n        mi = minute(at)\n        dt = date_of(at)\n"
+        '        part = date_trunc("month", day)\n        short = date_trunc("hour", at)\n'
+        "        s = sign(cost)\n        x = abs(big)\n    order by id\n"
+    )
+    rows, handle = run(
+        pa, compiled(tmp_path / "p", body, typed=True), events(pa, TYPED_ROWS)
+    )
+    assert pa.schema(handle).field("x").type == pa.decimal128(38, 10)
+    for row, (_, day, at, cost, big) in zip(rows, TYPED_ROWS, strict=True):
+        assert row == dict(
+            y=day.year if day else None,
+            m=at.month,
+            d=at.day,
+            h=at.hour,
+            mi=at.minute,
+            dt=at.date(),
+            part=day.replace(day=1) if day else None,
+            short=at.replace(minute=0, second=0, microsecond=0),
+            s=None if cost is None else (cost > 0) - (cost < 0),
+            x=big.copy_abs(),
+        )
 
 
 @pytest.mark.parametrize("join", ("inner", "left"))
@@ -1959,3 +2512,142 @@ def test_the_existing_routes_keep_their_premises_and_refusals(tmp_path: Path) ->
         assert (
             _refusal(query, route=selected, access=access, premise=premise) == expected
         )
+
+
+def test_binary_and_json_survive_capture_read_and_null_checks(tmp_path: Path) -> None:
+    pa = _engine()
+    document = contract(source_entry(fields=DATA_FIELDS))
+    query = joined(tmp_path / "p", DATA_BODY, DATA_HEADER, document)
+    payloads = [None, b"", b"\x00\xff", b"\xff", b"\x00"]
+    other = [b"", b"", b"\x00\xff", b"\x00", b""]
+    values = [
+        None,
+        "null",
+        ' { "x": 1, "x": 2 } ',
+        '"\\u03c0"',
+        "[" + "9" * 5000 + "]",
+    ]
+    table = pa.table(
+        {
+            "id": pa.array(range(5), type=pa.int64()),
+            "payload": pa.chunked_array([payloads[:2], payloads[2:]], type=pa.binary()),
+            "other": pa.array(other, type=pa.binary()),
+            "doc": pa.chunked_array([values[:3], values[3:]], type=pa.string()),
+        }
+    )
+    access = execution.DuckDBArrowInput("orders", table)
+    handle = execution.execute(
+        query,
+        route="duckdb_arrow",
+        access=access,
+        premise=None,
+        limits=execution.ExecutionLimits(batch_rows=2),
+    )
+    with handle as result:
+        batches = [pa.record_batch(batch) for batch in result]
+    assert len(batches) >= 3
+    for batch in batches:
+        assert batch.schema.field("payload").type == pa.binary()
+        assert batch.schema.field("doc").type == pa.string()
+    rows = [row for batch in batches for row in batch.to_pylist()]
+    assert rows == [
+        {
+            "id": i,
+            "payload": p,
+            "doc": v,
+            "equal": None if p is None else p == q,
+            "different": None if p is None else p != q,
+            "no_data": p is None,
+            "no_doc": v is None,
+        }
+        for i, (p, q, v) in enumerate(zip(payloads, other, values))
+    ]
+    filtered = DATA_BODY.replace(
+        "    select:", "    where payload != other and doc is not None\n    select:"
+    )
+    different = joined(tmp_path / "different", filtered, DATA_HEADER, document)
+    assert run(pa, different, table)[0] == rows[3:]
+    no_doc = DATA_BODY.replace("    select:", "    where doc is None\n    select:")
+    only_null = joined(tmp_path / "null", no_doc, DATA_HEADER, document)
+    assert run(pa, only_null, table)[0] == rows[:1]
+    # Check the whole selected column before a predicate can hide bad data.
+    filtered = DATA_BODY.replace("    select:", "    where id == 0\n    select:")
+    only_first = joined(tmp_path / "filtered", filtered, DATA_HEADER, document)
+    for bad in ("", "{", "1 2", "[NaN]", '"a\x00b"'):
+        wrong = table.set_column(
+            3, "doc", pa.array(values[:-1] + [bad], type=pa.string())
+        )
+        assert _refusal(
+            only_first, access=execution.DuckDBArrowInput("orders", wrong)
+        ) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    for index, name, array in (
+        (1, "payload", pa.array(payloads, type=pa.large_binary())),
+        (2, "other", pa.array([""] * 5, type=pa.string())),
+        (3, "doc", pa.array(values, type=pa.large_string())),
+        (3, "doc", pa.array([b"null"] * 5, type=pa.binary())),
+    ):
+        wrong = table.set_column(index, name, array)
+        assert _refusal(query, access=execution.DuckDBArrowInput("orders", wrong)) == (
+            "PIE-R1002",
+            "DUCKDB_ARROW_SCHEMA",
+        )
+
+
+def test_bytes_key_compares_native_payloads_and_checks_declared_uniqueness(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    header = DATA_HEADER.replace(
+        "    doc: Json | None", "    doc: Json | None\n    key = unique(other)"
+    )
+    body = """table result:
+    from orders
+    let more = orders
+    inner join more on orders.payload == more.other
+    select n = count()
+"""
+    document = contract(source_entry(fields=DATA_FIELDS))
+    query = joined(tmp_path / "p", body, header, document)
+    table = pa.table(
+        {
+            "id": pa.array([1, 2, 3]),
+            "payload": pa.array([b"\xff", b"", None], type=pa.binary()),
+            "other": pa.array([b"", b"\xff", b"\x00"], type=pa.binary()),
+            "doc": pa.array([None, None, None], type=pa.string()),
+        }
+    )
+    assert run(pa, query, table)[0] == [{"n": 2}]
+    duplicate = pa.concat_tables([table, table.slice(1, 1)])
+    assert _refusal(query, access=execution.DuckDBArrowInput("orders", duplicate)) == (
+        "PIE-R1002",
+        "DUCKDB_ARROW_SCHEMA",
+    )
+
+
+def test_native_regexp_matches_uses_ascii_digits_and_propagates_null(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    body = """query result(pattern: Text):
+    from orders
+    select id, hit = matches(note, pattern)
+    order by id
+"""
+    query = joined(tmp_path / "p", body, HEADER, contract())
+    # RE2 \d is ASCII, unlike the Unicode digit class in MySQL's ICU.
+    table = orders(
+        pa, note=pa.array(["letter2", "١", None, "", "3.14"], type=pa.string())
+    )
+    rows, _ = run(pa, query, table, parameters={"pattern": r"\d"})
+    assert [row["hit"] for row in rows] == [True, False, None, False, True]
+    # Positive lookahead is unsupported by RE2. The failure hides bound data.
+    pattern = "letter(?=2)"
+    failure = _failed(_handle(pa, query, table, parameters={"pattern": pattern}))
+    assert (failure.code, failure.failure.phase) == ("PIE-R3003", "query")
+    assert pattern not in str(failure)
+    filtered = body.replace(
+        "    select", "    where matches(note, pattern)\n    select"
+    )
+    admitted = joined(tmp_path / "f", filtered, HEADER, contract())
+    rows, _ = run(pa, admitted, table, parameters={"pattern": "^[0-9]+"})
+    assert rows == [{"id": 5, "hit": True}]

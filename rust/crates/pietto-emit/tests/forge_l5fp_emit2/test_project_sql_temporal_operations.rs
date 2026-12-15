@@ -58,7 +58,6 @@ fn test_q3_temporal_carriers_reject_a_non_reviewed_storage_shape() {
                 false,
                 false,
                 false,
-                false,
             );
             assert_eq!(problem, mismatch, "{function} {}", value.tag);
         }

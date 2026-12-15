@@ -4994,6 +4994,17 @@ pub fn _between_value_type(
             return unknown();
         }
     }
+    // The surviving comparison has been checked. Give a bare NULL bound
+    // the value's type, as for a NULL option in a membership test. Keep
+    // the expression and both bounds so a failed comparison stays false.
+    if known.len() == 2
+        && let Some(bound) = [node.lower, node.upper].into_iter().find(
+            |bound| matches!(bound, Expr::LiteralExpr(id) if matches!(ast.get(*id).value, LiteralValue::None))
+        )
+        && let Some(canonical) = _canonical_resolved_type(ast, &child_types[0], cx.type_expansions)
+    {
+        value_types.insert(bound, _contextual_null_literal_type(&NullType::Resolved(canonical)));
+    }
     _builtin_value_type("Bool", EffectiveNullability::Unknown)
 }
 

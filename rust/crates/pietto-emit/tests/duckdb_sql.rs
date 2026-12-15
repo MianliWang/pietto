@@ -111,6 +111,7 @@ fn value(v: &Value) -> PyValue {
 
 fn read(v: &Value) -> d::DuckDBRead {
     d::DuckDBRead {
+        extra_fields: Vec::new(),
         field: oi(get(v, "field")),
         function: os(get(v, "function")),
     }
@@ -159,18 +160,22 @@ fn predicate(v: &Value) -> Option<d::Predicate> {
 
 fn select(v: &Value) -> d::DuckDBSelect {
     d::DuckDBSelect {
+        distinct: false,
         decimal_sums: Default::default(),
+        float_aggregates: Default::default(),
         relation: s(get(v, "relation")),
         columns: arr(get(v, "columns"))
             .iter()
             .map(|c| {
                 Arc::new(d::DuckDBColumn {
+                    extra_fields: Vec::new(),
                     field: oi(get(c, "field")),
                     label: s(get(c, "label")),
                     function: os(get(c, "function")),
                     value: match get(c, "value") {
                         Value::Null => None,
-                        a => Some(Arc::new(d::DuckDBArithmetic {
+                        a => Some(Arc::new(d::DuckDBComputed {
+                            decimal_inputs: Vec::new(),
                             operator: s(get(a, "op")),
                             operands: arr(get(a, "operands")).iter().map(term).collect(),
                             tag: s(get(a, "tag")),
@@ -187,6 +192,7 @@ fn select(v: &Value) -> d::DuckDBSelect {
             .map(|k| {
                 let k = arr(k);
                 Arc::new(d::DuckDBOrderKey {
+                    extra_fields: Vec::new(),
                     field: oi(&k[0]),
                     function: os(&k[1]),
                     descending: b(&k[2]),
@@ -201,6 +207,7 @@ fn select(v: &Value) -> d::DuckDBSelect {
                 Arc::new(d::DuckDBJoin {
                     kind: s(&j[0]),
                     start: i(&j[1]),
+                    asof: false,
                     on: arr(&j[2])
                         .iter()
                         .map(|p| (i(&arr(p)[0]), i(&arr(p)[1])))
@@ -224,6 +231,10 @@ fn literals(ast: &d::DuckDBSelect) -> Vec<PyValue> {
                 t(out, &c.left);
                 t(out, &c.right);
             }
+            d::Predicate::FieldTest { options, .. } => {
+                options.iter().flatten().for_each(|item| t(out, item))
+            }
+            d::Predicate::Scalar(c) => c.operands.iter().for_each(|item| t(out, item)),
             d::Predicate::DuckDBNullTest(_) => {}
         }
     }
@@ -249,6 +260,42 @@ fn subject_json(subject: &[d::SubjectPart]) -> Vec<String> {
         .collect()
 }
 
+// The dump predates field comparisons. Check the shape of each side separately
+// using two null tests in the same position, retaining the other restrictions.
+fn split_field_pairs(predicate: &mut d::Predicate) -> bool {
+    match predicate {
+        d::Predicate::DuckDBLogic(node) => {
+            let mut changed = false;
+            for child in &mut Arc::make_mut(node).operands {
+                changed |= split_field_pairs(child);
+            }
+            changed
+        }
+        d::Predicate::DuckDBComparison(node) => {
+            let (Term::DuckDBRead(left), Term::DuckDBRead(right)) = (&node.left, &node.right)
+            else {
+                return false;
+            };
+            if !matches!(node.operator.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=") {
+                return false;
+            }
+            *predicate = d::Predicate::DuckDBLogic(Arc::new(d::DuckDBLogic {
+                operator: "AND".into(),
+                operands: [left, right]
+                    .map(|read| {
+                        d::Predicate::DuckDBNullTest(Arc::new(d::DuckDBNullTest {
+                            read: read.clone(),
+                            negated: false,
+                        }))
+                    })
+                    .into(),
+            }));
+            true
+        }
+        _ => false,
+    }
+}
+
 #[test]
 fn duckdb_sql_matches_oracle() {
     let path = std::env::var("PIETTO_DUCKDB_SQL_CASES").unwrap_or_else(|_| {
@@ -267,9 +314,18 @@ fn duckdb_sql_matches_oracle() {
         let labels: Vec<String> = arr(get(&record, "labels")).iter().map(s).collect();
         let at = format!("line {}", line_no + 1);
         assert_eq!(ast.nodes(), i(get(&record, "nodes")), "nodes, {at}");
+        let mut expanded = (*ast).clone();
+        let paired = expanded.r#where.as_mut().is_some_and(split_field_pairs)
+            | expanded.having.as_mut().is_some_and(split_field_pairs);
+        let expected = if paired {
+            assert!(!b(get(&record, "rules")), "historical field pair, {at}");
+            d::ast_rules_hold(&Arc::new(expanded), fields, &labels)
+        } else {
+            b(get(&record, "rules"))
+        };
         assert_eq!(
             d::ast_rules_hold(&ast, fields, &labels),
-            b(get(&record, "rules")),
+            expected,
             "rules, {at}"
         );
         if let Value::Array(expected) = get(&record, "render") {

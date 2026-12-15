@@ -30,8 +30,8 @@ use arrow_array::types::{
     Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Float64Array, LargeStringArray, ListArray,
-    RecordBatch, StringArray, StructArray, new_empty_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, LargeStringArray,
+    ListArray, RecordBatch, StringArray, StructArray, new_empty_array,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_data::ArrayData;
@@ -345,8 +345,9 @@ pub fn _text_widths(
             continue;
         }
         let bound = scalar(bound);
-        let is_text = kind_of(&bound.field) == "Text";
-        let mut width = is_text.then_some(32);
+        let kind = kind_of(&bound.field);
+        let is_text = kind == "Text";
+        let mut width = matches!(kind, "Text" | "Bytes" | "Json").then_some(32);
         if let Some(request) = request {
             if !is_text
                 || !Arc::ptr_eq(&request.field, &bound.field)
@@ -572,6 +573,16 @@ pub fn _child_charge(children: &[Leaf<'_>], count: i64) -> Result<i64, Raise> {
     Ok(charge)
 }
 
+fn variable_size(value: &Value, remaining: i64) -> Result<i64, Raise> {
+    match value {
+        Value::None => Ok(0),
+        Value::Str(text) => _text_bytes(text, remaining),
+        Value::Bytes(bytes) if bytes.len() as i64 <= remaining => Ok(bytes.len() as i64),
+        Value::Bytes(_) => fail("LIMIT"),
+        _ => fail("VALUE_DOMAIN"),
+    }
+}
+
 /// py: `_project/project_arrow_result.py:545`
 /// No bulk encode before admission; stop once the cumulative allowance is spent.
 pub fn _text_bytes(value: &PyStr, remaining: i64) -> Result<i64, Raise> {
@@ -688,6 +699,18 @@ pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, R
                 };
             }
             if !matches!(value, Value::Bool(_)) {
+                return fail("VALUE_DOMAIN");
+            }
+        }
+        "Bytes" => {
+            if !matches!(value, Value::Bytes(bytes) if observation.upper.is_none_or(|n| bytes.len() as i64 <= n))
+            {
+                return fail("VALUE_DOMAIN");
+            }
+        }
+        "Json" => {
+            if !matches!(value, Value::Str(s) if s.as_str().is_some_and(pyvalue::json_read::is_json_text))
+            {
                 return fail("VALUE_DOMAIN");
             }
         }
@@ -876,6 +899,8 @@ pub fn _arrow_type(
             Some(64) => DataType::Int64,
             width => return Err(no_type(&format!("int{}", py_opt(width)))),
         },
+        "Bytes" => DataType::Binary,
+        "Json" => DataType::Utf8,
         "Text" if text_width == Some(32) => DataType::Utf8,
         "Text" => DataType::LargeUtf8,
         "Decimal" => {
@@ -1115,6 +1140,15 @@ fn array_of(values: &[&Value], field: &Field) -> Result<ArrayRef, Raise> {
                 Arc::new(texts.collect::<LargeStringArray>())
             }
         }
+        DataType::Binary => Arc::new(
+            values
+                .iter()
+                .map(|v| match v {
+                    Value::Bytes(bytes) => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .collect::<BinaryArray>(),
+        ),
         DataType::FixedSizeBinary(16) => {
             let mut builder = FixedSizeBinaryBuilder::with_capacity(values.len(), 16);
             for value in values {
@@ -1246,10 +1280,22 @@ pub fn _build_owned_batch_with_usage(
         };
         let mut values = Vec::new();
         let mut containers = Vec::new();
+        // Unlike Text, binary and JSON fields have no general source length
+        // bound. Check their row total before copying or scanning documents.
+        let mut remaining = limit - charge;
         for ((value, bound), children) in row.iter().zip(fields).zip(&nested) {
             match children {
                 None => {
-                    values.push(_value(value, &scalar(bound).leaf(), false)?);
+                    let leaf = scalar(bound).leaf();
+                    remaining -= match (leaf.kind, value) {
+                        ("Json", Value::Str(text)) => text.as_surrogatepass_bytes().len() as i64,
+                        ("Bytes", Value::Bytes(bytes)) => bytes.len() as i64,
+                        _ => 0,
+                    };
+                    if remaining < 0 {
+                        return fail("LIMIT");
+                    }
+                    values.push(_value(value, &leaf, false)?);
                     containers.push(None);
                 }
                 Some(children) => {
@@ -1290,8 +1336,8 @@ pub fn _build_owned_batch_with_usage(
                 }
                 state.offsets.push(before + count);
                 state.nulls.push(value.is_none());
-            } else if let (Some(width), Value::Str(text)) = (width, &values[i]) {
-                let size = _text_bytes(text, limit - charge)?;
+            } else if let Some(width) = width {
+                let size = variable_size(&values[i], limit - charge)?;
                 text_sizes[i] += size;
                 if text_sizes[i] >= 1 << (width - 1) {
                     return fail("LIMIT");
@@ -1482,6 +1528,7 @@ fn py_value(array: &dyn Array, position: usize) -> Result<Value, Raise> {
         )),
         DataType::Boolean => Value::Bool(array.as_boolean().value(position)),
         DataType::Float64 => Value::Float(array.as_primitive::<Float64Type>().value(position)),
+        DataType::Binary => Value::Bytes(array.as_binary::<i32>().value(position).to_vec()),
         DataType::Utf8 => Value::Str(PyStr::from(array.as_string::<i32>().value(position))),
         DataType::LargeUtf8 => Value::Str(PyStr::from(array.as_string::<i64>().value(position))),
         DataType::Date32 => {
@@ -1574,8 +1621,8 @@ pub fn _checked_batch_counts(
         }
         for position in 0..column.len() {
             let value = _value(&py_value(column, position)?, &leaf, true)?;
-            if let (Some(width), Value::Str(text)) = (widths[i], &value) {
-                let size = _text_bytes(text, limit - charge)?;
+            if let Some(width) = widths[i] {
+                let size = variable_size(&value, limit - charge)?;
                 text_size += size;
                 if text_size >= 1 << (width - 1) {
                     return fail("LIMIT");

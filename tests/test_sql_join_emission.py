@@ -468,7 +468,7 @@ def _s25_emit(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str, *options: str
 ) -> tuple[int, str]:
     path = tmp_path / "shop.pietto"
-    # A carriage return unpairs a file, so Windows must not write one.
+    # Preserve the line endings of each example on all hosts.
     path.write_text(source, encoding="utf-8", newline="\n")
     code = cli.main(["emit-sql", str(path), "--dialect", "mysql", *options])
     return code, capsys.readouterr().out
@@ -517,6 +517,19 @@ def test_mysql_emits_an_asof_join_beside_a_full_join_in_a_paired_file(
         "WHERE `__pietto_full`.`__pietto_full_0` IS NULL\n) AS `__pietto_full`": p3,
     }
     assert {fragment: sql.count(fragment) for fragment in counts} == counts
+
+
+@pytest.mark.parametrize("name", list(_S25_FORMS))
+def test_mysql_join_layout_preserves_both_statements(
+    name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _s25_form(name)
+    expected = _s25_emit(tmp_path, capsys, source)
+    assert expected[0] == 0
+    layout = "# review\r\n  \r\n" + source.replace("select ", "select  ").replace(
+        "\n", "  \r\n"
+    )
+    assert _s25_emit(tmp_path, capsys, layout) == expected
 
 
 def test_mysql_text_output_emits_a_paired_s25_file(

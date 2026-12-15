@@ -1080,10 +1080,14 @@ def valid_receipts(
                         rows = cases.meaning_rows(target, record["variant"])
                         names = [str(label) for label in probe.LABELS]
                         types = cases.meaning_metadata(target, record["variant"])
-                    if (case_id, record["variant"]) == ("V_row_blocked", "between"):
-                        rows = cases.between_rows(target)
-                        names = ["inside"]
-                        types = cases.between_metadata(target)
+                    if (
+                        case_id == "V_row_blocked"
+                        and record["variant"] in cases.BOOL_PROJECTIONS
+                    ):
+                        rows, label, code = cases.bool_projection(
+                            target, record["variant"]
+                        )
+                        names, types = [label], [code]
                     if (case_id, record["variant"]) in cases.CHECKED_BIGINT_ROWS:
                         rows, label = cases.checked_bigint_expectation(
                             target, case_id, record["variant"]

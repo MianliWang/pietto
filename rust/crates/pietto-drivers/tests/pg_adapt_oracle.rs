@@ -8,6 +8,33 @@ use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
 
+#[test]
+fn both_bytea_outputs_preserve_binary_values() {
+    for (data, bytes) in [
+        (b"".as_slice(), b"".as_slice()),
+        (br"\x", b""),
+        (br"\\x", br"\x"),
+        (br"\x00205c7eff", b"\0 \\~\xff"),
+        (br"\000 \\~\377", b"\0 \\~\xff"),
+    ] {
+        assert_eq!(
+            adapt::load(17, data, &Tz::Utc).unwrap(),
+            adapt::Value::Bytes(bytes.to_vec())
+        );
+    }
+    for bad in [
+        br"\".as_slice(),
+        br"\40",
+        br"\400",
+        br"\008",
+        br"\x+1",
+        br"\x1",
+        b"\xff",
+    ] {
+        assert!(adapt::load(17, bad, &Tz::Utc).is_err(), "{bad:?}");
+    }
+}
+
 fn fixture() -> Json {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),

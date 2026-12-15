@@ -85,6 +85,16 @@ pub fn as_main_if_refused<T>(
     main
 }
 
+thread_local! {
+    /// Only the recovery qualification pass uses the old expression
+    /// profile. Diagnostic retries still check physical precision and types.
+    pub(super) static RECOVERY_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn extended_expressions(family: &str) -> bool {
+    family == "postgres" || family == "mysql" && !RECOVERY_PROFILE.get()
+}
+
 /// py: `_project/project_sql_emission_rows.py:77`
 pub const FINITE_FLOAT: &[(&str, &str)] = &[("kind", "finite_float"), ("format", "binary64")];
 
@@ -5468,446 +5478,12 @@ pub fn mysql_compiled_float_join_statement(
     Ok(address_set(cells))
 }
 
-/// py: `_project/project_sql_emission_rows.py:3947`
-pub static MYSQL_SCALAR_CELLS: std::sync::LazyLock<std::collections::HashSet<Cell>> =
-    std::sync::LazyLock::new(|| {
-        let s = Cell::s;
-        let call = |name: &str, place: &str, kinds: &[&str]| {
-            Cell::Tuple(vec![s(name), s(place), Cell::strs(kinds)])
-        };
-        [
-            call("lpad", "select", &["field", "literal", "literal"]),
-            call("lpad", "select", &["literal", "literal", "literal"]),
-            call("now", "select", &[]),
-            call("now", "select_date_of", &[]),
-        ]
-        .into_iter()
-        .collect()
-    });
-
-/// py: `_project/project_sql_emission_rows.py:3956`
-pub const _MYSQL_CELL_CLAUSES: &[&str] = &[
+const _MYSQL_CELL_CLAUSES: &[&str] = &[
     "distinct_clause",
     "order_by_clause",
     "limit_clause",
     "qualify_clause",
 ];
-
-/// py: `_project/project_sql_emission_rows.py:3964`
-pub const _MYSQL_CELL_CLOSING_RECORDS: &[&str] = &["parameter", "slot", "aggregate"];
-
-/// py: `_project/project_sql_emission_rows.py:3966`
-pub const _MYSQL_CELL_OPERATORS: &[&[&str]] = &[
-    &["scalar_call", "lpad"],
-    &["scalar_call", "now"],
-    &["scalar_call", "date_of"],
-];
-
-/// py: `_project/project_sql_emission_rows.py:3970`
-pub const _MYSQL_UNIT_RECORDS: &[&str] = &[
-    "scan",
-    "row",
-    "join",
-    "window",
-    "result",
-    "set",
-    "values",
-    "table_function",
-    "unnest",
-];
-
-/// py: `_project/project_sql_emission_rows.py:3985`
-/// The place of one call in MYSQL_SCALAR_CELLS, from the plan, or None (Q1-Q4; see the Python
-/// docstring).
-pub fn mysql_scalar_place(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    expression: &PlanExpr,
-) -> Option<&'static str> {
-    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
-    let ProjectSQLSite::ProjectSQLExpressionSite(site) = expression.site() else {
-        return None;
-    };
-    if !plan.parameters.is_empty()
-        || !plan.literal_slots.is_empty()
-        || !plan.collects.is_empty()
-        || site.role != Role::Select
-        || !std::sync::Arc::ptr_eq(&site.owner, &plan.scope.selected_owner)
-    {
-        return None;
-    }
-    let block = usize::try_from(site.block.position)
-        .ok()
-        .and_then(|index| plan.blocks.get(index))?;
-    let body = pietto_project_core::_project::module_catalog::occ_def_raw(&site.owner.definition);
-    if !matches!(&block.boundary, Boundary::ProjectSQLBoundary(b)
-        if b.reason == ProjectSQLBoundaryReason::SourceInput)
-        || authored_body(ast, body).is_some_and(|body| {
-            body.set
-                .iter()
-                .any(|name| _MYSQL_CELL_CLAUSES.contains(name))
-        })
-        || !plan.expression_block_uses.is_empty() && !_mysql_capture_read(ast, plan, block)
-    {
-        return None;
-    }
-    let value = occurrence_expression(ast, &site.occurrence);
-    if value.raw() == expression.node() {
-        return Some("select");
-    }
-    if let Expr::CallExpr(call) = value {
-        let call = ast.get(call);
-        if matches!(call.callee, pietto_ast::ast_nodes::NameOrDotted::NameExpr(name) if ast.get(name).name == "date_of")
-            && call.arguments.len() == 1
-            && call.arguments[0].raw() == expression.node()
-        {
-            return Some("select_date_of");
-        }
-    }
-    None
-}
-
-/// `site.occurrence.expression` of any plan site (each names its authored occurrence).
-fn site_occurrence_expression(ast: &Ast, site: &ProjectSQLSite) -> Expr {
-    use pietto_plan::py::SelectItemOrSatisfyingClause as A;
-    match site {
-        ProjectSQLSite::ProjectSQLExpressionSite(site) => {
-            occurrence_expression(ast, &site.occurrence)
-        }
-        ProjectSQLSite::ProjectSQLJoinedSite(site) => occurrence_expression(ast, &site.occurrence),
-        ProjectSQLSite::ProjectSQLMatchSite(site) => ast.get(site.occurrence).expression,
-        ProjectSQLSite::ProjectSQLAggregateSite(site) => match site.occurrence {
-            A::SelectItem(id) => ast.get(id).expression,
-            A::SatisfyingClause(id) => ast.get(id).expression,
-        },
-        ProjectSQLSite::ProjectSQLQualifySite(site) => ast.get(site.occurrence).expression,
-    }
-}
-
-/// py: `_project/project_sql_emission_rows.py:4039`
-/// Q4: the plan's one block read is a scalar read of its one capturing let and the whole
-/// value of a SELECT item of the emitted query, whose projection `block` is its first stage.
-pub fn _mysql_capture_read(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    block: &std::sync::Arc<ProjectSQLSelectBlock>,
-) -> bool {
-    let ([_], [capture]) = (
-        plan.expression_block_uses.as_slice(),
-        plan.captures.as_slice(),
-    ) else {
-        return false;
-    };
-    let Some(found) = usize::try_from(capture.read.position)
-        .ok()
-        .and_then(|position| plan.expressions.get(position))
-    else {
-        return false;
-    };
-    matches!(ast.node(found.node()), Node::RelationScalarExpr(_))
-        && site_occurrence_expression(ast, &found.site()).raw() == found.node()
-        && plan.unnests.is_empty()
-        && plan.orders.is_empty()
-        && plan.result_limits.is_empty()
-        && plan.blocks.iter().all(|other| {
-            std::sync::Arc::ptr_eq(other, block)
-                || std::sync::Arc::ptr_eq(&other.definition, &capture.inner)
-        })
-        && _reads_captured_field(plan)
-}
-
-/// py: `_project/project_sql_emission_rows.py:4070`
-/// Whether an expression of the plan reads a captured field. (Python keeps the last plan's
-/// answer in an `lru_cache`; it is recomputed here.)
-pub fn _reads_captured_field(plan: &ProjectSQLPlan) -> bool {
-    plan.expressions
-        .iter()
-        .any(|item| matches!(item, PlanExpr::ProjectSQLCapturedField(_)))
-}
-
-/// py: `_project/project_sql_emission_rows.py:4078`
-/// "field" for a source field read, directly or carried or renamed by the query's own stages,
-/// "literal" for an inline literal, and "other" otherwise.
-pub fn mysql_operand_kind(value: &RowValue) -> &'static str {
-    match value {
-        RowValue::SQLStageReference(read) => {
-            let column = &read.column;
-            let port = column.terminal.project().is_some_and(|terminal| {
-                matches!(
-                    terminal.kind,
-                    ProjectSQLPlanRefKind::SourcePort | ProjectSQLPlanRefKind::StagePort
-                )
-            });
-            if port && column.field.is_some() && column.aggregate.is_none() {
-                "field"
-            } else {
-                "other"
-            }
-        }
-        RowValue::SQLAnchor(_) => "literal",
-        _ => "other",
-    }
-}
-
-/// py: `_project/project_sql_emission_rows.py:4101`
-/// The (name, place, operand kinds) cell of one MySQL lpad or now() call, or None for any
-/// other call and while emission derives as main (AS_MAIN). A None place is the empty tuple
-/// here, which no cell set holds.
-pub fn mysql_scalar_cell(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    expression: &PlanExpr,
-    values: &[RowValue],
-) -> Option<Cell> {
-    use pietto_ir::ir::model::SymbolNamespace;
-    let symbol = match expression {
-        PlanExpr::ProjectSQLScalarCall(call) => &call.callee_symbol,
-        PlanExpr::ProjectSQLAggregateArgumentCall(call) => &call.callee_symbol,
-        _ => panic!("AttributeError: a mysql_scalar_cell expression is a call"),
-    };
-    #[cfg(feature = "forge-hooks")]
-    if let Some(spy) = crate::_project::forge_hooks::hook::<
-        fn(&Ast, &ProjectSQLPlan, &PlanExpr, &[RowValue]),
-    >("rows.mysql_scalar_cell")
-    {
-        spy(ast, plan, expression, values);
-    }
-    if AS_MAIN.get()
-        || symbol.namespace != SymbolNamespace::Callable
-        || !matches!(symbol.name.as_str(), "lpad" | "now")
-    {
-        return None;
-    }
-    let place =
-        mysql_scalar_place(ast, plan, expression).map_or_else(|| Cell::Tuple(Vec::new()), Cell::s);
-    let kinds: Vec<&str> = values.iter().map(mysql_operand_kind).collect();
-    Some(Cell::Tuple(vec![
-        Cell::s(&symbol.name),
-        place,
-        Cell::strs(&kinds),
-    ]))
-}
-
-/// py: `_project/project_sql_emission_rows.py:4119`
-/// Compiled replay's cells of the selected entry, from its records alone, keyed by operation,
-/// as mysql_scalar_cell derives them from the plan (Q1-Q4; see the Python docstring).
-pub fn mysql_compiled_scalar_cells(
-    records: &_CompiledRecords,
-    entry: &Record,
-) -> _Compiled<indexmap::IndexMap<Address, Cell>> {
-    let empty = || -> _Compiled<indexmap::IndexMap<Address, Cell>> { Ok(Default::default()) };
-    let owner = entry.get("declaration")?;
-    let terminal = rec(records, entry.get("terminal")?)?;
-    if terminal.address.kind != "row"
-        || !text_is(terminal.get("stage")?, "projection")
-        || terminal.get("owner")? != owner
-    {
-        return empty();
-    }
-    let mut current = rec(records, terminal.get("input")?)?;
-    let mut stages: Vec<&str> = vec![];
-    while current.address.kind == "window"
-        || current.address.kind == "row"
-            && matches!(text_of(current.get("stage")?), Some("let" | "where"))
-    {
-        if current.get("owner")? != owner {
-            return empty();
-        }
-        stages.push(if current.address.kind == "row" {
-            text_of(current.get("stage")?).expect("a let or where row")
-        } else {
-            "window"
-        });
-        current = rec(records, current.get("input")?)?;
-    }
-    // Emission's order from the terminal down: a window at most, then a WHERE at most, then
-    // lets. A QUALIFY row relabelled where sits over its window.
-    for stage in ["window", "where"] {
-        if stages.first() == Some(&stage) {
-            stages.remove(0);
-        }
-    }
-    if current.address.kind != "source" || stages.iter().any(|stage| *stage != "let") {
-        return empty();
-    }
-    let values = items(terminal.get("values")?)?;
-    // A cell is only ever a terminal value that is an lpad, now() or date_of operation.
-    if !try_any(values, |value| {
-        Ok(kind_eq(value, "operation")? && {
-            let operator = rec(records, value)?.get("operator")?;
-            _MYSQL_CELL_OPERATORS
-                .iter()
-                .any(|name| operator.is_pair(name[0], name[1]))
-        })
-    })? {
-        return empty();
-    }
-    let mut marked: HashSet<&Address> = HashSet::new();
-    let (mut block_reads, mut captures): (Vec<&Record>, Vec<&Record>) = (vec![], vec![]);
-    let mut owners: HashSet<&Value> = HashSet::new();
-    let mut captured = false;
-    let mut named: HashMap<&Address, Vec<&Address>> = HashMap::new();
-    for (address, record) in records {
-        let (address, record) = (&**address, &**record);
-        let kind = address.kind.as_str();
-        if _MYSQL_CELL_CLOSING_RECORDS.contains(&kind) {
-            return empty();
-        }
-        if !matches!(kind, "requirement" | "port") {
-            let mut pending: Vec<&Value> = record.values.iter().collect();
-            while let Some(item) = pending.pop() {
-                match item {
-                    Value::Tuple(inner) => pending.extend(inner),
-                    Value::Address(item) if item.kind == "operation" => {
-                        named.entry(item).or_default().push(address);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if kind == "expression_block_use" {
-            block_reads.push(record);
-        } else if kind == "capture_use" {
-            captures.push(record);
-        } else if _MYSQL_UNIT_RECORDS.contains(&kind) {
-            owners.insert(record.get("owner")?);
-        } else if kind == "read" && text_is(record.get("role")?, "capture") {
-            captured = true;
-        }
-        if kind == "port" {
-            let (port_owner, port_source) = (record.get("owner")?, record.get("source")?);
-            if kind_eq(port_owner, "source")?
-                || matches!(port_owner.kind()?, "row" | "window")
-                    && !port_source.is_none()
-                    && kind_eq(port_source, "read")?
-                    && rec(records, port_owner)?.get("owner")? == owner
-                    && among(rec(records, port_source)?.get("port")?, &marked)
-            {
-                marked.insert(address);
-            }
-        }
-    }
-    // Named once by the terminal row and by each of `also`, and by no other counted record.
-    let whole = |operation: &Value, also: &[&Address]| {
-        let mut expected: Vec<&Address> = vec![&terminal.address];
-        expected.extend(also);
-        let mut found: Vec<&Address> = operation
-            .address()
-            .and_then(|address| named.get(address))
-            .cloned()
-            .unwrap_or_default();
-        expected.sort();
-        found.sort();
-        found == expected
-    };
-    if !block_reads.is_empty()
-        && !(captured
-            && _mysql_compiled_capture_read(
-                records,
-                terminal,
-                &block_reads,
-                &captures,
-                &owners,
-                &whole,
-            )?)
-    {
-        return empty();
-    }
-    let kind = |address: &Value| -> _Compiled<&'static str> {
-        if kind_eq(address, "literal")? {
-            return Ok("literal");
-        }
-        if kind_eq(address, "read")? && among(rec(records, address)?.get("port")?, &marked) {
-            return Ok("field");
-        }
-        Ok("other")
-    };
-    let mut cells: indexmap::IndexMap<Address, Cell> = indexmap::IndexMap::new();
-    for value in values {
-        if !kind_eq(value, "operation")? || !whole(value, &[]) {
-            continue;
-        }
-        let record = rec(records, value)?;
-        let (operator, operands) = (record.get("operator")?, items(record.get("operands")?)?);
-        if operator.is_pair("scalar_call", "lpad") || operator.is_pair("scalar_call", "now") {
-            let mut kinds = vec![];
-            for operand in operands {
-                kinds.push(kind(operand)?);
-            }
-            cells.insert(
-                value.address().expect("an operation").clone(),
-                Cell::Tuple(vec![
-                    Cell::s(text_of(item(operator, 1)?).expect("a call name")),
-                    Cell::s("select"),
-                    Cell::strs(&kinds),
-                ]),
-            );
-        } else if operator.is_pair("scalar_call", "date_of")
-            && operands.len() == 1
-            && kind_eq(&operands[0], "operation")?
-            && rec(records, &operands[0])?
-                .get("operator")?
-                .is_pair("scalar_call", "now")
-            && operands[0]
-                .address()
-                .and_then(|address| named.get(address))
-                .is_some_and(|users| users.len() == 1 && Some(users[0]) == value.address())
-        {
-            cells.insert(
-                operands[0].address().expect("an operation").clone(),
-                Cell::Tuple(vec![
-                    Cell::s("now"),
-                    Cell::s("select_date_of"),
-                    Cell::Tuple(vec![]),
-                ]),
-            );
-        }
-    }
-    Ok(cells)
-}
-
-/// py: `_project/project_sql_emission_rows.py:4248`
-/// Q4 from the records: the one expression block use is a scalar read, a whole value of the
-/// terminal row that nothing else names (`whole`), and the terminal row stands directly over
-/// its source; the one capture is of that read; the read's producer is the capturing let's
-/// projection row, over one WHERE row of that let at most, then a source; and no unit belongs
-/// to a third declaration.
-pub fn _mysql_compiled_capture_read(
-    records: &_CompiledRecords,
-    terminal: &Record,
-    block_reads: &[&Record],
-    captures: &[&Record],
-    owners: &HashSet<&Value>,
-    whole: &dyn Fn(&Value, &[&Address]) -> bool,
-) -> _Compiled<bool> {
-    let r#use = block_reads[0];
-    let producer = rec(records, r#use.get("producer")?)?;
-    if block_reads.len() != 1
-        || captures.len() != 1
-        || !names(captures[0].get("read")?, &r#use.address)
-        || !rec(records, r#use.get("operation")?)?
-            .get("operator")?
-            .is_pair("scalar", "scalar")
-        || !whole(r#use.get("operation")?, &[&r#use.address])
-        || !kind_eq(terminal.get("input")?, "source")?
-        || producer.address.kind != "row"
-        || !text_is(producer.get("stage")?, "projection")
-    {
-        return Ok(false);
-    }
-    let r#let = producer.get("owner")?;
-    let mut below = rec(records, producer.get("input")?)?;
-    if below.address.kind == "row"
-        && below.get("owner")? == r#let
-        && text_is(below.get("stage")?, "where")
-    {
-        below = rec(records, below.get("input")?)?;
-    }
-    let owner = terminal.get("owner")?;
-    Ok(below.address.kind == "source"
-        && r#let != owner
-        && owners.iter().all(|item| *item == owner || *item == r#let))
-}
 
 /// py: `_project/project_sql_emission_rows.py:4298`
 pub const MYSQL_TYPED_COMPARISONS: &[&str] = &["==", "!=", "<", "<=", ">", ">="];
@@ -10008,18 +9584,9 @@ pub fn _membership_carrier_matches(first: &Realization, value: &Realization) -> 
             dict_eq(&first.storage, &value.storage)
                 && opts_eq(&_decimal_domain(first), &_decimal_domain(value))
         }
-        "Bool" => {
-            let bool01 = dict(&[("kind", "bool01")]);
-            let mysql = |r: &Realization| {
-                dict_eq(&r.storage, &dict(&[("kind", "my_bool01")]))
-                    || dict_eq(&r.storage, &dict(&[("kind", "my_signed_bool")]))
-            };
-            dict_eq(&first.domain, &value.domain)
-                && dict_eq(&value.domain, &bool01)
-                && (dict_eq(&first.storage, &value.storage)
-                    && dict_eq(&value.storage, &dict(&[("kind", "pg_bool")]))
-                    || mysql(first) && mysql(value))
-        }
+        "Bool" => ["postgres", "mysql"]
+            .iter()
+            .any(|family| bool_carrier(family, first) && bool_carrier(family, value)),
         "Float" => {
             dict_eq(&first.storage, &value.storage)
                 && dict_eq(&first.domain, &value.domain)
@@ -10283,6 +9850,47 @@ pub fn _int_carrier_result(
     Some(with_binding(&checked, binding))
 }
 
+/// Opaque values are identified by both their physical storage and
+/// their logical domain. A text column cannot stand in for either.
+pub(super) fn document_or_bytes_carrier(
+    family: &str,
+    tag: &str,
+    storage: &Dict,
+    domain: &Dict,
+) -> bool {
+    let Some(pyvalue::json::Value::Str(name)) = storage.get("kind") else {
+        return false;
+    };
+    let Some(name) = name.as_str() else {
+        return false;
+    };
+    if (family, tag, name) == ("mysql", "Bytes", "my_varbinary") {
+        return storage.len() == 2
+            && matches!(storage.get("length"),
+            Some(pyvalue::json::Value::Int(n)) if matches!(n.decimal_unlimited().parse::<u16>(), Ok(1..)))
+            && dict_eq(domain, &dict(&[("kind", "bytes")]));
+    }
+    let domain_name = match (family, tag, name) {
+        ("postgres", "Bytes", "pg_bytea") | ("mysql", "Bytes", "my_blob") => "bytes",
+        ("postgres", "Json", "pg_json" | "pg_jsonb") | ("mysql", "Json", "my_json") => "json",
+        _ => return false,
+    };
+    storage.len() == 1 && dict_eq(domain, &dict(&[("kind", domain_name)]))
+}
+
+pub(super) fn bool_carrier(family: &str, value: &Realization) -> bool {
+    value.tag == "Bool"
+        && dict_eq(&value.domain, &dict(&[("kind", "bool01")]))
+        && match family {
+            "postgres" => dict_eq(&value.storage, &dict(&[("kind", "pg_bool")])),
+            "mysql" => {
+                dict_eq(&value.storage, &dict(&[("kind", "my_bool01")]))
+                    || dict_eq(&value.storage, &dict(&[("kind", "my_signed_bool")]))
+            }
+            _ => false,
+        }
+}
+
 /// py: `_project/project_sql_emission_rows.py:6964`
 pub fn _bool_carrier_result(
     family: &str,
@@ -10291,14 +9899,6 @@ pub fn _bool_carrier_result(
     preserve_input: bool,
 ) -> Option<std::sync::Arc<Realization>> {
     let carrier = _concrete_values(values);
-    let allowed: Vec<Dict> = match family {
-        "postgres" => vec![dict(&[("kind", "pg_bool")])],
-        "mysql" => vec![
-            dict(&[("kind", "my_bool01")]),
-            dict(&[("kind", "my_signed_bool")]),
-        ],
-        _ => return None,
-    };
     if carrier?.tag != "Bool" {
         return None;
     }
@@ -10309,10 +9909,7 @@ pub fn _bool_carrier_result(
             }
             continue;
         }
-        if value.tag != "Bool"
-            || !allowed.iter().any(|a| dict_eq(&value.storage, a))
-            || !dict_eq(&value.domain, &dict(&[("kind", "bool01")]))
-        {
+        if !bool_carrier(family, value) {
             return None;
         }
     }
@@ -10682,13 +10279,7 @@ pub fn build_row_value(
             let operand = build(&unary.operand, uses)?;
             let inner = realization_of(ast, &operand, family);
             let operands = std::slice::from_ref(&operand);
-            if tag == "Decimal"
-                && inner.tag == "Decimal"
-                // This reader's own S17 pairing check.
-                && (family == "postgres"
-                    || crate::_project::project_sql_emission_paired::project_form(request)
-                        .is_some())
-            {
+            if tag == "Decimal" && inner.tag == "Decimal" && extended_expressions(family) {
                 if _decimal_parameters(family, &inner).is_none() {
                     return Err(("PIE-B1004", "decimal_source_carrier_missing"));
                 }
@@ -11320,6 +10911,17 @@ pub fn decimal_operand_parameters(
     if !matches!(origin, Some("int" | "int_literal" | "int_parameter")) || value.tag != "Int" {
         return None;
     }
+    if family == "mysql" {
+        let origin_matches = match origin {
+            Some("int") => ["my_smallint", "my_int", "my_bigint"]
+                .iter()
+                .any(|kind| kind_is(&value.storage, kind)),
+            _ => kind_is(&value.storage, "my_signed_int"),
+        };
+        if value.storage.len() != 1 || !origin_matches {
+            return None;
+        }
+    }
     let bounds = proven_int_bounds(value)?;
     let bits = value.storage.get("kind").and_then(int_width)?;
     let physical = signed_range(&value.storage)?;
@@ -11331,7 +10933,14 @@ pub fn decimal_operand_parameters(
         if low != high {
             return None;
         }
-        return Some(((low as i128).abs().to_string().len().max(1) as i64, 0));
+        if family != "mysql" {
+            return Some(((low as i128).abs().to_string().len().max(1) as i64, 0));
+        }
+    }
+    // Both syntaxes render CAST(... AS SIGNED). MySQL assigns it 20
+    // decimal digits even for a singleton, unlike a BIGINT field's 19.
+    if family == "mysql" && matches!(origin, Some("int_literal" | "int_parameter")) {
+        return Some((20, 0));
     }
     Some(match bits {
         16 => (5, 0),
@@ -11540,9 +11149,6 @@ pub fn _binary(
         cell,
         cell,
         family == "mysql" && mysql_float_arithmetic_cell(ast, &plan, expression, &values),
-        // This reader's own S17 pairing check.
-        tag == "Decimal"
-            && crate::_project::project_sql_emission_paired::project_form(request).is_some(),
     )?;
     let kind = if LOGICAL.contains(&operator) {
         "logical"
@@ -11568,7 +11174,6 @@ pub fn resolved_binary_realization(
     mysql_remainder: bool,
     mysql_division: bool,
     mysql_float: bool,
-    paired: bool,
 ) -> Resolved {
     let _frame = crate::frames::enter("resolved_binary_realization");
     // Test seam: installed, Python's `_folding(law)` (every pair of Float literals as 1.0 * 1.0).
@@ -11633,11 +11238,11 @@ pub fn resolved_binary_realization(
             if both_decimal && parameter_origin && left_scale == right_scale {
                 return Err(("PIE-B1003", "decimal_direct_source_operands_required"));
             }
-            let mysql = family != "postgres" && !paired;
-            if mysql && (left.tag == "Int" || right.tag == "Int") {
+            let other = !extended_expressions(family);
+            if other && (left.tag == "Int" || right.tag == "Int") {
                 return Err(("PIE-B1003", "arithmetic_requires_signed_int_operands"));
             }
-            if mysql && left_scale != right_scale {
+            if other && left_scale != right_scale {
                 return Err(("PIE-B1003", "decimal_scale_mismatch"));
             }
             let scale = left_scale.max(right_scale);
@@ -11646,17 +11251,20 @@ pub fn resolved_binary_realization(
                 scale,
             )
         } else if operator == "*" && left.tag != right.tag {
-            if family != "postgres" && !paired {
+            if !extended_expressions(family) {
                 return Err(("PIE-B1003", "binary_operator_not_admitted"));
             }
-            // |d| < 10**(p-s), |int64| < 10**19: the product needs at most
-            // p+19 digits and retains s fractional digits, without rounding.
-            let (precision, scale) = if left.tag == "Decimal" {
-                left_parameters
+            // PostgreSQL reserves all 19 digits of a signed Int. MySQL
+            // retains the native decimal precision of the rendered operand.
+            let ((precision, scale), (digits, _)) = if left.tag == "Decimal" {
+                (left_parameters, right_parameters)
             } else {
-                right_parameters
+                (right_parameters, left_parameters)
             };
-            (precision + 19, scale)
+            (
+                precision + if family == "mysql" { digits } else { 19 },
+                scale,
+            )
         } else if operator == "*" && parameter_origin {
             return Err(("PIE-B1003", "decimal_direct_source_operands_required"));
         } else if operator == "*" && both_decimal {
@@ -13349,8 +12957,27 @@ pub fn resolved_comparison_realization(
     if left.tag != right.tag {
         return Err(PAIR);
     }
+    if matches!(operator, Some("==" | "!=" | "<" | ">" | "<=" | ">="))
+        && left.tag == "Bool"
+        && extended_expressions(family)
+        && bool_carrier(family, left)
+        && bool_carrier(family, right)
+    {
+        return Ok(_bool(family, nullable));
+    }
     let same_carrier =
         dict_eq(&left.storage, &right.storage) && dict_eq(&left.domain, &right.domain);
+    if left.tag == "Bytes" {
+        return if matches!(operator, Some("==" | "!="))
+            && [left, right]
+                .iter()
+                .all(|v| document_or_bytes_carrier(family, "Bytes", &v.storage, &v.domain))
+        {
+            Ok(_bool(family, nullable))
+        } else {
+            Err(PAIR)
+        };
+    }
     if left.tag == "UUID" {
         // A UUID orders by its 16 bytes as unsigned big-endian values.
         return if same_carrier {
@@ -13422,14 +13049,39 @@ pub fn resolved_between_realization(
     let [first, lower, upper] = values else {
         return Err(("PIE-B1008", "between_operand_arity"));
     };
-    if !COMPARABLE.contains(&first.tag.as_str()) && first.tag != "UUID"
+    if !COMPARABLE.contains(&first.tag.as_str()) && !matches!(first.tag.as_str(), "UUID" | "Bool")
         || [lower, upper].iter().any(|value| value.tag != first.tag)
     {
         return Err(("PIE-B1003", "between_type_pair_not_admitted"));
     }
-    for bound in [lower, upper] {
-        // A chain is two inequalities, never an equality key.
-        resolved_comparison_realization(family, tag, nullable, first, bound, None, false, None)?;
+    if _typed_null(first) {
+        return Err(("PIE-B1003", "comparison_type_pair_not_admitted"));
+    }
+    if _typed_null(lower) && _typed_null(upper)
+        || !extended_expressions(family) && (_typed_null(lower) || _typed_null(upper))
+        || first.tag == "Bool"
+            && (tag != "Bool"
+                || values
+                    .iter()
+                    .any(|v| !_typed_null(v) && !bool_carrier(family, v)))
+    {
+        return Err(("PIE-B1003", "between_type_pair_not_admitted"));
+    }
+    for (bound, operator) in [(lower, ">="), (upper, "<=")] {
+        // The other inequality still checks the value's carrier when
+        // one typed bound is NULL. SQL BETWEEN keeps three-valued logic.
+        if !_typed_null(bound) {
+            resolved_comparison_realization(
+                family,
+                tag,
+                nullable,
+                first,
+                bound,
+                Some(operator),
+                false,
+                None,
+            )?;
+        }
     }
     Ok(_bool(family, nullable))
 }
@@ -13472,11 +13124,6 @@ pub fn _scalar_call(
     let float_cell = (family == "mysql" && rows_both_sides && symbol.name == "same_value")
         .then(|| mysql_float_cell(ast, request, expression))
         .flatten();
-    let cell = if family == "mysql" {
-        mysql_scalar_cell(ast, &plan, expression, &values)
-    } else {
-        None
-    };
     let checked = resolved_scalar_call_realization(
         family,
         symbol,
@@ -13486,7 +13133,7 @@ pub fn _scalar_call(
         Some(&statics),
         rows_both_sides,
         float_cell.as_ref(),
-        cell.as_ref(),
+        repeatable_scalar_operands(ast, &values),
         family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
     )?;
     Ok(operation(expression, "scalar_call", values, checked))
@@ -13849,11 +13496,19 @@ pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
     Some((tag, result))
 }
 
-/// py: `_project/project_sql_emission_rows.py:9550`
-/// PostgreSQL, or a MySQL call whose cell is in MYSQL_SCALAR_CELLS.
-pub fn _mysql_cell_admits(family: &str, cell: Option<&Cell>) -> bool {
-    family == "postgres"
-        || family == "mysql" && cell.is_some_and(|cell| MYSQL_SCALAR_CELLS.contains(cell))
+/// MySQL LPAD and Float rounding repeat operands. Limit them to leaves
+/// or, for unary rounding only, one sign over a finite inline Float.
+pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool {
+    use pietto_plan::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter};
+    if let [value @ RowValue::SQLUnary(unary)] = values {
+        return matches!(unary.original.operator(ast), Some("+" | "-"))
+            && matches!(&unary.operand, SQLAnchorOrSQLUnary::SQLAnchor(anchor)
+                if matches!(anchor.operand, SQLLiteralOrSQLParameter::SQLLiteral(_)))
+            && _float_literal_value(ast, value).is_some();
+    }
+    values
+        .iter()
+        .all(|v| matches!(v, RowValue::SQLStageReference(_) | RowValue::SQLAnchor(_)))
 }
 
 /// One operand's `_static_literal_value`: `(tag, value)` of a literal or a carried
@@ -13881,6 +13536,19 @@ fn static_str<'a>(value: &'a StaticValue, tag: &str) -> Option<&'a pyvalue::PySt
     }
 }
 
+// Fixed formats use only numeric calendar parts. Keep the static unit as a
+// rendered operand even under binding and evaluate the temporal operand once.
+pub(super) fn mysql_truncation_format(value: &StaticValue) -> Option<(&'static str, &'static str)> {
+    match static_str(value, "Text")?.as_str()? {
+        "year" => Some(("year", "%Y-01-01")),
+        "month" => Some(("month", "%Y-%m-01")),
+        "day" => Some(("day", "%Y-%m-%d")),
+        "hour" => Some(("hour", "%Y-%m-%d %H:00:00")),
+        "minute" => Some(("minute", "%Y-%m-%d %H:%i:00")),
+        _ => None,
+    }
+}
+
 /// An int dict value of any width.
 fn wide_value(value: i128) -> pyvalue::json::Value {
     pyvalue::json::Value::Int(pyvalue::PyInt::from(value))
@@ -13894,7 +13562,7 @@ fn int4_bounds(bounds: &[i64]) -> bool {
 /// py: `_project/project_sql_emission_rows.py:9556`
 /// Admit only a canonical builtin identity with its proved physical result. `static_values`
 /// None is one None per operand; Python's defaults are `rows_both_sides=True`,
-/// `float_cell=None`, `cell=None`, `mysql_checked=False`.
+/// `float_cell=None`, `mysql_checked=False`.
 pub fn resolved_scalar_call_realization(
     family: &str,
     symbol: &pietto_ir::ir::model::SymbolId,
@@ -13904,7 +13572,7 @@ pub fn resolved_scalar_call_realization(
     static_values: Option<&[StaticValue]>,
     rows_both_sides: bool,
     float_cell: Option<&Cell>,
-    cell: Option<&Cell>,
+    leaf_operands: bool,
     mysql_checked: bool,
 ) -> Resolved {
     let _frame = crate::frames::enter("resolved_scalar_call_realization");
@@ -13913,10 +13581,19 @@ pub fn resolved_scalar_call_realization(
     let postgres = family == "postgres";
     let callable = symbol.namespace == SymbolNamespace::Callable;
     let name = symbol.name.as_str();
+    // Recovery only qualifies expressions available under the earlier
+    // MySQL profile. SQL generation and its diagnostic retry are independent.
+    if !extended_expressions(family)
+        && matches!(
+            name,
+            "now" | "round" | "date_trunc" | "lpad" | "add_months" | "concat" | "matches"
+        )
+    {
+        return Err(SIGNATURE);
+    }
     if callable && name == "now" {
-        // The statement's start as a UTC microsecond civil Timestamp, on
-        // PostgreSQL and in a MySQL project's cells (MYSQL_SCALAR_CELLS).
-        if !_mysql_cell_admits(family, cell)
+        // The statement's start as a UTC microsecond civil Timestamp.
+        if !matches!(family, "postgres" | "mysql")
             || !values.is_empty()
             || tag != "Timestamp"
             || truthy(nullable)
@@ -13944,25 +13621,40 @@ pub fn resolved_scalar_call_realization(
     let same = |r: &Realization| realized(tag, r.storage.clone(), nullable, r.domain.clone());
     let max_characters = |r: &Realization| get(&r.domain, "max_characters").and_then(int_wide);
     if name == "round" {
-        if !postgres || value.tag != tag {
+        if !matches!(family, "postgres" | "mysql") || value.tag != tag {
             return Err(SIGNATURE);
         }
         if tag == "Float" && values.len() == 1 {
-            if dict_eq(&value.storage, &dict(&[("kind", "pg_float8")]))
+            if !postgres && !leaf_operands {
+                return Err(SIGNATURE);
+            }
+            let kind = if postgres { "pg_float8" } else { "my_double" };
+            if dict_eq(&value.storage, &dict(&[("kind", kind)]))
                 && dict_eq(&value.domain, &dict(FINITE_FLOAT))
             {
                 return Ok(same(value));
             }
-            return Err(("PIE-B1004", "float_carrier_missing"));
+            return Err(if postgres {
+                ("PIE-B1004", "float_carrier_missing")
+            } else {
+                SIGNATURE
+            });
         }
         if tag != "Decimal" || !(1..=2).contains(&values.len()) {
             return Err(SIGNATURE);
         }
         let Some((precision, scale)) = _decimal_parameters(family, value) else {
-            return Err(("PIE-B1004", "decimal_source_carrier_missing"));
+            return Err(if postgres {
+                ("PIE-B1004", "decimal_source_carrier_missing")
+            } else {
+                SIGNATURE
+            });
         };
         let mut result_digits = 0i64;
         if values.len() == 2 {
+            if !postgres && !kind_is(&values[1].storage, "my_signed_int") {
+                return Err(SIGNATURE);
+            }
             let scale_literal = static_values.get(1).and_then(|v| static_int(v, "Int"));
             match scale_literal {
                 Some(Some(digits)) if values[1].tag == "Int" && (-30..=30).contains(&digits) => {
@@ -13991,13 +13683,20 @@ pub fn resolved_scalar_call_realization(
         };
         return Ok(realized(
             "Decimal",
-            numbered("pg_numeric"),
+            numbered(if postgres { "pg_numeric" } else { "my_decimal" }),
             nullable,
             numbered("decimal"),
         ));
     }
     if name == "date_trunc" {
-        if !postgres || values.len() != 2 || values[0].tag != "Text" {
+        if !matches!(family, "postgres" | "mysql") || values.len() != 2 || values[0].tag != "Text" {
+            return Err(SIGNATURE);
+        }
+        let temporal = &values[1];
+        if !postgres
+            && !((tag == "Date" && kind_is(&temporal.storage, "my_date"))
+                || (tag == "Timestamp" && kind_is(&temporal.storage, "my_datetime")))
+        {
             return Err(SIGNATURE);
         }
         let units: &[&str] = if tag == "Date" {
@@ -14009,14 +13708,18 @@ pub fn resolved_scalar_call_realization(
         if !unit.is_some_and(|unit| unit.as_str().is_some_and(|u| units.contains(&u))) {
             return Err(("PIE-B1003", "date_trunc_unit_not_a_static_supported_text"));
         }
-        let temporal = &values[1];
+        let (date, timestamp) = if postgres {
+            ("pg_date", "pg_timestamp")
+        } else {
+            ("my_date", "my_datetime")
+        };
         if tag == "Date"
             && temporal.tag == "Date"
-            && dict_eq(&temporal.storage, &dict(&[("kind", "pg_date")]))
+            && dict_eq(&temporal.storage, &dict(&[("kind", date)]))
             && dict_eq(&temporal.domain, &dict(&[("kind", "date")]))
             || tag == "Timestamp"
                 && temporal.tag == "Timestamp"
-                && dict_eq(&temporal.storage, &microseconds("pg_timestamp"))
+                && dict_eq(&temporal.storage, &microseconds(timestamp))
                 && dict_eq(&temporal.domain, &dict(&[("kind", "timestamp")]))
         {
             return Ok(same(temporal));
@@ -14102,9 +13805,8 @@ pub fn resolved_scalar_call_realization(
     }
     if name == "lpad" {
         // Never truncates, so as wide as the text or the width; PostgreSQL
-        // lpad() takes an int4 width. A MySQL project only in its cells
-        // (MYSQL_SCALAR_CELLS), whose width literal is from 0 to 256.
-        if !_mysql_cell_admits(family, cell) || values.len() != 3 || tag != "Text" {
+        // lpad() takes an int4 width. The MySQL form repeats only leaves.
+        if !(postgres || family == "mysql" && leaf_operands) || values.len() != 3 || tag != "Text" {
             return Err(SIGNATURE);
         }
         let (text, width, fill) = (&values[0], &values[1], &values[2]);
@@ -14134,16 +13836,19 @@ pub fn resolved_scalar_call_realization(
         }
     }
     if name == "add_months"
-        && postgres
+        && matches!(family, "postgres" | "mysql")
         && values.len() == 2
         && tag == "Date"
-        && dict_eq(&value.storage, &dict(&[("kind", "pg_date")]))
+        && value.tag == "Date"
+        && dict_eq(
+            &value.storage,
+            &dict(&[("kind", if postgres { "pg_date" } else { "my_date" })]),
+        )
         && dict_eq(&value.domain, &dict(&[("kind", "date")]))
         && values[1].tag == "Int"
         && !_typed_null(&values[1])
     {
-        // A date plus months, clamped to the end of a shorter month; MySQL
-        // project SQL refuses it.
+        // Both engines clamp the day to the end of a shorter month.
         return Ok(realized(
             "Date",
             value.storage.clone(),
@@ -14152,11 +13857,10 @@ pub fn resolved_scalar_call_realization(
         ));
     }
     if name == "concat" {
-        // NULL when any argument is; otherwise as wide as all of them. MySQL
-        // types a CONCAT from storage lengths and a literal's UTF-8 bytes, not
-        // from these widths, so MySQL project SQL refuses it.
+        // NULL when any argument is NULL. On MySQL the result cast uses
+        // this character bound and execution checks the UTF-8 byte budget.
         let concrete: Vec<_> = values.iter().filter(|item| !_typed_null(item)).collect();
-        if !postgres
+        if !matches!(family, "postgres" | "mysql")
             || values.len() < 2
             || tag != "Text"
             || concrete.is_empty()
@@ -14171,7 +13875,11 @@ pub fn resolved_scalar_call_realization(
         let Some(widths) = widths else {
             return Err(("PIE-B1004", "text_concat_result_bound_missing"));
         };
-        let total = wide_value(widths.iter().sum());
+        let total = widths
+            .into_iter()
+            .try_fold(0_i128, i128::checked_add)
+            .ok_or(("PIE-B1004", "text_concat_result_bound_missing"))?;
+        let total = wide_value(total);
         if let Some(result) = _text_carrier_result(family, values, nullable, Some(&total)) {
             return Ok(result);
         }
@@ -14192,7 +13900,7 @@ pub fn resolved_scalar_call_realization(
             float_cell,
         );
     }
-    if ["contains", "starts_with", "ends_with"].contains(&name)
+    if ["contains", "starts_with", "ends_with", "matches"].contains(&name)
         && values.len() == 2
         && tag == "Bool"
         && values[0].tag == "Text"

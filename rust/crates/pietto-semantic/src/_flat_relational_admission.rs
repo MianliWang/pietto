@@ -12,7 +12,9 @@ use pietto_diag::errors::{Diagnostic, Severity};
 use crate::py::{JoinClauseOrAnyExprOrCallExpr, SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
 use crate::semantic::group_by::_resolve_input_field;
 use crate::semantic::model::{SemanticModel, TypeKind};
-use crate::semantic::source_connectors::{_POSTGRES_TABLE, _callee_name};
+use crate::semantic::source_connectors::{
+    _MYSQL_TABLE, _POSTGRES_TABLE, _SQLITE_TABLE, _callee_name,
+};
 
 /// py: `_flat_relational_admission.py:27`
 pub const _EXPLICIT_MODULES: &str = "an EXPLICIT_MODULES project (schema version 2)";
@@ -187,9 +189,7 @@ pub fn syntax_diagnostics(
     diagnostics
 }
 
-/// A single-file DISTINCT has exact equality only for direct Int fields of
-/// one PostgreSQL source. Outside this fragment the usual availability error
-/// remains. Inside it, report the first ORDER key outside the visible row.
+/// One typed source, direct columns with known row equality, and no hidden ORDER key.
 pub fn single_file_distinct(
     ast: &Ast,
     owner: TableDefOrQueryDef,
@@ -223,7 +223,8 @@ pub fn single_file_distinct(
         return None;
     };
     let schema = model.source_row_schemas.get(source)?;
-    if _callee_name(ast, call) != _POSTGRES_TABLE || schema.is_unknown || items.is_empty() {
+    let connector = _callee_name(ast, call);
+    if schema.is_unknown || items.is_empty() {
         return None;
     }
     let mut visible = std::collections::HashSet::new();
@@ -231,7 +232,20 @@ pub fn single_file_distinct(
     for &item in items {
         let item = ast.get(item);
         let field = _resolve_input_field(ast, &owner, item.expression, schema)?;
-        if field.resolved_type.kind != TypeKind::Builtin || field.resolved_type.name != "Int" {
+        // A MySQL file has no storage contract to exclude wide text keys
+        // beside a Float, where opposite zero signs may form separate groups.
+        let comparable = match field.resolved_type.name.as_str() {
+            "Bool" | "Int" | "Text" => matches!(
+                connector.as_str(),
+                _POSTGRES_TABLE | _MYSQL_TABLE | _SQLITE_TABLE
+            ),
+            "Float" => matches!(connector.as_str(), _POSTGRES_TABLE | _SQLITE_TABLE),
+            "Decimal" | "Date" | "Timestamp" | "UUID" => {
+                matches!(connector.as_str(), _POSTGRES_TABLE | _MYSQL_TABLE)
+            }
+            _ => false,
+        };
+        if field.resolved_type.kind != TypeKind::Builtin || !comparable {
             return None;
         }
         visible.insert(field.name.clone());

@@ -16,7 +16,7 @@ use crate::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Term;
 pub const RELATION: &str = "pietto_arrow_0";
 
 /// py: `_project/project_duckdb_sql.py:25`
-pub const JOINS: &[&str] = &["INNER", "LEFT"];
+pub const JOINS: &[&str] = &["INNER", "LEFT", "RIGHT", "FULL", "CROSS"];
 
 /// py: `_project/project_duckdb_sql.py:26`
 pub const OPERATORS: &[(&str, &str)] = &[
@@ -81,9 +81,21 @@ pub const MAX_LIMIT: i64 = i64::MAX;
 /// py: `_project/project_duckdb_sql.py:51`
 pub const AGGREGATES: &[(&str, &[&str])] = &[
     ("count", &["count(", ")"]),
+    ("count_distinct", &["count(DISTINCT ", ")"]),
     ("sum", &["CAST(sum(", ") AS BIGINT)"]),
     ("min", &["min(", ")"]),
     ("max", &["max(", ")"]),
+];
+
+// The verified plan marks the exact calls returning binary64. An Int
+// average casts each input, before any rounding or cancellation in the sum.
+const FLOAT_AGGREGATES: &[(&str, &[&str])] = &[
+    ("sum", &["sum(", ")"]),
+    ("avg", &["avg(CAST(", " AS DOUBLE))"]),
+    ("variance", &["var_samp(", ")"]),
+    ("pvariance", &["var_pop(", ")"]),
+    ("stddev", &["stddev_samp(", ")"]),
+    ("pstdev", &["stddev_pop(", ")"]),
 ];
 
 /// py: `_project/project_duckdb_sql.py:59`
@@ -115,7 +127,8 @@ pub struct DuckDBColumn {
     pub field: Option<i64>,
     pub label: String,
     pub function: Option<String>,
-    pub value: Option<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBArithmetic>>,
+    pub extra_fields: Vec<i64>,
+    pub value: Option<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBComputed>>,
 }
 
 /// py: `_project/project_duckdb_sql.py:80`
@@ -123,6 +136,7 @@ pub struct DuckDBColumn {
 pub struct DuckDBRead {
     pub field: Option<i64>,
     pub function: Option<String>,
+    pub extra_fields: Vec<i64>,
 }
 
 /// py: `_project/project_duckdb_sql.py:90`
@@ -141,10 +155,110 @@ pub struct DuckDBParameter {
 
 /// py: `_project/project_duckdb_sql.py:109`
 #[derive(Debug, Clone)]
-pub struct DuckDBArithmetic {
+pub struct DuckDBComputed {
+    /// Populated only for exact arithmetic. A signed Int contributes (19, 0).
+    pub decimal_inputs: Vec<(i64, i64)>,
     pub operator: String,
     pub operands: Vec<crate::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter>,
     pub tag: String,
+}
+
+pub fn null(term: &Term) -> bool {
+    matches!(term, Term::DuckDBLiteral(l) if matches!(l.value, PyValue::None))
+}
+
+impl DuckDBComputed {
+    fn has_read(&self) -> bool {
+        self.operands
+            .iter()
+            .any(|o| matches!(o, Term::DuckDBRead(_)))
+    }
+
+    /// The result fits a Decimal128 even at the extremes of both input domains.
+    pub fn decimal_shape(&self) -> Option<(i64, i64)> {
+        if self.tag != "Decimal"
+            || self.decimal_inputs.len() != self.operands.len()
+            || self
+                .decimal_inputs
+                .iter()
+                .any(|&(p, s)| !(1..=MAX_PRECISION).contains(&p) || !(0..=p).contains(&s))
+        {
+            return None;
+        }
+        let result = match (self.operator.as_str(), self.decimal_inputs.as_slice()) {
+            ("+" | "-", [a]) => *a,
+            ("+" | "-", [(p, s), (q, t)]) => {
+                let scale = (*s).max(*t);
+                ((p - s).max(q - t) + scale + 1, scale)
+            }
+            ("*", [(p, s), (q, t)]) => (p + q, s + t),
+            _ => return None,
+        };
+        (result.0 <= MAX_PRECISION).then_some(result)
+    }
+
+    pub fn needs_int_bounds(&self) -> bool {
+        self.tag == "Int"
+            && (self.is_arithmetic()
+                || matches!(self.operator.as_str(), "abs" | "negate" | "positive"))
+    }
+
+    fn is_arithmetic(&self) -> bool {
+        matches!(self.operator.as_str(), "+" | "-" | "*" | "//" | "%")
+    }
+
+    /// SQL punctuation belongs to the renderer. A plan name never becomes SQL.
+    pub fn scalar_form(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        let result = self.tag.as_str();
+        if !self.decimal_inputs.is_empty() || lookup(CASTS, result).is_none() {
+            return None;
+        }
+        Some(
+            match (self.operator.as_str(), self.operands.len(), result) {
+                ("year", 1, "Int") => ("year(", "", ")"),
+                ("month", 1, "Int") => ("month(", "", ")"),
+                ("day", 1, "Int") => ("day(", "", ")"),
+                ("hour", 1, "Int") => ("hour(", "", ")"),
+                ("minute", 1, "Int") => ("minute(", "", ")"),
+                ("date_of", 1, "Date") => ("CAST(", "", " AS DATE)"),
+                ("date_trunc", 2, "Date") => ("CAST(date_trunc(", ", ", ") AS DATE)"),
+                ("date_trunc", 2, "Timestamp") => ("date_trunc(", ", ", ")"),
+                ("len", 1, "Int") => ("length(", "", ")"),
+                ("lower", 1, "Text") => ("lower(", "", ")"),
+                ("upper", 1, "Text") => ("upper(", "", ")"),
+                ("trim", 1, "Text") => ("trim(", "", ", ' ')"),
+                ("substr", 3, "Text") => ("substr(", ", ", ")"),
+                ("lpad", 3, "Text") if matches!(self.operands[0], Term::DuckDBRead(_)) => {
+                    ("lpad(", ", ", ")")
+                }
+                ("replace", 3, "Text") => ("replace(", ", ", ")"),
+                ("concat", 2.., "Text") => ("(", " || ", ")"),
+                ("contains", 2, "Bool") => ("contains(", ", ", ")"),
+                ("matches", 2, "Bool") => ("regexp_matches(", ", ", ")"),
+                ("starts_with", 2, "Bool") => ("starts_with(", ", ", ")"),
+                ("ends_with", 2, "Bool") => ("ends_with(", ", ", ")"),
+                ("==", 2, "Bool") => ("(", " = ", ")"),
+                ("!=", 2, "Bool") => ("(", " <> ", ")"),
+                ("<", 2, "Bool") => ("(", " < ", ")"),
+                ("<=", 2, "Bool") => ("(", " <= ", ")"),
+                (">", 2, "Bool") => ("(", " > ", ")"),
+                (">=", 2, "Bool") => ("(", " >= ", ")"),
+                ("same_value", 2, "Bool") => ("(", " IS NOT DISTINCT FROM ", ")"),
+                ("is_null", 1, "Bool") => ("(", "", " IS NULL)"),
+                ("is_not_null", 1, "Bool") => ("(", "", " IS NOT NULL)"),
+                ("coalesce", 2.., _) => ("coalesce(", ", ", ")"),
+                ("nullif", 2, _) => ("nullif(", ", ", ")"),
+                ("if", 3, _) => ("CASE WHEN ", " THEN ", " END"),
+                ("cast", 1, "Float") => ("CAST(", "", " AS DOUBLE)"),
+                ("cast", 1, "Text") => ("CAST(", "", " AS VARCHAR)"),
+                ("negate", 1, "Int") => ("-(", "", ")"),
+                ("positive", 1, "Int") => ("(", "", ")"),
+                ("abs", 1, "Int" | "Float" | "Decimal") => ("abs(", "", ")"),
+                ("sign", 1, "Int") => ("CAST(sign(", "", ") AS BIGINT)"),
+                _ => return None,
+            },
+        )
+    }
 }
 
 /// py: `_project/project_duckdb_sql.py:124`
@@ -169,9 +283,24 @@ pub struct DuckDBLogic {
     pub operands: Vec<crate::_project::project_duckdb_sql::Predicate>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Test {
+    Boolean,
+    Between,
+    In,
+    NotIn,
+}
+
 /// py: `_project/project_duckdb_sql.py:149`
 #[derive(Debug, Clone)]
 pub enum Predicate {
+    Scalar(Arc<DuckDBComputed>),
+    FieldTest {
+        test: Test,
+        read: Arc<DuckDBRead>,
+        // A missing operand is an authored NULL in a bound or list.
+        options: Vec<Option<Term>>,
+    },
     DuckDBComparison(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBComparison>),
     DuckDBNullTest(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBNullTest>),
     DuckDBLogic(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBLogic>),
@@ -182,6 +311,7 @@ pub enum Predicate {
 pub struct DuckDBOrderKey {
     pub field: Option<i64>,
     pub function: Option<String>,
+    pub extra_fields: Vec<i64>,
     pub descending: bool,
 }
 
@@ -191,15 +321,39 @@ pub struct DuckDBJoin {
     pub kind: String,
     pub start: i64,
     pub on: Vec<(i64, i64)>,
+    /// The final authored test is the backward time comparison.
+    pub asof: bool,
+}
+
+impl DuckDBJoin {
+    /// Comparisons generated by the project's latest-row test. Keep the
+    /// equality keys in source order, with each earlier field first.
+    pub(super) fn later(&self) -> Vec<(i64, &'static str, i64)> {
+        let Some((&time, keys)) = self.on.split_last() else {
+            return Vec::new();
+        };
+        let normalized = |(a, b)| if a < self.start { (a, b) } else { (b, a) };
+        let mut tests = Vec::with_capacity(self.on.len() + 1);
+        for &pair in keys {
+            let (l, r) = normalized(pair);
+            tests.push((l, "==", r));
+        }
+        let (earlier, joined) = normalized(time);
+        tests.push((earlier, ">=", joined));
+        tests.push((joined, ">", joined));
+        tests
+    }
 }
 
 /// py: `_project/project_duckdb_sql.py:174`
 #[derive(Debug, Clone)]
 pub struct DuckDBSelect {
+    pub distinct: bool,
     pub relation: String,
     pub columns: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBColumn>>,
     /// Source ordinal to scale for native Decimal sums, including order-key restatements.
     pub decimal_sums: std::collections::BTreeMap<i64, i64>,
+    pub float_aggregates: std::collections::BTreeSet<(i64, String)>,
     pub r#where: Option<crate::_project::project_duckdb_sql::Predicate>,
     pub group_by: Vec<i64>,
     pub having: Option<crate::_project::project_duckdb_sql::Predicate>,
@@ -214,26 +368,42 @@ impl DuckDBSelect {
             .columns
             .iter()
             .filter(|c| c.function.is_some() && c.field.is_some())
-            .count()
+            .map(|c| 1 + c.extra_fields.len())
+            .sum::<usize>()
             + self
                 .columns
                 .iter()
                 .filter_map(|c| c.value.as_ref())
                 .map(|v| v.operands.len())
                 .sum::<usize>();
-        node_count(
-            self.columns.len() as i64,
-            arguments as i64,
-            self.group_by.len() as i64,
-            [&self.r#where, &self.having]
-                .into_iter()
-                .flatten()
-                .map(_size)
-                .sum(),
-            self.order_by.len() as i64,
-            i64::from(self.limit.is_some()),
-            self.joins.iter().map(|j| 1 + 4 * j.on.len() as i64).sum(),
-        )
+        i64::from(self.distinct)
+            + node_count(
+                self.columns.len() as i64,
+                arguments as i64,
+                self.group_by.len() as i64,
+                [&self.r#where, &self.having]
+                    .into_iter()
+                    .flatten()
+                    .map(_size)
+                    .sum(),
+                self.order_by.len() as i64,
+                i64::from(self.limit.is_some()),
+                self.joins
+                    .iter()
+                    .map(|j| {
+                        let n = j.on.len() as i64;
+                        if j.kind == "CROSS" && j.on.is_empty() {
+                            2
+                        } else if j.asof {
+                            // The authored predicates with AND NOT ANY, then
+                            // one more comparison in the nested predicate.
+                            7 + 8 * n
+                        } else {
+                            1 + 4 * n
+                        }
+                    })
+                    .sum(),
+            )
     }
 }
 
@@ -241,8 +411,16 @@ impl DuckDBSelect {
 pub fn _size(node: &crate::_project::project_duckdb_sql::Predicate) -> i64 {
     match node {
         Predicate::DuckDBLogic(logic) => 1 + logic.operands.iter().map(_size).sum::<i64>(),
+        Predicate::Scalar(node) => 1 + node.operands.len() as i64,
         Predicate::DuckDBNullTest(_) => 2,
         Predicate::DuckDBComparison(_) => 3,
+        Predicate::FieldTest { test, options, .. } => {
+            if *test == Test::Boolean {
+                1
+            } else {
+                2 + options.len() as i64
+            }
+        }
     }
 }
 
@@ -313,6 +491,54 @@ impl Renderer<'_> {
         }));
     }
 
+    /// Project ASOF preserves all same-time matches if a declared unique
+    /// key is not checked. A native ASOF JOIN would select just one of them.
+    fn latest(&mut self, join: &DuckDBJoin, position: i64, source: &str) {
+        let any = [N("latest"), I(position)];
+        self.emit(
+            " AND NOT EXISTS (SELECT 1 FROM temp.main.",
+            "syntax",
+            "logical_operator",
+            &any,
+        );
+        self.emit(
+            source,
+            "identifier",
+            "relation",
+            &[N("join_source"), I(position)],
+        );
+        self.emit(" AS \"later\" WHERE ", "syntax", "where", &any);
+        for (index, (left, op, right)) in join.later().into_iter().enumerate() {
+            if index != 0 {
+                self.emit(" AND ", "syntax", "logical_operator", &any);
+            }
+            let comparison = [N("later_on"), I(position), I(index as i64)];
+            for (side, field) in [left, right].into_iter().enumerate() {
+                if side == 1 {
+                    let text = match op {
+                        "==" => " = ",
+                        ">=" => " >= ",
+                        _ => " > ",
+                    };
+                    self.emit(text, "syntax", "operator", &comparison);
+                }
+                let subject = with(&comparison, I(side as i64));
+                let later_side = if op == ">" { 0 } else { 1 };
+                if side == later_side {
+                    self.emit(
+                        &format!("\"later\".\"c{field}\""),
+                        "identifier",
+                        "column",
+                        &subject,
+                    );
+                } else {
+                    self.value(Some(field), None, &[], true, &[], &subject);
+                }
+            }
+        }
+        self.emit(")", "syntax", "predicate_close", &any);
+    }
+
     fn qualifier(&self, field: i64) -> String {
         let position = self.ast.joins.iter().filter(|j| j.start <= field).count();
         _quoted(&relation(position as i64)) + "."
@@ -322,6 +548,7 @@ impl Renderer<'_> {
         &mut self,
         field: Option<i64>,
         function: Option<&str>,
+        extra: &[i64],
         qualified: bool,
         outer: &[SubjectPart],
         inner: &[SubjectPart],
@@ -338,6 +565,63 @@ impl Renderer<'_> {
         let column = prefix + &_quoted(&format!("c{field}"));
         match function {
             None => self.emit(&column, "identifier", "column", inner),
+            Some("count_distinct") if !extra.is_empty() => {
+                // A DuckDB row with a NULL component is itself non-null.
+                self.emit("count(DISTINCT row(", "syntax", "aggregate_open", outer);
+                for pass in 0..2 {
+                    for (i, f) in std::iter::once(field)
+                        .chain(extra.iter().copied())
+                        .enumerate()
+                    {
+                        if i > 0 {
+                            self.emit(
+                                if pass == 0 { ", " } else { " AND " },
+                                "syntax",
+                                "separator",
+                                outer,
+                            );
+                        }
+                        let path = if matches!(inner.first(), Some(N("argument"))) {
+                            with(inner, I(i as i64))
+                        } else {
+                            inner.to_vec()
+                        };
+                        self.value(Some(f), None, &[], qualified, outer, &path);
+                        if pass == 1 {
+                            self.emit(" IS NOT NULL", "syntax", "null_test", &path);
+                        }
+                    }
+                    if pass == 0 {
+                        self.emit(")) FILTER (WHERE ", "syntax", "aggregate_filter", outer);
+                    }
+                }
+                self.emit(")", "syntax", "aggregate_close", outer);
+            }
+            Some(function)
+                if self
+                    .ast
+                    .float_aggregates
+                    .contains(&(field, function.to_owned())) =>
+            {
+                let texts = lookup(FLOAT_AGGREGATES, function).expect("verified Float aggregate");
+                // DuckDB may yield either infinity or NaN for finite inputs.
+                // An empty group stays NULL through both isfinite and CASE.
+                self.emit("CASE WHEN NOT isfinite(", "syntax", "guard", outer);
+                for occurrence in 0..2 {
+                    if occurrence == 1 {
+                        self.emit(
+                            &format!(") THEN error({}) ELSE ", _text(FLOAT_OVERFLOW)),
+                            "syntax",
+                            "guard",
+                            outer,
+                        );
+                    }
+                    self.emit(texts[0], "syntax", "aggregate_open", outer);
+                    self.emit(&column, "identifier", "column", inner);
+                    self.emit(texts[1], "syntax", "aggregate_close", outer);
+                }
+                self.emit(" END", "syntax", "guard", outer);
+            }
             Some(function) => {
                 let texts: &[&str] =
                     if function == "sum" && self.ast.decimal_sums.contains_key(&field) {
@@ -357,6 +641,7 @@ impl Renderer<'_> {
             Term::DuckDBRead(read) => self.value(
                 read.field,
                 read.function.as_deref(),
+                &read.extra_fields,
                 qualified,
                 subject,
                 subject,
@@ -384,7 +669,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn operation(&mut self, node: &DuckDBArithmetic, subject: &[SubjectPart]) {
+    fn operation(&mut self, node: &DuckDBComputed, subject: &[SubjectPart]) {
         if node.operands.len() == 1 {
             if node.operator == "-" {
                 self.emit("-", "syntax", "operator", subject);
@@ -402,7 +687,71 @@ impl Renderer<'_> {
         self.term(&node.operands[1], false, &with(subject, I(1)));
     }
 
-    fn arithmetic(&mut self, node: &DuckDBArithmetic, subject: &[SubjectPart]) {
+    fn computed(&mut self, node: &DuckDBComputed, subject: &[SubjectPart]) {
+        if let Some(result) = node.decimal_shape() {
+            if node.operands.len() == 1 {
+                self.operation(node, subject);
+            } else {
+                // In DuckDB two DECIMAL(12,2) factors otherwise multiply in
+                // DECIMAL(18,4), even when the result needs all 24 digits.
+                self.emit("CAST(", "syntax", "anchor_open", subject);
+                for (i, (operand, (_, scale))) in
+                    node.operands.iter().zip(&node.decimal_inputs).enumerate()
+                {
+                    if i > 0 {
+                        self.emit(
+                            &format!(" {} ", node.operator),
+                            "syntax",
+                            "operator",
+                            subject,
+                        );
+                    }
+                    let key = with(subject, I(i as i64));
+                    self.emit("CAST(", "syntax", "anchor_open", &key);
+                    self.term(operand, false, &key);
+                    self.emit(
+                        &format!(" AS DECIMAL(38,{scale}))"),
+                        "syntax",
+                        "anchor_close",
+                        &key,
+                    );
+                }
+                self.emit(
+                    &format!(" AS DECIMAL{})", _pair(&result)),
+                    "syntax",
+                    "anchor_close",
+                    subject,
+                );
+            }
+            return;
+        }
+        if let Some((open, separator, close)) = node.scalar_form() {
+            self.emit(open, "syntax", "scalar_open", subject);
+            for (position, term) in node.operands.iter().enumerate() {
+                let key = with(subject, I(position as i64));
+                if position > 0 {
+                    let sep = match (node.operator.as_str(), position) {
+                        ("if", 2) => " ELSE ",
+                        _ => separator,
+                    };
+                    self.emit(sep, "syntax", "separator", subject);
+                }
+                if node.operator == "lpad" && position == 1 {
+                    // SQL lpad shortens a longer value. Repeat only a direct read.
+                    self.emit("CAST(greatest(length(", "syntax", "guard", subject);
+                    self.term(&node.operands[0], false, &with(subject, I(0)));
+                    self.emit("), ", "syntax", "separator", subject);
+                    self.term(term, false, &key);
+                    self.emit(") AS INTEGER)", "syntax", "guard", subject);
+                } else if null(term) {
+                    self.emit("NULL", "literal", "literal", &key);
+                } else {
+                    self.term(term, false, &key);
+                }
+            }
+            self.emit(close, "syntax", "scalar_close", subject);
+            return;
+        }
         if node.tag != "Float" || node.operands.len() == 1 {
             self.operation(node, subject);
             return;
@@ -447,6 +796,61 @@ impl Renderer<'_> {
                     }
                 }
             }
+            Predicate::Scalar(c) => self.computed(c, subject),
+            Predicate::FieldTest {
+                test,
+                read,
+                options,
+            } => {
+                if *test == Test::Boolean {
+                    self.term(&Term::DuckDBRead(read.clone()), qualified, subject);
+                    return;
+                }
+                if options.is_empty() {
+                    let truth = if *test == Test::NotIn {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    };
+                    self.emit(truth, "literal", "literal", subject);
+                    return;
+                }
+                self.term(
+                    &Term::DuckDBRead(read.clone()),
+                    qualified,
+                    &with(subject, I(0)),
+                );
+                let operator = match test {
+                    Test::Between => " BETWEEN ",
+                    Test::In => " IN (",
+                    Test::NotIn => " NOT IN (",
+                    Test::Boolean => unreachable!(),
+                };
+                self.emit(operator, "syntax", "operator", subject);
+                for (i, option) in options.iter().enumerate() {
+                    if i > 0 {
+                        self.emit(
+                            if *test == Test::Between {
+                                " AND "
+                            } else {
+                                ", "
+                            },
+                            "syntax",
+                            "separator",
+                            subject,
+                        );
+                    }
+                    let item = with(subject, I(i as i64 + 1));
+                    if let Some(term) = option {
+                        self.term(term, qualified, &item);
+                    } else {
+                        self.emit("NULL", "literal", "literal", &item);
+                    }
+                }
+                if *test != Test::Between {
+                    self.emit(")", "syntax", "group_close", subject);
+                }
+            }
             Predicate::DuckDBNullTest(test) => {
                 let read = Term::DuckDBRead(test.read.clone());
                 self.term(&read, qualified, &with(subject, I(0)));
@@ -480,13 +884,16 @@ pub fn render(
         tokens: Vec::new(),
     };
     r.emit("SELECT ", "syntax", "select", &[N("statement")]);
+    if ast.distinct {
+        r.emit("DISTINCT ", "syntax", "distinct", &[N("distinct")]);
+    }
     for (position, column) in ast.columns.iter().enumerate() {
         let position = position as i64;
         if position > 0 {
             r.emit(", ", "syntax", "separator", &[N("statement")]);
         }
         if let Some(value) = &column.value {
-            r.arithmetic(value, &[N("computed"), I(position)]);
+            r.computed(value, &[N("computed"), I(position)]);
         } else {
             let read = if column.function.is_none() {
                 "projection"
@@ -496,6 +903,7 @@ pub fn render(
             r.value(
                 column.field,
                 column.function.as_deref(),
+                &column.extra_fields,
                 false,
                 &[N("aggregate"), I(position)],
                 &[N(read), I(position)],
@@ -523,6 +931,9 @@ pub fn render(
             "relation",
             &[N("join_source"), I(position)],
         );
+        if join.kind == "CROSS" && join.on.is_empty() {
+            continue;
+        }
         r.emit(" ON ", "syntax", "on", &[N("join"), I(position)]);
         for (pair, sides) in join.on.iter().enumerate() {
             let equality = [N("join_on"), I(position), I(pair as i64)];
@@ -536,16 +947,25 @@ pub fn render(
             }
             for (side, field) in [sides.0, sides.1].into_iter().enumerate() {
                 if side > 0 {
-                    r.emit(" = ", "syntax", "operator", &equality);
+                    let operator = if join.asof && pair + 1 == join.on.len() {
+                        if sides.0 < join.start { " >= " } else { " <= " }
+                    } else {
+                        " = "
+                    };
+                    r.emit(operator, "syntax", "operator", &equality);
                 }
                 r.value(
                     Some(field),
                     None,
+                    &[],
                     false,
                     &[],
                     &with(&equality, I(side as i64)),
                 );
             }
+        }
+        if join.asof {
+            r.latest(join, position, &name);
         }
     }
     if let Some(predicate) = &ast.r#where {
@@ -561,6 +981,7 @@ pub fn render(
             r.value(
                 Some(*field),
                 None,
+                &[],
                 true,
                 &[],
                 &[N("group_key"), I(position as i64)],
@@ -578,7 +999,14 @@ pub fn render(
             if position > 0 {
                 r.emit(", ", "syntax", "order_separator", &item);
             }
-            r.value(key.field, key.function.as_deref(), true, &item, &item);
+            r.value(
+                key.field,
+                key.function.as_deref(),
+                &key.extra_fields,
+                true,
+                &item,
+                &item,
+            );
             let direction = DIRECTIONS[usize::from(key.descending)].1;
             r.emit(direction, "syntax", "order_direction", &item);
         }
@@ -675,7 +1103,7 @@ pub fn _text(value: &str) -> String {
 }
 
 /// py: `_project/project_duckdb_sql.py:459`
-pub fn arithmetic_holds(node: &DuckDBArithmetic) -> bool {
+pub fn arithmetic_holds(node: &DuckDBComputed) -> bool {
     if !node
         .operands
         .iter()
@@ -683,9 +1111,13 @@ pub fn arithmetic_holds(node: &DuckDBArithmetic) -> bool {
     {
         return false;
     }
+    if !node.decimal_inputs.is_empty() {
+        return node.decimal_shape().is_some();
+    }
     if node.operands.len() == 2 {
         return ["+", "-", "*"].contains(&node.operator.as_str())
-            && ["Int", "Float"].contains(&node.tag.as_str());
+            && ["Int", "Float"].contains(&node.tag.as_str())
+            || matches!(node.operator.as_str(), "//" | "%") && node.tag == "Int";
     }
     let unary = node.operands.len() == 1 && ["-", "+"].contains(&node.operator.as_str());
     unary && node.tag == "Float"
@@ -693,7 +1125,7 @@ pub fn arithmetic_holds(node: &DuckDBArithmetic) -> bool {
 
 /// py: `_project/project_duckdb_sql.py:473`
 pub fn int_bounds(
-    node: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBArithmetic>,
+    node: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBComputed>,
     bounds: &indexmap::IndexMap<i64, (i64, i64)>,
 ) -> Option<(i64, i64)> {
     // shortcut: an Int literal beyond i128 counts as out of range; ast_rules_hold admits only
@@ -717,12 +1149,42 @@ pub fn int_bounds(
         };
         ranges.push(range);
     }
+    if let [(low, high)] = ranges[..] {
+        if node.operator == "positive" {
+            return Some((low as i64, high as i64));
+        }
+        if node.operator == "negate" {
+            return (-low <= full.1).then_some((-high as i64, -low as i64));
+        }
+    }
+    if let [(low, high)] = ranges[..]
+        && node.operator == "abs"
+    {
+        let lower = if low <= 0 && high >= 0 {
+            0
+        } else {
+            low.abs().min(high.abs())
+        };
+        let upper = low.abs().max(high.abs());
+        return (upper <= full.1).then_some((lower as i64, upper as i64));
+    }
     let [(a, b), (c, d)] = ranges[..] else {
         panic!("ValueError: too many or not enough values to unpack")
     };
     let (low, high) = match node.operator.as_str() {
         "+" => (a.checked_add(c)?, b.checked_add(d)?),
         "-" => (a.checked_sub(d)?, b.checked_sub(c)?),
+        "//" | "%" if c <= 0 && 0 <= d => return None,
+        "//" => {
+            // With zero excluded the divisor has a fixed sign. Truncation is monotone,
+            // so the extrema are at the corners, including i64::MIN / -1 in i128.
+            let values = [a / c, a / d, b / c, b / d];
+            (*values.iter().min()?, *values.iter().max()?)
+        }
+        "%" => {
+            let bound = c.abs().max(d.abs()) - 1;
+            (a.min(0).max(-bound), b.max(0).min(bound))
+        }
         _ => {
             let products = [
                 a.checked_mul(c)?,
@@ -737,10 +1199,8 @@ pub fn int_bounds(
 }
 
 /// py: `_project/project_duckdb_sql.py:500`
-pub fn written(
-    node: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBArithmetic>,
-) -> i64 {
-    if node.tag != "Float" || node.operands.len() == 1 {
+pub fn written(node: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBComputed>) -> i64 {
+    if node.scalar_form().is_some() || node.tag != "Float" || node.operands.len() == 1 {
         return 1;
     }
     if node.operator == "*" { 4 } else { 2 }
@@ -773,11 +1233,18 @@ pub fn _joins_hold(joins: &[Arc<DuckDBJoin>], fields: i64) -> bool {
         return true;
     }
     let mut starts = vec![0];
+    let mut asof = false;
     for join in joins {
+        if join.asof {
+            if asof || !matches!(join.kind.as_str(), "INNER" | "LEFT") {
+                return false;
+            }
+            asof = true;
+        }
         let previous = *starts.last().expect("non-empty");
         if !JOINS.contains(&join.kind.as_str())
             || !(previous < join.start && join.start < fields)
-            || join.on.is_empty()
+            || (join.kind == "CROSS") != join.on.is_empty()
         {
             return false;
         }
@@ -807,6 +1274,20 @@ pub fn ast_rules_hold(
     if !ast.columns.iter().map(|c| &c.label).eq(labels.iter()) {
         return false;
     }
+    if !ast.float_aggregates.is_empty() {
+        let selected: std::collections::BTreeSet<_> = ast
+            .columns
+            .iter()
+            .filter_map(|c| Some((c.field?, c.function.as_deref()?)))
+            .collect();
+        if ast.float_aggregates.iter().any(|(k, f)| {
+            lookup(FLOAT_AGGREGATES, f.as_str()).is_none()
+                || !selected.contains(&(*k, f.as_str()))
+                || ast.decimal_sums.contains_key(k)
+        }) {
+            return false;
+        }
+    }
     if !ast.decimal_sums.is_empty() {
         let sums: std::collections::BTreeSet<_> = ast
             .columns
@@ -824,16 +1305,39 @@ pub fn ast_rules_hold(
         }
     }
     if ast.columns.iter().any(|c| {
-        c.value
-            .as_ref()
-            .is_some_and(|v| !arithmetic_holds(v) || c.field.is_some() || c.function.is_some())
+        c.value.as_ref().is_some_and(|v| {
+            !(arithmetic_holds(v) || (v.has_read() && v.scalar_form().is_some()))
+                || c.field.is_some()
+                || c.function.is_some()
+        })
     }) {
         return false;
     }
     if ast.limit.is_some_and(|limit| limit < 0) {
         return false;
     }
+    if ast
+        .columns
+        .iter()
+        .any(|c| !valid_args(c.field, c.function.as_deref(), &c.extra_fields, fields))
+        || ast.order_by.iter().any(|key| {
+            !valid_args(
+                key.field,
+                key.function.as_deref(),
+                &key.extra_fields,
+                fields,
+            ) || ast.distinct
+                && !ast.columns.iter().any(|c| {
+                    c.value.is_none()
+                        && (c.field, &c.function, &c.extra_fields)
+                            == (key.field, &key.function, &key.extra_fields)
+                })
+        })
+    {
+        return false;
+    }
     let mut rules = Rules {
+        fields,
         reads: ast.group_by.iter().map(|&k| Some(k)).collect(),
         values: ast
             .columns
@@ -848,22 +1352,35 @@ pub fn ast_rules_hold(
         for operand in &node.operands {
             match operand {
                 Term::DuckDBRead(read) => {
-                    if read.function.is_some() {
+                    if read.function.is_some() || !read.extra_fields.is_empty() {
                         return false;
                     }
                     rules.values.push((read.field, None));
                 }
                 Term::DuckDBLiteral(literal) => {
-                    if !_value(&node.tag, &literal.value) || !literal_holds(&literal.value) {
+                    if node.is_arithmetic()
+                        && !_value(
+                            if node.tag == "Decimal" {
+                                "Int"
+                            } else {
+                                &node.tag
+                            },
+                            &literal.value,
+                        )
+                        || !literal_holds(&literal.value)
+                            && (node.is_arithmetic() || !null(operand))
+                    {
                         return false;
                     }
                 }
                 Term::DuckDBParameter(parameter) => {
-                    if parameter.tag != node.tag {
+                    if node.is_arithmetic()
+                        && parameter.tag != node.tag
+                        && !(node.tag == "Decimal" && parameter.tag == "Int")
+                        || rules.term(operand, false).is_none()
+                    {
                         return false;
                     }
-                    let tag = (parameter.tag.clone(), parameter.decimal);
-                    rules.placeholders.push((parameter.placeholder, tag));
                 }
             }
         }
@@ -901,7 +1418,11 @@ pub fn ast_rules_hold(
                 reads.push(field);
             }
             Some(function) => {
-                if aggregate(&function).is_none() || !grouped {
+                if !grouped
+                    || aggregate(&function).is_none()
+                        && !field
+                            .is_some_and(|k| ast.float_aggregates.contains(&(k, function.clone())))
+                {
                     return false;
                 }
                 if field.is_some() || function != "count" {
@@ -919,8 +1440,20 @@ pub fn ast_rules_hold(
 type PlaceholderType = (String, Option<(i64, i64)>);
 type Placeholder = (i64, PlaceholderType);
 
-/// The lists `ast_rules_hold`'s nested `term` and `holds` append to.
+fn valid_args(field: Option<i64>, function: Option<&str>, extra: &[i64], fields: i64) -> bool {
+    if extra.is_empty() {
+        return true;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    function == Some("count_distinct")
+        && field.is_some_and(|f| seen.insert(f))
+        && extra
+            .iter()
+            .all(|&f| (0..fields).contains(&f) && seen.insert(f))
+}
+
 struct Rules {
+    fields: i64,
     reads: Vec<Option<i64>>,
     values: Vec<(Option<i64>, Option<String>)>,
     placeholders: Vec<Placeholder>,
@@ -931,6 +1464,14 @@ impl Rules {
     fn term(&mut self, node: &Term, having: bool) -> Option<&'static str> {
         match node {
             Term::DuckDBRead(read) => {
+                if !valid_args(
+                    read.field,
+                    read.function.as_deref(),
+                    &read.extra_fields,
+                    self.fields,
+                ) {
+                    return None;
+                }
                 if having {
                     self.values.push((read.field, read.function.clone()));
                 } else if read.function.is_some() {
@@ -968,6 +1509,33 @@ impl Rules {
                     && logic.operands.len() == arity
                     && logic.operands.iter().all(|o| self.holds(o, having))
             }
+            Predicate::Scalar(c) => {
+                !having
+                    && c.tag == "Bool"
+                    && c.scalar_form().is_some()
+                    && c.has_read()
+                    && c.operands
+                        .iter()
+                        .all(|term| null(term) || self.term(term, false).is_some())
+            }
+            Predicate::FieldTest {
+                test,
+                read,
+                options,
+            } => {
+                let arity = match test {
+                    Test::Boolean => options.is_empty(),
+                    Test::Between => options.len() == 2,
+                    Test::In | Test::NotIn => true,
+                };
+                arity
+                    && (options.is_empty() || options.iter().any(Option::is_some))
+                    && self.term(&Term::DuckDBRead(read.clone()), having) == Some("read")
+                    && options
+                        .iter()
+                        .flatten()
+                        .all(|term| self.term(term, having).is_some())
+            }
             Predicate::DuckDBNullTest(test) => {
                 self.term(&Term::DuckDBRead(test.read.clone()), having) == Some("read")
             }
@@ -979,7 +1547,7 @@ impl Rules {
                 let right = self.term(&comparison.right, having);
                 matches!(
                     (left, right),
-                    (Some("constant"), Some("read")) | (Some("read"), Some("constant"))
+                    (Some("constant"), Some("read")) | (Some("read"), Some("constant" | "read"))
                 )
             }
         }

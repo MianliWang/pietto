@@ -132,32 +132,19 @@ fn test_incomplete_and_division_lookups_are_unknown_with_exact_reasons() {
         &["Decimal", "Decimal", "unknown"],
         "expression",
     );
-    let matches = _SCALAR_FUNCTION_FACTS
-        .iter()
-        .find(|fact| fact.key.operation.as_deref() == Some("matches"))
-        .unwrap();
-    let matches_mysql = set(&matches.key, |key| key.dialect = text("mysql"));
-    let date_trunc_mysql = mysql(
-        ScalarFunction,
-        "Text",
-        "date_trunc",
-        &["Date", "Date", "unknown"],
-    );
-    let concat_mysql = set(&date_trunc_mysql, |key| {
-        key.operation = text("concat");
-        key.operands = ["Text", "Text", "unknown"].map(str::to_owned).to_vec();
-    });
-    let gap = CapabilityReasonCode::DialectLoweringGap;
+    // Lowering evidence belongs to generic signatures. A separate dialect
+    // key alone neither proves a lowering gap nor licenses a particular row.
+    for fact in _SCALAR_FUNCTION_FACTS.iter() {
+        let key = set(&fact.key, |key| key.dialect = text("mysql"));
+        assert_eq!(tail(&key), (false, None), "{key:?}");
+        assert_eq!(lookup(&key), unknown(CapabilityReasonCode::NotEvidenced));
+    }
     let expected = [
         (division.clone(), CapabilityReasonCode::NoCurrentResultRule),
-        (matches_mysql.clone(), gap),
         (
-            mysql(ScalarFunction, "Float", "round", &["Float", "unknown"]),
-            gap,
+            mysql(Conversion, "Int", "cast", &["Text", "unknown"]),
+            CapabilityReasonCode::DialectLoweringGap,
         ),
-        (date_trunc_mysql, gap),
-        (mysql(Conversion, "Int", "cast", &["Text", "unknown"]), gap),
-        (concat_mysql, gap),
     ];
     for (key, reason) in &expected {
         assert_eq!(tail(key), (false, Some(*reason)), "{key:?}");
@@ -175,7 +162,9 @@ fn test_incomplete_and_division_lookups_are_unknown_with_exact_reasons() {
         set(&division, |key| {
             (key.dialect, key.extension) = (text("postgresql"), text("future"))
         }),
-        set(&matches_mysql, |key| key.extension = text("future")),
+        set(&_SCALAR_FUNCTION_FACTS[0].key, |key| {
+            (key.dialect, key.extension) = (text("mysql"), text("future"))
+        }),
     ];
     for key in &malformed {
         assert_eq!(tail(key), (false, None), "{key:?}");

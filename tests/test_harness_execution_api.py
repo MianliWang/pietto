@@ -91,7 +91,7 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     run = tmp_path / "run"
     run.mkdir()
     expected = json.loads(duckdb_expected)
-    duckdb_public.decimal_cases(expected)
+    duckdb_public.current_cases(expected)
     (run / "expected.json").write_text(json.dumps(expected), encoding="utf-8")
     for cell, *sub in duckdb_public.PYTHON_ONLY_SUBS:
         assert all(name in expected["cells"][cell] for name in sub), (cell, sub)
@@ -110,6 +110,17 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     assert unit["counts"]["PASS"] + unit["counts"]["PYTHON_ONLY"] == unit["declared"]
     first = next(r for r in report["records"] if r["cell"] == "C08")
     first["facts"]["O"][0] = "CANCELLED"
+    refused = next(
+        r for r in report["records"] if r["cell"] == "C22" and r["sub"] == "B1"
+    )
+    refused["facts"]["blockers"][0][-1] = "unrelated suggestion"
+    sign = next(r for r in report["records"] if r["sub"] == "int sign forward")
+    signed = next(value for key, value in sign["facts"]["rows"] if key == ["Int", "1"])
+    assert signed == ["Int", str(-(2**62))]
+    signed[1] = str(2**62)
+    right = next(r for r in report["records"] if r["sub"] == "right join forward")
+    assert [None, ["Text", "70"]] in right["facts"]["rows"]
+    right["facts"]["rows"].remove([None, ["Text", "70"]])
     joined = next(r for r in report["records"] if r["sub"] == "decimal key forward")
     assert joined["facts"]["rows"] == [[["Int", "1"]]]
     joined["facts"]["rows"] *= 2
@@ -121,8 +132,11 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
         1,
         {
             f"C08 {first['sub']}": ["FAIL", ["O"]],
+            "C22 B1": ["FAIL", ["blockers"]],
             "C23 sum decimal forward": ["FAIL", ["schema"]],
+            "C24 int sign forward": ["FAIL", ["rows"]],
             "C26 decimal key forward": ["FAIL", ["rows"]],
+            "C26 right join forward": ["FAIL", ["O", "rows"]],
         },
     )
 

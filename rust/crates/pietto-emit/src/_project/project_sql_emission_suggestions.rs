@@ -529,7 +529,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "conditional_count_not_admitted_on_target",
-        "MySQL has no conditional count yet; emit with --dialect postgres.",
+        "Check the predicate and operands of this conditional count on MySQL, or try PostgreSQL.",
     ),
     (
         "conditional_test_reads_no_field",
@@ -537,7 +537,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "group_test_not_admitted_on_target",
-        "MySQL has no group any or all yet; emit with --dialect postgres.",
+        "Check the member predicate of this group test on MySQL, or try PostgreSQL.",
     ),
     (
         "group_test_reads_no_field",
@@ -565,7 +565,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "count_distinct_tuple_not_admitted_on_target",
-        "Emit this count_distinct of several columns for PostgreSQL, or keep it in check/plan: a project's MySQL emission has no COUNT(DISTINCT a, b) yet (a single file emits it).",
+        "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL.",
     ),
     (
         "first_last_not_admitted_on_target",
@@ -597,7 +597,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "window_aggregate_approved_non_support_on_mysql",
-        "Emit this aggregate window for PostgreSQL, or keep it in check/plan: a project's MySQL aggregate window awaits its real-database differential.",
+        "Use a supported count, min or max window on MySQL. Check this aggregate window for PostgreSQL.",
     ),
     (
         "zero_column_stage_not_admitted_on_target",

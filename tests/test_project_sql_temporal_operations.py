@@ -237,3 +237,32 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
         )
         assert public["status"] == "BLOCKED", name
         assert _blockers(public) == refused, name
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_explicit_microseconds_keep_the_timestamp_source_law(tmp_path, target):
+    """Only the precision that matches the physical timestamp is unambiguous."""
+    body = "    from rows\n    select ts\n"
+    files, contract = probe.temporal_project(
+        tmp_path, target, body, fields=(("ts", "Timestamp", True),)
+    )
+    source = files["main.pietto"]
+
+    def document(declaration):
+        _, data = probe.compile_case(
+            tmp_path, source.replace("ts: Timestamp", f"ts: {declaration}"), contract
+        )
+        return json.loads(data)
+
+    default = document("Timestamp")
+    assert default["status"] == "VERIFIED"
+    for precision in ("Timestamp(3)", "Timestamp(7)"):
+        blocked = document(precision)
+        assert blocked["status"] == "BLOCKED"
+        assert _blockers(blocked) == [
+            ("PIE-B1004", "logical_temporal_or_uuid_meaning_missing")
+        ]
+    explicit = document("Timestamp(6)")
+    assert explicit["status"] == "VERIFIED"
+    assert explicit["sql"] == default["sql"]
+    assert explicit["columns"] == default["columns"]

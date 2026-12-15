@@ -274,12 +274,7 @@ pub(crate) fn render_file_relation(
         })
         .collect::<SqlResultOf<Vec<_>>>()?
         .join(",\n");
-    let select = if relation.distinct.is_some() {
-        "SELECT DISTINCT"
-    } else {
-        "SELECT"
-    };
-    let mut lines = vec![select.to_owned(), projection_sql];
+    let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
             "FROM {}",
@@ -821,6 +816,14 @@ pub fn order_output_positions(relation: &RelationIR, mysql: bool) -> IndexMap<us
         }
     }
     positions
+}
+
+pub(crate) fn select_keyword(relation: &RelationIR) -> &'static str {
+    if relation.distinct.is_some() {
+        "SELECT DISTINCT"
+    } else {
+        "SELECT"
+    }
 }
 
 /// py: `sql/relations.py:588`: alias an input only when qualified field SQL needs its logical name.

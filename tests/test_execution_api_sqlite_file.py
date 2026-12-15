@@ -954,6 +954,209 @@ def test_a_sum_overflow_is_named_by_its_code_and_message(
 
 
 @NATIVE
+def test_distinct_and_lists_on_a_nocase_column(tmp_path: Path) -> None:
+    path = _database(
+        tmp_path / "labels.db",
+        ROWS + ((4, 7, "A", 1, 0.0), (5, 9, "a", 1, -0.0), (6, 6, None, 1, 1.0)),
+        SCHEMA.replace("note TEXT", "note TEXT COLLATE NOCASE"),
+    )
+    query = _compiled(
+        tmp_path / "distinct",
+        """query result(low: Int, high: Int):
+    from orders
+    where low <= amount <= high
+    select distinct note
+    order by note
+""",
+    )
+    _judged(
+        _handle(query, path, parameters={"low": 5, "high": 9}),
+        [("A",), ("a",), ("b",), (None,)],
+        (("note", "string", True),),
+    )
+    query = _compiled(
+        tmp_path / "options",
+        """query result(word: Text | None):
+    from orders
+    where id in (1, 2, 4)
+    select id, same = note in (word, None), different = note not in (word, "d")
+    order by id
+""",
+    )
+    _judged(
+        _handle(query, path, parameters={"word": "a"}),
+        [(1, True, False), (2, None, None), (4, None, True)],
+        (("id", "int64", False), ("same", "bool", True), ("different", "bool", True)),
+    )
+
+
+@NATIVE
+def test_nulls_and_text_calls_keep_their_storage_and_binary_collation(
+    tmp_path: Path,
+) -> None:
+    path = _database(
+        tmp_path / "words.db",
+        ROWS + ((4, 7, "A", 1, 0.0), (5, 9, " é😀 ", 1, 1.0)),
+        SCHEMA.replace("note TEXT", "note TEXT COLLATE NOCASE"),
+    )
+    query = _compiled(
+        tmp_path / "expressions",
+        """query result(word: Text):
+    from orders
+    select:
+        choice = coalesce(nullif(note, word), "?") if ok else None
+        display = concat("[", trim(note), "]")
+        equal = same_value(note, "a")
+        letters = len(note)
+        fragment = substr(note, 2, 1)
+        rewritten = replace(note, "a", "*")
+        found = contains(note, word)
+        prefix = starts_with(note, "a")
+    order by id
+""",
+    )
+    _judged(
+        _handle(query, path, parameters={"word": "a"}),
+        [
+            ("?", "[a]", True, 1, "", "*", True, True),
+            (None, None, False, None, None, None, None, None),
+            ("b", "[b]", False, 1, "", "b", False, False),
+            ("A", "[A]", False, 1, "", "A", False, False),
+            (" é😀 ", "[é😀]", False, 5, "e", " é😀 ", False, False),
+        ],
+        (
+            ("choice", "string", True),
+            ("display", "string", True),
+            ("equal", "bool", False),
+            ("letters", "int64", True),
+            ("fragment", "string", True),
+            ("rewritten", "string", True),
+            ("found", "bool", True),
+            ("prefix", "bool", True),
+        ),
+    )
+
+
+@NATIVE
+def test_blob_values_reach_arrow_as_binary(tmp_path: Path) -> None:
+    document = files.contract(files.source_entry("orders", files.BLOB_FIELDS))
+    root = files.write(
+        tmp_path / "blobs", files.BLOB_QUERY, document, files.BLOB_HEADER
+    )
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="q",
+        dialect="sqlite",
+        emission_contract="contract.json",
+    )
+    path = _database(tmp_path / "blobs.db", files.BLOB_ROWS, files.BLOB_SCHEMA)
+    _judged(
+        _handle(query, path, parameters={}),
+        files.BLOB_EXPECTED,
+        (
+            ("x", "binary", True),
+            ("equal", "bool", True),
+            ("different", "bool", True),
+            ("missing", "bool", False),
+            ("present", "bool", False),
+        ),
+    )
+
+
+@NATIVE
+def test_outer_rows_and_window_values_reach_the_reader(tmp_path: Path) -> None:
+    path = _database(tmp_path / "joined.db", ROWS)
+    joined = _compiled(
+        tmp_path / "full",
+        """query result:
+    from orders
+    let other = orders
+    full join other on orders.note == other.note
+    select a = orders.id, b = other.id
+    order by orders.id, other.id
+""",
+    )
+    _judged(
+        _handle(joined, path, parameters={}),
+        [(1, 1), (2, None), (3, 3), (None, 2)],
+        (("a", "int64", True), ("b", "int64", True)),
+    )
+    window = _compiled(
+        tmp_path / "values",
+        """query result:
+    from orders
+    select:
+        previous = lag(note) window(order by id)
+        following = lead(price, 2) window(order by id)
+        initial = first_value(ok) window(order by id)
+        latest = last_value(note) window(order by id)
+        second = nth_value(id, 2) window(order by id)
+        bucket = ntile(2) window(order by id)
+        fraction = percent_rank() window(order by id)
+        distribution = cume_dist() window(order by id)
+    order by id
+""",
+    )
+    _judged(
+        _handle(window, path, parameters={}),
+        [
+            (None, -1.0, True, "a", None, 1, 0.0, 1 / 3),
+            ("a", None, True, None, 2, 1, 0.5, 2 / 3),
+            (None, None, True, "b", 2, 2, 1.0, 1.0),
+        ],
+        (
+            ("previous", "string", True),
+            ("following", "double", True),
+            ("initial", "bool", True),
+            ("latest", "string", True),
+            ("second", "int64", True),
+            ("bucket", "int64", False),
+            ("fraction", "double", False),
+            ("distribution", "double", False),
+        ),
+    )
+
+
+@NATIVE
+def test_conversions_and_cumulative_average_reach_the_reader(tmp_path: Path) -> None:
+    path = _database(tmp_path / "numeric.db", ROWS)
+    query = _compiled(
+        tmp_path / "numeric",
+        """query result(nought: Float):
+    from orders
+    select:
+        direction = sign(id)
+        label = Text(amount)
+        wide = Float(amount)
+        flipped = -nought
+        magnitude = abs(price)
+        running = avg(amount) window(order by id)
+        total = count(note) window()
+    order by id
+""",
+    )
+    _judged(
+        _handle(query, path, parameters={"nought": -0.0}),
+        [
+            (1, "5", 5.0, 0.0, 1.5, 5.0, 2),
+            (1, "7", 7.0, 0.0, 2.5, 6.0, 2),
+            (1, "9", 9.0, 0.0, 1.0, 7.0, 2),
+        ],
+        (
+            ("direction", "int64", False),
+            ("label", "string", False),
+            ("wide", "double", False),
+            ("flipped", "double", False),
+            ("magnitude", "double", False),
+            ("running", "double", True),
+            ("total", "int64", False),
+        ),
+    )
+
+
+@NATIVE
 def test_a_computed_column_that_check_leaves_unknown_delivers_its_null(
     tmp_path: Path,
 ) -> None:

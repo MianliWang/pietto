@@ -925,29 +925,35 @@ the new expectations and the current specification separately from the
 historical oracle's specification digest. Compare all other facts with
 the previous run, including the two recorded divergences.
 
+Preregistration v14 keeps all 633 public cases and the frozen matcher.
+The public producer builds on v11. C24 now expects the ten signed rows
+of `int sign forward`. C26 expects six rows for `right join forward`,
+including both unmatched customers. Fourteen other refusals in C22,
+C23, C24 and C26 keep their codes and locations with updated suggestions.
+Freeze these expectations before the run and keep both recorded divergences.
+Qualification requires the formal Gate 2 run on the candidate wheel and
+its accepted receipt. The focused Arrow tests cover the additional forms
+outside this matrix.
+
 On every runner, `tests/test_harness_execution_api.py` regenerates the
 oracle in a fresh interpreter with no DuckDB and requires the checker to
 accept each unit's honest report and refuse every fabricated shape. The
 four helpers are the bytes that a preregistration freezes and its run
 runs: a change to one of them, to the specification or to a pin needs a new
 preregistration and a new run. The route's pytest owner
-`tests/test_execution_api_duckdb_arrow.py` skips its cells that need
-PyArrow or the pinned `duckdb` without the extra, as on every CI job,
-whose pytest environments install no extra but the `Qualified 3.13` job's
-`arrow` extra, which has no `duckdb`, so B2's acceptance counts
-those skips beside the passes on the integration host;
-natural CI's arrow-ready cell runs seven real `duckdb_arrow` queries
-instead: B1's filter; B2's grouped aggregate with `having`, `order by`
-with `limit`, and filter with a literal and two parameters; and the second
-tier's `Int` arithmetic, `Date` and `Decimal` fields filtered by a `Date`
-parameter, and an inner JOIN over a tuple of inputs. The generated forms'
-engine owner `tests/test_harness_generated_forms_engines.py` skips its
-DuckDB cells the same way, so its acceptance also counts those skips beside
-the passes; the integration host runs it in the `execute-duckdb`
-environment with the `engine-oracle` dependency group, whose pinned
-`duckdb` the oracle needs and the extra no longer installs, with
-`--pietto-sqlite-class=qualified`, and admits no skip there. The `Qualified 3.13` job admits only those DuckDB skips in that
-file, each cell of the owner's three DuckDB test functions with its reason.
+`tests/test_execution_api_duckdb_arrow.py` skips its PyArrow cells when
+PyArrow is absent. Those cells use the engine bundled with the candidate
+wheel. Natural CI's arrow-ready cell runs seven real `duckdb_arrow`
+queries covering filters, a grouped aggregate with `having`, `order by`
+with `limit`, predicate arguments, `Int` arithmetic, `Date` and `Decimal`
+fields filtered by a `Date` parameter, and an inner JOIN over two inputs.
+The generated forms' engine owner
+`tests/test_harness_generated_forms_engines.py` also needs the Python
+`duckdb` oracle from the `engine-oracle` dependency group. The integration
+host installs that group alongside `execute-duckdb` and uses
+`--pietto-sqlite-class=qualified` with no skips. The `Qualified 3.13` job
+admits only the skips for the three DuckDB functions in that file,
+each with its reason.
 [Validation runner acceptance](spec/validation-runner-acceptance-v1.md)
 row 10 states where the premise holds.
 

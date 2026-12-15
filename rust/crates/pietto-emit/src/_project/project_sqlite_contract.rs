@@ -31,6 +31,7 @@ pub const STORAGES: &[&str] = &[
     "sqlite_bool01",
     "sqlite_text",
     "sqlite_real",
+    "sqlite_blob",
 ];
 /// py: `_project/project_sqlite_contract.py:51`
 #[derive(Debug)]

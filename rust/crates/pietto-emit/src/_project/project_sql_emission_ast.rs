@@ -1370,6 +1370,11 @@ pub fn resolved_representation_problem(
                 )
                 && exact(&domain, &[("kind", s("timestamp"))]);
         }
+        "Bytes" | "Json" => {
+            valid = valid
+                && rows::extended_expressions(family)
+                && rows::document_or_bytes_carrier(family, tag, &storage, &domain);
+        }
         "UUID" => {
             let storage_kind = if family == "postgres" {
                 "pg_uuid"
@@ -1885,8 +1890,6 @@ pub fn _emission_blockers(
                 &plan,
                 family,
                 &rows::nullsafe_join_calls(ast, request),
-                // This reader's own S14 pairing check.
-                crate::_project::project_sql_emission_paired::project_form(request).is_some(),
             ))
     {
         let realized = realize_rows(ast, request);

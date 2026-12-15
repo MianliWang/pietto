@@ -990,7 +990,17 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 value,
             });
             let address = self.add("literal", vec![s(tag), scalar, at(reference)])?;
-            self.literals.insert(p.literal.raw().index(), address);
+            // Each use of a named frame retains its own literal site. The
+            // first use defines the shared SQL window and its bound reads.
+            if p.role
+                == pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralRole::Frame
+            {
+                self.literals
+                    .entry(p.literal.raw().index())
+                    .or_insert(address);
+            } else {
+                self.literals.insert(p.literal.raw().index(), address);
+            }
         }
         for slot in &plan.literal_slots {
             let site = self.sites[&key(&slot.site)].clone();

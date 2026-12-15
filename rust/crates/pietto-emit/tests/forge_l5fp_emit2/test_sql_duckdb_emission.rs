@@ -19,7 +19,7 @@ use pietto_emit::_project::project_duckdb_emission::{
     verify_artifact,
 };
 use pietto_emit::_project::project_duckdb_sql::{
-    DuckDBArithmetic, DuckDBColumn, DuckDBComparison, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
+    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
     DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect, Predicate, RELATION,
     ast_rules_hold, render,
 };
@@ -164,6 +164,7 @@ fn emit(case: &str) -> Emitted {
 
 fn read(field: i64) -> Operand {
     Operand::DuckDBRead(Arc::new(DuckDBRead {
+        extra_fields: Vec::new(),
         field: Some(field),
         function: None,
     }))
@@ -171,6 +172,7 @@ fn read(field: i64) -> Operand {
 
 fn aggregate_read(field: i64, function: &str) -> Operand {
     Operand::DuckDBRead(Arc::new(DuckDBRead {
+        extra_fields: Vec::new(),
         field: Some(field),
         function: Some(function.into()),
     }))
@@ -199,6 +201,7 @@ fn beyond_64_bits() -> PyValue {
 
 fn column(field: i64, label: &str) -> Arc<DuckDBColumn> {
     Arc::new(DuckDBColumn {
+        extra_fields: Vec::new(),
         field: Some(field),
         label: label.into(),
         function: None,
@@ -210,7 +213,9 @@ fn select(columns: Vec<Arc<DuckDBColumn>>, r#where: Option<Predicate>) -> DuckDB
     DuckDBSelect {
         relation: RELATION.into(),
         columns,
+        distinct: false,
         decimal_sums: Default::default(),
+        float_aggregates: Default::default(),
         r#where,
         group_by: Vec::new(),
         having: None,
@@ -261,12 +266,14 @@ fn computed(
     field: Option<i64>,
     function: Option<&str>,
 ) -> DuckDBSelect {
-    let value = Arc::new(DuckDBArithmetic {
+    let value = Arc::new(DuckDBComputed {
+        decimal_inputs: Vec::new(),
         operator: operator.into(),
         operands,
         tag: tag.into(),
     });
     let t = Arc::new(DuckDBColumn {
+        extra_fields: Vec::new(),
         field,
         label: "t".into(),
         function: function.map(Into::into),
@@ -279,10 +286,79 @@ fn plus(operands: Vec<Operand>) -> DuckDBSelect {
     computed(operands, "+", "Int", None, None)
 }
 
+#[test]
+fn distinct_tuples_order_keys_and_bounds_keep_their_structure() {
+    let names = labels(&["id"]);
+    let tuples = |field: Option<i64>, name: &str, extra: Vec<i64>| {
+        let mut query = select(vec![column(0, "id")], None);
+        let output = Arc::make_mut(&mut query.columns[0]);
+        output.function = Some(name.to_owned());
+        output.field = field;
+        output.extra_fields = extra;
+        query
+    };
+    assert!(holds(
+        tuples(Some(0), "count_distinct", vec![1, 2]),
+        3,
+        &names
+    ));
+    for broken in [
+        tuples(None, "count_distinct", vec![]),
+        tuples(None, "count_distinct", vec![0]),
+        tuples(Some(0), "count_distinct", vec![2, 2]),
+        tuples(Some(1), "count_distinct", vec![1]),
+        tuples(Some(0), "count_distinct", vec![3]),
+        tuples(Some(0), "sum", vec![1]),
+    ] {
+        assert!(!holds(broken, 3, &names));
+    }
+    let mut query = select(vec![column(0, "id")], None);
+    query.order_by.push(Arc::new(DuckDBOrderKey {
+        field: Some(1),
+        descending: false,
+        function: None,
+        extra_fields: vec![],
+    }));
+    assert!(holds(query.clone(), 2, &names));
+    query.distinct = true;
+    assert!(!holds(query, 2, &names));
+    let Operand::DuckDBRead(field) = read(0) else {
+        unreachable!()
+    };
+    let malformed = where_(Predicate::FieldTest {
+        test: pietto_emit::_project::project_duckdb_sql::Test::Between,
+        read: field,
+        options: vec![Some(read(1))],
+    });
+    assert!(!holds(malformed, 2, &names));
+}
+
+#[test]
+fn scalar_names_arity_and_operands_are_closed() {
+    let names = labels(&["id", "t"]);
+    let valid = computed(vec![read(1)], "year", "Int", None, None);
+    assert!(holds(valid, 2, &names));
+    for broken in [
+        computed(vec![read(1)], "other", "Int", None, None),
+        computed(vec![read(1)], "year", "Bool", None, None),
+        computed(vec![read(1), read(1)], "year", "Int", None, None),
+        computed(vec![read(2)], "year", "Int", None, None),
+        computed(vec![aggregate_read(1, "sum")], "year", "Int", None, None),
+        computed(
+            vec![read(1), parameter(2, "Int")],
+            "coalesce",
+            "Int",
+            None,
+            None,
+        ),
+    ] {
+        assert!(!holds(broken, 2, &names));
+    }
+}
+
 /// tests/test_sql_duckdb_emission.py::test_the_sql_rules_refuse_a_broken_predicate
 ///
-/// `placeholder_true`, `null_test_of_a_literal`, `null_test_flag`, `operand_list` and
-/// `bare_read` (a read where a predicate belongs; `Predicate` has no read) are type-enforced
+/// `placeholder_true`, `null_test_of_a_literal`, `null_test_flag` and `operand_list` are type-enforced
 /// (module doc).
 #[test]
 fn test_the_sql_rules_refuse_a_broken_predicate() {
@@ -313,7 +389,6 @@ fn test_the_sql_rules_refuse_a_broken_predicate() {
         ("int_beyond_64_bits", lit(beyond_64_bits())),
         ("infinite_float", lit(PyValue::Float(f64::INFINITY))),
         ("bytes_literal", lit(PyValue::Other)),
-        ("two_reads", compare(read1(), read(0))),
         ("two_constants", compare(parameter1(), literal(int(3)))),
         (
             "aggregate_in_where",
@@ -346,11 +421,7 @@ fn test_the_sql_rules_refuse_a_broken_predicate() {
             ),
         ),
     ];
-    assert_eq!(
-        cases.len(),
-        21 - 4 - 1,
-        "every Python case but the type-enforced and bare_read"
-    );
+    assert!(holds(where_(compare(read1(), read(0))), 5, &id));
     for (case, predicate) in cases {
         assert!(!holds(where_(predicate), 5, &id), "{case}");
     }
@@ -424,7 +495,7 @@ fn test_a_forged_arithmetic_column_is_refused() {
     let artifact = emitted.artifact();
     let first = &artifact.ast.columns[0];
     let value = first.value.as_ref().expect("an arithmetic column");
-    let value = Arc::new(DuckDBArithmetic {
+    let value = Arc::new(DuckDBComputed {
         operator: "-".into(),
         ..(**value).clone()
     });
@@ -504,7 +575,7 @@ fn with_operator(predicate: &Predicate, operator: &str) -> Predicate {
                 ..(**node).clone()
             }))
         }
-        Predicate::DuckDBNullTest(_) => panic!("a null test has no operator"),
+        _ => panic!("expected a logic or comparison node"),
     }
 }
 
@@ -557,6 +628,7 @@ fn test_a_forged_artifact_is_refused() {
             "column_read" => {
                 let mut columns = artifact.ast.columns.clone();
                 columns[0] = Arc::new(DuckDBColumn {
+                    extra_fields: Vec::new(),
                     field: Some(1),
                     ..(*columns[0]).clone()
                 });
@@ -716,6 +788,7 @@ fn join(
     Arc::new(DuckDBJoin {
         kind: kind.map_or_else(|| base.kind.clone(), Into::into),
         start: start.unwrap_or(base.start),
+        asof: base.asof,
         on: on.unwrap_or_else(|| base.on.clone()),
     })
 }
@@ -739,8 +812,28 @@ fn test_a_forged_join_is_refused() {
         ..(**ast).clone()
     };
     let reversed: Vec<(i64, i64)> = first.on.iter().rev().copied().collect();
+    let asof = |base: &DuckDBJoin| {
+        Arc::new(DuckDBJoin {
+            asof: true,
+            ..base.clone()
+        })
+    };
+    // The forged ASOF asks for a generated ANY subject absent from the
+    // original plan. No document may be assembled for this AST.
+    let mut changed = copy(artifact);
+    changed.ast = Arc::new(joins(vec![asof(first), second.clone()]));
+    (changed.sql, changed.tokens) = render(&changed.ast);
+    assert!(ast_rules_hold(&changed.ast, fields, &names));
+    assert!(_document(&emitted.ast, &changed).is_err());
+    assert!(!emitted.verifies(&changed));
     let forged = [
         joins(vec![join(first, Some("LEFT"), None, None), second.clone()]),
+        joins(vec![join(first, Some("RIGHT"), None, None), second.clone()]),
+        joins(vec![join(first, Some("FULL"), None, None), second.clone()]),
+        joins(vec![
+            join(first, Some("CROSS"), None, Some(vec![])),
+            second.clone(),
+        ]),
         joins(vec![first.clone(), join(second, Some("INNER"), None, None)]),
         joins(vec![
             join(first, None, None, Some(reversed)),
@@ -771,7 +864,16 @@ fn test_a_forged_join_is_refused() {
     let on =
         |pairs: Vec<(i64, i64)>| joins(vec![join(first, None, None, Some(pairs)), second.clone()]);
     let broken = [
-        joins(vec![join(first, Some("RIGHT"), None, None), second.clone()]),
+        joins(vec![asof(first), asof(second)]),
+        joins(vec![
+            asof(&join(first, Some("FULL"), None, None)),
+            second.clone(),
+        ]),
+        joins(vec![join(first, Some("CROSS"), None, None), second.clone()]),
+        joins(vec![
+            join(first, Some("NATURAL"), None, None),
+            second.clone(),
+        ]),
         joins(vec![join(first, None, Some(0), None), second.clone()]),
         joins(vec![first.clone(), join(second, None, Some(5), None)]),
         joins(vec![first.clone(), join(second, None, Some(11), None)]),
@@ -795,6 +897,7 @@ fn order_key(
     descending: Option<bool>,
 ) -> Arc<DuckDBOrderKey> {
     Arc::new(DuckDBOrderKey {
+        extra_fields: Vec::new(),
         field: field.or(base.field),
         function: function.map_or_else(|| base.function.clone(), |f| f.map(Into::into)),
         descending: descending.unwrap_or(base.descending),
@@ -954,6 +1057,7 @@ fn test_a_forged_grouped_artifact_is_refused() {
     };
     let id = labels(&["id"]);
     let key = |function: Option<&str>, descending| DuckDBOrderKey {
+        extra_fields: Vec::new(),
         field: Some(0),
         function: function.map(Into::into),
         descending,

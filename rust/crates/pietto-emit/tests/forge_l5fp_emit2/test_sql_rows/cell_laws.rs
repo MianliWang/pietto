@@ -390,7 +390,6 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
             false,
             false,
             false,
-            false,
         )
     };
     let checked = resolve(true).expect("a checked cell");
@@ -502,7 +501,6 @@ fn test_the_mysql_sum_cell_law_refuses_each_edited_input() {
                             false,
                             false,
                             false,
-                            false
                         ),
                         problem.map(|(code, detail)| (code.to_owned(), detail.to_owned())),
                         "{storage} {nullable}"
@@ -915,7 +913,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
             false,
             false,
             mysql_float,
-            false,
         )
     };
     let mut not_null = (*double).clone();
@@ -981,7 +978,6 @@ fn test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier() {
                 false,
                 false,
                 mysql_float,
-                false,
             )
         };
         assert_eq!(

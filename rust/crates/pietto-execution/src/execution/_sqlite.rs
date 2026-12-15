@@ -73,16 +73,18 @@ pub const DECLARED: &[(&str, &[&str])] = &[
     ("Bool", &["INT", "INTEGER"]),
     ("Float", &["REAL"]),
     ("Text", &["TEXT"]),
+    ("Bytes", &["BLOB"]),
 ];
 
 /// py: `execution/_sqlite.py:61`: the functions the compiled statement and the value check call;
 /// a window function arrives under its lower-case name too.
 pub static CALLS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
     std::sync::LazyLock::new(|| {
-        use pietto_emit::_project::project_sqlite_sql::{FUNCTIONS, WINDOWS};
+        use pietto_emit::_project::project_sqlite_sql::{FUNCTIONS, SCALARS, WINDOWS};
         FUNCTIONS
             .iter()
             .chain(WINDOWS)
+            .chain(SCALARS)
             .map(|(_, name)| name.to_lowercase())
             .chain(["typeof".to_owned(), "abs".to_owned()])
             .collect()
@@ -1193,6 +1195,7 @@ impl SQLiteAttempt {
                     arguments.push(Sql::Float(f64::MAX));
                     format!("typeof({column}) = 'real' AND abs({column}) <= ?")
                 }
+                "Bytes" => format!("typeof({column}) = 'blob'"),
                 _ => format!("typeof({column}) = 'text'"),
             };
             if field.nullable {

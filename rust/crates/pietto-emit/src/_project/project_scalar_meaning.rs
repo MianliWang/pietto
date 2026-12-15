@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use pietto_ast::ast_nodes::{Ast, Id, TypeExpr};
+use pietto_ast::ast_nodes::{Ast, Expr, Id, LiteralValue, TypeExpr};
 use pietto_ir::ir::model::SymbolNamespace;
 use pietto_plan::_project::project_sql_emission_parameters::{Date, Datetime};
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
@@ -392,12 +392,22 @@ pub fn _sources(
         let [resolution] = matches.as_slice() else {
             return error("MEANING_FIELDS");
         };
+        // An explicit microsecond precision states exactly the law already
+        // carried by a Timestamp. No other arguments supply that evidence.
+        let declaration = ast.get(declared);
+        let explicit_microseconds = canonical.name == "Timestamp"
+            && declaration.name == "Timestamp"
+            && matches!(declaration.arguments.as_slice(), [argument]
+                if ast.get(*argument).name.is_none()
+                && matches!(ast.get(*argument).value, Expr::LiteralExpr(id)
+                    if matches!(&ast.get(id).value, LiteralValue::Int(digits)
+                        if digits.decimal_unlimited() == "6")));
         if resolution.reference.type_expr != declared
             || resolution.direct_kind != ProjectResolvedTypeKind::Builtin
             || resolution.canonical_kind != canonical.kind
             || resolution.canonical_name != canonical.name
             || !resolution.alias_chain.is_empty()
-            || !ast.get(declared).arguments.is_empty()
+            || !declaration.arguments.is_empty() && !explicit_microseconds
         {
             return error("MEANING_FIELDS");
         }
@@ -616,10 +626,12 @@ pub fn operations_admitted(bundle: &ScalarMeaningBundle) -> bool {
     true
 }
 
-/// What a traced output reaches: the statement clock or one source entry.
+/// A traced output reaches the clock, one source entry, or one verified
+/// MySQL UUID header parameter identified by declaration ordinal.
 #[derive(Debug, Clone)]
 pub enum Meaning {
     Clock,
+    UuidParameter(i64),
     Entry(Arc<ScalarMeaningEntry>),
 }
 impl Meaning {
@@ -627,6 +639,7 @@ impl Meaning {
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Clock, Self::Clock) => true,
+            (Self::UuidParameter(a), Self::UuidParameter(b)) => a == b,
             (Self::Entry(a), Self::Entry(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -635,7 +648,7 @@ impl Meaning {
 
 /// py: `_project/project_scalar_meaning.py:353`
 /// The one meaning a traced output reaches. Under a bundle (strict) anything else is refused;
-/// without one, only a complete trace to the clock counts.
+/// without one, only a complete trace to the clock or a UUID parameter counts.
 pub fn _resolved(
     found: &[Meaning],
     complete: bool,
@@ -649,8 +662,11 @@ pub fn _resolved(
         }
     }
     if !strict {
-        let clock = complete && unique.len() == 1 && matches!(unique[0], Meaning::Clock);
-        return Ok((clock && kind == "Timestamp").then_some(Meaning::Clock));
+        return Ok(match (complete, kind, unique.as_slice()) {
+            (true, "Timestamp", [Meaning::Clock]) => Some(Meaning::Clock),
+            (true, "UUID", [Meaning::UuidParameter(n)]) => Some(Meaning::UuidParameter(*n)),
+            _ => None,
+        });
     }
     let [entry] = unique.as_slice() else {
         return error("MEANING_OUTPUT");
@@ -664,6 +680,7 @@ pub fn _resolved(
             Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()),
         ),
         Meaning::Entry(e) => (e.canonical.name.as_str(), e.law.clone()),
+        Meaning::UuidParameter(_) => ("UUID", Law::UUIDMeaning(Arc::new(UUIDMeaning::default()))),
     };
     if reached != kind {
         return error("MEANING_OUTPUT");
@@ -799,14 +816,46 @@ pub fn _output_entry(
             .or(projection.input_port.as_ref())
             .and_then(node);
         if source.is_none() {
-            let expression = &plan.expressions[projection.expression.position as usize];
-            source = expression_port(expression).and_then(node);
-            if let ProjectSQLExpression::ProjectSQLScalarCall(call) = expression
-                && call.callee_symbol.namespace == SymbolNamespace::Callable
-                && call.callee_symbol.name == "now"
-                && call.arguments.is_empty()
-            {
-                source = Some(Node::Clock);
+            // Truncation clears calendar parts of one civil timestamp. The
+            // static unit contributes no timestamp origin, even when nested.
+            let mut reference = &projection.expression;
+            for _ in 0..plan.expressions.len() {
+                let Some(expression) = plan.expressions.get(reference.position as usize) else {
+                    return error("MEANING_OUTPUT");
+                };
+                if let ProjectSQLExpression::ProjectSQLParameterRead(read) = expression
+                    && kind == "UUID"
+                    && read.parameter.tag == "UUID"
+                    && let [input] = plan.sources.as_slice()
+                    && crate::_project::project_sql_emission_contract::source_family(ast, input)
+                        == Some("mysql")
+                    && plan
+                        .parameters
+                        .get(read.parameter.ordinal as usize)
+                        .is_some_and(|p| Arc::ptr_eq(p, &read.parameter))
+                    && Arc::ptr_eq(reference, &read.r#ref)
+                {
+                    let parameter = Node::Ref(read.r#ref.clone());
+                    ends.insert(
+                        parameter.clone(),
+                        Meaning::UuidParameter(read.parameter.ordinal),
+                    );
+                    source = Some(parameter);
+                } else if let ProjectSQLExpression::ProjectSQLScalarCall(call) = expression
+                    && call.callee_symbol.namespace == SymbolNamespace::Callable
+                {
+                    match (call.callee_symbol.name.as_str(), call.arguments.as_slice()) {
+                        ("now", []) => source = Some(Node::Clock),
+                        ("date_trunc", [_, temporal]) if kind == "Timestamp" => {
+                            reference = temporal;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    source = expression_port(expression).and_then(node);
+                }
+                break;
             }
         }
         add(&projection.r#ref, source.clone());
@@ -897,6 +946,10 @@ pub fn compiled_output_origin(
         Value::Str(NOW_OPERATOR.0.to_owned()),
         Value::Str(NOW_OPERATOR.1.to_owned()),
     ]);
+    let truncation = Value::Tuple(vec![
+        Value::Str("scalar_call".to_owned()),
+        Value::Str("date_trunc".to_owned()),
+    ]);
     let mut value_window = false;
     let mut pending = vec![Value::Address(Address::new(
         &port.r#ref.kind,
@@ -915,8 +968,25 @@ pub fn compiled_output_origin(
         }
         let record = _py_at(records, &address)?;
         let at = record.address.kind.as_str();
-        if at == "operation" && *record.get("operator")? == now {
+        if at == "parameter_read"
+            && kind == "UUID"
+            && let Some(target) = records.get(&Address::new("target", 0))
+            && matches!(target.get("family")?, Value::Str(f) if f == "mysql")
+        {
+            let parameter = _py_at(records, record.get("parameter")?)?;
+            if parameter.address.kind != "parameter"
+                || !matches!(parameter.get("tag")?, Value::Str(t) if t == "UUID")
+            {
+                return Err(ScalarMeaningError::new("MEANING_OUTPUT").into());
+            }
+            found.push(Meaning::UuidParameter(parameter.address.position));
+        } else if at == "operation" && *record.get("operator")? == now {
             found.push(Meaning::Clock);
+        } else if at == "operation" && kind == "Timestamp" && *record.get("operator")? == truncation
+        {
+            let [_, temporal] = <[Value; 2]>::try_from(_py_iter(record.get("operands")?)?)
+                .map_err(|_| ScalarMeaningError::new("MEANING_OUTPUT"))?;
+            pending.push(temporal);
         } else if at == "port" {
             pending.push(record.get("source")?.clone());
         } else if at == "read" {

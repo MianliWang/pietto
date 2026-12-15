@@ -285,6 +285,9 @@ fn shape(contract: &PiettoResultContract) -> Vec<String> {
         let canonical = field.canonical().map(|c| c.name.clone());
         let meaning = field.meaning.as_ref().map(|m| match m {
             pietto_emit::_project::project_scalar_meaning::Meaning::Clock => "clock".to_owned(),
+            pietto_emit::_project::project_scalar_meaning::Meaning::UuidParameter(n) => {
+                format!("uuid_parameter:{n}")
+            }
             pietto_emit::_project::project_scalar_meaning::Meaning::Entry(e) => {
                 format!("{:?}", e.law)
             }

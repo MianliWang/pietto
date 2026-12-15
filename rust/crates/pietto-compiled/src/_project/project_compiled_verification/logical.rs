@@ -1498,9 +1498,17 @@ pub fn verify_logical_export(
                 Some(ok) => ok,
             };
             need(ok, "RETAINED_LITERAL_VALUE")?;
-            check
-                .literal_addresses
-                .insert(position.literal.raw().index(), a(&literal.address));
+            let index = position.literal.raw().index();
+            if position.role
+                == pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralRole::Frame
+            {
+                check
+                    .literal_addresses
+                    .entry(index)
+                    .or_insert_with(|| a(&literal.address));
+            } else {
+                check.literal_addresses.insert(index, a(&literal.address));
+            }
         }
         strict(sites.len(), plan.literal_sites.len())?;
     }

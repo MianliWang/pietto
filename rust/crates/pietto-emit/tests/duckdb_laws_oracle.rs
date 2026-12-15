@@ -49,16 +49,32 @@ fn duckdb_table_laws_match_the_oracle() {
                     (Value::Str(want), Ok(got))
                         if detail == "duckdb_relation_shape_not_admitted" =>
                     {
-                        want.as_str().unwrap().replace(
-                            "Decimal join keys,",
-                            "Decimal join keys of different precision or scale,",
-                        ) == got
+                        want.as_str()
+                            .unwrap()
+                            .replace(
+                                "Decimal join keys,",
+                                "Decimal join keys of different precision or scale,",
+                            )
+                            .replace("windows, qualify, distinct,", "windows, qualify,")
+                            .replace("by inner or left joins on","by cross joins or by inner, left, right or full joins on")
+                            .replace("right, full and cross joins, other on conditions,",
+                                "asof joins take a backward time test and optional equality keys. Other on conditions,")
+                            == got
                     }
                     (Value::Str(_), Ok(got)) if detail == "duckdb_aggregate_not_admitted" => {
-                        got == "use count(), count(field), sum of an Int field, or min or max of an Int, Float, \
+                        got == "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, \
                                 Decimal, Date or Timestamp field. With one source read and no joins, sum also \
                                 accepts a Decimal field. Other aggregates and computed arguments are not available \
                                 on DuckDB"
+                    }
+                    (Value::Str(want), Ok(got)) if detail == "duckdb_field_type_not_admitted" => {
+                        want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, Bytes and Json fields") == got
+                    }
+                    (Value::Str(want), Ok(got)) if detail == "duckdb_projection_not_admitted" => {
+                        want.as_str().unwrap().replace(
+                            "other computed values are not available on DuckDB",
+                            "for a scalar projection use a supported call such as year(day) or len(note)",
+                        ) == got
                     }
                     (Value::Str(want), Ok(got)) => want.as_str() == Some(got.as_str()),
                     (Value::Object(_), Err(_)) => true,

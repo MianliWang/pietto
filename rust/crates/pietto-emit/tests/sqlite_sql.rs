@@ -158,6 +158,8 @@ fn expr(value: &Value) -> SQLiteExpression {
         "win" => E::SQLiteWindow(Arc::new(SQLiteWindow {
             function: s(&p[1]),
             argument: (!matches!(p[2], Value::Null)).then(|| column(arr(&p[2]))),
+            count: None,
+            default: None,
             partition_by: arr(&p[3]).iter().map(key).collect(),
             order_by: arr(&p[4]).iter().map(key).collect(),
             frame: (!matches!(p[5], Value::Null)).then(|| {
@@ -178,6 +180,7 @@ fn expr(value: &Value) -> SQLiteExpression {
 fn select(value: &Value) -> SQLiteSelect {
     let strings = |v: &Value| arr(v).iter().map(s).collect::<Vec<_>>();
     SQLiteSelect {
+        distinct: None,
         table: s(get(value, "table")),
         columns: strings(get(value, "columns")),
         results: arr(get(value, "results"))
@@ -185,6 +188,7 @@ fn select(value: &Value) -> SQLiteSelect {
             .map(|r| {
                 let p = arr(r);
                 Arc::new(SQLiteResult {
+                    collate: false,
                     value: expr(&p[0]),
                     label: s(&p[1]),
                     subject: sub(&p[2]),
@@ -213,7 +217,7 @@ fn select(value: &Value) -> SQLiteSelect {
                     kind: s(&p[0]),
                     table: s(&p[1]),
                     columns: strings(&p[2]),
-                    on: expr(&p[3]),
+                    on: Some(expr(&p[3])),
                     subject: sub(&p[4]),
                     source: sub(&p[5]),
                 })
@@ -228,7 +232,7 @@ fn literals(ast: &SQLiteSelect) -> Vec<(Option<String>, Option<String>)> {
         .results
         .iter()
         .map(|r| r.value.clone())
-        .chain(ast.joins.iter().map(|j| j.on.clone()))
+        .chain(ast.joins.iter().filter_map(|j| j.on.clone()))
         .chain(ast.r#where.clone())
         .chain(ast.having.clone())
         .chain(

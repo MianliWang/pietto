@@ -21,6 +21,10 @@ use crate::forge::{field, text};
 
 /// The recorded project of one test, written to a fresh directory, and its emission.
 fn emitted(function: &str) -> Arc<SQLiteEmission> {
+    emitted_with(function, None)
+}
+
+fn emitted_with(function: &str, query: Option<&str>) -> Arc<SQLiteEmission> {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -44,7 +48,15 @@ fn emitted(function: &str) -> Arc<SQLiteEmission> {
     };
     for (name, body) in files {
         let Key::Str(name) = name else { panic!("name") };
-        std::fs::write(root.join(name.as_str().expect("UTF-8")), text(body)).expect("file");
+        let name = name.as_str().expect("UTF-8");
+        let mut content = text(body);
+        if name == "main.pietto"
+            && let Some(query) = query
+        {
+            content.truncate(content.find("query result").expect("source prefix"));
+            content.push_str(query);
+        }
+        std::fs::write(root.join(name), content).expect("file");
     }
     let policy = (POLICIES.iter())
         .find(|(name, _)| *name == "preserve")
@@ -123,6 +135,7 @@ fn comparison(
 
 fn result(value: SQLiteExpression, label: &str) -> Arc<SQLiteResult> {
     Arc::new(SQLiteResult {
+        collate: false,
         value,
         label: label.into(),
         subject: 0,
@@ -219,6 +232,7 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
         .map(|(value, label)| result(value, label))
         .collect();
     let select = SQLiteSelect {
+        distinct: None,
         table: "t".into(),
         columns: vec!["x".into()],
         results: results.clone(),
@@ -242,7 +256,7 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
     assert!(ast_rules_hold(&select, &abcd, &none, &BTreeSet::new()));
     let a = vec!["a".to_owned()];
     let minus = negative(column.clone());
-    for function in ["avg", "sum"] {
+    for function in ["avg", "sum", "min", "max", "count"] {
         let mut total = select.clone();
         total.results = vec![result(aggregate(function, Some(minus.clone()), false), "a")];
         assert!(
@@ -259,8 +273,7 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
             subject: 0,
         })),
         negative(int("9223372036854775809")),
-        aggregate("min", Some(minus.clone()), false),
-        aggregate("count", Some(minus), false),
+        aggregate("count_distinct", Some(minus), false),
     ];
     for value in refused {
         let mut changed = select.clone();
@@ -334,6 +347,26 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
     let mut changed = whole;
     changed.frame = Some(sliding);
     assert!(!holds("c", win(changed), same));
+    // Navigation offsets may be zero. Positions and bucket counts start at one.
+    let mut navigation = total.clone();
+    navigation.function = "lag".into();
+    navigation.frame = None;
+    navigation.count = Some((0, 0));
+    assert!(holds("s", win(navigation.clone()), same));
+    navigation.count = Some((-1, 0));
+    assert!(!holds("s", win(navigation.clone()), same));
+    navigation.function = "nth_value".into();
+    navigation.frame = total.frame.clone();
+    navigation.count = None;
+    assert!(!holds("s", win(navigation.clone()), same));
+    navigation.count = Some((0, 0));
+    assert!(!holds("s", win(navigation), same));
+    let mut buckets = rank.clone();
+    buckets.function = "ntile".into();
+    buckets.count = Some((2, 0));
+    assert!(holds("r", win(buckets.clone()), same));
+    buckets.count = Some((0, 0));
+    assert!(!holds("r", win(buckets), same));
     // A window reads a column, never arithmetic.
     assert!(total.argument.is_some());
     let mut changed = rank.clone();
@@ -361,7 +394,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
         kind: "INNER".into(),
         table: ast.table.clone(),
         columns: ast.columns.clone(),
-        on,
+        on: Some(on),
         subject: 0,
         source: 0,
     });
@@ -464,7 +497,7 @@ fn test_the_verifier_refuses_a_changed_join() {
     let [join] = &ast.joins[..] else {
         panic!("one JOIN")
     };
-    let SQLiteExpression::SQLiteLogical(on) = &join.on else {
+    let Some(SQLiteExpression::SQLiteLogical(on)) = &join.on else {
         panic!("a logical ON")
     };
     let SQLiteExpression::SQLiteComparison(equality) = &on.left else {
@@ -479,21 +512,22 @@ fn test_the_verifier_refuses_a_changed_join() {
         ast_rules_hold(&changed, &labels, &fields, &BTreeSet::new())
     };
     assert!(holds(&|_| {}));
-    assert!(!holds(&|j| j.kind = "RIGHT".into()));
+    assert!(!holds(&|j| j.kind = "CROSS".into()));
+    assert!(!holds(&|j| j.on = None));
     let less = SQLiteComparison {
         operator: "<".into(),
         ..(**equality).clone()
     };
-    assert!(!holds(
-        &|j| j.on = SQLiteExpression::SQLiteComparison(Arc::new(less.clone()))
-    ));
+    assert!(!holds(&|j| j.on = Some(
+        SQLiteExpression::SQLiteComparison(Arc::new(less.clone()))
+    )));
     let reflexive = SQLiteComparison {
         right: equality.left.clone(),
         ..(**equality).clone()
     };
-    assert!(!holds(
-        &|j| j.on = SQLiteExpression::SQLiteComparison(Arc::new(reflexive.clone()))
-    ));
+    assert!(!holds(&|j| j.on = Some(
+        SQLiteExpression::SQLiteComparison(Arc::new(reflexive.clone()))
+    )));
     for column in [column(0, 2), column(4, 1)] {
         let mut changed = (**ast).clone();
         changed.results[0] = Arc::new(SQLiteResult {
@@ -506,5 +540,34 @@ fn test_the_verifier_refuses_a_changed_join() {
             &fields,
             &BTreeSet::new()
         ));
+    }
+}
+
+#[test]
+fn distinct_and_membership_are_bound_to_the_verified_plan() {
+    let query = "query result:\n    from orders\n    where note in (\"a\", \"b\", None)\n    select distinct note\n    order by note\n";
+    let outcome = emitted_with("test_the_verifier_refuses_a_changed_artifact", Some(query));
+    let artifact = outcome.artifact.as_ref().expect("artifact");
+    assert!(verify_artifact(artifact));
+    let mut changes = Vec::new();
+    let mut ast = (*artifact.ast).clone();
+    assert!(ast.distinct.take().is_some());
+    changes.push(ast);
+    let mut ast = (*artifact.ast).clone();
+    assert!(ast.results[0].collate);
+    Arc::make_mut(&mut ast.results[0]).collate = false;
+    changes.push(ast);
+    let mut ast = (*artifact.ast).clone();
+    let Some(SQLiteExpression::SQLiteMembership(test)) = &mut ast.r#where else {
+        panic!("IN predicate")
+    };
+    Arc::make_mut(test).options.swap(0, 1);
+    changes.push(ast);
+    for ast in changes {
+        let changed = artifact_with(artifact, |a| {
+            a.ast = Arc::new(ast);
+            (a.sql, a.tokens) = render(&a.ast);
+        });
+        assert!(!verify_artifact(&changed));
     }
 }

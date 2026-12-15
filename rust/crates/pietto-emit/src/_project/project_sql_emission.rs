@@ -236,7 +236,6 @@ pub fn realize_project_sql(
         "project_sql_emission.realize_project_sql",
     );
     let _frame = crate::frames::enter("realize_project_sql");
-    use crate::_project::project_sql_emission_paired as pairing;
     use crate::_project::project_sql_emission_verification::prepared_current;
     let current = prepared_current(ast, request)
         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
@@ -253,24 +252,12 @@ pub fn realize_project_sql(
             None,
         ));
     }
-    // Rule two: a refused MySQL statement or null-safe JOIN cell statement reports main's
-    // blockers, also when a check after emission_blockers refuses it; so does a paired
-    // statement whose emission does not give its form's SQL, names aside.
-    let form = pairing::project_form(request);
+    // Keep the existing blocker precedence of the narrower physical cells.
     let outcome = crate::_project::project_sql_emission_rows::as_main_if_refused(
         ast,
         request,
         || _realize_prepared_sql(ast, request),
-        |outcome| {
-            outcome.status == "BLOCKED"
-                || form.is_some_and(|form| {
-                    outcome.status != "VERIFIED"
-                        || !outcome.artifact.as_ref().is_some_and(|artifact| {
-                            let sql = &artifact.rendered().sql;
-                            pairing::sql_form(std::str::from_utf8(sql).expect("UTF-8 SQL"), form)
-                        })
-                })
-        },
+        |outcome| outcome.status == "BLOCKED",
     );
     Arc::new(EmissionOutcome {
         status: outcome.status.clone(),

@@ -660,6 +660,12 @@ pub const STORAGE_KEYS: &[(&str, &[&str])] = &[
     ("my_datetime", &["kind", "fractional_seconds"]),
     ("pg_date", &["kind"]),
     ("my_date", &["kind"]),
+    ("pg_bytea", &["kind"]),
+    ("pg_json", &["kind"]),
+    ("pg_jsonb", &["kind"]),
+    ("my_blob", &["kind"]),
+    ("my_varbinary", &["kind", "length"]),
+    ("my_json", &["kind"]),
 ];
 
 fn keys_of(
@@ -689,6 +695,8 @@ pub const DOMAIN_KEYS: &[(&str, &[&str])] = &[
     ("uuid", &["kind", "encoding"]),
     ("finite_float", &["kind", "format"]),
     ("date", &["kind"]),
+    ("bytes", &["kind"]),
+    ("json", &["kind"]),
 ];
 
 /// py: `_project/project_sql_emission_contract.py:311`
@@ -1071,7 +1079,7 @@ pub fn _structure_limit_blocker(
     if int_cmp(&generated, &limit).is_le()
         || projection_chain_shape(ast, plan)
         || !(admitted_row_shape(ast, plan)
-            || admitted_join_shape(ast, plan, family, &Default::default(), false))
+            || admitted_join_shape(ast, plan, family, &Default::default()))
     {
         return None;
     }

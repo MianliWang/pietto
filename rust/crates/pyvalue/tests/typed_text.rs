@@ -111,3 +111,13 @@ fn the_filesystem_codec_is_chosen_once() {
     assert_eq!(FsCodec::Host.decode(b"\x01"), PyStr::from_code_points([0x3001]).unwrap());
     assert_eq!(FsCodec::Host.encode(&PyStr::from("a")).unwrap_err().message, "hooked");
 }
+
+#[test]
+fn json_text_checks_syntax_without_number_or_object_conversion() {
+    use pyvalue::json_read::is_json_text;
+    assert!(is_json_text(&format!(r#" {{"x":{},"x":[1.23e9999,"雪",null]}} "#, "9".repeat(5000))));
+    assert!(is_json_text("null"));
+    for bad in ["", "NaN", "-Infinity", "[1,]", "null null", "{\"x\":Infinity}", "[00]", "1e", "\"\\x\""] {
+        assert!(!is_json_text(bad), "{bad}");
+    }
+}

@@ -271,18 +271,6 @@ pub fn _schema_is_complete(key: &CapabilityKey) -> bool {
     }
 }
 
-/// The MySQL scalar-function lowering gaps of `_unknown_reason`.
-const MYSQL_SCALAR_GAPS: &[(&str, &str, &[&str])] = &[
-    ("Decimal", "round", &["Decimal", "unknown"]),
-    ("Decimal", "round", &["Int", "Decimal", "unknown"]),
-    ("Float", "round", &["Float", "unknown"]),
-    ("Text", "date_trunc", &["Date", "Date", "unknown"]),
-    ("Text", "date_trunc", &["Timestamp", "Timestamp", "unknown"]),
-    ("Text", "concat", &["Text", "Text", "unknown"]),
-    ("Text", "lpad", &["Int", "Text", "Text", "unknown"]),
-    ("Date", "add_months", &["Int", "Date", "unknown"]),
-];
-
 /// py: `semantic/capability_signatures.py:1235`
 pub fn _unknown_reason(key: &CapabilityKey) -> Option<CapabilityReasonCode> {
     let subject = key.subject.as_deref();
@@ -305,22 +293,6 @@ pub fn _unknown_reason(key: &CapabilityKey) -> Option<CapabilityReasonCode> {
     }
     let mysql_expression =
         context == Some("expression") && dialect == Some("mysql") && key.extension.is_none();
-    if key.domain == CapabilityDomain::ScalarFunction
-        && mysql_expression
-        && subject == Some("Text")
-        && operation == Some("matches")
-        && operands_are(key, &["Text", "Bool", "unknown"])
-    {
-        return Some(CapabilityReasonCode::DialectLoweringGap);
-    }
-    if key.domain == CapabilityDomain::ScalarFunction
-        && dialect == Some("mysql")
-        && MYSQL_SCALAR_GAPS.iter().any(|(s, o, ops)| {
-            subject == Some(*s) && operation == Some(*o) && operands_are(key, ops)
-        })
-    {
-        return Some(CapabilityReasonCode::DialectLoweringGap);
-    }
     if key.domain == CapabilityDomain::Conversion
         && mysql_expression
         && subject == Some("Int")

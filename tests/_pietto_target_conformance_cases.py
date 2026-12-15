@@ -977,14 +977,25 @@ def checked_bigint_expectation(target, case, variant):
     return rows, label
 
 
-def between_rows(target):
-    return [
-        [_bool(target, int(row[1]["value"]) in {0, 1})] for row in emission_rows(target)
+BOOL_PROJECTIONS = {"between": "inside", "bool_comparison": "same"}
+
+
+def bool_projection(target, variant):
+    # flag == flag is true even for false, and unknown for NULL.
+    rows = [
+        [
+            _bool(
+                target,
+                int(row[1]["value"]) in {0, 1}
+                if variant == "between"
+                else None
+                if row[2] == NULL
+                else True,
+            )
+        ]
+        for row in emission_rows(target)
     ]
-
-
-def between_metadata(target):
-    return [16 if target == "postgres" else 8]
+    return rows, BOOL_PROJECTIONS[variant], 16 if target == "postgres" else 8
 
 
 def emission_setup_parameters(target):
@@ -2681,16 +2692,16 @@ def check_emission_variant(observation, document, target, case_id, variant_name)
         ):
             raise ValueError("checked bigint typed BAG or metadata mismatch")
         return
-    if (case_id, variant_name) == ("V_row_blocked", "between"):
+    if case_id == "V_row_blocked" and variant_name in BOOL_PROJECTIONS:
+        expected, label, code = bool_projection(target, variant_name)
         if (
             Counter(json.dumps(row, sort_keys=True) for row in observation["rows"])
-            != Counter(json.dumps(row, sort_keys=True) for row in between_rows(target))
-            or [m[0] for m in observation["metadata"]] != ["inside"]
-            or [m[1] for m in observation["metadata"]] != between_metadata(target)
+            != Counter(json.dumps(row, sort_keys=True) for row in expected)
+            or [m[:2] for m in observation["metadata"]] != [[label, code]]
             or [(c["label"], c["logical_type"]["name"]) for c in document["columns"]]
-            != [("inside", "Bool")]
+            != [(label, "Bool")]
         ):
-            raise ValueError("between typed BAG or metadata mismatch")
+            raise ValueError(f"{variant_name} typed BAG or metadata mismatch")
         return
     if (case_id, variant_name) == ("L_relation_membership", "select_truth"):
         expected_rows = membership_truth_rows(target)

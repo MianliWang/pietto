@@ -193,11 +193,43 @@ REPRESENTATIONS = {
         },
     },
     "Bool": {"storage": {"kind": "sqlite_bool01"}, "domain": {"kind": "bool01"}},
+    "Bytes": {"storage": {"kind": "sqlite_blob"}, "domain": {"kind": "bytes"}},
     "Float": {
         "storage": {"kind": "sqlite_real"},
         "domain": {"kind": "finite_float", "format": "binary64"},
     },
 }
+BLOB_FIELDS = (("id", "Int", False), ("x", "Bytes", True), ("y", "Bytes", False))
+BLOB_HEADER = """shape Content:
+    id: Int
+    x: Bytes | None
+    y: Bytes
+
+source orders: Content = sqlite.table("orders")
+"""
+BLOB_QUERY = """query q:
+    from orders
+    select:
+        x
+        equal = x == y
+        different = x != y
+        missing = x is None
+        present = x is not None
+    order by id
+"""
+BLOB_SCHEMA = "CREATE TABLE orders(id INTEGER NOT NULL, x BLOB, y BLOB NOT NULL) STRICT"
+BLOB_ROWS = (
+    (1, b"\x00\xff", b"\x00\xff"),
+    (2, b"", b"\x00"),
+    (3, None, b""),
+    (4, b"A", b"a"),
+)
+BLOB_EXPECTED = (
+    (b"\x00\xff", True, False, False, True),
+    (b"", False, True, False, True),
+    (None, None, None, True, False),
+    (b"A", False, True, False, True),
+)
 FIELDS = (
     ("id", "Int", False),
     ("amount", "Int", False),

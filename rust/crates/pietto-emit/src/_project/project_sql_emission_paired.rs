@@ -549,14 +549,15 @@ pub const _COMPILED_NAMES: &[(&str, &[&[&str]])] = &[
 /// py: `_project/project_sql_emission_paired.py:401`
 /// `with closed(): body()`: read every statement as main does (`rows.AS_MAIN`).
 pub fn closed<T>(body: impl FnOnce() -> T) -> T {
-    use crate::_project::project_sql_emission_rows::AS_MAIN;
-    struct Reset(bool);
+    use crate::_project::project_sql_emission_rows::{AS_MAIN, RECOVERY_PROFILE};
+    struct Reset(bool, bool);
     impl Drop for Reset {
         fn drop(&mut self) {
-            AS_MAIN.with(|flag| flag.set(self.0));
+            AS_MAIN.set(self.0);
+            RECOVERY_PROFILE.set(self.1);
         }
     }
-    let _reset = Reset(AS_MAIN.with(|flag| flag.replace(true)));
+    let _reset = Reset(AS_MAIN.replace(true), RECOVERY_PROFILE.replace(true));
     body()
 }
 

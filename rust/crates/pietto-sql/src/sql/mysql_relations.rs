@@ -32,7 +32,7 @@ use crate::sql::relations::{
     _validate_exists_targets, Relations, Sources, alias_cte_outputs, casefold,
     has_untyped_result_predicate, hidden_table_read, is_window, order_output_positions,
     qualify_alias_captured_order_fields, relation_expressions, render_group_key, render_limit,
-    render_order_item, unnamed_output_read, validate_grouped_relation,
+    render_order_item, select_keyword, unnamed_output_read, validate_grouped_relation,
     validate_window_clause_boundaries,
 };
 use crate::sql::render::{SqlError, SqlErrorKind, SqlResultOf, from_py_error};
@@ -103,9 +103,6 @@ pub fn render_mysql_relation(
     _include_dependencies: bool,
     _derived: Option<&str>,
 ) -> SqlResultOf<String> {
-    if relation.distinct.is_some() {
-        return Err(mysql_error("single-file DISTINCT requires PostgreSQL"));
-    }
     // From the whole relation: a QUALIFY outer stage keeps its `any` reads.
     let dependencies = if _include_dependencies {
         _relation_dependencies(relation, relations).map_err(as_mysql)?
@@ -242,7 +239,7 @@ pub fn render_mysql_relation(
         })
         .collect::<SqlResultOf<Vec<_>>>()?
         .join(",\n");
-    let mut lines = vec!["SELECT".to_owned(), projection_sql];
+    let mut lines = vec![select_keyword(&relation).to_owned(), projection_sql];
     if join_lines.is_empty() {
         lines.push(format!(
             "FROM {}",

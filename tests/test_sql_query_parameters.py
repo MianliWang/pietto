@@ -24,6 +24,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
+import _pietto_sql_emission as probe
 from _pietto_sql_query_parameters import (
     typed_case,
 )
@@ -37,6 +38,44 @@ EXITS = {"VERIFIED": 0, "BLOCKED": 1, "INPUT_REJECTED": 2}
 BATCH_PUBLICATION = sys.platform == "linux" or (
     sys.platform == "win32" and sys.version_info >= (3, 12, 4)
 )
+
+
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+def test_mysql_uuid_anchors_keep_parameter_order_and_byte_order(tmp_path, policy):
+    typed_case(
+        tmp_path,
+        "mysql",
+        """query result(wanted: UUID, other: UUID, unset: UUID | None):
+    from rows
+    where u == wanted
+    select:
+        u
+        echoed = wanted
+        second = other
+        empty_uuid = unset
+""",
+    )
+    data = compile_sql(
+        tmp_path / "mysql",
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="mysql",
+        emission_contract="contract.json",
+        literal_policy=policy,
+    ).document
+    result = probe.decode_public(data)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count("UUID_TO_BIN(?, 0)") == 4
+    uses = result["parameter_uses"]
+    assert [use["owner"]["parameter"] for use in uses] == [0, 0, 1, 2]
+    assert all(use["physical_type"] == "my_uuid_bytes" for use in uses)
+    assert [c["representation"]["nullable"] for c in result["columns"]] == [
+        False,
+        False,
+        False,
+        True,
+    ]
 
 
 class _Run(NamedTuple):

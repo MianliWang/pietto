@@ -216,7 +216,84 @@ query result:
 """
     source["relation"]["name"] = "uuid_wrong" if variant == "varbinary" else "uuid_rows"
     body = forwarded if variant == "forwarded" else mixed
+    if variant == "parameter":
+        contract["environment"].append(
+            dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+        )
+        body = """query result(wanted: UUID, other: UUID, unset: UUID | None):
+    from rows
+    where identifier == wanted
+    select:
+        identifier
+        echoed = wanted
+        second = other
+        empty_uuid = unset
+"""
     return {"main.pietto": header + body}, json.dumps(contract), "preserve_literals"
+
+
+def documents(target: str, variant: str) -> tuple[dict, str, str]:
+    """Direct binary, JSON and UUID fields on the same real source."""
+    import _pietto_sql_emission as emission
+
+    source = f"""shape Row:
+    id: Int
+    raw: Bytes | None
+    other: Bytes | None
+    doc: Json | None
+    ident: UUID | None
+source rows: Row = {target}.table("documents")
+query result:
+    from rows
+    select:
+        id
+        raw
+        doc
+        ident
+        absent = doc is None
+        missing = raw is None
+        same = raw == other
+        different = raw != other
+    order by id
+"""
+    pg = target == "postgres"
+    contract = json.loads(emission.fixture(target)["contract"])
+    contract["environment"].append(
+        dict(
+            key="identifier_case",
+            scope="statement",
+            value="quoted_exact" if pg else "lower_case_table_names=0",
+        )
+    )
+    key = emission._int_field(
+        target, "id", "id", nullable=False, low=-(1 << 31), high=(1 << 31) - 1, width=32
+    )
+    binary = dict(kind="pg_bytea" if pg else "my_blob")
+    if variant == "varbinary":
+        binary = dict(kind="my_varbinary", length=16)
+    json_kind = "pg_" + variant if pg else "my_json"
+    fields = [key]
+    for name, storage, domain in (
+        ("raw", binary, dict(kind="bytes")),
+        ("other", binary, dict(kind="bytes")),
+        ("doc", dict(kind=json_kind), dict(kind="json")),
+        (
+            "ident",
+            dict(kind="pg_uuid" if pg else "my_uuid_bytes"),
+            dict(kind="uuid", encoding="standard_bytes"),
+        ),
+    ):
+        fields.append(
+            dict(
+                name=name,
+                column=name,
+                representation=dict(storage=storage, domain=domain, nullable=True),
+            )
+        )
+    contract["sources"] = [
+        emission._declared_source(target, "rows", "docs_" + variant, fields)
+    ]
+    return {"main.pietto": source}, json.dumps(contract), "preserve_literals"
 
 
 # The text values keep their scale independently of Python's Decimal context.
@@ -239,11 +316,31 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             CASES
             + tuple(
                 ("uuid_window", variant)
-                for variant in ("mixed", "forwarded", "varbinary")
+                for variant in ("mixed", "forwarded", "varbinary", "parameter")
             )
             + tuple(("decimal_sum", variant) for variant in MYSQL_SUMS)
+            + tuple(
+                ("analytics", variant)
+                for variant in (
+                    "mixed",
+                    "empty",
+                    "window",
+                    "navigation",
+                    "strings",
+                    "strings_bound",
+                )
+            )
+            + (("calendar", "preserve_literals"), ("calendar", "bind_safe_literals"))
+            + (
+                ("arithmetic", "preserve_literals"),
+                ("arithmetic", "bind_safe_literals"),
+                ("rounding", "preserve_literals"),
+                ("rounding", "bind_safe_literals"),
+                ("documents", "blob"),
+                ("documents", "varbinary"),
+            )
         )
-    return CASES
+    return CASES + (("documents", "json"), ("documents", "jsonb"))
 
 
 def write_cases(
@@ -254,8 +351,58 @@ def write_cases(
 
     cells = []
     for index, (case, variant) in enumerate(names):
-        if case == "uuid_window":
+        root = work / f"c{index:02d}"
+        root.mkdir()
+        if case == "documents":
+            files, contract, policy = documents(target, variant)
+        elif case == "uuid_window":
             files, contract, policy = _mysql_uuid_window(variant)
+        elif case == "calendar":
+            policy = variant
+            protocol = dict(
+                key="parameter_protocol", scope="statement", value="mysql_prepared"
+            )
+            files, raw = emission.temporal_project(
+                root,
+                target,
+                """    from rows
+    where date_of(now()) == date_of(now())
+    select:
+        first_day = date_trunc("month", d)
+        next_month = add_months(d, 1)
+        previous = add_months(d, delta)
+        minute_start = date_trunc("minute", ts)
+        day_start = date_trunc("day", date_trunc("hour", ts))
+""",
+                fields=(
+                    ("d", "Date", True),
+                    ("ts", "Timestamp", True),
+                    ("delta", "Int", True),
+                ),
+                entry="query result:",
+                environment=(protocol,) if policy == "bind_safe_literals" else (),
+            )
+            declaration = json.loads(raw)
+            declaration["sources"][0]["relation"]["name"] = "calendar_rows"
+            contract = json.dumps(declaration)
+        elif case in {"arithmetic", "rounding"}:
+            build = (
+                emission.mysql_arithmetic
+                if case == "arithmetic"
+                else emission.mysql_rounding
+            )
+            source, declaration = build(variant)
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), variant
+        elif case == "analytics":
+            source, declaration = emission.mysql_analytics(variant)
+            files = {"main.pietto": source}
+            contract = json.dumps(declaration)
+            policy = (
+                "bind_safe_literals"
+                if variant == "strings_bound"
+                else "preserve_literals"
+            )
         elif case == "decimal_sum":
             precision, scale, _, _ = MYSQL_SUMS[variant]
             source, declaration = emission.mysql_decimal_sum(
@@ -273,8 +420,6 @@ def write_cases(
             item = sa.fixture(target, case, variant)
             files = emission.source_files(item["source"])
             contract, policy = item["contract"], item.get("policy", "preserve_literals")
-        root = work / f"c{index:02d}"
-        root.mkdir()
         (root / "pietto.toml").write_text(emission.CONFIG)
         for name, text in sorted(files.items()):
             if Path(name).name != name or not name.endswith(".pietto"):
@@ -327,11 +472,18 @@ def _schema(schema: Any) -> list[list[Any]]:
     return [[field.name, str(field.type), field.nullable] for field in schema]
 
 
-def _read(e: Any, pa: Any, query: Any, route: str, inputs: tuple) -> dict[str, Any]:
+def _read(
+    e: Any, pa: Any, query: Any, route: str, inputs: tuple, parameters=None
+) -> dict[str, Any]:
     access, premise, limits = inputs
     try:
         handle = e.execute(
-            query, route=route, access=access, premise=premise, limits=limits
+            query,
+            route=route,
+            access=access,
+            premise=premise,
+            limits=limits,
+            parameters=parameters,
         )
     except BaseException as error:
         return {"refused": _raised(error)}
@@ -420,6 +572,13 @@ def worker() -> int:
             facts[cell["key"]] = {"compile": {"status": "refused", **_raised(error)}}
             continue
         document = json.loads(query.emission)  # pyright: ignore[reportArgumentType]
+        parameters = None
+        if cell["key"] == "uuid_window-parameter":
+            parameters = dict(
+                wanted=UUID(int=1),
+                other=UUID("fedcba98-7654-3210-ba98-76543210fedc"),
+                unset=None,
+            )
         facts[cell["key"]] = {
             "compile": {
                 "status": "compiled",
@@ -428,7 +587,8 @@ def worker() -> int:
                 "parameters": [list(item) for item in query.parameters],
             },
             "routes": {
-                route: _read(e, pa, query, route, inputs) for route in config["routes"]
+                route: _read(e, pa, query, route, inputs, parameters)
+                for route in config["routes"]
             },
         }
     descriptor = os.open(config["output"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -464,9 +624,85 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
 
                     _configure_tls(resource)
                 setup_target(resource)
-                if target == "mysql":
-                    from _pietto_execution_source_assurance_probe import manager
+                from _pietto_execution_source_assurance_probe import manager
 
+                pg = target == "postgres"
+                for variant in ("json", "jsonb") if pg else ("blob", "varbinary"):
+                    table = ("public." if pg else "phase66.") + "docs_" + variant
+                    binary = (
+                        "BYTEA"
+                        if pg
+                        else "BLOB"
+                        if variant == "blob"
+                        else "VARBINARY(16)"
+                    )
+                    doc = variant if pg else "JSON"
+                    ident = "UUID" if pg else "BINARY(16)"
+                    manager(
+                        resource,
+                        f"CREATE TABLE {table} (id INT PRIMARY KEY, raw {binary}, "
+                        f"other {binary}, doc {doc}, ident {ident})",
+                    )
+                    if pg:
+                        manager(resource, f"GRANT SELECT ON {table} TO pietto_query")
+
+                    def literal(data):
+                        return f"decode('{data}', 'hex')" if pg else f"X'{data}'"
+
+                    token = "fedcba98-7654-3210-ba98-76543210fedc"
+                    uuid = f"'{token}'" if pg else f"UUID_TO_BIN('{token}', 0)"
+                    manager(
+                        resource,
+                        f"INSERT INTO {table} VALUES "
+                        f"(1,{literal('00ff61')},{literal('00ff61')},'null',{uuid}),"
+                        f'(2,{literal("")},{literal("00")},\'{{"b":2,"a": 3}}\',NULL),'
+                        "(3,NULL,NULL,NULL,NULL),"
+                        f"(4,{literal('5c')},{literal('5c00')},'false',NULL)",
+                    )
+
+                if target == "mysql":
+                    manager(
+                        resource,
+                        "CREATE TABLE phase66.rounding (id BIGINT PRIMARY KEY, "
+                        "money DECIMAL(9,2), ratio DOUBLE)",
+                    )
+                    manager(
+                        resource,
+                        "INSERT INTO phase66.rounding VALUES "
+                        "(1,15.25,2.5),(2,-15.25,-2.5),(3,9999999.99,0.49999999999999994e0),"
+                        "(4,-9999999.99,-0.5),(5,NULL,NULL)",
+                    )
+                    manager(
+                        resource,
+                        "CREATE TABLE phase66.arithmetic (id BIGINT PRIMARY KEY, "
+                        "money DECIMAL(9,2), rate DECIMAL(7,3))",
+                    )
+                    manager(
+                        resource,
+                        "INSERT INTO phase66.arithmetic VALUES "
+                        "(-2,1.20,0.125),(3,-2.00,NULL),(4,NULL,-2.200)",
+                    )
+                    manager(
+                        resource,
+                        "CREATE TABLE phase66.calendar_rows (d DATE, ts DATETIME(6), delta INT)",
+                    )
+                    manager(
+                        resource,
+                        "INSERT INTO phase66.calendar_rows VALUES "
+                        "('2024-01-31','2024-02-29 23:59:59.999999',-1),"
+                        "('2000-02-29','1000-01-01 00:00:00.000001',NULL),(NULL,NULL,1)",
+                    )
+                    manager(
+                        resource,
+                        "CREATE TABLE phase66.analytics (id INT PRIMARY KEY, qty SMALLINT, "
+                        "flag TINYINT, text VARCHAR(64) CHARACTER SET utf8mb4 "
+                        "COLLATE utf8mb4_0900_bin NOT NULL)",
+                    )
+                    manager(
+                        resource,
+                        "INSERT INTO phase66.analytics VALUES (1,-32768,1,'a'),"
+                        "(2,NULL,NULL,'a'),(3,32767,0,'a'),(4,4,1,'a '),(5,4,1,'a')",
+                    )
                     for variant, (precision, scale, values, _) in MYSQL_SUMS.items():
                         table = "phase66.amount_" + variant
                         required = " NOT NULL" if variant == "carry" else ""
@@ -537,11 +773,141 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     """Expected Python rows and whether their order is declared."""
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
+    if case == "documents":
+        obj = '{"b":2,"a": 3}' if variant == "json" else '{"a": 3, "b": 2}'
+        token = UUID("fedcba98-7654-3210-ba98-76543210fedc")
+        return [
+            (1, b"\x00\xffa", "null", token, False, False, True, False),
+            (2, b"", obj, None, False, False, False, True),
+            (3, None, None, None, True, True, None, None),
+            (4, b"\\", "false", None, False, False, False, True),
+        ], True
+    if case == "rounding":
+        return [
+            (
+                1,
+                Decimal("15"),
+                Decimal("15.3"),
+                Decimal("20"),
+                Decimal("15.25"),
+                3.0,
+                -3.0,
+                4.0,
+            ),
+            (
+                2,
+                Decimal("-15"),
+                Decimal("-15.3"),
+                Decimal("-20"),
+                Decimal("-15.25"),
+                -3.0,
+                -3.0,
+                4.0,
+            ),
+            (
+                3,
+                Decimal("10000000"),
+                Decimal("10000000.0"),
+                Decimal("10000000"),
+                Decimal("9999999.99"),
+                0.0,
+                -3.0,
+                4.0,
+            ),
+            (
+                4,
+                Decimal("-10000000"),
+                Decimal("-10000000.0"),
+                Decimal("-10000000"),
+                Decimal("-9999999.99"),
+                -1.0,
+                -3.0,
+                4.0,
+            ),
+            (5,) + (None,) * 5 + (-3.0, 4.0),
+        ], True
+    if case == "arithmetic":
+        return [
+            (
+                -2,
+                Decimal("1.325"),
+                Decimal("-1.075"),
+                Decimal("-2.40"),
+                Decimal("-0.80"),
+                Decimal("-1.20"),
+                Decimal("1.20"),
+                Decimal("2.40"),
+                Decimal("2.20"),
+            ),
+            (
+                3,
+                None,
+                None,
+                Decimal("-6.00"),
+                Decimal("1.00"),
+                Decimal("2.00"),
+                Decimal("-2.00"),
+                Decimal("-4.00"),
+                Decimal("-1.00"),
+            ),
+            (4,) + (None,) * 8,
+        ], True
+    if case == "calendar":
+        return [
+            (
+                date(2024, 1, 1),
+                date(2024, 2, 29),
+                date(2023, 12, 31),
+                datetime(2024, 2, 29, 23, 59),
+                datetime(2024, 2, 29),
+            ),
+            (
+                date(2000, 2, 1),
+                date(2000, 3, 29),
+                None,
+                datetime(1000, 1, 1),
+                datetime(1000, 1, 1),
+            ),
+            (None,) * 5,
+        ], False
+    if case == "analytics":
+        if variant in ("strings", "strings_bound"):
+            return [
+                (i, text + "雪é" + text, text.rjust(2, "雪"), None, ordered, True)
+                for i, text, ordered in (
+                    (1, "a", False),
+                    (2, "a", None),
+                    (3, "a", True),
+                    (4, "a ", False),
+                    (5, "a", False),
+                )
+            ], True
+        if variant == "navigation":
+            return [
+                (1, "雪" * 22, "a"),
+                (2, "a", "a"),
+                (3, "a", "a "),
+                (4, "a", "a"),
+                (5, "a ", "a'b"),
+            ], True
+        if variant == "window":
+            return [
+                (1, 0, 0, None, None),
+                (2, 1, 1, -32768, 1),
+                (3, 1, 0, None, 2),
+                (4, 1, 1, 32767, 3),
+                (5, 1, 1, 4, 4),
+            ], True
+        if variant == "empty":
+            return [(0, False, True, 0)], False
+        return [(3, True, False, 3)], False
     if case == "decimal_sum":
         value = MYSQL_SUMS[variant][-1]
         return [(None if value is None else Decimal(value),)], False
     if case == "uuid_window":
         a, b, c = (UUID(int=i) for i in (1, 2, 3))
+        if variant == "parameter":
+            return [(a, a, UUID("fedcba98-7654-3210-ba98-76543210fedc"), None)], False
         if variant == "forwarded":
             return [(None,), (a,)], False
         if variant == "mixed":
@@ -583,11 +949,88 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+    if case == "documents":
+        return [
+            ["id", "int32", False],
+            ["raw", "binary", True],
+            ["doc", "string", True],
+            ["ident", "extension<arrow.uuid>", True],
+            ["absent", "bool", False],
+            ["missing", "bool", False],
+            ["same", "bool", True],
+            ["different", "bool", True],
+        ]
+    if case == "rounding":
+        return [
+            ["id", "int64", False],
+            ["units", "decimal128(8, 0)", True],
+            ["tenths", "decimal128(9, 1)", True],
+            ["tens", "decimal128(8, 0)", True],
+            ["cents", "decimal128(9, 2)", True],
+            ["nearest", "double", True],
+            ["lower_tie", "double", False],
+            ["upper_tie", "double", False],
+        ]
+    if case == "arithmetic":
+        return [
+            ["id", "int64", False],
+            ["plus", "decimal128(11, 3)", True],
+            ["minus", "decimal128(11, 3)", True],
+            ["extended", "decimal128(28, 2)", True],
+            ["adjusted", "decimal128(22, 2)", True],
+            ["credit", "decimal128(9, 2)", True],
+            ["debit", "decimal128(9, 2)", True],
+            ["twice", "decimal128(29, 2)", True],
+            ["more", "decimal128(23, 2)", True],
+        ]
+    if case == "calendar":
+        return [
+            ["first_day", "date32[day]", True],
+            ["next_month", "date32[day]", True],
+            ["previous", "date32[day]", True],
+            ["minute_start", "timestamp[us]", True],
+            ["day_start", "timestamp[us]", True],
+        ]
+    if case == "analytics":
+        if variant in ("strings", "strings_bound"):
+            return [
+                ["id", "int32", False],
+                ["joined", "string", False],
+                ["padded", "string", False],
+                ["missing", "string", True],
+                ["ordered", "bool", True],
+                ["same", "bool", False],
+            ]
+        if variant == "navigation":
+            return [
+                ["id", "int32", False],
+                ["prev", "string", False],
+                ["following", "string", False],
+            ]
+        if variant == "window":
+            return [
+                ["id", "int32", False],
+                ["n", "int64", False],
+                ["present", "int64", False],
+                ["least_qty", "int64", True],
+                ["last_id", "int64", True],
+            ]
+        return [
+            ["n", "int64", False],
+            ["passed", "bool", False],
+            ["unanimous", "bool", False],
+            ["pairs", "int64", False],
+        ]
     if case == "decimal_sum":
         precision, scale, _, _ = MYSQL_SUMS[variant]
         width = 128 if precision <= 16 else 256
         return [["total", f"decimal{width}({precision + 22}, {scale})", True]]
     if case == "uuid_window":
+        if variant == "parameter":
+            return [
+                [name, "extension<arrow.uuid>", name == "empty_uuid"]
+                for name in ("identifier", "echoed", "second", "empty_uuid")
+            ]
         labels = (
             ("previous",)
             if variant == "forwarded"
@@ -658,7 +1101,17 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
         compiled = fact["compile"]
         want = (
             "VERIFIED"
-            if case.startswith("R2_") or case in {"uuid_window", "decimal_sum"}
+            if case.startswith("R2_")
+            or case
+            in {
+                "uuid_window",
+                "decimal_sum",
+                "analytics",
+                "calendar",
+                "arithmetic",
+                "rounding",
+                "documents",
+            }
             else emission.expected_status(case, variant, target)
         )
         if want != "VERIFIED":

@@ -30,6 +30,8 @@ const FAMILY: &str = "duckdb";
 pub const ARROW: &[(&str, &[&str])] = &[
     ("arrow_int64", &["int64"]),
     ("arrow_string", &["string"]),
+    ("arrow_binary", &["binary"]),
+    ("arrow_json_utf8", &["string"]),
     ("arrow_bool", &["bool_"]),
     ("arrow_float64", &["float64"]),
     ("arrow_date32", &["date32"]),
@@ -56,7 +58,8 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
     };
     Ok(match (kind, decimal) {
         ("arrow_int64", None) => DataType::Int64,
-        ("arrow_string", None) => DataType::Utf8,
+        ("arrow_string" | "arrow_json_utf8", None) => DataType::Utf8,
+        ("arrow_binary", None) => DataType::Binary,
         ("arrow_bool", None) => DataType::Boolean,
         ("arrow_float64", None) => DataType::Float64,
         ("arrow_date32", None) => DataType::Date32,

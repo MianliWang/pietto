@@ -20,11 +20,14 @@ Tier 2 adds `Date`, `Timestamp` and `Decimal(p, s)` fields with
 `p` at most 38, read, grouped, ordered, counted, compared in a `where` with
 literals and parameters of their type and taken by `min` and `max`; `Int`
 and `Float` arithmetic in the final projection ([arithmetic](#arithmetic));
-several sources joined by `inner` and `left` equality JOINs over a tuple of
+several sources joined by equality, cross and backward asof JOINs over a tuple of
 input tables ([admission](#admission)); and it reads every result in
 batches. The current route also admits matching `Decimal(p, s)` equality
 keys and native Decimal sums of direct fields from one source read without
-JOINs. It refuses an input table of more than 1,048,576 rows, or inputs
+JOINs. It also admits `select distinct`, direct `count_distinct` arguments,
+same-type field comparisons, Boolean reads, inclusive ranges, value lists
+and the [scalar expressions](#scalar-expressions) below.
+It refuses an input table of more than 1,048,576 rows, or inputs
 whose selected columns measure more than 256 MiB together
 ([capture](#capture)). B1 and both tiers of B2 are qualified only for
 `duckdb` `2.0.1` with `pyarrow` `26.0.1` on CPython 3.13 (`0.2.3`: 3.12 and
@@ -120,24 +123,38 @@ attempt on 2026-12-09).
 | Admission | Exact limit |
 | --- | --- |
 | Project and source | An explicit-module project (`schema_version = 2`), or from `0.2.5` for emission and execution a package-root project (`schema_version = 4`, [Compiling a package-root project](../project-package.md#compiling-a-package-root-project)), whose statement reads one or more sources, each declared `source x: Shape = duckdb.arrow("key")`. The key is one non-empty string literal, used exactly: no normalization, trimming or case folding. Two sources may have one key, and one source may be read twice through a row-input alias; each is still a read of its own. |
-| JOINs | The first source read, then each further source read joined to the rows so far by `inner join` or `left join`, in the order written; each JOIN's `on` is one `==`, or an `and` of several, each between a direct read of a field of the joined source read and a direct read of a field of an earlier source read, both of one type (`Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Decimal(p, s)`), optional or not. Decimal keys must agree on both precision and scale. A `Float` key matches `-0.0` with `0.0`, and a NULL key matches nothing (*derived*). A row-input alias (`let c = customers`, then `inner join c on ...`) is a read of its source like any other, so one source read twice, such as a self-join of `customers` through that alias, is two reads, each with fields and a registered name of its own, over one input, as two sources with one key are (D79.29). `right`, `full` and `cross` JOINs, an `any(...)` filter before or after the JOINs, any other `on`, such as `<`, `or`, a literal or a test of one side only, and mismatched types stay refused. The language's fan-out laws still apply: a `sum` or a `count(field)` over JOIN rows needs the language's fan-out proof, such as `on` keys that match a declared unique key of the joined source, or a non-null declared unique key of the joined source that the `group by` holds whole, while `count()`, `min` and `max` need none (PIE-S2333, [Aggregates](../language.md#aggregates-and-grouping)). The number of sources has no limit of its own beyond `columns`, `nodes` and the capture limits (D79.17, D79.28, D79.29). |
-| Relational shape | The source reads and their JOINs, then at most one `where`, at most one `group by`, the final projection, at most one `having`, at most one `order by` and at most one `limit`. The `where` and the `having` are predicates, as the next row states. No relation `let`, derived source, JOIN that the JOINs row does not admit, window, `qualify`, `distinct`, set operation, typed VALUES body or table function. |
-| Predicates | A `where` reads fields of the read sources and a `having` reads the query's selected outputs. Each is built from comparisons `a <op> b`, where `<op>` is `==`, `!=`, `<`, `<=`, `>` or `>=`, one side is a direct read (of a source field in `where`, of a selected output in `having`), the other is a literal or a parameter read, and both have one type, `Int`, `Text`, `Bool` or `Float`, or in a `where` also `Date`, `Timestamp` or one `Decimal(p, s)` (the next row gives the literals they take); in a `where` also from `x is None` and `x is not None` of such a read; and from `and` and `or` of these, and in a `where` also `not`. The language refuses a NULL test, `not` and a unary `-` or `+` in a `having` on every target (PIE-S2327), so a `having` compares outputs with unsigned literals and parameters only. A comparison of two reads, of an `Int` with a `Float`, or of a `Decimal` with an `Int` or `Float` read or parameter or with a `Decimal` of another precision or scale, a `having` comparison of a `Date`, `Timestamp` or `Decimal` output, such as `min(day)`, and a bare `Bool` read used as a test, such as `where flag`, stay refused, while `where flag == True` is admitted (*derived*: PL.47 names comparisons with literals and parameters). |
-| Literals | `Int`, `Float`, `Text` and `Bool` literals. An explicit-module project has no constants (PIE-S2392, [Top-level constants](../language.md#top-level-constants)), and the language reads a sign before a number as a unary operator, so in a `where`, and as an operand of selected arithmetic (such as `price * -2.0`), a unary `-` whose operand is an `Int` or `Float` literal is admitted as one signed literal, that literal's negation, such as `-5`, or `-0.0`, a negative zero (*derived*). Every other unary `-` or `+`, such as `-amount`, `+5` or `- -5`, is a computed value and stays refused; in a `having` the language refuses every unary operator (PIE-S2327), and a parameter carries a negative bound there. A `Text` literal that holds NUL is refused (rule 8b). A `Date` or `Timestamp` read compares with a `Text` literal that spells one value of its type as a [top-level constant](../language.md#top-level-constants) does: `"YYYY-MM-DD"` from 1000-01-01 to 9999-12-31, or `"YYYY-MM-DD HH:MM:SS"` with up to six fractional digits from 1000-01-01 00:00:00 to 9999-12-31 23:59:59.499999; any other text, such as `"2024-02-30"`, a date for a `Timestamp` or a `T` separator, is refused (rule 8) (*derived*). A `Decimal(p, s)` read compares with an `Int` or `Float` literal, signed or not, read as the exact decimal number that it writes, an `Int` literal's value or a `Float` literal's source text (D76.02 E8), whose own precision `q` and scale `t`, its digits and its fractional digits, fit with `p` and `s` in 38 digits, `max(p − s, q − t) + max(s, t) <= 38`; another such literal is refused (rule 8), and so is a `Float` literal of an inlined `def` body, whose copy has the call's location rather than its source text (*derived*). |
-| Projection | Without `group by` or an aggregate: direct reads of source fields. With either: direct reads of `group by` keys and the aggregates `count()`, `count(f)`, `sum(f)` of an `Int` field `f` or, with exactly one source read and no JOINs, a `Decimal(p, s)` field `f`, and `min(f)` and `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field `f`, each over a direct read of a source field. Also arithmetic ([below](#arithmetic)): `a + b`, `a - b` and `a * b` of two `Int` or two `Float` operands, and `-a` and `+a` of a `Float`, each operand a direct read of a source field (of a `group by` key, when the statement groups or aggregates), a literal, a signed literal as the literals row states (`price * -2.0`) or a parameter, and one at least a read: `-1.5` and `1 + 2` stay constants, refused as `1.5` is. In a grouped query the language refuses a parameter there (PIE-S2355). No other computed value, and no other aggregate: `avg`, `count_distinct`, `sum` of a `Float` or of a `Decimal` over JOIN rows and the rest stay refused; a computed value is no `order by` key, `having` operand, `group by` key or aggregate argument. |
+| JOINs | The first source read, then each further source read joined to the rows so far in the order written. An `inner join`, `left join`, `right join` or `full join` has an `on` that is one `==`, or an `and` of several, each between a direct read of a field of the joined source read and a direct read of a field of an earlier source read, both of one type (`Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Bytes` or `Decimal(p, s)`), optional or not. Decimal keys must agree on both precision and scale. A `Float` key matches `-0.0` with `0.0`, and a NULL key matches nothing (*derived*). A row-input alias (`let c = customers`, then `inner join c on ...`) is a read of its source like any other, so one source read twice, such as a self-join of `customers` through that alias, is two reads, each with fields and a registered name of its own, over one input, as two sources with one key are (D79.29). `cross join` takes no `on`. The two [backward asof JOINs](../language.md#backward-asof-join) additionally compare two `Date` or two `Timestamp` fields, including where the equality key list is empty. An `any(...)` filter before or after the JOINs, any other `on`, such as `<`, `or`, a literal or a test of one side only, and mismatched types stay refused. The language's fan-out laws still apply: a `sum` or a `count(field)` over JOIN rows needs the language's fan-out proof, such as `on` keys that match a declared unique key of the joined source, or a non-null declared unique key of the joined source that the `group by` holds whole, while `count()`, `min` and `max` need none (PIE-S2333, [Aggregates](../language.md#aggregates-and-grouping)). The number of sources has no limit of its own beyond `columns`, `nodes` and the capture limits (D79.17, D79.28, D79.29). |
+| Relational shape | The source reads and their JOINs, then at most one `where`, at most one `group by`, the final projection with optional `distinct`, at most one `having`, at most one `order by` and at most one `limit`. The `where` and the `having` are predicates, as the next row states. No relation `let`, derived source, JOIN that the JOINs row does not admit, window, `qualify`, set operation, typed VALUES body or table function. |
+| Predicates | A `where` reads fields of the read sources and a `having` reads the query's selected outputs. Each is built from comparisons `a <op> b`, where `<op>` is `==`, `!=`, `<`, `<=`, `>` or `>=`, one side is a direct read (of a source field in `where`, of a selected output in `having`), the other is a direct read, a literal or a parameter read, and both have one type, `Int`, `Text`, `Bool` or `Float`, or in a `where` also `Date`, `Timestamp` or one `Decimal(p, s)` (the next row gives the literals they take); in a `where` also from `x is None` and `x is not None` of such a read; and from `and` and `or` of these, and in a `where` also `not`. The language refuses a NULL test, `not` and a unary `-` or `+` in a `having` on every target (PIE-S2327), the checker's `having` restrictions still apply. A `where` also takes a Boolean field, a supported Boolean scalar, an inclusive chain `lo <= x <= hi` and `x in (...)` or `x not in (...)`. Here `x` is a direct read. Each non-NULL bound or option follows the same matching rule as a comparison. Decimal operands must fit a common exact width of at most 38 digits. A mixed `Int` and `Float` comparison, unequal Decimal field shapes, and a `having` comparison of a `Date`, `Timestamp` or `Decimal` output stay refused. |
+| Literals | `Int`, `Float`, `Text` and `Bool` literals. An explicit-module project has no constants (PIE-S2392, [Top-level constants](../language.md#top-level-constants)), and the language reads a sign before a number as a unary operator, so in a `where`, and as an operand of selected arithmetic (such as `price * -2.0`), a unary `-` whose operand is an `Int` or `Float` literal is admitted as one signed literal, that literal's negation, such as `-5`, or `-0.0`, a negative zero (*derived*). A sign applied to a direct read is also admitted in a projection under the [arithmetic rules](#arithmetic). Other forms such as `+5` or `- -5` stay refused; in a `having` the language refuses every unary operator (PIE-S2327), and a parameter carries a negative bound there. A `Text` literal that holds NUL is refused (rule 8b). A `Date` or `Timestamp` read compares with a `Text` literal that spells one value of its type as a [top-level constant](../language.md#top-level-constants) does: `"YYYY-MM-DD"` from 1000-01-01 to 9999-12-31, or `"YYYY-MM-DD HH:MM:SS"` with up to six fractional digits from 1000-01-01 00:00:00 to 9999-12-31 23:59:59.499999; any other text, such as `"2024-02-30"`, a date for a `Timestamp` or a `T` separator, is refused (rule 8) (*derived*). A `Decimal(p, s)` read compares with an `Int` or `Float` literal, signed or not, read as the exact decimal number that it writes, an `Int` literal's value or a `Float` literal's source text (D76.02 E8), whose own precision `q` and scale `t`, its digits and its fractional digits, fit with `p` and `s` in 38 digits, `max(p − s, q − t) + max(s, t) <= 38`; another such literal is refused (rule 8), and so is a `Float` literal of an inlined `def` body, whose copy has the call's location rather than its source text (*derived*). |
+| Projection | Without `group by` or an aggregate: direct reads of source fields. With either: direct reads of `group by` keys and the aggregates `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field `f` or, with exactly one source read and no JOINs, a `Decimal(p, s)` field `f`, `avg` of an `Int` or `Float`, `stddev`, `pstdev`, `variance` and `pvariance` of a `Float`, and `min(f)` and `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field `f`, each over a direct read of a source field. Also arithmetic ([below](#arithmetic)): `a + b`, `a - b`, `a * b`, `-a` and `+a` over `Int`, `Float` or exact Decimal operands, and integer `/` and `%` with a divisor proved nonzero, each operand a direct read of a source field (of a `group by` key, when the statement groups or aggregates), a literal, a signed literal as the literals row states (`price * -2.0`) or a parameter, and one at least a read: `-1.5` and `1 + 2` stay constants, refused as `1.5` is. In a grouped query the language refuses a parameter there (PIE-S2355). The [scalar expressions](#scalar-expressions) below are also admitted. Other computed values and aggregates including `avg` of a `Decimal` and `sum` of a `Decimal` over JOIN rows stay refused; a computed value is no `order by` key, `having` operand, `group by` key or aggregate argument. |
 | Grouping | Each `group by` key is a direct read of a source field of an admitted type (the columns row), optional or not. NULL keys form one group, and a `Float` key puts `-0.0` and `0.0` in one group (see [Float values](../language.md#float-values)). The number of keys has no limit of its own beyond `columns` and `nodes`. |
-| Order and limit | Each `order by` key has an admitted type and is ascending or descending. In a query without `group by` or an aggregate it is a direct read of a source field; a key that names an output other than the source field of that name, such as `order by label` after `label = note` or `order by more` after `more = amount + 1`, leaves the plan unavailable, so rule 5 refuses it. In a grouped query it is a selected `group by` key or aggregate: the language admits only a selected output there (PIE-S2321), and an arithmetic output, such as `order by r` after `r = price * 2.0`, is a computed key, which rule 8a refuses. With an aggregate and no `group by` the language refuses any `order by` (PIE-S2333). The `limit` is the static non-negative `Int` that the language takes, from 0 to 2^63−1 (PIE-S2307; PIE-S2355 for a parameter). |
-| Parameter | Any number of declared parameters, each non-null `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Decimal(p, s)` with `p` at most 38, each read at least once and only in `where` and `having` comparisons and as operands of selected arithmetic; one parameter may be read several times. A `Decimal` parameter compares only with a `Decimal` of its precision and scale, the law of PostgreSQL's `decimal_comparison_parameter_conflict` (here rule 8). Values bind through the existing exact binding (`execute(parameters=...)`, PIE-R1006). |
-| Columns | Source and result fields are `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp` or `Decimal(p, s)` with `p` at most 38, its precision and scale written in the field's type or the alias it uses, each with its compiled nullability, in source order. A plain `Decimal`, a `Decimal` with `p` above 38 and every other type are refused (rule 10). A `left join` makes the fields of its joined read nullable in the result, and so an arithmetic value with an operand among them. An arithmetic value is nullable when an operand is a field declared optional or one of a `left join`'s joined read; it takes no proof from an `inner join`'s `on`, which can make a direct read of the same field non-null (*derived*). |
+| Order and limit | With `distinct`, every order key must be among the selected values. Each `order by` key has an admitted type and is ascending or descending. In a query without `group by` or an aggregate it is a direct read of a source field; a key that names an output other than the source field of that name, such as `order by label` after `label = note` or `order by more` after `more = amount + 1`, leaves the plan unavailable, so rule 5 refuses it. In a grouped query it is a selected `group by` key or aggregate: the language admits only a selected output there (PIE-S2321), and an arithmetic output, such as `order by r` after `r = price * 2.0`, is a computed key, which rule 8a refuses. With an aggregate and no `group by` the language refuses any `order by` (PIE-S2333). The `limit` is the static non-negative `Int` that the language takes, from 0 to 2^63−1 (PIE-S2307; PIE-S2355 for a parameter). |
+| Parameter | Any number of declared parameters, each non-null `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Decimal(p, s)` with `p` at most 38, each read at least once and only in admitted predicates or as operands of admitted computations; one parameter may be read several times. A `Decimal` parameter compares only with a `Decimal` of its precision and scale, the law of PostgreSQL's `decimal_comparison_parameter_conflict` (here rule 8). Values bind through the existing exact binding (`execute(parameters=...)`, PIE-R1006). |
+| Columns | Source and result fields are `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, its precision and scale written in the field's type or the alias it uses, each with its compiled nullability, in source order. A plain `Decimal`, a `Decimal` with `p` above 38 and every other type are refused (rule 10). A `left join` makes the joined read nullable, a `right join` makes all earlier reads nullable and a `full join` does both. An arithmetic value is nullable when an operand is a field declared optional or a field that a JOIN makes nullable; it takes no proof from an `inner join`'s `on`, which can make a direct read of the same field non-null (*derived*). |
 | Literal policy | `preserve` only. |
 | Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect duckdb`, with or without `--all`; `compile_sql`, `compile_all_sql` and `compile_query` with `dialect="duckdb"`; `execute(route="duckdb_arrow")`, from `0.2.5` for a query of a package-root project too, whose `export_bundle` stays `DUCKDB_BUNDLE_ENTRY` as for every DuckDB query. |
+
+`Bytes` and `Json` have a smaller surface than other source fields.
+Read either field directly or test it with `is None` or `is not None`.
+Two `Bytes` fields also admit `==` and `!=`, including equality JOIN
+keys. A `Json` field has no implicit comparison. Neither type is an
+ordering, grouping, DISTINCT, aggregate or parameter type on this route.
+When a JOIN with an aggregate would need to check a declared unique
+key containing `Json`, emission refuses it.
 
 Without `order by` a result is a bag: row order is not part of it, a `limit`
 keeps rows the engine chooses, and B1's qualification compares multisets of
 rows. With `order by` the rows come in key order, rows that tie on every key
 have no promised order, and a `limit` keeps the first rows of that order, the
 engine choosing among rows that tie at its boundary; `-0.0` and `0.0` tie.
-`count` gives a non-null `Int`, 0 over no rows. `sum` of an `Int` returns
+`select distinct` merges equal result rows, treating two NULLs as equal
+and both signs of floating zero as equal. An output group containing only
+negative zeros retains that sign. `count_distinct(x, y)` ignores rows where
+either argument is NULL before counting unique pairs. The same rule applies
+to one field or a longer tuple, including a tuple across sources.
+Both `count` and `count_distinct` give a non-null `Int`, 0 over no rows.
+`sum` of an `Int` returns
 an optional `Int`. `sum` of a `Decimal(p, s)` returns an optional
 `Decimal(38, s)` for every admitted precision, including 38. Both ignore
 NULL and return NULL over no rows or only NULL values. `min` and `max`
@@ -162,7 +179,43 @@ statement whose out-of-range group lies beyond the `limit` (failing was
 observed), as the language leaves such failures to the plan
 ([Aggregates](../language.md#aggregates-and-grouping)).
 
-### Arithmetic
+### Scalar expressions
+
+A result item may apply one operation to direct source fields, or to direct
+group keys after grouping. A literal or non-null query parameter may appear
+alongside a read when the language permits it. An operation needs at least
+one read. These calls do not nest and cannot wrap an aggregate. Mixed
+numeric operands and Decimal values with different precision or scale
+are refused before DuckDB can choose a common type.
+
+- `year`, `month` and `day` read a `Date` or `Timestamp`. `hour`,
+  `minute` and `date_of` read a `Timestamp`. `date_trunc` takes a literal
+  unit from the [language](../language.md#expressions) and preserves
+  `Date` or `Timestamp`.
+- `len` counts Unicode code points. `lower` and `upper` use the pinned
+  engine's case mapping. `trim` strips ordinary spaces. `substr` takes a
+  positive start and nonnegative count as signed 32-bit literals.
+  `lpad` with a direct field, signed 32-bit literal width and one literal
+  fill character never shortens the field. `replace` and `concat`
+  propagate NULL, including a null argument between
+  two strings. `contains`, `starts_with` and `ends_with` use literal text.
+- `matches(text, pattern)` searches with DuckDB's `regexp_matches` in
+  predicates and projections. Its RE2 syntax and character classes apply.
+  For example, `\d` matches ASCII digits but misses an Arabic-Indic digit.
+  An invalid pattern can fail execution. A NULL operand yields NULL.
+- Same-type comparisons, `coalesce`, `nullif`, `same_value`, `is None`,
+  `is not None` and a
+  conditional with a direct Boolean test preserve the language's NULL
+  rules. Only a true test takes the first branch. `same_value` returns
+  true for two NULLs and false for just one.
+- `Text` and `Float` convert an `Int`. `sign` reads an `Int` or Decimal.
+  `abs` reads a `Float`, Decimal or an `Int` whose declared range excludes
+  −2^63. Rule 7c proves the range of the resulting `Int`.
+- A Boolean call with direct operands can also serve as a `where` test,
+  including under `and`, `or` and `not`. For example,
+  `where starts_with(note, "%")` matches a leading percent character.
+
+## Arithmetic
 
 Tier 2 opens `Int` and `Float` arithmetic in the final projection. It
 gives the values of [Float values](../language.md#float-values) and of
@@ -197,15 +250,42 @@ infinity, a wrapped integer or a zero where binary64 underflowed.
   `where` removes, or that lies beyond the `limit`, depends on DuckDB's plan,
   as for `sum` (failing beyond a `limit` was observed).
 
-`sum` and `avg` of a `Float` stay refused: DuckDB `2.0.1` returns an infinity
-when a `DOUBLE` sum overflows, where Pietto has no infinite value. T00 also
-observed a checked spelling, `CASE WHEN isinf(sum(x)) THEN error(...) ELSE
-sum(x) END`, which failed exactly on overflow, like PostgreSQL's checked
-binary64 evidence. Opening that checked `sum` needs a later decision of the
-lead, since PL.47's tier 1 names `sum`, and its own qualification cells.
-`avg`, of an `Int` or a `Float`, lies beyond that tier: opening it needs the
-owner, on the lead's proposal with its own qualification cells. B2 opens
-neither.
+For direct `Int` signs, `/` and `%`, compilation also proves the result
+range. A minus sign requires a range excluding −2^63. Division uses `//`
+and truncates toward zero. Both operators require the divisor range to
+exclude zero. The quotient proof checks all four endpoint pairs in wider
+arithmetic and refuses a possible −2^63 divided by −1. The remainder takes
+the dividend's sign and its absolute value is less than the divisor's.
+A proof failure for these forms keeps the projection refusal (rule 7).
+
+Decimal signs preserve precision and scale. Addition and subtraction of
+`Decimal(p, s)` and `Decimal(q, t)` require
+`max(p − s, q − t) + 1 + max(s, t)` digits, including `max(s, t)` fractional
+digits. Multiplication requires `p + q` digits and scale `s + t`. A signed
+`Int` operand contributes 19 digits at scale zero. The result must fit
+38 digits at compile time, including when a parameter supplies an operand.
+The renderer first widens both operands to precision 38 at their own scale.
+It casts the result to the proved shape. This matters even for two values
+of `Decimal(12, 2)`, whose uncast product in DuckDB can stop at 18 digits.
+Decimal division, remainder and average stay outside this contract.
+
+### Floating aggregates
+
+`avg` of an `Int` first converts each input to `DOUBLE`. Averaging the two
+signed 64-bit endpoints therefore yields 0.0. `sum` and `avg` of a `Float`
+use native binary64 accumulation. `variance` and `stddev` use the sample
+forms `var_samp` and `stddev_samp`. `pvariance` and `pstdev` use `var_pop`
+and `stddev_pop`. These four take only `Float` fields. Converting integers
+first can lose the difference between `2^53` and `2^53 + 1`.
+
+All these calls ignore NULLs and return NULL over no values. With one
+value, the sample forms return NULL and the population forms 0.0. The
+binary64 result may depend on accumulation order. Each occurrence,
+including a restatement in `HAVING` or `ORDER BY`, uses
+`CASE WHEN NOT isfinite(a) THEN error(...) ELSE a END` over the aggregate
+`a`. DuckDB can return either infinity or NaN for finite inputs. Both
+fail with PIE-R3003 and detail `DUCKDB_FLOAT_OVERFLOW`. A NULL result
+passes through the guard.
 
 Not in B1: single-file mode (`pietto check FILE` and `pietto emit-sql FILE
 --dialect duckdb` keep today's output byte for byte); `UUID` and nested
@@ -269,6 +349,8 @@ Each source field's `representation` (*derived*):
 | --- | --- | --- |
 | `Int` | `arrow_int64` | `int_range`, with string `min` and `max` inside signed 64 bits |
 | `Bool` | `arrow_bool` | `bool01` |
+| `Bytes` | `arrow_binary` | `bytes` |
+| `Json` | `arrow_json_utf8` | `json` |
 | `Text` | `arrow_string` | `text`, with `max_characters`, `encoding` `UTF8`, `collation` `C` and `padding` `NO PAD` |
 | `Float` | `arrow_float64` | `finite_float`, with `format` `binary64` |
 | `Date` | `arrow_date32` | `date` |
@@ -290,7 +372,7 @@ Premises (*derived*):
 | `row_domain_matches` | source | `true` | always; otherwise `PIE-B1001`. Execution checks the declared domains of the captured columns (see [capture](#capture)). |
 | `read_only_object` | source | `true` | always; otherwise `PIE-B1001`. The capture is Pietto's own copy. |
 | `client_encoding` | statement | `"UTF8"` | always |
-| `operator_environment` | statement | `"builtin_only"` | when the statement has a `where`, a `having` or arithmetic in its final projection |
+| `operator_environment` | statement | `"builtin_only"` | when the statement has a `where`, a `having` or a computation in its final projection |
 | `parameter_protocol` | statement | `"duckdb_prepared"` | when the statement reads a parameter |
 | `resource_limits` | statement | as today | optional |
 
@@ -315,11 +397,10 @@ S03 owns the exact bytes and their goldens; any form it writes satisfies
 these rules (AD78.03: the adapter has its own SQL AST, renderer and artifact
 verifier, and consumes `ProjectSQLPlan`).
 
-- One `SELECT` statement with optional `INNER JOIN` and `LEFT JOIN`,
-  `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`, and no `WITH`,
-  subquery or second statement. Its only function calls are the aggregates
-  `count`, `sum`, `min` and `max`, and `isinf` and `error` in the checks of
-  `Float` arithmetic.
+- One `SELECT` or `SELECT DISTINCT` statement with optional `INNER`,
+  `LEFT`, `RIGHT`, `FULL` and `CROSS` JOINs, `WHERE`, `GROUP BY`, `HAVING`,
+  `ORDER BY` and `LIMIT`. The renderer uses a fixed set of builtins and
+  SQL operators. Only a backward asof JOIN emits a subquery.
 - It reads only `temp.main."pietto_arrow_<i>"`, the name under which the
   route registers the capture of the `i`-th source read (0-based, in FROM
   and JOIN order); two sources with one key, and two reads of one source,
@@ -335,11 +416,23 @@ verifier, and consumes `ProjectSQLPlan`).
   selected column.
 - **JOINs.** After `FROM temp.main."pietto_arrow_0"`, each JOIN is
   ` INNER JOIN temp.main."pietto_arrow_<i>" ON <a> = <b>` or the same with
-  `LEFT JOIN`, its equalities joined by ` AND `, each side written
-  `"c<k>"` as the source writes it; the `on` keeps no other form.
+  `LEFT JOIN`, `RIGHT JOIN` or `FULL JOIN`. Each side keeps its written
+  position. ` AND ` joins the equalities. `CROSS JOIN` omits `ON`.
+  For a backward asof JOIN, `INNER JOIN` or `LEFT JOIN` also compares the
+  times in written order with `>=` or `<=`. Its `AND NOT EXISTS` reads
+  the same capture again as `"later"`, excluding a candidate if another
+  matching row has a later time still at or before the earlier input's
+  time. This preserves all tied rows on unchecked input. A following
+  `where` applies only to those latest rows and any outer NULLs.
 - Each result field is written `"c<k>" AS "<label>"`, or its aggregate or
-  arithmetic followed by `AS "<label>"`, the label quoted, in result order.
-- **Arithmetic.** An `Int` operation is `<a> <op> <b>`, unchecked, its
+  computation followed by `AS "<label>"`, the label quoted, in result order.
+- Scalar SQL uses `length` for `len`, `trim(x, ' ')` for `trim`,
+  `||` for `concat`, `IS NOT DISTINCT FROM` for `same_value` and `CASE WHEN`
+  for the conditional. Casts preserve `BIGINT` for `sign`, `DATE` for
+  `date_of` and date truncation of dates, and the requested `DOUBLE` or
+  `VARCHAR` for integer conversions. `lpad` uses the greater of the
+  original length and requested width, cast to `INTEGER`.
+- **Arithmetic.** A binary `Int` operation is `<a> <op> <b>`, unchecked, its
   operands written as reads, literals and parameters are. A `Float` `-a` is
   `-<a>` and `+a` is `<a>`. A `Float` `+` or `-` is `CASE WHEN isinf(<a> <op>
   <b>) THEN error('<overflow>') ELSE (<a> <op> <b>) END`, and a `*` is `CASE
@@ -366,6 +459,10 @@ verifier, and consumes `ProjectSQLPlan`).
   or an expression always finds the column. Duplicate labels need no rule of
   their own: the language refuses a repeated output name (PIE-S2305), and
   labels that differ only in case stay distinct Arrow fields.
+- `count_distinct(f)` is `count(DISTINCT f)`. For two or more fields
+  use `count(DISTINCT row(a, b)) FILTER (WHERE a IS NOT NULL AND b IS NOT NULL)`,
+  extending the guard to every argument. Each field keeps its origin in the
+  projection. `HAVING` and `ORDER BY` restate the qualified calculation.
 - `count()` is `count(*)`. `count(f)` is `count("c<k>")`. A Decimal
   `sum(f)` is `sum("c<k>")`, including when restated with a qualified
   field in `ORDER BY`. An `Int` sum is `CAST(sum("c<k>") AS BIGINT)`.
@@ -405,7 +502,9 @@ verifier, and consumes `ProjectSQLPlan`).
   them, with `=`, `<>`, `<`, `<=`, `>` or `>=`. `x is None` is `IS NULL`,
   `x is not None` `IS NOT NULL`, and `and`, `or` and `not` are `AND`, `OR`
   and `NOT`, with parentheses around every operand that is not a single
-  comparison or test.
+  comparison or test. Inclusive ranges use `BETWEEN`. Lists use `IN`
+  or `NOT IN`, preserving SQL three-valued logic. Empty lists render
+  `FALSE` and `TRUE` respectively, even when the field is NULL.
 - **Parameters** (*derived*). Each parameter that the statement reads has
   one placeholder `$n`, numbered from 1 in the order of its first read in
   the SQL text, and every read is `CAST($n AS T)`, with `T` `BIGINT`,
@@ -434,33 +533,41 @@ has two and of a `*` four, each with the `server_index` of its parameter's
 placeholder and the `physical_type` `duckdb_bigint`, `duckdb_double`,
 `duckdb_varchar`, `duckdb_boolean`, `duckdb_date`, `duckdb_timestamp` or
 `duckdb_decimal` (*derived*); each parameter's `reads` names, once for each
-of its entries in `parameter_uses`, the comparison side or arithmetic
+of its entries in `parameter_uses`, the predicate or computed
 operand that reads it; and `binding_obligations` is empty; each column's
 `correspondence` names the source field it reads, as its source's selector
 and the field's ordinal in that source (a `count()` over JOIN rows names
 none), so the two reads of one source name one selector, ordinal and
 `source_port` for a field and their columns differ in `input_port`
-(*derived*), and a column that reads the joined read of a `left join`, or an
-arithmetic column with an operand there, is nullable; `requirements` lists the
+(*derived*). Outer joins extend result nullability as specified under
+[admission](#admission). `requirements` lists the
 plan's original demands with their target evidence under the rule
 `duckdb_b1` and no generated requirement; and `ranges` cover the statement
 byte for byte, in order, the range of each read's registered name with its
 source as `subject`, one for both reads of one source (*derived*). A group
 key's column also names its `group_key`. An
 aggregate's column names its `aggregate` and `function`, with `field` and
-`source_port` null in `count()`, and has its result's type, nullability and
-representation (*derived*): `count` an `arrow_int64` `int_range` from 0 to
-2^63−1, an `Int` sum one over all of signed 64 bits, a Decimal sum
+`source_port` null in `count()` and multi-field `count_distinct`, and has its result's type, nullability and
+representation (*derived*): `count` and `count_distinct` an `arrow_int64` `int_range` from 0 to
+2^63−1, an `Int` sum one over all of signed 64 bits, a [floating aggregate](#floating-aggregates) a nullable `arrow_float64` with `finite_float`, a Decimal sum
 `arrow_decimal128` with the `decimal` domain, both of precision 38 and
 the input's scale, and `min` and `max` their
 field's storage and domain. A `Decimal` column's `logical_type` has the
 `parameters` `precision` and `scale`, as on the other targets. An
 arithmetic column's `correspondence` names its `computed` expression, with
 `field` and `source_port` null and the selected plan as its `input_port`;
-the column has its operands' type, is nullable when an operand is, and has
+the column is nullable when an operand is, and has
 the representation `arrow_int64` with the `int_range` that rule 7c proves
-for an `Int`, or `arrow_float64` with `finite_float` for a `Float`
-([arithmetic](#arithmetic)).
+for an `Int`, `arrow_decimal128` with its proved shape for a Decimal,
+or `arrow_float64` with `finite_float` for a `Float`
+([arithmetic](#arithmetic)). A scalar column has the same `computed`
+correspondence and the storage for its result type. Integer scalar results
+use the full signed 64-bit range except for `abs`, which retains its
+proved range. Decimal results keep their shape. Scalar
+text results have the upper bound of 2^31−1 characters implied by the
+signed byte offsets of Arrow `string`. NULL tests and `same_value` are
+non-null, `nullif` is nullable, and `coalesce` is nullable only when all
+operands can be NULL.
 
 ## Execute API
 
@@ -587,7 +694,7 @@ once, and it is copied once (D79.19, D79.29).
    shape order, against its key's table: its `column` names exactly
    one field of the table, by exact string equality, so a name that no field
    or two fields of the table carry is refused; and that field's type is
-   exactly `int64`, `string`, `bool`, `float64`, `date32`, `timestamp[us]`
+   exactly `int64`, `string`, `binary`, `bool`, `float64`, `date32`, `timestamp[us]`
    without a time zone or `decimal128(p, s)` with the field's own `p` and
    `s`, as its storage says, so `dictionary`, `large_string`, `string_view`,
    `date64`, another timestamp unit or a time zone, `decimal256` or another
@@ -612,7 +719,11 @@ once, and it is copied once (D79.19, D79.29).
    code points; a `Date` lies from 1000-01-01 to 9999-12-31 and a
    `Timestamp` from 1000-01-01 00:00:00 to 9999-12-31 23:59:59.499999; a
    `Decimal(p, s)` has at most `p` digits, which the full validation checks.
-   Otherwise `DUCKDB_ARROW_SCHEMA`. PyArrow keeps a field's
+   `Bytes` uses Arrow `binary` with arbitrary octets. `Json` uses Arrow
+   `string`. Every non-null entry must be one complete JSON value.
+   The route preserves the original UTF-8 text, including whitespace,
+   repeated keys and number spelling. The JSON text `null` is distinct
+   from an Arrow null. Otherwise `DUCKDB_ARROW_SCHEMA`. PyArrow keeps a field's
    declared nullability only as metadata, so the null count is what is
    checked. A NUL is admitted anywhere in a `Text` value, counts as one code
    point, and reaches DuckDB and the caller unchanged (the owner's choice of
@@ -696,9 +807,9 @@ reused. Every failure from here on is an `AttemptFailed` (AD79.01).
    on `2.0.1`, or the deprecated `fetch_arrow_table()`.
 4. **Result.** Each step of the iteration reads the reader's next batch,
    checks it and delivers it; a batch with no rows is skipped. A batch has
-   the compiled result's labels and order, types `int64`, `string`, `bool`,
+   the compiled result's labels and order, types `int64`, `string`, `binary`, `bool`,
    `double`, `date32`, `timestamp[us]` and `decimal128(p, s)`, and at most
-   `batch_rows` rows. The reader marks every field
+   `batch_rows` rows. Each non-null `Json` result must again be valid JSON text. The reader marks every field
    nullable, so the route restores the compiled nullability and refuses a
    NULL in a non-null field before it binds a `ResultBatch`; otherwise
    `PIE-R3005`. Batches follow `ExecutionLimits` as on the other routes
@@ -908,7 +1019,7 @@ A DuckDB emission reports only the blockers of the table below, and no other
   `premises`, in `sources` order).
 - A rule whose subject is absent holds: rule 7a needs an aggregate, 7b a
   `group by`, 7c `Int` arithmetic, 8a an `order by`, 8b a `Text` literal,
-  rule 8 a `where` or a `having`, rule 13 those or arithmetic, rule 14 a
+  rule 8 a `where` or a `having`, rule 13 those or a computation, rule 14 a
   parameter read, and rules 21–29 a
   contract entry for the read source. Rule 8 reports the first failing
   site, the `where` before the `having`; rule 8b the first literal in
@@ -921,8 +1032,7 @@ A DuckDB emission reports only the blockers of the table below, and no other
   such as a derived source or a set operation, rules 6–29 are still checked
   on the plan. A field read through that stage is not a direct read of a
   source field, so rules 7, 7b and 8a may fail at it too; rule 5 names the
-  cause. A field read through a JOIN, admitted or not, such as a `right
-  join`, is a direct read of its source's field, so a statement whose only
+  cause. A field read through a JOIN, admitted or refused, is a direct read of its source's field, so a statement whose only
   refused stage is a JOIN reports rule 5 alone, beside the rules that fail
   for other reasons, such as rule 18 for an unfulfilled single-match
   obligation.
@@ -945,17 +1055,17 @@ that premise detail with the DuckDB value of the premise table in it.
 | 3 | `PIE-B1003` | `literal_policy_not_admitted_on_target` | The literal policy is not `preserve` | The statement | `DuckDB emission takes --literal-policy preserve only` |
 | 3a | `PIE-B1003` | `rewrite_rules_not_admitted_on_target` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `DuckDB emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
 | 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; the DuckDB route does not use it` |
-| 5 | `PIE-B1003` | `duckdb_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by inner or left joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; right, full and cross joins, other on conditions, Decimal join keys of different precision or scale, windows, qualify, distinct, set operations, relation lets and derived sources are not available on DuckDB` |
+| 5 | `PIE-B1003` | `duckdb_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Other on conditions, Decimal join keys of different precision or scale, windows, qualify, set operations, relation lets and derived sources are not available on DuckDB` |
 | 6 | `PIE-B1003` | `duckdb_source_count_not_admitted` | The statement reads no source | The statement | `read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow tables passed to execute()` |
-| 7 | `PIE-B1003` | `duckdb_projection_not_admitted` | A result field is neither a direct read of a source field (of a `group by` key, when the statement groups or aggregates), an aggregate call nor [arithmetic](#arithmetic) as the projection row above states | The result field | `select source fields directly, or group by keys and aggregates of fields, such as select: customer, total = sum(amount), or add, subtract or multiply two Int or two Float values, one at least a field or key, such as net = price - discount; other computed values are not available on DuckDB` |
-| 7a | `PIE-B1003` | `duckdb_aggregate_not_admitted` | An aggregate is not `count()`, `count(f)`, `sum(f)` of an `Int` field or (one source read and no JOINs) a `Decimal(p, s)` field, or `min(f)` or `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field, over a direct read of a source field | The aggregate call | `use count(), count(field), sum of an Int field, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. Other aggregates and computed arguments are not available on DuckDB` |
+| 7 | `PIE-B1003` | `duckdb_projection_not_admitted` | A result field is neither a direct read of a source field (of a `group by` key, when the statement groups or aggregates), an aggregate call nor an admitted computation as the projection row above states | The result field | `select source fields directly, or group by keys and aggregates of fields, such as select: customer, total = sum(amount), or add, subtract or multiply two Int or two Float values, one at least a field or key, such as net = price - discount; for a scalar projection use a supported call such as year(day) or len(note)` |
+| 7a | `PIE-B1003` | `duckdb_aggregate_not_admitted` | An aggregate is not `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field or (one source read and no JOINs) a `Decimal(p, s)` field, a [floating aggregate](#floating-aggregates), or `min(f)` or `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field, over a direct read of a source field | The aggregate call | `use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. Other aggregates and computed arguments are not available on DuckDB` |
 | 7b | `PIE-B1003` | `duckdb_grouping_not_admitted` | A `group by` key is not a direct read of a source field | The key | `group by source fields, such as group by customer; computed keys are not available on DuckDB` |
-| 7c | `PIE-B1003` | `duckdb_arithmetic_range_not_proved` | The range that interval arithmetic gives an admitted `Int` arithmetic result from its operands' ranges leaves signed 64 bits | The result field | `narrow the int_range of each Int field this value reads so that every result fits a signed 64-bit integer; DuckDB emission proves Int arithmetic from those ranges and literals, and an Int parameter may hold any signed 64-bit value` |
+| 7c | `PIE-B1003` | `duckdb_arithmetic_range_not_proved` | The range that interval arithmetic gives an admitted `Int` arithmetic or `abs` result from its operands' ranges leaves signed 64 bits | The result field | `narrow the int_range of each Int field this value reads so that every result fits a signed 64-bit integer; DuckDB emission proves Int arithmetic from those ranges and literals, and an Int parameter may hold any signed 64-bit value` |
 | 8 | `PIE-B1003` | `duckdb_filter_not_admitted` | The `where` or the `having` is not built as the predicates row above states | The `where`, or the `having` | `compare fields or selected outputs with literals or query parameters of the same type, and join the tests with and, or and not, such as where amount >= min_amount and note is not None` |
 | 8a | `PIE-B1003` | `duckdb_order_not_admitted` | An `order by` key is not a direct read of a source field or, in a grouped query, a selected `group by` key or aggregate, as the order row above states | The key | `order by source fields or selected outputs, such as order by total desc; computed keys are not available on DuckDB` |
 | 8b | `PIE-B1003` | `duckdb_text_literal_nul_not_admitted` | A `Text` literal that the statement reads holds NUL | The literal | `remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text` |
-| 9 | `PIE-B1003` | `duckdb_parameter_not_admitted` | A declared parameter is optional, is not `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Decimal(p, s)` with `p` at most 38, or is read nowhere or outside a `where` or `having` comparison and selected arithmetic | The parameter declaration, or the statement | `declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, p at most 38, and read each one in a where or having comparison or in selected arithmetic` |
-| 10 | `PIE-B1003` | `duckdb_field_type_not_admitted` | A field of a read source is not established as `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Decimal(p, s)` with `p` at most 38, optional or not | The source field | `DuckDB emission reads Int, Text, Bool, Float, Date and Timestamp fields and Decimal(p, s) fields with p at most 38` |
+| 9 | `PIE-B1003` | `duckdb_parameter_not_admitted` | A declared parameter is optional, is not `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Decimal(p, s)` with `p` at most 38, or is read nowhere or outside an admitted predicate or computation | The parameter declaration, or the statement | `declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, p at most 38, and read each one in a where or having comparison or in selected arithmetic` |
+| 10 | `PIE-B1003` | `duckdb_field_type_not_admitted` | A field of a read source is not established as `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, optional or not | The source field | `DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, Bytes and Json fields and Decimal(p, s) fields with p at most 38` |
 | 11 | `PIE-B1005` | `target_evidence_scope_conflict` | As on the other targets | As today | Existing |
 | 12 | `PIE-B1006` | `original_profile_composition_unresolved` | As on the other targets | As today | Existing |
 | 13 | `PIE-B1004`; `PIE-B1005` | `operator_environment_declaration_missing`; `operator_environment_declaration_mismatch` | The statement-scope premise is missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
@@ -988,11 +1098,13 @@ rules 5 and 7–10 name the forms B2 opens. Tier 2 rewrites those of rules 7,
 rewrites those of rules 5, 6 and 22 for several sources and their JOINs,
 which the owner approved as previewed (PL.47, D79.29). Rule
 16 counts the nodes of every form: the statement and its relation, a value
-and a label per column and the read inside each aggregate that has one or
-each operand of its arithmetic, a read per group key, one node per logical
-operator, comparison, null test, read, literal and placeholder of the `where`
+and a label per column, one `DISTINCT` node when present, each aggregate's
+argument reads and each operand of a computation, a read per group key, one node per logical
+operator, comparison, range, list, scalar call, null test, read, literal and placeholder of the `where`
 and the `having`, a key and its value per `order by` key, the limit, and per
 JOIN the JOIN, its relation and the nodes of its `on` as a predicate.
+A backward asof JOIN includes the generated `and not any` and its
+predicate in that count.
 
 PostgreSQL and MySQL emission of a `duckdb.arrow` source is BLOCKED with
 `PIE-B1001` `source_family_mismatch` where those emitters place that detail

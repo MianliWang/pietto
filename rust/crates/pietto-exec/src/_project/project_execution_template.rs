@@ -778,12 +778,10 @@ pub fn describe_compiled_binding(
 
         let text = |s: &str| CompiledValue::Str(s.to_owned());
         let meaning = |field: &ResultField| {
-            use pietto_emit::_project::project_scalar_meaning::{Meaning, STATEMENT_CLOCK};
             use pietto_emit::py::TimestampMeaningOrUUIDMeaning as Law;
             let law = match &field.meaning {
                 None => return CompiledValue::None,
-                Some(Meaning::Clock) => Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()),
-                Some(Meaning::Entry(entry)) => entry.law.clone(),
+                Some(meaning) => pietto_results::_project::project_result_binding::law_of(meaning),
             };
             let ints = |v: &[i64]| {
                 CompiledValue::Tuple(v.iter().map(|i| CompiledValue::Int(*i)).collect())

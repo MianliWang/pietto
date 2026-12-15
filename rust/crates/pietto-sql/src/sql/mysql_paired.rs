@@ -1,6 +1,6 @@
 //! Mirror of `pietto.sql.mysql_paired` (`src/pietto/sql/mysql_paired.py`, 123 lines; Pietto 191f0eed):
 //! Phase77 Wave A S25, an asof JOIN beside MySQL's FULL JOIN emulation in a file that is one of
-//! seven paired forms, names and empty lines aside. The three regular expressions are hand
+//! seven paired forms, names and layout aside. The three regular expressions are hand
 //! scanners (Rust `regex` has no lookaround).
 
 use std::collections::HashMap;
@@ -160,11 +160,29 @@ pub fn file_text(source: &str) -> Option<String> {
             .or_insert_with(|| format!("\0{index}.{next}\0"))
             .clone()
     };
-    let lines: String = source
-        .split('\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("{line}\n"))
-        .collect();
+    // Preserve indentation. Quoted lines carry locator bytes that the
+    // name check must still see exactly as the author wrote them.
+    let mut lines = String::with_capacity(source.len());
+    for line in source.strip_prefix('\u{feff}').unwrap_or(source).lines() {
+        let line = line.trim_end_matches([' ', '\t']);
+        let body = line.trim_start_matches(' ');
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        if body.contains('"') {
+            lines.push_str(line);
+        } else {
+            lines.push_str(&line[..line.len() - body.len()]);
+            let mut space = false;
+            for c in body.chars() {
+                if c != ' ' || !space {
+                    lines.push(c);
+                }
+                space = c == ' ';
+            }
+        }
+        lines.push('\n');
+    }
     let text = substitute_tokens(&lines, |token| match token {
         Token::Locator(locator) => format!(
             "\"{}\"",

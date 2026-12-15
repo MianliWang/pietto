@@ -117,6 +117,21 @@ fn compare(
                 s_ref(get(&record, "id")),
                 oracle_text(expected),
             ),
+            None if label.starts_with("mysql")
+                && s_ref(get(&record, "id"))
+                    == "tests/fixtures/mysql/compatibility_failures.pietto" =>
+            {
+                // Only the regular-expression relation changes. Keep the other
+                // three artifacts byte-for-byte in their original order.
+                let old = oracle_text(expected);
+                let (artifacts, diagnostic) =
+                    old.split_once("D PIE-B1000 ").expect("matches refusal");
+                assert_eq!(diagnostic.lines().count(), 2);
+                assert!(diagnostic.contains("first_bad. Unsupported MySQL function call: matches"));
+                format!(
+                    "A first_bad relation\nSELECT\n    `email` AS `email`\nFROM `users`\nWHERE REGEXP_LIKE(`email`, '@', 'c')\n{artifacts}"
+                )
+            }
             None => oracle_text(expected),
         };
         let actual = match actual {

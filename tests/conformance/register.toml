@@ -4515,7 +4515,123 @@ cells = [
 match = { count = 5, ids_sha256 = "a858353e282b5f744a2807a0d37085144ea54b3404f7fadc0b2bdd809432fdce" }
 approved = { by = "lead", record = "PL.150 (2), numeric operations review 2026-12-15" }
 authority = "Owner decision in docs/decisions.md, Numeric operations and dependency checks. See docs/numeric-types.md."
-reason = "DuckDB executes C23 as a single-source Decimal sum returning nullable decimal128(38, 2) and C26 as an equal-precision, equal-scale Decimal join. The other three C26 cases still reject right joins, with only the precise Decimal key suggestion updated. See docs/development.md, DuckDB native qualification v11."
+reason = "DuckDB executes C23 as a single-source Decimal sum returning nullable decimal128(38, 2) and C26 as an equal-precision, equal-scale Decimal join. C26 right-join-forward now returns six rows including two unmatched customers. The parameter and NUL variants still reject extra ON conditions with a revised suggestion. See docs/development.md, DuckDB native qualification v14."
+
+[[row]]
+id = "RG-R-20"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "file.check::json::harvest-file/9e93d14b79661735.pietto::E0",
+    "file.check::json::inline/6a20d5214e21764e.pietto::E0",
+    "file.check::json::inline/b8c6799645b4a7d4.pietto::E0",
+    "file.check::text::harvest-file/9e93d14b79661735.pietto::E0",
+    "file.check::text::inline/6a20d5214e21764e.pietto::E0",
+    "file.check::text::inline/b8c6799645b4a7d4.pietto::E0",
+    "file.emit-sql.mysql::h-0dbcf573a22b::harvest/486d437db5000064::E0",
+    "file.emit-sql.mysql::json::harvest-file/9e93d14b79661735.pietto::E0",
+    "file.emit-sql.mysql::json::inline/6a20d5214e21764e.pietto::E0",
+    "file.emit-sql.mysql::json::inline/b8c6799645b4a7d4.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/9e93d14b79661735.pietto::E0",
+    "file.emit-sql.postgres::json::inline/6a20d5214e21764e.pietto::E0",
+    "file.emit-sql.postgres::json::inline/b8c6799645b4a7d4.pietto::E0",
+]
+match = { count = 13, ids_sha256 = "800b52096c40d567b8f2a79cd44922d069d4cff3f55ae9ebff37bef1c7bb0a4b" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "A single file may select distinct direct fields of one typed source in the documented comparison domains. The MySQL Int example checks and emits. Selecting PostgreSQL for the MySQL source still gives PIE-B1000. In the two multi-relation files the independent set operation remains unavailable with PIE-S2334."
+
+[[row]]
+id = "RG-R-21"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/V_row_blocked/bool_comparison/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_row_blocked/bool_comparison/postgres::E0",
+    "api.compiler::compile-sql::project/V_row_blocked/bool_comparison/mysql::E0",
+    "api.compiler::compile-sql::project/V_row_blocked/bool_comparison/postgres::E0",
+    "project.emit.bundle::compile-query-export::project/V_row_blocked/bool_comparison/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_row_blocked/bool_comparison/postgres::E0",
+    "project.emit.mysql::all-json::project/V_row_blocked/bool_comparison/mysql::E0",
+    "project.emit.mysql::all-output::project/V_row_blocked/bool_comparison/mysql::E0",
+    "project.emit.mysql::json::project/V_row_blocked/bool_comparison/mysql::E0",
+    "project.emit.mysql::text::project/V_row_blocked/bool_comparison/mysql::E0",
+    "project.emit.postgres::all-json::project/V_row_blocked/bool_comparison/postgres::E0",
+    "project.emit.postgres::all-output::project/V_row_blocked/bool_comparison/postgres::E0",
+    "project.emit.postgres::json::project/V_row_blocked/bool_comparison/postgres::E0",
+    "project.emit.postgres::text::project/V_row_blocked/bool_comparison/postgres::E0",
+]
+match = { count = 14, ids_sha256 = "53a88ce6652a8faa1e3ee3c01f0f5501f84397acaa4f929664f82a215541d360" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "PostgreSQL and MySQL project Bool field equality now checks both operands against their physical Bool carriers. SQL and exported bundles preserve nullable equality."
+
+[[row]]
+id = "RG-R-22"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+    "api.compiler::compile-sql::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+    "project.emit.mysql::all-json::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+    "project.emit.mysql::all-output::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+    "project.emit.mysql::json::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+    "project.emit.mysql::text::project/V_aggregate_blocked/count_distinct_tuple/mysql::E0",
+]
+match = { count = 7, ids_sha256 = "44e0c80241782ac59ad26abf030c1dbeeff18fa765532e12ba24b517e8a29d1e" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "MySQL projects can count distinct tuples of signed Int, Bool and binary-collated NO PAD Text fields. This query still fails for the two tuples containing Decimal. The two supported tuples no longer have blockers and the suggestion names the admitted fields."
+
+[[row]]
+id = "RG-R-23"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "file.emit-sql.mysql::h-0002ac30a212::harvest/1689a3499b3b1947::E0",
+    "file.emit-sql.mysql::h-0002ac30a212::harvest/f8993ff0e664d93f::E0",
+    "file.emit-sql.mysql::json-h-75aa41686160::harvest/f8993ff0e664d93f::E0",
+    "file.emit-sql.mysql::json::harvest-file/12fcb81e088df4c9.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/983a65a4957a2263.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/cde085753cfa5cdb.pietto::E0",
+    "file.emit-sql.mysql::json::inline/6122a7a4d101d55f.pietto::E0",
+    "file.emit-sql.mysql::json::inline/bb1dc61f042a656a.pietto::E0",
+    "file.emit-sql.mysql::json::tests/fixtures/mysql/compatibility_failures.pietto::E0",
+    "file.emit-sql.mysql::text::tests/fixtures/mysql/compatibility_failures.pietto::E0",
+    "project.check.check::json-tree::harvest-project/1242cbfbe4e06cf0::E0",
+    "project.check.check::text-tree::harvest-project/1242cbfbe4e06cf0::E0",
+    "project.explain::json-tree::harvest-project/1242cbfbe4e06cf0::E0",
+    "project.explain::text-tree::harvest-project/1242cbfbe4e06cf0::E0",
+]
+match = { count = 14, ids_sha256 = "7c18e715897999ca671e88a236e2c6702439b4cb5fe1251bf8340486a12dde19" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "MySQL single files can search with REGEXP_LIKE and projects can pass a Text parameter to matches. A wrong source connector still gives PIE-B1000 after the unsupported-function reason disappears. PostgreSQL and MySQL project checking accepts the pattern parameter."
+
+[[row]]
+id = "RG-R-24"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "exec.session::qualification::qualification/C22/A1::E0",
+    "exec.session::qualification::qualification/C22/A2::E0",
+    "exec.session::qualification::qualification/C22/A3::E0",
+    "exec.session::qualification::qualification/C22/A4::E0",
+    "exec.session::qualification::qualification/C22/B1::E0",
+    "exec.session::qualification::qualification/C22/T1::E0",
+    "exec.session::qualification::qualification/C22/T2::E0",
+    "exec.session::qualification::qualification/C22/T3::E0",
+    "exec.session::qualification::qualification/C23/field-beyond-38-digits-forward::E0",
+    "exec.session::qualification::qualification/C24/division-forward::E0",
+    "exec.session::qualification::qualification/C24/inf-minus-inf-forward::E0",
+    "exec.session::qualification::qualification/C24/int-sign-forward::E0",
+    "exec.session::qualification::qualification/C24/mixed-forward::E0",
+]
+match = { count = 13, ids_sha256 = "06efc5b473702094bc895961e681f62bae946a2e4911bcffda18af11b8b225db" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase91."
+reason = "C24 int-sign-forward now emits and returns ten signed rows. The remaining C22, C23 and C24 refusal examples keep their original outcomes with suggestions that reflect the supported expressions and source fields. See docs/development.md, DuckDB native qualification v14."
 
 [[row]]
 id = "RG-SW-13"

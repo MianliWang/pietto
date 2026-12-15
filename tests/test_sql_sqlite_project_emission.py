@@ -155,6 +155,23 @@ def details(document: dict[str, Any]) -> list[tuple[str, str]]:
     return [(b["code"], b["subject"]["detail"]) for b in document["blockers"]]
 
 
+@pytest.mark.parametrize("property_name", ("domain", "storage"))
+def test_bytes_need_a_blob_and_a_binary_domain(
+    tmp_path: Path, property_name: str
+) -> None:
+    source = sqlite.source_entry("orders", sqlite.BLOB_FIELDS)
+    field = source["fields"][1]["representation"]
+    field[property_name] = sqlite.REPRESENTATIONS["Text"][property_name]
+    status, document = emit(
+        tmp_path,
+        "query result:\n    from orders\n    select x\n",
+        sqlite.contract(source),
+        sqlite.BLOB_HEADER,
+    )
+    assert status == "BLOCKED"
+    assert details(document) == [("PIE-B1002", "physical_storage_or_domain_mismatch")]
+
+
 @pytest.mark.parametrize(
     ("body", "sql", "form"),
     [
@@ -207,6 +224,101 @@ def test_a_bool_literal_is_not_read_as_a_name(tmp_path: Path) -> None:
         "SELECT `s0`.`id` AS `TRUE`, 0 AS `f` FROM `main`.`orders` AS `s0`"
         " WHERE `s0`.`ok` = 1",
     )
+
+
+def test_distinct_uses_each_visible_column_before_order_and_limit(
+    tmp_path: Path,
+) -> None:
+    body = """query result:
+    from orders
+    where ok and id <= amount
+    select distinct label = orders.note, price, ok, amount
+    order by note, amount desc
+    limit 7
+"""
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED"
+    assert document["sql"] == (
+        "SELECT DISTINCT `s0`.`note` COLLATE BINARY AS `label`, `s0`.`price` AS `price`,"
+        " `s0`.`ok` AS `ok`, `s0`.`amount` AS `amount` FROM `main`.`orders` AS `s0`"
+        " WHERE `s0`.`ok` AND (`s0`.`id` <= `s0`.`amount`)"
+        " ORDER BY `s0`.`note` COLLATE BINARY ASC NULLS LAST, `s0`.`amount` DESC NULLS FIRST LIMIT 7"
+    )
+    (token,) = [r for r in document["ranges"] if r["role"] == "distinct"]
+    assert token["subject"] == {"kind": "distinct", "position": 0}
+    assert document["sql"][token["start"] : token["end"]] == "DISTINCT "
+    assert [
+        (column["label"], column["nullable"], column["correspondence"]["field"])
+        for column in document["columns"]
+    ] == [
+        ("label", True, 2),
+        ("price", False, 4),
+        ("ok", False, 3),
+        ("amount", False, 1),
+    ]
+
+
+def test_distinct_preserves_left_join_occurrences(tmp_path: Path) -> None:
+    body = """query result:
+    from orders
+    let c = customers
+    left join c on orders.id == c.id
+    select distinct oid = orders.id, cid = c.id, client = c.name
+    order by orders.id, c.id
+"""
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert status == "VERIFIED"
+    assert document["sql"] == (
+        "SELECT DISTINCT `s0`.`id` AS `oid`, `s1`.`id` AS `cid`,"
+        " `s1`.`name` COLLATE BINARY AS `client` FROM `main`.`orders` AS `s0`"
+        " LEFT JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id`"
+        " ORDER BY `s0`.`id` ASC NULLS LAST, `s1`.`id` ASC NULLS LAST"
+    )
+    assert [
+        (column["correspondence"]["source"]["name"], column["nullable"])
+        for column in document["columns"]
+    ] == [("orders", False), ("customers", True), ("customers", True)]
+
+
+def test_between_and_membership_number_parameters_in_sql_order(tmp_path: Path) -> None:
+    body = """query result(lo: Int, hi: Int, word: Text | None):
+    from orders
+    where not (lo <= amount <= hi) or amount in (id, lo)
+    select present = note in (word, "a"), outside = note not in ("a", word)
+"""
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED"
+    assert document["sql"] == (
+        "SELECT `s0`.`note` COLLATE BINARY IN (?1, 'a') AS `present`, "
+        "`s0`.`note` COLLATE BINARY NOT IN ('a', ?1) AS `outside` "
+        "FROM `main`.`orders` AS `s0` WHERE (NOT (`s0`.`amount` BETWEEN ?2 AND ?3)) "
+        "OR (`s0`.`amount` IN (`s0`.`id`, ?2))"
+    )
+    assert [
+        (use["owner"]["parameter"], use["server_index"])
+        for use in document["parameter_uses"]
+    ] == [(2, 1), (2, 1), (0, 2), (1, 3), (0, 2)]
+
+
+def test_conditional_numbering_follows_case_and_nested_text_collation(
+    tmp_path: Path,
+) -> None:
+    body = """query result(yes: Text, no: Text, flag: Bool):
+    from orders
+    select v = nullif(yes if flag else no, note), z = coalesce(note, yes) == no
+"""
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED"
+    assert document["sql"] == (
+        "SELECT NULLIF((CASE WHEN ?1 THEN ?2 ELSE ?3 END) COLLATE BINARY, `s0`.`note`) AS `v`, "
+        "(COALESCE(`s0`.`note`, ?2)) COLLATE BINARY = ?3 AS `z` FROM `main`.`orders` AS `s0`"
+    )
+    assert [
+        (use["owner"]["parameter"], use["server_index"])
+        for use in document["parameter_uses"]
+    ] == [(2, 1), (0, 2), (1, 3), (0, 2), (1, 3)]
 
 
 def test_the_document_numbers_and_describes_each_value(tmp_path: Path) -> None:
@@ -394,7 +506,7 @@ def test_contract_refusals(
     ("body", "expected"),
     [
         (
-            "query result:\n    from orders\n    select distinct:\n        note\n",
+            "query result:\n    from orders\n    select distinct:\n        nothing = note is None\n",
             [("PIE-B1003", "sqlite_relation_shape_not_admitted", 12)],
         ),
         (
@@ -428,7 +540,6 @@ def test_contract_refusals(
             "        c = count(amount + 1)\n",
             [
                 ("PIE-B1004", "int_arithmetic_range_proof_missing", 13),
-                ("PIE-B1003", "sqlite_aggregate_not_admitted", 13),
             ],
         ),
         # A `let` read inside an aggregate's argument passes `check --project`,
@@ -822,7 +933,14 @@ def test_int_arithmetic_needs_every_bound_inside_signed_64_bits(
             INT_MAX,
             [("PIE-B1004", "int_arithmetic_range_proof_missing")],
         ),
-        ("count(amount + 1)", ROOT, [("PIE-B1003", "sqlite_aggregate_not_admitted")]),
+        ("count(amount + 1)", ROOT, []),
+        ("min(amount + 1)", ROOT, []),
+        ("max(amount + 1)", ROOT, []),
+        (
+            "min(amount + 1)",
+            INT_MAX,
+            [("PIE-B1004", "int_arithmetic_range_proof_missing")],
+        ),
     ],
 )
 def test_an_aggregate_argument_is_proved_row_by_row_and_a_sum_one_sided(
@@ -843,7 +961,6 @@ def test_an_aggregate_argument_is_proved_row_by_row_and_a_sum_one_sided(
         "price * 2.0",
         "amount / 2",
         "amount % 2",
-        "+amount",
         "9223372036854775808",
         "0 - 9223372036854775808",
         "-9223372036854775809",
@@ -852,7 +969,7 @@ def test_an_aggregate_argument_is_proved_row_by_row_and_a_sum_one_sided(
     ],
 )
 def test_arithmetic_outside_the_tier_is_rule_9(tmp_path: Path, value: str) -> None:
-    """Parameters, Float operands, `/`, `%` and unary `+` stay refused, and so
+    """Binary arithmetic on parameters or Float, `/` and `%` stay refused, and so
     does 9223372036854775808 anywhere but right after a unary minus, with no
     range rule over a literal that rule 9 refuses."""
     body = "query result(p: Int):\n    from orders\n    select:\n        id\n"
@@ -948,26 +1065,18 @@ def test_windows_over_one_source_emit_their_sql(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("select", "expected"),
     [
-        # A named window, a function outside the tier, a Text argument, a
-        # RANGE offset and an exclude are rule 5b.
+        # Named windows, Float averages, sliding averages, RANGE offsets
+        # and exclusions are rule 5b.
         (
             "        r = row_number() window w\n",
             [("PIE-B1003", "sqlite_window_not_admitted", 15)],
         ),
         (
-            "        r = ntile(2) window(order by id)\n",
+            "        r = avg(price) window()\n",
             [("PIE-B1003", "sqlite_window_not_admitted", 15)],
         ),
         (
-            "        r = lag(id) window(order by id)\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
-        ),
-        (
-            "        r = avg(amount) window()\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
-        ),
-        (
-            "        r = count(note) window()\n",
+            "        r = avg(amount) window(order by id rows between 1 preceding and current row)\n",
             [("PIE-B1003", "sqlite_window_not_admitted", 15)],
         ),
         # With no key, `count()` counts rows in their scan order in any
@@ -1320,20 +1429,66 @@ def _join(on: str, kind: str = "inner", extra: str = "") -> str:
 
 
 @pytest.mark.parametrize(
+    ("clause", "nullable"),
+    [
+        ("right join c on orders.id == c.id", (True, False)),
+        ("full join c on orders.id == c.id", (True, True)),
+        ("inner join c on orders.price == c.rate", (False, False)),
+        ("cross join c", (False, False)),
+        ("left join c on same_value(orders.note, c.name)", (False, True)),
+    ],
+)
+def test_join_output_preserves_the_correct_side(
+    tmp_path: Path, clause: str, nullable: tuple[bool, bool]
+) -> None:
+    body = (
+        "query result:\n    from orders\n    let c = customers\n"
+        f"    {clause}\n    select oid = orders.id, cid = c.id\n"
+    )
+    status, document = emit(tmp_path, body, joined_contract(), JOINED_HEADER)
+    assert status == "VERIFIED", document
+    columns = document["columns"]
+    assert tuple(c["nullable"] for c in columns) == nullable
+    assert tuple(c["representation"]["nullable"] for c in columns) == nullable
+    assert [c["correspondence"]["source"]["name"] for c in columns] == [
+        "orders",
+        "customers",
+    ]
+    sql = document["sql"]
+    assert f" {clause.split()[0].upper()} JOIN " in sql
+    assert (" ON " in sql) == (" on " in clause)
+    if "same_value" in clause:
+        assert "COLLATE BINARY IS NOT DISTINCT FROM" in sql
+
+
+def test_nullable_unique_key_cannot_prove_one_null_safe_match(tmp_path: Path) -> None:
+    # Two customers may both have no name. A null-safe match could count a
+    # single order twice even though the declared unique key is satisfied.
+    header = JOINED_HEADER.replace("name: Text\n", "name: Text | None\n").replace(
+        "unique(id)", "unique(name)"
+    )
+    document = joined_contract()
+    document["sources"][1]["fields"][1]["representation"]["nullable"] = True
+    regular = _join("orders.note == c.name", "full").replace(
+        "        orders.id", "        n = count(orders.id)"
+    )
+    status, _ = emit(tmp_path / "ordinary", regular, document, header)
+    assert status == "VERIFIED"
+    null_safe = regular.replace(
+        "orders.note == c.name", "same_value(orders.note, c.name)"
+    )
+    status, result = emit(tmp_path / "nullsafe", null_safe, document, header)
+    assert status == "BLOCKED"
+    assert [item["code"] for item in result["diagnostics"]] == ["PIE-S2333"]
+
+
+@pytest.mark.parametrize(
     ("body", "expected"),
     [
-        (_join("orders.id == c.id", "right"), [(5.1, 27)]),
-        (_join("orders.id == c.id", "full"), [(5.1, 27)]),
         (_join("orders.id > c.id"), [(5.1, 27)]),
-        (_join("orders.price == c.rate"), [(5.1, 27)]),
         (_join("orders.id == c.id or orders.note == c.name"), [(5.1, 27)]),
         (_join("orders.id == c.id and orders.amount == orders.id"), [(5.1, 27)]),
         (_join("orders.id == c.id and c.id == 1"), [(5.1, 27)]),
-        (
-            "query result:\n    from orders\n    let c = customers\n"
-            "    cross join c\n    select:\n        orders.id\n",
-            [(5.1, 27)],
-        ),
         (
             # A JOIN to a query: rule 5 at the JOIN, as in tier 1.
             "query result:\n    from orders\n    let r = recent\n"
@@ -1393,7 +1548,9 @@ def _join(on: str, kind: str = "inner", extra: str = "") -> str:
         # first site of rule 5 is `distinct`, and of rule 9b the sum, whose
         # bounds the full `int_range` of `amount` leaves unproved.
         (
-            _join("orders.id == c.id").replace("select:", "select distinct:"),
+            _join("orders.id == c.id")
+            .replace("select:", "select distinct:")
+            .replace("        orders.id", "        missing = c.id is None"),
             [(5, 28)],
         ),
         (

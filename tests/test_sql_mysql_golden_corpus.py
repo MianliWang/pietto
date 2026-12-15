@@ -109,7 +109,7 @@ def test_postgres_public_backend_and_private_backends_remain_distinct(
     assert cli_public.run("emit-sql", "missing.pietto", "--dialect", "oracle").code == 2
 
 
-def test_mysql_failures_preserve_artifact_and_diagnostic_order() -> None:
+def test_mysql_regexp_and_like_artifacts_preserve_source_order() -> None:
     run = cli_public.run(
         "emit-sql",
         "tests/fixtures/mysql/compatibility_failures.pietto",
@@ -120,15 +120,12 @@ def test_mysql_failures_preserve_artifact_and_diagnostic_order() -> None:
         cwd=REPO_ROOT,
     )
 
-    assert run.code == 1
+    assert run.code == 0, run.json
     assert [artifact["name"] for artifact in run.json["artifacts"]] == [
+        "first_bad",
         "first_ok",
         "second_bad",
         "second_ok",
     ]
-    errors = [item for item in run.json["diagnostics"] if item["severity"] == "error"]
-    assert [
-        item["message"].split(": ", maxsplit=1)[1].split(".", maxsplit=1)[0]
-        for item in errors
-    ] == ["first_bad"]
-    assert all(item["code"] == "PIE-B1000" for item in errors)
+    assert "REGEXP_LIKE(`email`, '@', 'c')" in run.json["artifacts"][0]["sql"]
+    assert run.json["diagnostics"] == []

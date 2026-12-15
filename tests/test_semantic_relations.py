@@ -152,7 +152,7 @@ def test_relation_cycles_are_resolved_and_diagnosed() -> None:
 
 def test_other_distinct_forms_name_the_project_that_completes_them() -> None:
     found = diagnostics(
-        'shape Row:\n    id: Text\nsource rows: Row = postgres.table("rows")\n'
+        'shape Row:\n    id: Json\nsource rows: Row = postgres.table("rows")\n'
         "query d:\n    from rows\n    select distinct:\n        id\n"
     )
 
@@ -241,13 +241,18 @@ def test_single_file_distinct_requires_visible_order_fields(mode: str) -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        _DISTINCT + "    select distinct id, label\n",
+        _DISTINCT.replace("id: Int", "id: Bytes") + "    select distinct id, label\n",
         _DISTINCT + "    select distinct k = id + 1\n",
         _DISTINCT + "    select distinct k = count()\n",
         _DISTINCT + "    let k = id\n    select distinct k\n",
         _DISTINCT + "    select id\nquery r:\n    from q\n    select distinct id\n",
-        _DISTINCT.replace("postgres.table", "mysql.table") + "    select distinct id\n",
-        _DISTINCT.replace("postgres.table", "sqlite.table")
+        _DISTINCT.replace("postgres.table", "mysql.table").replace(
+            "id: Int", "id: Float"
+        )
+        + "    select distinct id, label\n",
+        _DISTINCT.replace("postgres.table", "sqlite.table").replace(
+            "id: Int", "id: Date"
+        )
         + "    select distinct id\n",
         _DISTINCT.replace("rows: Row =", "rows =") + "    select distinct id\n",
     ],
@@ -256,3 +261,13 @@ def test_single_file_distinct_keeps_the_remaining_availability_gate(
     source: str,
 ) -> None:
     assert "PIE-S2334" in error_codes(source)
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql", "sqlite"])
+def test_distinct_direct_columns_keep_aliases_and_hidden_order_checks(
+    target: str,
+) -> None:
+    src = _DISTINCT.replace("postgres.table", target + ".table")
+    projected = src + "    select distinct k = rows.n, label\n"
+    assert not error_codes(projected + "    order by k, label desc\n    limit 2\n")
+    assert error_codes(projected + "    order by rows.id\n") == ["PIE-S2340"]

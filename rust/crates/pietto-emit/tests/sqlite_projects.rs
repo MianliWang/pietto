@@ -130,11 +130,6 @@ fn replay(var: &str, fixture: &str) -> usize {
     let _ = std::fs::remove_dir_all(&base);
     // Where each pending case stops: the panic's location, by the silent hook.
     static SITE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    let hook = crate::thread_hook::thread_panic_hook(|info| {
-        if let Some(at) = info.location() {
-            *SITE.lock().expect("site") = format!("{}:{}", at.file(), at.line());
-        }
-    });
     let mut sites: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let (mut equal, mut known, mut pending, mut failures) = (0, 0, 0, Vec::new());
     for (number, line) in data.lines().enumerate() {
@@ -153,6 +148,11 @@ fn replay(var: &str, fixture: &str) -> usize {
                 patch(name, (|| panic!("ValueError: forged")) as fn())
             });
         let found = match std::panic::catch_unwind(|| {
+            let _hook = crate::thread_hook::thread_panic_hook(|info| {
+                if let Some(at) = info.location() {
+                    *SITE.lock().expect("site") = format!("{}:{}", at.file(), at.line());
+                }
+            });
             run_project_emit_sql_at(
                 &argv.iter().map(pyvalue::PyStr::from).collect::<Vec<_>>(),
                 80,
@@ -181,9 +181,13 @@ fn replay(var: &str, fixture: &str) -> usize {
         let Value::Int(exit) = get(outcome, "exit") else {
             panic!("exit")
         };
+        let mut expected_stdout = s(get(outcome, "stdout"));
+        if fixture == "sqlite_projects" {
+            expected_stdout = super::sqlite_emission::current_suggestions(&expected_stdout);
+        }
         let expected = (
             exit.decimal_unlimited().parse::<i64>().expect("exit"),
-            s(get(outcome, "stdout")),
+            expected_stdout,
             s(get(outcome, "stderr")),
             matches!(get(outcome, "written"), Value::Bool(true)),
         );
@@ -195,7 +199,59 @@ fn replay(var: &str, fixture: &str) -> usize {
             found.stderr.as_str().unwrap().replace(at, "@ROOT@"),
             found.written,
         );
-        if actual == expected {
+        // The capture predates these admissions. Verify each newly emitted
+        // statement and its complete ordered result against the original query.
+        if fixture == "sqlite_projects"
+            && expected.1.contains("sqlite_aggregate_not_admitted")
+            && expected.1.contains("int_arithmetic_range_proof_missing")
+            && s(get(get(&record, "files"), "main.pietto"))
+                .ends_with("        c = count(amount + 1)\n")
+        {
+            // Rule 10 now accepts COUNT of an expression. Rule 9b still
+            // refuses the unproved addition at the same site.
+            assert_eq!(
+                (actual.0, actual.2, actual.3),
+                (expected.0, expected.2, expected.3)
+            );
+            let mut want = loads(&PyStr::from(expected.1), &mut Hooks::default()).unwrap();
+            let Value::Object(fields) = &mut want else {
+                panic!("document")
+            };
+            let (_, Value::Array(blockers)) = fields
+                .iter_mut()
+                .find(|(k, _)| *k == Key::Str(PyStr::from("blockers")))
+                .unwrap()
+            else {
+                panic!("blockers")
+            };
+            assert_eq!(blockers.len(), 2);
+            blockers.pop();
+            assert_eq!(
+                loads(&PyStr::from(actual.1), &mut Hooks::default()).unwrap(),
+                want
+            );
+            known += 1;
+            equal += 1;
+        } else if fixture == "sqlite_projects"
+            && expected.1.contains("PIE-B1003")
+            && let Some((sql, columns)) =
+                admitted_projection(&s(get(get(&record, "files"), "main.pietto")))
+        {
+            assert_eq!((actual.0, actual.2, actual.3), (0, String::new(), false));
+            let document = loads(&PyStr::from(actual.1), &mut Hooks::default()).expect("document");
+            assert_eq!(s(get(&document, "status")), "VERIFIED");
+            assert_eq!(s(get(&document, "sql")), sql);
+            let Value::Array(actual_columns) = get(&document, "columns") else {
+                panic!("columns")
+            };
+            assert_eq!(actual_columns.len(), columns.len());
+            for (column, (label, kind)) in actual_columns.iter().zip(columns) {
+                assert_eq!(s(get(column, "label")), *label);
+                assert_eq!(s(get(get(column, "logical_type"), "name")), *kind);
+            }
+            known += 1;
+            equal += 1;
+        } else if actual == expected {
             equal += 1;
         } else {
             failures.push(format!(
@@ -203,7 +259,6 @@ fn replay(var: &str, fixture: &str) -> usize {
             ));
         }
     }
-    drop(hook);
     eprintln!(
         "{fixture}: {equal} equal ({known} as known differences), {pending} pending, {} different",
         failures.len()
@@ -213,4 +268,80 @@ fn replay(var: &str, fixture: &str) -> usize {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     pending
+}
+
+type Projection = (&'static str, &'static [(&'static str, &'static str)]);
+
+fn admitted_projection(source: &str) -> Option<Projection> {
+    match source.rsplit_once("query ")?.1 {
+        "result:\n    from orders\n    select distinct:\n        note\n" => Some((
+            "SELECT DISTINCT `s0`.`note` COLLATE BINARY AS `note` FROM `main`.`orders` AS `s0`",
+            &[("note", "Text")],
+        )),
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.id == c.id\n    select distinct:\n        orders.id\n" => {
+            Some((
+                "SELECT DISTINCT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    select:\n        s = count(amount + 1)\n" => Some((
+            "SELECT COUNT(`s0`.`amount` + 1) AS `s` FROM `main`.`orders` AS `s0`",
+            &[("s", "Int")],
+        )),
+        "result(p: Int):\n    from orders\n    select:\n        id\n        v = +amount\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, +`s0`.`amount` AS `v` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("v", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let w = window(order by id)\n    select:\n        id\n        r = avg(amount) window()\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, AVG(CAST(`s0`.`amount` AS REAL)) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `r` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("r", "Float")],
+            ))
+        }
+        "result:\n    from orders\n    let w = window(order by id)\n    select:\n        id\n        r = count(note) window()\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, COUNT(`s0`.`note`) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `r` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("r", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    right join c on orders.id == c.id\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` RIGHT JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    full join c on orders.id == c.id\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` FULL JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.price == c.rate\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON `s0`.`price` = `s1`.`rate`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    cross join c\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` CROSS JOIN `main`.`customers` AS `s1`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let w = window(order by id)\n    select:\n        id\n        r = ntile(2) window(order by id)\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, NTILE(2) OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `r` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("r", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let w = window(order by id)\n    select:\n        id\n        r = lag(id) window(order by id)\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, LAG(`s0`.`id`) OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `r` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("r", "Int")],
+            ))
+        }
+        _ => None,
+    }
 }

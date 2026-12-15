@@ -1,6 +1,6 @@
 //! Differential test of the aggregation and window carrier laws and the rows Realization helpers against
 //! the oracle dump (`tools/emit2/dump_aggregation.py`), with an independent expected result
-//! for the newly supported MySQL Decimal sum carrier.
+//! for the admitted MySQL aggregates and result carriers.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -202,6 +202,188 @@ fn window_arguments(spec: &Value, catalog: &[Realization]) -> Vec<Arc<win::Windo
         .collect()
 }
 
+// The historical window oracle attempted Text defaults even on malformed
+// and foreign carriers. Such a result now requires a MySQL VARCHAR.
+pub(crate) fn invalid_mysql_default(r: &Realization, token: &Value) -> bool {
+    r.tag == "Text"
+        && matches!(token, Value::Str(s) if s.as_str().is_some_and(|v| v.starts_with("X'")))
+        && (r.storage.get("kind") != Some(&s("my_varchar"))
+            || r.storage.len() != 2
+            || !matches!(r.storage.get("length"), Some(Value::Int(_)))
+            || r.domain.get("collation") != Some(&s("utf8mb4_0900_bin"))
+            || r.domain.get("encoding") != Some(&s("utf8mb4"))
+            || r.domain.get("padding") != Some(&s("NO PAD")))
+}
+
+// The historical oracle supplied a whole-query pairing bit even for invalid
+// low-level inputs. Re-evaluate the affected domains independently of that bit.
+fn mysql_aggregate_expected(
+    law: &str,
+    args: &[Value],
+    catalog: &[Realization],
+    old: &Value,
+) -> Option<Value> {
+    let get = |index: &Value| catalog.get(usize::try_from(int(index)).ok()?);
+    let blocked = |detail| Value::Array(vec![s("PIE-B1003"), s(detail)]);
+    let text_refusal = || {
+        Value::Array(vec![
+            Value::Null,
+            blocked("window_default_literal_kind_not_realized_yet"),
+        ])
+    };
+    let boolean = |value: &Realization| {
+        value.tag == "Bool"
+            && matches!(
+                value.storage.get("kind").map(text).as_deref(),
+                Some("my_bool01" | "my_signed_bool")
+            )
+            && value.domain.get("kind") == Some(&s("bool01"))
+    };
+    match law {
+        "resolved_value_result" if args[0] == s("mysql") && items(&args[4])[0] == s("Text") => {
+            invalid_mysql_default(get(&args[1])?, &args[3]).then(text_refusal)
+        }
+        "window_result_realization"
+            if args[0] == s("mysql")
+                && matches!(text(&args[1]).as_str(), "lag" | "lead")
+                && items(&args[3])[0] == s("Text") =>
+        {
+            let arguments = items(&args[2]);
+            let index = &items(arguments.first()?)[1];
+            if *index == Value::Null {
+                return None;
+            }
+            let token = &items(arguments.iter().find(|a| items(a)[0] == s("default"))?)[2];
+            invalid_mysql_default(get(index)?, token).then(text_refusal)
+        }
+        "resolved_filtered_problem" if args[2] != s("postgres") && args[0] != s("filtered_sum") => {
+            let [test] = items(&args[1]) else { return None };
+            let [kind, index] = items(test) else {
+                return None;
+            };
+            if !matches!(text(kind).as_str(), "read" | "operation") {
+                return None;
+            }
+            // The old synthetic pairing bit also reached DuckDB. This
+            // project lowering belongs only to PostgreSQL and MySQL.
+            if args[2] != s("mysql") {
+                return Some(blocked(if args[0] == s("filtered_count") {
+                    "conditional_count_not_admitted_on_target"
+                } else {
+                    "group_test_not_admitted_on_target"
+                }));
+            }
+            Some(if get(index).is_some_and(boolean) {
+                Value::Null
+            } else if args[0] == s("filtered_count") {
+                blocked("filtered_count_argument_outside_reviewed_int_domain")
+            } else {
+                blocked("group_test_argument_outside_reviewed_bool_domain")
+            })
+        }
+        "resolved_argument_problem"
+            if args[0] == s("count_distinct_tuple") && args[3] != s("postgres") =>
+        {
+            let unavailable = blocked("count_distinct_tuple_not_admitted_on_target");
+            if args[3] != s("mysql") {
+                return Some(unavailable);
+            }
+            let Some(member) = get(&args[2]) else {
+                return Some(unavailable);
+            };
+            let kind = member.storage.get("kind").map(text);
+            let allowed = match kind.as_deref() {
+                Some("my_int" | "my_smallint" | "my_signed_int" | "my_bigint") => {
+                    member.proven_int_range.is_some_and(|(a, b)| a <= b)
+                }
+                Some("my_bool01" | "my_signed_bool") => boolean(member),
+                Some("my_varchar") => {
+                    member.domain.get("collation") == Some(&s("utf8mb4_0900_bin"))
+                        && member.domain.get("encoding") == Some(&s("utf8mb4"))
+                        && member.domain.get("padding") == Some(&s("NO PAD"))
+                }
+                _ => false,
+            };
+            Some(if !allowed {
+                unavailable
+            } else if !flag(&args[1]) {
+                blocked("aggregate_argument_not_a_direct_established_field")
+            } else {
+                Value::Null
+            })
+        }
+        "mysql_widened_extremum"
+        | "result_cast"
+        | "result_realization"
+        | "window_aggregate_casts"
+        | "window_result_realization"
+            if args[0] == s("mysql") && matches!(text(&args[1]).as_str(), "min" | "max") =>
+        {
+            // Only a narrow signed column's carrier changes. Keep the frozen
+            // nullability, bounds, binding evidence and every failed result.
+            let input = if law.starts_with("window_") {
+                let index = &items(items(&args[2]).first()?)[1];
+                if *index == Value::Null {
+                    return None;
+                }
+                get(index)?
+            } else {
+                if !flag(args.last()?) {
+                    return None;
+                }
+                get(&args[2])?
+            };
+            let kind = input.storage.get("kind").map(text);
+            if !matches!(kind.as_deref(), Some("my_smallint" | "my_int")) {
+                return None;
+            }
+            match law {
+                "mysql_widened_extremum" => Some(Value::Bool(true)),
+                "result_cast" => Some(s("SIGNED")),
+                "window_aggregate_casts" => Some(Value::Array(vec![Value::Null, s("SIGNED")])),
+                _ => {
+                    let Value::Array(output) = old else {
+                        return None;
+                    };
+                    if output[0] == Value::Null {
+                        return None;
+                    }
+                    let mut result = decode(&output[0]);
+                    result.storage.insert("kind".into(), s("my_signed_int"));
+                    Some(Value::Array(vec![encode(Some(&result)), Value::Null]))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn mysql_group_tests_require_a_known_function_and_boolean_carrier() {
+    for (kind, domain, expected) in [
+        ("my_bool01", "bool01", true),
+        ("my_signed_bool", "bool01", true),
+        ("my_bool01", "other", false),
+        ("pg_bool", "bool01", false),
+    ] {
+        let r = Realization::new(
+            "Bool",
+            rows::dict(&[("kind", kind)]),
+            BoolOrStr::Bool(true),
+            rows::dict(&[("kind", domain)]),
+            None,
+        );
+        let inputs = [("read".to_owned(), Some(Arc::new(r)))];
+        for function in ["group_all", "group_any", "filtered_count", "unknown"] {
+            assert_eq!(
+                agg::resolved_filtered_problem(function, &inputs, "mysql", false, false).is_none(),
+                expected && function != "unknown",
+                "{kind} {domain} {function}"
+            );
+        }
+    }
+}
+
 #[test]
 fn aggregation_laws_match_the_oracle() {
     let data = include_str!("fixtures/aggregation.vectors");
@@ -266,6 +448,8 @@ fn aggregation_laws_match_the_oracle() {
         } else {
             want
         };
+        let revised = mysql_aggregate_expected(&name, args, &catalog, want);
+        let want = revised.as_ref().unwrap_or(want);
         let quiet = crate::thread_hook::thread_panic_hook(|_| {});
         let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "grouping_problem" => problem(agg::grouping_problem(real(&args[0]).unwrap())),
@@ -331,7 +515,6 @@ fn aggregation_laws_match_the_oracle() {
                 flag(&args[5]),
                 flag(&args[6]),
                 flag(&args[7]),
-                flag(&args[8]),
             )),
             "result_realization" => {
                 let retained = items(&args[3]);
@@ -348,7 +531,6 @@ fn aggregation_laws_match_the_oracle() {
                 &text(&args[0]),
                 &text(&args[1]),
                 real(&args[2]),
-                flag(&args[3]),
             )),
             "argument_cast" => opt_str(agg::argument_cast(
                 &text(&args[0]),
@@ -375,7 +557,6 @@ fn aggregation_laws_match_the_oracle() {
                     &text(&args[0]),
                     &inputs,
                     &text(&args[2]),
-                    flag(&args[3]),
                     flag(&args[4]),
                     flag(&args[5]),
                 ))

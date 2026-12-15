@@ -574,6 +574,7 @@ pub fn _verify_nested(
 pub fn law_of(meaning: &Meaning) -> Law {
     match meaning {
         Meaning::Clock => Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()),
+        Meaning::UuidParameter(_) => Law::UUIDMeaning(Arc::new(Default::default())),
         Meaning::Entry(entry) => entry.law.clone(),
     }
 }
@@ -705,6 +706,7 @@ pub fn _verify_leaf(
         "Timestamp" => &["kind", "fractional_seconds"],
         "Decimal" => &["kind", "precision", "scale"],
         "Text" if storage == "my_varchar" => &["kind", "length"],
+        "Bytes" if storage == "my_varbinary" => &["kind", "length"],
         _ => &["kind"],
     };
     let nullable_known = match &realized.nullable {
@@ -838,6 +840,24 @@ pub fn _verify_leaf(
                 scale: scale as i64,
             });
             (domain, carrier) = ("decimal", "decimal");
+        }
+        "Bytes" | "Json" => {
+            if storage == "my_varbinary" {
+                let Some(n @ 1..=65535) = realized.storage.get("length").and_then(int_of) else {
+                    return domain_error();
+                };
+                upper = Some(n as i64);
+            } else if storage == "my_blob" {
+                upper = Some(65535);
+            }
+            (domain, carrier) = if tag == "Bytes" {
+                ("bytes", "bytes")
+            } else {
+                ("json", "str")
+            };
+            if !dict_is(d, &[("kind", s(domain))]) {
+                return domain_error();
+            }
         }
         "Date" => {
             if !dict_is(d, &[("kind", s("date"))]) {
@@ -998,6 +1018,8 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Date", &["pg_date"]),
             ("Timestamp", &["pg_timestamp"]),
             ("UUID", &["pg_uuid"]),
+            ("Bytes", &["pg_bytea"]),
+            ("Json", &["pg_json", "pg_jsonb"]),
         ],
         "mysql" => &[
             ("Int", &["my_smallint", "my_int", "my_bigint"]),
@@ -1008,6 +1030,8 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Date", &["my_date"]),
             ("Timestamp", &["my_datetime"]),
             ("UUID", &["my_uuid_bytes"]),
+            ("Bytes", &["my_blob", "my_varbinary"]),
+            ("Json", &["my_json"]),
         ],
         // D79.04: the duckdb_arrow route's kinds; project_duckdb_result gives each its Arrow type.
         "duckdb" => &[
@@ -1015,6 +1039,8 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Bool", &["arrow_bool"]),
             ("Float", &["arrow_float64"]),
             ("Text", &["arrow_string"]),
+            ("Bytes", &["arrow_binary"]),
+            ("Json", &["arrow_json_utf8"]),
             ("Decimal", &["arrow_decimal128"]),
             ("Date", &["arrow_date32"]),
             ("Timestamp", &["arrow_timestamp_us"]),
@@ -1058,7 +1084,9 @@ mod tests {
             _storages("postgres", true)[0].1,
             vec!["pg_int2", "pg_int4", "pg_int8"]
         );
-        assert_eq!(_storages("duckdb", false).len(), 7);
+        let duckdb = _storages("duckdb", false);
+        assert!(duckdb.contains(&("Bytes", vec!["arrow_binary"])));
+        assert!(duckdb.contains(&("Json", vec!["arrow_json_utf8"])));
         assert!(_storages("sqlite", true).is_empty());
     }
 }

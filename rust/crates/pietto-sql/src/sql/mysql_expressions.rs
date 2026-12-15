@@ -79,6 +79,7 @@ pub const _FUNCTION_ARITIES: &[(&str, i64)] = &[
     ("nullif", 2),
     ("substr", 3),
     ("replace", 3),
+    ("matches", 2),
     ("contains", 2),
     ("starts_with", 2),
     ("ends_with", 2),
@@ -1166,7 +1167,14 @@ pub fn _render_spread_aggregate(expression: &AggregateCallIR) -> SqlResultOf<Str
 pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
     let callee = expression.callee.as_str();
     let whole = ExpressionIR::CallIR(expression.clone());
-    if callee == "matches" {
+    if callee == "matches"
+        && (expression.value_type.canonical_kind != TypeKindIR::Builtin
+            || expression.value_type.canonical_name != "Bool"
+            || expression.arguments.iter().any(|argument| {
+                let tag = argument.value_type();
+                tag.canonical_kind != TypeKindIR::Builtin || tag.canonical_name != "Text"
+            }))
+    {
         return Err(mysql_error("Unsupported MySQL function call: matches"));
     }
     if expression.callee_symbol.as_deref() != Some(&callable_symbol(callee)) {
@@ -1261,6 +1269,7 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             "REPLACE({}, {}, {})",
             arguments[0], arguments[1], arguments[2]
         ),
+        "matches" => format!("REGEXP_LIKE({}, {}, 'c')", arguments[0], arguments[1]),
         "contains" => format!("INSTR({}, {}) > 0", arguments[0], arguments[1]),
         "starts_with" => format!(
             "LEFT({}, CHAR_LENGTH({})) = {}",

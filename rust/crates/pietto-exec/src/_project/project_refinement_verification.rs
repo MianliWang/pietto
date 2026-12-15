@@ -2244,7 +2244,11 @@ impl<'a> _Bytes<'a> {
                     &occurrence_value(self.artifact, &read.r#use)?,
                     self.family,
                 )?;
-                self.take("CAST(")?;
+                self.take(if read.physical_type == "my_uuid_bytes" {
+                    "UUID_TO_BIN("
+                } else {
+                    "CAST("
+                })?;
                 self.parameter(
                     "original",
                     UseOwnerValue::Original(UseOwner::Parameter(parameter)),

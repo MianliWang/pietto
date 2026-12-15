@@ -13,7 +13,9 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_results::_project::project_arrow_result::Value;
@@ -25,6 +27,7 @@ pub const ARROW: &[(&str, &str)] = &[
     ("sqlite_bool01", "bool_"),
     ("sqlite_text", "string"),
     ("sqlite_real", "float64"),
+    ("sqlite_blob", "binary"),
 ];
 
 /// py: `_project/project_sqlite_result.py:30`
@@ -42,7 +45,7 @@ pub fn _value(kind: &str, value: &Value) -> Result<Value, ResultError> {
             "1" => Ok(Value::Bool(true)),
             _ => Err(ResultError::new("SQLITE_RESULT_CHECK")),
         },
-        ("sqlite_text", Value::Str(_)) => Ok(value.clone()),
+        ("sqlite_text", Value::Str(_)) | ("sqlite_blob", Value::Bytes(_)) => Ok(value.clone()),
         ("sqlite_real", Value::Float(x)) if x.is_finite() => Ok(value.clone()),
         _ => Err(ResultError::new("SQLITE_RESULT_CHECK")),
     }
@@ -55,6 +58,7 @@ fn arrow_kind(kind: &str) -> Result<DataType, Raised> {
         "sqlite_bool01" => Ok(DataType::Boolean),
         "sqlite_text" => Ok(DataType::Utf8),
         "sqlite_real" => Ok(DataType::Float64),
+        "sqlite_blob" => Ok(DataType::Binary),
         _ => Err(Raised::new("KeyError", &format!("'{kind}'"))),
     }
 }
@@ -130,6 +134,16 @@ pub fn bind_result(
                     .collect::<Option<StringArray>>()
                     .ok_or_else(check)?,
             ),
+            "sqlite_blob" => Arc::new(
+                cells()
+                    .map(|cell| match cell {
+                        Sql::None => Some(None),
+                        Sql::Bytes(raw) => Some(Some(raw.as_slice())),
+                        _ => None,
+                    })
+                    .collect::<Option<BinaryArray>>()
+                    .ok_or_else(check)?,
+            ),
             "sqlite_real" => Arc::new(
                 cells()
                     .map(|cell| match cell {
@@ -187,7 +201,20 @@ mod tests {
             "SQLITE_RESULT_CHECK"
         );
         assert_eq!(refused(vec![vec![int(1)]]), "SQLITE_RESULT_CHECK");
-        let unknown = vec![("d".to_owned(), "sqlite_blob".to_owned(), true)];
+        let blobs = vec![("d".to_owned(), "sqlite_blob".to_owned(), true)];
+        let rows = vec![
+            vec![Sql::Bytes(vec![0, 255])],
+            vec![Sql::Bytes(vec![])],
+            vec![Sql::None],
+        ];
+        let batch = bind_result(&rows, &blobs).unwrap();
+        assert_eq!(batch.column(0).data_type(), &DataType::Binary);
+        assert_eq!(batch.column(0).null_count(), 1);
+        assert_eq!(
+            bind_result(&[vec![text("x")]], &blobs).unwrap_err().message,
+            "SQLITE_RESULT_CHECK"
+        );
+        let unknown = vec![("d".to_owned(), "sqlite_unknown".to_owned(), true)];
         assert_eq!(
             bind_result(&[vec![Sql::None]], &unknown).unwrap_err().class,
             "KeyError"

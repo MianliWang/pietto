@@ -130,6 +130,29 @@ fn single_file_distinct_keeps_its_token_and_the_projected_row() {
     ] {
         assert!(other.artifacts.is_empty());
         assert_eq!(codes(&other), ["PIE-B1000"]);
-        assert!(text(&other.diagnostics[0]).contains("single-file DISTINCT requires PostgreSQL"));
+        assert!(text(&other.diagnostics[0]).contains(".table(Text)"));
+    }
+}
+
+#[test]
+fn distinct_keeps_text_and_nullable_keys_on_each_matching_connector() {
+    for family in ["postgres", "mysql", "sqlite"] {
+        let script = compile(&format!(
+            "shape Row:\n    v: Text | None\n    b: Bool\nsource data: Row = {family}.table(\"sample\")\n\
+             query q:\n    from data\n    where b\n    select distinct label = data.v, b\n    order by label desc, b\n    limit 2\n",
+        ));
+        let result = match family {
+            "postgres" => postgres(&script),
+            "mysql" => super::mysql(&script),
+            _ => pietto_sql::sql::sqlite::emit_sqlite_sql(&script, None),
+        };
+        assert!(result.diagnostics.is_empty(), "{family}: {result:?}");
+        let sql = &result.artifacts[0].sql;
+        assert!(sql.starts_with("SELECT DISTINCT\n"), "{sql}");
+        assert!(
+            sql.contains("WHERE ") && sql.contains("ORDER BY\n"),
+            "{sql}"
+        );
+        assert!(sql.ends_with("LIMIT 2"), "{sql}");
     }
 }

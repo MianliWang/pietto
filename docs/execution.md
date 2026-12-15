@@ -144,7 +144,7 @@ Linux-only (see [Known limitations](#known-limitations)).
 | `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
 | `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==26.0.1` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
 | `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27), these on CPython 3.13.13 and 3.12.13 with the Python route of `0.2.x`; preregistration v10's run of its public sub-cases on `0.2.4`'s native wheel on CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-09); and the `arrow-ready` cell of natural CI on CPython 3.13 and 3.14. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
-| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` from one `sqlite.table` source or INNER and LEFT JOINs of them, `SQLiteFileInput(path)` naming a file of `STRICT` tables and `premise=None`. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
+| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` from one `sqlite.table` source or JOINs of such sources, `SQLiteFileInput(path)` naming a file of `STRICT` tables and `premise=None`. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
 
 The qualified profile is the integration host with the lock's exact artifacts.
 Installing an extra selects no route, grants no execution, opens no source and
@@ -1139,9 +1139,9 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
   of a Date or Timestamp source), and a `UUID` parameter a `uuid.UUID`. Any
   other value, a string included, is `PIE-R1006`
   `BINDING_PARAMETER:<ordinal>:<tag>`. Each such value is sent as its
-  canonical text, which the statement's own anchor casts (`postgres_rows` and
-  `postgres_adbc` alike, and, since `0.1.12` (Phase77 S09), `mysql_rows` for a
-  MySQL `Decimal`, `Date` or `Timestamp` read): a Decimal without exponent or
+  canonical text on `postgres_rows`, `postgres_adbc` and `mysql_rows`.
+  The statement converts the text to the parameter's physical type.
+  The spelling is a Decimal without exponent or
   trailing zero (`Decimal("12.50")` is sent as `12.5`, `-0.00` as `0`), an ISO
   date, an ISO timestamp with a space and six fractional digits, and the
   lower-case UUID.
@@ -1726,21 +1726,23 @@ short:
   imported (`0.2.3` adds `duckdb==2.0.1` and refuses another installed one,
   `2.0.0` from `0.2.2` included, with `PIE-R2002`). An emission contract whose
   target names `2.0.0` rather than `2.0.1` is BLOCKED with `PIE-B1003`.
-- **Query.** Read one `duckdb.arrow("key")` source of `Int`, `Text`, `Bool`,
-  finite `Float`, `Date`, `Timestamp` and `Decimal(p, s)` fields, `p` at
-  most 38, or join several sources by `inner join` and `left join`
-  on equalities of fields of one type. Decimal keys must have the same
-  precision and scale. Read fields directly or group them with `count`,
-  `sum`, `min` and `max`. A `sum` takes a direct `Int` field. With one source
-  read and no joins, it also accepts a `Decimal(p, s)` field. The Decimal
-  result is nullable `decimal128(38, s)`. In `where` and `having`, compare
-  with literals and non-null parameters of those types (in `having` only
-  the first four). Combine tests with `and` and `or`. A `where` also accepts
-  `not` and NULL tests. Then order and limit the result. Compile
-  with `--dialect duckdb` and `--literal-policy preserve`. The final
-  projection may also add, subtract or multiply two `Int` or two `Float`
-  values and take a `Float`'s sign
-  ([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)). Without
+- **Query.** Read one or more `duckdb.arrow("key")` sources. Fields can
+  be `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp`, `Decimal(p, s)`
+  with at most 38 digits, `Bytes` or `Json`. Supply binary data as Arrow
+  binary and JSON text as Arrow UTF-8. JSON preserves the supplied text,
+  including the difference between a JSON `null` and SQL NULL.
+  Join sources by equality with `inner`, `left`, `right` or `full join`,
+  use `cross join`, or match a time with a backward ASOF JOIN.
+  Decimal keys must have the same precision and scale. Filter, project,
+  select distinct rows, group, order and limit the result under the
+  [admission rules](spec/duckdb-arrow-route-v1.md#admission).
+  `count_distinct` skips rows with any NULL argument.
+  `sum` and `avg` take direct `Int` and `Float` fields. A `sum` of a
+  `Decimal(p, s)` field requires one source read and no joins and returns
+  nullable `decimal128(38, s)`. For the available computations see
+  [scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)
+  and [arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic).
+  Compile with `--dialect duckdb` and `--literal-policy preserve`. Without
   `order by` a result is a bag; with it,
   rows that tie have no promised order. `0.2.0` and `0.2.1` take only a
   direct projection with at most one comparison of an `Int` field with one
@@ -1773,10 +1775,10 @@ short:
   (`PIE-R3003`, also for an `Int` sum outside signed 64 bits, a Decimal
   sum that overflows during accumulation or in the final result, or a
   statement beyond the memory limit, `PIE-R3009` for a cancellation, `PIE-R3001` for the
-  deadline) and no DuckDB message. A `Float` `+`, `-` or `*` whose result is
-  outside binary64 fails with `PIE-R3003` and the detail
-  `DUCKDB_FLOAT_OVERFLOW`, and a `*` of two non-zero values that rounds to 0
-  with `DUCKDB_FLOAT_UNDERFLOW`; the failure's text is that of any
+  deadline) and no DuckDB message. A non-finite `Float` result of `+`, `-`,
+  `*` or a guarded aggregate fails with `PIE-R3003` and the detail
+  `DUCKDB_FLOAT_OVERFLOW`. A product of two non-zero values that rounds to 0
+  fails with `DUCKDB_FLOAT_UNDERFLOW`. The failure's text is that of any
   `PIE-R3003`, and the hint for an underflow, to compute with `Int` or scale
   the values, is in the
   [route's arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic). A result
@@ -1799,8 +1801,8 @@ states every rule; in short:
   wheel carries the measured build: elsewhere, and with any other SQLite
   build, `execute()` refuses (`PIE-R2002` `SQLITE_BUILD`) before any file
   opens.
-- **Query.** One `sqlite.table("name")` source read, or INNER and LEFT
-  JOINs of such sources, by the forms of
+- **Query.** One `sqlite.table("name")` source read or INNER, LEFT,
+  RIGHT, FULL or CROSS JOINs of such sources, in the forms of
   [admission](spec/sqlite-project-v1.md#admission), compiled with
   `--dialect sqlite`. `compile_query(dialect="sqlite")` compiles it.
 - **Input.** `access=SQLiteFileInput(path)` and `premise=None`;
@@ -1819,7 +1821,7 @@ states every rule; in short:
   an expression or with a `WHERE` clause; `PRAGMA integrity_check` of the
   table `ok`; at most 1,048,576 rows; and every value in its field's
   domain: no NULL in a non-null field, an `Int` within its `int_range`, a
-  `Bool` of 0 or 1, a finite `Float`, and `Text` that is valid UTF-8
+  `Bool` of 0 or 1, a finite `Float`, a BLOB for `Bytes`, and `Text` that is valid UTF-8
   without NUL and within `max_characters`. A statement that joins sources
   checks each of its source tables so, and when it also aggregates, it then
   checks each `unique(...)` key that the verified plan keeps for each
@@ -2176,19 +2178,34 @@ or a successful semantic check alone establishes none of those premises.
   implicit UUID fallback.
 - On MySQL, `lag`, `lead`, `first_value`, `last_value` and `nth_value`
   over a UUID can return binary `VAR_STRING` metadata. The rows route
-  accepts this description only for a result traced through the window's
-  value to the same UUID source, with the binary flag, binary character
-  set and 16-byte width. The source still has to be `BINARY(16)` and each
+  accepts this description for a result traced through the window's
+  value to the same UUID source, or for a direct `UUID_TO_BIN(?, 0)` result
+  traced to the same header parameter. Both require a binary flag, binary
+  character set and 16-byte width. A source must still be `BINARY(16)` and each
   non-NULL result must contain exactly 16 bytes. Ordering by a UUID alone
   gives no such permission.
+- PostgreSQL `bytea`, MySQL `BLOB` or `VARBINARY(n)`, and SQLite `BLOB`
+  read as Arrow `binary`. Empty bytes and SQL NULL remain distinct.
+  The PostgreSQL rows reader accepts both `hex` and `escape` bytea output.
+  SQLite checks BLOB storage in a STRICT table. MySQL checks the
+  binary character set, type flags and declared width before reading bytes.
+  Each MySQL `BLOB` value must fit in 65,535 bytes and each `VARBINARY(n)`
+  value in `n` bytes.
+  PostgreSQL `json` and `jsonb`, and MySQL `JSON`, read as Arrow `string`
+  with the exact UTF-8 JSON text sent by the database. A database can
+  reorder keys and change whitespace when storing JSON. SQL NULL becomes
+  a null Arrow slot and JSON null becomes the four-character string `null`.
+  Both Arrow types use 32-bit offsets. See the
+  [storage contracts](project-package.md#emission-contract-values).
 - A query whose single-match requirements need runtime enforcement is blocked
   when compiled (`PIE-B1006`), as with `pietto emit-sql --project`.
 - Only the literals of a `bind-safe` query can take other values (see
   [Values](#values)); a `preserve` query always runs with the literal values of
   its source. Declared parameters (see [Parameters](#parameters)) take the
   types that each route admits: on PostgreSQL `Bool`, `Int`, `Float`,
-  `Text`, `Decimal`, `Date`, `Timestamp` and `UUID`; on MySQL each but
-  `UUID`, a `Decimal`, `Date` or `Timestamp` read only in its cells; on
+  `Text`, `Decimal`, `Date`, `Timestamp` and `UUID`. On MySQL the same
+  types are available, with the [typed SELECT and WHERE limits](language.md#query-header-parameters-in-explicit-module-projects)
+  on `Decimal`, `Date`, `Timestamp` and `UUID`. On
   DuckDB `Int`, `Text`, `Bool` and `Float`, and in a `where` also `Date`,
   `Timestamp` and `Decimal` ([predicates](spec/duckdb-arrow-route-v1.md#admission));
   and on SQLite `Int`, `Text`, `Bool` and `Float`

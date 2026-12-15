@@ -54,7 +54,17 @@ and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 | `sum(amount)` | Checked `numeric(31,2)` | `DECIMAL(34,2)` with the key and query restrictions below | `decimal128(38,2)` with one source read and no joins |
 | `avg(amount)` | Blocked | Blocked | Blocked |
 | `sum` of a signed 64-bit field | Checked signed 64-bit result | Checked signed 64-bit result for [admitted forms](language.md#mysql-project-sumint-forms) | Checked signed 64-bit result |
-| `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Blocked |
+| `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Approximate `Float` |
+
+### Multiplying money by an integer on MySQL
+
+For the `amount` above, `amount * 2` gives `Decimal(32, 2)`. MySQL assigns
+20 digits to the `CAST(... AS SIGNED)` used for an integer literal or
+an `Int` query parameter. Multiplying by a signed `BIGINT` field gives
+`Decimal(31, 2)` because that field contributes 19 digits. Signed
+`SMALLINT` and `INT` fields contribute 5 and 10 digits respectively.
+Pietto blocks a product requiring more than 65 digits. A literal multiplier
+therefore works through precision 45 and a `BIGINT` field through 46.
 
 ### Summing money
 
@@ -68,11 +78,13 @@ target's result type when saving or transferring this value.
   add `invoice_key = unique(id)` to the shape above. The declaration must
   hold for the source, including a view. Select only the sum directly
   over that source, with no filter, parameters or other clauses. The
-  result uses `Decimal(p + 22, s)` for input precision up to 43.
+  result uses `Decimal(p + 22, s)` for input precision up to 43 and
+  scale up to `min(p, 30)`.
   [See the complete example](language.md#aggregates-and-grouping).
 - DuckDB uses `Decimal(38, s)`. Even if the final value fits, an
   intermediate sum can overflow and fail the query. Equal-precision,
-  equal-scale Decimal fields can also serve as INNER or LEFT JOIN keys.
+  equal-scale Decimal fields can also serve as equality keys in
+  [admitted JOINs](spec/duckdb-arrow-route-v1.md#admission).
   A Decimal sum over the joined rows remains unsupported.
 
 ### Integer range and averages
@@ -83,7 +95,7 @@ target's result type when saving or transferring this value.
    Without grouping, an ordinary sum over an empty input or only NULLs
    returns NULL.
 2. **Rounding.** The two ends of the `Int` range average to −0.5 exactly.
-   PostgreSQL and MySQL `avg(Int)` convert each input to binary64 first.
+   PostgreSQL, MySQL and DuckDB convert each `avg(Int)` input to binary64 first.
    The positive endpoint rounds up, so averaging this pair gives 0.0.
    Rounding the final result cannot recover the lost half.
 

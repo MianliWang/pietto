@@ -66,17 +66,6 @@ fn shown<T>(result: _Compiled<T>, show: impl Fn(&T) -> String) -> String {
     }
 }
 
-fn cell_json(cell: &rows::Cell) -> String {
-    match cell {
-        rows::Cell::Str(text) => format!("\"{text}\""),
-        rows::Cell::Int(number) => number.to_string(),
-        rows::Cell::Tuple(items) => format!(
-            "[{}]",
-            items.iter().map(cell_json).collect::<Vec<_>>().join(",")
-        ),
-    }
-}
-
 fn dumped(value: &Json) -> String {
     let options = pyvalue::json::DumpsOptions {
         compact: true,
@@ -153,17 +142,6 @@ fn readers_match_the_oracle() {
                 rows::mysql_compiled_float_join_statement(map, entry),
                 shown_set,
             ),
-            "mysql_compiled_scalar_cells" => {
-                shown(rows::mysql_compiled_scalar_cells(map, entry), |cells| {
-                    let items: Vec<String> = cells
-                        .iter()
-                        .map(|(a, cell)| {
-                            format!("[[\"{}\",{}],{}]", a.kind, a.position, cell_json(cell))
-                        })
-                        .collect();
-                    format!("[{}]", items.join(","))
-                })
-            }
             "mysql_compiled_typed_cells" => {
                 shown(rows::mysql_compiled_typed_cells(map, entry), |typed| {
                     typed.to_string()

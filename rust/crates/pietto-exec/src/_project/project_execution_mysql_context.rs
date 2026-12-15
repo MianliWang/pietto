@@ -290,7 +290,9 @@ pub fn mysql_text_packet_requirements(
             if !symbol.is_some_and(|s| s.namespace == SymbolNamespace::Callable) {
                 return Err(exec("MYSQL_TEXT_PACKET_IDENTITY"));
             }
-            if !symbol.is_some_and(|s| ["lower", "upper", "replace"].contains(&s.name.as_str())) {
+            if !symbol
+                .is_some_and(|s| ["lower", "upper", "replace", "concat"].contains(&s.name.as_str()))
+            {
                 continue;
             }
             let maximum = match node.realization.domain.get("max_characters") {

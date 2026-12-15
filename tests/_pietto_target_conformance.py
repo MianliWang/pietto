@@ -653,6 +653,7 @@ def verify_emission_generation(value, target, expected, members):
                         "unary_overflow",
                         "modulo",
                         "float_comparison",
+                        "bool_comparison",
                         "float_arithmetic",
                     }
                 )
@@ -705,7 +706,6 @@ def verify_emission_generation(value, target, expected, members):
                     # against an overflowing checked physical result.
                     "float_arithmetic": "PIE-B1003",
                     "float_comparison": "PIE-B1003",
-                    "bool_comparison": "PIE-B1003",
                     "modulo": "PIE-B1003",
                     "between": "PIE-B1003",
                     "int_overflow": "PIE-B1002",

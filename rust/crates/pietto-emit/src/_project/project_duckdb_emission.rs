@@ -32,8 +32,8 @@ use pietto_plan::_project::project_sql_plan_aggregation::{
 };
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
 use pietto_plan::_project::project_sql_plan_expressions::{
-    ProjectSQLExpression, ProjectSQLFilter, ProjectSQLLiteral, ProjectSQLParameterRead,
-    ProjectSQLQueryParameter, ProjectSQLSite,
+    ProjectSQLComparison, ProjectSQLExpression, ProjectSQLFilter, ProjectSQLLiteral,
+    ProjectSQLParameterRead, ProjectSQLQueryParameter, ProjectSQLSite,
 };
 use pietto_plan::_project::project_sql_plan_inspection::inspect_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_joins::{
@@ -69,10 +69,10 @@ use crate::_project::project_duckdb_contract::{
     read_duckdb_contract,
 };
 use crate::_project::project_duckdb_sql::{
-    DuckDBArithmetic, DuckDBColumn, DuckDBComparison, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
+    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
     DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect, OPERATORS,
-    Predicate, RELATION, SubjectPart, Token, arithmetic_holds, ast_rules_hold, int_bounds,
-    literal_decimal, literal_holds, node_count, render, written,
+    Predicate, RELATION, SubjectPart, Test, Token, arithmetic_holds, ast_rules_hold, int_bounds,
+    literal_decimal, literal_holds, node_count, null, render, written,
 };
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
 use crate::_project::project_sql_emission_contract::{
@@ -116,6 +116,9 @@ pub const HAVING_TYPES: &[&str] = &["Int", "Text", "Bool", "Float"];
 pub const _JOINS: &[(&str, &[&str])] = &[
     ("inner", &["INNER", "matched_pairs"]),
     ("left", &["LEFT", "left_preserved"]),
+    ("right", &["RIGHT", "right_preserved"]),
+    ("full", &["FULL", "both_preserved"]),
+    ("cross", &["CROSS", "cartesian_pairs"]),
 ];
 
 /// py: `_project/project_duckdb_emission.py:106`: the Python value type (by name) of each literal
@@ -156,12 +159,10 @@ pub const _EMPTY: &[&str] = &[
     "windows",
     "window_arguments",
     "window_projections",
-    "distincts",
     "set_bodies",
     "values_bodies",
     "collects",
     "unnests",
-    "expression_block_uses",
     "captures",
     "literal_slots",
     "bind_uses",
@@ -262,7 +263,12 @@ pub const _AGGREGATES: &[(&str, &[&[&str]])] = &[
             &["Decimal"],
         ],
     ),
-    ("sum", &[&["Int"], &["Decimal"]]),
+    ("sum", &[&["Int"], &["Float"], &["Decimal"]]),
+    ("avg", &[&["Int"], &["Float"]]),
+    ("variance", &[&["Float"]]),
+    ("pvariance", &[&["Float"]]),
+    ("stddev", &[&["Float"]]),
+    ("pstdev", &[&["Float"]]),
     (
         "min",
         &[
@@ -310,11 +316,11 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "duckdb_relation_shape_not_admitted",
-        "DuckDB emission admits duckdb.arrow source reads joined by inner or left joins on \
+        "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on \
          equalities of fields of one type, such as inner join customers on orders.customer_id \
-         == customers.id, then where, group by, having, select, order by and limit; right, full \
-         and cross joins, other on conditions, Decimal join keys of different precision or \
-         scale, windows, qualify, distinct, set operations, relation lets and derived sources \
+         == customers.id, then where, group by, having, select, order by and limit; \
+         asof joins take a backward time test and optional equality keys. Other on conditions, Decimal join keys of different precision or \
+         scale, windows, qualify, set operations, relation lets and derived sources \
          are not available on DuckDB",
     ),
     (
@@ -326,8 +332,8 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
         "duckdb_projection_not_admitted",
         "select source fields directly, or group by keys and aggregates of fields, such as \
          select: customer, total = sum(amount), or add, subtract or multiply two Int or two \
-         Float values, one at least a field or key, such as net = price - discount; other \
-         computed values are not available on DuckDB",
+         Float values, one at least a field or key, such as net = price - discount; for a \
+         scalar projection use a supported call such as year(day) or len(note)",
     ),
     (
         "duckdb_arithmetic_range_not_proved",
@@ -337,7 +343,7 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "duckdb_aggregate_not_admitted",
-        "use count(), count(field), sum of an Int field, or min or max of an Int, Float, \
+        "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, \
          Decimal, Date or Timestamp field. With one source read and no joins, sum also \
          accepts a Decimal field. Other aggregates and computed arguments are not available \
          on DuckDB",
@@ -370,7 +376,7 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "duckdb_field_type_not_admitted",
-        "DuckDB emission reads Int, Text, Bool, Float, Date and Timestamp fields and \
+        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, Bytes and Json fields and \
          Decimal(p, s) fields with p at most 38",
     ),
     (
@@ -615,14 +621,23 @@ impl Read {
     }
 }
 
+/// Neither raw bytes nor JSON text on the Arrow boundary is a
+/// general scalar, parameter, order or grouping domain.
+fn data_column(name: &str) -> bool {
+    matches!(name, "Bytes" | "Json")
+}
+
+fn direct_data(port: &Port) -> bool {
+    _type_name(port).as_deref().is_some_and(data_column)
+}
+
 /// py: `_project/project_duckdb_emission.py:325`
 pub fn _type_name(port: &Port) -> Option<String> {
     let logical = &port.evidence().resolved_type;
     if logical.kind != ProjectResolvedTypeKind::Builtin {
         return None;
     }
-    TYPES
-        .contains(&logical.name.as_str())
+    (TYPES.contains(&logical.name.as_str()) || data_column(&logical.name))
         .then(|| logical.name.clone())
 }
 
@@ -695,6 +710,8 @@ pub fn _fits(name: Option<&str>, representation: &Value, decimal: Option<(i64, i
                 "Float" => ("arrow_float64", "finite_float"),
                 "Date" => ("arrow_date32", "date"),
                 "Timestamp" => ("arrow_timestamp_us", "timestamp"),
+                "Bytes" => ("arrow_binary", "bytes"),
+                "Json" => ("arrow_json_utf8", "json"),
                 _ => return false,
             };
             (storage, domain_kind) == (Some(expected.0), Some(expected.1))
@@ -756,7 +773,10 @@ pub fn _logical(value_type: &ValueType) -> Option<(String, bool)> {
 pub fn _arithmetic(ast: &Ast, expression: &ProjectSQLExpression) -> Vec<Arc<Ref>> {
     match expression {
         E::ProjectSQLBinary(b)
-            if matches!(ast.get(b.expression).operator.as_str(), "+" | "-" | "*") =>
+            if matches!(
+                ast.get(b.expression).operator.as_str(),
+                "+" | "-" | "*" | "/" | "%"
+            ) =>
         {
             vec![b.left.clone(), b.right.clone()]
         }
@@ -764,6 +784,22 @@ pub fn _arithmetic(ast: &Ast, expression: &ProjectSQLExpression) -> Vec<Arc<Ref>
             vec![u.operand.clone()]
         }
         _ => Vec::new(),
+    }
+}
+
+/// Direct operands in SQL order, shared by typing, parameter placement and token origins.
+fn projection_inputs(ast: &Ast, root: &ProjectSQLExpression) -> Vec<Arc<Ref>> {
+    match root {
+        E::ProjectSQLScalarCall(_) | E::ProjectSQLIsNull(_) | E::ProjectSQLComparison(_) => {
+            _operands(ast, root)
+        }
+        E::ProjectSQLConditional(c) => vec![
+            c.condition.clone(),
+            c.when_true.clone(),
+            c.when_false.clone(),
+        ],
+        E::ProjectSQLCast(c) => vec![c.value.clone()],
+        _ => _arithmetic(ast, root),
     }
 }
 
@@ -819,7 +855,12 @@ pub fn _operands(ast: &Ast, expression: &ProjectSQLExpression) -> Vec<Arc<Ref>> 
         E::ProjectSQLUnary(u) if ast.get(u.expression).operator == "not" => {
             vec![u.operand.clone()]
         }
+        E::ProjectSQLBetween(b) => vec![b.value.clone(), b.lower.clone(), b.upper.clone()],
+        E::ProjectSQLMembership(m) => std::iter::once(m.value.clone())
+            .chain(m.options.iter().cloned())
+            .collect(),
         E::ProjectSQLIsNull(n) => vec![n.value.clone()],
+        E::ProjectSQLScalarCall(c) => c.arguments.clone(),
         _ => Vec::new(),
     }
 }
@@ -947,6 +988,103 @@ pub enum Owner {
 pub enum FieldKind {
     Name(String),
     Decimal(i64, i64),
+}
+
+/// Check all argument types before DuckDB can choose implicit coercions. The
+/// form table first verifies arity and the closed set of result types.
+fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
+    if !node
+        .operands
+        .iter()
+        .any(|o| matches!(o, Term::DuckDBRead(_)))
+    {
+        return false;
+    }
+    fn name(kind: &FieldKind) -> &str {
+        match kind {
+            FieldKind::Decimal(_, _) => "Decimal",
+            FieldKind::Name(t) => t,
+        }
+    }
+    let tags: Vec<_> = kinds.iter().map(|k| k.as_ref().map_or("", name)).collect();
+    if tags.iter().any(|name| data_column(name)) {
+        return match node.operator.as_str() {
+            "is_null" | "is_not_null" => true,
+            "==" | "!=" => tags == ["Bytes", "Bytes"],
+            _ => false,
+        };
+    }
+    let same = |start: usize, expected: Option<&str>| {
+        let mut actual = kinds[start..].iter().flatten();
+        let Some(first) = actual.next() else {
+            return false;
+        };
+        expected.is_none_or(|e| name(first) == e) && actual.all(|k| k == first)
+    };
+    let text = |i: usize| match &node.operands[i] {
+        Term::DuckDBLiteral(l) => match &l.value {
+            PyValue::Str(s) => s.as_str(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let number = |i: usize| match &node.operands[i] {
+        Term::DuckDBLiteral(l) => match &l.value {
+            PyValue::Int(n) => n.decimal_unlimited().parse::<i32>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match node.operator.as_str() {
+        "year" | "month" | "day" => matches!(tags[0], "Date" | "Timestamp"),
+        "hour" | "minute" | "date_of" => tags[0] == "Timestamp",
+        "date_trunc" => {
+            tags[1] == node.tag
+                && match text(0) {
+                    Some("year" | "month" | "day") => true,
+                    Some("hour" | "minute") => tags[1] == "Timestamp",
+                    _ => false,
+                }
+        }
+        "lpad" => {
+            tags[0] == "Text"
+                && number(1).is_some()
+                && text(2).is_some_and(|s| s.chars().count() == 1)
+        }
+        "substr" => {
+            tags[0] == "Text"
+                && number(1).is_some_and(|v| v > 0)
+                && number(2).is_some_and(|v| v >= 0)
+        }
+        "len" | "trim" | "upper" | "lower" | "contains" | "starts_with" | "ends_with"
+        | "concat" | "replace" | "matches" => tags.iter().all(|t| matches!(*t, "Text" | "")),
+        "cast" => tags[0] == "Int",
+        "sign" => matches!(tags[0], "Int" | "Decimal"),
+        "abs" => tags[0] == node.tag,
+        "is_null" | "is_not_null" => true,
+        "if" => {
+            tags[0] == "Bool"
+                && same(1, Some(&node.tag))
+                && (node.tag != "Decimal"
+                    || node.operands[1..]
+                        .iter()
+                        .any(|o| matches!(o, Term::DuckDBRead(_))))
+        }
+        "same_value" => same(0, None),
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => kinds.iter().all(Option::is_some) && same(0, None),
+        "nullif" => kinds[0].is_some() && same(0, Some(&node.tag)),
+        "coalesce" => same(0, Some(&node.tag)),
+        _ => false,
+    }
+}
+
+/// The approved JOIN together with the plan origins for both its authored
+/// comparisons and the optional project ASOF latest-row test.
+struct JoinEvidence {
+    node: DuckDBJoin,
+    tests: Vec<Arc<ProjectSQLComparison>>,
+    latest: Option<Arc<Ref>>,
+    later: Vec<Arc<ProjectSQLComparison>>,
 }
 
 impl<'a> _Values<'a> {
@@ -1090,7 +1228,7 @@ impl<'a> _Values<'a> {
     /// py: line 569
     /// The source port that a group key reads directly, else None.
     pub fn key(&self, key: &ProjectSQLGroupKey) -> Option<Port> {
-        self.stage(&key.input)
+        self.stage(&key.input).filter(|p| !direct_data(p))
     }
     /// py: line 573
     /// The source port that a stage port carries unmodified, else None.
@@ -1104,78 +1242,151 @@ impl<'a> _Values<'a> {
                 .and_then(|p| self.ports.get(p).cloned()),
         }
     }
-    /// py: line 580
-    /// Each `==` of an admitted JOIN's `on`, an `and` of them, as (comparison, left field,
-    /// right field): both sides read fields of one key type, one of the joined source read and
-    /// one of an earlier one; None for any other JOIN.
-    pub fn on(&self, join: &ProjectSQLJoin) -> Option<Vec<(ProjectSQLExpression, i64, i64)>> {
-        let kind = _JOINS
-            .iter()
-            .find(|(k, _)| *k == join.kind.value())
-            .map(|(_, v)| *v);
+    fn on(&self, join: &ProjectSQLJoin) -> Option<JoinEvidence> {
+        let kind = _JOINS.iter().find(|(k, _)| *k == join.kind.value())?.1;
         let joined = self.inputs.get(&join.inputs.1)?;
-        let start = self.starts.get(&joined.r#ref).copied();
-        let (Some(kind), Some(start), Some(on)) = (kind, start, join.on.as_ref()) else {
-            return None;
-        };
+        let start = *self.starts.get(&joined.r#ref)?;
         if kind[1] != join.rows.value() || !join.equalities.is_empty() {
             return None;
         }
-        let plan = &self.plan;
+        let asof = self.ast.get(join.source.source.r#use.clause).asof;
+        let mut node = DuckDBJoin {
+            kind: kind[0].to_owned(),
+            start,
+            on: Vec::new(),
+            asof,
+        };
+        if kind[0] == "CROSS" {
+            return (join.on.is_none() && !asof).then_some(JoinEvidence {
+                node,
+                tests: Vec::new(),
+                latest: None,
+                later: Vec::new(),
+            });
+        }
+        let source = joined.producer.as_ref()?;
         let end = start
-            + plan
+            + self
+                .plan
                 .source_ports
                 .iter()
-                .filter(|p| {
-                    joined
-                        .producer
-                        .as_ref()
-                        .is_some_and(|q| Arc::ptr_eq(&p.owner, q))
-                })
+                .filter(|p| Arc::ptr_eq(&p.owner, source))
                 .count() as i64;
-        self.equalities(on, start, end)
-    }
-
-    fn equalities(
-        &self,
-        r#ref: &Arc<Ref>,
-        start: i64,
-        end: i64,
-    ) -> Option<Vec<(ProjectSQLExpression, i64, i64)>> {
-        let plan = &self.plan;
-        let expression = &plan.expressions[r#ref.position as usize];
-        match expression {
-            E::ProjectSQLBinary(b) if self.ast.get(b.expression).operator == "and" => {
-                let first = self.equalities(&b.left, start, end);
-                let second = self.equalities(&b.right, start, end);
-                let (mut first, second) = (first?, second?);
-                first.extend(second);
-                Some(first)
+        let on = join.on.as_ref()?;
+        // ASOF is lowered by project analysis to the written ON followed
+        // by AND NOT ANY over the very same source. No user-authored
+        // relation read may stand in for the generated use.
+        let (authored, latest) = if asof {
+            let E::ProjectSQLBinary(b) = self.expression(on) else {
+                return None;
+            };
+            let E::ProjectSQLUnary(u) = self.expression(&b.right) else {
+                return None;
+            };
+            let E::ProjectSQLAny(a) = self.expression(&u.operand) else {
+                return None;
+            };
+            let [usage] = self.plan.expression_block_uses.as_slice() else {
+                return None;
+            };
+            if !matches!(kind[0], "INNER" | "LEFT")
+                || self.ast.get(b.expression).operator != "and"
+                || self.ast.get(u.expression).operator != "not"
+                || !Arc::ptr_eq(&usage.r#ref, &a.r#use)
+                || !Arc::ptr_eq(&usage.producer, source)
+            {
+                return None;
             }
-            E::ProjectSQLComparison(c) if self.ast.get(c.expression).operator == "==" => {
-                let mut ports = Vec::new();
-                for operand in [&c.left, &c.right] {
-                    let read = &plan.expressions[operand.position as usize];
-                    let port = match read {
-                        E::ProjectSQLMatchReference(m) => self.origin(&m.port),
-                        _ => None,
-                    }?;
-                    ports.push(port);
-                }
-                let (left, right) = (self.index[ports[0].r#ref()], self.index[ports[1].r#ref()]);
-                let inside = |n: i64| start <= n && n < end;
-                // Compare the two declared types, including Decimal precision and scale.
-                // Unavailable evidence on either side prevents a match.
-                if self.kind(&ports[0])? != self.kind(&ports[1])?
-                    || inside(left) == inside(right)
-                    || left.max(right) >= end
+            (&b.left, Some(a))
+        } else {
+            (on, None)
+        };
+        let tests = self.comparisons(authored)?;
+        for (n, test) in tests.iter().enumerate() {
+            let read = |operand: &Ref| {
+                let E::ProjectSQLMatchReference(m) = self.expression(operand) else {
+                    return None;
+                };
+                self.origin(&m.port)
+            };
+            let (a, b) = (read(&test.left)?, read(&test.right)?);
+            let (left, right) = (self.number(&a), self.number(&b));
+            let field_kind = self.kind(&a)?;
+            if matches!(&field_kind, FieldKind::Name(name) if name == "Json")
+                || field_kind != self.kind(&b)?
+                || (left >= start) == (right >= start)
+                || left.max(right) >= end
+            {
+                return None;
+            }
+            let op = self.ast.get(test.expression).operator.as_str();
+            if asof && n + 1 == tests.len() {
+                let expected = if left < start { ">=" } else { "<=" };
+                if op != expected
+                    || !matches!(field_kind, FieldKind::Name(ref name) if matches!(name.as_str(), "Date" | "Timestamp"))
                 {
                     return None;
                 }
-                Some(vec![(expression.clone(), left, right)])
+            } else if op != "==" {
+                return None;
             }
-            _ => None,
+            node.on.push((left, right));
         }
+        let mut later = Vec::new();
+        if let Some(any) = latest {
+            later = self.comparisons(&any.predicate)?;
+            let expected = node.later();
+            if later.len() != expected.len() {
+                return None;
+            }
+            for (test, (left, operator, right)) in later.iter().zip(expected) {
+                if self.ast.get(test.expression).operator != operator {
+                    return None;
+                }
+                // Only the final strict comparison has the later read on
+                // its left. All other pairs compare an earlier input to it.
+                let (outer, inner) = if operator == ">" {
+                    (&test.right, &test.left)
+                } else {
+                    (&test.left, &test.right)
+                };
+                let E::ProjectSQLAnyReference(x) = self.expression(outer) else {
+                    return None;
+                };
+                let E::ProjectSQLAnyReference(y) = self.expression(inner) else {
+                    return None;
+                };
+                if self.number(&self.origin(x.port.as_ref()?)?) != left
+                    || !Arc::ptr_eq(y.r#use.as_ref()?, &any.r#use)
+                    || y.position? != right - start
+                {
+                    return None;
+                }
+            }
+        }
+        Some(JoinEvidence {
+            node,
+            tests,
+            latest: latest.map(|a| a.r#ref.clone()),
+            later,
+        })
+    }
+
+    /// Keep source order and multiplicity. Disjunctions are not key lists.
+    fn comparisons(&self, root: &Ref) -> Option<Vec<Arc<ProjectSQLComparison>>> {
+        let mut tests = Vec::new();
+        let mut pending = vec![root];
+        while let Some(operand) = pending.pop() {
+            match self.expression(operand) {
+                E::ProjectSQLBinary(b) if self.ast.get(b.expression).operator == "and" => {
+                    pending.push(&b.right);
+                    pending.push(&b.left);
+                }
+                E::ProjectSQLComparison(c) => tests.push(c.clone()),
+                _ => return None,
+            }
+        }
+        Some(tests)
     }
     fn expression(&self, r#ref: &Ref) -> &ProjectSQLExpression {
         &self.plan.expressions[r#ref.position as usize]
@@ -1185,9 +1396,9 @@ impl<'a> _Values<'a> {
         self.index[port.r#ref()]
     }
     /// py: line 632
-    /// (source port, aggregate function) of an order key that reads a result field of
+    /// (source port, aggregate function, additional fields) of an order key that reads a result field of
     /// `outputs` directly, or a source field when the statement neither groups nor aggregates;
-    /// (None, None) when rule 7 or 7a refuses that result field; None for any other key,
+    /// (None, None, []) when rule 7 or 7a refuses that result field; None for any other key,
     /// arithmetic that rule 7 admits included (rule 8a).
     pub fn order(&self, item: &ProjectSQLOrderItem, outputs: &[Output]) -> Raises<Option<Value2>> {
         let root = self.roots.get(&item.expression);
@@ -1219,16 +1430,17 @@ impl<'a> _Values<'a> {
             if let Some(projection) = projection
                 && Arc::ptr_eq(projection.r#ref(), ends[0])
             {
-                if port.is_none()
-                    && selected.is_none()
-                    && self
-                        .computed(Some(projection), &mut IndexMap::new())?
-                        .is_some()
+                if port.as_ref().is_some_and(direct_data)
+                    || port.is_none()
+                        && selected.is_none()
+                        && self
+                            .computed(Some(projection), &mut IndexMap::new())?
+                            .is_some()
                 {
                     return Ok(None);
                 }
                 return Ok(Some(match selected {
-                    None => (port.clone(), None),
+                    None => (port.clone(), None, Vec::new()),
                     Some(selected) => self.value(selected),
                 }));
             }
@@ -1238,17 +1450,20 @@ impl<'a> _Values<'a> {
                 return Ok(Some(self.value(selected)));
             }
         }
-        let port = if self.plan.aggregations.is_empty() {
-            self.stage(ends[0])
+        let port = if self.plan.aggregations.is_empty() && self.plan.distincts.is_empty() {
+            self.stage(ends[0]).filter(|p| !direct_data(p))
         } else {
             None
         };
-        Ok(port.map(|port| (Some(port), None)))
+        Ok(port.map(|port| (Some(port), None, Vec::new())))
     }
     /// py: line 669
-    /// (function, the source port it reads, None in count()) of an aggregate that rule 7a
+    /// (function, first source port or None in count(), other argument ordinals) of an aggregate that rule 7a
     /// admits, else None.
-    pub fn aggregate(&self, aggregate: &ProjectSQLAggregate) -> Option<(String, Option<Port>)> {
+    pub fn aggregate(
+        &self,
+        aggregate: &ProjectSQLAggregate,
+    ) -> Option<(String, Option<Port>, Vec<i64>)> {
         use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
         let ast = self.ast;
         let filtered = |call| {
@@ -1278,18 +1493,25 @@ impl<'a> _Values<'a> {
             .iter()
             .map(|read| read.as_ref().and_then(_type_name))
             .collect();
-        let admitted = _AGGREGATES
-            .iter()
-            .find(|(name, _)| *name == function)
-            .is_some_and(|(_, signatures)| {
-                signatures.iter().any(|signature| {
-                    signature.len() == types.len()
-                        && signature
-                            .iter()
-                            .zip(&types)
-                            .all(|(want, got)| got.as_deref() == Some(*want))
+        let admitted = if function == "count_distinct" {
+            !types.is_empty()
+                && types
+                    .iter()
+                    .all(|tag| tag.as_deref().is_some_and(|name| TYPES.contains(&name)))
+        } else {
+            _AGGREGATES
+                .iter()
+                .find(|(name, _)| *name == function)
+                .is_some_and(|(_, signatures)| {
+                    signatures.iter().any(|signature| {
+                        signature.len() == types.len()
+                            && signature
+                                .iter()
+                                .zip(&types)
+                                .all(|(want, got)| got.as_deref() == Some(*want))
+                    })
                 })
-            });
+        };
         if !aggregate.order_by.is_empty() || !admitted {
             return None;
         }
@@ -1298,10 +1520,15 @@ impl<'a> _Values<'a> {
             types[0]
                 .clone()
                 .expect("an admitted signature names its types")
+        } else if matches!(
+            function.as_str(),
+            "avg" | "variance" | "pvariance" | "stddev" | "pstdev"
+        ) {
+            "Float".to_owned()
         } else {
             "Int".to_owned()
         };
-        if logical.0 != expected {
+        if logical.0 != expected || (function == "count_distinct" && logical.1) {
             return None;
         }
         if function == "sum"
@@ -1314,7 +1541,12 @@ impl<'a> _Values<'a> {
         {
             return None;
         }
-        Some((function, reads.into_iter().next().flatten()))
+        let extra = reads
+            .iter()
+            .skip(1)
+            .map(|p| Some(self.number(p.as_ref()?)))
+            .collect::<Option<_>>()?;
+        Some((function, reads.into_iter().next().flatten(), extra))
     }
     /// py: line 696
     /// Each result field's (projection, source port, group key or aggregate): a direct read of
@@ -1364,87 +1596,154 @@ impl<'a> _Values<'a> {
         &self,
         projection: Option<&Projection>,
         numbers: &mut IndexMap<i64, i64>,
-    ) -> Raises<Option<Arc<DuckDBArithmetic>>> {
+    ) -> Raises<Option<Arc<DuckDBComputed>>> {
         let Some(Projection::Row(projection)) = projection else {
             return Ok(None);
         };
         let expression = self.expression(&projection.expression);
-        let mut found = Vec::new();
-        for r#ref in _arithmetic(self.ast, expression) {
-            found.push(self.operand(&r#ref, numbers)?);
-        }
-        let mut tags: Vec<&str> = found
-            .iter()
-            .flatten()
-            .map(|(_, tag)| tag.as_str())
-            .collect();
-        tags.sort_unstable();
-        tags.dedup();
-        let name = &expression.value_type().resolved_type.name;
-        if found.is_empty()
-            || found.iter().any(Option::is_none)
-            || tags.len() != 1
-            || tags[0] != name
-        {
-            return Ok(None);
+        if !matches!(expression, E::ProjectSQLUnary(_) | E::ProjectSQLBinary(_)) {
+            return self.scalar(expression, numbers, !self.plan.aggregations.is_empty());
         }
         let operator = match expression {
             E::ProjectSQLBinary(b) => self.ast.get(b.expression).operator.clone(),
             E::ProjectSQLUnary(u) => self.ast.get(u.expression).operator.clone(),
             _ => unreachable!("_arithmetic reads only binary and unary operations"),
         };
-        let tag = tags[0].to_owned();
-        let node = DuckDBArithmetic {
+        let tag = expression.value_type().resolved_type.name.clone();
+        let mut operands = Vec::new();
+        let mut decimal_inputs = Vec::new();
+        let mut decimal = false;
+        for reference in _arithmetic(self.ast, expression) {
+            let Some((term, kind)) =
+                self.typed_operand(&reference, numbers, !self.plan.aggregations.is_empty())?
+            else {
+                return Ok(None);
+            };
+            match (&kind, tag.as_str()) {
+                (FieldKind::Decimal(p, s), "Decimal") => {
+                    decimal = true;
+                    decimal_inputs.push((*p, *s));
+                }
+                (FieldKind::Name(name), "Decimal") if name == "Int" => decimal_inputs.push((19, 0)),
+                (FieldKind::Name(name), "Int" | "Float") if *name == tag => {}
+                _ => return Ok(None),
+            }
+            operands.push(term);
+        }
+        if tag == "Decimal" && !decimal {
+            return Ok(None);
+        }
+        let operator = match (tag.as_str(), operator.as_str(), operands.len()) {
+            ("Int", "/", 2) => "//".to_owned(),
+            ("Int", "+", 1) => "positive".to_owned(),
+            ("Int", "-", 1) => "negate".to_owned(),
+            _ => operator,
+        };
+        let node = DuckDBComputed {
             operator,
-            operands: found.into_iter().flatten().map(|(node, _)| node).collect(),
+            operands,
+            decimal_inputs,
             tag,
         };
-        Ok(arithmetic_holds(&node).then(|| Arc::new(node)))
+        let signed = matches!(node.operator.as_str(), "positive" | "negate")
+            && matches!(node.operands.as_slice(), [Term::DuckDBRead(_)]);
+        Ok((arithmetic_holds(&node) || signed).then(|| Arc::new(node)))
     }
-    /// py: line 753
-    /// (node, type) of an arithmetic operand of type `Int` or `Float`.
-    pub fn operand(
+    /// A single scalar operation. Only source fields (or selected group keys),
+    /// typed constants and parameters can appear below it.
+    fn scalar(
         &self,
-        r#ref: &Ref,
+        expression: &ProjectSQLExpression,
         numbers: &mut IndexMap<i64, i64>,
-    ) -> Raises<Option<(Term, String)>> {
-        let expression = self.expression(r#ref);
-        let mut port = None;
-        if self.plan.aggregations.is_empty() {
-            port = self.direct(expression);
-        } else if let E::ProjectSQLResultReference(e) = expression
-            && let Some(Owner::Key(key)) = self.owners.get(&e.port)
+        grouped: bool,
+    ) -> Raises<Option<Arc<DuckDBComputed>>> {
+        let operator = match expression {
+            E::ProjectSQLScalarCall(c) => c.callee_symbol.name.as_str(),
+            E::ProjectSQLIsNull(n) if self.ast.get(n.expression).negated => "is_not_null",
+            E::ProjectSQLIsNull(_) => "is_null",
+            E::ProjectSQLCast(_) => "cast",
+            E::ProjectSQLComparison(c) => self.ast.get(c.expression).operator.as_str(),
+            E::ProjectSQLConditional(_) => "if",
+            _ => return Ok(None),
+        };
+        // Comparisons and matches may leave nullability unknown. The
+        // operands below establish it for these strict Boolean operations.
+        let ty = expression.value_type();
+        let tag = if (matches!(expression, E::ProjectSQLComparison(_)) || operator == "matches")
+            && ty.kind == ValueTypeKind::Known
+            && ty.resolved_type.kind == TypeKind::Builtin
+            && ty.resolved_type.name == "Bool"
         {
-            port = self.key(key);
-        }
-        let (node, tag) = if let Some(port) = port {
-            let read = DuckDBRead {
-                field: Some(self.number(&port)),
-                function: None,
-            };
-            (
-                Term::DuckDBRead(Arc::new(read)),
-                _type_name(&port).map(FieldKind::Name),
-            )
-        } else if let Some((node, kind)) = self.constant(r#ref, numbers, None)? {
-            (constant_term(node), Some(kind))
+            ty.resolved_type.name.clone()
+        } else if let Some((name, _)) = _logical(ty) {
+            name
         } else {
             return Ok(None);
         };
-        Ok(match tag {
-            Some(FieldKind::Name(tag)) if tag == "Int" || tag == "Float" => Some((node, tag)),
-            _ => None,
-        })
+        let mut operands = Vec::new();
+        let mut kinds = Vec::new();
+        for reference in projection_inputs(self.ast, expression) {
+            if matches!(self.expression(&reference),E::ProjectSQLLiteral(l) if matches!(self.ast.get(l.expression).value,LiteralValue::None))
+            {
+                operands.push(Term::DuckDBLiteral(Arc::new(DuckDBLiteral {
+                    value: PyValue::None,
+                })));
+                kinds.push(None);
+            } else if let Some((term, kind)) = self.typed_operand(&reference, numbers, grouped)? {
+                operands.push(term);
+                kinds.push(Some(kind));
+            } else {
+                return Ok(None);
+            }
+        }
+        let node = DuckDBComputed {
+            operator: operator.to_owned(),
+            operands,
+            decimal_inputs: Vec::new(),
+            tag,
+        };
+        Ok((node.scalar_form().is_some() && scalar_types(&node, &kinds)).then(|| Arc::new(node)))
+    }
+
+    fn typed_operand(
+        &self,
+        r#ref: &Ref,
+        numbers: &mut IndexMap<i64, i64>,
+        grouped: bool,
+    ) -> Raises<Option<(Term, FieldKind)>> {
+        let expression = self.expression(r#ref);
+        let port = if !grouped {
+            self.direct(expression)
+        } else if let E::ProjectSQLResultReference(e) = expression
+            && let Some(Owner::Key(key)) = self.owners.get(&e.port)
+        {
+            self.key(key)
+        } else {
+            None
+        };
+        if let Some(port) = port {
+            let read = DuckDBRead {
+                extra_fields: Vec::new(),
+                field: Some(self.number(&port)),
+                function: None,
+            };
+            return Ok(self
+                .kind(&port)
+                .map(|kind| (Term::DuckDBRead(Arc::new(read)), kind)));
+        }
+        Ok(self
+            .constant(r#ref, numbers, None)?
+            .map(|(node, kind)| (constant_term(node), kind)))
     }
     /// py: line 774
     /// (source port, aggregate function) of a group key or of an aggregate that rule 7a
     /// admits.
     pub fn value(&self, owner: &Owner) -> Value2 {
         match owner {
-            Owner::Key(key) => (self.key(key), None),
+            Owner::Key(key) => (self.key(key), None, Vec::new()),
             Owner::Aggregate(aggregate) => match self.aggregate(aggregate) {
-                Some((function, port)) => (port, Some(function)),
-                None => (None, None),
+                Some((function, port, extra)) => (port, Some(function), extra),
+                None => (None, None, Vec::new()),
             },
         }
     }
@@ -1475,7 +1774,7 @@ impl<'a> _Values<'a> {
                     .map(|operand| self.read(operand, selected))
                     .collect();
                 let found: Vec<&FieldKind> = reads.iter().flatten().map(|(_, kind)| kind).collect();
-                let [against] = found[..] else {
+                let [against, ..] = found[..] else {
                     return Ok(None);
                 };
                 // (node, kind) of each side, in SQL order.
@@ -1491,7 +1790,9 @@ impl<'a> _Values<'a> {
                 let [Some(left), Some(right)] = &sides[..] else {
                     return Ok(None);
                 };
-                if left.1 != right.1 {
+                if left.1 != right.1
+                    || matches!(&left.1,FieldKind::Name(name) if name=="Json" || name=="Bytes" && !matches!(operator.as_str(),"=="|"!="))
+                {
                     return Ok(None);
                 }
                 Ok(Some(Predicate::DuckDBComparison(Arc::new(
@@ -1508,7 +1809,77 @@ impl<'a> _Values<'a> {
                     Predicate::DuckDBNullTest(Arc::new(DuckDBNullTest { read, negated }))
                 }))
             }
-            _ if operands.is_empty() => Ok(None),
+            E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => {
+                let Some((read, kind)) = self.read(&operands[0], selected) else {
+                    return Ok(None);
+                };
+                if matches!(&kind, FieldKind::Name(name) if data_column(name)) {
+                    return Ok(None);
+                }
+                let test = match expression {
+                    E::ProjectSQLBetween(_) => Test::Between,
+                    E::ProjectSQLMembership(m) if self.ast.get(m.expression).negated => Test::NotIn,
+                    _ => Test::In,
+                };
+                let mut options = Vec::new();
+                // A common Decimal carrier must fit all operands together.
+                let (mut whole, mut scale) = match &kind {
+                    FieldKind::Decimal(p, s) => (p - s, *s),
+                    _ => (0, 0),
+                };
+                for operand in &operands[1..] {
+                    if matches!(self.expression(operand), E::ProjectSQLLiteral(l) if matches!(self.ast.get(l.expression).value, LiteralValue::None))
+                    {
+                        options.push(None);
+                        continue;
+                    }
+                    let (term, ty) = if let Some((r, tag)) = self.read(operand, selected) {
+                        (Term::DuckDBRead(r), tag)
+                    } else if let Some((c, tag)) = self.constant(operand, numbers, Some(&kind))? {
+                        (constant_term(c), tag)
+                    } else {
+                        return Ok(None);
+                    };
+                    if ty != kind {
+                        return Ok(None);
+                    }
+                    if let Term::DuckDBLiteral(l) = &term
+                        && let PyValue::Decimal(value) = &l.value
+                    {
+                        let (p, s) = literal_decimal(value);
+                        whole = whole.max(p - s);
+                        scale = scale.max(s);
+                        if whole + scale > MAX_PRECISION {
+                            return Ok(None);
+                        }
+                    }
+                    options.push(Some(term));
+                }
+                if !options.is_empty() && options.iter().all(Option::is_none) {
+                    return Ok(None);
+                }
+                Ok(Some(Predicate::FieldTest {
+                    test,
+                    read,
+                    options,
+                }))
+            }
+            E::ProjectSQLScalarCall(_) => {
+                if selected.is_some() {
+                    return Ok(None);
+                }
+                Ok(self
+                    .scalar(expression, numbers, false)?
+                    .filter(|n| n.tag == "Bool")
+                    .map(Predicate::Scalar))
+            }
+            _ if operands.is_empty() => Ok(self.read(r#ref, selected).and_then(|(read, kind)| {
+                (kind == FieldKind::Name("Bool".to_owned())).then(|| Predicate::FieldTest {
+                    test: Test::Boolean,
+                    read,
+                    options: Vec::new(),
+                })
+            })),
             _ => {
                 let mut nodes = Vec::new();
                 for operand in &operands {
@@ -1542,6 +1913,7 @@ impl<'a> _Values<'a> {
             let port = self.direct(expression)?;
             let tag = self.kind(&port)?;
             let read = DuckDBRead {
+                extra_fields: Vec::new(),
                 field: Some(self.number(&port)),
                 function: None,
             };
@@ -1557,10 +1929,14 @@ impl<'a> _Values<'a> {
         {
             return None;
         }
-        let (port, function) = self.value(owner);
+        let (port, function, extra_fields) = self.value(owner);
         let field = port.map(|port| self.number(&port));
         Some((
-            Arc::new(DuckDBRead { field, function }),
+            Arc::new(DuckDBRead {
+                field,
+                function,
+                extra_fields,
+            }),
             FieldKind::Name(logical.0),
         ))
     }
@@ -1727,7 +2103,7 @@ impl<'a> _Values<'a> {
     }
     /// py: line 928
     /// The admitted arithmetic of each result field that has one.
-    pub fn computations(&self) -> Raises<Vec<Arc<DuckDBArithmetic>>> {
+    pub fn computations(&self) -> Raises<Vec<Arc<DuckDBComputed>>> {
         let mut result = Vec::new();
         for (projection, port, owner) in self.outputs() {
             if port.is_none() && owner.is_none() {
@@ -1762,26 +2138,36 @@ impl<'a> _Values<'a> {
                 .iter()
                 .map(|node| node.operands.len() as i64)
                 .sum::<i64>();
-        Ok(node_count(
-            plan.exports.len() as i64,
-            arguments,
-            plan.group_keys.len() as i64,
-            plan.filters.iter().map(|f| self.size(&f.predicate)).sum(),
-            plan.order_items.len() as i64,
-            plan.result_limits.len() as i64,
-            plan.joins
-                .iter()
-                .map(|j| 2 + j.on.as_ref().map_or(0, |on| self.size(on)))
-                .sum(),
-        ))
+        Ok(plan.distincts.len() as i64
+            + node_count(
+                plan.exports.len() as i64,
+                arguments,
+                plan.group_keys.len() as i64,
+                plan.filters.iter().map(|f| self.size(&f.predicate)).sum(),
+                plan.order_items.len() as i64,
+                plan.result_limits.len() as i64,
+                plan.joins
+                    .iter()
+                    .map(|j| {
+                        let mut count = 2 + j.on.as_ref().map_or(0, |on| self.size(on));
+                        if self.ast.get(j.source.source.r#use.clause).asof
+                            && let Some(latest) = self.on(j).and_then(|e| e.latest)
+                            && let E::ProjectSQLAny(a) = self.expression(&latest)
+                        {
+                            count += self.size(&a.predicate);
+                        }
+                        count
+                    })
+                    .sum(),
+            ))
     }
 }
 
 /// A Python exception a function of this module raises (its class and `str`).
 pub type Raises<T> = Result<T, Raised>;
 
-/// (source port, aggregate function) of a result value.
-pub type Value2 = (Option<Port>, Option<String>);
+/// First port, aggregate function and any further argument ordinals.
+pub type Value2 = (Option<Port>, Option<String>, Vec<i64>);
 
 /// A result field's (projection, source port, group key or aggregate).
 pub type Output = (Option<Projection>, Option<Port>, Option<Owner>);
@@ -2131,7 +2517,30 @@ impl<'a> _Rules<'a> {
             .iter()
             .map(|b| b.kind.value())
             .collect();
+        // Aggregation over joins checks every declared unique key, even
+        // one the fan-out proof does not use. JSON has no equality law.
+        let json_key = !plan.aggregates.is_empty()
+            && values.chain.iter().flatten().any(|(read, _, ports)| {
+                let Read::Input(input) = read else {
+                    return false;
+                };
+                input
+                    .source
+                    .source_properties
+                    .keys
+                    .iter()
+                    .flat_map(|key| &key.determinants)
+                    .flat_map(|d| &d.members)
+                    .any(|m| {
+                        ports
+                            .get(m.field_position as usize)
+                            .and_then(_type_name)
+                            .as_deref()
+                            == Some("Json")
+                    })
+            });
         if !(named.len() == 1
+            && !json_key
             && values
                 .chain
                 .as_ref()
@@ -2139,8 +2548,18 @@ impl<'a> _Rules<'a> {
             && shaped
             && plan.filters.len() == filters
             && _RESULTS.contains(&&results[..])
-            && boundaries == results
+            && plan.distincts.len() <= 1
+            && boundaries
+                .iter()
+                .copied()
+                .eq(std::iter::repeat_n("distinct", plan.distincts.len()).chain(results))
             && !refused.iter().any(|no| *no)
+            && plan.expression_block_uses.len()
+                == plan
+                    .joins
+                    .iter()
+                    .filter(|j| ast.get(j.source.source.r#use.clause).asof)
+                    .count()
             && empty_parts(&plan))
         {
             let owner = &self.checked.selected_owner;
@@ -2168,7 +2587,6 @@ impl<'a> _Rules<'a> {
                 }
                 clauses.extend(parts.let_clause);
                 clauses.extend(parts.qualify_clause);
-                clauses.extend(parts.distinct_clause);
                 clauses.extend(joins);
                 clauses.extend(parts.join_filters.iter().copied());
                 clauses.extend(reads);
@@ -2216,11 +2634,13 @@ impl<'a> _Rules<'a> {
                     (&p.r#ref, Some(ast.get(p.semantic.item).span.clone()))
                 }
             };
-            if port.is_none() && !matches!(owner, Some(Owner::Aggregate(_))) && node.is_none() {
+            if (!plan.distincts.is_empty() && port.as_ref().is_some_and(direct_data))
+                || (port.is_none() && !matches!(owner, Some(Owner::Aggregate(_))) && node.is_none())
+            {
                 let detail = "duckdb_projection_not_admitted";
                 failures.push((7.0, detail, rule_subject(subject), location));
             } else if let Some(node) = &node
-                && node.tag == "Int"
+                && node.needs_int_bounds()
                 // An unmapped field or another domain is rule 20's or 28's.
                 && node.operands.iter().all(|o| match o {
                     Term::DuckDBRead(read) => read.field.is_some_and(|f| bounds.contains_key(&f)),
@@ -2228,8 +2648,23 @@ impl<'a> _Rules<'a> {
                 })
                 && int_bounds(node, &bounds).is_none()
             {
-                let detail = "duckdb_arithmetic_range_not_proved";
-                failures.push((7.3, detail, rule_subject(subject), location));
+                if matches!(node.operator.as_str(), "negate" | "//" | "%") {
+                    // No signed Int operator is available without this proof. Keep
+                    // the original refusal, including when the divisor can be zero.
+                    failures.push((
+                        7.0,
+                        "duckdb_projection_not_admitted",
+                        rule_subject(subject),
+                        location,
+                    ));
+                } else {
+                    failures.push((
+                        7.3,
+                        "duckdb_arithmetic_range_not_proved",
+                        rule_subject(subject),
+                        location,
+                    ));
+                }
             }
         }
         let mut aggregates = plan.aggregates.clone();
@@ -2336,7 +2771,13 @@ impl<'a> _Rules<'a> {
             let operands = _operands(ast, expression)
                 .into_iter()
                 .map(|o| values.expression(&o));
-            if matches!(expression, E::ProjectSQLComparison(_)) {
+            if matches!(
+                expression,
+                E::ProjectSQLComparison(_)
+                    | E::ProjectSQLBetween(_)
+                    | E::ProjectSQLMembership(_)
+                    | E::ProjectSQLScalarCall(_)
+            ) {
                 placed.extend(operands);
             } else {
                 stack.extend(operands);
@@ -2351,7 +2792,11 @@ impl<'a> _Rules<'a> {
                 && let Some(Projection::Row(projection)) = &projection
             {
                 let root = values.expression(&projection.expression);
-                placed.extend(_arithmetic(ast, root).iter().map(|o| values.expression(o)));
+                placed.extend(
+                    projection_inputs(ast, root)
+                        .iter()
+                        .map(|o| values.expression(o)),
+                );
             }
         }
         let ordinals: HashSet<i64> = self.reads.iter().map(|r| r.parameter.ordinal).collect();
@@ -2758,12 +3203,10 @@ fn empty_parts(plan: &ProjectSQLPlan) -> bool {
         && plan.windows.is_empty()
         && plan.window_arguments.is_empty()
         && plan.window_projections.is_empty()
-        && plan.distincts.is_empty()
         && plan.set_bodies.is_empty()
         && plan.values_bodies.is_empty()
         && plan.collects.is_empty()
         && plan.unnests.is_empty()
-        && plan.expression_block_uses.is_empty()
         && plan.captures.is_empty()
         && plan.literal_slots.is_empty()
         && plan.bind_uses.is_empty()
@@ -2774,7 +3217,6 @@ struct QueryParts {
     from_clause: NodeId,
     let_clause: Option<NodeId>,
     qualify_clause: Option<NodeId>,
-    distinct_clause: Option<NodeId>,
     join_clauses: Vec<Id<pietto_ast::ast_nodes::JoinClause>>,
     join_filters: Vec<NodeId>,
     named_windows: Vec<NodeId>,
@@ -2790,7 +3232,6 @@ fn query_parts(ast: &Ast, definition: &OccDef) -> Option<QueryParts> {
                 from_clause: d.from_clause.raw(),
                 let_clause: d.let_clause.map(|c| c.raw()),
                 qualify_clause: d.qualify_clause.map(|c| c.raw()),
-                distinct_clause: d.distinct_clause.map(|c| c.raw()),
                 join_clauses: d.join_clauses.clone(),
                 join_filters: d.join_filters.iter().map(|c| c.raw()).collect(),
                 named_windows: d.named_windows.iter().map(|c| c.raw()).collect(),
@@ -2870,12 +3311,24 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
     let outputs = values.outputs();
     let mut columns = Vec::new();
     let mut decimal_sums = std::collections::BTreeMap::new();
+    let mut float_aggregates = std::collections::BTreeSet::new();
     for (export, (projection, port, owner)) in plan.exports.iter().zip(&outputs) {
-        let (mut port, mut function, mut value) = (port.clone(), None, None);
+        let (mut port, mut function, mut extra_fields, mut value) =
+            (port.clone(), None, Vec::new(), None);
         match owner {
-            Some(owner @ Owner::Aggregate(_)) => (port, function) = values.value(owner),
+            Some(owner @ Owner::Aggregate(_)) => {
+                (port, function, extra_fields) = values.value(owner)
+            }
             None if port.is_none() => value = values.computed(projection.as_ref(), &mut numbers)?,
             _ => {}
+        }
+        if let (Some(f), Some(source)) = (&function, &port)
+            && (matches!(
+                f.as_str(),
+                "avg" | "variance" | "pvariance" | "stddev" | "pstdev"
+            ) || f == "sum" && _type_name(source).as_deref() == Some("Float"))
+        {
+            float_aggregates.insert((values.number(source), f.clone()));
         }
         if function.as_deref() == Some("sum")
             && let Some(source) = &port
@@ -2887,6 +3340,7 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
             field: field(&port),
             label: export.identity.name.clone(),
             function,
+            extra_fields,
             value,
         }));
     }
@@ -2916,37 +3370,29 @@ pub fn _expected_ast(ast: &Ast, plan: &Arc<ProjectSQLPlan>) -> Raises<Arc<DuckDB
     }
     let mut order_by = Vec::new();
     for item in &plan.order_items {
-        let (port, function) = values.order(item, &outputs)?.unwrap_or((None, None));
+        let (port, function, extra_fields) = values.order(item, &outputs)?.unwrap_or_default();
         let descending = item.source.direction.value() == "desc";
         order_by.push(Arc::new(DuckDBOrderKey {
             field: field(&port),
             function,
+            extra_fields,
             descending,
         }));
     }
     let limit = plan.result_limits.first().map(|limit| limit.value);
     let mut joins = Vec::new();
     for join in &plan.joins {
-        let Some(equalities) = values.on(join) else {
-            return Err(Raised::value_error(
-                "Every JOIN of the statement must be admitted.",
-            ));
-        };
-        let kind = _JOINS
-            .iter()
-            .find(|(k, _)| *k == join.kind.value())
-            .map(|(_, v)| v[0])
-            .expect("an admitted JOIN's kind");
-        joins.push(Arc::new(DuckDBJoin {
-            kind: kind.to_owned(),
-            start: values.starts[&join.inputs.1],
-            on: equalities.iter().map(|(_, l, r)| (*l, *r)).collect(),
-        }));
+        let evidence = values
+            .on(join)
+            .ok_or_else(|| Raised::value_error("Every JOIN of the statement must be admitted."))?;
+        joins.push(Arc::new(evidence.node));
     }
     Ok(Arc::new(DuckDBSelect {
+        distinct: !plan.distincts.is_empty(),
         relation: RELATION.to_owned(),
         columns,
         decimal_sums,
+        float_aggregates,
         r#where,
         group_by,
         having,
@@ -3058,21 +3504,20 @@ pub fn _subjects(
         result.insert(vec![N("join"), I(p)], Some(join.r#ref.clone()));
         let joined = chain.get(position + 1).ok_or_else(index_error)?;
         result.insert(vec![N("join_source"), I(p)], Some(joined.1.r#ref.clone()));
-        for (pair, (equality, _, _)) in values.on(join).unwrap_or_default().iter().enumerate() {
-            let pair = pair as i64;
-            result.insert(
-                vec![N("join_on"), I(p), I(pair)],
-                Some(equality.r#ref().clone()),
-            );
-            let E::ProjectSQLComparison(equality) = equality else {
-                unreachable!("on() gives comparisons")
-            };
-            for (side, operand) in [&equality.left, &equality.right].into_iter().enumerate() {
-                let operand = values.expression(operand).r#ref().clone();
-                result.insert(
-                    vec![N("join_on"), I(p), I(pair), I(side as i64)],
-                    Some(operand),
-                );
+        let evidence = values.on(join).ok_or_else(index_error)?;
+        if let Some(any) = evidence.latest {
+            result.insert(vec![N("latest"), I(p)], Some(any));
+        }
+        for (name, tests) in [("join_on", evidence.tests), ("later_on", evidence.later)] {
+            for (pair, test) in tests.iter().enumerate() {
+                let pair = pair as i64;
+                result.insert(vec![N(name), I(p), I(pair)], Some(test.r#ref.clone()));
+                for (side, operand) in [&test.left, &test.right].into_iter().enumerate() {
+                    result.insert(
+                        vec![N(name), I(p), I(pair), I(side as i64)],
+                        Some(operand.clone()),
+                    );
+                }
             }
         }
     }
@@ -3094,7 +3539,7 @@ pub fn _subjects(
         if let Projection::Row(projection) = projection {
             let root = values.expression(&projection.expression);
             result.insert(vec![N("computed"), I(p)], Some(root.r#ref().clone()));
-            for (k, operand) in _arithmetic(values.ast, root).iter().enumerate() {
+            for (k, operand) in projection_inputs(values.ast, root).iter().enumerate() {
                 result.insert(
                     vec![N("computed"), I(p), I(k as i64)],
                     Some(values.expression(operand).r#ref().clone()),
@@ -3103,8 +3548,12 @@ pub fn _subjects(
         }
         if let Some(Owner::Aggregate(owner)) = owner {
             result.insert(vec![N("aggregate"), I(p)], Some(owner.r#ref.clone()));
-            if let Some(argument) = owner.arguments.first() {
-                result.insert(vec![N("argument"), I(p)], Some(argument.clone()));
+            for (i, argument) in owner.arguments.iter().enumerate() {
+                let mut key = vec![N("argument"), I(p)];
+                if owner.arguments.len() > 1 {
+                    key.push(I(i as i64));
+                }
+                result.insert(key, Some(argument.clone()));
             }
         }
     }
@@ -3116,6 +3565,9 @@ pub fn _subjects(
             vec![N("group_key"), I(position as i64)],
             Some(key.r#ref.clone()),
         );
+    }
+    for distinct in &plan.distincts {
+        result.insert(vec![N("distinct")], Some(distinct.r#ref.clone()));
     }
     for order in &plan.orders {
         result.insert(vec![N("order")], Some(order.r#ref.clone()));
@@ -3156,11 +3608,14 @@ pub fn _subjects(
 }
 
 /// py: `_project/project_duckdb_emission.py:1539`
-/// Whether source field `field` lies in an input that a LEFT JOIN joins, which makes it
-/// nullable.
-pub fn _left_joined(joins: &[Arc<DuckDBJoin>], field: i64) -> bool {
-    let position = joins.iter().filter(|join| join.start <= field).count();
-    position > 0 && joins[position - 1].kind == "LEFT"
+/// An outer join can extend either the entering read or the entire prefix
+/// with NULL. Later stages retain those possible NULLs.
+fn null_extended(joins: &[Arc<DuckDBJoin>], field: i64) -> bool {
+    let position = joins.partition_point(|join| join.start <= field);
+    (position > 0 && matches!(joins[position - 1].kind.as_str(), "LEFT" | "FULL"))
+        || joins[position..]
+            .iter()
+            .any(|join| matches!(join.kind.as_str(), "RIGHT" | "FULL"))
 }
 
 /// py: `_project/project_duckdb_emission.py:1546`
@@ -3274,7 +3729,11 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
         .zip(plan.exports.iter().zip(&outputs))
         .enumerate()
     {
-        let (k, node) = (column.field, &column.value);
+        // A tuple has no single corresponding field. Its tokens carry all arguments.
+        let (k, node) = (
+            column.field.filter(|_| column.extra_fields.is_empty()),
+            &column.value,
+        );
         let mut logical = None;
         let (mut read, mut entry, mut described) = (None, None, None);
         if let Some(k) = k {
@@ -3316,8 +3775,7 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
         }
         let (name, nullable, representation): (Option<String>, Value, Value);
         if let Some(node) = node {
-            // Arithmetic: NULL when an operand is, of its operands' type, an Int over the range
-            // that its operands' capture-checked bounds prove.
+            // A computed output retains the authorship of the entire expression.
             correspondence.push((
                 "computed",
                 _ref(
@@ -3328,48 +3786,130 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                     .as_deref(),
                 ),
             ));
-            let mut null = false;
+            let (mut any_null, mut all_null) = (false, true);
+            let mut decimal = None;
             for operand in &node.operands {
-                if let Term::DuckDBRead(r) = operand
+                let missing = if let Term::DuckDBRead(r) = operand
                     && let Some(field) = r.field
                 {
-                    let (_, _, declared) = usize::try_from(field)
+                    let (port, _, declared) = usize::try_from(field)
                         .ok()
                         .and_then(|k| fields.get(k))
                         .ok_or_else(index_error)?;
-                    if truthy(get(&declared.representation, "nullable"))
-                        || _left_joined(&artifact.ast.joins, field)
-                    {
-                        null = true;
-                        break;
+                    if _type_name(port).as_deref() == Some("Decimal") {
+                        decimal = Some(&declared.representation);
                     }
-                }
-            }
-            let domain = if node.tag == "Int" {
-                let Some(proved) = int_bounds(node, &bounds) else {
-                    return Err(Raised::value_error("arithmetic range"));
+                    truthy(get(&declared.representation, "nullable"))
+                        || null_extended(&artifact.ast.joins, field)
+                } else {
+                    null(operand)
                 };
-                object([
-                    ("kind", string("int_range")),
-                    ("min", string(proved.0.to_string())),
-                    ("max", string(proved.1.to_string())),
-                ])
-            } else {
-                object([
-                    ("kind", string("finite_float")),
-                    ("format", string("binary64")),
-                ])
-            };
-            let storage = if node.tag == "Int" {
-                "arrow_int64"
-            } else {
-                "arrow_float64"
-            };
+                any_null |= missing;
+                all_null &= missing;
+            }
             name = Some(node.tag.clone());
-            nullable = Value::Bool(null);
+            nullable = Value::Bool(match node.operator.as_str() {
+                "is_null" | "is_not_null" | "same_value" => false,
+                "coalesce" => all_null,
+                "nullif" => true,
+                "if" => matches!(
+                    export.field.effective_nullability,
+                    ProjectRowFieldNullability::Nullable
+                ),
+                _ => any_null,
+            });
+            let (storage, domain) = match node.tag.as_str() {
+                "Int" => {
+                    let proved = if node.needs_int_bounds() {
+                        int_bounds(node, &bounds)
+                            .ok_or_else(|| Raised::value_error("arithmetic range"))?
+                    } else {
+                        (i64::MIN, i64::MAX)
+                    };
+                    (
+                        object([("kind", string("arrow_int64"))]),
+                        object([
+                            ("kind", string("int_range")),
+                            ("min", string(proved.0.to_string())),
+                            ("max", string(proved.1.to_string())),
+                        ]),
+                    )
+                }
+                "Float" => (
+                    object([("kind", string("arrow_float64"))]),
+                    object([
+                        ("kind", string("finite_float")),
+                        ("format", string("binary64")),
+                    ]),
+                ),
+                "Text" => (
+                    object([("kind", string("arrow_string"))]),
+                    object([
+                        ("kind", string("text")),
+                        // An Arrow string has signed 32-bit byte offsets. Even a
+                        // parameter of unknown width cannot return more characters.
+                        ("max_characters", int(i64::from(i32::MAX))),
+                        ("encoding", string("UTF8")),
+                        ("collation", string("C")),
+                        ("padding", string("NO PAD")),
+                    ]),
+                ),
+                "Decimal" if !node.decimal_inputs.is_empty() => {
+                    let (p, s) = node
+                        .decimal_shape()
+                        .ok_or_else(|| Raised::value_error("decimal arithmetic"))?;
+                    let exact = |kind: &str| {
+                        object([
+                            ("kind", string(kind)),
+                            ("precision", int(p)),
+                            ("scale", int(s)),
+                        ])
+                    };
+                    (exact("arrow_decimal128"), exact("decimal"))
+                }
+                "Decimal" => {
+                    let repr = decimal.ok_or_else(|| Raised::value_error("decimal source"))?;
+                    (
+                        get(repr, "storage").ok_or_else(index_error)?.clone(),
+                        get(repr, "domain").ok_or_else(index_error)?.clone(),
+                    )
+                }
+                "Date" => (
+                    object([("kind", string("arrow_date32"))]),
+                    object([("kind", string("date"))]),
+                ),
+                "Timestamp" => (
+                    object([("kind", string("arrow_timestamp_us"))]),
+                    object([("kind", string("timestamp"))]),
+                ),
+                "Bool" => (
+                    object([("kind", string("arrow_bool"))]),
+                    object([("kind", string("bool01"))]),
+                ),
+                _ => return Err(Raised::value_error("scalar type")),
+            };
             representation = object([
-                ("storage", object([("kind", string(storage))])),
+                ("storage", storage),
                 ("domain", domain),
+                ("nullable", nullable.clone()),
+            ]);
+        } else if let (Some(field), Some(function)) = (k, &column.function)
+            && artifact
+                .ast
+                .float_aggregates
+                .contains(&(field, function.clone()))
+        {
+            name = Some("Float".to_owned());
+            nullable = Value::Bool(logical.as_ref().ok_or_else(index_error)?.1);
+            representation = object([
+                ("storage", object([("kind", string("arrow_float64"))])),
+                (
+                    "domain",
+                    object([
+                        ("kind", string("finite_float")),
+                        ("format", string("binary64")),
+                    ]),
+                ),
                 ("nullable", nullable.clone()),
             ]);
         } else if column.function.as_deref() == Some("sum")
@@ -3390,13 +3930,17 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                 ("domain", decimal("decimal")),
                 ("nullable", nullable.clone()),
             ]);
-        } else if matches!(column.function.as_deref(), Some("count" | "sum")) || k.is_none() {
+        } else if matches!(
+            column.function.as_deref(),
+            Some("count" | "count_distinct" | "sum")
+        ) || k.is_none()
+        {
             // A count or an Int sum is a signed 64-bit Int, a count never negative.
             (name, nullable) = match &logical {
                 Some((n, null)) => (Some(n.clone()), Value::Bool(*null)),
                 None => (None, Value::Null),
             };
-            let least = if column.function.as_deref() == Some("count") {
+            let least = if matches!(column.function.as_deref(), Some("count" | "count_distinct")) {
                 "0".to_owned()
             } else {
                 i64::MIN.to_string()
@@ -3431,7 +3975,7 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                 };
                 set(&mut kept, "nullable", null.clone());
             } else if !plan.joins.is_empty() {
-                // A LEFT JOIN makes the fields of its joined side nullable.
+                // Use the output of the complete join chain, including outer nulls.
                 null = Value::Bool(matches!(
                     export.field.effective_nullability,
                     ProjectRowFieldNullability::Nullable
@@ -3802,8 +4346,9 @@ fn term_eq(left: &Term, right: &Term) -> bool {
     }
 }
 
-fn arithmetic_eq(left: &DuckDBArithmetic, right: &DuckDBArithmetic) -> bool {
+fn computed_eq(left: &DuckDBComputed, right: &DuckDBComputed) -> bool {
     left.operator == right.operator
+        && left.decimal_inputs == right.decimal_inputs
         && left.tag == right.tag
         && left.operands.len() == right.operands.len()
         && left
@@ -3815,8 +4360,30 @@ fn arithmetic_eq(left: &DuckDBArithmetic, right: &DuckDBArithmetic) -> bool {
 
 fn predicate_eq(left: &Predicate, right: &Predicate) -> bool {
     match (left, right) {
+        (Predicate::Scalar(a), Predicate::Scalar(b)) => computed_eq(a, b),
         (Predicate::DuckDBComparison(a), Predicate::DuckDBComparison(b)) => {
             term_eq(&a.left, &b.left) && a.operator == b.operator && term_eq(&a.right, &b.right)
+        }
+        (
+            Predicate::FieldTest {
+                test: a,
+                read: ra,
+                options: oa,
+            },
+            Predicate::FieldTest {
+                test: b,
+                read: rb,
+                options: ob,
+            },
+        ) => {
+            a == b
+                && ra == rb
+                && oa.len() == ob.len()
+                && oa.iter().zip(ob).all(|(x, y)| match (x, y) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => term_eq(x, y),
+                    _ => false,
+                })
         }
         (Predicate::DuckDBNullTest(a), Predicate::DuckDBNullTest(b)) => a == b,
         (Predicate::DuckDBLogic(a), Predicate::DuckDBLogic(b)) => {
@@ -3839,14 +4406,16 @@ fn select_eq(left: &DuckDBSelect, right: &DuckDBSelect) -> bool {
         _ => false,
     };
     left.relation == right.relation
+        && left.distinct == right.distinct
         && left.columns.len() == right.columns.len()
         && left.columns.iter().zip(&right.columns).all(|(a, b)| {
             a.field == b.field
                 && a.label == b.label
                 && a.function == b.function
+                && a.extra_fields == b.extra_fields
                 && match (&a.value, &b.value) {
                     (None, None) => true,
-                    (Some(a), Some(b)) => arithmetic_eq(a, b),
+                    (Some(a), Some(b)) => computed_eq(a, b),
                     _ => false,
                 }
         })
@@ -3857,6 +4426,7 @@ fn select_eq(left: &DuckDBSelect, right: &DuckDBSelect) -> bool {
         && left.limit == right.limit
         && left.joins == right.joins
         && left.decimal_sums == right.decimal_sums
+        && left.float_aggregates == right.float_aggregates
 }
 
 /// The exception classes `verify_artifact` turns into `False`.
@@ -4342,7 +4912,9 @@ pub fn execution_facts(ast: &Ast, template: &DuckDBTemplate) -> Raises<Arc<DuckD
                 Some((part("precision")?, part("scale")?))
             }
         };
-        if !TYPES.contains(&tag.as_str()) || (tag == "Decimal") == pair.is_none() {
+        if !(TYPES.contains(&tag.as_str()) || data_column(&tag))
+            || (tag == "Decimal") == pair.is_none()
+        {
             return Err(binding());
         }
         Ok((label, tag, *nullable, pair))
@@ -4418,15 +4990,16 @@ mod tests {
             Arc::new(DuckDBJoin {
                 kind: kind.to_owned(),
                 start,
+                asof: false,
                 on: Vec::new(),
             })
         };
         let joins = [join("INNER", 2), join("LEFT", 5)];
-        assert!(!_left_joined(&joins, 0));
-        assert!(!_left_joined(&joins, 3));
-        assert!(_left_joined(&joins, 5));
-        assert!(_left_joined(&joins, 9));
-        assert!(!_left_joined(&[], 0));
+        assert!(!null_extended(&joins, 0));
+        assert!(!null_extended(&joins, 3));
+        assert!(null_extended(&joins, 5));
+        assert!(null_extended(&joins, 9));
+        assert!(!null_extended(&[], 0));
     }
 
     #[test]

@@ -341,6 +341,7 @@ fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
             ("trim", "TRIM"),
             ("len", "CHAR_LENGTH"),
             ("replace", "REPLACE"),
+            ("concat", "CONCAT"),
             ("abs", "ABS"),
             ("nullif", "NULLIF"),
             ("coalesce", "COALESCE"),
@@ -588,7 +589,12 @@ impl<'a> _Writer<'a> {
     pub fn parameter_read(&mut self, value: &SQLParameterRead) -> Raises<()> {
         let start = self.offset;
         let reference = Subject::from(value.original.r#ref());
-        self.syntax("CAST(", "anchor_open", &reference)?;
+        let opening = if value.physical_type == "my_uuid_bytes" {
+            "UUID_TO_BIN("
+        } else {
+            "CAST("
+        };
+        self.syntax(opening, "anchor_open", &reference)?;
         let text = self.placeholder(value.r#use.server_index);
         // `value.original.parameter.tag`: a plan parameter read or a window argument.
         let tag = match &value.original {
@@ -1222,6 +1228,41 @@ impl<'a> _Writer<'a> {
                 self.syntax(opening, "scalar_call_open", &reference)?;
                 self.syntax(")", "scalar_call_close", &reference)?;
             }
+            "round" if family == "mysql" && tag == "Decimal" => {
+                // MySQL infers a different scale when digits is a placeholder.
+                // Anchor the exact static width after rounding in both policies.
+                let (p, s) = rows::_decimal_parameters(family, &value.realization)
+                    .ok_or_else(|| unrenderable("Decimal round"))?;
+                self.syntax("CAST(ROUND(", "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                if operands.len() == 2 {
+                    self.syntax(", ", "scalar_call_separator", &reference)?;
+                    self.scalar(&operands[1], alias)?;
+                }
+                self.syntax(
+                    &format!(") AS DECIMAL({p},{s}))"),
+                    "scalar_call_close",
+                    &reference,
+                )?;
+            }
+            "round" if family == "mysql" && tag == "Float" && operands.len() == 1 => {
+                // ROUND(DOUBLE) can take ties to even. Truncate first so
+                // the fractional comparison uses the exact input value.
+                for (part, role) in [
+                    ("(CASE WHEN ABS(", "scalar_call_open"),
+                    (" - TRUNCATE(", "scalar_call_separator"),
+                    (", 0)) >= 0.5 THEN TRUNCATE(", "scalar_call_separator"),
+                    (", 0) + CASE WHEN ", "scalar_call_separator"),
+                    (
+                        " < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(",
+                        "scalar_call_separator",
+                    ),
+                ] {
+                    self.syntax(part, role, &reference)?;
+                    self.scalar(&operands[0], alias)?;
+                }
+                self.syntax(", 0) END)", "scalar_call_close", &reference)?;
+            }
             "round" => {
                 if !postgres {
                     return Err(unrenderable("scalar call"));
@@ -1296,6 +1337,8 @@ impl<'a> _Writer<'a> {
                         ", ",
                         ") END",
                     ];
+                } else if family == "mysql" && name == "add_months" {
+                    texts = &["DATE_ADD(", ", INTERVAL ", " MONTH)"];
                 } else if !postgres {
                     return Err(unrenderable("scalar call"));
                 }
@@ -1315,6 +1358,25 @@ impl<'a> _Writer<'a> {
                         self.scalar(&operands[positions[index]], alias)?;
                     }
                 }
+            }
+            "date_trunc" if family == "mysql" && operands.len() == 2 => {
+                let literal = rows::_static_literal_value(self.ast, &operands[0]);
+                let (unit, format) = rows::mysql_truncation_format(&literal)
+                    .ok_or_else(|| unrenderable("scalar call"))?;
+                let target = if tag == "Date" { "DATE" } else { "DATETIME(6)" };
+                self.syntax("CASE ", "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                self.syntax(
+                    &format!(" WHEN '{unit}' THEN CAST(DATE_FORMAT("),
+                    "scalar_call_separator",
+                    &reference,
+                )?;
+                self.scalar(&operands[1], alias)?;
+                self.syntax(
+                    &format!(", '{format}') AS {target}) END"),
+                    "scalar_call_close",
+                    &reference,
+                )?;
             }
             "date_trunc" => {
                 if !postgres || operands.len() != 2 {
@@ -1398,6 +1460,21 @@ impl<'a> _Writer<'a> {
                 self.scalar(&operands[1], alias)?;
                 self.syntax(")", "scalar_call_close", &reference)?;
             }
+            "matches" => {
+                let [value, pattern] = operands.as_slice() else {
+                    return Err(unrenderable("scalar call"));
+                };
+                let (open, operator, close) = if postgres {
+                    ("(", " ~ ", ")")
+                } else {
+                    ("REGEXP_LIKE(", ", ", ", 'c')")
+                };
+                self.syntax(open, "scalar_call_open", &reference)?;
+                self.scalar(value, alias)?;
+                self.syntax(operator, "scalar_call_separator", &reference)?;
+                self.scalar(pattern, alias)?;
+                self.syntax(close, "scalar_call_close", &reference)?;
+            }
             "contains" | "starts_with" | "ends_with" => {
                 if operands.len() != 2 {
                     return Err(unrenderable("scalar call"));
@@ -1460,14 +1537,33 @@ impl<'a> _Writer<'a> {
                 let Some(spelling) = spelling.filter(|_| !operands.is_empty()) else {
                     return Err(unrenderable("scalar call"));
                 };
-                let (opening, closing) =
-                    if name == "nullif" && family == "mysql" && tag == "Timestamp" {
-                        // MySQL types this NULLIF as VARCHAR, and reads it as a number,
-                        // losing digits, where a DATETIME is needed; cast its text.
-                        ("CAST(CAST(NULLIF(".to_owned(), ") AS CHAR) AS DATETIME(6))")
-                    } else {
-                        (format!("{spelling}("), ")")
+                let (opening, closing) = if name == "concat" && family == "mysql" {
+                    // CONCAT metadata depends on storage widths and literal bytes.
+                    let Some(width) = value
+                        .realization
+                        .domain
+                        .get("max_characters")
+                        .and_then(rows::int_wide)
+                        .filter(|w| (0..=16383).contains(w))
+                    else {
+                        return Err(unrenderable("scalar call"));
                     };
+                    (
+                        "CAST(CONCAT(".to_owned(),
+                        format!(
+                            ") AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+                        ),
+                    )
+                } else if name == "nullif" && family == "mysql" && tag == "Timestamp" {
+                    // MySQL types this NULLIF as VARCHAR, and reads it as a number,
+                    // losing digits, where a DATETIME is needed; cast its text.
+                    (
+                        "CAST(CAST(NULLIF(".to_owned(),
+                        ") AS CHAR) AS DATETIME(6))".to_owned(),
+                    )
+                } else {
+                    (format!("{spelling}("), ")".to_owned())
+                };
                 self.syntax(&opening, "scalar_call_open", &reference)?;
                 let separator = if spelling.is_empty() { " || " } else { ", " };
                 for position in 0..operands.len() {
@@ -1476,7 +1572,7 @@ impl<'a> _Writer<'a> {
                     }
                     self.operand(value, position, alias)?;
                 }
-                self.syntax(closing, "scalar_call_close", &reference)?;
+                self.syntax(&closing, "scalar_call_close", &reference)?;
             }
         }
         self.enclose("scalar_call", &reference, start);

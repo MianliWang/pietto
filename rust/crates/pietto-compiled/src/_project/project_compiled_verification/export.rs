@@ -24,6 +24,10 @@ use pietto_plan::_project::project_sql_emission_parameters::{
 };
 use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
+use pietto_plan::_project::project_sql_plan_literals::{
+    ProjectSQLLiteralContext, ProjectSQLLiteralRole,
+};
+use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, Description, FIELDS, Record, Records,
     ScalarValue, SchemaError, Value, declaration_values, row_bindings,
@@ -918,11 +922,44 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
+    // One named definition supplies exactly one frame. Its repeated uses
+    // each have a site, in policy order, even though the emitted frame reads
+    // the defining use's bound only once.
+    fn shared_frame_sites(&self, policy: &ProjectSQLWindowPolicy, positions: &[usize]) -> bool {
+        let Some(named) = &policy.named_use else {
+            return false;
+        };
+        let first = &self.plan.literal_sites[positions[0]];
+        let mut uses = self.plan.window_policies.iter().filter(|other| {
+            other.named_use.as_ref().is_some_and(|other| {
+                other.composed.base.target_declaration == named.composed.base.target_declaration
+                    && other.resolved.frame == named.resolved.frame
+            })
+        });
+        positions.iter().all(|index| {
+            let site = &self.plan.literal_sites[*index];
+            let p = &site.position;
+            let ProjectSQLLiteralContext::ProjectSQLWindowPolicy(actual) = &p.context else {
+                return false;
+            };
+            uses.next()
+                .is_some_and(|expected| Arc::ptr_eq(expected, actual))
+                && Arc::ptr_eq(&p.context_ref, &actual.r#ref)
+                && Arc::ptr_eq(&p.definition, &first.position.definition)
+                && Arc::ptr_eq(&p.owner, &first.position.owner)
+                && p.role == ProjectSQLLiteralRole::Frame
+                && p.ancestry.is_empty()
+                && site.disposition == first.disposition
+                && site.reason == first.reason
+                && site.span == first.span
+        }) && uses.next().is_none()
+    }
+
     fn check_window_spec(
         &self,
         address: &Value,
         actual: &WindowSpecification,
-        policy: &pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy,
+        policy: &ProjectSQLWindowPolicy,
         producer: Option<&Source>,
         r#use: &Value,
         definitions: &HashMap<usize, Value>,
@@ -1008,7 +1045,8 @@ impl<'a> Check<'a> {
                     .filter(|(_, site)| site.position.literal.raw() == offset.raw())
                     .map(|(i, _)| i)
                     .collect();
-                let ok = positions.len() == 1
+                let ok = (positions.len() == 1
+                    || positions.len() > 1 && self.shared_frame_sites(policy, &positions))
                     && *at(self.records, &nth(bound, 1)?)?.get("site")?
                         == addr("site", positions[0]);
                 need(ok, "EXPORT_WINDOW_BOUND_SITE")?;

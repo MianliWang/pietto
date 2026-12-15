@@ -1227,16 +1227,12 @@ text hint. This is an additive change to failure documents after 0.1.6; older
 strict JSON readers must upgrade. VERIFIED documents gain no suggestion field.
 
 JOIN SELECT supports the already reviewed scalar calls, casts,
-conditional and membership expressions, and comparison chains. On
-PostgreSQL a statement with a JOIN also renders these forms, by the
-rules of a statement without one, in every table, query or `let` that
-has no JOIN of its own, outside its QUALIFY: one the JOIN reads (a
-query whose WHERE calls a def that inlines to a conditional, a capturing
-`let` read LATERAL) and one that reads the JOIN's rows. MySQL keeps
-such a statement BLOCKED (`scalar_projection_requires_later_slice`,
-`operator_not_implemented_in_slice6`, `join_shape_not_admitted_in_slice7`),
-except in a statement that is one of four paired forms with only its names
-changed ([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)).
+conditional and membership expressions, and comparison chains. In PostgreSQL and MySQL projects, an
+independent body in the same statement keeps its ordinary scalar rules.
+For example, a JOIN can read a query whose WHERE calls a function that
+inlines to a conditional. A query that reads JOIN results may also apply a
+scalar call to those results. Each operation must have a supported argument
+and result representation on the selected target.
 Other JOIN expression sites (a joined `let`, WHERE or ON, and the
 QUALIFY of any definition of the statement) and JOIN kinds retain their
 existing limits. Timestamp UNION ALL/DISTINCT uses the existing exact
@@ -1330,6 +1326,21 @@ one) and its `domain`:
 | `Timestamp` | `pg_timestamp` | `my_datetime` | `arrow_timestamp_us` | none | `timestamp`; the PostgreSQL and MySQL storage has `fractional_seconds` 6 |
 | `Date` | `pg_date` | `my_date` | `arrow_date32` | none | `date` |
 | `UUID` | `pg_uuid` | `my_uuid_bytes` | none | none | `uuid`, with `encoding` `standard_bytes` |
+| `Bytes` | `pg_bytea` | `my_blob`, or `my_varbinary` with a `length` of 1 to 65535 bytes | `arrow_binary` | `sqlite_blob` | `bytes` |
+| `Json` | `pg_json`, `pg_jsonb` | `my_json` | `arrow_json_utf8` | none | `json` |
+
+`Bytes` preserves the exact byte sequence, including zero bytes. Compare two
+byte fields with `==` or `!=`. An empty sequence is distinct from SQL NULL.
+For example, a nullable MySQL VARBINARY(32) has the representation
+`{"storage":{"kind":"my_varbinary","length":32},"nullable":true,"domain":{"kind":"bytes"}}`.
+
+Read a `Json` field directly or test whether it is SQL NULL. Results preserve
+the JSON text returned by the engine. A SQL NULL gives a null slot, a JSON
+null gives the four characters `null`, and a JSON string containing those
+characters gives `"null"` including its quotes. The database can change
+whitespace, key order and duplicate keys before Pietto sees the document.
+For example, PostgreSQL `jsonb` can collapse duplicate keys that `json`
+preserves. JSON has no implicit comparison or conversion to `Text`.
 
 `finite_float` excludes NaN and ±Infinity: `row_domain_matches` declares
 that every stored Float is finite. A row that holds one violates that premise
@@ -1546,28 +1557,31 @@ outside the `0.1.12` (Phase77 S01/S02) cells, the S02 cell as `0.2.2` (MC G1
 to G7) widens it, the chains of levels of MC G8, the S03 forms and their
 MC s03n conditional and multi-level neighbours that the
 [language page](language.md) states.
-PostgreSQL admits exact Decimal/Int addition and subtraction and addition
+PostgreSQL and MySQL admit exact Decimal/Int addition and subtraction and addition
 or subtraction of Decimals with different scales. Let `s = max(s1, s2)`;
 the result has precision `max(p1 - s1, p2 - s2) + 1 + s`. A physical Int
 read contributes 5, 10 or 19 integer digits for `pg_int2`, `pg_int4` or
-`pg_int8`; a retained exact Int literal may use its existing narrower proof.
+`pg_int8`, or for `my_smallint`, `my_int` or `my_bigint`. PostgreSQL can
+use the narrower proof for a retained exact Int literal. MySQL renders Int
+literals and parameters as `CAST(... AS SIGNED)`, which contributes 20 digits.
 Every retained Int range must fit its signed physical storage. These
 results stay within precision 65 and scale 30. Qualified typed parameters
 participate in the newly admitted mixed Decimal/Int or different-scale
 Decimal pairs; same-scale Decimal parameter pairs remain refused.
 
 For multiplication of `Decimal(p, s)` by `Int` in either order, the result
-carrier is `Decimal(p + 19, s)`, admitted only while `p + 19 <= 65`.
-The product proof is `|d| < 10^(p-s)` and `|int64| < 10^19`; it does not
-borrow a row-count premise from SUM. Unary `+` and `-` keep `(p, s)` and
+carrier is `Decimal(p + n, s)`, admitted only while `p + n <= 65`.
+PostgreSQL reserves 19 digits for every signed Int. MySQL uses the same
+digit count as for addition, so `Decimal(46, 30)` can multiply a `BIGINT`
+field but multiplying by an Int parameter exceeds 65 digits (PIE-B1002).
+Unary `+` and `-` keep `(p, s)` and
 operand nullability. Qualified Decimal/Int parameters use the same rule;
 Decimal parameter multiplication by another Decimal remains refused.
 Arithmetic uses its static digit proof, not SUM's overflow evidence.
 Existing Decimal/Decimal multiplication retains its SQL. Project Decimal
-division and project Decimal average remain refused. MySQL project forms
-added by these rules remain refused, except in a statement that is one of
-fourteen paired forms with only its names changed
-([0.1.12](release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
+division and project Decimal average remain refused. On MySQL a binary
+operation needs direct field or eligible parameter operands, or an Int
+literal. These rules apply independently of the surrounding SELECT items.
 
 PostgreSQL project `sum(Decimal(p, s))` emits only for a direct qualified
 Decimal field with `p + 19 <= 65` and `s <= 30`. It is
@@ -1689,14 +1703,12 @@ stage, as `sum(t)` does (PL.48 (1)). On MySQL,
 `let t = -x` with
 `count(t)` keeps `unary_sign_requires_int_operand`, and so does `let t = x`
 with `count(-t)`, whose `let` the project keeps as a column of its row
-stage. Over JOIN rows PostgreSQL also emits an
+stage. Over JOIN rows both PostgreSQL and MySQL emit an
 aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
 (`count(lower(r.label))`), while a joined `let t = lower(r.label)` with
 `count(t)` stays BLOCKED with `operator_not_implemented_in_slice6` and
 `join_shape_not_admitted_in_slice7`: a joined `let` admits such a call only
-directly in a SELECT item. MySQL keeps the aggregate argument BLOCKED too,
-with the same two details, outside two paired forms
-([0.1.12](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms)). MySQL
+directly in a SELECT item. MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and the same row expression arguments (`count(lower(label))`),
@@ -1797,11 +1809,9 @@ row.``). Both results are a non-null `Int` (`pg_int8`): the count's domain
 is the count premise `0` to `9223372036854775807`, the sum's the signed
 64-bit range, bounded by its checked CAST, whose R13 requirement carries the
 evidence `{"overflow": "target_checked_signed64_narrowing"}` (a sum outside
-signed 64 bits fails with SQLSTATE 22003). MySQL project SQL keeps both
-BLOCKED, except the count in a statement that is one of three paired forms
-with only its names changed
-([0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms)): the count with
-`PIE-B1003` (`conditional_count_not_admitted_on_target`), the sum with
+signed 64 bits fails with SQLSTATE 22003). MySQL project SQL emits the same
+conditional count when the predicate reads a field and has a proven
+`Bool` representation. It refuses a conditional sum with
 `PIE-B1004` (`sum_int_aggregate_range_proof_missing`), outside the `0.1.12`
 (Phase77 S03) conditional sum forms, the conditional sums of the S02 cell
 as `0.2.2` (MC G7) widens it, and the MC s03n conditional forms with one
@@ -1820,21 +1830,32 @@ group)`, is BLOCKED on both targets with `PIE-B1003`
 `group_test_reads_no_field`, suggestion ``Test a field of the member, such
 as `any(o.paid for o in group)`: a test that reads no field is the same for
 every row.``). The result is a non-null `Bool` (`pg_bool`, domain `bool01`)
-with no R13 evidence. MySQL project SQL keeps it BLOCKED with `PIE-B1003`
-`group_test_not_admitted_on_target` (suggestion `MySQL has no group any or all
-yet; emit with --dialect postgres.`), except in those three paired forms.
+with no R13 evidence. MySQL projects use the same forms with a non-null
+computed Boolean result. NULL fails the test for `all`. On an empty group,
+`any` returns False and `all` returns True.
 Compiled bundles and live templates carry it unchanged: the compiled
 `aggregate_value` function is `group_any` or `group_all` with the test as its
 one argument.
+
+MySQL projects emit `COUNT(DISTINCT a, b, ...)` for a tuple of direct signed
+`Int`, `Bool` and `my_varchar` text fields. Text uses `utf8mb4_0900_bin` with
+NO PAD. A tuple containing a NULL is skipped. Windows support `count()`
+with a partition or order key and `count` over `Int`, `Date`, `Timestamp`
+and `UUID` fields. Window `min` and `max` support `Int`, `Date` and
+`Timestamp` fields. A narrow integer extremum is cast to `SIGNED`.
 
 PostgreSQL projects also emit signed-`Int` `/` and `%`, same-type `Float`
 `/` and exact binary64 `%`, and a static `Text` literal default of `lag` or
 `lead`, when their physical realization and required evidence close. A zero
 divisor raises the PostgreSQL error 22012; Float arithmetic can also fail
-with checked 22003. MySQL projects keep these forms refused, except the
-`Text` literal default in a statement that is one of three paired forms
-with only its names changed ([0.1.12](release-notes-archive.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms), qualified),
-`Int %` over two `BIGINT` fields and `Float %` over two `DOUBLE` fields
+with checked 22003. MySQL projects accept a static `Text` default for
+`lag` and `lead` over `my_varchar` with `utf8mb4_0900_bin` and NO PAD.
+The result width is the greater of the input's VARCHAR length and the
+literal's UTF-8 byte length. Both must be at most 512. The logical value
+bound uses the character count of the literal. Wider results can appear
+as BLOB through a derived table and stay blocked with PIE-B1003.
+
+MySQL projects also support `Int %` over two `BIGINT` fields and `Float %` over two `DOUBLE` fields
 in the `0.1.12` (Phase77 S15) cell that the [language page](language.md)
 states, where a zero divisor returns NULL, and `Int /` of an `Int` literal
 over a field or of a field over a literal of 2 or more in the `0.1.12`
@@ -1849,7 +1870,6 @@ declares:
 - a comparison of a `Float` with an `Int` (`price > 1`; write `price > 1.0`)
   or of a `Decimal` value with a literal (`amount > 1.5`);
 - `Decimal` division outside a SELECT item (below);
-- `matches(...)`;
 - a nonliteral `Text` default of `lag` or `lead` (a header parameter or field);
 - `Int` arithmetic whose result is not proved to fit a signed 64-bit integer,
   on PostgreSQL only where its range lies wholly outside signed 64 bits.
@@ -1861,17 +1881,16 @@ declares:
   admitted with the checked `bigint` rule above, while `qty + 1` over
   `my_bigint` is BLOCKED with `PIE-B1002`.
 
-A project refuses `matches(...)`, `Decimal` division and `avg`, and `round`
-of a `Float` with digits on every target:
+Projects search with the [native regular expressions](language.md#expressions)
+of PostgreSQL, MySQL and DuckDB. PostgreSQL and MySQL require two
+`Text` operands with compatible text domains. SQLite blocks `matches`
+with PIE-B1003 `sqlite_expression_not_admitted`.
+
+Projects keep these numeric restrictions on all targets.
 
 - `round(value, digits)` of a `Float`, such as `round(level, 2)` or
   `round(avg(level), 2)`, fails `check` with `PIE-S2104` (`Invalid arguments
   for function round: ...`), in a single file too.
-- `matches(...)` passes `check --project` and is BLOCKED with `PIE-B1003`:
-  `scalar_call_signature_not_admitted` on PostgreSQL and MySQL,
-  `duckdb_projection_not_admitted` in a SELECT item and
-  `duckdb_filter_not_admitted` in a `where` on DuckDB, and
-  `sqlite_expression_not_admitted` on SQLite.
 - A SELECT item that reads a `Decimal` quotient, such as `half = amount / 2`
   or `ok = amount / 2 > 1`, fails `check --project` with the bare
   `PIE-S2333`, as the quotient has no type. One elsewhere passes
@@ -1882,8 +1901,8 @@ of a `Float` with digits on every target:
   and is BLOCKED: `PIE-B1004` `decimal_aggregate_range_proof_missing` on
   PostgreSQL and MySQL, `PIE-B1003` `duckdb_aggregate_not_admitted` on
   DuckDB. In a window it is `PIE-B1004`
-  `decimal_aggregate_range_proof_missing` on PostgreSQL; MySQL refuses it as
-  every aggregate window, with `PIE-B1003`
+  `decimal_aggregate_range_proof_missing` on PostgreSQL. MySQL refuses
+  `avg` windows with `PIE-B1003`
   `window_aggregate_approved_non_support_on_mysql`, and DuckDB as every
   window, with `PIE-B1003` `duckdb_relation_shape_not_admitted` and
   `duckdb_projection_not_admitted`.
@@ -1892,10 +1911,10 @@ of a `Float` with digits on every target:
   `sqlite_field_type_not_admitted` unless an earlier refusal of the
   [order](spec/sqlite-project-v1.md#compile-refusals) comes first.
 
-In a single file PostgreSQL emits `matches(...)` as `~`, PostgreSQL and
-MySQL emit `Decimal` division and `avg` as `/` and `AVG`, and MySQL refuses
-`matches(...)`, as SQLite refuses `matches(...)`, arithmetic and a `Decimal`
-field, with `PIE-B1000`. DuckDB has no single file.
+In a single file PostgreSQL emits `matches(...)` as `~` and MySQL as
+`REGEXP_LIKE`. Both emit `Decimal` division and `avg` as `/` and `AVG`.
+SQLite refuses `matches(...)`, binary arithmetic and a `Decimal` field
+with `PIE-B1000`. DuckDB has no single file.
 
 On MySQL `emit-sql --project` also reports BLOCKED the `Float` forms that
 PostgreSQL emits (above): arithmetic and a sign on a `Float`

@@ -3989,6 +3989,35 @@ pub fn _compiled_float_literal(records: &_CompiledRecords, address: &Address) ->
     Ok(record.address.kind == "literal")
 }
 
+/// The MySQL operations that render a value more than once accept leaves
+/// or a single sign over an inline Float. Literal validity and type are
+/// checked before either replay reaches the scalar call.
+fn compiled_repeatable_operands(
+    records: &_CompiledRecords,
+    tag: &str,
+    children: &[impl std::borrow::Borrow<Address>],
+) -> _Compiled<bool> {
+    if children
+        .iter()
+        .all(|child| matches!(child.borrow().kind.as_str(), "read" | "literal"))
+    {
+        return Ok(true);
+    }
+    let [child] = children else {
+        return Ok(false);
+    };
+    let address = child.borrow();
+    if tag != "Float" || address.kind != "operation" {
+        return Ok(false);
+    }
+    let record = _compiled_at(records, address)?;
+    let operator = record.get("operator")?;
+    Ok(
+        (operator.is_pair("unary", "+") || operator.is_pair("unary", "-"))
+            && matches!(_compiled_tuple(record.get("operands")?)?, [Value::Address(leaf)] if leaf.kind == "literal"),
+    )
+}
+
 /// py: `_project/project_completed_semantics.py:2676`. R01 from the bundle's records
 /// (emission: `rows.mysql_float_memberships`): the relation membership read `use` of a
 /// `value_type` value is a Float read of a let with capture lines (a capture record names the
@@ -5642,6 +5671,8 @@ fn _declared(value: &Value) -> _Compiled<Arc<pietto_semantic::semantic::model::V
         "Date",
         "Timestamp",
         "UUID",
+        "Bytes",
+        "Json",
     ];
     if let Some([Value::Str(tag), Value::Str(nullability)]) = value.tuple()
         && TAGS.contains(&tag.as_str())
@@ -5979,11 +6010,6 @@ pub fn derive_compiled_semantics(
         _ => "",
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
-    let mysql_cells = if family == "mysql" {
-        port.mysql_compiled_scalar_cells(records, query)?
-    } else {
-        IndexMap::new()
-    };
     if family == "mysql" && !port.mysql_compiled_typed_cells(records, query)? {
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
     }
@@ -6004,13 +6030,6 @@ pub fn derive_compiled_semantics(
     } else {
         Default::default()
     };
-    if family != "postgres"
-        && let Some(problem) = port.compiled_sited_problem(records, &executable)?
-        // This reader's own S14 pairing check.
-        && port.compiled_form(&plain).is_none()
-    {
-        return _compiled_fail(&problem);
-    }
     if port.compiled_joined_sited(records, &executable)? {
         return _compiled_fail("COMPILED_OPERATOR");
     }
@@ -6061,7 +6080,6 @@ pub fn derive_compiled_semantics(
             }
         }
     }
-    let paired_form = |plain| port.compiled_form(plain).is_some();
 
     for address in records.keys() {
         if !_SCALAR_KINDS.contains(&address.kind.as_str()) || address.kind == "null_literal" {
@@ -6272,6 +6290,13 @@ pub fn derive_compiled_semantics(
                             .get(if position == 0 { 2 } else { 0 })
                             .ok_or(SchemaError::Python("IndexError"))?;
                         candidates.extend(sibling_type(sibling).map(Err));
+                    } else if role == "between"
+                        && parent_operands.len() == 3
+                        && matches!(position, 1 | 2)
+                        && parent_operands[3 - position].kind()? != "null_literal"
+                    {
+                        // Only a bound takes its type from the tested value.
+                        candidates.extend(sibling_type(&parent_operands[0]).map(Err));
                     } else if role == "binary"
                         && ["+", "-", "*", "/", "%"].contains(&token)
                         && parent_operands.len() == 2
@@ -6394,8 +6419,6 @@ pub fn derive_compiled_semantics(
                 if reads {
                     return _compiled_fail("COMPILED_AGGREGATE_ARGUMENT");
                 }
-                // A MySQL distinct-tuple count reads only in a paired form (only S11's hold one).
-                let paired = function == "count_distinct_tuple" && paired_form(&plain);
                 if function == "count_distinct_tuple" {
                     for position in 1..operands.len() {
                         let item = operand_fact(position)?;
@@ -6410,7 +6433,6 @@ pub fn derive_compiled_semantics(
                                     false,
                                     false,
                                     false,
-                                    paired,
                                 )
                                 .is_some()
                             || semantic_aggregate_result_value_type(
@@ -6472,7 +6494,6 @@ pub fn derive_compiled_semantics(
                                     })
                                     .collect::<Vec<_>>(),
                                 family,
-                                paired_form(&plain),
                                 mysql_s03.contains(&*r),
                                 mysql_sums.contains(&*r),
                             )
@@ -6518,7 +6539,6 @@ pub fn derive_compiled_semantics(
                                     spread_cell.as_ref() == Some(&*r),
                                     ranked.contains(&Value::Address(record.address.clone())),
                                     mysql_s03.contains(&*r),
-                                    paired,
                                 )
                                 .is_some())
                     {
@@ -7142,7 +7162,7 @@ pub fn derive_compiled_semantics(
                             Some(static_values.as_slice()),
                             rows_both_sides,
                             float_cell.as_ref(),
-                            mysql_cells.get(&*r),
+                            compiled_repeatable_operands(records, tag, &operands)?,
                             mysql_checked.contains(&*r),
                         );
                         if token == "same_value"
@@ -7175,7 +7195,6 @@ pub fn derive_compiled_semantics(
                     } else if (role == "unary" || role == "not") && token == "not" {
                         Ok(port._bool(family, &nullable))
                     } else if role == "binary" {
-                        let paired = tag == "Decimal" && paired_form(&plain);
                         let mut origins = Vec::new();
                         for item in &input_facts {
                             let name = item.value_type.resolved_type.name.as_str();
@@ -7240,8 +7259,6 @@ pub fn derive_compiled_semantics(
                             mysql_remainders.contains(&*r),
                             mysql_divisions.contains(&*r),
                             mysql_floats.contains(&*r),
-                            // This reader's own S17 pairing check.
-                            paired,
                         )
                     } else if role == "comparison" {
                         if token == "like" || token == "not like" {
@@ -7283,10 +7300,7 @@ pub fn derive_compiled_semantics(
                             .flatten()
                             .map(|n| (n, n));
                         Ok(Arc::new(_described_realization(tag, &described, proven)?))
-                    } else if tag == "Decimal"
-                        // This reader's own S17 pairing check.
-                        && (family == "postgres" || paired_form(&plain))
-                    {
+                    } else if tag == "Decimal" && matches!(family, "postgres" | "mysql") {
                         let inner = &inputs[0];
                         if port._decimal_parameters(family, inner).is_none() {
                             return _compiled_fail("COMPILED_UNARY_DOMAIN");
@@ -7552,7 +7566,8 @@ fn _scalar_call_type(
             } else {
                 TypeKind::Unknown
             },
-            if signature.is_none() && !special && !c5_kept {
+            // The semantic catalog leaves native regular expression nullability unknown.
+            if token == "matches" || signature.is_none() && !special && !c5_kept {
                 EffectiveNullability::Unknown
             } else {
                 _widest(arguments.iter().map(|item| item.nullability))?
@@ -7766,11 +7781,6 @@ pub fn verify_compiled_semantics(
         _ => "",
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
-    let mysql_cells = if family == "mysql" {
-        port.mysql_compiled_scalar_cells(records, query)?
-    } else {
-        IndexMap::new()
-    };
     need(
         family != "mysql" || port.mysql_compiled_typed_cells(records, query)?,
         "SEMANTIC_DOMAIN",
@@ -7894,7 +7904,6 @@ pub fn verify_compiled_semantics(
         )?;
         by_address.insert(record.address.clone(), fact);
     }
-    let paired_form = port.compiled_form(&plain).is_some();
     let fact_of = |value: &Value| -> _Compiled<&Arc<CompiledScalarFact>> {
         value
             .address()
@@ -8188,6 +8197,13 @@ pub fn verify_compiled_semantics(
                             .get(if position == 0 { 2 } else { 0 })
                             .ok_or(SchemaError::Python("IndexError"))?;
                         candidates.extend(sibling_type(sibling).map(Err));
+                    } else if role == "between"
+                        && parent_operands.len() == 3
+                        && matches!(position, 1 | 2)
+                        && parent_operands[3 - position].kind()? != "null_literal"
+                    {
+                        // Only a bound takes its type from the tested value.
+                        candidates.extend(sibling_type(&parent_operands[0]).map(Err));
                     } else if role == "binary"
                         && ["+", "-", "*", "/", "%"].contains(&token)
                         && parent_operands.len() == 2
@@ -8302,9 +8318,7 @@ pub fn verify_compiled_semantics(
                     }
                 }
                 need(!reads, "SEMANTIC_AGGREGATE_ARGUMENT")?;
-                // A MySQL distinct-tuple count reads only in a paired form (only S11's hold one).
                 let distinct_tuple = function == "count_distinct_tuple";
-                let paired = distinct_tuple && paired_form;
                 if distinct_tuple && physical_required {
                     // Each field of a distinct-tuple count is one direct read.
                     need(
@@ -8318,7 +8332,6 @@ pub fn verify_compiled_semantics(
                                 false,
                                 false,
                                 false,
-                                paired,
                             )
                             .is_none()
                         }),
@@ -8369,7 +8382,6 @@ pub fn verify_compiled_semantics(
                                 .map(|item| (item.address.kind.clone(), item.realization.clone()))
                                 .collect::<Vec<_>>(),
                             family,
-                            paired_form,
                             mysql_s03.contains(&current),
                             mysql_sums.contains(&current),
                         )
@@ -8389,7 +8401,6 @@ pub fn verify_compiled_semantics(
                                     spread_cell.as_ref() == Some(&current),
                                     ranked.contains(&Value::Address(record.address.clone())),
                                     mysql_s03.contains(&current),
-                                    paired,
                                 )
                                 .is_none(),
                         "SEMANTIC_AGGREGATE_ARGUMENT",
@@ -8983,7 +8994,7 @@ pub fn verify_compiled_semantics(
                             Some(static_values.as_slice()),
                             rows_both_sides,
                             float_cell.as_ref(),
-                            mysql_cells.get(&current),
+                            compiled_repeatable_operands(records, tag, &children)?,
                             mysql_checked.contains(&current),
                         ))?;
                         need(
@@ -9141,8 +9152,6 @@ pub fn verify_compiled_semantics(
                                 mysql_remainders.contains(&current),
                                 mysql_divisions.contains(&current),
                                 mysql_floats.contains(&current),
-                                // This reader's own S17 pairing check.
-                                tag == "Decimal" && paired_form,
                             )
                             .map_err(_raised)?,
                         )
@@ -9398,6 +9407,12 @@ mod tests {
         assert!(reads(3).unwrap() && reads(4).unwrap());
         assert!(_compiled_float_literal(&records, &address("operation", 1)).unwrap());
         assert!(!_compiled_float_literal(&records, &address("operation", 2)).unwrap());
+        let repeatable = |position| {
+            compiled_repeatable_operands(&records, "Float", &[address("operation", position)])
+                .unwrap()
+        };
+        assert!(repeatable(0));
+        assert!(!repeatable(1) && !repeatable(2) && !repeatable(3) && !repeatable(4));
         // `records[address]` of a missing record is Python's KeyError.
         assert!(_compiled_reads_row(&records, &address("operation", 9)).is_err());
     }

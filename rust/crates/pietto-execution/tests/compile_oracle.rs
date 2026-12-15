@@ -121,13 +121,41 @@ fn rejected(f: &Failure) -> Json {
 /// The frozen dump predates DuckDB's Decimal rules. The verified bytes follow the
 /// same plan as min(cost) with a sum and 38-digit result, or a same-type Date
 /// equality on the same ordinals with the original Decimal source contract.
-fn decimal_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
+/// TA.a permits negation. Its verified output uses the same projection and
+/// ranges as negating TA.x, with the column and result contract of TA.a.
+/// RIGHT and INNER have equal byte lengths. The right join's verified bytes
+/// follow the live inner join with the new source hash and nullable left field.
+/// Only the two read sources enter this live contract.
+/// Other affected documents change only the suggestions below. Their
+/// digests are computed independently by substituting in the old bytes.
+fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
     let Some(cell) =
         input.strip_prefix("golden-exec-qualification-191f0eed/corpus/inputs/qualification/")
     else {
         return;
     };
     let sha = match cell {
+        "C22/A1" => "0419a866cfa6dac102d652ae55ada9ad28a74212c0f391ea7393c6e50ed0078b",
+        "C22/A2" => "721ac4f42809cb8c9501a69b0f3e0f545fd1e32adda51fe78bb4a3e60cb6b2ce",
+        "C22/A3" => "9c8a802de8c0e3b4c14df00d0cc951ebaba00e9eebaed930623a035a5bd7c527",
+        "C22/A4" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
+        "C22/B1" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
+        "C22/T1" => "7537a4619b58d56c07523b6ab82d25a7b5ec79577058c4e4409e2236f7e2df13",
+        "C22/T2" => "ae7526f153bb7c48018554d144aeca38d38f3c11679597213e465dfe534d06ec",
+        "C22/T3" => "709df4b8ee2d74c22cfa02c57659e41210a104e1f19eb287eafdc3f9790621fc",
+        "C24/division-forward" => {
+            "83635d0ef4514eba1b078d28e2d7e314ef501759077442c8e2acc48c940e78b3"
+        }
+        "C23/field-beyond-38-digits-forward" => {
+            "7c921ca93e20cd7f0459c444d78dbc00318471a00e7c1748ca503ceb6f74ccf1"
+        }
+        "C24/inf-minus-inf-forward" => {
+            "19fd159e7c7dae3bc1822c21a32d83c3d94d5610fcb135ce7281859bd4abc6ab"
+        }
+        "C24/int-sign-forward" => {
+            "4d275f312e8683acea1ff9ac415ba2cefc9b277ba08f13fbc5cc7ed768249d7f"
+        }
+        "C24/mixed-forward" => "239a5667307ee4cbde57ed6d648bdea899138411c38caa2bca3d2c8ee783d5ee",
         "C23/sum-decimal-forward" => {
             "58e2e826d602ed4e1483b2ab7aed9bd04eaf02b9b850e70806a90ee5e87db649"
         }
@@ -135,29 +163,58 @@ fn decimal_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "c531aa2519ea0a5560fa29cb9d0695cc60836b925419851ea3987f2c01d219af"
         }
         "C26/right-join-forward" => {
-            "dfb22526dc66b68bc344307bb13126de441cb0455d639c3e645ccf55b0a96108"
+            "d4eee773b6f1f37a371b41be6de57a688414da6f85443d56aa4fdd0b4bd961a4"
         }
         "C26/right-join-nul-forward" => {
-            "bc282fd3eb45b238a8dc07bb2e44bc230ae1d0d994b3f5fa0fd804dd855a1fba"
+            "a837f66f4ce69b827369fc8f23ad9e97a23fb3e7cb2c5386bb1036c3cdef63f0"
         }
         "C26/right-join-parameter-forward" => {
-            "eeb805228b8f4e6f14c59edbe898a5abb14e230919b54838e350dec1bd4ba079"
+            "310c74858367abe174a62de21c39be71ea368cac97943a895ebad837944376c0"
         }
         _ => return,
     };
     let [("out", Json::Array(out))] = want.as_mut_slice() else {
         panic!("expected a refusal in the frozen dump")
     };
-    if cell.starts_with("C26/right-join-") {
-        // Keep every blocker, position and hint beyond the rule 5 wording.
+    if !matches!(
+        cell,
+        "C23/sum-decimal-forward"
+            | "C24/int-sign-forward"
+            | "C26/decimal-key-forward"
+            | "C26/right-join-forward"
+    ) {
+        // Keep every blocker, position and hint beyond the changed wording.
         out[2] = s(sha);
         let Json::Str(text) = &out[3] else {
             panic!("expected refusal text")
         };
-        out[3] = s(&text.as_str().unwrap().replace(
-            "Decimal join keys,",
-            "Decimal join keys of different precision or scale,",
-        ));
+        let text = text.as_str().expect("expected UTF-8 text");
+        let hint = if cell.starts_with("C23/") {
+            text.replace(
+                "Date and Timestamp fields",
+                "Date, Timestamp, Bytes and Json fields",
+            )
+        } else if cell.starts_with("C26/") {
+            text.replace(
+                "Decimal join keys,",
+                "Decimal join keys of different precision or scale,",
+            )
+            .replace("windows, qualify, distinct,", "windows, qualify,")
+            .replace(
+                "by inner or left joins on",
+                "by cross joins or by inner, left, right or full joins on",
+            )
+            .replace(
+                "right, full and cross joins, other on conditions,",
+                "asof joins take a backward time test and optional equality keys. Other on conditions,",
+            )
+        } else {
+            text.replace(
+                "other computed values are not available on DuckDB",
+                "for a scalar projection use a supported call such as year(day) or len(note)",
+            )
+        };
+        out[3] = s(&hint);
         return;
     }
     *out = vec![
@@ -310,7 +367,7 @@ fn compile_query_matches_the_oracle() {
                 _ => None,
             })
             .collect();
-        decimal_expectations(input.as_str().unwrap(), &mut want);
+        duckdb_expectations(input.as_str().unwrap(), &mut want);
         if got == want {
             equal += 1;
         } else {

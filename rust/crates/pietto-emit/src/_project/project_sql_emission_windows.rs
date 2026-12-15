@@ -42,7 +42,6 @@ use pyvalue::PyInt;
 
 use crate::_project::project_sql_emission_ast::{OrCompiled, SQLSymbol, problem as blocker};
 use crate::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
-use crate::_project::project_sql_emission_paired as pairing;
 use crate::_project::project_sqlite_emission::_window_site;
 use pietto_plan::_project::project_sql_plan_windows::CompiledWindowPolicy;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
@@ -101,6 +100,11 @@ pub const FRAME_INSENSITIVE: &[&str] = &[
 
 /// py: `_project/project_sql_emission_windows.py:63`
 pub const AGGREGATE: &[&str] = &["sum", "count", "avg", "min", "max"];
+
+/// Window aggregation needs its own range proof for SUM and AVG.
+pub fn aggregate_target(family: &str, function: &str) -> bool {
+    family == "postgres" || family == "mysql" && matches!(function, "count" | "min" | "max")
+}
 
 /// py: `_project/project_sql_emission_windows.py:67`
 pub const ARITY: &[(&str, &[i64])] = &[
@@ -1060,7 +1064,7 @@ pub fn parameter_argument(
 /// py: `_project/project_sql_emission_windows.py:736`: realize this occurrence's arguments from
 /// their retained authority (a value is an established pre-window port; an offset, default,
 /// bucket or position is an exact literal; a header-parameter read is a native placeholder
-/// taken from `native`; a MySQL Text default is a literal only in a `paired` statement).
+/// taken from `native`).
 pub fn independent_arguments(
     ast: &Ast,
     policy: &ProjectSQLWindowPolicy,
@@ -1069,7 +1073,6 @@ pub fn independent_arguments(
     available: &rows::StageColumns,
     family: Option<&str>,
     mut native: Option<&mut Uses>,
-    paired: bool,
 ) -> Result<Vec<Arc<WindowArgument>>, Refusal> {
     let mut ports = std::collections::HashMap::new();
     for r#use in uses {
@@ -1142,11 +1145,10 @@ pub fn independent_arguments(
                         _ => None,
                     };
                     let literal = _integer_literal(raw.as_ref()).or_else(|| {
-                        if family != Some("mysql") || paired {
-                            _text_literal(raw.as_ref(), family)
-                        } else {
-                            None
-                        }
+                        _text_literal(
+                            raw.as_ref(),
+                            family.filter(|f| rows::extended_expressions(f)),
+                        )
                     });
                     let Some(literal) = literal else {
                         return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
@@ -1330,7 +1332,6 @@ pub fn build_stage(
     );
     let _frame = crate::frames::enter("build_stage");
     let target = request.family.as_str();
-    let paired = pairing::project_form(request).is_some();
     let mut columns: Vec<Arc<WindowColumn>> = Vec::new();
     let mut definitions: Vec<Arc<WindowDefinition>> = Vec::new();
     // One generated definition per retained named declaration and complete realized
@@ -1367,7 +1368,9 @@ pub fn build_stage(
             let (code, detail) = unsupported_function(Some(&function));
             return Err(fail((code.to_owned(), detail.to_owned())));
         }
-        if AGGREGATE.contains(&function.as_str()) && target != "postgres" && !paired {
+        if AGGREGATE.contains(&function.as_str())
+            && (!rows::extended_expressions(target) || !aggregate_target(target, &function))
+        {
             return Err(fail(aggregate_target_problem(target)));
         }
         let Some(policy) = policies.get(&window.r#ref) else {
@@ -1440,7 +1443,6 @@ pub fn build_stage(
             available,
             Some(target),
             native.as_deref_mut(),
-            paired,
         )
         .map_err(fail)?;
         // PostgreSQL's structural function parameters are int4. This is not the
@@ -1625,7 +1627,6 @@ pub fn argument_read_problem(
         true,
         realization,
         family,
-        false,
         false,
         false,
         false,
@@ -1883,6 +1884,25 @@ pub fn default_interval(default: Option<&str>) -> Option<(i128, i128)> {
     Some((number, number))
 }
 
+// MySQL widens a VARCHAR window result to accommodate the byte length of
+// an X'...' literal. A CTE reports BLOB above 512. The logical domain
+// continues to count Unicode characters, independently of this width.
+pub(super) fn mysql_default_length(carrier: &Realization, token: &str) -> Option<i64> {
+    let length = rows::int_of(carrier.storage.get("length")?)?;
+    let octets = i64::try_from(token.strip_prefix("X'")?.strip_suffix('\'')?.len() / 2).ok()?;
+    let width = length.max(octets);
+    if !(1..=512).contains(&width) || carrier.binding {
+        return None;
+    }
+    rows::_text_result(
+        "mysql",
+        carrier,
+        &carrier.nullable,
+        carrier.domain.get("max_characters"),
+    )?;
+    Some(width)
+}
+
 /// py: `_project/project_sql_emission_windows.py:1302`
 pub fn resolved_value_result(
     family: &str,
@@ -1907,6 +1927,15 @@ pub fn resolved_value_result(
         if default.is_some_and(|d| d != "NULL") && width.is_none() {
             return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
         }
+        let mut storage = carrier.storage.clone();
+        if family == "mysql"
+            && let Some(token) = default.filter(|d| *d != "NULL")
+        {
+            let Some(length) = mysql_default_length(carrier, token) else {
+                return refuse("PIE-B1003", "window_default_literal_kind_not_realized_yet");
+            };
+            storage.insert("length".to_owned(), rows::int_value(length));
+        }
         let mut domain = carrier.domain.clone();
         if let Some(width) = width {
             let current = domain
@@ -1921,7 +1950,7 @@ pub fn resolved_value_result(
         return (
             Some(Arc::new(Realization::new(
                 tag,
-                carrier.storage.clone(),
+                storage,
                 BoolOrStr::Bool(nullable),
                 domain,
                 None,
@@ -2217,13 +2246,8 @@ pub fn resolved_arguments(
     if !roles_hold {
         return Err(fail("COMPILED_WINDOW_ROLES"));
     }
-    let form = || {
-        pairing::compiled_form(
-            &pietto_project_core::_project::project_completed_semantics::_plain_records(records),
-        )
-    };
     let aggregate = AGGREGATE.contains(&function);
-    if aggregate && family != "postgres" && form().is_none() {
+    if aggregate && !aggregate_target(family, function) {
         return Err(fail("COMPILED_WINDOW_FUNCTION"));
     }
     let truthy = |value: &Value| match value {
@@ -2289,7 +2313,8 @@ pub fn resolved_arguments(
             && (matches!(tag()?, Value::Str(t) if t == "Int")
                 || role == "default"
                     && matches!(tag()?, Value::Str(t) if t == "Text")
-                    && (family == "postgres" || form().is_some()))
+                    && matches!(family, "postgres" | "mysql")
+                    && matches!(scalar()?, ScalarValue::Str(text) if !text.contains('\0')))
         {
             Some(scalar()?)
         } else {

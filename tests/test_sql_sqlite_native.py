@@ -81,7 +81,7 @@ _KINDS = ("Bool", "Float", "Int", "Text")
 _DIRECTIONS = ("ASC NULLS LAST", "DESC NULLS FIRST")
 _EXTREMA = ("MIN", "MAX")
 _EXTREMA_TYPES = ("Float", "Int")
-_DISTINCT_TYPES = ("Bool", "Int", "Text")
+_DISTINCT_TYPES = _KINDS
 _STORAGES = {
     "Int": "sqlite_integer",
     "Bool": "sqlite_bool01",
@@ -89,14 +89,15 @@ _STORAGES = {
     "Float": "sqlite_real",
 }
 _ARGUMENTS = {
-    "count_distinct": ("Bool", "Int", "Text"),
+    "count_distinct": _KINDS,
     "min": ("Float", "Int"),
     "max": ("Float", "Int"),
     "avg": ("Int",),
     "sum": ("Int",),
 }
 _WINDOW_ARGUMENTS = {
-    "count": ("Float", "Int"),
+    "count": _KINDS,
+    "avg": ("Int",),
     "min": ("Float", "Int"),
     "max": ("Float", "Int"),
     "sum": ("Int",),
@@ -1164,7 +1165,6 @@ _BOOL_NAME_CELLS: tuple[_Cell, ...] = (
         "bool-named-columns",
     ),
 )
-_CELLS = _LAW_CELLS + _PREMISES + _T2_CELLS + _BOOL_NAME_CELLS
 
 # Query parameters of each type with their arguments; -0.0 keeps its sign.
 _PARAMETERS = (("n", 7), ("s", "a"), ("b", True), ("x", -0.0))
@@ -1857,6 +1857,407 @@ _PROJECT_CELLS = (
 )
 
 
+# These cells have their own native result oracle. R1 and R2 keep the
+# programs whose PostgreSQL SQL they replayed.
+_PROJECT_DISTINCT_FLOAT = _Cell(
+    "project-count-distinct-float",
+    _q(_b("select", "d = count_distinct(x)")),
+    ("d",),
+    ((5,),),
+    False,
+    arguments=(),
+)
+_PROJECT_PREDICATES = (
+    _PROJECT_DISTINCT_FLOAT,
+    _Cell(
+        "project-distinct-binary",
+        _q("select distinct s", "order by s"),
+        ("s",),
+        _ids("", "A", "a", "e\u0301", "é", "中", "😀", None),
+        True,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-distinct-composite",
+        _q("select distinct n, b, x"),
+        ("n", "b", "x"),
+        tuple(dict.fromkeys((n, b, x) for _, n, _, b, x in _READBACK)),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-distinct-null-limit",
+        _q("select distinct n", "order by n desc", "limit 3"),
+        ("n",),
+        _ids(None, INT_MAX, 7),
+        True,
+        arguments=(),
+    ),
+    _Cell(
+        "project-distinct-repeated-key",
+        _q("select distinct b, again = b", "order by b"),
+        ("b", "again"),
+        ((0, 0), (1, 1), (None, None)),
+        True,
+        arguments=(),
+    ),
+    _Cell(
+        "project-boolean-range",
+        _q(
+            'where False <= b <= True and b not in (False,) and s in ("A", "中")',
+            "select id",
+        ),
+        ("id",),
+        _ids(6, 7),
+        False,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-text-between-in-no-case",
+        _q('where "A" <= s <= "a" and s not in ("a", "B")', "select id"),
+        ("id",),
+        _ids(2),
+        False,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-between-in-unknown",
+        _q(
+            "where id <= 2",
+            "select a = None <= id <= 1, b = id in (1, None), c = id not in (1, None)",
+            "order by id",
+        ),
+        ("a", "b", "c"),
+        ((None, 1, 0), (0, None, None)),
+        True,
+        arguments=(),
+    ),
+    _Cell(
+        "project-parameter-reordered",
+        _q(
+            "where a <= id <= z and id in (z, a, 6)",
+            "select id, p = b in (True, False)",
+            "order by id",
+            parameters="(z: Int, a: Int)",
+        ),
+        ("id", "p"),
+        ((3, None), (6, 1), (8, None)),
+        True,
+        arguments=(8, 3),
+    ),
+    _Cell(
+        "project-float-between-membership",
+        _q(
+            "where lo <= x <= hi and x in (zero, hi) and x not in (lo,)",
+            "select id",
+            "order by id",
+            parameters="(zero: Float, lo: Float, hi: Float)",
+        ),
+        ("id",),
+        _ids(3, 4, 6, 7),
+        True,
+        arguments=(-0.0, -0.5, 2.5),
+    ),
+)
+
+
+_PROJECT_SCALARS = (
+    _Cell(
+        "project-scalar-null-choice",
+        _q(
+            _b(
+                "select",
+                'chosen = s if b else "no"',
+                'word = coalesce(None, s, "?")',
+                'clean = nullif(s, "a")',
+                'equal = same_value(s, "a")',
+                "present = same_value(s, s)",
+            ),
+            "order by id",
+        ),
+        ("chosen", "word", "clean", "equal", "present"),
+        tuple(
+            (
+                s if b else "no",
+                s if s is not None else "?",
+                None if s == "a" else s,
+                int(s == "a"),
+                1,
+            )
+            for _, _, s, b, _ in _READBACK
+        ),
+        True,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-scalar-text",
+        _q(
+            _b(
+                "select",
+                'word = trim(concat(" ", s, " "))',
+                'changed = replace(s, "a", "å")',
+                'anywhere = contains(concat(s, "%_"), "%_")',
+                'prefix = starts_with(s, "a")',
+                'letters = len("é中")',
+                'fragment = substr("é中😀", 2, 2)',
+            ),
+            "order by id",
+        ),
+        ("word", "changed", "anywhere", "prefix", "letters", "fragment"),
+        tuple(
+            (None, None, None, None, 3, "中😀")
+            if not isinstance(s, str)
+            else (s, s.replace("a", "å"), 1, int(s.startswith("a")), 3, "中😀")
+            for _, _, s, _, _ in _READBACK
+        ),
+        True,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-scalar-nested-collation",
+        _q(
+            'where id >= low and (same_value(coalesce(s, "?"), "a") or same_value((s if b else None), "a"))',
+            'select id, size = len(s), first = substr(s, 1, 1), replaced = replace(s, s, "A")',
+            "order by id",
+            parameters="(low: Int)",
+        ),
+        ("id", "size", "first", "replaced"),
+        ((1, 1, "a", "A"),),
+        True,
+        "nocase",
+        arguments=(1,),
+    ),
+    _Cell(
+        "project-scalar-nullable-float",
+        _q(
+            "where id == 5",
+            "select a = coalesce(x, nought), c = x if b else nought, d = nullif(nought, x)",
+            parameters="(nought: Float)",
+        ),
+        ("a", "c", "d"),
+        ((-0.0, -0.0, -0.0),),
+        False,
+        arguments=(-0.0,),
+    ),
+)
+
+_PROJECT_JOINS = (
+    _Cell(
+        "right-join-real",
+        _q(
+            "let p = t",
+            "right join p on t.x == p.x",
+            "select a = t.id, b = p.id",
+        ),
+        ("a", "b"),
+        (
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (3, 4),
+            (4, 3),
+            (4, 4),
+            (None, 5),
+            (6, 6),
+            (6, 7),
+            (7, 6),
+            (7, 7),
+            (None, 8),
+            (9, 9),
+        ),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "full-join-text-binary",
+        _q(
+            "let p = t",
+            "full join p on t.s == p.s",
+            "select a = t.id, b = p.id",
+        ),
+        ("a", "b"),
+        (
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, None),
+            (None, 5),
+            (6, 6),
+            (6, 7),
+            (7, 6),
+            (7, 7),
+            (8, 8),
+            (9, 9),
+        ),
+        False,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "full-join-null-safe",
+        _q(
+            "let p = t",
+            "full join p on same_value(t.s, p.s) and same_value(p.b, t.b)",
+            "select a = t.id, b = p.id",
+        ),
+        ("a", "b"),
+        (
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, 5),
+            (6, 6),
+            (6, 7),
+            (7, 6),
+            (7, 7),
+            (8, 8),
+            (9, 9),
+        ),
+        False,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "cross-join-repeated-input",
+        _q(
+            "let p = t",
+            "cross join p",
+            "select a = t.id, b = p.id",
+        ),
+        ("a", "b"),
+        tuple((a, b) for a in range(1, 10) for b in range(1, 10)),
+        False,
+        arguments=(),
+    ),
+)
+_VALUE_WINDOWS = _Cell(
+    "window-navigation-frame-and-distribution",
+    _q(
+        "where id <= 5",
+        _b(
+            "select",
+            "id",
+            'previous = lag(s, 1, "missing") window(order by id)',
+            "following = lead(x, 2, None) window(order by id)",
+            "present = lag(n, 0) window(order by id)",
+            "initial = first_value(b) window(order by id)",
+            "latest = last_value(s) window(order by id)",
+            "second = nth_value(n, 2) window(order by id)",
+            "bucket = ntile(2) window(order by id)",
+            "fraction = percent_rank() window(order by id)",
+            "distribution = cume_dist() window(order by id)",
+        ),
+        "order by id",
+    ),
+    (
+        "id",
+        "previous",
+        "following",
+        "present",
+        "initial",
+        "latest",
+        "second",
+        "bucket",
+        "fraction",
+        "distribution",
+    ),
+    (
+        (1, "missing", 0.0, INT_MIN, 1, "a", None, 1, 0.0, 0.2),
+        (2, "a", 0.0, INT_MAX, 1, "A", INT_MAX, 1, 0.25, 0.4),
+        (3, "A", None, 0, 1, "é", INT_MAX, 1, 0.5, 0.6),
+        (4, "é", None, None, 1, "e\u0301", INT_MAX, 2, 0.75, 0.8),
+        (5, "e\u0301", None, 7, 1, None, INT_MAX, 2, 1.0, 1.0),
+    ),
+    True,
+    arguments=(),
+)
+_NUMERIC_SCALARS = _Cell(
+    "project-numeric-scalar",
+    _q(
+        "where id in (1, 2, 3, 4, 5)",
+        _b(
+            "select",
+            "label = Text(n)",
+            "wide = Float(n)",
+            "direction = sign(n)",
+            "positive = +n",
+            "negative = -x",
+            "magnitude = abs(x)",
+            "minimum = -9223372036854775808",
+        ),
+        "order by id",
+    ),
+    ("label", "wide", "direction", "positive", "negative", "magnitude", "minimum"),
+    (
+        (str(INT_MIN), float(INT_MIN), -1, INT_MIN, 0.5, 0.5, INT_MIN),
+        (str(INT_MAX), float(INT_MAX), 1, INT_MAX, -1e300, 1e300, INT_MIN),
+        ("0", 0.0, 0, 0, -0.0, 0.0, INT_MIN),
+        (None, None, None, None, -0.0, 0.0, INT_MIN),
+        ("7", 7.0, 1, 7, None, None, INT_MIN),
+    ),
+    True,
+    arguments=(),
+)
+_NUMERIC_AGGREGATES = (
+    _Cell(
+        "project-extrema-and-count-of-proved-arithmetic",
+        _q("select nrows = count(n + 0), low = min(n + 0), high = max(n + 0)"),
+        ("nrows", "low", "high"),
+        ((7, INT_MIN, INT_MAX),),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-extrema-and-count-empty",
+        _q(
+            "where id < 1",
+            "select nrows = count(n + 0), low = min(n + 0), high = max(n + 0)",
+        ),
+        ("nrows", "low", "high"),
+        ((0, None, None),),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-count-and-average-windows",
+        _q(
+            _b(
+                "select",
+                "id",
+                "letters = count(s) window()",
+                "flags = count(b) window()",
+                "running = avg(id) window(order by id)",
+            ),
+            "order by id",
+        ),
+        ("id", "letters", "flags", "running"),
+        tuple((i, 8, 7, (i + 1) / 2) for i in range(1, 10)),
+        True,
+        arguments=(),
+    ),
+)
+
+# Single files assume a BINARY text column and have no header parameters.
+_FILE_PREDICATES = tuple(
+    replace(
+        cell,
+        name="file-" + cell.name.removeprefix("project-"),
+        fixture="rows",
+        arguments=None,
+    )
+    for cell in (*_PROJECT_PREDICATES, *_PROJECT_SCALARS, _NUMERIC_SCALARS)
+    if cell.arguments == ()
+)
+_CELLS = _LAW_CELLS + _PREMISES + _T2_CELLS + _BOOL_NAME_CELLS + _FILE_PREDICATES
+
+
 # The JOIN cells (S13a): INNER and LEFT JOINs of `t` with a second table `u`
 # on an `Int`, `Text` or `Bool` key, NULL keys, a self-join, a LEFT JOIN's
 # NULLs under a later `where`, grouping and aggregates over joined rows, and
@@ -2335,7 +2736,17 @@ def test_each_cell_matches_its_prewritten_oracle(cell: _Cell, native: _Native) -
 
 @pytest.mark.parametrize(
     "cell",
-    (*_PROJECT_CELLS, *_PROJECT_T4_CELLS, *_WINDOW_CELLS),
+    (
+        *_PROJECT_CELLS,
+        *_PROJECT_T4_CELLS,
+        *_WINDOW_CELLS,
+        *_PROJECT_PREDICATES,
+        *_PROJECT_SCALARS,
+        _NUMERIC_SCALARS,
+        *_NUMERIC_AGGREGATES,
+        *_PROJECT_JOINS,
+        _VALUE_WINDOWS,
+    ),
     ids=lambda cell: cell.name,
 )
 def test_each_project_cell_matches_its_prewritten_oracle(
@@ -2354,6 +2765,61 @@ def test_each_project_cell_matches_its_prewritten_oracle(
         [cell.program, cell.fixture, sql, repr(parameters), repr(record.rows)],
     )
     _judge(cell, sql, record, parameters)
+
+
+def test_nested_concat_keeps_operand_order_and_nulls_under_sqlite_depth_limit(
+    native: _Native, project_emit: _Emit
+) -> None:
+    # A flat expansion needs more than SQLite's 1,000 expression levels.
+    parts = [str(i) for i in range(249)]
+    arguments = ", ".join(json.dumps(part) for part in parts)
+    expression = "s"
+    for _ in range(5):
+        expression = f"concat({expression}, {arguments})"
+    suffix = "".join(parts) * 5
+    cell = _Cell(
+        "nested-concat",
+        _q(f"select result = {expression}", "order by id"),
+        ("result",),
+        tuple(
+            (s + suffix if isinstance(s, str) else None,) for _, _, s, _, _ in _READBACK
+        ),
+        True,
+    )
+    statements = (_emit(cell.program), project_emit(cell)["sql"])
+    if native.qualified:
+        records = [_run(cell.fixture, sql) for sql in statements]
+        native.observe("nested-concat", [statements, repr(records)])
+        for sql, record in zip(statements, records, strict=True):
+            _judge(cell, sql, record)
+
+
+def test_blob_values_survive_both_emitters(tmp_path: Path, native: _Native) -> None:
+    entry = project_files.source_entry("orders", project_files.BLOB_FIELDS)
+    root = project_files.write(
+        tmp_path / "binary",
+        project_files.BLOB_QUERY,
+        project_files.contract(entry),
+        project_files.BLOB_HEADER,
+    )
+    project = _verified("blob", root)
+    single = _emit(project_files.BLOB_HEADER + project_files.BLOB_QUERY)
+    assert project["columns"][0]["representation"] == (
+        project_files.REPRESENTATIONS["Bytes"] | {"nullable": True}
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(project_files.BLOB_SCHEMA)
+        connection.executemany(
+            "INSERT INTO orders VALUES (?, ?, ?)", project_files.BLOB_ROWS
+        )
+        statements = (single, project["sql"])
+        results = [connection.execute(sql).fetchall() for sql in statements]
+        native.observe("blob", [statements, repr(results)])
+        for rows in results:
+            assert rows == list(project_files.BLOB_EXPECTED)
+            assert type(rows[0][0]) is bytes
 
 
 def _join_run(fixture: str, sql: str) -> _Record:
@@ -2411,6 +2877,7 @@ _FUNCTIONS = ("COUNT", "SUM", "MIN", "MAX", "AVG", "RANK", "DENSE_RANK", "ROW_NU
 _TABLE_TYPES = {"t": _COLUMN_TYPES, "u": _U_TYPES}
 # A node read back: ("column", alias, column), ("parameter", number),
 # ("literal", token), ("cmp", operator, left, right, collate),
+# ("list", operator, value, bounds or options, collate),
 # ("isnull", operand, negated), ("logic", operator, left, right),
 # ("not", operand), ("arith", operator, left, right), ("neg", operand),
 # ("abs", operand), ("aggregate", function, argument, collate) and
@@ -2438,6 +2905,7 @@ class _Statement:
         self.columns: list[tuple[str, str]] = []
         self.joins: list[tuple[str, _Node]] = []
         self.expect("SELECT")
+        self.distinct = self.take("DISTINCT") is not None
         self.results = self.items(self.result)
         self.expect("FROM")
         self.table()
@@ -2516,6 +2984,19 @@ class _Statement:
 
     def expression(self) -> _Node:
         left = self.unary()
+        if self.take("BETWEEN"):
+            value, collate = self.collated(left)
+            lower = self.unary()
+            self.expect("AND")
+            return ("list", "BETWEEN", value, (lower, self.unary()), collate)
+        negated = self.take("NOT") is not None
+        if self.take("IN"):
+            value, collate = self.collated(left)
+            self.expect("(")
+            items = self.items(self.unary)
+            self.expect(")")
+            return ("list", "NOT IN" if negated else "IN", value, items, collate)
+        assert not negated, self.sql
         operator = self.take(*_BINARY)
         if operator is None:
             return left
@@ -2557,7 +3038,7 @@ class _Statement:
             return ("column", *self.columns[-1])
         if token.startswith("?"):
             return ("parameter", int(token[1:]))
-        if token[0] in "'0123456789":
+        if token[0] in "'0123456789" or token == "NULL":
             return ("literal", token)
         if token in ("CAST", "ABS"):
             self.expect("(")
@@ -3054,6 +3535,8 @@ def _pg_bind(
     cells: Sequence[_Cell],
     tmp_path: Path,
     contract_of: Callable[[str], dict[str, Any]] = _pg_contract,
+    *,
+    admitted: Sequence[str] = (),
 ) -> list[list[Any]]:
     """Binds a saved replay (R1, R2, R3) to the tree: the fixture rows it
     loaded, table by table; then, after `subjects`, each of `cells` that the
@@ -3079,6 +3562,7 @@ def _pg_bind(
                 pairs = zip(row, saved_row, strict=True)
                 assert all(_loaded(value, item) for value, item in pairs), (name, row)
     refused: list[list[Any]] = []
+    uncaptured: list[str] = []
     for index, cell in enumerate(cells):
         if "-premise-" in cell.name:
             continue  # SQLite-only premises
@@ -3117,7 +3601,14 @@ def _pg_bind(
             for column in document["columns"]
         }
         sql = document["sql"]
+        if cell.name in admitted:
+            # R1 and R3 captured refusals for Bool comparisons. Validate the
+            # newly emitted shape but never assign an old run to these bytes.
+            assert sql and tuple(columns) == cell.columns, cell.name
+            uncaptured.append(cell.name)
+            continue
         subjects.append((cell, columns, sql, [bound[i] for i in sorted(bound)]))
+    assert uncaptured == list(admitted)
     # One saved run per emitted cell, in that order, and no other.
     assert [entry["id"] for entry in replay["entries"]] == [s[0].name for s in subjects]
     for entry, (cell, columns, sql, parameters) in zip(replay["entries"], subjects):
@@ -3156,8 +3647,8 @@ def test_each_r1_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
     the tree emits the bytes and arguments that ran, over the fixture rows and
     the PostgreSQL contract the run loaded, while each argument was sent in
     its physical type's form, and while it meets the cell's prewritten oracle
-    under the replay judge; a project cell that PostgreSQL refuses stays
-    listed, so one that starts to emit has no saved run. No database opens."""
+    under the replay judge. Previously refused Bool cells now emit and
+    have no saved run. No database opens."""
 
     replay = json.loads(POSTGRES_REPLAY_R1.read_text(encoding="utf-8"))
     assert replay["format"] == "pietto.phase78.b2-r1.postgres-replay.v1"
@@ -3165,9 +3656,8 @@ def test_each_r1_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
     for cell in _T2_CELLS:
         ((sql, columns),) = _postgres(cell.program).values()
         subjects.append((cell, columns, sql, []))
-    refused = _pg_bind(replay, subjects, _PROJECT_CELLS, tmp_path)
-    codes = [[name, [code for code, _ in blockers]] for name, blockers in refused]
-    assert replay["postgres_refused"] == codes
+    admitted = [name for name, _codes in replay["postgres_refused"]]
+    assert not _pg_bind(replay, subjects, _PROJECT_CELLS, tmp_path, admitted=admitted)
 
 
 def test_each_r2_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
@@ -3219,14 +3709,15 @@ def test_each_r3_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
     over joined rows among them, only under R1's rule: the bytes that ran,
     over the two tables and the two-source PostgreSQL contract the run
     loaded, meeting the cell's prewritten oracle under the replay judge, with
-    no declared divergence (no `AVG_ORDER`); a cell that PostgreSQL refuses
-    stays listed with the blockers it had (a `Bool` key, its native cells
-    only, D78.17). No database opens."""
+    no declared divergence (no `AVG_ORDER`). Previously refused Bool keys
+    now emit and have no saved run. No database opens."""
 
     replay = json.loads(POSTGRES_REPLAY_R3.read_text(encoding="utf-8"))
     assert replay["format"] == "pietto.phase78.b2-r3.postgres-replay.v1"
-    refused = _pg_bind(replay, [], _JOIN_CELLS, tmp_path, _pg_join_contract)
-    assert replay["postgres_refused"] == refused
+    admitted = [name for name, _blockers in replay["postgres_refused"]]
+    assert not _pg_bind(
+        replay, [], _JOIN_CELLS, tmp_path, _pg_join_contract, admitted=admitted
+    )
 
 
 _WIDE = """shape Wide:
@@ -3601,8 +4092,11 @@ def _forms(sql: str) -> set[str]:
     parts = _SECTION.split(_TEXT_LITERAL.sub("'?'", sql))
     clauses = {"SELECT": parts[0], **dict(zip(parts[1::2], parts[2::2]))}
     forms = {"limit"} if "LIMIT" in clauses else set()
+    if re.match(r"\s*SELECT\s+DISTINCT\b", sql):
+        forms.add("distinct")
     for clause, text in clauses.items():
         name = clause.lower()
+        forms.update(re.findall(r"\b(?:BETWEEN|NOT IN|IN)\b", text))
         for match in _AGGREGATE.finditer(text):
             forms.add(_aggregate_form(match)[0])
             if clause in ("ORDER BY", "HAVING"):
@@ -3647,6 +4141,10 @@ def _forms(sql: str) -> set[str]:
 # comparison and NULL test is required per clause and value type, not once.
 _ORDER_KEY = re.compile(r"`t`\.`(\w+)` (" + "|".join(map(re.escape, _DIRECTIONS)) + ")")
 _REQUIRED_FORMS = {
+    "distinct",
+    "BETWEEN",
+    "IN",
+    "NOT IN",
     *(
         f"{clause} {kind}"
         for clause in ("select", "where", "group by", "order by")
@@ -3706,7 +4204,7 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
 
     def kind(node: _Node, hint: str | None = None) -> str:
         tag = node[0]
-        if tag in ("cmp", "isnull", "logic", "not"):
+        if tag in ("cmp", "isnull", "logic", "not", "list"):
             return "Bool"
         if tag in ("arith", "neg", "abs"):
             return "Int"
@@ -3762,6 +4260,16 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
             forms.add(f"{clause} parameter {kind(node)}")
         elif tag == "column":
             forms.add(f"{clause} {kind(node)}")
+        elif tag == "list":
+            _tag, operator, value, items, collate = node
+            expected = kind(value)
+            assert collate is (expected == "Text"), node
+            forms.add(f"{expected} {operator}")
+            walk(value, clause)
+            for item in items:
+                if item != ("literal", "NULL"):
+                    assert kind(item, expected) == expected, node
+                    walk(item, clause, expected)
         elif tag == "cmp":
             _tag, operator, left, right, collate = node
             types = (kind(left, kind(right)), kind(right, kind(left)))
@@ -3786,6 +4294,10 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
 
     labels = [column["logical_type"]["name"] for column in document["columns"]]
     for value, label in zip(statement.results, labels, strict=True):
+        if statement.distinct:
+            value, collate = statement.collated(value)
+            assert kind(value) == label and collate is (label == "Text"), statement.sql
+            forms.add(f"distinct {label}")
         walk(value, "select", label)
     for clause, condition in (("where", statement.where), ("having", statement.having)):
         if condition is not None:
@@ -3812,6 +4324,8 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
 # of each type in `select`, `where` and `having`, each per clause and type;
 # HAVING has no `not` or null test, which `check` refuses there (PIE-S2327).
 _PROJECT_FORMS = {
+    *(f"distinct {kind}" for kind in _KINDS),
+    *(f"{kind} {test}" for kind in _KINDS for test in ("IN", "NOT IN", "BETWEEN")),
     *(
         f"{clause} {kind}"
         for clause in ("select", "where", "group by", "order by")
@@ -3899,14 +4413,31 @@ _PROJECT_FORMS = {
 def test_every_emitted_form_has_a_native_cell(
     project_emit: _Emit,
 ) -> None:
-    assert _missing_forms((*_LAW_CELLS, *_T2_CELLS)) == set()
-    cells = (*_PROJECT_LAW_CELLS, *_PROJECT_T4_CELLS, *_WINDOW_CELLS)
+    assert _missing_forms((*_LAW_CELLS, *_T2_CELLS, *_FILE_PREDICATES)) == set()
+    cells = (
+        *_PROJECT_LAW_CELLS,
+        *_PROJECT_T4_CELLS,
+        *_WINDOW_CELLS,
+        *_PROJECT_PREDICATES,
+        *_NUMERIC_AGGREGATES,
+    )
     documents = (project_emit(cell) for cell in cells)
     assert _PROJECT_FORMS - set().union(*map(_project_forms, documents)) == set()
     for cell in _ALIASED_CELLS:
         statement = _Statement(project_emit(cell)["sql"])
         assert set(statement.tables.values()) == {_ALIASED_TABLE}
         assert {name for _alias, name in statement.columns} <= set(_ALIASED_COLUMNS)
-    cells = (*_CELLS, *_PROJECT_CELLS, *_PROJECT_T4_CELLS, *_WINDOW_CELLS)
+    cells = (
+        *_CELLS,
+        *_PROJECT_CELLS,
+        *_PROJECT_T4_CELLS,
+        *_WINDOW_CELLS,
+        *_PROJECT_PREDICATES,
+        *_PROJECT_SCALARS,
+        _NUMERIC_SCALARS,
+        *_NUMERIC_AGGREGATES,
+        *_PROJECT_JOINS,
+        _VALUE_WINDOWS,
+    )
     names = [cell.name for cell in cells]
     assert len(names) == len(set(names))

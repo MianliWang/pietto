@@ -746,10 +746,8 @@ pub fn mysql_widened_extremum(
     family: &str,
     function: &str,
     argument: Option<&Realization>,
-    window: bool,
 ) -> bool {
     family == "mysql"
-        && !window
         && EXTREMA_FUNCTIONS.contains(&function)
         && argument.is_some_and(|argument| {
             argument.tag == "Int"
@@ -988,7 +986,7 @@ pub fn result_realization(
     }
     let mut result = Realization::new(
         &carrier.tag,
-        if mysql_widened_extremum(family, function, argument, window) {
+        if mysql_widened_extremum(family, function, argument) {
             rows::dict(&[("kind", "my_signed_int")])
         } else {
             carrier.storage.clone()
@@ -1318,7 +1316,6 @@ pub fn resolved_filtered_problem(
     function: &str,
     inputs: &[(String, Option<Arc<Realization>>)],
     family: &str,
-    paired: bool,
     mysql_s03: bool,
     mysql_sum: bool,
 ) -> Problem {
@@ -1350,18 +1347,25 @@ pub fn resolved_filtered_problem(
             false,
             false,
             mysql_s03,
-            false,
         );
         if found.is_some() {
             return found;
         }
-    } else if family != "postgres" && !paired {
+    }
+    filtered_test_problem(function, inputs[inputs.len() - 1].1.as_deref(), family)
+}
+
+fn filtered_test_problem(function: &str, test: Option<&Realization>, family: &str) -> Problem {
+    if !FILTERED_FUNCTIONS.contains(&function) || !matches!(family, "postgres" | "mysql") {
         return problem("PIE-B1003", _target_detail(function));
     }
-    let test = inputs[inputs.len() - 1].1.as_deref();
-    if family != "postgres" && !(paired || (mysql_s03 || mysql_sum) && function == "filtered_sum")
-        || !test.is_some_and(|test| test.tag == "Bool")
-    {
+    if !test.is_some_and(|test| {
+        if family == "mysql" {
+            rows::bool_carrier(family, test)
+        } else {
+            test.tag == "Bool"
+        }
+    }) {
         return problem("PIE-B1003", _domain_detail(function));
     }
     None
@@ -1398,6 +1402,37 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
     None
 }
 
+/// MySQL's multi-column DISTINCT skips a row with any NULL member. Text must
+/// compare by its bytes, including trailing spaces.
+fn mysql_distinct_member(value: &Realization) -> bool {
+    let storage = |kind| value.storage == rows::dict(&[("kind", kind)]);
+    match value.tag.as_str() {
+        "Int" => {
+            ["my_smallint", "my_int", "my_bigint", "my_signed_int"]
+                .into_iter()
+                .any(storage)
+                && rows::proven_int_bounds(value).is_some()
+        }
+        "Bool" => rows::bool_carrier("mysql", value),
+        "Text" => {
+            value
+                .storage
+                .get("kind")
+                .is_some_and(|k| rows::str_is(k, "my_varchar"))
+                && TEXT_DOMAIN_KEYS
+                    .iter()
+                    .zip(["utf8mb4", "utf8mb4_0900_bin", "NO PAD"])
+                    .all(|(key, want)| {
+                        value
+                            .domain
+                            .get(*key)
+                            .is_some_and(|v| rows::str_is(v, want))
+                    })
+        }
+        _ => false,
+    }
+}
+
 /// py: `_project/project_sql_emission_aggregation.py:1462`
 pub fn resolved_argument_problem(
     function: &str,
@@ -1408,7 +1443,6 @@ pub fn resolved_argument_problem(
     cell: bool,
     ranked: bool,
     mysql_s03: bool,
-    paired: bool,
 ) -> Problem {
     // Test seam: Python's `lambda function, *args: None if ... else law(...)`; a replacement
     // answers `Some(problem)` for the functions it takes and `None` for the law's own.
@@ -1422,7 +1456,9 @@ pub fn resolved_argument_problem(
     }
     let mut function = function;
     if function == "count_distinct_tuple" {
-        if family != "postgres" && !paired {
+        if family != "postgres"
+            && !(family == "mysql" && realization.is_some_and(mysql_distinct_member))
+        {
             return problem("PIE-B1003", "count_distinct_tuple_not_admitted_on_target");
         }
         if !direct_reference {
@@ -1630,7 +1666,7 @@ pub fn result_cast(
     argument: Option<&Realization>,
     window: bool,
 ) -> Option<String> {
-    if mysql_widened_extremum(family, function, argument, window) {
+    if mysql_widened_extremum(family, function, argument) {
         return Some("SIGNED".to_owned());
     }
     if SPREAD_FUNCTIONS.contains(&function) {
@@ -2603,17 +2639,6 @@ pub fn build_compiled_stage(
     } else {
         Default::default()
     };
-    let paired = std::cell::OnceCell::new();
-    let paired = || {
-        *paired.get_or_init(|| {
-            crate::_project::project_sql_emission_paired::compiled_form(
-                &pietto_project_core::_project::project_completed_semantics::_plain_records(
-                    records,
-                ),
-            )
-            .is_some()
-        })
-    };
     let mut keys: Vec<StageKey> = Vec::new();
     let mut values: Vec<Arc<AggregateValueColumn>> = Vec::new();
     let mut columns: Vec<RowColumn> = Vec::new();
@@ -2743,7 +2768,6 @@ pub fn build_compiled_stage(
                             argument,
                             delimiters.first().unwrap_or(argument),
                             family,
-                            paired(),
                             mysql_s03.contains(at),
                             mysql_sums.contains(at),
                         )
@@ -2752,12 +2776,10 @@ pub fn build_compiled_stage(
             }
         } else if function == "count_distinct_tuple" {
             // Every field of a distinct-tuple count, the first included.
-            let paired = paired();
             delimiters.is_empty()
                 || !order_by.is_empty()
                 || argument.into_iter().chain(delimiters).any(|member| {
-                    argument_problem(function, member, family, false, false, false, false, paired)
-                        .is_some()
+                    argument_problem(function, member, family, false, false, false, false).is_some()
                 })
         } else if ORDERED_VALUE_FUNCTIONS.contains(&function) {
             // A MySQL `first` or `last` is ranked only in the statement `ranked_records`
@@ -2774,10 +2796,8 @@ pub fn build_compiled_stage(
             !delimiters.is_empty()
                 || order_by.is_empty()
                 || argument.is_some_and(|argument| {
-                    argument_problem(
-                        function, argument, family, false, false, ranked, false, false,
-                    )
-                    .is_some()
+                    argument_problem(function, argument, family, false, false, ranked, false)
+                        .is_some()
                 })
                 || order_by.iter().any(|order| {
                     order_key_problem(function, family, &realized(&order.value, family)).is_some()
@@ -2800,7 +2820,6 @@ pub fn build_compiled_stage(
                     cell.as_ref() == Some(at),
                     false,
                     mysql_s03.contains(at),
-                    false,
                 )
                 .is_some()
             })
@@ -3060,7 +3079,6 @@ pub fn argument_problem(
     cell: bool,
     ranked: bool,
     mysql_s03: bool,
-    paired: bool,
 ) -> Problem {
     if !reads_field(argument) {
         return Some(problem_of(
@@ -3077,7 +3095,6 @@ pub fn argument_problem(
         cell,
         ranked,
         mysql_s03,
-        paired,
     )
 }
 
@@ -3090,7 +3107,6 @@ pub fn filtered_problem(
     argument: &rows::RowValue,
     test: &rows::RowValue,
     family: &str,
-    paired: bool,
     mysql_s03: bool,
     mysql_sum: bool,
 ) -> Problem {
@@ -3124,20 +3140,16 @@ pub fn filtered_problem(
             false,
             false,
             mysql_s03,
-            false,
         );
         if problem.is_some() {
             return problem;
         }
-    } else if family != "postgres" && !paired {
-        return Some(problem_of("PIE-B1003", &_target_detail(function)));
     }
-    if family != "postgres" && !(paired || (mysql_s03 || mysql_sum) && function == "filtered_sum")
-        || rows::realization_of(ast, test, family).tag != "Bool"
-    {
-        return Some(problem_of("PIE-B1003", &_domain_detail(function)));
-    }
-    None
+    filtered_test_problem(
+        function,
+        Some(&rows::realization_of(ast, test, family)),
+        family,
+    )
 }
 
 /// The node object a row value is (Python `is`).
@@ -3336,7 +3348,6 @@ pub fn build_stage(
         columns.push(RowColumn::AggregateKey(built.clone()));
         key_columns.push(StageKey::Key(built));
     }
-    let paired = crate::_project::project_sql_emission_paired::project_form(request).is_some();
     let build =
         |reference: &Arc<Ref>,
          uses: &mut pietto_plan::_project::project_sql_emission_parameters::Uses| {
@@ -3402,15 +3413,14 @@ pub fn build_stage(
         let mut delimiter = None;
         let mut extra_arguments = Vec::new();
         if function == "count_distinct_tuple" {
-            if family != "postgres" && !paired {
+            if !rows::extended_expressions(family) {
                 return fail("PIE-B1003", "count_distinct_tuple_not_admitted_on_target");
             }
             let mut realized = Vec::new();
             for argument_ref in &value.arguments {
                 let current = build(argument_ref, uses).map_err(refused)?;
-                // The gate above is this reader's pairing check.
                 if let Some((code, detail)) =
-                    argument_problem(function, &current, family, false, false, false, false, true)
+                    argument_problem(function, &current, family, false, false, false, false)
                 {
                     return fail(&code, &detail);
                 }
@@ -3449,16 +3459,19 @@ pub fn build_stage(
                 let mysql_sum = mysql_sums
                     && function == "filtered_sum"
                     && rows::mysql_filtered_sum_cell(ast, value, &current, &test);
-                filtered_problem(
-                    ast, function, &current, &test, family, paired, mysql_s03, mysql_sum,
-                )
+                if !rows::extended_expressions(family)
+                    && !(function == "filtered_sum" && (mysql_s03 || mysql_sum))
+                {
+                    return fail("PIE-B1003", &_target_detail(function));
+                }
+                filtered_problem(ast, function, &current, &test, family, mysql_s03, mysql_sum)
             } else {
                 let mysql_sum =
                     mysql_sums && function == "sum" && rows::mysql_sum_cell(ast, value, &current);
                 let cell =
                     family == "mysql" && mysql_global_cell(ast, &plan, value, function, &current);
                 argument_problem(
-                    function, &current, family, mysql_sum, cell, ranked, mysql_s03, false,
+                    function, &current, family, mysql_sum, cell, ranked, mysql_s03,
                 )
             };
             if let Some((code, detail)) = problem {
