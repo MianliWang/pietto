@@ -1,0 +1,61 @@
+name: macOS fetch
+
+# Build the Unix tests with the Apple target between full daily runs.
+# The path list follows pietto-fetch's local dependencies on aarch64-apple-darwin.
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - .github/workflows/macos-fetch.yml
+      - rust-toolchain.toml
+      - rust/.cargo/**
+      - rust/Cargo.toml
+      - rust/Cargo.lock
+      - rust/crates/pietto-fetch/**
+      - rust/crates/pietto-argparse/**
+      - rust/crates/pietto-ast/**
+      - rust/crates/pietto-capability/**
+      - rust/crates/pietto-cli-core/**
+      - rust/crates/pietto-cli-text/**
+      - rust/crates/pietto-diag/**
+      - rust/crates/pietto-emit/**
+      - rust/crates/pietto-ir/**
+      - rust/crates/pietto-lsp/**
+      - rust/crates/pietto-metadata/**
+      - rust/crates/pietto-observe/**
+      - rust/crates/pietto-package/**
+      - rust/crates/pietto-plan/**
+      - rust/crates/pietto-project*/**
+      - rust/crates/pietto-qbir/**
+      - rust/crates/pietto-semantic/**
+      - rust/crates/pietto-sql/**
+      - rust/crates/pietto-syntax/**
+      - rust/crates/pietto-toml/**
+      - rust/crates/pyvalue/**
+  pull_request:
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Compile fetch tests and check named pipes
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Build pietto-fetch and exercise both FIFO cases
+        working-directory: rust
+        run: >-
+          cargo test --locked -p pietto-fetch --lib --
+          places_a_nested_chain_as_vendored_by_hand_then_finds_it_present
+          a_bad_stream_or_location_file_creates_nothing

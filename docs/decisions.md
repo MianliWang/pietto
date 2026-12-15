@@ -2595,3 +2595,15 @@ describe incomplete inputs. Use the project emission command's checked
 inputs and final outcome for one selection. Preserve missing evidence as
 unknown. A successful emission alone proves neither execution nor result
 reading. This step adds no editor transport or execution probe.
+
+## December 14, 2026 — macOS test compilation and numeric review
+
+The owner selected a focused macOS check when the fetch tests or their
+build inputs change. A Unix-only FIFO fixture compiled on Linux but used
+a function absent on Apple targets. The separate check leaves the full
+daily and release matrices in place and avoids allocating macOS runners
+for unrelated work.
+
+Compare PostgreSQL, MySQL and DuckDB numeric behavior before extending
+the language. Keep the current accepted spellings, target refusals and
+precision rules during this review.

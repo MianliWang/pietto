@@ -182,6 +182,14 @@ topology 8 macOS's six native jobs with the Linux wheel and A/B they read, in
 `.github/workflows/windows.yml`, which runs each day on `main`'s head and on
 each release commit. From the `0.2.4` switch every Python job of both runs a
 wheel built from the commit.
+
+The separate [macOS fetch check](../.github/workflows/macos-fetch.yml) builds
+the Unix unit tests of `pietto-fetch` and exercises the two named-pipe
+cases on pull requests and pushes to `main` that change the crate, its
+dependencies or its build inputs. Update the paths when the local
+dependencies in `cargo tree --locked -p pietto-fetch --target aarch64-apple-darwin`
+change. The daily and release workflows retain full platform coverage.
+
 The current runtime shards (six per Python) and completion consumers are
 specified by [CI governance](architecture/ci-workload-governance-v1.md); older monolithic
 and no-gain records below retain their historical applicability.

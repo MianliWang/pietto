@@ -22,6 +22,7 @@ from scripts import ci_rust_cache, ci_rust_tests, publish_release
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci.yml"
+MAC_FETCH = WORKFLOW_PATH.with_name("macos-fetch.yml")
 # Natural CI's Windows jobs, off every push since topology 5 (PL.140), behind the
 # Windows wheel they install since topology 7 (SW-05), and from topology 8
 # (PL.158 (1), PL.160) macOS's native jobs, copies of ci.yml's with the Linux wheel
@@ -234,6 +235,7 @@ def test_native_jobs_install_the_toolchain_the_repository_pins() -> None:
         f"{pinned['profile']} --component {','.join(pinned['components'])} "
         "--no-self-update\n"
     )
+    assert install in MAC_FETCH.read_text(encoding="utf-8")
     # The Linux wheel's toolchain is the release recipe's, in its container.
     for job in BUILDS:
         assert _job(workflow, job).count(install) == (job != "native_wheel_linux")
@@ -1219,8 +1221,8 @@ def test_ci_invokes_only_the_accepted_release_readiness_commands() -> None:
 
 @pytest.mark.parametrize(
     "path",
-    (WORKFLOW_PATH, WINDOWS_PATH, *CACHE_ACTIONS.values()),
-    ids=("ci", "windows", *CACHE_ACTIONS),
+    (WORKFLOW_PATH, WINDOWS_PATH, MAC_FETCH, *CACHE_ACTIONS.values()),
+    ids=("ci", "windows", "macos-fetch", *CACHE_ACTIONS),
 )
 def test_every_action_is_pinned_to_a_reviewed_full_sha(path: Path) -> None:
     workflow = path.read_text(encoding="utf-8")
@@ -1236,7 +1238,9 @@ def test_every_action_is_pinned_to_a_reviewed_full_sha(path: Path) -> None:
     used = {repository for repository, _, _ in uses}
     # The Windows jobs need no Java.
     java = {"actions/setup-java"} if path == WINDOWS_PATH else set()
-    if path in CACHE_ACTIONS.values():
+    if path == MAC_FETCH:
+        assert used == {"actions/checkout"} and not local
+    elif path in CACHE_ACTIONS.values():
         assert used == {"actions/cache"} and not local
     else:
         assert used == set(ACTIONS) - java - {"actions/cache"}
@@ -1270,7 +1274,9 @@ FORBIDDEN = (
 
 def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    lowered = workflow.lower()
+    fetch = MAC_FETCH.read_text(encoding="utf-8")
+    assert "contents: read" in fetch and "persist-credentials: false" in fetch
+    lowered = (workflow + fetch).lower()
     for forbidden in FORBIDDEN:
         assert forbidden not in lowered
     assert workflow.count("persist-credentials: false") == len(EXPECTED_JOBS)
