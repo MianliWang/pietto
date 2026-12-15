@@ -166,10 +166,10 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "d4eee773b6f1f37a371b41be6de57a688414da6f85443d56aa4fdd0b4bd961a4"
         }
         "C26/right-join-nul-forward" => {
-            "a837f66f4ce69b827369fc8f23ad9e97a23fb3e7cb2c5386bb1036c3cdef63f0"
+            "fdc221bac15435600ea6c7d12a485eb2638a2f61e710a63fdb79532804b4ad45"
         }
         "C26/right-join-parameter-forward" => {
-            "310c74858367abe174a62de21c39be71ea368cac97943a895ebad837944376c0"
+            "f6776785d315a1537eca53327e172cf3892aab020ae0aa78b0d292b02b78409a"
         }
         _ => return,
     };
@@ -196,17 +196,15 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             )
         } else if cell.starts_with("C26/") {
             text.replace(
-                "Decimal join keys,",
-                "Decimal join keys of different precision or scale,",
-            )
-            .replace("windows, qualify, distinct,", "windows, qualify,")
-            .replace(
                 "by inner or left joins on",
                 "by cross joins or by inner, left, right or full joins on",
             )
             .replace(
-                "right, full and cross joins, other on conditions,",
-                "asof joins take a backward time test and optional equality keys. Other on conditions,",
+                "right, full and cross joins, other on conditions, Decimal join keys, windows, \
+                 qualify, distinct, set operations, relation lets and derived sources are not available on DuckDB",
+                "asof joins take a backward time test and optional equality keys. Use matching Decimal \
+                 precision and scale for join keys. Try simple projections in each block of a window, \
+                 set operation or derived relation",
             )
         } else {
             text.replace(

@@ -33,6 +33,8 @@ pub enum DuckDBLiteralOrDuckDBParameter {
 
 #[derive(Debug, Clone)]
 pub enum DuckDBReadOrDuckDBLiteralOrDuckDBParameter {
+    StatementTime,
+    StatementDate,
     DuckDBRead(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBRead>),
     DuckDBLiteral(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBLiteral>),
     DuckDBParameter(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBParameter>),

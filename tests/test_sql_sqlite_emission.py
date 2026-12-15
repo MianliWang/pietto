@@ -219,14 +219,12 @@ def test_filter_does_not_coerce_wide_integer_options_to_float(
 @pytest.mark.parametrize(
     "expression",
     [
-        "lower(name)",
-        "upper(name)",
         "len(name)",
         "substr(name, 2, 1)",
         'replace(name, name, "a")',
     ],
 )
-def test_text_calls_require_their_unicode_and_nul_guarantees(
+def test_text_calls_require_their_nul_guarantees(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], expression: str
 ) -> None:
     path = tmp_path / "text.pietto"

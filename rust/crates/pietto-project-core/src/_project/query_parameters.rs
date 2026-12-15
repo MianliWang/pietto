@@ -416,7 +416,7 @@ pub fn query_parameter_unbound_naming_diagnostics(
 
 /// py: `_project/query_parameters.py:306`: the (precision, scale) of a
 /// `Decimal(p, s)` parameter type: two positional integer literals,
-/// `1 <= p <= 65` and `0 <= s <= min(p, 30)`.
+/// `1 <= p <= 65` and `0 <= s <= p`.
 pub fn declared_decimal(ast: &Ast, declared: Id<TypeExpr>) -> Option<(i64, i64)> {
     let declared = ast.get(declared);
     if declared.name != "Decimal" || declared.arguments.len() != 2 {
@@ -444,7 +444,7 @@ pub fn declared_decimal(ast: &Ast, declared: Id<TypeExpr>) -> Option<(i64, i64)>
     let [Some(precision), Some(scale)] = values[..] else {
         return None;
     };
-    if !((1..=65).contains(&precision) && 0 <= scale && scale <= precision.min(30)) {
+    if !((1..=65).contains(&precision) && 0 <= scale && scale <= precision) {
         return None;
     }
     Some((precision, scale))
@@ -478,7 +478,7 @@ pub fn _declaration_diagnostics(ast: &Ast, definition: &HeaderBody) -> Vec<Arc<D
             found.push(_diagnostic(
                 DECLARATION_CODE,
                 "A Decimal query parameter is declared Decimal(p, s) with \
-                 integer literals 1 <= p <= 65 and 0 <= s <= min(p, 30).",
+                 integer literals 1 <= p <= 65 and 0 <= s <= p.",
                 &parameter.span,
             ));
         }

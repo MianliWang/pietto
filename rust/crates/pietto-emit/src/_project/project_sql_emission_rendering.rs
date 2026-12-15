@@ -2143,11 +2143,55 @@ fn column_label(column: &RowColumn) -> &str {
     }
 }
 
+/// Compute each SUM and its frame once. Repeating a ROWS window in the
+/// overflow guard could pick a different ordering among tied rows.
+fn window_guard_projection(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<()> {
+    let block = Subject::from(&body.block.r#ref());
+    w.syntax("SELECT ", "checked_select", &block)?;
+    for (index, column) in body.columns.iter().enumerate() {
+        let export = export_subject(column);
+        if index != 0 {
+            w.syntax(", ", "separator", &export)?;
+        }
+        let label = column_label(column);
+        let read = |w: &mut _Writer<'_>| {
+            w.identifier(alias, "checked_scope", &export)?;
+            w.syntax(".", "checked_qualifier", &export)?;
+            w.identifier(label, "checked_column", &export)
+        };
+        if let RowColumn::Window(c) = column
+            && c.function == "sum"
+        {
+            let subject = Subject::from(&c.window.r#ref());
+            w.syntax("CASE WHEN ", "frame_guard_open", &subject)?;
+            read(w)?;
+            w.syntax(" > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN ", "frame_guard_high", &subject)?;
+            read(w)?;
+            w.syntax(" < -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(", "frame_guard_low", &subject)?;
+            read(w)?;
+            w.syntax(" AS SIGNED) END", "frame_guard_close", &subject)?;
+        } else {
+            read(w)?;
+        }
+        w.syntax(" AS ", "alias", &export)?;
+        w.identifier(label, "label", &export)?;
+    }
+    w.syntax(" FROM (", "checked_from", &block)
+}
+
 /// py: `_project/project_sql_emission_rendering.py:1537`: one stage body: its columns, its
 /// scan, its grouping and its filter.
 pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
     let scan = &body.scan;
     let alias = scan.symbol().name.as_str();
+    let guarded = w.family() == "mysql"
+        && body
+            .columns
+            .iter()
+            .any(|column| matches!(column, RowColumn::Window(c) if c.function == "sum"));
+    if guarded {
+        window_guard_projection(w, body, alias)?;
+    }
     let stage = body.aggregation.as_deref();
     let ranked = grouping::ranked_body(w.family(), stage);
     let ranks: Vec<(Arc<AggregateValueColumn>, String)> = match stage {
@@ -2232,7 +2276,13 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
     for lateral in &body.laterals {
         _collect_lateral(w, lateral)?;
     }
-    _grouping_tail(w, body, alias)
+    _grouping_tail(w, body, alias)?;
+    if guarded {
+        let block = Subject::from(&body.block.r#ref());
+        w.syntax(") AS ", "checked_alias", &block)?;
+        w.identifier(alias, "checked_input", &block)?;
+    }
+    Ok(())
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1598`: FROM one body's own scan, AS its
@@ -3060,6 +3110,26 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
 /// py: `_project/project_sql_emission_rendering.py:2151`: one JOIN occurrence's own SELECT:
 /// explicit ordered published ports; a withheld nested port has no SELECT item.
 pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    if w.family() != "mysql" || unit.kind() != AuthoredJoinKind::Full {
+        return join_arm(w, unit, unit.kind());
+    }
+    // Both arms refer to the same named inputs. No source query or
+    // parameter is copied. UNION ALL preserves duplicate pairs and orphans.
+    let reference = Subject::from(&unit.join.r#ref());
+    let key = unit
+        .mysql_full_left_key()
+        .ok_or_else(|| unrenderable("MySQL FULL key"))?;
+    join_arm(w, unit, AuthoredJoinKind::Left)?;
+    w.syntax(" UNION ALL ", "full_union", &reference)?;
+    join_arm(w, unit, AuthoredJoinKind::Right)?;
+    w.syntax(" WHERE ", "full_orphan", &reference)?;
+    w.identifier(&unit.inputs.0.symbol.name, "full_key_scope", &reference)?;
+    w.syntax(".", "full_key_qualifier", &reference)?;
+    w.identifier(&key.name, "full_key_column", &Subject::from(&key.terminal))?;
+    w.syntax(" IS NULL", "full_key_null", &reference)
+}
+
+fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Raises<()> {
     let reference = Subject::from(&unit.join.r#ref());
     let (left, right) = &unit.inputs;
     w.syntax("SELECT ", "select", &reference)?;
@@ -3106,8 +3176,8 @@ pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
     w.syntax(" FROM ", "from", &reference)?;
     _join_relation(w, left)?;
     let Some(membership) = unit.membership else {
-        let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(unit.kind())
-            .unwrap_or_else(|| panic!("KeyError: {:?}", unit.kind()));
+        let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
+            .unwrap_or_else(|| panic!("KeyError: {kind:?}"));
         w.syntax(&format!(" {kind} "), "join_kind", &reference)?;
         _join_relation(w, right)?;
         if unit.kind() != AuthoredJoinKind::Cross {

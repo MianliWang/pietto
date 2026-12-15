@@ -935,6 +935,13 @@ Qualification requires the formal Gate 2 run on the candidate wheel and
 its accepted receipt. The focused Arrow tests cover the additional forms
 outside this matrix.
 
+Preregistration v15 retains all 633 cases and v14's matcher. Only the two
+C26 refusals for a RIGHT JOIN with a parameter or NUL in its condition
+change their suggestion about supported relations. Derive both new document
+digests from the prior bytes by changing that sentence alone. Check the
+additional windows, set operations, relations and aggregates separately on
+the installed wheel.
+
 On every runner, `tests/test_harness_execution_api.py` regenerates the
 oracle in a fresh interpreter with no DuckDB and requires the checker to
 accept each unit's honest report and refuse every fabricated shape. The

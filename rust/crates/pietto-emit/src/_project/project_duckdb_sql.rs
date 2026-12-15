@@ -167,11 +167,42 @@ pub fn null(term: &Term) -> bool {
     matches!(term, Term::DuckDBLiteral(l) if matches!(l.value, PyValue::None))
 }
 
+// The Arrow route runs one statement in its own auto-commit transaction.
+// Converting through epoch microseconds avoids the host's local time zone.
+const UTC_NOW: &str = "make_timestamp(epoch_us(now()))";
+
 impl DuckDBComputed {
-    fn has_read(&self) -> bool {
-        self.operands
-            .iter()
-            .any(|o| matches!(o, Term::DuckDBRead(_)))
+    pub(super) fn has_input(&self) -> bool {
+        self.operator == "now"
+            || self
+                .operands
+                .iter()
+                .any(|o| matches!(o, Term::DuckDBRead(_) | Term::StatementTime))
+    }
+
+    pub(super) fn rounded_decimal(&self) -> Option<(i64, i64)> {
+        let [(p, s)] = self.decimal_inputs.as_slice() else {
+            return None;
+        };
+        if self.operator != "round"
+            || self.tag != "Decimal"
+            || !(1..=MAX_PRECISION).contains(p)
+            || !(0..=*p).contains(s)
+        {
+            return None;
+        }
+        let digits = match self.operands.as_slice() {
+            [Term::DuckDBRead(_)] => 0,
+            [Term::DuckDBRead(_), Term::DuckDBLiteral(literal)] => {
+                let PyValue::Int(n) = &literal.value else {
+                    return None;
+                };
+                n.decimal_unlimited().parse::<i64>().ok()?
+            }
+            _ => return None,
+        };
+        // DuckDB keeps p. Rounding to tens can carry past a full-width integer.
+        ((-30..=30).contains(&digits) && (*s > 0 || digits >= 0)).then(|| (*p, digits.clamp(0, *s)))
     }
 
     /// The result fits a Decimal128 even at the extremes of both input domains.
@@ -210,11 +241,23 @@ impl DuckDBComputed {
     /// SQL punctuation belongs to the renderer. A plan name never becomes SQL.
     pub fn scalar_form(&self) -> Option<(&'static str, &'static str, &'static str)> {
         let result = self.tag.as_str();
+        if self.rounded_decimal().is_some() {
+            return Some(if self.operands.len() == 1 {
+                ("round(", "", ")")
+            } else {
+                ("round(", ", CAST(", " AS INTEGER))")
+            });
+        }
         if !self.decimal_inputs.is_empty() || lookup(CASTS, result).is_none() {
             return None;
         }
         Some(
             match (self.operator.as_str(), self.operands.len(), result) {
+                ("now", 0, "Timestamp") => (UTC_NOW, "", ""),
+                ("add_months", 2, "Date") => {
+                    ("CAST((", " + to_months(CAST(", " AS INTEGER))) AS DATE)")
+                }
+                ("round", 1, "Float") => ("round(", "", ")"),
                 ("year", 1, "Int") => ("year(", "", ")"),
                 ("month", 1, "Int") => ("month(", "", ")"),
                 ("day", 1, "Int") => ("day(", "", ")"),
@@ -235,6 +278,8 @@ impl DuckDBComputed {
                 ("concat", 2.., "Text") => ("(", " || ", ")"),
                 ("contains", 2, "Bool") => ("contains(", ", ", ")"),
                 ("matches", 2, "Bool") => ("regexp_matches(", ", ", ")"),
+                ("like", 2, "Bool") => ("(", " LIKE ", " ESCAPE '!')"),
+                ("not like", 2, "Bool") => ("(", " NOT LIKE ", " ESCAPE '!')"),
                 ("starts_with", 2, "Bool") => ("starts_with(", ", ", ")"),
                 ("ends_with", 2, "Bool") => ("ends_with(", ", ", ")"),
                 ("==", 2, "Bool") => ("(", " = ", ")"),
@@ -348,6 +393,7 @@ impl DuckDBJoin {
 /// py: `_project/project_duckdb_sql.py:174`
 #[derive(Debug, Clone)]
 pub struct DuckDBSelect {
+    pub stages: Option<Arc<super::project_duckdb_emission::DuckDBStages>>,
     pub distinct: bool,
     pub relation: String,
     pub columns: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBColumn>>,
@@ -364,6 +410,9 @@ pub struct DuckDBSelect {
 impl DuckDBSelect {
     /// py: line 185
     pub fn nodes(&self) -> i64 {
+        if let Some(stages) = &self.stages {
+            return stages.nodes();
+        }
         let arguments = self
             .columns
             .iter()
@@ -413,7 +462,11 @@ pub fn _size(node: &crate::_project::project_duckdb_sql::Predicate) -> i64 {
         Predicate::DuckDBLogic(logic) => 1 + logic.operands.iter().map(_size).sum::<i64>(),
         Predicate::Scalar(node) => 1 + node.operands.len() as i64,
         Predicate::DuckDBNullTest(_) => 2,
-        Predicate::DuckDBComparison(_) => 3,
+        Predicate::DuckDBComparison(comparison) => {
+            // A single UTC date token represents both date_of and now.
+            3 + i64::from(matches!(comparison.left, Term::StatementDate))
+                + i64::from(matches!(comparison.right, Term::StatementDate))
+        }
         Predicate::FieldTest { test, options, .. } => {
             if *test == Test::Boolean {
                 1
@@ -638,6 +691,13 @@ impl Renderer<'_> {
 
     fn term(&mut self, node: &Term, qualified: bool, subject: &[SubjectPart]) {
         match node {
+            Term::StatementTime => self.emit(UTC_NOW, "syntax", "scalar_open", subject),
+            Term::StatementDate => self.emit(
+                &format!("CAST({UTC_NOW} AS DATE)"),
+                "syntax",
+                "scalar_open",
+                subject,
+            ),
             Term::DuckDBRead(read) => self.value(
                 read.field,
                 read.function.as_deref(),
@@ -749,7 +809,9 @@ impl Renderer<'_> {
                     self.term(term, false, &key);
                 }
             }
-            self.emit(close, "syntax", "scalar_close", subject);
+            if !close.is_empty() {
+                self.emit(close, "syntax", "scalar_close", subject);
+            }
             return;
         }
         if node.tag != "Float" || node.operands.len() == 1 {
@@ -873,7 +935,7 @@ impl Renderer<'_> {
 
 /// py: `_project/project_duckdb_sql.py:251`
 pub fn render(
-    ast: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBSelect>,
+    ast: &DuckDBSelect,
 ) -> (
     Vec<u8>,
     Vec<std::sync::Arc<crate::_project::project_duckdb_sql::Token>>,
@@ -883,6 +945,12 @@ pub fn render(
         chunks: Vec::new(),
         tokens: Vec::new(),
     };
+    if let Some(stages) = &ast.stages {
+        for (i, (text, kind, role)) in stages.tokens().enumerate() {
+            r.emit(text, kind, role, &[N("stage"), I(i as i64)]);
+        }
+        return (r.chunks, r.tokens);
+    }
     r.emit("SELECT ", "syntax", "select", &[N("statement")]);
     if ast.distinct {
         r.emit("DISTINCT ", "syntax", "distinct", &[N("distinct")]);
@@ -1263,16 +1331,15 @@ pub fn _joins_hold(joins: &[Arc<DuckDBJoin>], fields: i64) -> bool {
 }
 
 /// py: `_project/project_duckdb_sql.py:561`
-pub fn ast_rules_hold(
-    ast: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBSelect>,
-    fields: i64,
-    labels: &[String],
-) -> bool {
+pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> bool {
     if ast.relation != RELATION || !_joins_hold(&ast.joins, fields) || ast.columns.is_empty() {
         return false;
     }
     if !ast.columns.iter().map(|c| &c.label).eq(labels.iter()) {
         return false;
+    }
+    if let Some(stages) = &ast.stages {
+        return stages.holds(ast, fields);
     }
     if !ast.float_aggregates.is_empty() {
         let selected: std::collections::BTreeSet<_> = ast
@@ -1306,7 +1373,7 @@ pub fn ast_rules_hold(
     }
     if ast.columns.iter().any(|c| {
         c.value.as_ref().is_some_and(|v| {
-            !(arithmetic_holds(v) || (v.has_read() && v.scalar_form().is_some()))
+            !(arithmetic_holds(v) || (v.has_input() && v.scalar_form().is_some()))
                 || c.field.is_some()
                 || c.function.is_some()
         })
@@ -1351,6 +1418,8 @@ pub fn ast_rules_hold(
     for node in ast.columns.iter().filter_map(|c| c.value.as_ref()) {
         for operand in &node.operands {
             match operand {
+                Term::StatementTime if !node.is_arithmetic() => {}
+                Term::StatementDate | Term::StatementTime => return false,
                 Term::DuckDBRead(read) => {
                     if read.function.is_some() || !read.extra_fields.is_empty() {
                         return false;
@@ -1498,6 +1567,7 @@ impl Rules {
                 Some("constant")
             }
             Term::DuckDBLiteral(literal) => literal_holds(&literal.value).then_some("constant"),
+            Term::StatementTime | Term::StatementDate => (!having).then_some("constant"),
         }
     }
 
@@ -1513,7 +1583,7 @@ impl Rules {
                 !having
                     && c.tag == "Bool"
                     && c.scalar_form().is_some()
-                    && c.has_read()
+                    && c.has_input()
                     && c.operands
                         .iter()
                         .all(|term| null(term) || self.term(term, false).is_some())

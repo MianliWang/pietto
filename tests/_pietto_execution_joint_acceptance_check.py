@@ -298,11 +298,9 @@ ORACLES: dict[str, dict[str, Any]] = {
         "negatives": {},
         "vectors": {},
     },
-    # Rows keep their duplicates; MySQL compiles no statement without a
-    # physical relation.
+    # Typed VALUES need no physical relation. Their duplicates remain.
     "values_only": {
         "compile": (V1, [], [], 0, 0),
-        "blocked": {"mysql": ["zero_physical_source_not_admitted_on_target"]},
         "bundle": _cell(OK, VALUES),
         "routes": _plain_routes(VALUES, r2=VALUES_BASIS),
         "rows": [_times(2, 1, "a", 0.5, True) + [_row(2, None, None, None)]],

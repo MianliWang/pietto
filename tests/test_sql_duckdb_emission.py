@@ -1022,7 +1022,6 @@ _LEFT = "left join buyers on buyers.id == orders.id"
             (23, 11),
             23,
         ),
-        ((f"where {_ANY}",), (21, 11), 21),
         (
             ("right join buyers on buyers.id == orders.id", f"where {_ANY}"),
             (22, 11),
@@ -1038,8 +1037,8 @@ def test_an_any_filter_is_rule_5_at_the_any(
     site: tuple[int, int],
     where: int | None,
 ) -> None:
-    """An `any(...)` filter before, between or after admitted JOINs, or with
-    none, is refused by rule 5 at the `any(...)`, never at an admitted JOIN
+    """An `any(...)` filter before, between or after admitted JOINs
+    is refused by rule 5 at the `any(...)`, never at an admitted JOIN
     or at the statement, whatever source it reads; rule 8 also refuses it in
     the `where` after the JOINs."""
     body = (
@@ -1344,10 +1343,8 @@ B2_SUGGESTIONS = {
         " customers on orders.customer_id == customers.id, then where, group"
         " by, having, select, order by and limit;"
         " asof joins take a backward time test and optional equality keys."
-        " Other on conditions, Decimal join keys of different precision or scale,"
-        " windows, qualify,"
-        " set operations, relation lets and derived sources are not available"
-        " on DuckDB"
+        " Use matching Decimal precision and scale for join keys."
+        " Try simple projections in each block of a window, set operation or derived relation"
     ),
     "duckdb_source_count_not_admitted": (
         "read one or more duckdb.arrow sources; the DuckDB route runs one query"
@@ -1373,8 +1370,9 @@ B2_SUGGESTIONS = {
     "duckdb_aggregate_not_admitted": (
         "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int,"
         " Float, Decimal, Date or Timestamp field. With one source read and no"
-        " joins, sum also accepts a Decimal field. Other aggregates and computed"
-        " arguments are not available on DuckDB"
+        " joins, sum also accepts a Decimal field."
+        " For conditional totals use sum(o.amount for o in group if o.paid)."
+        " For ordered values use first, last or string_agg with order by"
     ),
     "duckdb_grouping_not_admitted": (
         "group by source fields, such as group by customer; computed keys are"
@@ -1746,6 +1744,40 @@ def test_typed_parameters_are_cast_to_their_types(tmp_path: Path) -> None:
     ]
 
 
+def test_duckdb_decimal_parameter_precision_after_source_check(tmp_path: Path) -> None:
+    header = """shape Line:
+    cost: Decimal(38, 38) | None
+source orders: Line = duckdb.arrow("orders")
+"""
+    document = contract(source_entry(fields=(("cost", "Decimal(38, 38)", True),)))
+
+    def compare(kind: str, used: bool = True) -> dict[str, Any]:
+        body = f"query result(k: {kind}):\n    from orders\n"
+        if used:
+            body += "    where cost == k\n"
+        body += "    select cost\n"
+        path = tmp_path / f"{kind.replace('|', 'optional')}-{used}"
+        root = write(path, body, document, header)
+        return emit(root, body)[1]
+
+    accepted = compare("Decimal(38, 38)")
+    assert accepted["status"] == "VERIFIED", accepted
+    assert accepted["sql"].endswith(' WHERE "c0" = CAST($1 AS DECIMAL(38,38))')
+    (use,) = accepted["parameter_uses"]
+    assert (use["physical_type"], use["server_index"]) == ("duckdb_decimal", 1)
+    parameter = ("PIE-B1003", "duckdb_parameter_not_admitted")
+    assert blockers(compare("Decimal(38, 38) | None")) == [parameter]
+    for kind in ("Decimal(39, 30)", "Decimal(39, 38)", "Decimal(65, 65)"):
+        for used in (True, False):
+            result = compare(kind, used)
+            assert (result["status"], result["diagnostics"]) == ("BLOCKED", [])
+            assert blockers(result) == (FILTER if used else []) + [parameter]
+    for kind in ("Decimal(66, 65)", "Decimal(38, 39)"):
+        result = compare(kind)
+        assert result["status"] == "BLOCKED" and blockers(result) == []
+        assert [d["code"] for d in result["diagnostics"]] == ["PIE-S2353"]
+
+
 def test_decimal_sums_restate_the_native_aggregate_and_keep_each_scale(
     tmp_path: Path,
 ) -> None:
@@ -1806,6 +1838,42 @@ def test_a_join_with_a_proven_key_still_refuses_a_decimal_sum(tmp_path: Path) ->
     )
 
 
+@pytest.mark.parametrize(
+    "query",
+    (
+        """table result:
+    from orders
+    let b = orders
+    left join b on orders.id == b.id
+    select:
+        id = orders.id
+        total = sum(b.cost) window(order by orders.id)
+""",
+        """table joined:
+    from orders
+    let b = orders
+    left join b on orders.id == b.id
+    select:
+        id = orders.id
+        cost = b.cost
+table result:
+    from joined
+    select total = sum(cost)
+""",
+    ),
+)
+def test_a_window_or_derived_table_cannot_hide_a_join_from_decimal_sum(
+    tmp_path: Path, query: str
+) -> None:
+    root = write(
+        tmp_path / "p", query, contract(source_entry(fields=TYPED_FIELDS)), TYPED_HEADER
+    )
+    status, document = emit(root, query)
+    assert not document["diagnostics"]
+    assert status == "BLOCKED"
+    assert {code for code, _ in blockers(document)} == {"PIE-B1003"}
+
+
 @pytest.mark.parametrize("kind", ("Decimal", "Decimal(39, 2)"))
 def test_a_contract_cannot_supply_missing_or_unsupported_decimal_evidence(
     tmp_path: Path, kind: str
@@ -1864,7 +1932,7 @@ TYPED_REFUSALS = {
     ),
     "decimal_with_a_float_parameter": ("where cost > ratio", "ratio: Float", FILTER),
     "decimal_with_an_int_parameter": ("where cost > n", "n: Int", FILTER),
-    # DuckDB admits no window, so a Decimal avg in one meets that first.
+    # DuckDB has no exact Decimal average for this window.
     "window_avg_of_a_decimal": (
         "select:\n        id\n        m = avg(cost) window(order by id)",
         "",
@@ -2145,3 +2213,107 @@ def test_regex_is_an_explicit_duckdb_call_with_real_bound_parameters(
     assert status == "VERIFIED", emitted
     assert emitted["sql"].count('regexp_matches("c2", CAST($1 AS VARCHAR))') == 2
     assert [p["server_index"] for p in emitted["parameter_uses"]] == [1, 1]
+
+
+def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
+    body = """table result:
+    from orders
+    where ok
+    select:
+        id
+        rn = row_number() window(order by amount + 1)
+    qualify:
+        rn <= 2
+    order by id
+"""
+    status, emitted = emit(write(tmp_path / "safe", body, narrowed(contract())), body)
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"].count(" WHERE ") == 2
+    assert " + CAST(1 AS BIGINT)" in emitted["sql"]
+    nodes = len(emitted["ranges"])
+    for key, value, expected in (
+        ("nodes", nodes, "VERIFIED"),
+        ("nodes", nodes - 1, "BLOCKED"),
+        ("columns", 5, "BLOCKED"),
+    ):
+        document = narrowed(contract())
+        document["environment"].append(statement("resource_limits", {key: value}))
+        root = write(tmp_path / f"{key}-{value}", body, document)
+        status, emitted = emit(root, body)
+        assert status == expected
+        if expected == "BLOCKED":
+            assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
+    status, emitted = emit(write(tmp_path / "unsafe", body, contract()), body)
+    assert status == "BLOCKED" and SHAPE_REFUSED in blockers(emitted)
+    missing = narrowed(contract())
+    missing["environment"] = [
+        item for item in missing["environment"] if item["key"] != "operator_environment"
+    ]
+    status, emitted = emit(write(tmp_path / "missing", body, missing), body)
+    assert blockers(emitted) == [
+        ("PIE-B1004", "operator_environment_declaration_missing")
+    ]
+
+
+def test_any_without_a_join_reads_the_bound_inner_and_outer_columns(
+    tmp_path: Path,
+) -> None:
+    body = f"table result:\n    from orders\n    where {_ANY}\n    select id\n"
+    status, emitted = _joined(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert 'EXISTS (SELECT 1 FROM temp.main."pietto_arrow_1"' in emitted["sql"]
+    assert '"u0"."c5" = "r"."c1"' in emitted["sql"]
+
+
+def test_staged_origins_are_independent_of_the_result_domain(tmp_path: Path) -> None:
+    body = """table projected:
+    from orders
+    select amount, id
+table result:
+    from projected
+    where any(other.id == projected.id for other in orders)
+    select:
+        total = sum(amount)
+        n = count(id)
+        mean = avg(amount)
+        low = min(amount)
+        rows_seen = count()
+"""
+    status, doc = emit(write(tmp_path / "p", body, narrowed(contract())), body)
+    assert status == "VERIFIED", doc
+    sql = doc["sql"]
+    assert [
+        r["subject"]
+        for r in doc["ranges"]
+        if "pietto_arrow" in sql[r["start"] : r["end"]]
+    ] == [{"kind": "definition", "position": 0}] * 2
+    total, n, mean, low, rows_seen = doc["columns"]
+    for column, ordinal in ((total, 1), (n, 0), (mean, 1), (low, 1)):
+        origin = column["correspondence"]
+        assert origin["source"]["name"] == "orders"
+        assert origin["field"] == ordinal
+        assert origin["source_port"] == {"kind": "source_port", "position": ordinal}
+    assert rows_seen["correspondence"]["source_port"] is None
+    assert total["representation"]["domain"]["max"] == str(2**63 - 1)
+    assert n["representation"]["domain"]["min"] == "0"
+    assert mean["representation"]["storage"]["kind"] == "arrow_float64"
+    assert low["representation"]["domain"]["max"] == "1000"
+
+    window = """table result:
+    from orders
+    select:
+        previous = lag(amount, 1, 5000) window(order by id)
+        lowest = min(amount) window(order by id)
+        avg_amount = avg(amount) window(order by id)
+        position = row_number() window(order by id)
+"""
+    status, doc = emit(write(tmp_path / "w", window, narrowed(contract())), window)
+    assert status == "VERIFIED", doc
+    previous, lowest, average, position = doc["columns"]
+    amount_port = total["correspondence"]["source_port"]
+    for column in (previous, lowest, average):
+        assert column["correspondence"]["source_port"] == amount_port
+    assert position["correspondence"]["source_port"] is None
+    assert int(previous["representation"]["domain"]["max"]) >= 5000
+    assert lowest["representation"]["domain"] == low["representation"]["domain"]
+    assert average["representation"]["storage"]["kind"] == "arrow_float64"

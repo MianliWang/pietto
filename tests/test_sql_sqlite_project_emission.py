@@ -321,6 +321,47 @@ def test_conditional_numbering_follows_case_and_nested_text_collation(
     ] == [(2, 1), (0, 2), (1, 3), (0, 2), (1, 3)]
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    ["suffix", '"\ufffd"', '"\ufffe"', '"\uffff"', '"' + "中" * 16667 + '"'],
+    ids=["parameter", "replacement", "fffe", "ffff", "too-many-bytes"],
+)
+def test_like_needs_a_lossless_literal_glob(tmp_path: Path, pattern: str) -> None:
+    body = f"query result(suffix: Text):\n    from orders\n    where note like {pattern}\n    select id\n"
+    status, document = emit(tmp_path, body)
+    assert status == "BLOCKED"
+    assert details(document) == [("PIE-B1003", "sqlite_expression_not_admitted")]
+
+
+def test_suffix_and_like_read_the_subject_once_per_call(tmp_path: Path) -> None:
+    body = """query result(word: Text):
+    from orders
+    select a = ends_with(word, note), b = word like "a!%*?[]!!'"
+"""
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED", document
+    assert [
+        (use["owner"]["parameter"], use["server_index"])
+        for use in document["parameter_uses"]
+    ] == [(0, 1), (0, 1)]
+    assert "GLOB 'a%[*][?][[]]!'''" in document["sql"]
+
+
+def test_string_agg_keeps_both_directions_without_an_extra_tie_breaker(
+    tmp_path: Path,
+) -> None:
+    body = """query result:
+    from orders
+    select words = string_agg(note, "|", order by note, note desc)
+"""
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED", document
+    assert document["sql"] == (
+        "SELECT STRING_AGG(`s0`.`note`, '|' ORDER BY `s0`.`note` COLLATE BINARY ASC NULLS LAST,"
+        " `s0`.`note` COLLATE BINARY DESC NULLS FIRST) AS `words` FROM `main`.`orders` AS `s0`"
+    )
+
+
 def test_the_document_numbers_and_describes_each_value(tmp_path: Path) -> None:
     status, document = emit(tmp_path, FILTERED)
     assert status == "VERIFIED"
@@ -954,6 +995,65 @@ def test_an_aggregate_argument_is_proved_row_by_row_and_a_sum_one_sided(
     assert (status, found) == ("BLOCKED" if expected else "VERIFIED", expected)
 
 
+@pytest.mark.parametrize("window", ["", " window(order by id)"])
+def test_sum_uses_non_null_unique_key_domains_for_all_partial_sums(
+    tmp_path: Path, window: str
+) -> None:
+    body = f"query result:\n    from orders\n    select s = sum(amount){window}\n"
+    keyed = sqlite.HEADER.replace(
+        "    price: Float", "    price: Float\n    k = unique(id)"
+    )
+    for name, header, high, ok in (
+        ("boundary", keyed, INT_MAX // 2, True),
+        ("too-wide", keyed, INT_MAX // 2 + 1, False),
+        ("unkeyed", sqlite.HEADER, INT_MAX // 2, False),
+        ("nullable", keyed.replace("id: Int", "id: Int | None"), INT_MAX // 2, False),
+    ):
+        document = _ranges(id=(6, 7), amount=(INT_MIN // 2, high))
+        if name == "nullable":
+            document["sources"][0]["fields"][0]["representation"]["nullable"] = True
+        status, result = emit(tmp_path / name, body, document, header)
+        assert status == ("VERIFIED" if ok else "BLOCKED"), result
+        if not ok:
+            assert details(result) == [
+                ("PIE-B1004", "sum_int_aggregate_range_proof_missing")
+            ]
+
+
+@pytest.mark.parametrize(
+    ("predicate", "allowed"),
+    [
+        ("amount >= 0 and ok", True),
+        ("0 > amount", True),
+        ("id >= 0", False),
+        ("amount >= 0 or ok", False),
+        ("amount != 0", False),
+    ],
+)
+def test_sum_sign_proof_uses_the_same_field_and_only_required_filters(
+    tmp_path: Path, predicate: str, allowed: bool
+) -> None:
+    body = f"query result:\n    from orders\n    where {predicate}\n    select s = sum(amount)\n"
+    status, document = emit(tmp_path, body)
+    assert status == ("VERIFIED" if allowed else "BLOCKED"), document
+    if not allowed:
+        assert details(document) == [
+            ("PIE-B1004", "sum_int_aggregate_range_proof_missing")
+        ]
+
+
+def test_a_self_join_keeps_the_two_field_ranges_independent(tmp_path: Path) -> None:
+    body = """query result:
+    from orders
+    let other = orders
+    inner join other on orders.id == other.id
+    select delta = orders.amount - other.amount
+"""
+    status, result = emit(tmp_path, body)
+    assert status == "BLOCKED"
+    assert details(result) == [("PIE-B1004", "int_arithmetic_range_proof_missing")]
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -1435,6 +1535,8 @@ def _join(on: str, kind: str = "inner", extra: str = "") -> str:
         ("full join c on orders.id == c.id", (True, True)),
         ("inner join c on orders.price == c.rate", (False, False)),
         ("cross join c", (False, False)),
+        ("inner join c on orders.id > c.id", (False, False)),
+        ("inner join c on orders.id == c.id or orders.note == c.name", (False, False)),
         ("left join c on same_value(orders.note, c.name)", (False, True)),
     ],
 )
@@ -1485,8 +1587,6 @@ def test_nullable_unique_key_cannot_prove_one_null_safe_match(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        (_join("orders.id > c.id"), [(5.1, 27)]),
-        (_join("orders.id == c.id or orders.note == c.name"), [(5.1, 27)]),
         (_join("orders.id == c.id and orders.amount == orders.id"), [(5.1, 27)]),
         (_join("orders.id == c.id and c.id == 1"), [(5.1, 27)]),
         (

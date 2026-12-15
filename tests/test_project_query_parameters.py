@@ -28,7 +28,7 @@ KIND_MESSAGE = (
 )
 DECIMAL_MESSAGE = (
     "A Decimal query parameter is declared Decimal(p, s) with integer literals "
-    "1 <= p <= 65 and 0 <= s <= min(p, 30)."
+    "1 <= p <= 65 and 0 <= s <= p."
 )
 INPUT = "PIE-S2356"
 INPUT_MESSAGE = "A query with parameters cannot be the input of another relation."
@@ -136,7 +136,7 @@ def test_a_let_reading_a_table_function_keeps_the_header_unadmitted(
         ("a: Decimal", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
         ("a: Decimal(3) | None", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
         ("a: Decimal(2, 3)", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
-        ("a: Decimal(40, 35)", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
+        ("a: Decimal(40, 35), b: Decimal(65, 65) | None", []),
         ("a: Decimal(66, 0)", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
         ("a: Decimal(0, 0)", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
         ("a: Decimal(p=3, s=1)", [(DECLARATION, DECIMAL_MESSAGE, 1, 9)]),
@@ -163,9 +163,8 @@ def test_header_declarations_are_checked_before_semantics(
     tmp_path: Path, declaration: str, expected: list[tuple]
 ) -> None:
     """Bool, Int, Float, Text, Date, Timestamp and UUID are bare types and a
-    Decimal is Decimal(p, s) under the shared type-argument rule with the
-    producer scale bound s <= min(p, 30) (D70.01); every other
-    declaration is PIE-S2353 at its parameter."""
+    Decimal is Decimal(p, s) under the shared type-argument rule with 0 <= s <= p.
+    Each target checks its physical limits at emission. A malformed declaration is PIE-S2353 at its parameter."""
     body = f"query q({declaration}):\n    from rows\n    select:\n        id\n"
     assert _check(_project(tmp_path, body), messages=True) == (
         int(bool(expected)),

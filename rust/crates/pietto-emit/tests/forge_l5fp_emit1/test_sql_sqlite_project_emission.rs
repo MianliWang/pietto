@@ -113,6 +113,8 @@ fn aggregate(
     SQLiteExpression::SQLiteAggregate(Arc::new(SQLiteAggregate {
         function: function.into(),
         argument,
+        second_argument: None,
+        order_by: vec![],
         collate,
         subject: 0,
     }))
@@ -518,8 +520,15 @@ fn test_the_verifier_refuses_a_changed_join() {
         operator: "<".into(),
         ..(**equality).clone()
     };
+    assert!(holds(&|j| j.on = Some(SQLiteExpression::SQLiteComparison(
+        Arc::new(less.clone())
+    ))));
+    let invalid = SQLiteComparison {
+        operator: "LIKE".into(),
+        ..less
+    };
     assert!(!holds(&|j| j.on = Some(
-        SQLiteExpression::SQLiteComparison(Arc::new(less.clone()))
+        SQLiteExpression::SQLiteComparison(Arc::new(invalid.clone()))
     )));
     let reflexive = SQLiteComparison {
         right: equality.left.clone(),

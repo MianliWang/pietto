@@ -20,7 +20,9 @@ use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_results::_project::project_result_output::source_read_columns;
 use pyvalue::json::Value as JsonValue;
 
-use crate::_project::project_execution::{ExecutionError, request_state, verify_deployment};
+use crate::_project::project_execution::{
+    ExecutionError, mysql_values_only, request_state, verify_deployment,
+};
 use crate::_project::project_execution_binding_verification::{State, atoms_eq};
 use crate::_project::project_execution_mysql::MySQLExecution;
 use crate::_project::project_execution_mysql_native::{
@@ -381,7 +383,10 @@ impl MySQLSourceQualification {
         };
         let captured: State = request_state(&owner.request);
         if !open
-            || self.objects.is_empty()
+            || (self.objects.is_empty()
+                && !(self.edges.is_empty()
+                    && self.security.is_empty()
+                    && mysql_values_only(&owner.request)))
             || self.owner != owner.id()
             || !(owner._qualification.as_ref()).is_some_and(|q| std::ptr::eq(&**q, self))
             || !Arc::ptr_eq(&self.request, &owner.request)
@@ -573,7 +578,13 @@ pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLErr
     }
     let limits = ViewLimits::default();
     let objects: Vec<Arc<SourceObject>> = acquisition.records.into_iter().flatten().collect();
-    let edges = verify_closure(&roots, &objects, &context, &limits)?;
+    // No physical graph exists for a closed VALUES query. Keep the
+    // ordinary closure verifier strict for every real or retained root.
+    let edges = if roots.is_empty() && objects.is_empty() && mysql_values_only(&request) {
+        Vec::new()
+    } else {
+        verify_closure(&roots, &objects, &context, &limits)?
+    };
     let a = owner.access().clone();
     let security = security_paths(&roots, &objects, &a.account, &a.roles, &limits)?;
     owner._refresh()?;

@@ -50,15 +50,77 @@ def _parameterized(project):
     )
 
 
-def test_mysql_compile_blocks_a_statement_without_a_physical_source(tmp_path):
-    """compile_query reports a MySQL statement whose only input is a VALUES
-    body as the command's BLOCKED document, before any execution exists."""
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+@pytest.mark.parametrize("variant", ["top", "empty", "nulls", "derived"])
+def test_mysql_closed_values_still_require_a_deployment_premise(
+    tmp_path, policy, variant
+):
+    """A live or reloaded VALUES query still checks deployment before I/O."""
+    import _pietto_sql_emission as probe
+
+    source, contract = probe.mysql_values_only(variant)
+    probe.write_case(tmp_path, source)
+    (tmp_path / "contract.json").write_bytes(probe.encoded(contract))
+    query = execution.compile_query(
+        tmp_path,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="mysql",
+        emission_contract="contract.json",
+        literal_policy=policy,
+    )
+    assert query.emission is not None
+    document = probe.decode_public(query.emission)
+    assert all(
+        item["kind"] != "source_realization" for item in document["requirements"]
+    )
+    assert (" WHERE FALSE" if variant == "empty" else "VALUES ROW(") in document["sql"]
+    assert document["sql"].count("?") == int(
+        variant == "derived" and policy == "bind-safe"
+    )
+    bundle = execution.export_bundle(query)
+    loaded = execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    assert execution.export_bundle(loaded).payload == bundle.payload
+    for prepared in (query, loaded):
+        with pytest.raises(execution.RequestRejected) as rejected:
+            execution.execute(
+                prepared,
+                route="mysql_rows",
+                access=ACCESS,
+                premise=execution.MySQLDeploymentPremise(("mysql",)),
+            )
+        assert (rejected.value.code, rejected.value.detail) == (
+            "PIE-R1002",
+            "MYSQL_DEPLOYMENT_PREMISE_SCOPE",
+        )
+        handle = execution.execute(
+            prepared, route="mysql_rows", access=ACCESS, premise=PREMISE
+        )
+        assert handle.outcome.end == "NOT_STARTED"
+        handle.close()
+
+
+def test_mysql_values_do_not_admit_a_table_function(tmp_path):
     import json
 
     project = api.write_join_witness(
         tmp_path / "mysql",
         "mysql",
-        "query result:\n    values(id: Int):\n        1\n",
+        """query result:
+    let seed:
+        values(id: Int):
+            1
+    from generate_series(1, 3, 1) as n
+    let r = seed
+    inner join r on n.n == r.id
+    select id = r.id, number = n.n
+""",
     )
     with pytest.raises(execution.CompileRejected) as refused:
         execution.compile_query(
@@ -71,8 +133,8 @@ def test_mysql_compile_blocks_a_statement_without_a_physical_source(tmp_path):
         )
     assert refused.value.status == "BLOCKED"
     document = json.loads(refused.value.emission)
-    assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
-        ("PIE-B1003", "zero_physical_source_not_admitted_on_target")
+    assert ("PIE-B1003", "table_function_not_admitted_on_target") in [
+        (b["code"], b["subject"]["detail"]) for b in document["blockers"]
     ]
 
 

@@ -332,6 +332,51 @@ def _joined_database(
 
 
 @NATIVE
+def test_sqlite_file_reads_text_predicates_and_filtered_aggregates(
+    tmp_path: Path,
+) -> None:
+    path = _database(tmp_path / "db")
+    words = _compiled(
+        tmp_path / "words",
+        """query q:
+    from orders
+    select a = note like "a%", z = ends_with(note, "b"), padded = lpad(note, 2, "中")
+    order by id
+""",
+    )
+    _judged(
+        _handle(words, path, parameters={}),
+        [(True, False, "中a"), (None, None, None), (False, True, "中b")],
+        (("a", "bool", True), ("z", "bool", True), ("padded", "string", True)),
+    )
+    total = _compiled(
+        tmp_path / "total",
+        """query q:
+    from orders
+    select:
+        n = sum(1 for o in group if o.ok)
+        s = sum(o.amount for o in group if o.ok and o.amount >= 0)
+        some = any(o.ok for o in group)
+        every = all(o.ok for o in group)
+        words = string_agg(note, ",", order by id desc)
+""",
+    )
+    columns = (
+        ("n", "int64", False),
+        ("s", "int64", False),
+        ("some", "bool", False),
+        ("every", "bool", False),
+        ("words", "string", True),
+    )
+    _judged(_handle(total, path, parameters={}), [(2, 14, True, False, "b,a")], columns)
+    _judged(
+        _handle(total, _database(tmp_path / "empty", ()), parameters={}),
+        [(0, 0, False, True, None)],
+        columns,
+    )
+
+
+@NATIVE
 def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(
     tmp_path: Path,
 ) -> None:
@@ -1012,17 +1057,19 @@ def test_nulls_and_text_calls_keep_their_storage_and_binary_collation(
         rewritten = replace(note, "a", "*")
         found = contains(note, word)
         prefix = starts_with(note, "a")
+        lo = lower(note)
+        hi = upper(note)
     order by id
 """,
     )
     _judged(
         _handle(query, path, parameters={"word": "a"}),
         [
-            ("?", "[a]", True, 1, "", "*", True, True),
-            (None, None, False, None, None, None, None, None),
-            ("b", "[b]", False, 1, "", "b", False, False),
-            ("A", "[A]", False, 1, "", "A", False, False),
-            (" é😀 ", "[é😀]", False, 5, "e", " é😀 ", False, False),
+            ("?", "[a]", True, 1, "", "*", True, True, "a", "A"),
+            (None, None, False, None, None, None, None, None, None, None),
+            ("b", "[b]", False, 1, "", "b", False, False, "b", "B"),
+            ("A", "[A]", False, 1, "", "A", False, False, "a", "A"),
+            (" é😀 ", "[é😀]", False, 5, "e", " é😀 ", False, False, " é😀 ", " É😀 "),
         ],
         (
             ("choice", "string", True),
@@ -1033,6 +1080,8 @@ def test_nulls_and_text_calls_keep_their_storage_and_binary_collation(
             ("rewritten", "string", True),
             ("found", "bool", True),
             ("prefix", "bool", True),
+            ("lo", "string", True),
+            ("hi", "string", True),
         ),
     )
 

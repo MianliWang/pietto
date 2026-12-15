@@ -908,7 +908,9 @@ pub fn result_realization(
             a.tag == "Int"
                 && tag == "Int"
                 && is_true
-                && (family == "postgres" || family == "mysql" && rows::mysql_s03_operand(a))
+                && (family == "postgres"
+                    || family == "mysql"
+                        && (rows::mysql_s03_operand(a) || window && mysql_window_int(a)))
         });
         if !admitted {
             return refuse(
@@ -1402,9 +1404,25 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
     None
 }
 
+/// Frame SUM and AVG read an established signed field. Even an unbounded
+/// frame has at most a 64-bit count of signed 64-bit terms; AVG's binary64
+/// accumulator therefore cannot overflow. SUM narrows only after a check.
+pub(super) fn mysql_window_int(value: &Realization) -> bool {
+    value.tag == "Int"
+        && !value.binding
+        && mysql_distinct_member(value)
+        && value
+            .domain
+            .get("kind")
+            .is_some_and(|k| rows::str_is(k, "int_range"))
+        && rows::signed_range(&value.storage)
+            .zip(rows::proven_int_bounds(value))
+            .is_some_and(|((min, max), (lo, hi))| min <= lo && hi <= max)
+}
+
 /// MySQL's multi-column DISTINCT skips a row with any NULL member. Text must
 /// compare by its bytes, including trailing spaces.
-fn mysql_distinct_member(value: &Realization) -> bool {
+pub(super) fn mysql_distinct_member(value: &Realization) -> bool {
     let storage = |kind| value.storage == rows::dict(&[("kind", kind)]);
     match value.tag.as_str() {
         "Int" => {
@@ -1515,10 +1533,10 @@ pub fn resolved_argument_problem(
                 return None;
             }
             if family == "mysql"
-                && cell
+                && rows::extended_expressions(family)
                 && direct_reference
                 && rows::float_carrier(realization, Some(family), false)
-                && realization.nullable_true()
+                && !realization.binding
             {
                 return None;
             }
@@ -4045,10 +4063,9 @@ pub fn mysql_global_cell(
     function: &str,
     argument: &rows::RowValue,
 ) -> bool {
-    (SPREAD_FUNCTIONS.contains(&function)
-        || function == "sum"
-            && node_realization(argument).is_some_and(|a| a.tag == "Decimal")
-            && mysql_decimal_sum_key(plan))
+    function == "sum"
+        && node_realization(argument).is_some_and(|a| a.tag == "Decimal")
+        && mysql_decimal_sum_key(plan)
         && mysql_spread_cell(ast, plan, aggregate, argument)
 }
 

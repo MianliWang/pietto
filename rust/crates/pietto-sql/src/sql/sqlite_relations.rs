@@ -7,6 +7,7 @@ use std::sync::Arc;
 use pietto_ir::ir::model::{
     AggregateCallIR, CallIR, ExpressionIR, FieldId, NullabilityIR, OrderDirectionIR, OrderItemIR,
     ProjectionIR, RelationIR, SourceIR, StaticValue, SymbolId, TypeKindIR, TypeRefIR,
+    aggregate_call_contract,
 };
 
 use crate::sql::relations::{Sources, select_keyword};
@@ -501,7 +502,8 @@ impl _Statement {
                 (name == "nullif" && args.iter().any(null_literal))
                     || lhs.value_type().canonical_name == rhs.value_type().canonical_name
             }
-            ("trim", [_]) | ("contains" | "starts_with", [_, _]) => true,
+            ("trim" | "lower" | "upper", [_]) | ("contains" | "starts_with", [_, _]) => true,
+            ("ends_with", [_, ExpressionIR::LiteralIR(_)]) => true,
             // Only literals exclude embedded NUL in single-file mode.
             ("len", [ExpressionIR::LiteralIR(_)])
             | ("substr", [ExpressionIR::LiteralIR(_), _, _])
@@ -524,11 +526,20 @@ impl _Statement {
             "same_value" => format!("{} IS NOT DISTINCT FROM {}", sql[0], sql[1]),
             "concat" => concat(&sql),
             "trim" => format!("TRIM({})", sql[0]),
+            "lower" => format!("LOWER({})", sql[0]),
+            "upper" => format!("UPPER({})", sql[0]),
             "len" => format!("LENGTH({})", sql[0]),
             "substr" => format!("SUBSTR({})", sql.join(", ")),
             "replace" => format!("REPLACE({})", sql.join(", ")),
             "contains" => format!("INSTR({}, {}) > 0", sql[0], sql[1]),
             "starts_with" => format!("INSTR({}, {}) = 1", sql[0], sql[1]),
+            // A source can contain NUL but a suffix literal cannot. Compare
+            // the last bytes, including after any embedded NUL. Prefix a NUL
+            // because SQLite returns NULL for substr of a zero-length blob.
+            "ends_with" => format!(
+                "SUBSTR(CAST(X'0000' || {0} AS BLOB), -LENGTH(CAST({1} AS BLOB)), LENGTH(CAST({1} AS BLOB))) = CAST({1} AS BLOB)",
+                sql[0], sql[1]
+            ),
             _ => return Err(refused()),
         })
     }
@@ -553,10 +564,49 @@ impl _Statement {
         Ok(sql)
     }
 
-    /// One `count`, `count_distinct`, `min`, `max` or `avg` over a field of the source.
+    /// A group test, count or numeric aggregate over a checked row expression.
     fn _aggregate(&self, expression: &AggregateCallIR) -> SqlResultOf<String> {
         let function = expression.function.as_str();
         let arguments = &expression.arguments;
+        if function == "string_agg" {
+            if !matches!(arguments.as_slice(),[ExpressionIR::FieldRefIR(_),ExpressionIR::LiteralIR(delimiter)] if matches!(delimiter.value,StaticValue::Str(_)))
+                || !aggregate_call_contract(
+                    function,
+                    arguments,
+                    &expression.value_type,
+                    &expression.order_by,
+                    false,
+                )
+            {
+                return Err(_unsupported("aggregate string_agg"));
+            }
+            let order = expression
+                .order_by
+                .iter()
+                .map(|item| self.order_item(item, None))
+                .collect::<SqlResultOf<Vec<_>>>()?
+                .join(", ");
+            return Ok(format!(
+                "STRING_AGG({}, {} ORDER BY {order})",
+                self.expression(&arguments[0], false, None)?,
+                self.expression(&arguments[1], false, None)?
+            ));
+        }
+        if expression.order_by.is_empty()
+            && matches!(function, "filtered_count" | "group_any" | "group_all")
+        {
+            if !aggregate_call_contract(function, arguments, &expression.value_type, &[], false) {
+                return Err(sqlite_error(format!(
+                    "SQLite aggregate {function} violates its IR contract"
+                )));
+            }
+            let test = self.expression(&arguments[0], false, None)?;
+            return Ok(if function == "filtered_count" {
+                format!("COUNT(CASE WHEN {test} THEN 1 END)")
+            } else {
+                crate::sql::expressions::render_group_test(function, &test)
+            });
+        }
         if !expression.order_by.is_empty()
             || !(matches!(function, "count" | "count_distinct" | "avg")
                 || lookup(_EXTREMA, function).is_some())
@@ -565,7 +615,8 @@ impl _Statement {
         }
         if arguments
             .iter()
-            .any(|argument| !matches!(argument, ExpressionIR::FieldRefIR(_)))
+            .any(|arg| !matches!(arg, ExpressionIR::FieldRefIR(_)))
+            && !aggregate_call_contract(function, arguments, &expression.value_type, &[], false)
         {
             return Err(sqlite_error(format!(
                 "SQLite aggregate {function} reads a field of the source directly"

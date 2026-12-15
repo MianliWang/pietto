@@ -202,6 +202,19 @@ fn planned(
     (ast.clone(), verified, contract)
 }
 
+// The historical oracle blocked this owner before preparing either arm.
+fn mysql_full_sql(sql: &str) {
+    assert!(!sql.contains(" FULL JOIN "), "{sql}");
+    assert!(
+        sql.contains(" LEFT JOIN ") && sql.contains(" UNION ALL SELECT "),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(" RIGHT JOIN ") && sql.contains(" WHERE `m0`.`order.id` IS NULL"),
+        "{sql}"
+    );
+}
+
 #[test]
 fn guard_preparation_matches_the_oracle() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -229,6 +242,7 @@ fn guard_preparation_matches_the_oracle() {
         let mut got = Vec::new();
         match prepare_guarded(ast, &verified, contract.as_bytes(), None, None) {
             Err(error) => {
+                assert_ne!(name, "full_unmatched mysql", "FULL must prepare");
                 let blockers: Vec<Value> = (error.blockers.iter())
                     .map(|b| {
                         Value::Array(vec![
@@ -334,6 +348,35 @@ fn guard_preparation_matches_the_oracle() {
                         }))),
                     ),
                 ];
+                if name == "full_unmatched mysql" {
+                    assert_eq!(class, "GuardedArtifact");
+                    assert_eq!((columns, held.enforcement.len()), (2, 1));
+                    assert_eq!(
+                        (
+                            fields.original_requirements.len(),
+                            fields.generated_requirements.len()
+                        ),
+                        (31, 38)
+                    );
+                    mysql_full_sql(std::str::from_utf8(&fields.rendered.sql).expect("UTF-8"));
+                    for (kind, refusal) in mutants {
+                        let code = if kind == "other_artifact" {
+                            "GUARD_PREPARATION_ARTIFACT"
+                        } else {
+                            "GUARD_PREPARATION_ROOT"
+                        };
+                        assert_eq!(refusal.expect(kind), ["GuardPreparationError", code]);
+                    }
+                    let program = program_facts(&prepared, &other, false);
+                    let natives = get(&program, "natives").expect("native guarded program");
+                    for kind in ["data", "guard", "combined"] {
+                        let statement =
+                            get(get(natives, kind).expect(kind), "ok").expect("valid statement");
+                        mysql_full_sql(&s(get(statement, "sql").expect("SQL")));
+                    }
+                    checked += 1;
+                    continue;
+                }
                 let mutants = Value::Object(
                     mutants
                         .into_iter()
@@ -566,6 +609,18 @@ fn guarded_binding_matches_the_oracle() {
         let template = prepare_guarded(&ast, &verified, contract.as_bytes(), None, None)
             .map_err(Into::into)
             .and_then(|preparation| prepare_guarded_template(&preparation));
+        if name.starts_with("full_unmatched mysql ") {
+            let template = template.expect("FULL must bind under both literal policies");
+            assert!(template.slots.is_empty());
+            let binding = bound(&template, &object(vec![("values", Value::Array(vec![]))]));
+            assert_eq!(get(&binding, "same_artifact"), Some(&Value::Bool(true)));
+            assert_eq!(get(&binding, "guarded_same"), Some(&Value::Bool(true)));
+            assert_eq!(get(&binding, "arguments"), Some(&Value::Array(vec![])));
+            mysql_full_sql(&s(get(&binding, "sql").expect("bound SQL")));
+            templates += 1;
+            cases += 1;
+            continue;
+        }
         let template = match (template, get(expected, "error")) {
             (Ok(template), None) => template,
             (Err(raised), Some(error)) => {

@@ -57,10 +57,9 @@ VARIANTS = {
     # Phase70 S03: closed relation lets, each emitted as its own named block.
     # S05: `diamond_limit` reads one let from two lets declared before it.
     "L_let_relations": ("chain", "imported", "hidden_join", "diamond_limit"),
-    # Phase70 S06: typed VALUES; a statement without a physical source is
-    # PostgreSQL only, and a rejected VALUES body never reaches SQL. A VALUES
-    # let joined with the published relation, with rows or with none, runs on
-    # both targets. S16: `reads` feeds forward and reused VALUES lets to every
+    # Typed VALUES run on both targets, alone or joined with a physical
+    # source. A rejected VALUES body never reaches SQL.
+    # S16: `reads` feeds forward and reused VALUES lets to every
     # closed read kind beside that JOIN.
     "Q_values_rows": ("top", "rejected", "let_join", "zero_left_join", "reads"),
     # Phase70 S08: closed EXISTS / NOT EXISTS reads in WHERE; S10: lets with
@@ -1093,6 +1092,28 @@ def parameterized_fixture(
         "contract": encoded(contract).decode(),
         "policy": policy,
     }
+
+
+def fractional_decimal(target, precision, scale):
+    """Exact fractional source, non-null binding and typed SQL NULL."""
+    source = f"""shape Row:
+    amount: Decimal({precision}, {scale}) | None
+source rows: Row = {target}.table("fractions")
+query result(x: Decimal({precision}, {scale}), y: Decimal({precision}, {scale}) | None):
+    from rows
+    select stored = amount, echoed = x, absent = y
+"""
+    contract = json.loads(parameterized_fixture(target, "")["contract"])
+    pair = dict(precision=precision, scale=scale)
+    storage = dict(kind="pg_numeric" if target == "postgres" else "my_decimal", **pair)
+    domain = dict(kind="decimal", **pair)
+    field = dict(
+        name="amount",
+        column="amount",
+        representation=dict(storage=storage, domain=domain, nullable=True),
+    )
+    contract["sources"] = [_declared_source(target, "rows", "fractions", [field])]
+    return source, contract
 
 
 def scalar_words_world(target, body, policy="preserve_literals"):
@@ -2612,7 +2633,92 @@ source rows: Row = mysql.table("phase66.analytics")
 query result:
     from rows
 """
-    if variant in ("strings", "strings_bound"):
+    if variant.endswith("_bound") or variant.startswith(("wide_", "spread_")):
+        contract["environment"].append(
+            dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+        )
+    if variant == "full_bound":
+        header = header.removesuffix("    from rows\n")
+        body = """    let other:
+        from rows
+        where id > 1 and id < 6
+        select id, qty
+    from rows
+    full join other on other.qty == rows.qty
+    select a = rows.id, b = other.id
+"""
+    elif variant == "frame_bound":
+        body = """    let prior = window(order by id rows between 1 preceding and 1 preceding)
+    where id > 0 and id < 6
+    select:
+        id
+        total = sum(qty) window prior
+        mean = avg(qty) window prior
+        running = sum(id) window(order by id)
+    order by id
+"""
+    elif variant.startswith(("wide_", "spread_")):
+        ratio = json.loads(fixture("mysql")["contract"])["sources"][0]["fields"][4]
+        ratio.update(ordinal=3, column="ratio")
+        ratio["representation"]["nullable"] = True
+        fields = [
+            fields[0],
+            _int_field(
+                "mysql",
+                "g",
+                "g",
+                nullable=False,
+                low=-(1 << 31),
+                high=(1 << 31) - 1,
+                width=32,
+            ),
+            _int_field(
+                "mysql",
+                "amount",
+                "amount",
+                nullable=True,
+                low=-(1 << 63),
+                high=(1 << 63) - 1,
+            ),
+            ratio,
+        ]
+        contract["sources"] = [_declared_source("mysql", "rows", "measures", fields)]
+        header = """shape Row:
+    id: Int
+    g: Int
+    amount: Int | None
+    ratio: Float | None
+source rows: Row = mysql.table("phase66.measures")
+query result:
+    from rows
+"""
+        condition = {
+            "wide_limits": "g < 3",
+            "wide_high": "g == 3",
+            "wide_low": "g == 4",
+            "spread_grouped": "g < 3",
+            "spread_overflow": "g == 3",
+        }[variant]
+        body = f"    where {condition}\n"
+        if variant.startswith("wide_"):
+            body += """    select:
+        id
+        total = sum(amount) window(partition by g)
+        mean = avg(amount) window(partition by g)
+        per_id = sum(amount) window(partition by id)
+    order by id
+"""
+        else:
+            body += """    group by g
+    select:
+        g
+        sample = variance(ratio)
+        population = pvariance(ratio)
+        deviation = stddev(ratio)
+        pop_deviation = pstdev(ratio)
+    order by g
+"""
+    elif variant in ("strings", "strings_bound"):
         body = """    select:
         id
         joined = concat(text, "雪é", text)
@@ -2622,12 +2728,6 @@ query result:
         same = same_value(flag, flag)
     order by id
 """
-        if variant == "strings_bound":
-            contract["environment"].append(
-                dict(
-                    key="parameter_protocol", scope="statement", value="mysql_prepared"
-                )
-            )
     elif variant == "navigation":
         fallback = "\u96ea" * 22
         body = f"""    select:
@@ -3307,8 +3407,36 @@ VALUES_LABELS = {
 }
 
 
+def mysql_values_only(variant):
+    """A closed typed relation with no source declarations or bindings."""
+    bodies = {
+        "top": VALUES_BODIES["top"],
+        "empty": """query result:
+    values(id: Int, label: Text | None, ratio: Float | None, flag: Bool | None)
+""",
+        "nulls": """query result:
+    values(id: Int | None, label: Text | None, ratio: Float | None, flag: Bool | None):
+        None, None, None, None
+""",
+        "derived": """query result:
+    let seed:
+        values(id: Int, label: Text):
+            -9223372036854775808, "左"
+            0, "skip"
+            9223372036854775807, "右"
+    from seed
+    where id != 0
+    select id, label
+    order by id
+""",
+    }
+    contract = json.loads(parameterized_fixture("mysql", bodies[variant])["contract"])
+    contract["sources"] = []
+    return bodies[variant], contract
+
+
 def values_fixture(target, variant):
-    """Typed VALUES beside the published source, which the statement never reads.
+    """Typed VALUES beside the published source, unused in `top`.
 
     `reads` also declares `spare` over the published empty table.
     """
@@ -5423,10 +5551,10 @@ MIGRATED_TO_SUCCESS = (
     ("O_named_later", "two_facades"),
     # Q2/Q3 admit checked Int BETWEEN and AVG(Int)'s target Float result.
     ("V_row_blocked", "between"),
+    ("V_aggregate_blocked", "stddev_float"),
+    ("V_aggregate_blocked", "spread_float"),
     ("V_aggregate_blocked", "avg_direct"),
 )
-# PostgreSQL alone admits the published restricted FULL domain; MySQL keeps its
-# typed non-support, so these variants are per-target.
 PER_TARGET_STATUS = {
     # D73.14: MySQL refuses each Decimal, Date, Timestamp and UUID
     # declaration of these variants, whose reads sit outside its typed cells.
@@ -5435,17 +5563,9 @@ PER_TARGET_STATUS = {
         "mysql": "BLOCKED",
     },
     ("Q_query_parameters", "typed_uuid"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    ("V_join_full", "restricted"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    ("Z_aggregate_joined", "full_restricted"): {
-        "postgres": "VERIFIED",
-        "mysql": "BLOCKED",
-    },
     # R15 admits GROUPS and its exclusion on PostgreSQL only; MySQL keeps a
     # typed blocker and is never given an emulation.
     ("A_window_groups", "exclude"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    # R09: the NULL-key FULL minimum positive is PostgreSQL only; MySQL keeps
-    # its approved FULL non-support.
-    ("V_join_full", "null_keys"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
     # Q1/Q2: PostgreSQL's checked bigint operators and SUM narrowing bound a
     # result that may leave signed 64 bits (SQLSTATE 22003, never a wrapped
     # value); MySQL keeps PIE-B1002 and PIE-B1004 for the same programs.
@@ -5458,23 +5578,15 @@ PER_TARGET_STATUS = {
         "mysql": "VERIFIED",
     },
     # Lane F: stddev is SQRT(CAST(VAR_SAMP(x) AS float8)) on PostgreSQL; MySQL
-    # keeps Int refused (it computes BIGINT in DOUBLE) and Float unproved.
+    # uses native DOUBLE for Float and refuses its lossy BIGINT conversion.
     ("V_aggregate_blocked", "stddev_direct"): {
-        "postgres": "VERIFIED",
-        "mysql": "BLOCKED",
-    },
-    ("V_aggregate_blocked", "stddev_float"): {
         "postgres": "VERIFIED",
         "mysql": "BLOCKED",
     },
     # The sample and population variances and the population deviation are
     # CAST(VAR_SAMP(x) ...), CAST(VAR_POP(x) ...) and SQRT(CAST(VAR_POP(x)
-    # ...)) on PostgreSQL; MySQL keeps them refused as stddev.
+    # ...)) on PostgreSQL; MySQL admits Float arguments only.
     ("V_aggregate_blocked", "spread_direct"): {
-        "postgres": "VERIFIED",
-        "mysql": "BLOCKED",
-    },
-    ("V_aggregate_blocked", "spread_float"): {
         "postgres": "VERIFIED",
         "mysql": "BLOCKED",
     },
@@ -5504,8 +5616,6 @@ PER_TARGET_STATUS = {
         "postgres": "VERIFIED",
         "mysql": "BLOCKED",
     },
-    # D70.05: a statement without a physical source is refused on MySQL.
-    ("Q_values_rows", "top"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
     # D70.05: generate_series is PostgreSQL only, alone or joined.
     ("Q_table_function_series", "ascending"): {
         "postgres": "VERIFIED",
@@ -5527,7 +5637,7 @@ PER_TARGET_STATUS = {
     # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY, DISTINCT, UNION
     # DISTINCT and `==` between two row reads refused (it kept -0.0 and 0.0
     # apart beside a wide key) outside the Phase77 S06 and S07 cells, and
-    # refuses Float INTERSECT/EXCEPT and VALUES; PostgreSQL emits each of
+    # refuses Float INTERSECT/EXCEPT and DISTINCT over VALUES. PostgreSQL emits each of
     # these programs (relation ORDER is open on both, FLOAT_ON_BOTH_TARGETS).
     **{
         key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
@@ -6016,7 +6126,8 @@ def _field_compatibility(representation, family):
         _need(
             all(_ordinal(v) for v in parameters.values())
             and 1 <= parameters["precision"] <= 65
-            and 0 <= parameters["scale"] <= min(parameters["precision"], 30),
+            and 0 <= parameters["scale"] <= parameters["precision"]
+            and (family == "postgres" or parameters["scale"] <= 30),
             "unsupported decimal precision or scale",
         )
         _need(
@@ -6109,14 +6220,28 @@ def _scan_definitions(document, occurrences):
     reconciled occurrences were read in, so the pairing is positional and checked:
     one definition may never name two declared sources, and the counts must agree.
     """
-    naming = [
-        interval["subject"]
-        for interval in sorted(
-            _records(document["ranges"]), key=lambda item: (item["start"], item["end"])
-        )
-        if interval.get("role")
-        in {"namespace", "join_namespace", "set_namespace", "exists_namespace"}
-    ]
+    # The FULL grammar checks the repeated RIGHT arm token for token.
+    # Its physical references repeat the same logical scan occurrences.
+    naming = []
+    repeated = False
+    for interval in sorted(
+        _records(document["ranges"]), key=lambda item: (item["start"], item["end"])
+    ):
+        role = interval.get("role")
+        if role == "full_union":
+            _need(not repeated)
+            repeated = True
+        elif role == "full_orphan":
+            _need(repeated)
+            repeated = False
+        elif not repeated and role in {
+            "namespace",
+            "join_namespace",
+            "set_namespace",
+            "exists_namespace",
+        }:
+            naming.append(interval["subject"])
+    _need(not repeated)
     _need(len(naming) == len(occurrences), "scan occurrence and relation counts")
     paired, selectors = [], {}
     for subject, (description, _) in zip(naming, occurrences, strict=True):
@@ -10257,7 +10382,8 @@ def _decode_fixed_public(document, limits):
                 )
                 _need(
                     1 <= result_precision <= 65
-                    and 0 <= result_scale <= min(result_precision, 30),
+                    and 0 <= result_scale <= result_precision
+                    and (family == "postgres" or result_scale <= 30),
                     "Decimal round result carrier",
                 )
                 if family == "mysql":
@@ -10710,7 +10836,10 @@ def _decode_fixed_public(document, limits):
                 else:
                     _need(node["operator"] == " * ", "Decimal operator")
                     precision, scale = lp + rp, ls + rs
-                _need(precision <= 65 and scale <= 30, "Decimal result carrier")
+                _need(
+                    precision <= 65 and (family == "postgres" or scale <= 30),
+                    "Decimal result carrier",
+                )
                 result = {
                     "tag": "Decimal",
                     "storage": {
@@ -11788,7 +11917,7 @@ def _decode_fixed_public(document, limits):
         if function in set(SPREAD_FUNCTIONS.values()):
             # The variance or deviation of an Int or a finite binary64 Float,
             # NULL below two values (sample) or for none (population); on
-            # MySQL only in its cell, of a nullable DOUBLE, uncast (S05).
+            # MySQL of an uncast, finite DOUBLE.
             _need(
                 argument is not None
                 and argument_cast is None
@@ -11796,10 +11925,11 @@ def _decode_fixed_public(document, limits):
                     family == "postgres"
                     and argument["tag"] in {"Int", "Float"}
                     and result_cast == "pg_catalog.float8"
-                    or mysql_global_cell
+                    or family == "mysql"
                     and argument["tag"] == "Float"
                     and argument["storage"] == {"kind": "my_double"}
-                    and argument["nullable"] is True
+                    and argument["domain"]
+                    == {"kind": "finite_float", "format": "binary64"}
                     and result_cast is None
                 ),
                 "stddev casts",
@@ -11871,7 +12001,8 @@ def _decode_fixed_public(document, limits):
                     == {"kind": "decimal", "precision": precision, "scale": scale}
                     and type(precision) is int
                     and type(scale) is int
-                    and 0 <= scale <= min(precision, 30)
+                    and 0 <= scale <= precision
+                    and (not mysql or scale <= 30)
                     and 1 <= precision <= (43 if mysql else 46)
                     and (
                         mysql_global_cell and not grouped and result_cast is None
@@ -13342,7 +13473,7 @@ def _decode_fixed_public(document, limits):
                             )
                             or (
                                 node["function"] in SPREAD_FUNCTIONS.values()
-                                and mysql_global_cell
+                                and family == "mysql"
                                 and argument["tag"] == "Float"
                             )
                             or (
@@ -15793,8 +15924,52 @@ def _decode_fixed_public(document, limits):
                 )
         return proved
 
+    def full_orphans(join_ref, arm_start, range_start, left, equalities, predicate):
+        """Prove disjointness using a left key that must be non-null on a match."""
+        matches = [
+            side["read"]
+            for item in equalities
+            for side in (item["left"], item["right"])
+            if side["alias"] == left["alias"]
+        ]
+        pending = [] if predicate is None else [predicate]
+        while pending:
+            node = pending.pop()
+            if node["kind"] == "logical" and node["operator"] == " AND ":
+                pending.extend(node["operands"])
+                continue
+            _need(node["kind"] == "comparison" and node["operator"] == " = ")
+            a, b = node["operands"]
+            _need(a["kind"] == b["kind"] == "reference" and a["alias"] != b["alias"])
+            matches.extend(v for v in (a, b) if v["alias"] == left["alias"])
+
+        # Copy the already checked projections, bindings and condition exactly.
+        # Match endpoints again because RIGHT and LEFT have different widths.
+        arm = lexical[arm_start:cursor]
+        take("syntax", "full_union", " UNION ALL ", join_ref)
+        bounds = {}
+        for old, token in arm:
+            if old["role"] == "join_kind" and old["subject"] == join_ref:
+                token = " RIGHT JOIN "
+            new, _ = take(old["kind"], old["role"], token, old["subject"])
+            _need(new["origins"] == old["origins"])
+            bounds[old["start"]] = new["start"]
+            bounds[old["end"]] = new["end"]
+        for role, subject, start, end in expected_ranges[range_start:]:
+            expected_ranges.append((role, subject, bounds[start], bounds[end]))
+        take("syntax", "full_orphan", " WHERE ", join_ref)
+        take("identifier", "full_key_scope", left["alias"], join_ref)
+        take("syntax", "full_key_qualifier", ".", join_ref)
+        key, name = take("identifier", "full_key_column")
+        _need(
+            any(m["name"] == name and m["terminal"] == key["subject"] for m in matches),
+            "FULL orphan test must read a left equality key",
+        )
+        take("syntax", "full_key_null", " IS NULL", join_ref)
+
     def join_select(join_ref, header, header_names):
         """One JOIN occurrence's own generated SELECT, independently reconciled."""
+        arm_start, range_start = cursor, len(expected_ranges)
         take("syntax", "select", "SELECT ", join_ref)
         parsed = []
         while True:
@@ -15867,6 +16042,7 @@ def _decode_fixed_public(document, limits):
             _, token = take("syntax", "join_kind", subject=join_ref)
             _need(token in NATIVE_JOIN_KINDS, "native JOIN kind spelling")
             kind = NATIVE_JOIN_KINDS[token]
+            _need(kind != "full" or family == "postgres", "native FULL target")
             right = join_relation(
                 "right", left if kind in {"cross", "inner", "left"} else None
             )
@@ -15881,6 +16057,12 @@ def _decode_fixed_public(document, limits):
                 equalities, predicate, scopes = join_condition(
                     (left, right), join_ref, join_ref
                 )
+                if peek() == "full_union":
+                    _need(family == "mysql" and kind == "left")
+                    full_orphans(
+                        join_ref, arm_start, range_start, left, equalities, predicate
+                    )
+                    kind = "full"
         else:
             token_event, token = take("syntax", "membership_open", subject=join_ref)
             _need(

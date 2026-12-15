@@ -456,6 +456,66 @@ def test_postgres_full_boundaries_are_exact_non_support(predicate, detail):
     assert _refusal(mysql) == [("PIE-B1003", "mysql_full_join_approved_non_support")]
 
 
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "r.key == lhs.key and lhs.id == r.id",
+        "lhs.key == r.key and r.id == lhs.id",
+    ],
+)
+def test_mysql_full_orphans_test_the_resolved_left_scope(predicate):
+    result = _build(probe.join_witness("mysql", FULL.format(predicate)))
+    assert result["status"] == "VERIFIED", result
+    left, right = result["sql"].split(" UNION ALL ")
+    assert " LEFT JOIN " in left and " RIGHT JOIN " in right
+    assert left.split(" ON ")[1] == right.split(" ON ")[1].split(" WHERE ")[0]
+    key = re.search(r" WHERE (`[^`]+`\.`[^`]+`) IS NULL", right)
+    assert key and key.group(1).startswith("`m0`.")
+    assert key.group(1) in left.split(" ON ")[1].split(" AND ")[0]
+    assert _decodes(result) is None
+    # Keep every byte range in place. The anti arm must preserve the
+    # right input and test the earlier input's key.
+    for old, changed in (
+        (" RIGHT JOIN ", " INNER JOIN "),
+        (" WHERE `m0`.", " WHERE `m1`."),
+        (" IS NULL", " IS TRUE"),
+    ):
+        assert len(old) == len(changed) and result["sql"].count(old) == 1
+        altered = dict(result, sql=result["sql"].replace(old, changed))
+        assert _decodes(altered) is not None
+
+
+@pytest.mark.parametrize("variant", ["full_blob", "full_varbinary"])
+def test_mysql_full_reads_each_bound_input_once_and_preserves_types(variant):
+    from _pietto_execution_rows_public import documents
+
+    files, contract, policy = documents("mysql", variant)
+    item = dict(source=files["main.pietto"], contract=contract, policy=policy)
+    result = _build(item)
+    sql = _sql(result)
+    assert _decodes(result) is None
+    inputs, arms = sql.split(" LEFT JOIN ")
+    assert inputs.count("?") == 4 and "?" not in arms
+    assert arms.count(" UNION ALL ") == arms.count(" RIGHT JOIN ") == 1
+    assert [v["value"] for v in result["fixed_values"]] == ["0", "5", "1", "6"]
+    assert [(p["slot"], p["server_index"]) for p in result["parameter_uses"]] == [
+        (i, i + 1) for i in range(4)
+    ]
+    assert [c["logical_type"]["name"] for c in result["columns"]] == [
+        "Int",
+        "Bytes",
+        "Json",
+        "UUID",
+    ] * 2
+    assert all(c["nullable"] is True for c in result["columns"])
+    # A JSON document can be carried through either arm but cannot be a key.
+    key = "ident" if variant == "full_blob" else "raw"
+    invalid = item["source"].replace(f"b.{key} == a.{key}", "b.doc == a.doc")
+    assert _refusal(_build(dict(item, source=invalid))) == [
+        ("PIE-B1003", "comparison_type_pair_not_admitted")
+    ]
+
+
 def test_a_full_equality_outside_the_reviewed_int_pairing_is_refused():
     item = probe.join_witness("postgres", FULL.format("lhs.key == r.key"))
     assert _build(item)["status"] == "VERIFIED"

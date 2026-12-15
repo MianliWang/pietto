@@ -243,9 +243,9 @@ fn test_mysql_ambient_refusal_precedes_private_owner_import() {
     );
 }
 
-/// tests/test_execution_api_mysql_rows.py::test_mysql_refuses_a_zero_source_values_query_before_connect
+/// Merely relabelling a PostgreSQL template does not prove a MySQL VALUES plan.
 #[test]
-fn test_mysql_refuses_a_zero_source_values_query_before_connect() {
+fn test_mysql_refuses_a_relabelled_postgres_values_query_before_connect() {
     pins();
     let root = project("mysql/zero_source");
     let query = as_mysql(&compile(&root, "query", "seeded", "postgres"));

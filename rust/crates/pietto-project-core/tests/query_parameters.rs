@@ -143,10 +143,21 @@ fn corpus_query_parameter_facts() {
         let Value::Array(items) = field(&entry, "facts") else {
             panic!("facts")
         };
-        expected.insert(
-            text(field(&entry, "dump")),
-            items.iter().map(text).collect(),
-        );
+        let dump = text(field(&entry, "dump"));
+        let mut lines: Vec<_> = items.iter().map(text).collect();
+        // Both scripts declare Decimal(38, 38) at the same span. Only
+        // target selection can now reject this valid source type.
+        if matches!(
+            dump.as_str(),
+            "inline/14181f20b78a3f7f.pietto.ast.json" | "inline/ea84207461c1b96b.pietto.ast.json"
+        ) {
+            for fact in &mut lines {
+                if fact == "T 2:26:2:41:0 None" {
+                    *fact = "T 2:26:2:41:0 38,38".into();
+                }
+            }
+        }
+        expected.insert(dump, lines);
     }
     let index = vectors::ast_dump("index.jsonl");
     let (mut sources, mut with_facts, mut lines, mut failures) = (0, 0, 0, Vec::new());

@@ -112,6 +112,44 @@ def test_mysql_decimal_product_never_silently_caps_precision(
         )
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("precision,scale", [(30, 30), (31, 31), (65, 65)])
+def test_decimal_scale_is_checked_against_the_selected_target(
+    tmp_path, target, precision, scale
+):
+    source, contract = probe.fractional_decimal(target, precision, scale)
+    _, raw = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    document = json.loads(raw)
+    if target == "mysql" and scale > 30:
+        assert document["status"] == "BLOCKED"
+        assert [
+            b["subject"]["detail"]
+            for b in document["blockers"]
+            if b["code"] == "PIE-B1003"
+        ] == ["query_parameter_type_not_admitted_on_target"] * 2
+        return
+    assert document["status"] == "VERIFIED"
+    assert probe.decode_public(raw) == document
+    for column in document["columns"]:
+        assert column["representation"]["domain"] == dict(
+            kind="decimal", precision=precision, scale=scale
+        )
+
+
+def test_mysql_checks_even_unread_decimal_declarations(tmp_path):
+    body = """query result(unread: Decimal(31, 31)):
+    from rows
+    select id
+"""
+    item = probe.parameterized_fixture("mysql", body)
+    _, raw = probe.compile_case(tmp_path, item["source"], item["contract"])
+    document = json.loads(raw)
+    assert document["status"] == "BLOCKED"
+    assert [b["subject"]["detail"] for b in document["blockers"]] == [
+        "query_parameter_type_not_admitted_on_target"
+    ]
+
+
 def test_mysql_decimal_uses_native_width_of_a_signed_header_parameter(tmp_path):
     source, contract = probe.mysql_decimal_sum(9, 2)
     source = source.replace("query result:", "query result(factor: Int):").replace(

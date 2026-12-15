@@ -816,7 +816,9 @@ pub fn _verify_leaf(
             };
             let int_at = |v: &Dict, k: &str| v.get(k).and_then(int_of);
             if !(1..=65).contains(&precision)
-                || !(0..=precision.min(30)).contains(&scale)
+                || !(0..=precision).contains(&scale)
+                || (family == "duckdb" && precision > 38)
+                || (family == "mysql" && scale > 30)
                 || !dict_is(
                     d,
                     &[

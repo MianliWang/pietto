@@ -10873,6 +10873,13 @@ pub fn _unary_int(
     }
 }
 
+/// A row carrier must fit the selected server without rounding.
+pub(super) fn decimal_fits_target(family: &str, precision: i64, scale: i64) -> bool {
+    (1..=65).contains(&precision)
+        && (0..=precision).contains(&scale)
+        && (family == "postgres" || scale <= 30)
+}
+
 /// py: `_project/project_sql_emission_rows.py:7592`
 pub fn _decimal_parameters(family: &str, value: &Realization) -> Option<(i64, i64)> {
     let expected = if family == "postgres" {
@@ -10961,7 +10968,7 @@ pub(super) fn decimal_sum_parameters(
         "mysql" if precision > 0 && value.storage.len() == 3 => ("my_decimal", precision + 22),
         _ => return None,
     };
-    (result_precision <= 65 && scale <= 30).then_some((kind, result_precision, scale))
+    decimal_fits_target(family, result_precision, scale).then_some((kind, result_precision, scale))
 }
 
 /// py: `_project/project_sql_emission_rows.py:7633`
@@ -11272,7 +11279,7 @@ pub fn resolved_binary_realization(
         } else {
             return Err(("PIE-B1003", "binary_operator_not_admitted"));
         };
-        if precision > 65 || scale > 30 {
+        if !decimal_fits_target(family, precision, scale) {
             return Err(("PIE-B1002", "decimal_result_outside_physical_range"));
         }
         let kind = if family == "postgres" {
@@ -13669,10 +13676,7 @@ pub fn resolved_scalar_call_realization(
         } else {
             precision - scale + 1 + result_scale
         };
-        if !((1..=65).contains(&result_precision)
-            && 0 <= result_scale
-            && result_scale <= result_precision.min(30))
-        {
+        if !decimal_fits_target(family, result_precision, result_scale) {
             return Err(("PIE-B1002", "round_result_outside_physical_range"));
         }
         let numbered = |kind: &str| {

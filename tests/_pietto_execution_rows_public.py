@@ -233,9 +233,11 @@ query result:
 
 
 def documents(target: str, variant: str) -> tuple[dict, str, str]:
-    """Direct binary, JSON and UUID fields on the same real source."""
+    """Binary, JSON and UUID columns before and after outer joins."""
     import _pietto_sql_emission as emission
 
+    full = variant.startswith("full_")
+    variant = variant.removeprefix("full_")
     source = f"""shape Row:
     id: Int
     raw: Bytes | None
@@ -244,7 +246,31 @@ def documents(target: str, variant: str) -> tuple[dict, str, str]:
     ident: UUID | None
 source rows: Row = {target}.table("documents")
 query result:
-    from rows
+"""
+    if full:
+        column = "ident" if variant == "blob" else "raw"
+        source += f"""    let a:
+        from rows
+        where id > 0 and id < 5
+        select id, raw, doc, ident
+    let b:
+        from rows
+        where id > 1 and id < 6
+        select id, raw, doc, ident
+    from a
+    full join b on b.{column} == a.{column}
+    select:
+        aid = a.id
+        araw = a.raw
+        adoc = a.doc
+        auuid = a.ident
+        bid = b.id
+        braw = b.raw
+        bdoc = b.doc
+        buuid = b.ident
+"""
+    else:
+        source += """    from rows
     select:
         id
         raw
@@ -293,6 +319,11 @@ query result:
     contract["sources"] = [
         emission._declared_source(target, "rows", "docs_" + variant, fields)
     ]
+    if full:
+        contract["environment"].append(
+            dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+        )
+        return {"main.pietto": source}, json.dumps(contract), "bind_safe_literals"
     return {"main.pietto": source}, json.dumps(contract), "preserve_literals"
 
 
@@ -328,6 +359,13 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                     "navigation",
                     "strings",
                     "strings_bound",
+                    "full_bound",
+                    "frame_bound",
+                    "wide_limits",
+                    "wide_high",
+                    "wide_low",
+                    "spread_grouped",
+                    "spread_overflow",
                 )
             )
             + (("calendar", "preserve_literals"), ("calendar", "bind_safe_literals"))
@@ -338,9 +376,19 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 ("rounding", "bind_safe_literals"),
                 ("documents", "blob"),
                 ("documents", "varbinary"),
+                ("documents", "full_blob"),
+                ("documents", "full_varbinary"),
+                ("values_only", "top"),
+                ("values_only", "empty"),
+                ("values_only", "nulls"),
+                ("values_only", "derived"),
             )
         )
-    return CASES + (("documents", "json"), ("documents", "jsonb"))
+    return CASES + (
+        ("documents", "json"),
+        ("documents", "jsonb"),
+        ("fractions", "wide"),
+    )
 
 
 def write_cases(
@@ -353,8 +401,18 @@ def write_cases(
     for index, (case, variant) in enumerate(names):
         root = work / f"c{index:02d}"
         root.mkdir()
-        if case == "documents":
+        if case == "fractions":
+            source, declaration = emission.fractional_decimal(target, 65, 65)
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "documents":
             files, contract, policy = documents(target, variant)
+        elif case == "values_only":
+            source, declaration = emission.mysql_values_only(variant)
+            files, contract = {"main.pietto": source}, json.dumps(declaration)
+            policy = (
+                "bind_safe_literals" if variant == "derived" else "preserve_literals"
+            )
         elif case == "uuid_window":
             files, contract, policy = _mysql_uuid_window(variant)
         elif case == "calendar":
@@ -400,7 +458,7 @@ def write_cases(
             contract = json.dumps(declaration)
             policy = (
                 "bind_safe_literals"
-                if variant == "strings_bound"
+                if variant.endswith("_bound")
                 else "preserve_literals"
             )
         elif case == "decimal_sum":
@@ -573,7 +631,9 @@ def worker() -> int:
             continue
         document = json.loads(query.emission)  # pyright: ignore[reportArgumentType]
         parameters = None
-        if cell["key"] == "uuid_window-parameter":
+        if cell["key"] == "fractions-wide":
+            parameters = dict(x=Decimal("0." + "9" * 65), y=None)
+        elif cell["key"] == "uuid_window-parameter":
             parameters = dict(
                 wanted=UUID(int=1),
                 other=UUID("fedcba98-7654-3210-ba98-76543210fedc"),
@@ -627,6 +687,17 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                 from _pietto_execution_source_assurance_probe import manager
 
                 pg = target == "postgres"
+                if pg:
+                    manager(
+                        resource,
+                        "CREATE TABLE public.fractions (amount NUMERIC(65,65))",
+                    )
+                    manager(
+                        resource, "GRANT SELECT ON public.fractions TO pietto_query"
+                    )
+                    manager(
+                        resource, "INSERT INTO public.fractions VALUES (-1e-65), (NULL)"
+                    )
                 for variant in ("json", "jsonb") if pg else ("blob", "varbinary"):
                     table = ("public." if pg else "phase66.") + "docs_" + variant
                     binary = (
@@ -659,6 +730,12 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                         "(3,NULL,NULL,NULL,NULL),"
                         f"(4,{literal('5c')},{literal('5c00')},'false',NULL)",
                     )
+                    if not pg:
+                        manager(
+                            resource,
+                            f"INSERT INTO {table} VALUES (5,X'00ff6100',X'00ff61',"
+                            f"JSON_ARRAY(CONVERT(X'e99baa' USING utf8mb4)),{uuid})",
+                        )
 
                 if target == "mysql":
                     manager(
@@ -702,6 +779,19 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                         resource,
                         "INSERT INTO phase66.analytics VALUES (1,-32768,1,'a'),"
                         "(2,NULL,NULL,'a'),(3,32767,0,'a'),(4,4,1,'a '),(5,4,1,'a')",
+                    )
+                    manager(
+                        resource,
+                        "CREATE TABLE phase66.measures (id INT PRIMARY KEY, "
+                        "g INT NOT NULL, amount BIGINT, ratio DOUBLE)",
+                    )
+                    manager(
+                        resource,
+                        "INSERT INTO phase66.measures VALUES "
+                        "(1,0,-9223372036854775808,1),(2,0,9223372036854775807,3),"
+                        "(3,1,4,2),(4,2,NULL,NULL),"
+                        "(5,3,9223372036854775807,1e200),(6,3,1,-1e200),"
+                        "(7,4,-9223372036854775808,1),(8,4,-1,1)",
                     )
                     for variant, (precision, scale, values, _) in MYSQL_SUMS.items():
                         table = "phase66.amount_" + variant
@@ -773,15 +863,39 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     """Expected Python rows and whether their order is declared."""
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
+    if case == "fractions":
+        maximum = Decimal("0." + "9" * 65)
+        return [(Decimal("-1e-65"), maximum, None), (None, maximum, None)], False
+    if case == "values_only":
+        return {
+            "top": ([(1, "a", 0.5, True)] * 2 + [(2, None, None, None)], False),
+            "empty": ([], False),
+            "nulls": ([(None, None, None, None)], False),
+            "derived": ([(-(2**63), "左"), (2**63 - 1, "右")], True),
+        }[variant]
+
     if case == "documents":
         obj = '{"b":2,"a": 3}' if variant == "json" else '{"a": 3, "b": 2}'
         token = UUID("fedcba98-7654-3210-ba98-76543210fedc")
-        return [
+        data = [
             (1, b"\x00\xffa", "null", token, False, False, True, False),
             (2, b"", obj, None, False, False, False, True),
             (3, None, None, None, True, True, None, None),
             (4, b"\\", "false", None, False, False, False, True),
-        ], True
+        ]
+        if target == "mysql":
+            data.append(
+                (5, b"\x00\xffa\x00", '["雪"]', token, False, False, False, True)
+            )
+        if variant.startswith("full_"):
+            pairs = (
+                [(1, 5), (2, 0), (3, 0), (4, 0), (0, 2), (0, 3), (0, 4)]
+                if variant == "full_blob"
+                else [(1, 0), (2, 2), (3, 0), (4, 4), (0, 3), (0, 5)]
+            )
+            values = [(None,) * 4, *(row[:4] for row in data)]
+            return [values[i] + values[j] for i, j in pairs], False
+        return data, True
     if case == "rounding":
         return [
             (
@@ -871,6 +985,38 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             (None,) * 5,
         ], False
     if case == "analytics":
+        if variant == "full_bound":
+            return [
+                (1, None),
+                (2, None),
+                (None, 2),
+                (3, 3),
+                (4, 4),
+                (4, 5),
+                (5, 4),
+                (5, 5),
+            ], False
+        if variant == "frame_bound":
+            return [
+                (1, None, None, 1),
+                (2, -32768, -32768.0, 3),
+                (3, None, None, 6),
+                (4, 32767, 32767.0, 10),
+                (5, 4, 4.0, 15),
+            ], True
+        if variant == "wide_limits":
+            return [
+                (1, -1, 0.0, -(1 << 63)),
+                (2, -1, 0.0, (1 << 63) - 1),
+                (3, 4, 4.0, 4),
+                (4, None, None, None),
+            ], True
+        if variant == "spread_grouped":
+            return [
+                (0, 2.0, 1.0, 2.0**0.5, 1.0),
+                (1, None, 0.0, None, 0.0),
+                (2, None, None, None, None),
+            ], True
         if variant in ("strings", "strings_bound"):
             return [
                 (i, text + "雪é" + text, text.rjust(2, "雪"), None, ordered, True)
@@ -949,7 +1095,27 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+    if case == "values_only":
+        if variant == "derived":
+            return [["id", "int64", False], ["label", "string", False]]
+        return [
+            ["id", "int64", variant == "nulls"],
+            ["label", "string", True],
+            ["ratio", "double", True],
+            ["flag", "bool", True],
+        ]
     if case == "documents":
+        if variant.startswith("full_"):
+            return [
+                [prefix + name, kind, True]
+                for prefix in ("a", "b")
+                for name, kind in (
+                    ("id", "int32"),
+                    ("raw", "binary"),
+                    ("doc", "string"),
+                    ("uuid", "extension<arrow.uuid>"),
+                )
+            ]
         return [
             ["id", "int32", False],
             ["raw", "binary", True],
@@ -992,6 +1158,22 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             ["day_start", "timestamp[us]", True],
         ]
     if case == "analytics":
+        if variant == "full_bound":
+            return [["a", "int32", True], ["b", "int32", True]]
+        if variant == "frame_bound" or variant.startswith("wide_"):
+            schema = [
+                ["id", "int32", False],
+                ["total", "int64", True],
+                ["mean", "double", True],
+            ]
+            label = "running" if variant == "frame_bound" else "per_id"
+            schema.append([label, "int64", True])
+            return schema
+        if variant.startswith("spread_"):
+            return [["g", "int32", False]] + [
+                [label, "double", True]
+                for label in ("sample", "population", "deviation", "pop_deviation")
+            ]
         if variant in ("strings", "strings_bound"):
             return [
                 ["id", "int32", False],
@@ -1106,11 +1288,13 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             in {
                 "uuid_window",
                 "decimal_sum",
+                "fractions",
                 "analytics",
                 "calendar",
                 "arithmetic",
                 "rounding",
                 "documents",
+                "values_only",
             }
             else emission.expected_status(case, variant, target)
         )
@@ -1121,6 +1305,32 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             continue
         if compiled["status"] != "compiled":
             verdicts[key] = ["compile " + json.dumps(compiled)]
+            continue
+        if case == "analytics" and variant in (
+            "wide_high",
+            "wide_low",
+            "spread_overflow",
+        ):
+            read = fact["routes"]["mysql_rows"]
+            outcome = read.get("outcome", {})
+            primary = ["PIE-R3003", None, "query", "22003", "DataError"]
+            raised = read.get("raised") or {}
+            refused = (
+                outcome.get("primary") == primary
+                and [
+                    raised.get(k)
+                    for k in ("code", "detail", "phase", "sqlstate", "cause")
+                ]
+                == primary
+                and read.get("schema")
+                == expected_schema(case, variant, compiled["columns"])
+                and outcome.get("end") == outcome.get("delivery") == "FAILED"
+                and outcome.get("transaction") == "ROLLBACK_ACK"
+                and outcome.get("rows") == outcome.get("batches") == 0
+                and read.get("rows") == []
+                and outcome.get("cleanup_failures") == []
+            )
+            verdicts[key] = [] if refused else ["numeric overflow"]
             continue
         if case == "uuid_window" and variant == "varbinary":
             read = fact["routes"]["mysql_rows"]

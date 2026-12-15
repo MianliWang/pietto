@@ -152,10 +152,15 @@ fn projections_match_the_oracle() {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("projection");
     let _ = std::fs::remove_dir_all(&base);
     let (mut cells, mut failures) = (0, Vec::new());
-    for (number, line) in data.lines().enumerate() {
-        let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
-        let project = s(get(&record, "project").expect("project"));
-        let source = &projects[&project];
+    let records: Vec<_> = data
+        .lines()
+        .map(|line| {
+            let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
+            (s(get(&record, "project").expect("project")), record)
+        })
+        .collect();
+    for (number, (project, record)) in records.iter().enumerate() {
+        let source = &projects[project];
         let root = base.join(number.to_string());
         let Some(Value::Object(files)) = get(source, "files") else {
             panic!("files")
@@ -184,7 +189,21 @@ fn projections_match_the_oracle() {
                 verified.push(Artifact::EmissionArtifact(artifact));
             }
         }
-        let Some(Value::Array(wants)) = get(&record, "artifacts") else {
+        // Both targets now verify the FULL owner. Projection and foreign-root
+        // checks use the same ports as the independently recorded native FULL.
+        let expected = match project.as_str() {
+            "project/V_join_full/null_keys/mysql"
+            | "project/Z_aggregate_joined/full_restricted/mysql" => {
+                let native = project.replace("/mysql", "/postgres");
+                &records
+                    .iter()
+                    .find(|(name, _)| *name == native)
+                    .expect("native FULL")
+                    .1
+            }
+            _ => record,
+        };
+        let Some(Value::Array(wants)) = get(expected, "artifacts") else {
             panic!("artifacts")
         };
         assert_eq!(wants.len(), verified.len(), "{project}: verified artifacts");

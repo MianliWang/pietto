@@ -1007,6 +1007,68 @@ fn stop_checkpoint(attempt: &SQLiteAttempt) {
     }
 }
 
+#[test]
+fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
+    let _build = measured_build();
+    let tmp = scratch("sum-keys");
+    let header = HEADER.replace(
+        "    price: Float",
+        "    price: Float\n    by_id = unique(id)\n    by_flag = unique(ok)\n    by_note = unique(note)",
+    );
+    let document = contract(&[orders(&[("id", 1, 2), ("amount", -10, 10)])]);
+    let rows = |name: &str, second: &str| {
+        database(
+            &tmp.join(name),
+            &["(1, 10, 'a', 1, 1.5)", second],
+            SCHEMA,
+            &[],
+        )
+    };
+    let by_id = rows("duplicate-id.db", "(1, -10, 'b', 0, 0.0)");
+    let by_flag = rows("duplicate-flag.db", "(2, -10, 'b', 1, 0.0)");
+    // Duplicate notes do not matter. Nullable keys do not bound row counts.
+    let valid = rows("valid.db", "(2, -10, 'a', 0, 0.0)");
+    let run =
+        |query: &Arc<CompiledQuery>, path: &Path| handle(query, path, dict(&[]), limits(|_| ()));
+    let columns = &[("s", "int64", true)];
+    for (name, window) in [("group", ""), ("window", " window()")] {
+        let query = compiled(
+            &tmp.join(name),
+            &format!("query q:\n    from orders\n    select s = sum(amount){window}\n"),
+            &document,
+            &header,
+        );
+        let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"));
+        assert_eq!(facts.sum_keys.iter().copied().collect::<Vec<_>>(), [0, 1]);
+        for path in [&by_id, &by_flag] {
+            assert_eq!(
+                coded(&failed(&run(&query, path))),
+                pair("PIE-R2007", "SQLITE_SOURCE_UNIQUE")
+            );
+        }
+        let expected: &[&str] = if window.is_empty() {
+            &["0"]
+        } else {
+            &["0", "0"]
+        };
+        judged(&run(&query, &valid), expected, columns, false);
+    }
+    // Without a cardinality proof these declarations were never obligations.
+    let positive = compiled(
+        &tmp.join("positive"),
+        "query q:\n    from orders\n    where amount > 0\n    select s = sum(amount)\n",
+        &document,
+        &header,
+    );
+    assert!(
+        execution_facts(&positive._template)
+            .unwrap_or_else(|_| panic!("verified"))
+            .sum_keys
+            .is_empty()
+    );
+    judged(&run(&positive, &by_id), &["10"], columns, false);
+}
+
 /// tests/test_execution_api_sqlite_file.py::test_a_stop_between_fetches_still_rolls_back
 #[test]
 fn test_a_stop_between_fetches_still_rolls_back() {

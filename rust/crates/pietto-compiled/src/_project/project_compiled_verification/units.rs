@@ -755,9 +755,10 @@ pub fn verify_compiled_window_stage(
             || (windowing::aggregate_target(family, function)
                 && windowing::aggregate_argument_problem(family, function, &column.arguments)
                     .is_none());
-        let argument_cast = match function {
-            "sum" => Some("pg_catalog.int8"),
-            "avg" => Some("pg_catalog.float8"),
+        let argument_cast = match (family, function) {
+            ("postgres", "sum") => Some("pg_catalog.int8"),
+            ("postgres", "avg") => Some("pg_catalog.float8"),
+            ("mysql", "avg") => Some("DOUBLE"),
             _ => None,
         };
         let argument = column
@@ -771,7 +772,7 @@ pub fn verify_compiled_window_stage(
                 family, function, argument,
             ) {
             Some("SIGNED")
-        } else if function == "sum" {
+        } else if function == "sum" && family == "postgres" {
             Some("pg_catalog.int8")
         } else {
             None

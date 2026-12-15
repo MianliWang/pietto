@@ -90,13 +90,13 @@ Each slice edits the rows it lands.
 | --- | --- |
 | Project and source | An explicit-module project (`schema_version = 2`), or from `0.2.5` for emission and execution a package-root project (`schema_version = 4`, [Compiling a package-root project](../project-package.md#compiling-a-package-root-project)), whose statement reads exactly one source declared `source x: Shape = sqlite.table("name")`, or joins such sources. |
 | Relational shape | One source read, or JOINs of source reads below; its `where` filter, a `group by`, a `having`, an `order by`, a `limit`, and the final projection; over one source read without `group by` or an aggregate, also the windows below. An ungrouped, unaggregated query without windows can use `select distinct` on direct fields of its inputs. No window over grouped or joined rows, `qualify`, relation `let`, read of another table or query, `any(...)` read, set operation, typed VALUES body or table function. |
-| JOINs | `inner`, `left`, `right` and `full join x on ...` read a source bound by `let x = source`, including a self-join. Each match compares a field of `x` to one from an earlier input of the same type (`Int`, `Text`, `Bool` or `Float`). Use `a == b` or `same_value(a, b)`, and combine matches with `and`. A `cross join x` has no `on` clause. Subsequent expressions can read fields of any input. An aggregate over rows a JOIN can repeat still fails `check` with `PIE-S2333`. No asof JOIN, JOIN to a table, query or relation `let`, relationship match or other `on`. |
+| JOINs | `inner`, `left`, `right` and `full join x on ...` read a source bound by `let x = source`, including a self-join. Each match compares a field of `x` to one from an earlier input of the same type (`Int`, `Text`, `Bool` or `Float`). Use `==`, `!=`, `<`, `<=`, `>`, `>=` or `same_value(a, b)`. Combine tests with `and` or `or`. A `cross join x` has no `on` clause. Subsequent expressions can read fields of any input. An aggregate over rows a JOIN can repeat still fails `check` with `PIE-S2333`. No asof JOIN, JOIN to a table, query or relation `let`, relationship match or other `on`. |
 | Columns | Source fields are `Int`, `Text`, `Bool`, `Float` or `Bytes`, each with its compiled nullability. Results follow the projection. |
 | Binary fields | A `Bytes` field only supports direct projection, NULL tests and `==` or `!=` against another `Bytes` field. No parameter, grouping, ordering, DISTINCT, aggregate, JOIN match or window use. |
 | Expressions | In `select`, `where` and `having`: a field of the source, a literal, a query parameter, a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two values of one type, inclusive chains (`lo <= x <= hi`) and nonempty `in` or `not in` lists of one type, `and`, `or`, `not`, `is None` and `is not None`; in `having` and in the `select` of an aggregated relation also an admitted aggregate. In `select` and `where` also `Int` arithmetic (S14): `+`, `-`, `*`, unary `-` and `abs(x)`, whose operands are `Int` fields of the source, `Int` literals and such arithmetic, when the bounds of every result lie inside signed 64 bits (rule 9b). `check` refuses arithmetic in `having` (PIE-S2327) and arithmetic over `group by` keys in the `select` of an aggregated relation that selects no aggregate (PIE-S2319); beside an aggregate, rules 9 and 11 refuse such arithmetic. Arithmetic that reads an aggregate passes `check`, and rule 9 refuses it, beside rules 10 and 11. Unary `+` accepts either numeric type, and unary `-` and `abs` accept `Float`. The calls `sign`, `Text` and `Float` take an `Int`. No binary arithmetic on parameters, aggregates or `Float`, no `/`, `%` or `any(...)` read. A `None` literal can stand for one bound, some but not all list options or a typed branch or argument. |
-| Conditional and scalar expressions | In an ungrouped `select` or `where`, a conditional, `coalesce`, `nullif` or `same_value` over a single type. Text operations are `trim`, `len`, `substr`, `replace`, `concat`, `contains` and `starts_with`. The compiler keeps the [language rules](../language.md#expressions) for arguments, including literal indices of `substr`. Other scalar calls are limited to the numeric forms above. |
-| Aggregates | `count()` and `count(x)`; `count_distinct(x)` of one `Int`, `Text`, `Bool` or `Float` field; `min(x)` and `max(x)` of an `Int` or `Float` field; `avg(x)` of an `Int` field or of admitted `Int` arithmetic (S14); and `sum(x)` of the same whose bounds lie on one side of zero (a field's contract `int_range` with a `min` of 0 or more or a `max` of 0 or less, or arithmetic whose bounds do, rule 35). `count`, `min` and `max` also accept range-proved `Int` row arithmetic. Each other aggregate reads a field directly. `check` refuses `abs` in an aggregate argument (PIE-S2315). |
-| Windows | Each window occupies one result field. The ranking and distribution functions are `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()` and `ntile(n)`. The value functions are `lag(x)`, `lead(x)`, `first_value(x)`, `last_value(x)` and `nth_value(x, n)` over a direct field. For `lag` and `lead` an optional offset may be followed by a literal default. The offset is a nonnegative Int literal, the bucket count and position positive Int literals. The aggregate forms are `count()`, which with no partition or order key takes only the default frame, `range` from `unbounded preceding` to `current row`, where every row is a peer, since another frame counts rows in the order SQLite scans them (D78.16); `count(x)` of any supported field, `min(x)` and `max(x)` of a numeric field, and either `avg(x)` of an `Int` field or `sum(x)` of an `Int` field whose contract `int_range` lies on one side of zero, in a frame that starts at `unbounded preceding` and ends at `current row` or `unbounded following`, the omitted frame included. Each partition and order key is a field of the source; a frame is `rows`, `range` or `groups`, with no `exclude` other than `exclude no others`, which excludes nothing and is left out, and, in `range`, no offset. No named window, other window function, computed value argument, or window result as an `order by` key. |
+| Conditional and scalar expressions | In an ungrouped `select` or `where`, a conditional, `coalesce`, `nullif` or `same_value` over a single type. Text operations are `lower`, `upper`, `trim`, `len`, `substr`, `replace`, `concat`, `contains`, `starts_with`, `ends_with`, bounded `lpad` and literal `like` or `not like`. The compiler keeps the [language rules](../language.md#expressions) for arguments, including literal indices of `substr`. Other scalar calls are limited to the numeric forms above. |
+| Aggregates | `count()` and `count(x)`; `count_distinct(x)` of one `Int`, `Text`, `Bool` or `Float` field; `min(x)` and `max(x)` of an `Int` or `Float` field; `avg(x)` of an `Int` field or of admitted `Int` arithmetic (S14); and `sum(x)` of the same with the proof described below (rule 35). `count`, `min` and `max` also accept range-proved `Int` row arithmetic. Filtered counts and integer sums, group `any` and `all` and ordered `string_agg` are described below. `check` refuses `abs` in an aggregate argument (PIE-S2315). |
+| Windows | Each window occupies one result field. The ranking and distribution functions are `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()` and `ntile(n)`. The value functions are `lag(x)`, `lead(x)`, `first_value(x)`, `last_value(x)` and `nth_value(x, n)` over a direct field. For `lag` and `lead` an optional offset may be followed by a literal default. The offset is a nonnegative Int literal, the bucket count and position positive Int literals. The aggregate forms are `count()`, which with no partition or order key takes only the default frame, `range` from `unbounded preceding` to `current row`, where every row is a peer, since another frame counts rows in the order SQLite scans them (D78.16); `count(x)` of any supported field, `min(x)` and `max(x)` of a numeric field, and either `avg(x)` of an `Int` field or `sum(x)` of an `Int` field with a proof under rule 35, in a frame that starts at `unbounded preceding` and ends at `current row` or `unbounded following`, the omitted frame included. Each partition and order key is a field of the source; a frame is `rows`, `range` or `groups`, with no `exclude` other than `exclude no others`, which excludes nothing and is left out, and, in `range`, no offset. No named window, other window function, computed value argument, or window result as an `order by` key. |
 | Grouping and order | A `group by` key is a field of the source. In an aggregated relation a result field is a `group by` key, an admitted aggregate or a literal (`check` refuses a query parameter there with `PIE-S2355`), and an `order by` key is a selected `group by` key or aggregate; elsewhere an `order by` key is a field of the source. With DISTINCT the field must appear in the selected row. A `limit` is an `Int` literal from 0 to 9223372036854775807. |
 | Parameters | Query header parameters of type `Int`, `Text`, `Bool` or `Float`, optional or not, read in `select`, `where` or `having`. |
 | Literal policy | `preserve` only. |
@@ -132,7 +132,7 @@ null tests (`PIE-S2327`) there, and a `having` without `group by`
 Not in this tier: `Decimal`, `Date`, `Timestamp`, `UUID`, `Json`,
 enum and nested fields; `--literal-policy bind-safe`; arithmetic other than
 that of the expressions row above, `Float` `sum` and `avg`,
-`lower`, `upper`, `ends_with`, `lpad`, regular expressions and `LIKE`, `string_agg`, `median` and `quantile`; the JOINs and windows
+regular expressions, dynamic `like` patterns, `median` and `quantile`; the JOINs and windows
 that the table above leaves out; schema-qualified or attached tables; query
 bundles, saved results, relay, jobs and R2 recovery; and any change to PostgreSQL,
 MySQL or DuckDB SQL bytes, contracts or diagnostics beyond the refusal of a
@@ -149,12 +149,57 @@ windows over grouped or joined rows, and a window `sum` in any frame other
 than one from `UNBOUNDED PRECEDING` to `CURRENT ROW` or
 `UNBOUNDED FOLLOWING`.
 
+### Text patterns and padding
+
+On SQLite, `lower` and `upper` convert ASCII letters only, preserve NULL
+and leave every other character unchanged. For example, comparing
+`lower(name)` with `"école"` does not match `"ÉCOLE"`. Single files use
+the same conversion. No Unicode extension is loaded.
+
+A literal `like` pattern is case-sensitive. The compiler consumes the
+`!` escape, translates `%` and `_` to GLOB wildcards and quotes GLOB's
+own metacharacters. It refuses a translated pattern over 50,000 UTF-8
+bytes or a literal U+FFFD, U+FFFE or U+FFFF in the pattern. SQLite
+cannot distinguish all three while matching. Project inputs exclude NUL.
+`ends_with` accepts text operands and propagates NULL. For `lpad`, use a
+direct text column or literal, a literal width from 0 to 256 and a single
+literal fill character. Padding never shortens a longer string.
+
+### Aggregate inputs and integer sums
+
+A group predicate counts as a match only if it is true. An empty selection
+gives zero for a filtered count or filtered integer sum. For an empty group,
+`any` is false and `all` is true. An ordered `string_agg` takes a direct
+Text field, a literal separator without NUL (the empty string is allowed)
+and one or more direct order keys. The call keeps the written directions
+and ties. Add a unique final key for a reproducible order. It skips NULL
+values and returns NULL if none remain.
+
+Rule 35 applies to each sum, including a filtered integer sum or an
+admitted window sum. An input range on one side of zero suffices.
+A direct field also has one sign per group or partition when it is itself
+a key, or a required filter comparison with zero proves that sign.
+A comparison in one arm of an `or` alone gives no such proof.
+
+A single source without JOINs can instead bound all partial sums. Multiply
+the sizes of the non-null Int and Bool domains in a declared unique key.
+For example, a unique integer ID between 1 and 10 limits the input to
+ten rows. With amounts from −100 through 100 every partial sum is between
+−1000 and 1000 in any scan order. When admission depends on this proof,
+the file route checks each key that supplies a sufficient bound in
+declaration order before executing the statement. This proof imposes
+no check on unrelated keys.
+A nullable key gives no such bound. Execution limits supply no evidence
+for SQL that may run separately.
+
 ## Single files
 
 The same direct-field DISTINCT, inclusive chains, membership lists and
 single-field `count_distinct` apply to single-file SQLite queries over
 one typed SQLite source. They keep the single-file BINARY premise.
-The same conditional and scalar expressions are available there, with
+Single files also admit filtered counts, group tests and ordered `string_agg`.
+They use a literal suffix for `ends_with` and compare the full byte strings.
+They exclude `lpad`, `like` and `not like` on text columns and require
 literal text inputs for `len` and `substr` and a literal search term for
 `replace`. The single-file database premises allow embedded NUL in a
 column, which changes the results of those three functions.
@@ -516,7 +561,7 @@ table in it.
 | 3a | `PIE-B1003` | `rewrite_rules_not_admitted_on_target` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is not `off` | The statement | `SQLite emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6` |
 | 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; SQLite project SQL does not use it` |
 | 5 | `PIE-B1003` | `sqlite_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage other than one source read or JOINs of source reads, its `where` filter, a `group by`, a `having`, an `order by`, a `limit`, its final projection, an admitted direct-field DISTINCT and, over one source read without `group by` or an aggregate, a window stage | The first such stage other than a JOIN of source reads | `use one SQLite source or joins of SQLite sources. Use DISTINCT only on direct fields. The emitter supports windows on one ungrouped source and does not support qualify, set operations, local relations or reads of other queries` |
-| 5a | `PIE-B1003` | `sqlite_join_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission), including an `on` that calls a relationship whose body the plan expands | The JOIN clause, or the statement for a JOIN without one | `use cross join without on, or inner, left, right or full join on == or same_value between fields of one type from the new source and an earlier input. Combine matches with and` |
+| 5a | `PIE-B1003` | `sqlite_join_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission), including an `on` that calls a relationship whose body the plan expands | The JOIN clause, or the statement for a JOIN without one | `use cross join without on, or compare fields of the same type from the new source and an earlier input with ==, !=, <, <=, >, >= or same_value. Combine comparisons with AND or OR` |
 | 5b | `PIE-B1003` | `sqlite_window_not_admitted` | A window is outside the windows of [admission](#admission) other than its `sum` frame: another function, an argument of another type or that is not a field, a named window, a partition or order key that is not a field of the source, a frame with a `range` offset or an `exclude` other than `exclude no others`, a `count()` with no partition or order key in a frame other than the default, or a window over grouped rows; over joined rows, which rule 5 refuses, it also fails for a ranking function, to which the plan gives function modifiers there, and for no other admitted window | The window | `use an inline window over fields of one source without RANGE offsets or exclude. Use literals for offsets, positions, bucket counts and defaults. Use a cumulative or whole-partition frame for avg or sum of an Int field` |
 | 5c | `PIE-B1003` | `sqlite_window_sum_frame_not_admitted` | A window `sum` that rule 5b admits has a frame that does not start at `unbounded preceding` or does not end at `current row` or `unbounded following` | The window | `write a window sum over the frame from unbounded preceding to current row or unbounded following, or omit the frame: SQLite can fail a sliding sum whose every frame fits` |
 | 6 | `PIE-B1003` | `sqlite_source_count_not_admitted` | The statement reads no source, or more than one without a JOIN | The second source read, or the statement | `read one sqlite.table source, or join sqlite.table sources` |
@@ -524,7 +569,7 @@ table in it.
 | 8 | `PIE-B1003` | `sqlite_parameter_not_admitted` | A header parameter's type is not `Int`, `Text`, `Bool` or `Float` | The parameter declaration | `declare Int, Text, Bool or Float parameters, with or without None` |
 | 9 | `PIE-B1003` | `sqlite_expression_not_admitted` | An expression in `select`, `where` or `having`, or arithmetic in an aggregate's argument, is outside the expressions of [admission](#admission), or is a `Text` literal that holds NUL, or an `Int` literal of 9223372036854775808 anywhere but right after a unary `-` | The expression | `use same-type comparisons, inclusive ranges, in lists, logical and NULL tests, conditionals, supported Text calls, sign, Int conversions to Text or Float, numeric signs and abs, or range-proved Int addition, subtraction or multiplication` |
 | 9b | `PIE-B1004` | `int_arithmetic_range_proof_missing` | The bounds of the result of an `Int` `+`, `-`, `*`, unary `-` or `abs` leave signed 64 bits, computed operation by operation from those of its operands, each field read bounded on its own by its contract `int_range` and each literal by its value; this holds for every intermediate result and for the argument of `avg` and `sum` row by row (S14) | The first such operation | `declare int_range bounds that keep every operand and result inside signed 64 bits, or keep this expression in check/plan: SQLite turns an Int overflow into a REAL without an error` |
-| 10 | `PIE-B1003` | `sqlite_aggregate_not_admitted` | An aggregate is outside the aggregates of [admission](#admission), reads anything but one field of the source directly, except the arithmetic that `avg` and `sum` may read, or appears anywhere but as a whole result field, a `having` operand or an `order by` key | The aggregate | `use count or count_distinct of a field, min or max of a numeric field, or avg or sum of an Int field. Only count, min, max, avg and sum accept range-proved Int arithmetic` |
+| 10 | `PIE-B1003` | `sqlite_aggregate_not_admitted` | An aggregate is outside the aggregates of [admission](#admission), or appears anywhere but as a whole result field, a `having` operand or an `order by` key | The aggregate | `use count, count_distinct of a field, min or max of a number, avg or sum of an Int, or a group test or filtered count or sum` |
 | 11 | `PIE-B1003` | `sqlite_projection_not_admitted` | In an aggregated relation, a result field is not a `group by` key, an admitted aggregate or a literal | The result field | `in a relation with group by or an aggregate, select group by keys, aggregates and literals` |
 | 12 | `PIE-B1003` | `sqlite_group_key_not_admitted` | A `group by` key is not a field of the source | The key | `group by fields of the source` |
 | 13 | `PIE-B1003` | `sqlite_order_not_admitted` | An `order by` key is not a field of the source, or, in an aggregated relation, not a selected `group by` key or aggregate | The key | `order by fields of the source, or, with group by or an aggregate, by selected keys and aggregates` |
@@ -549,7 +594,7 @@ table in it.
 | 32 | `PIE-B1002` | `nullability_mismatch` | A field's `nullable` does not fit the field | The source field | `set nullable to false for a non-null field and true for an optional one` |
 | 33 | `PIE-B1002` | `physical_storage_or_domain_mismatch` | A field's `storage` or `domain` is not its logical type's row of the representation table | The source field | `use the SQLite storage and domain of the field's logical type` |
 | 34 | `PIE-B1005` | `field_domain_premise_mismatch` | A field premise disagrees with the field's `domain` | The source field | Existing |
-| 35 | `PIE-B1004` | `sum_int_aggregate_range_proof_missing` | A `sum`, grouped or over a window that rule 5b admits, reads an `Int` field whose `int_range` has a negative `min` and a positive `max`, or a grouped `sum` reads arithmetic whose bounds (rule 9b) do | The aggregate or window | `declare an int_range on one side of zero, or keep this sum in check/plan: SQLite can fail a sum over values of both signs whose result fits` |
+| 35 | `PIE-B1004` | `sum_int_aggregate_range_proof_missing` | No [integer sum proof](#aggregate-inputs-and-integer-sums) applies to this grouped or window sum | The aggregate or window | `declare an int_range on one side of zero, or keep this sum in check/plan: SQLite can fail a sum over values of both signs whose result fits` |
 | 36 | `PIE-B1008` | `plan_ast_correspondence` | The SQL AST breaks a rule of [SQL](#sql) or does not correspond to the plan | None | Existing |
 | 37 | `PIE-B1007` | `sql_byte_limit` | The rendered SQL exceeds `sql_bytes` | None | Existing |
 | 38 | `PIE-B1008` | `artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
@@ -765,8 +810,8 @@ a JOIN input that the statement reads only by its rowid alias, an `INTEGER
 PRIMARY KEY`), whose database is `main` or, unqualified, None; `SELECT`;
 the functions `count`, `min`, `max`, `avg`, `sum`, `row_number`, `rank`,
 `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`,
-`first_value`, `last_value`, `nth_value`, `typeof`, `abs`, `coalesce`, `nullif`, `trim`, `length`, `substr`,
-`replace`, `instr` and `sign`, each under the lower-case name SQLite
+`first_value`, `last_value`, `nth_value`, `typeof`, `abs`, `coalesce`, `nullif`, `trim`, `lower`, `upper`, `length`, `substr`,
+`replace`, `instr`, `glob`, `string_agg` and `sign`, each under the lower-case name SQLite
 reports to the authorizer; the PRAGMA statements of steps 3 and 4, with no
 argument, a source's name or, for `index_xinfo`, the name of an index that
 `index_list` listed for a source, until the statement runs;

@@ -1565,7 +1565,7 @@ read contributes 5, 10 or 19 integer digits for `pg_int2`, `pg_int4` or
 use the narrower proof for a retained exact Int literal. MySQL renders Int
 literals and parameters as `CAST(... AS SIGNED)`, which contributes 20 digits.
 Every retained Int range must fit its signed physical storage. These
-results stay within precision 65 and scale 30. Qualified typed parameters
+results stay within precision 65. MySQL also limits scale to 30. Qualified typed parameters
 participate in the newly admitted mixed Decimal/Int or different-scale
 Decimal pairs; same-scale Decimal parameter pairs remain refused.
 
@@ -1584,7 +1584,7 @@ operation needs direct field or eligible parameter operands, or an Int
 literal. These rules apply independently of the surrounding SELECT items.
 
 PostgreSQL project `sum(Decimal(p, s))` emits only for a direct qualified
-Decimal field with `p + 19 <= 65` and `s <= 30`. It is
+Decimal field with `p + 19 <= 65`. It is
 `CAST(SUM(x) AS pg_catalog.numeric(p + 19, s))`: PostgreSQL returns the exact
 carrier or raises SQLSTATE 22003 when the sum is too wide. Its R13 evidence is
 `{"overflow": "target_checked_decimal_overflow"}`. This cast does not claim a
@@ -1753,32 +1753,15 @@ overflows (about |x| > 1e154) even when the result itself is finite. MySQL
 project SQL keeps all four BLOCKED for an `Int` argument with `PIE-B1003`
 (`stddev_int_not_admitted_on_target`, `variance_int_not_admitted_on_target`,
 `pvariance_int_not_admitted_on_target`, `pstdev_int_not_admitted_on_target`).
-Of a `Float` it emits them (since `0.1.12`, Phase77 S05) in one shape only: the
-single select item of a query or table whose only other clause is `from` one
-source, with no `let`, JOIN, `where`, `group by`, window, `order by`, `limit`,
-DISTINCT, set operation or header parameter (read or not), over one direct
-field declared `Float | None` (`my_double`, nullable). They are
-`STDDEV_SAMP(x)`, `VAR_SAMP(x)`, `VAR_POP(x)` and `STDDEV_POP(x)`, uncast,
-VERIFIED with a nullable `Float` result (`my_double`, `finite_float`) and the
-same R13 evidence `{"overflow": "target_checked_binary64_overflow"}`: MySQL
-fails an overflowing sum of squares with SQLSTATE 22003 (error 1690). The
-shape is that of the emitted statement, so other declarations of the module,
-such as one with a header parameter or one that reads the query, leave it and
-its SQL unchanged. Project emission and its live verifier judge the shape from
-the plan and from the declaration as written, which alone keeps a relation
-`let` (`let x = t`, read through `from x` or not) once the project normalizes
-it. The compiled bundle of such a `let` differs from that of a direct read
-only in source locations, and its emission observation, or that of an unread
-header parameter, only in source locations and the module's digest, so
-compiled replay cannot refuse the `let` and the observation reader neither;
-each judges only what its input records.
-Every other shape keeps its refusal, such as `PIE-B1004`
-(`float_aggregate_finite_result_proof_missing`) beside another aggregate
-and `PIE-B1003` `aggregate_composition_not_admitted_on_target` for
-`coalesce(stddev(x), 0.0)`. A statement in the shape that emission refuses
-for another reason, such as an output label past 256 characters or the
-contract's artifact byte limit, reports the blockers it has without the
-shape, this `PIE-B1004` included.
+MySQL project SQL emits all four on a direct finite DOUBLE field,
+nullable or required. This includes filtered and grouped queries with
+multiple statistics. The functions `STDDEV_SAMP`, `VAR_SAMP`, `VAR_POP` and
+`STDDEV_POP` take uncast arguments. Each result is a nullable `Float`
+(`my_double`, `finite_float`). The same R13 evidence
+`{"overflow": "target_checked_binary64_overflow"}` applies. MySQL fails
+an overflowing sum of squares with SQLSTATE 22003 (error 1690).
+Composition such as `coalesce(stddev(x), 0.0)` still has to pass the
+separate aggregate composition check.
 
 PostgreSQL project SQL emits `median` and `quantile` of one direct `Int` field,
 whose carrier is `int2`, `int4` or `int8`, as
@@ -1901,11 +1884,10 @@ Projects keep these numeric restrictions on all targets.
   and is BLOCKED: `PIE-B1004` `decimal_aggregate_range_proof_missing` on
   PostgreSQL and MySQL, `PIE-B1003` `duckdb_aggregate_not_admitted` on
   DuckDB. In a window it is `PIE-B1004`
-  `decimal_aggregate_range_proof_missing` on PostgreSQL. MySQL refuses
-  `avg` windows with `PIE-B1003`
-  `window_aggregate_approved_non_support_on_mysql`, and DuckDB as every
-  window, with `PIE-B1003` `duckdb_relation_shape_not_admitted` and
-  `duckdb_projection_not_admitted`.
+  `decimal_aggregate_range_proof_missing` on PostgreSQL. A MySQL Decimal
+  `avg` window keeps `PIE-B1003`
+  `window_aggregate_approved_non_support_on_mysql`. DuckDB also refuses
+  a Decimal `avg` window.
 - SQLite has no `Decimal` field: its contracts have no `Decimal` storage,
   and a source with a `Decimal` field is BLOCKED with `PIE-B1003`
   `sqlite_field_type_not_admitted` unless an earlier refusal of the
@@ -1923,8 +1905,9 @@ field (`price * 2.0`, `-price`) outside the
 [E4B's cells](language.md#mysql-float-wider-cells), a `Float` window
 `partition by` or `order by` key, and `group by`, `order by`,
 `select distinct:` and the set forms other than UNION ALL over a window
-`percent_rank` or `cume_dist` result (MySQL has no project `string_agg` or
-FULL JOIN). It also reports
+`percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
+A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
+direct keys and excludes Float equality. MySQL also reports
 BLOCKED `group by` over a `Float` outside the one-source forms that
 [Float values](language.md#float-values) lists (since `0.1.12`),
 `select distinct:` over a `Float`, a Float UNION DISTINCT, INTERSECT or

@@ -2677,3 +2677,34 @@ selected engine's own pattern rules. SQLite has no such builtin here.
 For MySQL UUID parameters accept the observed binary type code 253 only
 with proof of parameter origin and a sixteen-byte value. A direct UUID
 column still requires 254. The existing window result checks stay separate.
+
+The next batch follows the owner's order of DuckDB relation composition,
+SQLite expressions and integer proofs, MySQL analytical queries, then
+cross-target type limits. Keep joins and collection expansion explicit.
+Do not infer a join from a projected path. The same query must distinguish
+an empty collection, a NULL collection and a collection containing NULL
+when the operation observes that difference.
+
+- DuckDB preserves each input binding through derived relations and set
+  operations. Keep the existing simple form when it already works.
+  An outer join extends nullability. A scalar subquery with more than one
+  row fails instead of choosing a row.
+- Use SQLite's native ASCII case conversion even for non-ASCII inputs.
+  No extension is required. For a sum, SQL generation needs a proof about
+  every partial sum. When a unique key supplies a row bound, the file
+  route must verify each supporting key before reading query results.
+- Emulate MySQL FULL JOIN only when every match requires a proved
+  cross-side equality. UNION ALL retains duplicate matches. Check both
+  limits of signed integer window sums. Keep floating window sums and
+  averages and integer variance closed where binary64 can lose a result.
+- The owner amended D70.05 for verified table-free MySQL VALUES. Allow
+  emission, export and execution. An empty source graph requires a
+  VALUES input and no physical or retained source or table function.
+  Keep deployment, transaction, binding and result checks. R2 still
+  requires a recovery coordinate.
+- The owner amended D70.01 for Decimal parameters. Check the source
+  against `1 <= p <= 65` and `0 <= s <= p`. Check the representation at
+  emission, including unread parameters. PostgreSQL uses both limits
+  above, DuckDB requires `p <= 38` and MySQL requires `s <= 30`.
+  A common scale ceiling loses valid fractions. Rounding to a smaller
+  scale changes the value. Reject a target that cannot carry the type.

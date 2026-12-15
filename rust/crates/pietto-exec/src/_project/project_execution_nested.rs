@@ -911,10 +911,11 @@ pub fn _measure(
                 let (Some(precision), Some(scale)) = (int("precision"), int("scale")) else {
                     return Ok(_resource()?);
                 };
-                if !(1..=65).contains(&precision) || !(0..=precision.min(30)).contains(&scale) {
+                if !(1..=65).contains(&precision) || !(0..=precision).contains(&scale) {
                     return Ok(_resource()?);
                 }
-                precision + 1 + i64::from(scale > 0)
+                // Include the leading zero when every declared digit is fractional.
+                precision + 1 + i64::from(scale > 0) + i64::from(scale == precision)
             }
             "Int" => 20,
             "Bool" => 5,

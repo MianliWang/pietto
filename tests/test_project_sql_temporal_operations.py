@@ -127,7 +127,7 @@ def test_source_and_derived_dates_group_count_distinct_and_compare(tmp_path, tar
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_date_join_keys_admit_inner_left_right_and_refuse_full(tmp_path, target):
+def test_date_join_keys_follow_each_targets_equality_domain(tmp_path, target):
     contract = json.loads(
         probe.fixture(target, "T_row_direct", "table_preserve")["contract"]
     )
@@ -162,22 +162,23 @@ def test_date_join_keys_admit_inner_left_right_and_refuse_full(tmp_path, target)
             probe.encoded(contract).decode(),
         )
         public = probe.decode_public(data)
-        if kind != "full join":
+        if kind != "full join" or not pg:
             assert public["status"] == "VERIFIED", public["blockers"]
+            if kind == "full join":
+                assert " UNION ALL " in public["sql"]
+                assert public["columns"][0]["nullable"] is True
             continue
         assert public["status"] == "BLOCKED"
         assert _blockers(public) == [
             (
                 "PIE-B1003",
-                "full_join_equality_outside_reviewed_int_domain"
-                if pg
-                else "mysql_full_join_approved_non_support",
+                "full_join_equality_outside_reviewed_int_domain",
             )
         ]
 
 
-# D76.02 E1: only the JOIN ports a relation reads keep FULL and CROSS JOINs
-# beside a Timestamp or UUID field closed (PIE-B1003); MySQL has no FULL JOIN.
+# Only the JOIN ports a relation reads restrict PostgreSQL FULL and both
+# targets' CROSS JOINs beside a Timestamp or UUID field.
 JOIN_READS = {
     "select_timestamp": (
         "full join r on rows.id == r.id",
@@ -213,19 +214,19 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             "    select:\n        a = rows.id\n        b = r.id\n",
             entry="query result:",
         )
-        if (target, kind) == ("mysql", "full"):
-            assert _blockers(public) == [
-                ("PIE-B1003", "mysql_full_join_approved_non_support")
-            ]
-            continue
         assert public["status"] == "VERIFIED", public["blockers"]
         relation = (
             '"public"."phase66 safe int source" AS "m1"'
             if target == "postgres"
             else "`phase66`.`phase66 safe int source` AS `m1`"
         )
-        assert f" {spelled} {relation}" in public["sql"]
-        if kind == "full":
+        if (target, kind) == ("mysql", "full"):
+            for arm in ("LEFT JOIN", "RIGHT JOIN"):
+                assert f" {arm} {relation}" in public["sql"]
+            assert public["sql"].count(" UNION ALL ") == 1
+        else:
+            assert f" {spelled} {relation}" in public["sql"]
+        if kind == "full" and target == "postgres":
             assert public["sql"].count(' ON ("m0"."id" = "m1"."id")') == 1
         assert [column["label"] for column in public["columns"]] == ["a", "b"]
     for name, (join, tail) in JOIN_READS.items():
@@ -235,6 +236,11 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             f"    from rows\n    let r = rows\n    {join}\n" + tail,
             entry="query result:",
         )
+        if target == "mysql" and join.startswith("full"):
+            assert public["status"] == "VERIFIED", public["blockers"]
+            assert " UNION ALL " in public["sql"]
+            assert public["columns"][0]["nullable"] is True
+            continue
         assert public["status"] == "BLOCKED", name
         assert _blockers(public) == refused, name
 

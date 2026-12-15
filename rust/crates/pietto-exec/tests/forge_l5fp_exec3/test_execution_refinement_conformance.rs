@@ -34,15 +34,44 @@ fn test_complete_admitted_family_correspondence() {
     let cases = keys("rows/");
     assert_eq!(cases.len(), 92);
     for key in cases {
+        if key == "rows/V_join_full/null_keys/mysql" {
+            use pietto_emit::_project::project_sql_emission_paired::closed;
+            use pietto_exec::_project::project_public_execution::{emit_live, live_template};
+            use pietto_exec::_project::project_public_r2_proposal::_refuse_unqualified;
+            use pyvalue::PyStr;
+
+            // The recorded refusal still applies to recovery. Ordinary execution
+            // uses two outer joins and preserves both sets of unmatched NULLs.
+            let (root, legacy) = closed(|| super::common::built_at(&key));
+            assert_eq!(legacy.status, "BLOCKED");
+            let (outcome, main_emits, _) = emit_live(
+                &PyStr::from(root.to_str().expect("UTF-8")),
+                &PyStr::from("main.pietto"),
+                "query",
+                &PyStr::from("result"),
+                "mysql",
+                &PyStr::from("contract.json"),
+                "preserve",
+            )
+            .expect("live emission");
+            let template = live_template(&outcome, &crate::forge::supported())
+                .expect("live template")
+                .expect("verified");
+            let sql =
+                std::str::from_utf8(&template.artifact.fields().rendered().sql).expect("UTF-8");
+            assert!(sql.contains(" LEFT JOIN ") && sql.contains(" RIGHT JOIN "));
+            assert!(sql.contains(" UNION ALL ") && sql.contains(" IS NULL"));
+            assert_eq!(main_emits, Some(false));
+            assert_py_err!(
+                _refuse_unqualified("mysql", main_emits),
+                ["ValueError"],
+                "^PUBLIC_R2_UNQUALIFIED_FORM$"
+            );
+            continue;
+        }
         let outcome = super::common::built(&key);
         if outcome.status == "BLOCKED" {
-            assert!(
-                [
-                    "rows/V_join_full/null_keys/mysql",
-                    "rows/A_window_groups/exclude/mysql"
-                ]
-                .contains(&key.as_str())
-            );
+            assert_eq!(key, "rows/A_window_groups/exclude/mysql");
             continue;
         }
         let artifact = artifact(&outcome);

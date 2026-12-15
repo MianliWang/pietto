@@ -160,6 +160,7 @@ fn predicate(v: &Value) -> Option<d::Predicate> {
 
 fn select(v: &Value) -> d::DuckDBSelect {
     d::DuckDBSelect {
+        stages: None,
         distinct: false,
         decimal_sums: Default::default(),
         float_aggregates: Default::default(),
@@ -309,17 +310,17 @@ fn duckdb_sql_matches_oracle() {
     let (mut cases, mut rendered) = (0, 0);
     for (line_no, line) in text.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("a record");
-        let ast = Arc::new(select(get(&record, "ast")));
+        let ast = select(get(&record, "ast"));
         let fields = i(get(&record, "fields"));
         let labels: Vec<String> = arr(get(&record, "labels")).iter().map(s).collect();
         let at = format!("line {}", line_no + 1);
         assert_eq!(ast.nodes(), i(get(&record, "nodes")), "nodes, {at}");
-        let mut expanded = (*ast).clone();
+        let mut expanded = ast.clone();
         let paired = expanded.r#where.as_mut().is_some_and(split_field_pairs)
             | expanded.having.as_mut().is_some_and(split_field_pairs);
         let expected = if paired {
             assert!(!b(get(&record, "rules")), "historical field pair, {at}");
-            d::ast_rules_hold(&Arc::new(expanded), fields, &labels)
+            d::ast_rules_hold(&expanded, fields, &labels)
         } else {
             b(get(&record, "rules"))
         };

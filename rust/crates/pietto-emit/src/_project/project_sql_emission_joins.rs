@@ -179,6 +179,48 @@ pub struct JoinBody {
 }
 
 impl JoinBody {
+    /// In a conjunction of ordinary cross-input equalities the key from
+    /// the earlier input can be NULL in the RIGHT arm only on an orphan.
+    /// Use the resolved scope, even when the author wrote the keys in reverse.
+    pub(super) fn mysql_full_left_key(&self) -> Option<&StageColumn> {
+        let (a, b) = if let Some(pair) = self.equalities.first() {
+            (
+                (pair.left_scope.as_ref()?, &*pair.left),
+                (pair.right_scope.as_ref()?, &*pair.right),
+            )
+        } else {
+            let mut node = self.predicate.as_ref()?;
+            loop {
+                let RowValue::SQLOperation(op) = node else {
+                    return None;
+                };
+                if op.kind == "logical" {
+                    node = op.operands.first()?;
+                    continue;
+                }
+                let [
+                    RowValue::SQLStageReference(x),
+                    RowValue::SQLStageReference(y),
+                ] = op.operands.as_slice()
+                else {
+                    return None;
+                };
+                break (
+                    (x.scope.as_ref()?, &*x.column),
+                    (y.scope.as_ref()?, &*y.column),
+                );
+            }
+        };
+        let (left, right) = &self.inputs;
+        if Arc::ptr_eq(a.0, &left.symbol) && Arc::ptr_eq(b.0, &right.symbol) {
+            Some(a.1)
+        } else if Arc::ptr_eq(b.0, &left.symbol) && Arc::ptr_eq(a.0, &right.symbol) {
+            Some(b.1)
+        } else {
+            None
+        }
+    }
+
     /// `unit.join.kind` on either path.
     pub fn kind(&self) -> AuthoredJoinKind {
         match &self.join {
@@ -737,8 +779,9 @@ pub fn full_admissible(
     predicate: Option<&RowValue>,
     family: &str,
 ) -> Option<(&'static str, &'static str)> {
-    if family != "postgres" {
-        return Some(("PIE-B1003", "mysql_full_join_approved_non_support"));
+    let unsupported = Some(("PIE-B1003", "mysql_full_join_approved_non_support"));
+    if !rows::extended_expressions(family) {
+        return unsupported;
     }
     let mut leaves: Vec<(Arc<Realization>, Arc<Realization>)> = equalities
         .iter()
@@ -749,7 +792,38 @@ pub fn full_admissible(
             )
         })
         .collect();
-    if let Some(problem) = _condition_equalities(ast, predicate, &mut leaves) {
+    let condition = _condition_equalities(ast, predicate, &mut leaves);
+    if family == "mysql" {
+        if condition.is_some()
+            || leaves.is_empty()
+            || !leaves.iter().all(|(left, right)| {
+                left.tag == right.tag
+                    && [left, right].into_iter().all(|v| match v.tag.as_str() {
+                        "Int" | "Bool" | "Text" => grouping::mysql_distinct_member(v),
+                        "Decimal" => {
+                            rows::_decimal_parameters(family, v).is_some()
+                                && left.storage == right.storage
+                        }
+                        "Date" | "Timestamp" | "UUID" => {
+                            grouping::grouping_problem(v).is_none()
+                                && v.storage.get("kind").is_some_and(|k| {
+                                    ["my_date", "my_datetime", "my_uuid_bytes"]
+                                        .iter()
+                                        .any(|kind| rows::str_is(k, kind))
+                                })
+                        }
+                        "Bytes" => {
+                            rows::document_or_bytes_carrier(family, "Bytes", &v.storage, &v.domain)
+                        }
+                        _ => false,
+                    })
+            })
+        {
+            return unsupported;
+        }
+        return None;
+    }
+    if let Some(problem) = condition {
         return Some(problem);
     }
     if leaves.is_empty() {

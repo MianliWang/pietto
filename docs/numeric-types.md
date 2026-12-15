@@ -31,12 +31,9 @@ and `min(amount)` returns `0.00`.
   so `id + 1` on a 32-bit column can produce 2147483648. Reading `id`
   directly keeps its storage width. A true 64-bit overflow still fails.
 - `Decimal(p, s)` has `p` total digits and `s` fractional digits.
-  The type syntax admits `1 ≤ p ≤ 65` and `0 ≤ s ≤ p`. PostgreSQL and
-  MySQL project contracts here require `s ≤ 30`. The DuckDB Arrow
-  route requires `p ≤ 38` for fields. A query parameter also requires
-  `s ≤ 30`, including on DuckDB.
-  For example, DuckDB can read a `Decimal(38, 38)` field but the query
-  header rejects a parameter of that type. A PostgreSQL column declared
+  Both source fields and query parameters require `1 ≤ p ≤ 65` and
+  `0 ≤ s ≤ p`. Emission then checks the selected target's limits.
+  A PostgreSQL column declared
   simply `numeric` gives no fixed precision and scale to copy.
 - Use `Float` only when binary floating-point approximation is acceptable.
   Keep money in fixed-point form when it must be exact.
@@ -55,6 +52,27 @@ and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 | `avg(amount)` | Blocked | Blocked | Blocked |
 | `sum` of a signed 64-bit field | Checked signed 64-bit result | Checked signed 64-bit result for [admitted forms](language.md#mysql-project-sumint-forms) | Checked signed 64-bit result |
 | `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Approximate `Float` |
+
+### Choosing a precision and scale
+
+The table compares exact casts on PostgreSQL 18.6, MySQL 8.4.12 and DuckDB
+2.0.1. Each test cast a string with `s` ones after the decimal point and
+compared the full returned value. These are also the width limits Pietto
+applies to otherwise supported fixed-point fields and query parameters.
+
+| Declaration | PostgreSQL | MySQL | DuckDB |
+| --- | --- | --- | --- |
+| `Decimal(30, 30)` | exact | exact | exact |
+| `Decimal(31, 31)`, `Decimal(38, 38)` | exact | scale exceeds 30 | exact |
+| `Decimal(39, 31)`, `Decimal(65, 65)` | exact | scale exceeds 30 | precision exceeds 38 |
+| `Decimal(65, 30)` | exact | exact | precision exceeds 38 |
+
+Choose `p ≤ 38` and `s ≤ 30` when all three targets must store the same
+type. For example, `Decimal(38, 38)` represents a fraction strictly between
+−1 and 1. A DuckDB query can bind that parameter in a comparison with a
+field of the same type. A MySQL project can check the declaration, but
+emission rejects the parameter even if it is unused. Reducing its scale
+would discard significant digits. No target rounds it to fit.
 
 ### Multiplying money by an integer on MySQL
 

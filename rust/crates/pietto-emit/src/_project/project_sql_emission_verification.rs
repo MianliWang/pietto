@@ -3011,7 +3011,7 @@ pub fn resolved_row_realization(
             }
             _ => return Err("decimal operator"),
         };
-        if precision > 65 || scale > 30 {
+        if precision > 65 || (family != "postgres" && scale > 30) {
             return Err("decimal result outside physical range");
         }
         let storage_kind = if family == "postgres" {
@@ -4075,7 +4075,8 @@ pub fn _aggregate_result_realization(
             || !nullable_true
             || family != "postgres"
                 // S02, S03: the guarded SUM of a BIGINT or INT (MC G1).
-                && !(family == "mysql" && argument.is_some_and(_mysql_guarded_argument))
+                && !(family == "mysql" && argument.is_some_and(|a| _mysql_guarded_argument(a)
+                    || window && !a.binding && a.storage == dict(&[("kind", "my_smallint")])))
         {
             return Err("sum result domain");
         }
@@ -5043,7 +5044,7 @@ pub fn _verify_window_column(
     let control_realization = control_read
         .as_ref()
         .and_then(|read| read.realization.as_deref());
-    let argument_cast = if ["sum", "avg"].contains(&function) {
+    let argument_cast = if function == "avg" || function == "sum" && family == "postgres" {
         grouping::argument_cast(family, function, control_realization)
     } else {
         None
@@ -5054,7 +5055,7 @@ pub fn _verify_window_column(
         || grouping::mysql_widened_extremum(family, function, control_realization)
     {
         Some("SIGNED")
-    } else if function == "sum" {
+    } else if function == "sum" && family == "postgres" {
         Some("pg_catalog.int8")
     } else {
         None
@@ -6265,6 +6266,7 @@ pub fn _verify_row_value(
                 decimal,
             );
             if parameter.decimal != decimal
+                || request.family == "mysql" && decimal.is_some_and(|(_, s)| s > 30)
                 || !expected.is_ok_and(|e| _same_realization(&read.realization, &e))
             {
                 return Err("parameter read realization");
@@ -12978,10 +12980,52 @@ mod row_bytes {
         }
 
         /// One stage body: its columns, its scan (or MySQL's ranked rows), then its tail.
+        fn window_guard_projection(&mut self, body: &RowBody, alias: &str) -> Check<()> {
+            let block = sub(&body.block.r#ref());
+            self.syn("checked_select", &block, "SELECT ")?;
+            for (position, column) in body.columns.iter().enumerate() {
+                let export = export_subject(column);
+                if position > 0 {
+                    self.syn("separator", &export, ", ")?;
+                }
+                let label = column_label(column)?;
+                let read = |s: &mut Self| {
+                    s.ident("checked_scope", &export, alias)?;
+                    s.syn("checked_qualifier", &export, ".")?;
+                    s.ident("checked_column", &export, label)
+                };
+                if let RowColumn::Window(c) = column
+                    && c.function == "sum"
+                {
+                    let subject = sub(&c.window.r#ref());
+                    self.syn("frame_guard_open", &subject, "CASE WHEN ")?;
+                    read(self)?;
+                    self.syn("frame_guard_high", &subject, " > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN ")?;
+                    read(self)?;
+                    self.syn("frame_guard_low", &subject, " < -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(")?;
+                    read(self)?;
+                    self.syn("frame_guard_close", &subject, " AS SIGNED) END")?;
+                } else {
+                    read(self)?;
+                }
+                self.syn("alias", &export, " AS ")?;
+                self.ident("label", &export, label)?;
+            }
+            self.syn("checked_from", &block, " FROM (")
+        }
+
         fn select(&mut self, body: &RowBody) -> Check<()> {
             let _frame = crate::frames::enter("select");
             let scan = &body.scan;
             let alias = scan.symbol().name.as_str();
+            let guarded = self.family == "mysql"
+                && body
+                    .columns
+                    .iter()
+                    .any(|column| matches!(column, RowColumn::Window(c) if c.function == "sum"));
+            if guarded {
+                self.window_guard_projection(body, alias)?;
+            }
             let stage = body.aggregation.as_deref();
             let ranked = grouping::ranked_body(self.family, stage);
             let ranks: Vec<(Arc<AggregateValueColumn>, String)> = match stage {
@@ -13066,7 +13110,13 @@ mod row_bytes {
             } else {
                 self.scan_from(scan, alias)?;
             }
-            self.select_tail(body, alias)
+            self.select_tail(body, alias)?;
+            if guarded {
+                let block = sub(&body.block.r#ref());
+                self.syn("checked_alias", &block, ") AS ")?;
+                self.ident("checked_input", &block, alias)?;
+            }
+            Ok(())
         }
 
         fn scan_from(&mut self, scan: &Scan, alias: &str) -> Check<()> {
@@ -14101,6 +14151,22 @@ mod row_bytes {
         }
 
         fn join_select(&mut self, unit: &JoinBody) -> Check<()> {
+            if self.family != "mysql" || unit.kind() != AuthoredJoinKind::Full {
+                return self.join_arm(unit, unit.kind());
+            }
+            let reference = sub(&unit.join.r#ref());
+            let key = unit.mysql_full_left_key().ok_or("missing FULL key")?;
+            self.join_arm(unit, AuthoredJoinKind::Left)?;
+            self.syn("full_union", &reference, " UNION ALL ")?;
+            self.join_arm(unit, AuthoredJoinKind::Right)?;
+            self.syn("full_orphan", &reference, " WHERE ")?;
+            self.ident("full_key_scope", &reference, &unit.inputs.0.symbol.name)?;
+            self.syn("full_key_qualifier", &reference, ".")?;
+            self.ident("full_key_column", &sub(&key.terminal), &key.name)?;
+            self.syn("full_key_null", &reference, " IS NULL")
+        }
+
+        fn join_arm(&mut self, unit: &JoinBody, kind: AuthoredJoinKind) -> Check<()> {
             let reference = sub(&unit.join.r#ref());
             let (left, right) = &unit.inputs;
             // An Unnest is only the right input of a CROSS, INNER or LEFT JOIN.
@@ -14145,7 +14211,7 @@ mod row_bytes {
             self.syn("from", &reference, " FROM ")?;
             self.join_relation(left)?;
             let Some(membership) = unit.membership else {
-                let kind = NATIVE_KINDS(unit.kind()).ok_or("KeyError: join kind")?;
+                let kind = NATIVE_KINDS(kind).ok_or("KeyError: join kind")?;
                 self.syn("join_kind", &reference, &format!(" {kind} "))?;
                 self.join_relation(right)?;
                 if unit.kind() != AuthoredJoinKind::Cross {
@@ -14675,12 +14741,13 @@ impl<'a> Expectations<'a> {
                     );
                 }
                 RowColumn::Window(column) => {
-                    // Q1 over a window: a PostgreSQL SUM(Int), as a grouped one.
-                    let evidence: &[&str] = if column.function == "sum" && family == "postgres" {
-                        &[TARGET_CHECKED]
-                    } else {
-                        &[]
-                    };
+                    // A checked signed-64 sum, including a guarded MySQL frame sum.
+                    let evidence: &[&str] =
+                        if column.function == "sum" && matches!(family, "postgres" | "mysql") {
+                            &[TARGET_CHECKED]
+                        } else {
+                            &[]
+                        };
                     let policy = || Subject::from(&column.window.policy);
                     self.operated(
                         "window_computation",

@@ -644,6 +644,31 @@ pub fn _verify_execution_structure(
     Ok(())
 }
 
+/// After compiled-plan verification a closed VALUES query is the only
+/// MySQL plan that may qualify with no physical inputs.
+pub(super) fn mysql_values_only(request: &ExecutionRequest) -> bool {
+    let ArtifactFields::Compiled(artifact) = request.artifact.fields() else {
+        return false;
+    };
+    let plan = &artifact.request;
+    if request.route != "mysql_rows"
+        || plan.family != "mysql"
+        || !plan.sources.is_empty()
+        || request.source_requirement.is_some()
+    {
+        return false;
+    }
+    let mut values = false;
+    for address in plan.verification.completed.root.records.keys() {
+        match address.kind.as_str() {
+            "values" => values = true,
+            "source" | "table_function" => return false,
+            _ => {}
+        }
+    }
+    values
+}
+
 /// py: `_project/project_execution.py:458`
 /// The route's own deployment premise of a compiled request.
 pub fn _verify_compiled_premise(request: &ExecutionRequest) -> Result<(), ExecutionError> {
@@ -665,9 +690,7 @@ pub fn _verify_compiled_premise(request: &ExecutionRequest) -> Result<(), Execut
                 // D70.05: generate_series is PostgreSQL only, joined or not.
                 return Err(ExecutionError::new("MYSQL_TABLE_FUNCTION_ROUTE"));
             }
-            if a.request.sources.is_empty() {
-                // D70.05: a statement reading no physical relation has no non-vacuous MySQL
-                // source qualification in this phase.
+            if a.request.sources.is_empty() && !mysql_values_only(request) {
                 return Err(ExecutionError::new("MYSQL_ZERO_SOURCE_ROUTE"));
             }
             verify_deployment(request, true)

@@ -95,6 +95,8 @@ def test_check_and_emission_are_separate_per_target(tmp_path: Path) -> None:
     _project(tmp_path, "postgres")
     _report(tmp_path, "postgres", "VERIFIED", True, None)
     _project(tmp_path, "mysql")
+    _report(tmp_path, "mysql", "VERIFIED", True, None)
+    _project(tmp_path, "mysql", BODY.replace("==", "<"))
     result = _report(tmp_path, "mysql", "BLOCKED", True, "unsupported")
     assert [b["detail"] for b in result["sql_emission"]["blockers"]] == [
         "mysql_full_join_approved_non_support"
@@ -129,7 +131,7 @@ def test_parameterized_query_reports_only_capabilities(tmp_path: Path) -> None:
 def test_only_explicit_non_support_counts(
     tmp_path: Path, dialect: str, limitation: str
 ) -> None:
-    _project(tmp_path, dialect)
+    _project(tmp_path, dialect, BODY.replace("==", "<") if dialect == "mysql" else BODY)
     path = tmp_path / "contract.json"
     contract = json.loads(path.read_bytes())
     contract["target"]["release"] = "17.0"

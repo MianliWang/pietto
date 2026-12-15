@@ -135,6 +135,57 @@ def test_mysql_round_replays_signed_literal_operands(tmp_path, policy):
     _assert_mysql_replays(tmp_path, "query", "result", policy)
 
 
+@pytest.mark.parametrize(
+    "variant", ["full_bound", "frame_bound", "wide_limits", "spread_grouped"]
+)
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+def test_mysql_join_frame_and_statistics_replay(tmp_path, variant, policy):
+    import _pietto_sql_emission as probe
+
+    source, contract = probe.mysql_analytics(variant)
+    probe.write_case(tmp_path, source)
+    (tmp_path / "contract.json").write_bytes(probe.encoded(contract))
+    _assert_mysql_replays(tmp_path, "query", "result", policy)
+
+
+def test_mysql_statistics_recheck_the_input_type_on_bundle_load(tmp_path):
+    import hashlib
+
+    from pietto import execution
+
+    import _pietto_sql_emission as probe
+
+    # Both aggregates would expose a nullable Float. Only AVG accepts this
+    # integer input, even with an otherwise consistent description and pin.
+    source = (
+        probe.AGGREGATE_HEADER.format(target="mysql")
+        + """query result:
+    from agg
+    group by key
+    select key, d = avg(value)
+"""
+    )
+    contract = probe.aggregate_fixture("mysql", "X_aggregate_grouped", "hidden")
+    probe.write_case(tmp_path, source)
+    (tmp_path / "contract.json").write_text(contract["contract"], encoding="utf-8")
+    bundle = _assert_mysql_replays(tmp_path, "query", "result", "preserve")
+    assert bundle.payload.count(b'"avg"') == 1
+    payload = bundle.payload.replace(b'"avg"', b'"stddev"')
+    pin = hashlib.sha256(
+        b"pietto.compiled-execution.content.v1\0"
+        + len(payload).to_bytes(8, "big")
+        + payload
+    ).hexdigest()
+    with pytest.raises(execution.RequestRejected) as error:
+        execution.load_bundle(
+            payload,
+            expected_pin=pin,
+            accepted_producer=bundle.producer,
+            accepted_compatibility=bundle.compatibility,
+        )
+    assert error.value.detail == "COMPILED_AGGREGATE_ARGUMENT"
+
+
 def _assert_mysql_replays(directory, kind, name, policy):
     from pietto import execution
 
@@ -155,3 +206,4 @@ def _assert_mysql_replays(directory, kind, name, policy):
         accepted_compatibility=bundle.compatibility,
     )
     assert execution.export_bundle(loaded).payload == bundle.payload
+    return bundle

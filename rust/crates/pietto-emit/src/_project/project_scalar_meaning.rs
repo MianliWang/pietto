@@ -590,7 +590,7 @@ pub fn _read_refs(plan: &ProjectSQLPlan) -> HashSet<Arc<Ref>> {
 
 /// py: `_project/project_scalar_meaning.py:290`
 /// Accept only source-identified Q3 carriers through existing row operations.
-pub fn operations_admitted(bundle: &ScalarMeaningBundle) -> bool {
+pub fn operations_admitted(bundle: &ScalarMeaningBundle, family: &str) -> bool {
     use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
     let Verification::ProjectSQLPlanVerification(verification) = &bundle.verification else {
         return false;
@@ -610,6 +610,11 @@ pub fn operations_admitted(bundle: &ScalarMeaningBundle) -> bool {
     if temporal_join_ports
         && plan.joins.iter().any(|join| {
             !matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
+                // Each arm of a proved MySQL FULL reads the very same
+                // identified columns as an admitted LEFT or RIGHT JOIN.
+                && !(join.kind == Kind::Full
+                    && family == "mysql"
+                    && super::project_sql_emission_rows::extended_expressions(family))
                 && !(join.kind == Kind::Cross
                     && plan
                         .unnests

@@ -85,41 +85,51 @@ fn compatibility_of(line: &Value) -> Vec<CompiledValue> {
         .collect()
 }
 
+/// These recorded refusals now export under the dump's compatibility
+/// identity. Keep each exact payload and all five independent refusal checks.
+fn admitted_mysql(id: &str) -> Option<Value> {
+    let (kind, length, pin, producer) = match id {
+        "project/V_row_blocked/bool_comparison/mysql" => (
+            "table",
+            17559,
+            "583a0d920bc980d0aaa8ff4f37ea931288c100c3c26e947da4f6bd376a3f3d5e",
+            "92bdcb9e29c6922b038f87b6365069210920fd5e80665fcc86654ac995e9c05e",
+        ),
+        "project/V_aggregate_blocked/spread_float/mysql" => (
+            "query",
+            33751,
+            "34099c20818894e80c4e0e6960d6148dbc78d8f57d428805a0ba08aa112a91ce",
+            "00cc3476877e40aefdf5c9af540809c9dd1cff02de7abb1b2f2848abd12d1dcb",
+        ),
+        _ => return None,
+    };
+    let json = format!(
+        r#"{{
+            "status": "VERIFIED",
+            "main_emits": false,
+            "live": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}},
+            "export": {{"value": [
+                {length}, "{pin}", "{producer}",
+                "7b87e7b41085301c44f1a06afa3bdec26c3060837f2e24fabfbc208aa9c7eeae"
+            ]}},
+            "load": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}},
+            "refusals": {{
+                "identity": {{"error": ["CompiledError","PUBLIC_BUNDLE_CODE_IDENTITY"]}},
+                "empty": {{"error": ["CompiledError","PUBLIC_BUNDLE_SIZE"]}},
+                "pin": {{"error": ["CompiledError","COMPILED_CONTENT_PIN"]}},
+                "producer": {{"error": ["CompiledError","COMPILED_COMPATIBILITY"]}},
+                "truncated": {{"error": ["CompiledError","COMPILED_JSON"]}}
+            }}
+        }}"#
+    );
+    Some(loads(&PyStr::from(json.as_str()), &mut Hooks::default()).expect("MySQL bundle facts"))
+}
+
 /// Each recorded stage of one input, as (stage, got, want).
 fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
     let field = |key: &str| s(get(line, key).expect(key));
-    // The dump predates MySQL Bool equality. With the dump's compatibility
-    // identity this table now bundles, but the recovery profile still refuses
-    // it. Keep the exported identity and all five refusal checks just as
-    // specific as for the tables the original oracle could export.
-    let boolean = (field("id") == "project/V_row_blocked/bool_comparison/mysql").then(|| {
-        loads(
-            &PyStr::from(
-                r#"{
-                    "status": "VERIFIED",
-                    "main_emits": false,
-                    "live": {"value": ["main.pietto","table","result","mysql","8.4.12","preserve",[],[]]},
-                    "export": {"value": [
-                        17559,
-                        "583a0d920bc980d0aaa8ff4f37ea931288c100c3c26e947da4f6bd376a3f3d5e",
-                        "92bdcb9e29c6922b038f87b6365069210920fd5e80665fcc86654ac995e9c05e",
-                        "7b87e7b41085301c44f1a06afa3bdec26c3060837f2e24fabfbc208aa9c7eeae"
-                    ]},
-                    "load": {"value": ["main.pietto","table","result","mysql","8.4.12","preserve",[],[]]},
-                    "refusals": {
-                        "identity": {"error": ["CompiledError","PUBLIC_BUNDLE_CODE_IDENTITY"]},
-                        "empty": {"error": ["CompiledError","PUBLIC_BUNDLE_SIZE"]},
-                        "pin": {"error": ["CompiledError","COMPILED_CONTENT_PIN"]},
-                        "producer": {"error": ["CompiledError","COMPILED_COMPATIBILITY"]},
-                        "truncated": {"error": ["CompiledError","COMPILED_JSON"]}
-                    }
-                }"#,
-            ),
-            &mut Hooks::default(),
-        )
-        .expect("MySQL Bool comparison facts")
-    });
-    let expected = boolean.as_ref().unwrap_or(line);
+    let admitted = admitted_mysql(&field("id"));
+    let expected = admitted.as_ref().unwrap_or(line);
     let want = |key: &str| get(expected, key).cloned().unwrap_or(Value::Null);
     let supported = compatibility_of(line);
     let mut out = Vec::new();
@@ -194,7 +204,8 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
     ));
     let other = "0".repeat(64);
     let truncated = &payload[..payload.len() - 1];
-    let refusals = get(expected, "refusals").expect("refusals");
+    let refusals = get(expected, "refusals")
+        .unwrap_or_else(|| panic!("{}: missing bundle refusals", field("id")));
     for (name, got) in [
         ("identity", loaded(&payload, &pin, &producer, &other)),
         ("empty", loaded(b"", &pin, &producer, &compatibility)),

@@ -143,6 +143,35 @@ fn test_complete_original_subjects_and_native_parameter_domains() {
     }
 }
 
+#[test]
+fn mysql_guarded_full_join_binds_the_post_join_filter_once() {
+    let body = DIRECT.replace("inner join", "full join").replace(
+        "    select:",
+        "    where lhs.id > 11 or r.key < 23\n    select:",
+    );
+    let options = Options {
+        bind_safe: true,
+        ..Options::default()
+    };
+    let preparation = guarded("full_filter", "mysql", &body, &options);
+    let program = prepare_program(&preparation, None, None).expect("prepare_program");
+    for kind in ["data", "combined"] {
+        let native = native_of(&program, kind);
+        verify_native_guard(&native).expect("verify_native_guard");
+        let sql = std::str::from_utf8(&native.sql).expect("UTF-8");
+        assert_eq!(sql.matches(" LEFT JOIN ").count(), 1);
+        assert_eq!(sql.matches(" RIGHT JOIN ").count(), 1);
+        assert_eq!(sql.matches('?').count(), native.arguments.len());
+        let values: Vec<_> = native
+            .uses
+            .iter()
+            .filter(|u| u.domain == "original")
+            .map(|u| u.value.clone())
+            .collect();
+        assert!(same(&values, &[int(11), int(23)]));
+    }
+}
+
 /// tests/test_execution_guard_programs.py::test_complete_request_boundary_rejects_coordinated_scope_damage
 #[test]
 fn test_complete_request_boundary_rejects_coordinated_scope_damage() {
@@ -333,8 +362,8 @@ fn test_two_direct_boundaries_reject_complete_coordinated_grafts_without_builder
 
 /// The guard manifest (`_pietto_execution_guard_cases.manifest()`, dumped by
 /// `stage2/prep/l5fp-exec1/dump_manifest.py` under the 0.2.3 oracle): each case's name, states,
-/// `postgres_only` and `refined` options, and whether it is a `seven` case.
-fn manifest() -> Vec<(String, Vec<String>, bool, bool, bool)> {
+/// the `refined` option and whether it is a `seven` case.
+fn manifest() -> Vec<(String, Vec<String>, bool, bool)> {
     use pyvalue::json::{Key, Value};
     let text = include_str!("../fixtures/forge_l5fp_exec1_manifest.json");
     let Value::Array(cases) =
@@ -365,7 +394,6 @@ fn manifest() -> Vec<(String, Vec<String>, bool, bool, bool)> {
             (
                 text(get(case, "name").expect("name")),
                 states.into_iter().map(text).collect(),
-                flag("postgres_only"),
                 flag("refined"),
                 matches!(get(case, "seven"), Some(Value::Bool(true))),
             )
@@ -385,7 +413,7 @@ fn test_every_campaign_fixture_has_complete_original_contract_and_guard() {
     let lines: Vec<&str> = lines.lines().collect();
     let cases = manifest();
     assert_eq!(lines.len(), 2 * cases.len());
-    for (i, (name, states, postgres_only, refined, seven)) in cases.iter().enumerate() {
+    for (i, (name, states, refined, seven)) in cases.iter().enumerate() {
         if *seven {
             // shortcut: the 4 `seven_*` cases build their artifact through
             // `_pietto_execution_rows_cases.seven_artifact`, which `guard_preparation.jsonl` does
@@ -408,14 +436,6 @@ fn test_every_campaign_fixture_has_complete_original_contract_and_guard() {
                 continue;
             }
             let prepared = crate::forge_l5fp_exec1::forge_l5fp_exec1::common::try_record(index);
-            if target == "mysql" && *postgres_only {
-                // The original target boundary remains a refusal, not a new skip.
-                let Err(error) = prepared else {
-                    panic!("{name}: prepared on mysql")
-                };
-                assert_eq!(error.category, "GUARD_PREPARATION_BLOCKED");
-                continue;
-            }
             let preparation = prepared.unwrap_or_else(|error| {
                 let blockers: Vec<_> = (error.blockers.iter())
                     .map(|b| format!("{}/{}", b.code, b.detail))
@@ -448,6 +468,12 @@ fn test_every_campaign_fixture_has_complete_original_contract_and_guard() {
                 },
             );
             verify_native_guard(&native).expect("verify_native_guard");
+            if target == "mysql" && name == "full_unmatched" {
+                let sql = std::str::from_utf8(&native.sql).expect("UTF-8");
+                assert!(sql.contains(" LEFT JOIN ") && sql.contains(" RIGHT JOIN "));
+                assert!(sql.contains(" IS NULL") && !sql.contains(" FULL JOIN "));
+                assert_eq!(sql.matches('?').count(), native.arguments.len());
+            }
             let selected = &native.statement.subjects;
             assert!(
                 selected.len() == dynamic.len()

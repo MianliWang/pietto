@@ -18,7 +18,7 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "join sqlite.table sources with inner join or left join on equalities of two fields of one type, Int, Text or Bool, one of the joined source and one of an earlier input, joined with and; right, full, cross and asof JOINs, any reads and relationship matches are not available on SQLite",
-            "use cross join without on, or inner, left, right or full join on == or same_value between fields of one type from the new source and an earlier input. Combine matches with and",
+            "use cross join without on, or compare fields of the same type from the new source and an earlier input with ==, !=, <, <=, >, >= or same_value. Combine comparisons with AND or OR",
         )
         .replace(
             "SQLite emission admits one source read, or INNER and LEFT JOINs of sources, with where, group by, having, order by, limit and select, and windows over one source read without group by; qualify, distinct, set operations, relation lets and reads of another table or query are not available on SQLite",
@@ -34,7 +34,7 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "use count, count_distinct of an Int, Text or Bool field, min or max of an Int or Float field, or avg or sum of an Int field or of Int arithmetic, each over the fields of the source",
-            "use count or count_distinct of a field, min or max of a numeric field, or avg or sum of an Int field. Only count, min, max, avg and sum accept range-proved Int arithmetic",
+            "use count, count_distinct of a field, min or max of a number, avg or sum of an Int, or a group test or filtered count or sum",
         )
 }
 

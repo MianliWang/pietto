@@ -1086,14 +1086,17 @@ def current_cases(expected: dict) -> None:
         blocker = cells["C26"][sub]["blockers"][0]
         blocker[-1] = (
             blocker[-1]
-            .replace("windows, qualify, distinct,", "windows, qualify,")
             .replace(
                 "by inner or left joins on",
                 "by cross joins or by inner, left, right or full joins on",
             )
             .replace(
-                "right, full and cross joins, other on conditions,",
-                "asof joins take a backward time test and optional equality keys. Other on conditions,",
+                "right, full and cross joins, other on conditions, Decimal join keys of "
+                "different precision or scale, windows, qualify, distinct, set operations, "
+                "relation lets and derived sources are not available on DuckDB",
+                "asof joins take a backward time test and optional equality keys. "
+                "Use matching Decimal precision and scale for join keys. Try simple "
+                "projections in each block of a window, set operation or derived relation",
             )
         )
     for group, subs in (

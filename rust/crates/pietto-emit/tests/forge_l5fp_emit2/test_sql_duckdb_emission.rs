@@ -122,6 +122,10 @@ fn copy(a: &DuckDBArtifact) -> DuckDBArtifact {
 /// `emission_cli.emit_project(write(...), "main.pietto", kind, "result", "duckdb",
 /// "contract.json", POLICIES["preserve"], read_sources_only=True)`, VERIFIED.
 fn emit(case: &str) -> Emitted {
+    emit_with_body(case, None)
+}
+
+fn emit_with_body(case: &str, query: Option<&str>) -> Emitted {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/forge_l5fp_emit2_duckdb.json");
@@ -140,7 +144,17 @@ fn emit(case: &str) -> Emitted {
     };
     for (name, body) in files {
         let Key::Str(name) = name else { panic!("name") };
-        std::fs::write(root.join(name.as_str().expect("UTF-8")), text(body)).expect("file");
+        let name = name.as_str().expect("UTF-8");
+        let body = text(body);
+        if name == "main.pietto"
+            && let Some(query) = query
+        {
+            let (header, _) = body.split_once("table result:").unwrap();
+            std::fs::write(root.join(name), format!("{header}table result:\n{query}"))
+                .expect("query");
+        } else {
+            std::fs::write(root.join(name), body).expect("file");
+        }
     }
     let (outcome, _) = emit_project(
         &PyStr::from(root.to_str().expect("UTF-8 path")),
@@ -211,6 +225,7 @@ fn column(field: i64, label: &str) -> Arc<DuckDBColumn> {
 
 fn select(columns: Vec<Arc<DuckDBColumn>>, r#where: Option<Predicate>) -> DuckDBSelect {
     DuckDBSelect {
+        stages: None,
         relation: RELATION.into(),
         columns,
         distinct: false,
@@ -230,7 +245,7 @@ fn labels(names: &[&str]) -> Vec<String> {
 }
 
 fn holds(select: DuckDBSelect, fields: i64, labels: &[String]) -> bool {
-    ast_rules_hold(&Arc::new(select), fields, labels)
+    ast_rules_hold(&select, fields, labels)
 }
 
 fn comparison(left: Operand, operator: &str, right: Operand) -> Predicate {
@@ -592,6 +607,35 @@ const FORGERIES: &[&str] = &[
     "column_read",
     "operator",
 ];
+
+#[test]
+fn staged_emission_binds_the_exact_plan_and_token_origins() {
+    let read = |direction| {
+        emit_with_body(
+            "literal_amount",
+            Some(&format!(
+                "    from orders\n    select n = row_number() window(order by id {direction})\n"
+            )),
+        )
+    };
+    let first = read("asc");
+    let other = read("desc");
+    let original = first.artifact();
+    let substituted = first.rendered((*other.artifact().ast).clone());
+    assert_ne!(substituted.sql, original.sql);
+    assert!(!first.verifies(&substituted));
+    first.assert_binding_refused(substituted);
+
+    let mut edited = copy(original);
+    edited.tokens.swap(0, 1);
+    assert!(!first.verifies(&edited));
+    first.assert_binding_refused(edited);
+
+    let mut edited = copy(original);
+    edited.document = replace_once(&edited.document, b"row_number", b"dense_rank");
+    assert!(!first.verifies(&edited));
+    first.assert_binding_refused(edited);
+}
 
 /// tests/test_sql_duckdb_emission.py::test_a_forged_artifact_is_refused
 #[test]

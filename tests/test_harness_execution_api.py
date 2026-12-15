@@ -3286,22 +3286,18 @@ OFFLINE_DAMAGES = {
             detail="PUBLIC_R2_VALUES_COORDINATE_BASIS",
         ),
     ),
-    # MySQL BLOCKS VALUES alone with its word and compiles no query.
+    # A sourceless VALUES query still needs a compiled bundle and route.
     "COMPILE_values_only_mysql": (
         "values_only",
-        lambda r: r["dialects"]["mysql"]["compile"].update(
-            details=["expression_evidence_unavailable"]
-        ),
+        lambda r: r["dialects"]["mysql"]["compile"].update(outcome="rejected"),
     ),
     "BUNDLE_values_only_mysql": (
         "values_only",
-        lambda r: r["dialects"]["mysql"].update(
-            bundle=r["dialects"]["postgres"]["bundle"]
-        ),
+        lambda r: r["dialects"]["mysql"].update(bundle=None),
     ),
     "ROUTES_values_only": (
         "values_only",
-        lambda r: r["routes"].update(mysql_rows=r["routes"]["postgres_rows"]),
+        lambda r: r["routes"].pop("mysql_rows"),
     ),
     # MySQL BLOCKS each ordered correlated read, in source order.
     "COMPILE_in_limit_mysql": (

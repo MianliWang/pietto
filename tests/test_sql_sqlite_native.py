@@ -289,6 +289,11 @@ _FIXTURES: dict[str, tuple[str, str, tuple[tuple[object, ...], ...]]] = {
     **_T2_FIXTURES,
     **_T4_FIXTURES,
     "rows": ("t", _SCHEMA, _ROWS),
+    "nul-in-text": (
+        "t",
+        _SCHEMA,
+        ((1, 0, "a\0b", 1, 1.0), (2, 1, "中\0", 1, 2.0)),
+    ),
     "bool-pairs": ("t", _PAIR_SCHEMA, _PAIRS),
     "nocase": ("t", _SCHEMA.replace("`s` TEXT", "`s` TEXT COLLATE NOCASE"), _ROWS),
     "aliased": (_ALIASED_TABLE, _ALIASED_SCHEMA, _ROWS),
@@ -1966,6 +1971,129 @@ _PROJECT_PREDICATES = (
 
 _PROJECT_SCALARS = (
     _Cell(
+        "project-ascii-case",
+        _q(
+            'select lo = lower(concat("É", s)), hi = upper(concat(s, "ß"))',
+            "order by id",
+        ),
+        ("lo", "hi"),
+        (
+            ("Éa", "Aß"),
+            ("Éa", "Aß"),
+            ("Éé", "éß"),
+            ("Ée\u0301", "E\u0301ß"),
+            (None, None),
+            ("É中", "中ß"),
+            ("É中", "中ß"),
+            ("É😀", "😀ß"),
+            ("É", "ß"),
+        ),
+        True,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-string-agg-text-and-duplicate-keys",
+        _q('select words = string_agg(s, "|", order by s, s desc)'),
+        ("words",),
+        (("|A|a|e\u0301|é|中|中|😀",),),
+        False,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-string-agg-null-keys",
+        _q('select words = string_agg(s, "|", order by b desc, id)'),
+        ("words",),
+        (("é|😀|a|e\u0301|中|中|A|",),),
+        False,
+        arguments=(),
+    ),
+    *(
+        _Cell(
+            f"project-string-agg-{name}",
+            _q(f"where {test}", 'select words = string_agg(s, "", order by id)'),
+            ("words",),
+            ((expected,),),
+            False,
+            arguments=(),
+        )
+        for name, test, expected in (
+            ("empty", "id < 0", None),
+            ("null", "s is None", None),
+            ("blank", "id == 9", ""),
+        )
+    ),
+    _Cell(
+        "project-literal-suffix",
+        _q('select a = ends_with(s, "a"), z = ends_with(s, "")', "order by id"),
+        ("a", "z"),
+        tuple(
+            (int(s.endswith("a")), 1) if isinstance(s, str) else (None, None)
+            for _, _, s, _, _ in _READBACK
+        ),
+        True,
+        "nocase",
+        arguments=(),
+    ),
+    _Cell(
+        "project-like-escaped-and-unicode",
+        _q(
+            _b(
+                "select",
+                'a = s like "a%"',
+                'single = s not like "_"',
+                'escaped = concat(s, "%_*?[]!") like "%!%!_*?[]!!"',
+                'padded = lpad(s, 1, "中")',
+                "suffix = ends_with(word, s)",
+            ),
+            "order by id",
+            parameters="(word: Text)",
+        ),
+        ("a", "single", "escaped", "padded", "suffix"),
+        tuple(
+            (None,) * 5
+            if not isinstance(s, str)
+            else (
+                int(s.startswith("a")),
+                int(len(s) != 1),
+                1,
+                s.rjust(1, "中"),
+                int("中".endswith(s)),
+            )
+            for _, _, s, _, _ in _READBACK
+        ),
+        True,
+        "nocase",
+        arguments=("中",),
+    ),
+    _Cell(
+        "project-filtered-count-and-tests",
+        _q(
+            _b(
+                "select",
+                "yes = any(o.b for o in group)",
+                "every = all(o.b for o in group)",
+                "paid = sum(1 for o in group if o.b)",
+            ),
+        ),
+        ("yes", "every", "paid"),
+        ((1, 0, 4),),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-empty-group-tests",
+        _q(
+            "where id < 0",
+            "select yes = any(o.b for o in group), every = all(o.b for o in group)",
+        ),
+        ("yes", "every"),
+        ((0, 1),),
+        False,
+        arguments=(),
+    ),
+    _Cell(
         "project-scalar-null-choice",
         _q(
             _b(
@@ -2047,6 +2175,24 @@ _PROJECT_SCALARS = (
 )
 
 _PROJECT_JOINS = (
+    _Cell(
+        "join-comparisons-and-or",
+        _q(
+            "let p = t",
+            "inner join p on t.s > p.s and t.id != p.id or t.id == p.id",
+            "select a = t.id, b = p.id",
+        ),
+        ("a", "b"),
+        tuple(
+            (i, j)
+            for i, _, s, _, _ in _READBACK
+            for j, _, z, _, _ in _READBACK
+            if i == j or isinstance(s, str) and isinstance(z, str) and s > z
+        ),
+        False,
+        "nocase",
+        arguments=(),
+    ),
     _Cell(
         "right-join-real",
         _q(
@@ -2205,6 +2351,43 @@ _NUMERIC_SCALARS = _Cell(
     True,
     arguments=(),
 )
+_PROJECT_EXPRESSIONS = (
+    _Cell(
+        "project-ranges-of-repeated-fields-and-branches",
+        _q(
+            _b(
+                "select",
+                "delta = n - n",
+                "step = sign(n) + 1",
+                "chars = coalesce(len(s), 0) * 2",
+                "amount = (1 if b else 2) + 1",
+            ),
+            "order by id",
+        ),
+        ("delta", "step", "chars", "amount"),
+        tuple(
+            (
+                0 if n is not None else None,
+                (n > 0) - (n < 0) + 1 if isinstance(n, int) else None,
+                len(s) * 2 if isinstance(s, str) else 0,
+                2 if b else 3,
+            )
+            for _, n, s, b, _ in _READBACK
+        ),
+        True,
+        arguments=(),
+    ),
+    _Cell(
+        "project-sum-filtered-to-one-sign",
+        _q(
+            "where id > 2", "select paid = sum(o.id for o in group if o.id > 0 and o.b)"
+        ),
+        ("paid",),
+        ((17,),),
+        False,
+        arguments=(),
+    ),
+)
 _NUMERIC_AGGREGATES = (
     _Cell(
         "project-extrema-and-count-of-proved-arithmetic",
@@ -2255,7 +2438,40 @@ _FILE_PREDICATES = tuple(
     for cell in (*_PROJECT_PREDICATES, *_PROJECT_SCALARS, _NUMERIC_SCALARS)
     if cell.arguments == ()
 )
-_CELLS = _LAW_CELLS + _PREMISES + _T2_CELLS + _BOOL_NAME_CELLS + _FILE_PREDICATES
+_FILE_TEXT = (
+    _Cell(
+        "file-ascii-case-embedded-nul",
+        _q("select hi = upper(s), lo = lower(upper(s))", "order by id"),
+        ("hi", "lo"),
+        (("A\0B", "a\0b"), ("中\0", "中\0")),
+        True,
+        "nul-in-text",
+    ),
+    _Cell(
+        "file-string-agg-embedded-nul",
+        _q('select words = string_agg(s, "|", order by id desc)'),
+        ("words",),
+        (("中\0|a\0b",),),
+        False,
+        "nul-in-text",
+    ),
+    _Cell(
+        "file-literal-suffix-embedded-nul",
+        _q('select a = ends_with(s, "a"), b = ends_with(s, "b")', "order by id"),
+        ("a", "b"),
+        ((0, 1), (0, 0)),
+        True,
+        "nul-in-text",
+    ),
+)
+_CELLS = (
+    _LAW_CELLS
+    + _PREMISES
+    + _T2_CELLS
+    + _BOOL_NAME_CELLS
+    + _FILE_PREDICATES
+    + _FILE_TEXT
+)
 
 
 # The JOIN cells (S13a): INNER and LEFT JOINs of `t` with a second table `u`
@@ -2742,6 +2958,7 @@ def test_each_cell_matches_its_prewritten_oracle(cell: _Cell, native: _Native) -
         *_WINDOW_CELLS,
         *_PROJECT_PREDICATES,
         *_PROJECT_SCALARS,
+        *_PROJECT_EXPRESSIONS,
         _NUMERIC_SCALARS,
         *_NUMERIC_AGGREGATES,
         *_PROJECT_JOINS,
@@ -4434,6 +4651,7 @@ def test_every_emitted_form_has_a_native_cell(
         *_WINDOW_CELLS,
         *_PROJECT_PREDICATES,
         *_PROJECT_SCALARS,
+        *_PROJECT_EXPRESSIONS,
         _NUMERIC_SCALARS,
         *_NUMERIC_AGGREGATES,
         *_PROJECT_JOINS,

@@ -240,6 +240,25 @@ fn mysql_aggregate_expected(
             && value.domain.get("kind") == Some(&s("bool01"))
     };
     match law {
+        "window_aggregate_argument_problem"
+            if args[0] == s("mysql") && args[1] == s("avg") && *old == Value::Null =>
+        {
+            // The earlier oracle never emitted these windows. Its AVG
+            // argument check accepted foreign, bound and untyped ranges.
+            let index = &items(items(&args[2]).first()?)[1];
+            if *index == Value::Null {
+                return None;
+            }
+            let value = get(index)?;
+            let kind = value.storage.get("kind").map(text);
+            let invalid = value.binding
+                || value.domain.get("kind") != Some(&s("int_range"))
+                || !matches!(
+                    kind.as_deref(),
+                    Some("my_int" | "my_bigint" | "my_smallint" | "my_signed_int")
+                );
+            invalid.then(|| Value::Array(vec![s("PIE-B1004"), s("avg_int_range_evidence_missing")]))
+        }
         "resolved_value_result" if args[0] == s("mysql") && items(&args[4])[0] == s("Text") => {
             invalid_mysql_default(get(&args[1])?, &args[3]).then(text_refusal)
         }

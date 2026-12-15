@@ -781,12 +781,13 @@ and fresh trust, source, value and deployment inputs.
   aggregates checks the data of each source it reads against its declared
   `unique(...)` keys as it opens, and fails with `PIE-R2007` when two rows are
   equal under one (see [Declared-key verification](#declared-key-verification)).
-  A MySQL query
-  that reads no physical relation, because its only inputs are typed VALUES
-  bodies, is BLOCKED by `compile_query` (`PIE-B1003`), and the MySQL route also
-  refuses any compiled query that reads no physical relation before connecting
-  (`PIE-R1003`); a VALUES body read beside a physical source is neither. A
-  MySQL query with a table-function input is BLOCKED by `compile_query`
+  The MySQL route accepts a verified statement with only typed VALUES
+  inputs. Its source qualification checks an empty set of objects and
+  edges only for a plan that actually contains VALUES and has no scan or
+  table function. Keep the regular deployment and access configuration.
+  Session, binding, read-only transaction and result checks still apply.
+  Other queries without physical input are refused before connection
+  (`PIE-R1003`). A MySQL query with a table-function input is BLOCKED by `compile_query`
   (`PIE-B1003`) even beside a physical source, and a bundle whose compiled
   table function claims a MySQL target is refused by `load_bundle`
   (`PIE-R1008`).
@@ -1737,7 +1738,9 @@ short:
   select distinct rows, group, order and limit the result under the
   [admission rules](spec/duckdb-arrow-route-v1.md#admission).
   `count_distinct` skips rows with any NULL argument.
-  `sum` and `avg` take direct `Int` and `Float` fields. A `sum` of a
+  `sum` and `avg` take direct `Int` and `Float` fields. The
+  [staged forms](spec/duckdb-arrow-route-v1.md#multiple-stages) also
+  accept bounded integer expressions such as `sum(amount + id)`. A `sum` of a
   `Decimal(p, s)` field requires one source read and no joins and returns
   nullable `decimal128(38, s)`. For the available computations see
   [scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)

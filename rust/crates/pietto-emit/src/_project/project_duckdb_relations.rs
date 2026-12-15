@@ -1,0 +1,1684 @@
+//! Project blocks whose values must be evaluated once before a later stage reads them.
+//! Only checked references identify fields. User labels appear at the final boundary.
+use super::*;
+use crate::_project::project_duckdb_sql as sql;
+use crate::_project::project_sql_emission_windows as frames;
+use pietto_ast::ast_nodes::Expr;
+use pietto_plan::_project::project_sql_plan::{ProjectSQLDefinition, ProjectSQLSelectBlock};
+use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow;
+use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
+
+type IdRef = Arc<Ref>;
+
+#[derive(PartialEq, Eq, Clone)]
+struct Shape {
+    tag: String,
+    nullable: bool,
+    decimal: Option<(i64, i64)>,
+    bounds: Option<(i64, i64)>,
+    // A direct aggregate argument has an origin even when the aggregate
+    // changes its type or range. Only value-preserving reads reuse the domain.
+    source: Option<i64>,
+    source_domain: bool,
+}
+impl Shape {
+    fn new(tag: &str, nullable: bool) -> Self {
+        Self {
+            tag: tag.into(),
+            nullable,
+            decimal: None,
+            bounds: None,
+            source: None,
+            source_domain: false,
+        }
+    }
+    fn compatible(&self, other: &Self) -> bool {
+        self.tag == other.tag && self.decimal == other.decimal
+    }
+    fn representation(&self) -> Raises<Value> {
+        let (storage, domain) = match self.tag.as_str() {
+            "Int" => {
+                let (lo, hi) = self.bounds.unwrap_or(sql::SIGNED64);
+                (
+                    "arrow_int64",
+                    object([
+                        ("kind", string("int_range")),
+                        ("min", string(lo.to_string())),
+                        ("max", string(hi.to_string())),
+                    ]),
+                )
+            }
+            "Float" => (
+                "arrow_float64",
+                object([
+                    ("kind", string("finite_float")),
+                    ("format", string("binary64")),
+                ]),
+            ),
+            "Text" => (
+                "arrow_string",
+                object([
+                    ("kind", string("text")),
+                    ("max_characters", int(i64::from(i32::MAX))),
+                    ("encoding", string("UTF8")),
+                    ("collation", string("C")),
+                    ("padding", string("NO PAD")),
+                ]),
+            ),
+            "Bool" => ("arrow_bool", object([("kind", string("bool01"))])),
+            "Date" => ("arrow_date32", object([("kind", string("date"))])),
+            "Timestamp" => (
+                "arrow_timestamp_us",
+                object([("kind", string("timestamp"))]),
+            ),
+            "Decimal" => ("arrow_decimal128", object([("kind", string("decimal"))])),
+            _ => return Err(Raised::value_error("unsupported stage type")),
+        };
+        let mut storage = object([("kind", string(storage))]);
+        let mut domain = domain;
+        if let Some((p, s)) = self.decimal {
+            for item in [&mut domain, &mut storage] {
+                let Value::Object(props) = item else {
+                    unreachable!()
+                };
+                props.push((Key::Str("precision".into()), int(p)));
+                props.push((Key::Str("scale".into()), int(s)));
+            }
+        }
+        Ok(object([
+            ("storage", storage),
+            ("domain", domain),
+            ("nullable", Value::Bool(self.nullable)),
+        ]))
+    }
+}
+
+#[derive(PartialEq, Eq, Clone)]
+struct Slot {
+    name: String,
+    shape: Shape,
+}
+#[derive(PartialEq, Eq)]
+struct OutputColumn {
+    shape: Shape,
+    projection: IdRef,
+    input: Option<IdRef>,
+    producer: Option<(&'static str, IdRef, String)>,
+}
+
+#[derive(PartialEq, Eq, Clone)]
+struct Fragment {
+    text: String,
+    kind: &'static str,
+    role: &'static str,
+    owner: IdRef,
+}
+
+/// The ordered, typed lowering of the verified blocks. Only the builder below
+/// can construct fragments. Verification rebuilds them from the plan.
+#[derive(PartialEq, Eq)]
+pub struct DuckDBStages {
+    code: Vec<Fragment>,
+    columns: Vec<OutputColumn>,
+    width: i64,
+    fields: i64,
+}
+
+impl std::fmt::Debug for DuckDBStages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuckDBStages")
+            .field("nodes", &self.nodes())
+            .field("width", &self.width)
+            .finish()
+    }
+}
+
+impl DuckDBStages {
+    pub(crate) fn nodes(&self) -> i64 {
+        self.code.len() as i64
+    }
+    pub(super) fn width(&self) -> i64 {
+        self.width
+    }
+    pub(crate) fn tokens(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.code.iter().map(|f| (f.text.as_str(), f.kind, f.role))
+    }
+    pub(super) fn subjects(&self) -> IndexMap<SubjectKey, Option<IdRef>> {
+        self.code
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                (
+                    vec![SubjectPart::Name("stage"), SubjectPart::Index(i as i64)],
+                    Some(f.owner.clone()),
+                )
+            })
+            .collect()
+    }
+    pub(super) fn select(self: &Arc<Self>, plan: &ProjectSQLPlan) -> Arc<DuckDBSelect> {
+        Arc::new(DuckDBSelect {
+            stages: Some(self.clone()),
+            relation: RELATION.into(),
+            columns: _labels(plan)
+                .into_iter()
+                .map(|label| {
+                    Arc::new(DuckDBColumn {
+                        field: None,
+                        label,
+                        function: None,
+                        extra_fields: vec![],
+                        value: None,
+                    })
+                })
+                .collect(),
+            distinct: false,
+            decimal_sums: Default::default(),
+            float_aggregates: Default::default(),
+            r#where: None,
+            group_by: vec![],
+            having: None,
+            order_by: vec![],
+            limit: None,
+            joins: vec![],
+        })
+    }
+    pub(crate) fn holds(&self, select: &DuckDBSelect, fields: i64) -> bool {
+        self.fields == fields
+            && self.width <= COLUMNS
+            && self.nodes() <= MAX_NODES
+            && self.columns.len() == select.columns.len()
+            && !self.code.is_empty()
+            && self
+                .code
+                .iter()
+                .all(|f| !f.text.is_empty() && !f.text.contains('\0'))
+            && select.columns.iter().all(|c| {
+                c.field.is_none()
+                    && c.function.is_none()
+                    && c.value.is_none()
+                    && c.extra_fields.is_empty()
+            })
+            && !select.distinct
+            && select.r#where.is_none()
+            && select.having.is_none()
+            && select.joins.is_empty()
+            && select.group_by.is_empty()
+            && select.order_by.is_empty()
+            && select.limit.is_none()
+            && select.decimal_sums.is_empty()
+            && select.float_aggregates.is_empty()
+    }
+    pub(super) fn column(
+        &self,
+        position: usize,
+        export: &ProjectSQLPort,
+        fields: &[(Port, Arc<ContractSource>, Arc<DuckDBField>)],
+    ) -> Raises<Value> {
+        let c = self
+            .columns
+            .get(position)
+            .ok_or_else(|| Raised::value_error("stage output ordinal"))?;
+        let origin = c.shape.source.and_then(|n| fields.get(n as usize));
+        let mut correspondence = vec![
+            (
+                "source",
+                origin.map_or(Value::Null, |(_, s, _)| s.selector.clone()),
+            ),
+            (
+                "field",
+                origin.map_or(Value::Null, |(_, _, f)| int(f.ordinal)),
+            ),
+            (
+                "source_port",
+                origin.map_or(Value::Null, |(p, _, _)| _ref(Some(p.r#ref()))),
+            ),
+            ("input_port", _ref(c.input.as_deref())),
+            ("export", _ref(Some(&export.r#ref))),
+            ("projection", _ref(Some(&c.projection))),
+            ("sql_symbol", int(position as i64)),
+        ];
+        if let Some((kind, owner, name)) = &c.producer {
+            correspondence.push((*kind, _ref(Some(owner))));
+            if !name.is_empty() {
+                correspondence.push(("function", string(name)));
+            }
+        }
+        let parameters = c.shape.decimal.map_or(Value::Null, |(p, s)| {
+            object([("precision", int(p)), ("scale", int(s))])
+        });
+        let representation = if let Some((_, _, field)) = origin.filter(|_| c.shape.source_domain) {
+            let mut repr = field.representation.clone();
+            set(&mut repr, "nullable", Value::Bool(c.shape.nullable));
+            repr
+        } else {
+            c.shape.representation()?
+        };
+        Ok(object([
+            ("ordinal", int(position as i64)),
+            ("label", string(&export.identity.name)),
+            (
+                "logical_type",
+                object([
+                    ("kind", string("builtin")),
+                    ("name", string(&c.shape.tag)),
+                    ("parameters", parameters),
+                ]),
+            ),
+            ("nullable", Value::Bool(c.shape.nullable)),
+            ("representation", representation),
+            ("correspondence", object_of(correspondence)),
+        ]))
+    }
+}
+
+struct Builder<'a> {
+    values: &'a _Values<'a>,
+    slots: HashMap<IdRef, Slot>,
+    tables: HashMap<IdRef, String>,
+    statement: DuckDBStages,
+    ctes: usize,
+}
+impl Builder<'_> {
+    fn part(
+        &mut self,
+        owner: &IdRef,
+        kind: &'static str,
+        role: &'static str,
+        text: impl Into<String>,
+    ) {
+        if self.statement.nodes() <= MAX_NODES {
+            self.statement.code.push(Fragment {
+                owner: owner.clone(),
+                kind,
+                role,
+                text: text.into(),
+            });
+        }
+    }
+    fn syntax(&mut self, owner: &IdRef, text: &str) {
+        self.part(owner, "syntax", "operator", text);
+    }
+    fn comma(&mut self, owner: &IdRef, i: usize) {
+        if i > 0 {
+            self.syntax(owner, ", ");
+        }
+    }
+    fn slot(&self, id: &IdRef) -> Option<Slot> {
+        let mut current = id;
+        for _ in 0..=self.values.carried.len() {
+            if let Some(slot) = self.slots.get(current) {
+                return Some(slot.clone());
+            }
+            current = self.values.carried.get(current)?;
+        }
+        None
+    }
+    fn read(&mut self, id: &IdRef, subject: &IdRef) -> Option<Shape> {
+        let slot = self.slot(id)?;
+        self.part(subject, "identifier", "column", slot.name);
+        Some(slot.shape)
+    }
+    fn relation(&mut self, producer: &IdRef) -> Option<()> {
+        // All reads of a physical table name point to its definition, even
+        // across nested references and self-joins.
+        self.part(
+            producer,
+            "identifier",
+            "relation",
+            self.tables.get(producer)?.clone(),
+        );
+        Some(())
+    }
+    fn literal(&mut self, owner: &IdRef, expr: Expr) -> Option<Shape> {
+        let Expr::LiteralExpr(id) = expr else {
+            return None;
+        };
+        let value = &self.values.ast.get(id).value;
+        let val = py_value(value);
+        if !literal_holds(&val) {
+            return None;
+        }
+        let mut shape = Shape::new(
+            _VALUES
+                .iter()
+                .find(|(_, kind)| *kind == literal_type(value))?
+                .0,
+            false,
+        );
+        if let PyValue::Int(i) = &val {
+            let n = i.decimal_unlimited().parse().ok()?;
+            shape.bounds = Some((n, n));
+        }
+        let (start, text, end) = sql::_literal(&val);
+        self.part(owner, "literal", "literal", format!("{start}{text}{end}"));
+        Some(shape)
+    }
+    fn expression(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
+        if depth > 64 {
+            return None;
+        }
+        let values = self.values;
+        let e = values.expression(id);
+        if matches!(e, E::ProjectSQLListOperation(_)) {
+            return None;
+        }
+        let ast = values.ast;
+        if let Some(port) = e.port() {
+            if matches!(e, E::ProjectSQLAnyReference(_)) {
+                self.syntax(id, "\"r\".");
+            }
+            return self.read(port, id);
+        }
+        match e {
+            E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_) => {
+                self.literal(id, e.expression())
+            }
+            E::ProjectSQLRelationExists(e) => {
+                self.syntax(id, "EXISTS (SELECT 1 FROM ");
+                self.relation(&self.target(&e.r#use)?.0.r#ref.clone())?;
+                self.syntax(id, ")");
+                Some(Shape::new("Bool", false))
+            }
+            E::ProjectSQLRelationScalar(e) => self.subquery(&e.r#use, false),
+            E::ProjectSQLRelationMembership(e) => {
+                self.syntax(id, "(");
+                let left = self.expression(&e.value, depth + 1)?;
+                self.syntax(
+                    id,
+                    if ast.get(e.expression).negated {
+                        " NOT IN "
+                    } else {
+                        " IN "
+                    },
+                );
+                let right = self.subquery(&e.r#use, true)?;
+                self.syntax(id, ")");
+                (left.compatible(&right) && !data_column(&left.tag))
+                    .then(|| Shape::new("Bool", true))
+            }
+            E::ProjectSQLAny(a) => {
+                self.syntax(id, "EXISTS (SELECT 1 FROM ");
+                self.relation(&self.target(&a.r#use)?.0.r#ref.clone())?;
+                self.syntax(id, &format!(" AS \"u{}\" WHERE ", a.r#use.position));
+                if self.expression(&a.predicate, depth + 1)?.tag != "Bool" {
+                    return None;
+                }
+                self.syntax(id, ")");
+                Some(Shape::new("Bool", false))
+            }
+            E::ProjectSQLAnyReference(a) => {
+                let key = a.r#use.as_ref()?;
+                let (def, _) = self.target(key)?;
+                let field = def.exports.get(a.position? as usize)?.r#ref.clone();
+                self.syntax(id, &format!("\"u{}\".", key.position));
+                self.read(&field, id)
+            }
+            E::ProjectSQLComparison(c) => {
+                let op = OPERATORS
+                    .iter()
+                    .find(|(op, _)| *op == ast.get(c.expression).operator)?
+                    .1;
+                self.syntax(id, "(");
+                let l = self.expression(&c.left, depth + 1)?;
+                self.syntax(id, &format!(" {op} "));
+                let r = self.expression(&c.right, depth + 1)?;
+                self.syntax(id, ")");
+                if !l.compatible(&r) || data_column(&l.tag) {
+                    return None;
+                }
+                Some(Shape::new("Bool", l.nullable || r.nullable))
+            }
+            E::ProjectSQLBinary(b) => {
+                let op = match ast.get(b.expression).operator.as_str() {
+                    "and" => " AND ",
+                    "or" => " OR ",
+                    "+" => " + ",
+                    "-" => " - ",
+                    "*" => " * ",
+                    _ => return None,
+                };
+                self.syntax(id, "(");
+                let l = self.expression(&b.left, depth + 1)?;
+                self.syntax(id, op);
+                let r = self.expression(&b.right, depth + 1)?;
+                self.syntax(id, ")");
+                if !l.compatible(&r) {
+                    return None;
+                }
+                let mut out = Shape::new(&l.tag, l.nullable || r.nullable);
+                if matches!(op, " AND " | " OR ") {
+                    return (l.tag == "Bool").then_some(out);
+                }
+                if l.tag != "Int" {
+                    return None;
+                }
+                let (lo, hi) = l.bounds?;
+                let (min, max) = r.bounds?;
+                out.bounds = Some(match op {
+                    " + " => (lo.checked_add(min)?, hi.checked_add(max)?),
+                    " - " => (lo.checked_sub(max)?, hi.checked_sub(min)?),
+                    _ => {
+                        let range = [
+                            lo.checked_mul(min)?,
+                            lo.checked_mul(max)?,
+                            hi.checked_mul(min)?,
+                            hi.checked_mul(max)?,
+                        ];
+                        (*range.iter().min()?, *range.iter().max()?)
+                    }
+                });
+                Some(out)
+            }
+            E::ProjectSQLUnary(u) if ast.get(u.expression).operator == "not" => {
+                self.syntax(id, "(NOT ");
+                let arg = self.expression(&u.operand, depth + 1)?;
+                self.syntax(id, ")");
+                (arg.tag == "Bool").then(|| Shape::new("Bool", arg.nullable))
+            }
+            E::ProjectSQLIsNull(n) => {
+                self.syntax(id, "(");
+                self.expression(&n.value, depth + 1)?;
+                self.syntax(
+                    id,
+                    if ast.get(n.expression).negated {
+                        " IS NOT NULL)"
+                    } else {
+                        " IS NULL)"
+                    },
+                );
+                Some(Shape::new("Bool", false))
+            }
+            _ => None,
+        }
+    }
+    fn window(&mut self, w: &ProjectSQLWindow) -> Option<Shape> {
+        let values = self.values;
+        let plan = &values.plan;
+        let ast = values.ast;
+        let id = &w.r#ref;
+        let policy = plan
+            .window_policies
+            .iter()
+            .find(|p| p.r#ref == w.policy && p.window == *id)?;
+        if frames::unsupported_modifier(policy.modifiers.as_deref()).is_some() {
+            return None;
+        }
+        let name = w.function.name.as_str();
+        let (tag, nullable) = _logical(&w.value_type)?;
+        if !TYPES.contains(&tag.as_str()) {
+            return None;
+        }
+        let mut result = Shape::new(&tag, nullable);
+        let mut value_shape: Option<Shape> = None;
+        let mut order = Vec::new();
+        let mut partition = Vec::new();
+        let single = matches!(name, "rank" | "dense_rank" | "row_number" | "ntile");
+        if single {
+            result.bounds = Some((1, i64::MAX));
+        } else if name == "count" {
+            result.bounds = Some((0, i64::MAX));
+        } else if !matches!(
+            name,
+            "lag"
+                | "lead"
+                | "first_value"
+                | "last_value"
+                | "nth_value"
+                | "percent_rank"
+                | "cume_dist"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+        ) {
+            return None;
+        }
+        let guard = self.finite_start(id, tag == "Float" && matches!(name, "avg" | "sum"));
+        let int_sum = tag == "Int" && name == "sum";
+        if int_sum {
+            self.syntax(id, "CAST(");
+        }
+        self.part(id, "syntax", "window_function", format!("{name}("));
+        if name == "count" && w.arguments.is_empty() {
+            self.syntax(id, "*");
+        }
+        let uses = &plan.window_uses;
+        for (i, key) in w.arguments.iter().enumerate() {
+            let a = plan
+                .window_arguments
+                .iter()
+                .find(|a| a.r#ref == *key && a.window == *id)?;
+            if a.parameter.is_some() {
+                return None;
+            }
+            self.comma(key, i);
+            if name == "avg" {
+                self.syntax(key, "CAST(");
+            }
+            let shape = if let Some(r) = &a.r#use {
+                let u = uses.iter().find(|u| u.r#ref == *r && u.window == *id)?;
+                self.read(u.input.as_ref()?, r)?
+            } else if matches!(a.expression,Expr::LiteralExpr(l) if matches!(ast.get(l).value,LiteralValue::None))
+            {
+                if a.role.value() != "default" {
+                    return None;
+                }
+                self.part(key, "literal", "literal", "NULL");
+                value_shape.clone()?
+            } else {
+                self.literal(key, a.expression)?
+            };
+            if data_column(&shape.tag) {
+                return None;
+            }
+            if name == "avg" {
+                if !matches!(shape.tag.as_str(), "Int" | "Float") {
+                    return None;
+                }
+                self.syntax(key, " AS DOUBLE)");
+            }
+            if a.role.value() == "value" {
+                value_shape = Some(shape);
+            } else if a.role.value() == "default" && !shape.compatible(value_shape.as_ref()?) {
+                return None;
+            }
+        }
+        if let Some(value) = value_shape {
+            result.source = value.source;
+            if name == "sum" && tag == "Decimal" {
+                if !self.values.single_decimal_input() {
+                    return None;
+                }
+                result.decimal = Some((38, value.decimal?.1));
+            } else if !matches!(name, "avg" | "count") {
+                if tag != value.tag {
+                    return None;
+                }
+                result.decimal = value.decimal;
+                // A navigation default can fall outside the field's domain.
+                if !matches!(name, "sum" | "lag" | "lead") {
+                    result.bounds = value.bounds;
+                    result.source_domain = value.source_domain;
+                }
+            }
+        }
+        self.syntax(id, ") OVER (");
+        for u in uses.iter().filter(|u| u.window == *id) {
+            match u.role {
+                Role::WindowOrder => order.push(u),
+                Role::WindowPartition => partition.push(u),
+                _ => {}
+            }
+        }
+        if partition.len() != policy.partitions.len() || order.len() != policy.orders.len() {
+            return None;
+        }
+        for (i, u) in partition.iter().enumerate() {
+            if i == 0 {
+                self.syntax(id, "PARTITION BY ");
+            } else {
+                self.syntax(id, ", ");
+            }
+            if data_column(&self.read(u.input.as_ref()?, &u.r#ref)?.tag) {
+                return None;
+            }
+        }
+        for (i, u) in order.iter().enumerate() {
+            if i == 0 {
+                self.syntax(
+                    id,
+                    if partition.is_empty() {
+                        "ORDER BY "
+                    } else {
+                        " ORDER BY "
+                    },
+                );
+            } else {
+                self.syntax(id, ", ");
+            }
+            if data_column(&self.read(u.input.as_ref()?, &u.r#ref)?.tag) {
+                return None;
+            }
+            let desc = policy
+                .orders
+                .get(u.role_position as usize)?
+                .effective_direction
+                == "desc";
+            self.part(
+                &u.r#ref,
+                "syntax",
+                "order_direction",
+                sql::DIRECTIONS[usize::from(desc)].1,
+            );
+        }
+        use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as F;
+        let resolved = match &policy.specification.frame {
+            F::ValidatedFrame(f) => &f.resolved,
+            F::ValidatedFrameNotApplicable(f) => &f.resolved,
+        };
+        if let Some(unit) = resolved.unit {
+            let unit = frames::UNIT_SPELLING
+                .iter()
+                .find(|(key, _)| *key == unit.value())?
+                .1;
+            if !partition.is_empty() || !order.is_empty() {
+                self.syntax(id, " ");
+            }
+            self.part(
+                &policy.r#ref,
+                "syntax",
+                "window_frame",
+                format!("{unit} BETWEEN "),
+            );
+            for (i, b) in [resolved.start?, resolved.end?].into_iter().enumerate() {
+                if i > 0 {
+                    self.syntax(&policy.r#ref, " AND ");
+                }
+                let b = ast.get(b);
+                let kind = b.kind.value();
+                if let Some((_, s)) = frames::BOUND_SPELLING.iter().find(|(k, _)| *k == kind) {
+                    self.syntax(&policy.r#ref, s);
+                } else {
+                    if unit == "RANGE" {
+                        return None;
+                    }
+                    let suffix = frames::OFFSET_BOUNDS.iter().find(|(k, _)| *k == kind)?.1;
+                    let Expr::LiteralExpr(l) = b.offset? else {
+                        return None;
+                    };
+                    let LiteralValue::Int(n) = &ast.get(l).value else {
+                        return None;
+                    };
+                    let n = n.decimal_unlimited().parse::<i64>().ok()?;
+                    if n < 0 {
+                        return None;
+                    }
+                    self.part(&policy.r#ref, "literal", "window_offset", n.to_string());
+                    self.syntax(&policy.r#ref, &format!(" {suffix}"));
+                }
+            }
+            if let Some(exclusion) = resolved.exclusion.and_then(frames::EXCLUSION_SPELLING) {
+                self.syntax(&policy.r#ref, &format!(" {exclusion}"));
+            }
+        }
+        self.syntax(id, if int_sum { ") AS BIGINT)" } else { ")" });
+        self.finite_end(id, guard);
+        Some(result)
+    }
+    fn cte(&mut self, id: &IdRef, name: &str) {
+        self.syntax(id, if self.ctes == 0 { "WITH " } else { ", " });
+        self.ctes += 1;
+        self.part(id, "identifier", "relation", name);
+        self.syntax(id, " AS MATERIALIZED (");
+    }
+    fn stage_value(&mut self, b: &ProjectSQLSelectBlock, out: &IdRef) -> Option<Shape> {
+        let v = self.values;
+        let p = &v.plan;
+        let source = v.carried.get(out)?;
+        if let Some(w) = p
+            .windows
+            .iter()
+            .find(|w| w.r#ref == *source && w.block == b.r#ref && w.result == *out)
+        {
+            return self.window(w);
+        }
+        if let Some(a) = p
+            .aggregates
+            .iter()
+            .find(|a| a.r#ref == *source && a.result == *out)
+        {
+            return self.aggregate(a);
+        }
+        if let Some(k) = p
+            .group_keys
+            .iter()
+            .find(|k| k.r#ref == *source && k.result == *out)
+        {
+            return self.read(&k.input, &k.r#ref);
+        }
+        if let Some(l) = p
+            .let_values
+            .iter()
+            .find(|l| l.port == *out && l.expression == *source)
+        {
+            return self.expression(&l.expression, 0);
+        }
+        self.read(source, out)
+    }
+    fn projection(&mut self, out: &IdRef) -> Option<OutputColumn> {
+        let v = self.values;
+        let p = &v.plan;
+        if let Some(row) = p.projections.iter().find(|row| row.export == *out) {
+            let shape = self.expression(&row.expression, 0)?;
+            let input = row
+                .input_port
+                .clone()
+                .or_else(|| expression_port(v.expression(&row.expression)));
+            let producer = input
+                .is_none()
+                .then(|| ("computed", row.expression.clone(), String::new()));
+            return Some(OutputColumn {
+                shape,
+                projection: row.r#ref.clone(),
+                input,
+                producer,
+            });
+        }
+        if let Some(w) = p.window_projections.iter().find(|w| w.export == *out) {
+            let window = p.windows.iter().find(|v| v.r#ref == w.window)?;
+            let shape = self.read(&w.input, &w.r#ref)?;
+            return Some(OutputColumn {
+                shape,
+                projection: w.r#ref.clone(),
+                input: Some(w.input.clone()),
+                producer: Some(("window", w.window.clone(), window.function.name.clone())),
+            });
+        }
+        let item = p.aggregate_projections.iter().find(|a| a.export == *out)?;
+        if composition_fact(&item.source).is_some() {
+            return None;
+        }
+        let producer = match v.owners.get(&item.input)? {
+            Owner::Key(k) => ("group_key", k.r#ref.clone(), String::new()),
+            Owner::Aggregate(a) => ("aggregate", a.r#ref.clone(), aggregate_name(v.ast, a)),
+        };
+        Some(OutputColumn {
+            shape: self.read(&item.input, &item.r#ref)?,
+            projection: item.r#ref.clone(),
+            input: Some(item.input.clone()),
+            producer: Some(producer),
+        })
+    }
+    fn values_body(&mut self, def: &ProjectSQLDefinition) -> Option<()> {
+        use pietto_project_core::_project::project_values::ProjectValuesLiteral as V;
+        let p = &self.values.plan;
+        let body = p.values_bodies.iter().find(|v| v.definition == def.r#ref)?;
+        if body.rows.is_empty()
+            || body.function.is_some()
+            || body.columns.len() != def.exports.len()
+        {
+            return None;
+        }
+        let id = &body.r#ref;
+        let table = format!("\"v{}\"", id.position);
+        self.cte(id, &table);
+        self.statement.width = self.statement.width.max(body.columns.len() as i64);
+        let mut types = Vec::new();
+        self.syntax(id, "SELECT * FROM (VALUES ");
+        for key in &body.columns {
+            let field = &p
+                .values_columns
+                .iter()
+                .find(|c| c.r#ref == *key && c.body == *id)?
+                .source;
+            types.push(Shape::new(&field.logical_type, field.nullable));
+        }
+        for (i, row) in body.rows.iter().enumerate() {
+            if row.len() != types.len() {
+                return None;
+            }
+            self.comma(id, i);
+            self.syntax(id, "(");
+            for (n, ((key, shape), value)) in
+                body.columns.iter().zip(&mut types).zip(row).enumerate()
+            {
+                self.comma(id, n);
+                let val = match value {
+                    V::Int(v) if shape.tag == "Int" => {
+                        let x = value.as_i64()?;
+                        shape.bounds = Some(
+                            shape
+                                .bounds
+                                .map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))),
+                        );
+                        PyValue::Int(v.clone())
+                    }
+                    V::Str(s) if shape.tag == "Text" => PyValue::Str(PyStr::from(s.as_str())),
+                    V::Bool(b) if shape.tag == "Bool" => PyValue::Bool(*b),
+                    V::Float(f) if shape.tag == "Float" => PyValue::Float(*f),
+                    V::None if shape.nullable => {
+                        let kind = match shape.tag.as_str() {
+                            "Int" => "BIGINT",
+                            "Text" => "VARCHAR",
+                            "Bool" => "BOOLEAN",
+                            "Float" => "DOUBLE",
+                            _ => return None,
+                        };
+                        self.part(key, "literal", "literal", format!("CAST(NULL AS {kind})"));
+                        continue;
+                    }
+                    _ => return None,
+                };
+                if !literal_holds(&val) {
+                    return None;
+                }
+                let (start, text, end) = sql::_literal(&val);
+                self.part(key, "literal", "literal", format!("{start}{text}{end}"));
+            }
+            self.syntax(id, ")");
+        }
+        self.syntax(id, ") AS \"v\"(");
+        for (i, (out, shape)) in def.exports.iter().zip(types).enumerate() {
+            self.comma(id, i);
+            let name = format!("\"e{}\"", out.r#ref.position);
+            self.part(&out.r#ref, "identifier", "label", &name);
+            self.slots.insert(out.r#ref.clone(), Slot { name, shape });
+        }
+        self.syntax(id, "))");
+        self.tables.insert(def.r#ref.clone(), table);
+        Some(())
+    }
+    fn join(&mut self, j: &ProjectSQLJoin) -> Option<()> {
+        let v = self.values;
+        let p = &v.plan;
+        let kind = _JOINS.iter().find(|(name, _)| *name == j.kind.value())?.1;
+        if j.rows.value() != kind[1]
+            || !j.equalities.is_empty()
+            || v.ast.get(j.source.source.r#use.clause).asof
+        {
+            return None;
+        }
+        let id = &j.r#ref;
+        let left = v.inputs.get(&j.inputs.0)?;
+        let right = v.inputs.get(&j.inputs.1)?;
+        let table = format!("\"j{}\"", id.position);
+        let mut sources = Vec::new();
+        for (input, alias) in [(left, "l"), (right, "r")] {
+            let key = input.producer.as_ref().or(input.predecessor.as_ref())?;
+            sources.push(key);
+            for field in &input.ports {
+                let Slot { name, shape } = self.slot(field)?;
+                self.slots.insert(
+                    field.clone(),
+                    Slot {
+                        name: format!("\"{alias}\".{name}"),
+                        shape,
+                    },
+                );
+            }
+        }
+        self.cte(id, &table);
+        self.statement.width = self.statement.width.max(j.outputs.len() as i64);
+        self.syntax(id, "SELECT ");
+        for (n, key) in j.outputs.iter().enumerate() {
+            let port = p
+                .join_ports
+                .iter()
+                .find(|o| o.r#ref == *key && o.block == *id)?;
+            self.comma(id, n);
+            let mut shape = self.read(&port.source, key)?;
+            shape.nullable |= !port.nulling.is_empty();
+            let name = format!("\"j{}\"", key.position);
+            self.syntax(key, " AS ");
+            self.part(key, "identifier", "label", &name);
+            self.slots.insert(key.clone(), Slot { name, shape });
+        }
+        self.syntax(id, " FROM ");
+        self.relation(sources[0])?;
+        self.syntax(id, &format!(" AS \"l\" {} JOIN ", kind[0]));
+        self.relation(sources[1])?;
+        self.syntax(id, " AS \"r\"");
+        if let Some(on) = &j.on {
+            if kind[0] == "CROSS" {
+                return None;
+            }
+            let fields = |arg: &IdRef| v.expression(arg).port();
+            for test in v.comparisons(on)? {
+                let a = fields(&test.left)?;
+                let b = fields(&test.right)?;
+                if v.ast.get(test.expression).operator != "=="
+                    || !(left.ports.contains(a) && right.ports.contains(b)
+                        || left.ports.contains(b) && right.ports.contains(a))
+                {
+                    return None;
+                }
+            }
+            self.syntax(id, " ON ");
+            if self.expression(on, 0)?.tag != "Bool" {
+                return None;
+            }
+        } else if kind[0] != "CROSS" {
+            return None;
+        }
+        self.syntax(id, ")");
+        self.tables.insert(id.clone(), table);
+        Some(())
+    }
+    fn set(&mut self, def: &ProjectSQLDefinition, last: bool) -> Option<()> {
+        use crate::_project::project_sql_emission_sets::{KIND_SPELLING, QUANTIFIER_SPELLING};
+        use pietto_ast::ast_nodes::SetOperationKind as K;
+        let p = &self.values.plan;
+        let body = p.set_bodies.iter().find(|s| s.definition == def.r#ref)?;
+        let id = &body.r#ref;
+        if body.operands.len() < 2
+            || body.fold != "source_order_left_fold"
+            || body.columns.len() != def.exports.len()
+        {
+            return None;
+        }
+        let table = format!("\"s{}\"", id.position);
+        if !last {
+            self.cte(id, &table);
+        } else if self.ctes > 0 {
+            self.syntax(id, " ");
+        }
+        let mut shapes: Vec<Shape> = Vec::new();
+        self.statement.width = self.statement.width.max(def.exports.len() as i64);
+        for _ in 2..body.operands.len() {
+            self.syntax(id, "(");
+        }
+        for (i, key) in body.operands.iter().enumerate() {
+            let op = p
+                .set_operands
+                .iter()
+                .find(|o| o.r#ref == *key && o.body == *id)?;
+            if op.fields.len() != def.exports.len() {
+                return None;
+            }
+            if i > 0 {
+                self.part(
+                    id,
+                    "syntax",
+                    "set_operation",
+                    format!(
+                        " {} {} ",
+                        KIND_SPELLING(body.kind),
+                        QUANTIFIER_SPELLING(body.quantifier)
+                    ),
+                );
+            }
+            self.syntax(key, "SELECT ");
+            for (n, (input, out)) in op.fields.iter().zip(&def.exports).enumerate() {
+                let f = p
+                    .set_inputs
+                    .iter()
+                    .find(|f| f.r#ref == *input && f.operand == *key && f.position == n as i64)?;
+                self.comma(key, n);
+                let mut shape = self.read(&f.binding.r#ref, input)?;
+                if shape.tag != out.field.evidence.resolved_type.name || data_column(&shape.tag) {
+                    return None;
+                }
+                if i == 0 {
+                    shape.source = None;
+                    shape.source_domain = false;
+                    shapes.push(shape);
+                } else {
+                    let current = shapes.get_mut(n)?;
+                    if !current.compatible(&shape) {
+                        return None;
+                    }
+                    current.nullable = match body.kind {
+                        K::Union => current.nullable || shape.nullable,
+                        K::Except => current.nullable,
+                        K::Intersect => current.nullable && shape.nullable,
+                    };
+                    current.bounds = current
+                        .bounds
+                        .zip(shape.bounds)
+                        .map(|((lo, hi), (l, h))| (lo.min(l), hi.max(h)));
+                }
+                self.syntax(input, " AS ");
+                let label = if last {
+                    sql::_quoted(&out.identity.name)
+                } else {
+                    format!("\"e{}\"", out.r#ref.position)
+                };
+                self.part(input, "identifier", "label", label);
+            }
+            self.syntax(key, " FROM ");
+            self.relation(&op.producer)?;
+            if i > 0 && i + 1 < body.operands.len() {
+                self.syntax(id, ")");
+            }
+        }
+        for ((out, key), shape) in def.exports.iter().zip(&body.columns).zip(shapes) {
+            if last {
+                self.statement.columns.push(OutputColumn {
+                    shape,
+                    projection: key.clone(),
+                    input: None,
+                    producer: Some(("set_column", key.clone(), String::new())),
+                });
+            } else {
+                self.slots.insert(
+                    out.r#ref.clone(),
+                    Slot {
+                        name: format!("\"e{}\"", out.r#ref.position),
+                        shape,
+                    },
+                );
+            }
+        }
+        self.boundaries(&def.r#ref, &body.columns)?;
+        if !last {
+            self.syntax(id, ")");
+            self.tables.insert(def.r#ref.clone(), table);
+        }
+        Some(())
+    }
+    fn target(&self, key: &IdRef) -> Option<(&ProjectSQLDefinition, Option<i64>)> {
+        let p = &self.values.plan;
+        let edge = p.expression_block_uses.iter().find(|u| u.r#ref == *key)?;
+        Some((
+            p.bindings
+                .definitions
+                .iter()
+                .find(|d| d.r#ref == edge.producer)?,
+            edge.edge.column,
+        ))
+    }
+    fn subquery(&mut self, key: &IdRef, member: bool) -> Option<Shape> {
+        let (target, index) = self.target(key)?;
+        if member && target.exports.len() != 1 {
+            return None;
+        }
+        let export = target.exports.get(index? as usize)?.r#ref.clone();
+        let producer = target.r#ref.clone();
+        self.syntax(key, "(SELECT ");
+        let mut shape = self.read(&export, key)?;
+        self.syntax(key, " FROM ");
+        self.relation(&producer)?;
+        self.syntax(key, ")");
+        shape.nullable = true;
+        Some(shape)
+    }
+    fn block(
+        &mut self,
+        b: &ProjectSQLSelectBlock,
+        def: &ProjectSQLDefinition,
+        last: bool,
+    ) -> Option<()> {
+        let v = self.values;
+        let p = &v.plan;
+        let id = &b.r#ref;
+        let projection = b.kind.value() == "projection";
+        let name = format!("\"p{}\"", id.position);
+        let from = if let Some(input) = p
+            .input_uses
+            .iter()
+            .find(|i| i.r#ref == b.predecessor && i.consumer == def.r#ref)
+        {
+            &input.producer
+        } else {
+            &b.predecessor
+        };
+        if !last {
+            self.cte(id, &name);
+        } else if self.ctes > 0 {
+            self.syntax(id, " ");
+        }
+        self.part(id, "syntax", "select", "SELECT ");
+        let boundaries: Vec<_> = p
+            .result_boundaries
+            .iter()
+            .filter(|b| b.definition == def.r#ref)
+            .collect();
+        if projection && let Some(d) = boundaries.iter().find(|b| b.kind.value() == "distinct") {
+            self.part(&d.r#ref, "syntax", "distinct", "DISTINCT ");
+        }
+        let mut selected = Vec::new();
+        self.statement.width = self
+            .statement
+            .width
+            .max(b.exports.len().max(b.inputs.len()) as i64);
+        for (i, out) in b.exports.iter().enumerate() {
+            self.comma(id, i);
+            let (shape, label) = if projection {
+                let export = def.exports.get(i)?;
+                if export.r#ref != *out {
+                    return None;
+                }
+                let col = self.projection(out)?;
+                let shape = col.shape.clone();
+                if shape.tag != export.field.evidence.resolved_type.name
+                    || (shape.tag == "Decimal") != shape.decimal.is_some()
+                {
+                    return None;
+                }
+                selected.push(col.projection.clone());
+                if last {
+                    self.statement.columns.push(col);
+                }
+                (
+                    shape,
+                    if last {
+                        sql::_quoted(&export.identity.name)
+                    } else {
+                        format!("\"e{}\"", out.position)
+                    },
+                )
+            } else {
+                (self.stage_value(b, out)?, format!("\"f{}\"", out.position))
+            };
+            self.syntax(out, " AS ");
+            self.part(out, "identifier", "label", &label);
+            self.slots.insert(out.clone(), Slot { name: label, shape });
+        }
+        self.syntax(id, " FROM ");
+        self.relation(from)?;
+        self.syntax(from, " AS \"r\"");
+        let filter = matches!(b.kind.value(), "where" | "satisfying" | "qualify");
+        if filter {
+            use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtceee0e2 as Site;
+            let mut matches = p.filters.iter().filter(|f| match &f.site {
+                Site::ProjectSQLExpressionSite(s) => s.block == *id,
+                Site::ProjectSQLQualifySite(s) => s.block == *id,
+                Site::ProjectSQLAggregateSite(s) => s.block == *id,
+                Site::ProjectSQLJoinedSite(s) => s.block == *id,
+            });
+            let f = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            self.part(&f.r#ref, "syntax", "where", " WHERE ");
+            if self.expression(&f.predicate, 0)?.tag != "Bool" {
+                return None;
+            }
+        }
+        for a in p.aggregations.iter().filter(|a| a.block == *id) {
+            for (i, key) in a.keys.iter().enumerate() {
+                if i == 0 {
+                    self.syntax(id, " GROUP BY ");
+                } else {
+                    self.syntax(id, ", ");
+                }
+                let k = p.group_keys.iter().find(|k| k.r#ref == *key)?;
+                if data_column(&self.read(&k.input, key)?.tag) {
+                    return None;
+                }
+            }
+        }
+        if projection {
+            self.boundaries(&def.r#ref, &selected)?;
+        }
+        if !last {
+            self.syntax(id, ")");
+        }
+        self.tables.insert(id.clone(), name.clone());
+        if projection {
+            self.tables.insert(def.r#ref.clone(), name);
+        }
+        Some(())
+    }
+    fn boundaries(&mut self, def: &IdRef, selected: &[IdRef]) -> Option<()> {
+        let v = self.values;
+        let p = &v.plan;
+        let boundaries: Vec<_> = p
+            .result_boundaries
+            .iter()
+            .filter(|b| b.definition == *def)
+            .collect();
+        let kinds: Vec<_> = boundaries.iter().map(|b| b.kind.value()).collect();
+        let ordered = kinds.strip_prefix(&["distinct"]).unwrap_or(&kinds);
+        if !_RESULTS.contains(&ordered) {
+            return None;
+        }
+        for b in boundaries {
+            match b.kind.value() {
+                "distinct" => {}
+                "relation_ordering" => {
+                    let order = p.orders.iter().find(|o| o.boundary == b.r#ref)?;
+                    self.part(&order.r#ref, "syntax", "order_by", " ORDER BY ");
+                    for (i, id) in order.items.iter().enumerate() {
+                        self.comma(id, i);
+                        let item = p.order_items.iter().find(|x| x.r#ref == *id)?;
+                        let root = v.roots.get(&item.expression)?;
+                        if root.r#ref != item.value || !root.operands.is_empty() {
+                            return None;
+                        }
+                        let u = v.uses.get(root.r#use.as_ref()?)?;
+                        let mut ends = Vec::new();
+                        for port in &u.ports {
+                            let mut port = port;
+                            for _ in 0..v.results.len() {
+                                let Some(r) = v.results.get(port) else {
+                                    break;
+                                };
+                                port = &r.source;
+                            }
+                            if v.results.contains_key(port) {
+                                return None;
+                            }
+                            ends.push(port);
+                        }
+                        let end = *ends.first()?;
+                        if !ends.iter().all(|f| *f == end) {
+                            return None;
+                        }
+                        if let Some(n) = selected.iter().position(|s| s == end) {
+                            self.part(id, "literal", "order_key", (n + 1).to_string());
+                        } else {
+                            if ordered.len() != kinds.len() {
+                                return None;
+                            }
+                            self.syntax(id, "\"r\".");
+                            if data_column(&self.read(end, id)?.tag) {
+                                return None;
+                            }
+                        }
+                        self.part(
+                            id,
+                            "syntax",
+                            "order_direction",
+                            sql::DIRECTIONS[usize::from(item.source.direction.value() == "desc")].1,
+                        );
+                    }
+                }
+                "limit" => {
+                    let l = p.result_limits.iter().find(|l| l.boundary == b.r#ref)?;
+                    self.part(&l.r#ref, "syntax", "limit", " LIMIT ");
+                    self.part(&l.r#ref, "literal", "limit_value", l.value.to_string());
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn finite_start(&mut self, id: &IdRef, needed: bool) -> Option<usize> {
+        needed.then(|| {
+            self.part(id, "syntax", "guard", "CASE WHEN NOT isfinite(");
+            self.statement.code.len()
+        })
+    }
+    fn finite_end(&mut self, id: &IdRef, start: Option<usize>) {
+        if let Some(start) = start {
+            let end = self.statement.code.len();
+            self.part(
+                id,
+                "syntax",
+                "guard",
+                format!(") THEN error({}) ELSE ", sql::_text(sql::FLOAT_OVERFLOW)),
+            );
+            self.statement.code.extend_from_within(start..end);
+            self.part(id, "syntax", "guard", " END");
+        }
+    }
+    fn aggregate(&mut self, a: &ProjectSQLAggregate) -> Option<Shape> {
+        let ast = self.values.ast;
+        let id = &a.r#ref;
+        let function = aggregate_name(ast, a);
+        let name = function.as_str();
+        let (tag, nullable) = _logical(&a.value_type)?;
+        if !TYPES.contains(&tag.as_str()) {
+            return None;
+        }
+        let mut result = Shape::new(&tag, nullable);
+        let args = &a.arguments;
+        let order = &ast.get(aggregate_call(ast, &a.source)).aggregate_order_by;
+        if order.len() != a.order_by.len()
+            || order.is_empty() == matches!(name, "string_agg" | "first" | "last")
+        {
+            return None;
+        }
+        let call = match name {
+            "filtered_count" | "filtered_sum" | "group_any" | "group_all" => {
+                let is_sum = name == "filtered_sum";
+                if args.len() != 1 + usize::from(is_sum) || nullable {
+                    return None;
+                }
+                let (open, close) = match name {
+                    "group_any" if tag == "Bool" => ("coalesce(bool_or((", ") IS TRUE), FALSE)"),
+                    "group_all" if tag == "Bool" => ("coalesce(bool_and((", ") IS TRUE), TRUE)"),
+                    "filtered_count" if tag == "Int" => {
+                        result.bounds = Some((0, i64::MAX));
+                        ("count(*) FILTER (WHERE ", ")")
+                    }
+                    "filtered_sum" if tag == "Int" => {
+                        self.syntax(id, "CAST(coalesce(sum(");
+                        let value = self.expression(&args[0], 0)?;
+                        if value.tag != "Int" {
+                            return None;
+                        }
+                        result.source = value.source;
+                        (") FILTER (WHERE ", "), 0) AS BIGINT)")
+                    }
+                    _ => return None,
+                };
+                self.syntax(id, open);
+                if self.expression(args.last()?, 0)?.tag != "Bool" {
+                    return None;
+                }
+                self.syntax(id, close);
+                return Some(result);
+            }
+            "count" if tag == "Int" && args.len() <= 1 => "count",
+            "count_distinct" if tag == "Int" && args.len() == 1 => "count",
+            "sum" | "avg" | "first" | "last" | "min" | "max" if args.len() == 1 => name,
+            "string_agg"
+                if args.len() == 2
+                    && tag == "Text"
+                    && matches!(
+                        self.values.expression(&args[1]).expression(),
+                        Expr::LiteralExpr(_)
+                    ) =>
+            {
+                "string_agg"
+            }
+            _ => return None,
+        };
+        let guard = self.finite_start(id, tag == "Float" && matches!(name, "avg" | "sum"));
+        let int_sum = name == "sum" && tag == "Int";
+        if int_sum {
+            self.syntax(id, "CAST(");
+        }
+        self.part(id, "syntax", "aggregate_open", format!("{call}("));
+        if name == "count_distinct" {
+            self.syntax(id, "DISTINCT ");
+        }
+        if call == "count" {
+            if args.is_empty() {
+                self.syntax(id, "*");
+            }
+            result.bounds = Some((0, i64::MAX));
+        }
+        if name == "avg" {
+            self.syntax(id, "CAST(");
+        }
+        for (i, key) in args.iter().enumerate() {
+            self.comma(id, i);
+            let shape = self.expression(key, 0)?;
+            if i == 0 {
+                result.source = shape.source;
+            }
+            match name {
+                "count" | "count_distinct" if TYPES.contains(&shape.tag.as_str()) => {}
+                "avg" if tag == "Float" && matches!(shape.tag.as_str(), "Float" | "Int") => {
+                    self.syntax(id, " AS DOUBLE)");
+                }
+                "sum"
+                    if tag == shape.tag && matches!(tag.as_str(), "Float" | "Int" | "Decimal") =>
+                {
+                    if tag == "Decimal" {
+                        if !self.values.single_decimal_input() {
+                            return None;
+                        }
+                        result.decimal = Some((38, shape.decimal?.1));
+                    }
+                }
+                "string_agg" if shape.tag == "Text" => {}
+                "first" | "last" | "min" | "max" if tag == shape.tag => {
+                    result = shape;
+                    result.nullable = nullable;
+                }
+                _ => return None,
+            }
+        }
+        for (i, (key, item)) in a.order_by.iter().zip(order).enumerate() {
+            self.syntax(id, if i == 0 { " ORDER BY " } else { ", " });
+            if data_column(&self.expression(key, 0)?.tag) {
+                return None;
+            }
+            let desc = ast.get(*item).direction.as_deref() == Some("desc");
+            self.part(
+                key,
+                "syntax",
+                "order_direction",
+                sql::DIRECTIONS[usize::from(desc)].1,
+            );
+        }
+        self.part(
+            id,
+            "syntax",
+            "aggregate_close",
+            if int_sum { ") AS BIGINT)" } else { ")" },
+        );
+        self.finite_end(id, guard);
+        Some(result)
+    }
+}
+pub(super) fn aggregate_name(ast: &Ast, aggregate: &ProjectSQLAggregate) -> String {
+    use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
+
+    let filtered = |call| {
+        filtered_function(ast, pietto_ast::ast_nodes::Expr::CallExpr(call))
+            .filter(|name| !name.is_empty())
+    };
+    match &aggregate.source {
+        Aggregate::ProjectAggregateExpressionAnalysis(analysis) => {
+            filtered(aggregate_call(ast, &aggregate.source)).unwrap_or_else(|| {
+                match &analysis.fact {
+                    Fact::ProjectAggregateResultFact(fact) => fact.function.clone(),
+                    Fact::ProjectAggregateLeafFact(fact) => fact.function.clone(),
+                }
+            })
+        }
+        // An aggregate over JOIN rows.
+        Aggregate::ProjectJoinedAggregateOccurrence(occurrence) => {
+            filtered(occurrence.call).unwrap_or_else(|| occurrence.function_name.clone())
+        }
+    }
+}
+// The plan verifier has already established the identities. Account for every
+// operation as well: rejecting a block is preferable to emitting only its
+// first predicate, or dropping a producer that another definition reads.
+fn covered(p: &ProjectSQLPlan) -> bool {
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStageKind as Kind;
+    let filters = p
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.kind, Kind::Where | Kind::Satisfying | Kind::Qualify));
+    let groups = p.blocks.iter().filter(|b| b.kind == Kind::Aggregate);
+    if filters.count() != p.filters.len()
+        || groups.count() != p.aggregations.len()
+        || !p
+            .aggregations
+            .iter()
+            .flat_map(|a| &a.aggregates)
+            .eq(p.aggregates.iter().map(|a| &a.r#ref))
+        || !p
+            .aggregations
+            .iter()
+            .flat_map(|a| &a.keys)
+            .eq(p.group_keys.iter().map(|g| &g.r#ref))
+        || !p
+            .blocks
+            .iter()
+            .filter(|b| b.kind == Kind::Window)
+            .flat_map(|b| &b.exports)
+            .filter(|id| p.windows.iter().any(|w| w.result == **id))
+            .eq(p.windows.iter().map(|w| &w.result))
+        || p.blocks.iter().filter(|b| b.kind == Kind::Let).count() != p.let_values.len()
+    {
+        return false;
+    }
+    let boundaries = |kind: &'static str| {
+        p.result_boundaries
+            .iter()
+            .filter(move |b| b.kind.value() == kind)
+            .map(|b| &b.r#ref)
+    };
+    if !boundaries("distinct").eq(p.distincts.iter().map(|d| &d.boundary))
+        || !boundaries("relation_ordering").eq(p.orders.iter().map(|o| &o.boundary))
+        || !boundaries("limit").eq(p.result_limits.iter().map(|l| &l.boundary))
+    {
+        return false;
+    }
+    for b in &p.blocks {
+        let op = match b.kind {
+            Kind::Let => None,
+            Kind::Where => Some("row_filter"),
+            Kind::Projection => Some("final_projection"),
+            Kind::Aggregate => Some("group_aggregate"),
+            Kind::Satisfying => Some("result_filter"),
+            Kind::Window => Some("window_evaluation"),
+            Kind::Qualify => Some("qualify"),
+        };
+        let first = b.predecessor.kind.value() == "input_use";
+        if !b
+            .operators
+            .iter()
+            .map(operator_kind)
+            .eq(first.then_some("relation_input").into_iter().chain(op))
+        {
+            return false;
+        }
+        if b.kind == Kind::Aggregate
+            && !p
+                .aggregations
+                .iter()
+                .any(|a| a.block == b.r#ref && a.results == b.exports)
+        {
+            return false;
+        }
+        if b.kind == Kind::Let && !p.let_values.iter().any(|l| b.exports.contains(&l.port)) {
+            return false;
+        }
+    }
+    true
+}
+pub(super) fn staged_inputs(plan: &ProjectSQLPlan) -> bool {
+    !plan.windows.is_empty()
+        || plan
+            .bindings
+            .definitions
+            .iter()
+            .filter(|d| !is_source_definition(d))
+            .nth(1)
+            .is_some()
+}
+pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<Arc<DuckDBStages>> {
+    let plan = &values.plan;
+    if !plan.parameters.is_empty()
+        || (!plan.joins.is_empty() && !staged_inputs(plan))
+        || plan.sources.is_empty()
+        || !plan.relationship_matches.is_empty()
+        || !plan.single_matches.is_empty()
+        || !plan.collects.is_empty()
+        || !plan.unnests.is_empty()
+        || !plan.captures.is_empty()
+        || !plan.literal_slots.is_empty()
+        || !plan.bind_uses.is_empty()
+    {
+        return None;
+    }
+    let defs: Vec<_> = plan
+        .bindings
+        .definitions
+        .iter()
+        .filter(|d| !is_source_definition(d))
+        .collect();
+    if defs.len() <= 1
+        && plan.expression_block_uses.is_empty()
+        && plan.set_bodies.is_empty()
+        && plan.windows.is_empty()
+        && plan
+            .aggregates
+            .iter()
+            .all(|a| values.aggregate(a).is_some())
+    {
+        return None;
+    }
+    let selected = &plan.exports.first()?.owner;
+    if defs.last()?.r#ref != *selected || !covered(plan) {
+        return None;
+    }
+    let mut builder = Builder {
+        values,
+        slots: HashMap::new(),
+        tables: HashMap::new(),
+        statement: DuckDBStages {
+            code: vec![],
+            columns: vec![],
+            width: 0,
+            fields: values.width,
+        },
+        ctes: 0,
+    };
+    let bounds = _bounds(contract, values);
+    for (i, (_, s, ports)) in values.chain.as_ref()?.iter().enumerate() {
+        builder.tables.insert(
+            s.r#ref.clone(),
+            format!("temp.main.{}", sql::_quoted(&sql::relation(i as i64))),
+        );
+        for port in ports {
+            let n = values.number(port);
+            let mut shape = Shape::new(
+                &_type_name(port)?,
+                port_nullability(port) == ProjectRowFieldNullability::Nullable,
+            );
+            if !TYPES.contains(&shape.tag.as_str()) {
+                return None;
+            }
+            if shape.tag == "Decimal" {
+                shape.decimal = Some(_decimal(values.ast, plan, port)?);
+            }
+            shape.source = Some(n);
+            shape.source_domain = true;
+            shape.bounds = bounds.get(&n).copied();
+            builder.slots.insert(
+                port.r#ref().clone(),
+                Slot {
+                    name: format!("\"c{n}\""),
+                    shape,
+                },
+            );
+        }
+    }
+    let mut remaining = plan.blocks.iter().peekable();
+    let mut sets = plan.set_bodies.iter().peekable();
+    let mut literals = plan.values_bodies.iter().peekable();
+    let mut joins = plan.joins.iter().peekable();
+    for def in defs {
+        let last = def.r#ref == *selected;
+        if literals.next_if(|s| s.definition == def.r#ref).is_some() {
+            if last
+                || plan
+                    .result_boundaries
+                    .iter()
+                    .any(|b| b.definition == def.r#ref)
+            {
+                return None;
+            }
+            builder.values_body(def)?;
+            continue;
+        }
+        if sets.next_if(|s| s.definition == def.r#ref).is_some() {
+            if plan
+                .result_boundaries
+                .iter()
+                .any(|b| b.definition == def.r#ref && b.kind.value() == "distinct")
+            {
+                return None;
+            }
+            builder.set(def, last)?;
+            continue;
+        }
+        let mut predecessor = None;
+        while let Some(join) = joins.next_if(|j| j.definition == def.r#ref) {
+            if values.inputs.get(&join.inputs.0)?.predecessor.as_ref() != predecessor {
+                return None;
+            }
+            builder.join(join)?;
+            predecessor = Some(&join.r#ref);
+        }
+        loop {
+            let block = remaining.next_if(|b| b.definition == def.r#ref)?;
+            if let Some(previous) = predecessor {
+                if &block.predecessor != previous {
+                    return None;
+                }
+            } else if !plan
+                .input_uses
+                .iter()
+                .any(|i| i.r#ref == block.predecessor && i.consumer == def.r#ref)
+            {
+                return None;
+            }
+            let projection = block.kind.value() == "projection";
+            builder.block(block, def, last && projection)?;
+            if projection {
+                break;
+            }
+            predecessor = Some(&block.r#ref);
+        }
+    }
+    if remaining.next().is_some()
+        || sets.next().is_some()
+        || literals.next().is_some()
+        || joins.next().is_some()
+    {
+        return None;
+    }
+    (builder.statement.columns.len() == plan.exports.len()).then(|| Arc::new(builder.statement))
+}

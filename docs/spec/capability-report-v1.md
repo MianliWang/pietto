@@ -2,7 +2,7 @@
 
 Use `pietto capabilities` to ask whether a project checks and whether Pietto
 can emit SQL for **one query** under a particular emission contract. A project
-can pass checking while its MySQL FULL JOIN still prevents emission. The
+can pass checking while a MySQL FULL JOIN on an inequality prevents emission. The
 report keeps these answers separate.
 
 ## Invocation
@@ -39,15 +39,17 @@ policy `preserve` and rewrite rules `off`. It connects to no database.
 
 ## Reading the report
 
-Suppose `demo/main.pietto` defines a query named `result` with a FULL JOIN
-on line 7 and `demo/contract.json` maps its sources for MySQL.
+Suppose `demo/main.pietto` defines a query named `result` with
+`    full join r on rows.id < r.id` on line 7. Each `id` is an `Int` and
+`demo/contract.json` maps the source for MySQL.
 
 ```bash
 pietto capabilities --project demo --module main.pietto --kind query \
     --name result --dialect mysql --emission-contract contract.json
 ```
 
-The project checks, but MySQL emission explicitly excludes this JOIN.
+The project checks, but MySQL emission needs a direct equality here.
+Changing `<` to `==` allows emission for these keys.
 The command exits 1. All fields in the report below are required. The
 object is indented here for readability.
 
@@ -73,7 +75,7 @@ object is indented here for readability.
           "line": 7,
           "column": 17,
           "end_line": 7,
-          "end_column": 35
+          "end_column": 34
         },
         "related_locations": []
       }

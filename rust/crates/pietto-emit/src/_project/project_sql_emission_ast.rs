@@ -1348,10 +1348,7 @@ pub fn resolved_representation_problem(
                     |dict: &rows::Dict| V::Array(vec![get(dict, "precision"), get(dict, "scale")]);
                 valid = rows::py_eq(&pair_value, &of(&storage))
                     && rows::py_eq(&of(&storage), &of(&domain))
-                    && 1 <= pair.0
-                    && pair.0 <= 65
-                    && 0 <= pair.1
-                    && pair.1 <= pair.0.min(30);
+                    && rows::decimal_fits_target(family, pair.0, pair.1);
             }
         }
         "Timestamp" => {
@@ -1794,7 +1791,7 @@ pub fn _emission_blockers(
         && !meaning.entries.is_empty()
         && !projection_only
         && nested.is_empty()
-        && !crate::_project::project_scalar_meaning::operations_admitted(meaning)
+        && !crate::_project::project_scalar_meaning::operations_admitted(meaning, family)
     {
         result.push(plan_blocker(
             "PIE-B1003",
@@ -2111,10 +2108,13 @@ pub fn _emission_blockers(
             None,
         );
     }
-    if family == "mysql" && plan.sources.is_empty() && functions.is_empty() {
-        // D70.05: a statement reading no physical relation (pure VALUES) needs a non-vacuous
-        // source qualification; MySQL offers none in this phase. A table function already has
-        // its own refusal above.
+    // A closed, typed VALUES definition supplies its own data. Table
+    // functions always take the refusal at their own input above.
+    if family == "mysql"
+        && plan.sources.is_empty()
+        && functions.is_empty()
+        && (plan.values_bodies.is_empty() || !rows::extended_expressions(family))
+    {
         let location = plan.values_bodies.first().map(|body| match &body.relation {
             Relation::ProjectValuesRelation(relation) => {
                 ast.get(ast.get(relation.definition).body).span.clone()
@@ -4254,7 +4254,13 @@ pub fn _header_parameter_blockers(
     };
     plan.parameters
         .iter()
-        .filter(|p| parameter_physical(family, &p.tag).is_none() || closed && header(&p.tag))
+        .filter(|p| {
+            parameter_physical(family, &p.tag).is_none()
+                || closed && header(&p.tag)
+                || p.decimal.is_some_and(|(precision, scale)| {
+                    !rows::decimal_fits_target(family, precision, scale)
+                })
+        })
         .map(|p| {
             Arc::new(Blocker::new(
                 "PIE-B1003",

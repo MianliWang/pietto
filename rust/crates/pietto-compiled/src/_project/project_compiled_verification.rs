@@ -2068,7 +2068,9 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     if !is(get("tag")?, "Decimal") {
                         decimal.is_none()
                     } else {
-                        (1..=65).contains(&precision) && 0 <= scale && scale <= precision.min(30)
+                        (1..=65).contains(&precision)
+                            && (0..=precision).contains(&scale)
+                            && (family == "postgres" || scale <= 30)
                     },
                     "PARAMETER",
                 )?;

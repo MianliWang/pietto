@@ -11,6 +11,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -22,7 +23,9 @@ use crate::py::Value;
 use pietto_emit::_project::project_duckdb_emission::TemplateFacts;
 use pietto_emit::_project::project_sqlite_contract::FAMILY;
 use pietto_emit::_project::project_sqlite_contract::SQLiteSource;
-use pietto_emit::_project::project_sqlite_emission::{SQLiteArtifact, verify_artifact};
+use pietto_emit::_project::project_sqlite_emission::{
+    SQLiteArtifact, sum_proof_keys, verify_artifact,
+};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_duckdb_result::{
     self as duckdb_result, DuckDBBatch, DuckDBBatches, Table,
@@ -229,6 +232,7 @@ pub struct SQLiteExecutionFacts {
     pub parameters: Vec<(String, String, bool)>,
     pub joined: bool,
     pub aggregated: bool,
+    pub sum_keys: BTreeSet<usize>,
 }
 
 fn get<'v>(value: &'v Json, key: &str) -> Result<&'v Json, PlanRaised> {
@@ -426,6 +430,7 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
         parameters: template.facts()?.7,
         joined: !plan.joins.is_empty(),
         aggregated: !plan.aggregations.is_empty(),
+        sum_keys: sum_proof_keys(artifact).ok_or_else(binding)?,
     }))
 }
 
@@ -1026,6 +1031,7 @@ impl SQLiteAttempt {
     }
     /// py: line 524: the file's encoding, then each source in turn; a statement that joins
     /// sources and aggregates checks each source's unique keys last (Q3c (b)).
+    /// For one source, check exactly the keys used to bound a mixed-sign sum.
     fn _check(&self, session: &pietto_drivers::sqlite::Session<'_>) -> Result<(), Box<Raised>> {
         use pietto_drivers::Value as Sql;
         let encoding = session
@@ -1037,7 +1043,7 @@ impl SQLiteAttempt {
         for source in &self.facts.sources {
             self._check_source(session, source)?;
         }
-        if self.facts.joined && self.facts.aggregated {
+        if (self.facts.joined && self.facts.aggregated) || !self.facts.sum_keys.is_empty() {
             for source in &self.facts.sources {
                 self._check_keys(session, source)?;
             }
@@ -1051,7 +1057,10 @@ impl SQLiteAttempt {
         source: &SQLiteSourceTable,
     ) -> Result<(), Box<Raised>> {
         use pietto_emit::_project::project_sqlite_sql::quoted;
-        for (positions, distinct) in &source.keys {
+        for (position, (positions, distinct)) in source.keys.iter().enumerate() {
+            if !self.facts.joined && !self.facts.sum_keys.contains(&position) {
+                continue;
+            }
             self._checkpoint()?;
             let fields: Vec<&SQLiteSourceField> = (positions.iter())
                 .map(|&k| &*source.fields[usize::try_from(k).expect("a field position")])

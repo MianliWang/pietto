@@ -710,24 +710,15 @@ def verify_emission_generation(value, target, expected, members):
                     "between": "PIE-B1003",
                     "int_overflow": "PIE-B1002",
                     "unary_overflow": "PIE-B1002",
-                    # Slice7: `match_join` migrated to VERIFIED, so it no longer
-                    # reaches this branch. MySQL keeps FULL as a typed non-support.
-                    "restricted": "PIE-B1003",
-                    "full_restricted": "PIE-B1003",
-                    # Corrective closure: the NULL-key FULL minimum positive keeps
-                    # MySQL's approved FULL non-support.
-                    "null_keys": "PIE-B1003",
                     # The numeric realization keeps SUM blocked without a range
                     # proof.  AVG(Int) is a verified result-cast path and does
                     # not reach this blocked-outcome branch.
                     "sum_direct": "PIE-B1004",
                     "sum_hidden_right": "PIE-B1004",
                     # Lane F: MySQL refuses an Int stddev (it computes it in
-                    # DOUBLE) and keeps a Float one without its finite proof.
+                    # DOUBLE).
                     "stddev_direct": "PIE-B1003",
-                    "stddev_float": "PIE-B1004",
                     "spread_direct": "PIE-B1003",
-                    "spread_float": "PIE-B1004",
                     # S16: MySQL keeps a Float sum/avg unproved and an Int
                     # expression outside BIGINT's range (its catch-up opened
                     # the Text, Bool, Float and Decimal carriers).
@@ -756,15 +747,11 @@ def verify_emission_generation(value, target, expected, members):
                     # Float INTERSECT/EXCEPT at the set body.
                     "physical_mismatch": "PIE-B1002",
                     "float_intersect_all": "PIE-B1003",
-                    # Phase70 S06: MySQL refuses a statement without a physical
-                    # source.
-                    "top": "PIE-B1003",
                     # Phase70 S15: MySQL refuses generate_series, joined or not.
                     "ascending": "PIE-B1003",
                     "joined": "PIE-B1003",
                     # Phase72 Lane E (Branch B): each MySQL Float refusal is
-                    # PIE-B1003 (a VALUES-only cell adds a second one,
-                    # zero_physical_source_not_admitted_on_target);
+                    # PIE-B1003 even for DISTINCT over a pure VALUES body.
                     # PostgreSQL emits every F_float_values cell.
                     **dict.fromkeys(
                         emission.VARIANTS[emission.FLOAT_CASE], "PIE-B1003"

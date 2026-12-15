@@ -34,6 +34,11 @@ pub const ARITHMETIC: &[&str] = &["+", "-", "*"];
 pub const FUNCTIONS: &[(&str, &str)] = &[
     ("count", "COUNT"),
     ("count_distinct", "COUNT"),
+    ("filtered_count", "COUNT"),
+    ("filtered_sum", "SUM"),
+    ("string_agg", "STRING_AGG"),
+    ("group_any", "COUNT"),
+    ("group_all", "COUNT"),
     ("min", "MIN"),
     ("max", "MAX"),
     ("avg", "AVG"),
@@ -46,20 +51,24 @@ pub const SCALARS: &[(&str, &str)] = &[
     ("coalesce", "COALESCE"),
     ("nullif", "NULLIF"),
     ("len", "LENGTH"),
+    ("lower", "LOWER"),
+    ("upper", "UPPER"),
     ("trim", "TRIM"),
     ("replace", "REPLACE"),
     ("substr", "SUBSTR"),
     ("contains", "INSTR"),
     ("starts_with", "INSTR"),
+    ("like", "GLOB"),
     ("sign", "SIGN"),
 ];
 
 pub(super) fn scalar_arity(function: &str, count: usize) -> bool {
     match function {
-        "len" | "trim" | "sign" | "cast_text" | "cast_float" | "positive" | "negative_float"
-        | "abs_float" => count == 1,
-        "nullif" | "same_value" | "contains" | "starts_with" => count == 2,
-        "conditional" | "replace" | "substr" => count == 3,
+        "len" | "trim" | "lower" | "upper" | "sign" | "cast_text" | "cast_float" | "positive"
+        | "negative_float" | "abs_float" => count == 1,
+        "nullif" | "same_value" | "contains" | "starts_with" | "ends_with" | "like"
+        | "not like" => count == 2,
+        "conditional" | "replace" | "substr" | "lpad" => count == 3,
         "coalesce" => (2..=1000).contains(&count),
         "concat" => (2..=500).contains(&count),
         _ => false,
@@ -271,6 +280,8 @@ pub struct SQLiteAbs {
 pub struct SQLiteAggregate {
     pub function: String,
     pub argument: Option<SQLiteExpression>,
+    pub second_argument: Option<SQLiteExpression>,
+    pub order_by: Vec<Arc<SQLiteKey>>,
     pub collate: bool,
     pub subject: Subject,
 }
@@ -455,7 +466,13 @@ pub fn _children(node: &SQLiteExpression) -> Vec<SQLiteExpression> {
         E::SQLiteIsNull(n) => vec![n.operand.clone()],
         E::SQLiteNegative(n) => vec![n.operand.clone()],
         E::SQLiteAbs(n) => vec![n.operand.clone()],
-        E::SQLiteAggregate(n) => n.argument.iter().cloned().collect(),
+        E::SQLiteAggregate(n) => n
+            .argument
+            .iter()
+            .chain(&n.second_argument)
+            .cloned()
+            .chain(n.order_by.iter().map(|k| k.value.clone()))
+            .collect(),
         E::SQLiteWindow(n) => n
             .argument
             .iter()
@@ -532,6 +549,52 @@ pub fn literal_text(value: &LiteralValue, negated: bool) -> Option<String> {
 
 fn is_null(node: &SQLiteExpression) -> bool {
     matches!(node, E::SQLiteLiteral(n) if matches!(n.value, LiteralValue::None))
+}
+
+/// GLOB is case-sensitive. Escape its own metacharacters after consuming
+/// Pietto's ! escape. SQLite folds the last two BMP code points to U+FFFD
+/// while matching, so none of those three can appear as a literal here.
+pub(super) fn glob_pattern(value: &LiteralValue) -> Option<String> {
+    let LiteralValue::Str(text) = value else {
+        return None;
+    };
+    let mut pattern = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let literal = match c {
+            '!' => chars.next()?,
+            '%' => {
+                pattern.push('*');
+                continue;
+            }
+            '_' => {
+                pattern.push('?');
+                continue;
+            }
+            c => c,
+        };
+        match literal {
+            '\0' | '\u{fffd}'..='\u{ffff}' => return None,
+            '[' | '*' | '?' => {
+                pattern.push('[');
+                pattern.push(literal);
+                pattern.push(']');
+            }
+            _ => pattern.push(literal),
+        }
+    }
+    // SQLITE_LIMIT_LIKE_PATTERN_LENGTH counts UTF-8 bytes before SQL quoting.
+    (pattern.len() <= 50_000).then_some(pattern)
+}
+
+pub(super) fn padding(width: &LiteralValue, fill: &LiteralValue) -> Option<String> {
+    let (LiteralValue::Int(width), LiteralValue::Str(fill)) = (width, fill) else {
+        return None;
+    };
+    let width = width.decimal_unlimited().parse::<usize>().ok()?;
+    // At most four UTF-8 bytes per character. The 32,768-node budget
+    // permits 8,192 four-node calls, or 8 MiB of padding at this bound.
+    (width <= 256 && fill.chars().count() == 1 && !fill.contains('\0')).then(|| fill.repeat(width))
 }
 
 struct Renderer<'a> {
@@ -651,6 +714,58 @@ impl Renderer<'_> {
                 self.value(&args[1], true);
             }
             "concat" => self.concat(args, subject),
+            "ends_with" => {
+                // Project text is NUL-free UTF-8. Terminate both operands and
+                // search bytes so only a suffix can match, including "".
+                self.emit("INSTR(CAST(", "syntax", "function", subject);
+                self.option(&args[0]);
+                self.emit(" || X'00' AS BLOB), CAST(", "syntax", "separator", subject);
+                self.option(&args[1]);
+                self.emit(" || X'00' AS BLOB)) > 0", "syntax", "operator", subject);
+            }
+            "like" | "not like" => {
+                let E::SQLiteLiteral(pattern) = &args[1] else {
+                    unreachable!()
+                };
+                let glob = glob_pattern(&pattern.value).expect("verified pattern");
+                self.compared(&args[0], true, subject);
+                self.emit(
+                    if name == "like" {
+                        " GLOB "
+                    } else {
+                        " NOT GLOB "
+                    },
+                    "syntax",
+                    "operator",
+                    subject,
+                );
+                self.emit(
+                    &format!("'{}'", glob.replace('\'', "''")),
+                    "literal",
+                    "literal",
+                    pattern.subject,
+                );
+            }
+            "lpad" => {
+                let (E::SQLiteLiteral(width), E::SQLiteLiteral(fill)) = (&args[1], &args[2]) else {
+                    unreachable!()
+                };
+                let pad = padding(&width.value, &fill.value).expect("verified padding");
+                // At position 1 a negative length yields an empty prefix.
+                self.emit("SUBSTR(", "syntax", "function", subject);
+                self.emit(
+                    &format!("'{}'", pad.replace('\'', "''")),
+                    "literal",
+                    "literal",
+                    fill.subject,
+                );
+                self.emit(", 1, ", "syntax", "separator", subject);
+                self.value(&args[1], false);
+                self.emit(" - LENGTH(", "syntax", "operator", subject);
+                self.value(&args[0], false);
+                self.emit(")) || ", "syntax", "operator", subject);
+                self.value(&args[0], false);
+            }
             _ => {
                 let function = lookup(SCALARS, name).expect("a verified SQLite builtin");
                 self.emit(function, "syntax", "function", subject);
@@ -781,11 +896,19 @@ impl Renderer<'_> {
     fn aggregate(&mut self, n: &SQLiteAggregate) {
         let function = n.function.as_str();
         let sql = lookup(FUNCTIONS, function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
+        let test = matches!(function, "filtered_count" | "group_any" | "group_all");
+        if function == "filtered_sum" {
+            self.emit("COALESCE(", "syntax", "function", n.subject);
+        } else if matches!(function, "group_any" | "group_all") {
+            self.emit("(", "syntax", "open", n.subject);
+        }
         self.emit(&format!("{sql}("), "syntax", "function", n.subject);
         match &n.argument {
             None => self.emit("*", "syntax", "star", n.subject),
             Some(argument) => {
-                if function == "count_distinct" {
+                if test {
+                    self.emit("CASE WHEN ", "syntax", "operator", n.subject);
+                } else if function == "count_distinct" {
                     self.emit("DISTINCT ", "syntax", "distinct", n.subject);
                 } else if function == "avg" {
                     // The language casts an Int to the target's binary64 first.
@@ -797,10 +920,37 @@ impl Renderer<'_> {
                 }
                 if function == "avg" {
                     self.emit(" AS REAL)", "syntax", "cast", n.subject);
+                } else if test {
+                    self.emit(
+                        if function == "group_all" {
+                            " THEN NULL ELSE 1 END"
+                        } else {
+                            " THEN 1 END"
+                        },
+                        "syntax",
+                        "operator",
+                        n.subject,
+                    );
                 }
             }
         }
+        if function == "string_agg" {
+            self.emit(", ", "syntax", "separator", n.subject);
+            self.value(n.second_argument.as_ref().expect("delimiter"), false);
+            self.keys("ORDER BY", &n.order_by, n.subject, " ");
+        }
         self.emit(")", "syntax", "close", n.subject);
+        if function == "filtered_sum" {
+            let filter = n.second_argument.as_ref().expect("filter");
+            // FILTER keeps the value and predicate in their source order.
+            self.emit(" FILTER (WHERE ", "syntax", "operator", n.subject);
+            self.value(filter, false);
+            self.emit("), 0)", "syntax", "close", n.subject);
+        } else if function == "group_any" {
+            self.emit(" > 0)", "syntax", "operator", n.subject);
+        } else if function == "group_all" {
+            self.emit(" = 0)", "syntax", "operator", n.subject);
+        }
     }
 
     fn window(&mut self, n: &SQLiteWindow) {
@@ -963,9 +1113,11 @@ pub fn _on_holds(on: &SQLiteExpression, alias: i64) -> bool {
     };
     match on {
         E::SQLiteLogical(n) => {
-            n.operator == "AND" && _on_holds(&n.left, alias) && _on_holds(&n.right, alias)
+            has_value(LOGICAL, &n.operator)
+                && _on_holds(&n.left, alias)
+                && _on_holds(&n.right, alias)
         }
-        E::SQLiteComparison(n) if n.operator == "=" => connects(&n.left, &n.right),
+        E::SQLiteComparison(n) if has_value(OPERATORS, &n.operator) => connects(&n.left, &n.right),
         E::SQLiteScalar(n) if n.function == "same_value" => {
             matches!(n.arguments.as_slice(), [left, right] if connects(left, right))
         }
@@ -1017,6 +1169,7 @@ pub fn ast_rules_hold(
     let text = |node: &SQLiteExpression| match node {
         E::SQLiteColumn(n) => text_fields.contains(&(n.input, n.field)),
         E::SQLiteParameter(n) => text_parameters.contains(&n.number),
+        E::SQLiteAggregate(n) => n.function == "string_agg",
         E::SQLiteLiteral(n) => matches!(n.value, LiteralValue::Str(_)),
         E::SQLiteScalar(n) => n.text && n.function != "same_value",
         _ => false,
@@ -1118,10 +1271,23 @@ pub fn ast_rules_hold(
                 if !scalar_arity(name, n.arguments.len()) {
                     return false;
                 }
+                if matches!(name, "like" | "not like")
+                    && (!text(&n.arguments[0])
+                        || !matches!(&n.arguments[1], E::SQLiteLiteral(p) if glob_pattern(&p.value).is_some()))
+                {
+                    return false;
+                }
+                if name == "lpad"
+                    && !matches!(n.arguments.as_slice(), [arg @ (E::SQLiteColumn(_) | E::SQLiteLiteral(_)), E::SQLiteLiteral(w), E::SQLiteLiteral(f)]
+                        if text(arg) && padding(&w.value, &f.value).is_some())
+                {
+                    return false;
+                }
                 let expected = match name {
                     "conditional" => n.arguments[1..].iter().any(text),
                     "coalesce" | "nullif" | "same_value" => n.arguments.iter().any(text),
-                    "concat" | "replace" | "trim" | "substr" | "cast_text" => true,
+                    "concat" | "replace" | "trim" | "lower" | "upper" | "substr" | "cast_text"
+                    | "lpad" => true,
                     _ => false,
                 };
                 if n.text != expected || (name == "same_value" && n.arguments.iter().any(is_null)) {
@@ -1162,15 +1328,23 @@ pub fn ast_rules_hold(
                 let function = n.function.as_str();
                 if lookup(FUNCTIONS, function).is_none()
                     || (n.argument.is_none() && function != "count")
-                    || n.argument.as_ref().is_some_and(|argument| {
-                        !matches!(function, "avg" | "sum")
-                            && !matches!(argument, E::SQLiteColumn(_))
-                            && !(matches!(function, "min" | "max" | "count")
-                                && matches!(
-                                    argument,
-                                    E::SQLiteArithmetic(_) | E::SQLiteNegative(_)
-                                ))
-                    })
+                    || n.second_argument.is_some()
+                        != matches!(function, "filtered_sum" | "string_agg")
+                    || n.order_by.is_empty() == (function == "string_agg")
+                    || (function == "string_agg"
+                        && (!matches!(&n.argument,Some(arg @ E::SQLiteColumn(_)) if text(arg))
+                            || !matches!(&n.second_argument,Some(E::SQLiteLiteral(arg)) if matches!(arg.value,LiteralValue::Str(_)))
+                            || n.order_by.iter().any(|k| {
+                                k.descending.is_none()
+                                    || !matches!(k.value, E::SQLiteColumn(_))
+                                    || k.collate != text(&k.value)
+                            })))
+                    || (function == "count_distinct"
+                        && !matches!(n.argument, Some(E::SQLiteColumn(_))))
+                    || n.argument
+                        .iter()
+                        .chain(&n.second_argument)
+                        .any(|a| matches!(a, E::SQLiteAggregate(_) | E::SQLiteWindow(_)))
                     || n.collate
                         != (function == "count_distinct" && n.argument.as_ref().is_some_and(text))
                 {

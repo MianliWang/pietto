@@ -66,6 +66,19 @@ fn representation_and_premise_laws_match_the_oracle() {
             items(&items(&line)[1]),
             &items(&line)[2],
         );
+        // The reference applied MySQL's scale ceiling to PostgreSQL too.
+        // The adjacent domain mismatch (scale 32) must still be refused.
+        let want = if name == "resolved_representation_problem"
+            && text(&args[3]) == "postgres"
+            && args[4] == loads("[40,31]")
+            && loads(&text(&args[2]))
+                == loads(
+                    r#"{"storage":{"kind":"pg_numeric","precision":40,"scale":31},"nullable":"unknown","domain":{"kind":"decimal","precision":40,"scale":31}}"#,
+                ) {
+            &Value::Null
+        } else {
+            want
+        };
         let quiet = crate::thread_hook::thread_panic_hook(|_| {});
         let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "resolved_representation_problem" => {

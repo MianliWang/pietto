@@ -307,6 +307,45 @@ fn applied(base: &Description, diff: &Json) -> Description {
     forged
 }
 
+// A grouped Float statistic is now a valid replacement for MAX. Exercise
+// each reader's independent refusal with the same group over the Decimal
+// field: SUM still requires an ungrouped key proof. Keep the original
+// fixture's build, source and content pin checks before making this edit.
+fn grouped_decimal_sum(mut case: Case) -> Description {
+    for (_, text) in &mut case.files {
+        *text = text.replace("max(ratio)", "max(amount)");
+    }
+    case.sql = case.sql.replace("ratio value", "amount value");
+    let source = emitted(&case);
+    let artifact = source
+        .artifact
+        .as_ref()
+        .and_then(|a| a.base())
+        .expect("max(amount)");
+    let built = build_compiled(
+        &artifact.arena,
+        artifact,
+        None,
+        None,
+        &Exec,
+        supported(),
+        Arc::new(DescriptionCheckImpl(Exec)),
+    )
+    .expect("compile max(amount)");
+    let mut description = schema::decode(&built.payload).expect("decode max(amount)");
+    let mut aggregates = description
+        .members
+        .iter_mut()
+        .flat_map(|(_, records)| records)
+        .filter(|r| r.address.kind == "aggregate_value");
+    let value = aggregates.next().expect("aggregate");
+    assert!(aggregates.next().is_none());
+    assert_eq!(value.values[0], CompiledValue::str("max"));
+    assert!(value.get("logical").unwrap().is_pair("Decimal", "nullable"));
+    value.values[0] = CompiledValue::str("sum");
+    description
+}
+
 /// The counts of one function's replay.
 #[derive(Default)]
 pub struct Replayed {
@@ -377,6 +416,9 @@ pub fn replay_hooked(
         assert_eq!(status, "ok", "{function}[{c}]: the oracle run failed");
         counts.cases += 1;
         let events = list(get(case, "events"));
+        let statistic = function == "test_a_compiled_mysql_statistic_is_judged_by_its_records";
+        let grouped_sum =
+            function == "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own";
         // A WHERE or LET in a MySQL reader of JOIN output now admits
         // the same expression as a reader of a single source. The original
         // build recorded the SQL even though replay used to refuse it.
@@ -475,7 +517,11 @@ pub fn replay_hooked(
                         );
                         root = Some(built.root.clone());
                         base = Some(Base {
-                            description,
+                            description: if grouped_sum {
+                                grouped_decimal_sum(case)
+                            } else {
+                                description
+                            },
                             supported: supported(),
                         });
                         made = Some(outcome.clone());
@@ -503,7 +549,11 @@ pub fn replay_hooked(
                 "load" | "load_bundle" => {
                     let (raw, producer, accepted, supported_) = if has(event, "base") {
                         let from = bases[int(get(event, "base"))].as_ref().expect("base");
-                        let forged = applied(&from.description, get(event, "diff"));
+                        let forged = if grouped_sum {
+                            from.description.clone()
+                        } else {
+                            applied(&from.description, get(event, "diff"))
+                        };
                         let raw = schema::encode(&forged).expect("encode");
                         (
                             raw,
@@ -608,7 +658,7 @@ pub fn replay_hooked(
                         .unwrap_or_else(|| panic!("{at}: root"));
                     let candidate = emit_compiled(target, &values, named.as_deref(), &Exec);
                     let found = raised(&candidate);
-                    let wanted = if independent_reader {
+                    let wanted = if independent_reader || statistic {
                         None
                     } else {
                         expected(get(event, "outcome"))
@@ -618,16 +668,23 @@ pub fn replay_hooked(
                         "{at}: emit: rust {found:?} oracle {wanted:?}"
                     );
                     if let Ok((candidate, _)) = candidate {
-                        assert_eq!(
-                            String::from_utf8_lossy(&candidate.rendered.sql),
+                        let sql = if statistic {
+                            let source = text(get(&events[0], "sql"));
+                            assert_eq!(source.matches("MAX(").count(), 1);
+                            source.replace("MAX(", "STDDEV_SAMP(")
+                        } else {
                             text(get(
                                 if independent_reader {
                                     &events[0]
                                 } else {
                                     event
                                 },
-                                "sql"
-                            )),
+                                "sql",
+                            ))
+                        };
+                        assert_eq!(
+                            String::from_utf8_lossy(&candidate.rendered.sql),
+                            sql,
                             "{at}: emitted SQL"
                         );
                         counts.emitted.push(candidate);

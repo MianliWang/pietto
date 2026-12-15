@@ -101,9 +101,9 @@ pub const FRAME_INSENSITIVE: &[&str] = &[
 /// py: `_project/project_sql_emission_windows.py:63`
 pub const AGGREGATE: &[&str] = &["sum", "count", "avg", "min", "max"];
 
-/// Window aggregation needs its own range proof for SUM and AVG.
+/// The accepted argument types are checked separately for each aggregate.
 pub fn aggregate_target(family: &str, function: &str) -> bool {
-    family == "postgres" || family == "mysql" && matches!(function, "count" | "min" | "max")
+    family == "postgres" || family == "mysql" && AGGREGATE.contains(&function)
 }
 
 /// py: `_project/project_sql_emission_windows.py:67`
@@ -1608,6 +1608,19 @@ pub fn argument_read_problem(
     // The grouped PostgreSQL parity has no window witness; an aggregate over a window keeps
     // the Int domain it was reviewed with.
     let tag = realization.map(|r| r.tag.as_str());
+    if family == "mysql" && matches!(function, "sum" | "avg") && tag == Some("Int") {
+        if realization.is_some_and(grouping::mysql_window_int) {
+            return None;
+        }
+        return problem(
+            "PIE-B1004",
+            if function == "sum" {
+                "sum_int_aggregate_range_proof_missing"
+            } else {
+                "avg_int_range_evidence_missing"
+            },
+        );
+    }
     if matches!(function, "sum" | "avg") && tag == Some("Decimal") {
         return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
     }
@@ -1658,6 +1671,10 @@ pub fn aggregate_casts(
         .read
         .as_ref()
         .and_then(|read| read.realization.as_deref());
+    if family == "mysql" && function == "sum" && read.is_some_and(grouping::mysql_window_int) {
+        // A separate projection checks the exact frame sum before the cast.
+        return (None, None);
+    }
     (
         if matches!(function, "sum" | "avg") {
             grouping::argument_cast(family, function, read)

@@ -263,26 +263,29 @@ fn test_decimal_carrier_boundaries_fail_closed() {
                 ("scale", int(3))
             ])
         );
-        for (operands, label) in [
-            ((decimal(family, 65, 0), decimal(family, 1, 0)), "too wide"),
-            (
-                (decimal(family, 35, 15), decimal(family, 30, 16)),
-                "too scaled",
-            ),
-        ] {
+        let product = |p, s, q, t| {
+            binary(
+                family,
+                "*",
+                "Decimal",
+                false,
+                &decimal(family, p, s),
+                &decimal(family, q, t),
+                &direct,
+            )
+        };
+        let outside = ("PIE-B1002", "decimal_result_outside_physical_range");
+        assert_eq!(refused(product(65, 0, 1, 0)), outside);
+        let scaled = product(35, 15, 30, 16);
+        if family == "postgres" {
+            let want = decimal(family, 65, 31);
+            assert_eq!(scaled.unwrap().domain, want.domain);
             assert_eq!(
-                refused(binary(
-                    family,
-                    "*",
-                    "Decimal",
-                    false,
-                    &operands.0,
-                    &operands.1,
-                    &direct
-                )),
-                ("PIE-B1002", "decimal_result_outside_physical_range"),
-                "{family} {label}"
+                product(35, 35, 30, 30).unwrap().domain,
+                decimal(family, 65, 65).domain
             );
+        } else {
+            assert_eq!(refused(scaled), outside);
         }
         assert_refused(
             verified(

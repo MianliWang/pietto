@@ -54,7 +54,13 @@ fn blocker_suggestions_match_the_oracle() {
                         "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL."
                     }
                     "window_aggregate_approved_non_support_on_mysql" => {
-                        "Use a supported count, min or max window on MySQL. Check this aggregate window for PostgreSQL."
+                        "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL."
+                    }
+                    _ if want.ends_with(
+                        "Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
+                    ) =>
+                    {
+                        "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
                     }
                     "conditional_count_not_admitted_on_target" => {
                         "Check the predicate and operands of this conditional count on MySQL, or try PostgreSQL."

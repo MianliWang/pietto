@@ -1227,7 +1227,7 @@ BIG_TEXT = "9007199254740993"
 def values_expectation(target, variant):
     """The typed VALUES BAG, labels and carriers, by hand from the authored rows.
 
-    Only PostgreSQL executes `top`; its duplicate row stays and its last row's
+    Both targets execute `top`. Its duplicate row stays and its last row's
     NULLs keep their declared types. `let_join` matches the published ids 0 and
     1 with the VALUES rows 0 and 1, 1 (BIG has no partner); `zero_left_join`
     keeps every published id, BIG twice, with no partner in the zero-row let.
@@ -1261,12 +1261,12 @@ def values_expectation(target, variant):
         _int("1"),
         {"kind": "text", "value": "a"},
         {"kind": "float", "value": (0.5).hex()},
-        {"kind": "bool", "value": True},
+        _bool(target, True),
     ]
     return (
         [one, one, [_int("2"), NULL, NULL, NULL]],
         emission.VALUES_LABELS[variant],
-        [20, 25, 701, 16],
+        [20, 25, 701, 16] if target == "postgres" else [8, 253, 5, 8],
     )
 
 
@@ -1582,7 +1582,7 @@ def aggregate_rows(target, case, variant):
         # so the receipt comparator stays exact.
         return [[_float(10.0)]]
     if (case, variant) == ("V_aggregate_blocked", "stddev_float"):
-        # PostgreSQL only: five equal 1.5 values deviate by exactly 0.0.
+        # Five equal 1.5 values deviate by exactly 0.0.
         return [[_float(0.0)]]
     if (case, variant) == ("V_aggregate_blocked", "spread_direct"):
         # PostgreSQL only: rid 10 to 14 have the sample variance 2.5 and the
@@ -1590,7 +1590,7 @@ def aggregate_rows(target, case, variant):
         # binary64 square root of 2.0.
         return [[_float(2.5), _float(2.0), _float(1.4142135623730951)]]
     if (case, variant) == ("V_aggregate_blocked", "spread_float"):
-        # PostgreSQL only: five equal 1.5 values vary by exactly 0.0.
+        # Five equal 1.5 values vary by exactly 0.0.
         return [[_float(0.0), _float(0.0), _float(0.0)]]
     if (case, variant) == ("V_aggregate_blocked", "sum_float"):
         # PostgreSQL only: five 1.5 values sum exactly to 7.5 in binary64.

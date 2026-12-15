@@ -670,6 +670,13 @@ ordinary characters. SQLite can store an embedded NUL, which truncates
 `length` and `substr` and can change what `replace` matches. A single file
 therefore needs a literal text input to `len` or `substr`, and a literal
 search string in `replace`. The file's string literals exclude NUL.
+`ends_with` tests a literal suffix against all bytes, even after NUL.
+SQLite `lower` and `upper` change ASCII letters only. For example,
+`lower("ÉCOLE")` returns `"École"` and `upper("école")` returns `"éCOLE"`.
+For a comparison that must ignore accents or Unicode case, use a column
+normalized under the rules you need.
+A filtered count, group `any` and `all`, and ordered `string_agg` follow
+the [SQLite aggregate rules](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
 `select distinct` accepts direct fields, with only visible ORDER keys.
 `count_distinct` takes any of these four field types, `avg` an `Int`
 field, and `min` and `max` an `Int` or `Float` field, as `check` refuses one
@@ -699,7 +706,7 @@ among them binary arithmetic, a comparison of an `Int` with a `Float`,
 `sum` and every aggregate not named above,
 `avg` of a `Float` field, a table or query that reads another, `Decimal`, `Date`,
 `Timestamp`, `UUID` and nested values, JOINs, windows, other function
-calls including `lower` and `upper`, and every table and query of a file that
+calls, and every table and query of a file that
 declares a top-level constant, which `--set` needs. A project's SQLite SQL
 has rules of its own ([SQLite projects](#sqlite-projects)). For a single file
 Pietto writes the SQL text only; it runs no SQLite statement and opens no
@@ -783,6 +790,9 @@ DISTINCT key. Direct fields of the four other types from a supported
 JOIN can also appear in `select distinct`.
 The project route checks that text has no NUL. It can use `len`, `substr`
 and `replace` on text fields, with the usual literal indices of `substr`.
+It also accepts [text suffixes, bounded padding and literal patterns](spec/sqlite-project-v1.md#text-patterns-and-padding).
+Each JOIN comparison connects a new input to an earlier one using two
+fields of the same type. Combine comparisons with `and` or `or`.
 A project also has `sum` of an `Int` field whose contract `int_range` lies on
 one side of zero, with a `min` of 0 or more or a `max` of 0 or less, written
 `SUM(x)`. SQLite fails a sum as soon as a partial sum leaves signed 64 bits,
@@ -791,8 +801,10 @@ sum fits, and whether it fails depends on the order it reads the rows in,
 which an index can change. Over values of one sign every partial sum lies
 between zero and the result, so the statement fails with SQLite's
 `integer overflow` exactly where PostgreSQL's exact sum raises SQLSTATE
-22003, and never returns a wrong value; a mixed-sign range is BLOCKED with
-PIE-B1004 `sum_int_aggregate_range_proof_missing`. The `int_range` of an
+22003. A mixed-sign range needs a proof from a grouping or partition key,
+a required filter or a unique key that bounds all partial sums
+([integer sums](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums)).
+Without one, emission is BLOCKED with PIE-B1004 `sum_int_aggregate_range_proof_missing`. The `int_range` of an
 `avg`'s field is the range evidence of [Aggregates](#aggregates-and-grouping).
 `Int` arithmetic, `+`, `-`, `*`, unary `-` and `abs(x)` over `Int` fields and
 literals, may appear in `select` and `where`, and `+`, `-`, `*` and unary `-`
@@ -805,11 +817,9 @@ included, must lie inside signed 64 bits, since SQLite turns an `Int` result
 outside them into a `REAL` without an error. So `x + 1` needs an
 `int_range` whose `max` is below 9223372036854775807, and `abs(x)` one whose
 `min` is above -9223372036854775808; otherwise the statement is BLOCKED with
-PIE-B1004 `int_arithmetic_range_proof_missing`. As the two reads of `x` are
-bounded apart, `x * x` over an `int_range` of both signs counts as reaching
-below zero, and `x - x` over the full range is refused although it is 0. A
-`sum` of arithmetic needs bounds on one side of zero, as a `sum` of a field
-does. Binary arithmetic on parameters or on `Float`, `/` and `%` stay
+PIE-B1004 `int_arithmetic_range_proof_missing`. When both operands
+are the same field, `x - x` is zero for non-null `x`, and `x * x` cannot
+be negative. The square must still fit. Binary arithmetic on parameters or on `Float`, `/` and `%` stay
 refused, and so does arithmetic that reads an aggregate, which passes
 `check`; `check` refuses arithmetic in `having` (PIE-S2327) and arithmetic
 over `group by` keys in the `select` of an aggregated relation that selects
@@ -2262,6 +2272,24 @@ LATERAL capture, set inputs and table functions require a project. A
 single-file JOIN cannot use DISTINCT. See also
 [typed VALUES and local relations](#typed-values-and-local-relations-in-a-single-file).
 
+### MySQL project FULL JOIN
+
+Use `full join` when both inputs must keep unmatched rows. In a project,
+write a direct equality such as `orders.customer_id == customers.id`.
+Each additional condition must also compare a field from each side using
+`==`, joined with `and`. Both fields must have the same type and a
+supported comparison representation. These include `Int`, `Bool`, `Text`,
+matching `Decimal(p, s)`, `Date`, `Timestamp`, `UUID` and `Bytes` keys.
+The usual source, comparison and output checks still apply. A disjunction,
+an inequality or a null-safe comparison cannot provide this proof.
+
+The SQL uses a LEFT JOIN followed by UNION ALL with the unmatched part of
+a RIGHT JOIN over the same inputs. A matched row must have a non-null left
+key. The second branch tests that key for NULL, even if the condition names
+the right field first. Two left rows and three right rows with the same
+non-null key yield six rows. A NULL key on each side adds two unmatched
+rows. Each later JOIN reads the published columns of the previous stage.
+
 ### Backward asof JOIN
 
 `asof left join NAME on ...` keeps, for each earlier row, the latest row of
@@ -2659,12 +2687,12 @@ to the database; cells are never bound parameters. A VALUES table or let read by
 the statement is a CTE, a selected VALUES query is a SELECT over a derived
 VALUES table, and a zero-row body is a typed `SELECT CAST(NULL AS ...) ...
 WHERE FALSE`. A VALUES body joined or combined with a physical source is
-emitted and compiled for PostgreSQL and MySQL. A statement whose only inputs are
-VALUES bodies reads no physical relation: PostgreSQL runs it under a
-session-context qualification (see [Execution](execution.md)), and MySQL
-refuses it: `emit-sql` and `compile_query` report it BLOCKED with `PIE-B1003`,
-and the MySQL route also refuses any compiled query that reads no physical
-relation before connecting (`PIE-R1003`). R2 refuses a query with a VALUES body
+emitted and compiled for PostgreSQL and MySQL. A statement whose only
+inputs are typed VALUES bodies also supports SQL generation, export and
+[execution](execution.md) on both targets. MySQL verifies that the plan
+has no physical read or table function before accepting the empty source
+set. It still checks deployment, session, bindings and result metadata.
+R2 refuses a query with a VALUES body
 before connecting (`PIE-R1004`), because a fixed row has no recovery
 coordinate.
 
@@ -3283,9 +3311,10 @@ query orders_since(cutoff: Int, label: Text | None):
 
 Each parameter names exactly `Bool`, `Int`, `Float`, `Text`, `Date`,
 `Timestamp` or `UUID`, or `Decimal(p, s)` with two integer literals
-`1 <= p <= 65` and `0 <= s <= min(p, 30)` (the shared type-argument rule
-within the Decimal scale PostgreSQL and MySQL producers admit), with `| None`
-when its value may be None:
+`1 <= p <= 65` and `0 <= s <= p`. Use `| None` for a nullable parameter.
+Emission checks [target widths](numeric-types.md#choosing-a-precision-and-scale)
+even for unread parameters. PostgreSQL allows the full range, DuckDB
+requires `p <= 38` and MySQL requires `s <= 30`.
 
 ```pietto PIE-S2346 PIE-S2346 PIE-S2346 PIE-S2346
 query recent(start: Timestamp, day: Date, floor: Decimal(9, 2), key: UUID | None):
@@ -3616,7 +3645,7 @@ a sign preserves `(p, s)`. MySQL projects keep the native precision for
 signed integer operands. A `BIGINT` field contributes 19 digits and an
 integer literal or parameter cast to `SIGNED` contributes 20. For example,
 if `amount` has type `Decimal(9, 2)`, `amount * 2` gives `Decimal(29, 2)`.
-Both targets reject results above precision 65 or scale 30.
+Both targets reject precision above 65. MySQL also rejects scale above 30.
 Decimal/Float arithmetic remains PIE-S2105; this rule does not introduce a
 Decimal literal or a project Decimal division or average. These exact
 numeric rules, with those of `Int` below and in
@@ -5366,7 +5395,7 @@ states), and a source may declare fields that the query never reads.
 Project semantics already refuses a
 `sum`, `count(x)` or `avg` over rows that a JOIN may repeat (PIE-B1003
 `semantic_result_unsuccessful`) and a conditional sum over JOIN rows
-(PIE-S2334). A FULL JOIN (PIE-B1003 `mysql_full_join_approved_non_support`), a
+(PIE-S2334). A [FULL JOIN](#mysql-project-full-join), a
 CROSS JOIN, an `on` with no linking equality (`on True`, an `or` at its top,
 a literal comparison alone) or with another conjunct (a `Text` equality, an
 `is None` test, a literal comparison by another operator, of a nullable field
@@ -5784,9 +5813,8 @@ the query with the admitted forms above or emit it with `--dialect postgres`
 and a PostgreSQL contract.
 
 PostgreSQL project `sum` of a direct qualified `Decimal(p, s)` field uses
-`CAST(SUM(x) AS pg_catalog.numeric(p + 19, s))` when `p + 19 <= 65` and
-`s <= 30`; an oversized sum raises SQLSTATE 22003. This is a checked result
-carrier, not a source-cardinality proof.
+`CAST(SUM(x) AS pg_catalog.numeric(p + 19, s))` when `p + 19 <= 65`.
+The cast checks the result and raises SQLSTATE 22003 on overflow.
 
 MySQL project SQL emits native `SUM(x)` for a single direct Decimal field
 of one source when the query or table selects that aggregate alone over
@@ -6033,23 +6061,14 @@ stddev`, `def variance`, `def pvariance` or `def pstdev` is PIE-S2398, as a
 def. Semantic Metadata Artifact v1 lists none of the four, as it lists no
 `string_agg`.
 
-MySQL project SQL (since `0.1.12`, Phase77 S05) emits the four of a `Float` as
-those same four primitives, uncast, in one shape only: the single select item
-of a query or table whose only other clause is `from` one source, with no
-`let`, JOIN, `where`, `group by`, window, `order by`, `limit`, DISTINCT, set
-operation or header parameter (read or not), over one direct field declared
-`Float | None` (a nullable `DOUBLE`). Other declarations of the module do not
-change the emitted statement. Its R13 requirement carries the evidence
-`target_checked_binary64_overflow`: MySQL 8.4 fails the statement with
-SQLSTATE 22003 where the sum of squares overflows, as PostgreSQL does, and
-met the `Float` bounds above otherwise. Every other MySQL project shape keeps
-its refusal, such as PIE-B1003 for an `Int` argument, PIE-B1004
-(`float_aggregate_finite_result_proof_missing`) for a `Float` one beside
-another aggregate or under `where` or `group by`, and PIE-B1003
-(`aggregate_composition_not_admitted_on_target`) for
-`coalesce(stddev(x), 0.0)`. A statement in the shape that emission refuses
-for another reason, such as an output label past 256 characters, reports
-the blockers it has without the shape, this PIE-B1004 included.
+MySQL project SQL uses the same four uncast functions for a direct field
+of type `Float` or `Float | None` stored as finite DOUBLE. They can share a
+projection, follow a filter and operate on groups. The sample forms need
+at least two non-null inputs. The population forms need one. Their R13
+evidence is `target_checked_binary64_overflow`. MySQL 8.4 fails with
+SQLSTATE 22003 if its sum of squares overflows. An `Int` argument remains
+unsupported. For example, the integers 9007199254740992 and 9007199254740993
+have sample variance 0.5, yet their DOUBLE images coincide.
 
 `median(x)` and `quantile(x, q)` are the interpolated median and quantile of
 the non-None values of one direct `Int` or `Float` field (or an alias of
@@ -6918,16 +6937,21 @@ MySQL project SQL emits `count()` with a partition or order key, and
 An empty frame gives zero for counts and NULL for extrema. MySQL may
 widen a narrow integer extremum through a derived table, so Pietto
 casts window extrema of `SMALLINT` and `INT` to `SIGNED`. A keyless
-`count()` lacks a result anchor (PIE-B1004). MySQL project `sum` and `avg`
-windows are PIE-B1003 `window_aggregate_approved_non_support_on_mysql`.
+`count()` lacks a result anchor (PIE-B1004). For a direct signed `Int` field with an
+in-range integer contract, a MySQL project can use `sum` and `avg` over
+a window. The query computes the exact frame sum once. A second projection
+checks both signed 64-bit bounds before converting it to SIGNED. Crossing
+either bound fails the statement. The average casts each input to DOUBLE.
+An empty or all-NULL frame gives NULL for both. A floating window sum or
+average still lacks a reliable overflow check.
 Aggregate windows do not accept `ignore nulls`, `respect nulls`,
 `from first`, or `from last`; each reports PIE-S2104 rather than being omitted
 from emitted SQL. PostgreSQL and MySQL
 preserve an omitted frame: with `ORDER BY` its default is peer-inclusive `RANGE
 UNBOUNDED PRECEDING` through the current row; without `ORDER BY` the whole
-partition is the frame. Both emit the ordinary aggregate's SQL with `OVER`, so
-MySQL `sum` of an Int window is DECIMAL and `avg` of an Int casts it to
-DOUBLE, as grouped MySQL aggregates do. MySQL may compute a sliding `sum` or
+partition is the frame. In single-file MySQL SQL,
+`sum` of an Int window returns DECIMAL and `avg` of an Int casts each
+input to DOUBLE. MySQL may compute a sliding `sum` or
 `avg` frame of DOUBLE values by removing the rows that leave it, which can
 round differently; it does not under its default session setting
 `windowing_use_high_precision = ON`, which single-file MySQL SQL assumes as it
@@ -7418,7 +7442,7 @@ CLI JSON contracts are [CLI JSON v1](spec/cli-json-v1.md),
 
 The shared type-argument rule accepts `Decimal(p, s)` with integer literals `1 <= p <= 65` and `0 <= s <= p`. This deliberately extends the previous precision ceiling of 38 at existing type sites and safe aliases. Plain `Decimal` and `Decimal()` still carry no parameter fact. Argument syntax, diagnostics and arithmetic precision policies are unchanged.
 
-Current PostgreSQL/MySQL producer admission additionally requires matching retained/storage/domain parameters and `s <= min(p, 30)`. Language acceptance alone is not producer success. The private result adapter uses Decimal128 for p<=38 and Decimal256 for p=39..65; it does not infer parameters or widen the language domain from Arrow capacity.
+PostgreSQL and MySQL require the retained, storage and domain parameters to agree. MySQL additionally requires `s <= 30`. Language acceptance alone is not producer success. The private result adapter uses Decimal128 for p<=38 and Decimal256 for p=39..65; it does not infer parameters or widen the language domain from Arrow capacity.
 
 ## Timestamp and UUID source meaning
 

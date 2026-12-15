@@ -578,8 +578,16 @@ result is a `my_bigint` written with the `result_cast` `SIGNED` (below), so
 a set column of one beside a `my_signed_int`, such as a grouped `min` of an
 `INT` field, is a `my_signed_int` that MySQL sends as a signed `BIGINT`.
 
+For a direct MySQL `Float` argument the R13 `aggregate` requirement
+uses `[{"overflow": "target_checked_binary64_overflow"}]` for
+`stddev`, `variance`, `pvariance` and `pstdev`. Their respective
+`spelling` values are `STDDEV_SAMP`, `VAR_SAMP`, `VAR_POP` and
+`STDDEV_POP`. These native functions require no argument or result
+cast and no square root wrapper. An overflowing accumulation can
+fail during execution.
+
 A generated R13 `aggregate` requirement's `evidence` may also be
-`[{"overflow": "target_checked_binary64_overflow"}]`. It marks a PostgreSQL
+`[{"overflow": "target_checked_binary64_overflow"}]` for a PostgreSQL
 `stddev(Float)`, `variance(Float)`, `pvariance(Float)` or `pstdev(Float)`,
 written `SQRT(CAST(VAR_SAMP(x) AS pg_catalog.float8))`,
 `CAST(VAR_SAMP(x) AS pg_catalog.float8)`, `CAST(VAR_POP(x) AS
@@ -781,12 +789,19 @@ or `max` with `OVER`) has `window_origin.function` `sum`, `count`, `avg`,
 `window_argument_cast_open` and `window_argument_cast_close` (the `int8`
 argument cast of `sum`, the `float8` one of `avg`), `window_result_cast_open`
 and `window_result_cast_close` (the `int8` result cast of `sum`) and
-`window_row_count` (the `*` of `count()`, written `COUNT(*)`). Documents
-without an aggregate window are unchanged; MySQL refuses every aggregate
-window (PIE-B1003 `window_aggregate_approved_non_support_on_mysql`) except
-`count`, `min` and `max` in eleven paired forms, whose documents carry the
-same function and roles
-([0.1.12](../release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms)).
+`window_row_count` (the `*` of `count()`, written `COUNT(*)`). MySQL accepts `count`, `min` and
+`max` on their supported inputs. For signed integer inputs, `avg` casts
+the argument to DOUBLE. A `sum` window computes the exact frame sum in
+an inner SELECT. The outer SELECT checks both bounds before returning
+a signed result. Its guard uses `frame_guard_open`, `frame_guard_high`,
+`frame_guard_low` and `frame_guard_close` on that window.
+
+The MySQL project [FULL JOIN](../language.md#mysql-project-full-join)
+has two arms with the same projections, input bindings and equalities.
+`full_union` separates them. `full_orphan` introduces the second arm's
+WHERE test. The key uses `full_key_scope`, `full_key_qualifier`,
+`full_key_column` and `full_key_null`. Each repeated token has its own
+range. The arms share the original logical inputs.
 
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,

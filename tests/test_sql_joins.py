@@ -72,7 +72,7 @@ def kinds_body(kind, *, predicate="lhs.id == r.id", select="        a = lhs.id\n
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("kind", KINDS)
 def test_each_join_kind_emits_inside_its_own_approved_domain(tmp_path, target, kind):
-    """PostgreSQL admits all seven; MySQL FULL stays a typed non-support."""
+    """All seven kinds preserve the authored join's bag and nullability."""
     select = (
         "        a = lhs.id\n"
         if kind in MEMBERSHIP
@@ -80,18 +80,14 @@ def test_each_join_kind_emits_inside_its_own_approved_domain(tmp_path, target, k
     )
     outcome = emit(tmp_path, target, kinds_body(kind, select=select))
     doc = public(outcome)
-    if kind == "full" and target == "mysql":
-        # R10: a typed non-support with NO usable SQL, never a blanket refusal.
-        assert doc["status"] == "BLOCKED"
-        assert "sql" not in doc and "columns" not in doc
-        assert [item["code"] for item in doc["blockers"]] == ["PIE-B1003"]
-        assert (
-            doc["blockers"][0]["subject"]["detail"]
-            == "mysql_full_join_approved_non_support"
-        )
-        return
     assert doc["status"] == "VERIFIED"
-    if kind in MEMBERSHIP:
+    if kind == "full" and target == "mysql":
+        assert NATIVE["full"] not in doc["sql"]
+        assert doc["sql"].count(" UNION ALL ") == 1
+        assert doc["sql"].count(NATIVE["left"]) == 1
+        assert doc["sql"].count(NATIVE["right"]) == 1
+        assert all(c["nullable"] is True for c in doc["columns"])
+    elif kind in MEMBERSHIP:
         # The existence test is a membership filter, never a JOIN of its own:
         # the one JOIN in the SQL is the later CROSS JOIN.
         assert MEMBERSHIP[kind] in doc["sql"]

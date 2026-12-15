@@ -184,6 +184,11 @@ fn replay(var: &str, fixture: &str) -> usize {
         let mut expected_stdout = s(get(outcome, "stdout"));
         if fixture == "sqlite_projects" {
             expected_stdout = super::sqlite_emission::current_suggestions(&expected_stdout);
+        } else if expected_stdout.contains("full_join_equality_outside_reviewed_int_domain") {
+            expected_stdout = expected_stdout.replace(
+                "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
+                "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins.",
+            );
         }
         let expected = (
             exit.decimal_unlimited().parse::<i64>().expect("exit"),
@@ -304,6 +309,18 @@ fn admitted_projection(source: &str) -> Option<Projection> {
             Some((
                 "SELECT `s0`.`id` AS `id`, COUNT(`s0`.`note`) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `r` FROM `main`.`orders` AS `s0`",
                 &[("id", "Int"), ("r", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.id > c.id\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON `s0`.`id` > `s1`.`id`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.id == c.id or orders.note == c.name\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON (`s0`.`id` = `s1`.`id`) OR (`s0`.`note` COLLATE BINARY = `s1`.`name`)",
+                &[("id", "Int")],
             ))
         }
         "result:\n    from orders\n    let c = customers\n    right join c on orders.id == c.id\n    select:\n        orders.id\n" => {

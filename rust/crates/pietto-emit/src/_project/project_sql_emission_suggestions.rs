@@ -362,7 +362,7 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
             "match_condition_not_in_row_domain",
             "mysql_full_join_approved_non_support",
         ],
-        "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
+        "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins.",
     ),
     (
         &[
@@ -597,7 +597,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "window_aggregate_approved_non_support_on_mysql",
-        "Use a supported count, min or max window on MySQL. Check this aggregate window for PostgreSQL.",
+        "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL.",
     ),
     (
         "zero_column_stage_not_admitted_on_target",

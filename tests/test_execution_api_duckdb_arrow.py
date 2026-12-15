@@ -14,7 +14,7 @@ import operator
 import pickle
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
@@ -89,6 +89,140 @@ def _pyarrow() -> Any:
 
 def _engine() -> Any:
     return _pyarrow()
+
+
+def test_duckdb_like_preserves_case_escapes_and_nulls(tmp_path: Path) -> None:
+    pa = _engine()
+    data = orders(
+        pa,
+        tuple(
+            (i, 1, text, True, 0.0)
+            for i, text in enumerate((None, "a%中!", "aX中!", "A%中!", "a%xy!", "a%xy"))
+        ),
+    )
+    query = compiled(
+        tmp_path / "likes",
+        """table result:
+    from orders
+    select:
+        id
+        hit = note like "a!%_!!"
+        miss = note not like "a!%_!!"
+    order by id
+""",
+    )
+    rows, _ = run(pa, query, data)
+    assert [(r["hit"], r["miss"]) for r in rows] == [
+        (None, None),
+        (True, False),
+        *[(False, True)] * 4,
+    ]
+    filtered = compiled(
+        tmp_path / "filtered",
+        """table result:
+    from orders
+    where note like "a!%%" and note not like "%!!"
+    select id
+""",
+    )
+    assert run(pa, filtered, data)[0] == [{"id": 5}]
+
+
+def test_duckdb_clock_comparisons_use_utc_date_and_timestamp(tmp_path: Path) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "clock_filter",
+        """table result:
+    from orders
+    where day <= date_of(now()) and now() > at
+    select id
+""",
+        typed=True,
+    )
+    earlier, later = datetime(1971, 1, 1), datetime(2999, 1, 1)
+    data = events(
+        pa,
+        tuple(
+            (i, day, stamp, None, Decimal("1"))
+            for i, (day, stamp) in enumerate(
+                (
+                    (earlier.date(), earlier),
+                    (later.date(), earlier),
+                    (earlier.date(), later),
+                    (None, earlier),
+                )
+            )
+        ),
+    )
+    assert run(pa, query, data)[0] == [{"id": 0}]
+
+
+def test_duckdb_month_shifts_and_decimal_rounding(tmp_path: Path) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "calendar",
+        """table result:
+    from orders
+    select:
+        shifted = add_months(day, 1)
+        by_field = add_months(day, id)
+        rounded = round(cost, 1)
+        tens = round(cost, -1)
+        units = round(big)
+    order by id
+""",
+        typed=True,
+    )
+    at = datetime(2024, 1, 1)
+    table = events(
+        pa,
+        (
+            (-1, date(2024, 3, 31), at, Decimal("-25.05"), Decimal("-2.5")),
+            (1, date(2024, 1, 31), at, Decimal("9999999999.99"), Decimal("2.5")),
+            (2, date(2024, 2, 29), at, Decimal("0.05"), Decimal("0")),
+            (3, None, at, None, Decimal("1")),
+        ),
+    )
+    rows, handle = run(pa, query, table)
+    assert pa.schema(handle).field("rounded").type == pa.decimal128(12, 1)
+    assert pa.schema(handle).field("tens").type == pa.decimal128(12, 0)
+    assert pa.schema(handle).field("units").type == pa.decimal128(38, 0)
+    leap = date(2024, 2, 29)
+    assert [tuple(row.values()) for row in rows] == [
+        (date(2024, 4, 30), leap, Decimal("-25.1"), -30, -3),
+        (leap, leap, Decimal("10000000000.0"), 10000000000, 3),
+        (date(2024, 3, 29), date(2024, 4, 29), Decimal("0.1"), 0, 0),
+        (None, None, None, None, 1),
+    ]
+
+
+def test_duckdb_statement_clock_is_utc_and_float_ties_round_away(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "clock",
+        """table result:
+    from orders
+    select:
+        first_at = now()
+        other_at = now()
+        today = date_of(now())
+        rounded = round(price)
+    order by id
+""",
+    )
+    table = orders(pa, ((1, 1, None, True, -2.5), (2, 0, "x", False, 2.5)))
+    before = datetime.now(UTC).replace(tzinfo=None)
+    rows, handle = run(pa, query, table)
+    after = datetime.now(UTC).replace(tzinfo=None)
+    assert pa.schema(handle).field("first_at").type == pa.timestamp("us")
+    at = rows[0]["first_at"]
+    assert before <= at <= after
+    assert rows == [
+        dict(first_at=at, other_at=at, today=at.date(), rounded=value)
+        for value in (-3.0, 3.0)
+    ]
 
 
 # One compile of each B1 query per module for the cells that only read it; a
@@ -2192,6 +2326,42 @@ def test_decimal_sums_keep_scale_and_return_null_for_no_values(
         )
 
 
+def test_duckdb_decimal_parameter_matches_the_last_fractional_digit(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = joined(
+        tmp_path / "p",
+        """query result(k: Decimal(38, 38)):
+    from orders
+    where cost == k or cost is None
+    select cost
+""",
+        """shape Line:
+    cost: Decimal(38, 38) | None
+source orders: Line = duckdb.arrow("orders")
+""",
+        contract(source_entry(fields=(("cost", "Decimal(38, 38)", True),))),
+    )
+    kind = pa.decimal128(38, 38)
+    high = Decimal("0." + "9" * 38)
+    near = Decimal("0." + "9" * 37 + "8")
+    inputs = (high, near, high.copy_negate(), Decimal("1E-38"))
+    # Neither the parameter nor the Arrow input may round to the interpreter's precision.
+    with localcontext(prec=8):
+        table = pa.table({"cost": pa.array((*inputs, None), type=kind)})
+        for value in inputs:
+            rows, handle = run(pa, query, table, parameters={"k": value})
+            assert bag(rows) == bag([dict(cost=value), dict(cost=None)])
+            assert pa.schema(handle) == table.schema
+    for invalid in (None, Decimal("1"), Decimal("1E-39")):
+        assert _refusal(
+            query,
+            access=execution.DuckDBArrowInput("orders", table),
+            parameters={"k": invalid},
+        ) == ("PIE-R1006", "BINDING_PARAMETER:0:Decimal")
+
+
 def test_decimal_sum_fails_on_final_or_intermediate_native_overflow(
     tmp_path: Path,
 ) -> None:
@@ -2651,3 +2821,344 @@ def test_native_regexp_matches_uses_ascii_digits_and_propagates_null(
     admitted = joined(tmp_path / "f", filtered, HEADER, contract())
     rows, _ = run(pa, admitted, table, parameters={"pattern": "^[0-9]+"})
     assert rows == [{"id": 5, "hit": True}]
+
+
+def test_window_peers_order_nulls_physical_frames_and_qualify(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    select:
+        id
+        position = row_number() window(order by id)
+        peer = rank() window(order by note)
+        dense = dense_rank() window(order by note)
+        fraction = percent_rank() window(order by note)
+        upto = cume_dist() window(order by note)
+        bucket = ntile(2) window(order by id)
+        prev = lag(note) window(order by id)
+        soon = lead(note, 1) window(order by id)
+        top = first_value(note) window(order by id)
+        rolling = sum(amount) window(order by id rows between 1 preceding and current row)
+        members = count() window(partition by note)
+        mean_value = avg(amount) window(partition by note)
+    qualify:
+        position <= 3
+    order by id
+"""
+    query = compiled(tmp_path / "report", body)
+    data = (
+        (1, 10, "x", True, 0.0),
+        (2, 20, None, True, 0.0),
+        (3, 30, "x", False, 0.0),
+        (4, 50, "a", True, 0.0),
+    )
+    expected = [
+        (1, 1, 2, 2, 1 / 3, 0.75, 1, None, None, "x", 10, 2, 20.0),
+        (2, 2, 4, 3, 1.0, 1.0, 1, "x", "x", "x", 30, 1, 20.0),
+        (3, 3, 2, 2, 1 / 3, 0.75, 2, None, "a", "x", 50, 2, 20.0),
+    ]
+    for sample in (data, data[::-1], ()):
+        rows, handle = run(pa, query, orders(pa, sample))
+        assert [tuple(row.values()) for row in rows] == (expected if sample else [])
+        assert pa.schema(handle).field("prev").nullable
+        assert not pa.schema(handle).field("members").nullable
+
+
+def test_window_aggregate_overflow_and_decimal_scale(tmp_path: Path) -> None:
+    pa = _engine()
+    for name, value in (("amount", 2**62), ("price", 1.0e308)):
+        body = f"""table result:
+    from orders
+    select total = sum({name}) window(partition by ok)
+"""
+        query = compiled(tmp_path / name, body)
+        pair = (1, value if name == "amount" else 0, None, True, float(value))
+        assert _failed(_handle(pa, query, orders(pa, (pair, pair)))).code == "PIE-R3003"
+    exact = compiled(
+        tmp_path / "exact",
+        """table result:
+    from orders
+    select:
+        id
+        prev = lag(cost) window(order by id)
+        total = sum(cost) window(order by id rows between 1 preceding and current row)
+    order by id
+""",
+        typed=True,
+    )
+    at = datetime(2024, 1, 1)
+    data = (
+        (1, None, at, Decimal("2.50"), Decimal("1")),
+        (2, None, at, None, Decimal("2")),
+    )
+    rows, handle = run(pa, exact, events(pa, data))
+    assert pa.schema(handle).field("prev").type == pa.decimal128(12, 2)
+    assert pa.schema(handle).field("total").type == pa.decimal128(38, 2)
+    assert [tuple(row.values()) for row in rows] == [
+        (1, None, Decimal("2.50")),
+        (2, Decimal("2.50"), Decimal("2.50")),
+    ]
+
+
+def test_group_generators_and_ordered_aggregates(tmp_path: Path) -> None:
+    pa = _engine()
+    header = HEADER.replace(
+        "    price: Float", "    price: Float\n    key = unique(id)"
+    )
+    body = """table result:
+    from orders
+    select:
+        n = sum(1 for o in group if o.note == "a")
+        total = sum(o.amount for o in group if o.ok)
+        some = any(o.note == "a" for o in group)
+        every = all(o.note == "a" for o in group)
+        earliest = first(note, order by id)
+        latest = last(note, order by id)
+        txt = string_agg(note, ",", order by id desc)
+"""
+    query = joined(tmp_path / "p", body, header, contract(source_entry()))
+    data = (
+        (1, 9, None, True, 0.0),
+        (2, 20, "a", False, 0.0),
+        (3, 30, "c", True, 0.0),
+    )
+    for sample, expected in (
+        ((), (0, 0, False, True, None, None, None)),
+        (data[1:2], (1, 0, True, True, "a", "a", "a")),
+        (data[::-1], (1, 39, True, False, None, "c", "c,a")),
+    ):
+        rows, _ = run(pa, query, orders(pa, sample))
+        assert [tuple(row.values()) for row in rows] == [expected]
+    assert _refusal(
+        query, access=execution.DuckDBArrowInput("orders", orders(pa, data * 2))
+    ) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+
+
+@pytest.mark.parametrize(
+    ("operation", "copies"),
+    [
+        ("union all", (4, 3, 2, 1)),
+        ("union distinct", (1, 1, 1, 1)),
+        ("intersect all", (2, 1, 0, 0)),
+        ("intersect distinct", (1, 1, 0, 0)),
+        ("except all", (0, 1, 2, 0)),
+        ("except distinct", (0, 0, 1, 0)),
+    ],
+)
+def test_staged_sets_preserve_nulls_duplicates_and_typed_columns(
+    tmp_path: Path, operation: str, copies: tuple[int, ...]
+) -> None:
+    pa = _engine()
+    body = f"""table accepted:
+    from orders
+    where ok
+    select note, price
+table rejected:
+    from orders
+    where not ok
+    select note, price
+table result:
+    {operation}:
+        from accepted
+        from rejected
+"""
+    query = compiled(tmp_path / "p", body)
+    keys = [(None, -0.0), ("x", 1.5), ("é", 9.0), ("é", 9.0)]
+    data = tuple(
+        (i, i, keys[i][0], keep, keys[i][1])
+        for keep, ids in ((True, [0, 0, 1, 1, 2, 2]), (False, [0, 0, 1, 3]))
+        for i in ids
+    )
+    expected = [
+        dict(note=text, price=num)
+        for (text, num), count in zip(keys, copies)
+        for _ in range(count)
+    ]
+    for sample in (data, data[::-1], ()):
+        rows, handle = run(pa, query, orders(pa, sample))
+        assert bag(rows) == (bag(expected) if sample else [])
+        assert all(
+            math.copysign(1, row["price"]) == -1 for row in rows if row["note"] is None
+        )
+        assert pa.schema(handle).field("note").nullable
+
+
+def test_staged_local_relation_and_membership_preserve_unknown(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """query result:
+    let subset:
+        from orders
+        where ok
+        select note
+    let totals:
+        from subset
+        select n = count()
+    from orders
+    where exists subset
+    select:
+        id
+        present = note in subset
+        missing = note not in subset
+        n = scalar totals.n
+    order by id
+"""
+    query = compiled(tmp_path / "project", body)
+    data = ((1, 1, None, True, 0.0), (2, 2, "a", True, 1.0), (3, 3, "b", False, 2.0))
+    rows, _ = run(pa, query, orders(pa, data))
+    assert [tuple(row.values()) for row in rows] == [
+        (1, None, None, 2),
+        (2, True, False, 2),
+        (3, None, None, 2),
+    ]
+    assert run(pa, query, orders(pa, data[-1:]))[0] == []
+
+
+@pytest.mark.parametrize("negated", (False, True))
+def test_staged_self_existence_uses_outer_row_and_never_multiplies(
+    tmp_path: Path, negated: bool
+) -> None:
+    pa = _engine()
+    body = f"""table result:
+    from orders
+    where {"not " if negated else ""}any(other.amount == orders.id for other in orders)
+    select id
+    order by id
+"""
+    query = compiled(tmp_path / "p", body)
+    data = ((1, 3, "a", True, 1.0), (2, 3, None, True, 1.0), (3, 1, "c", False, 1.0))
+    rows, _ = run(pa, query, orders(pa, data))
+    assert [row["id"] for row in rows] == ([2] if negated else [1, 3])
+
+
+def test_staged_derived_self_join_and_typed_values_match_by_ordinal(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    body = """query result:
+    let picked:
+        from orders
+        select note, id
+    from picked
+    let other = picked
+    left join other on picked.note == other.note
+    select a = picked.id, b = other.id
+"""
+    query = compiled(tmp_path / "self", body)
+    data = ((1, 3, "a", True, 1.0), (2, 3, None, True, 1.0), (3, 1, "a", False, 1.0))
+    rows, handle = run(pa, query, orders(pa, data))
+    assert pa.schema(handle).field("b").nullable
+    assert bag(rows) == bag(
+        [dict(a=a, b=b) for a in [1, 3] for b in [1, 3]] + [dict(a=2, b=None)]
+    )
+    seed = compiled(
+        tmp_path / "values",
+        """query result:
+    let seed:
+        values(id: Int | None, label: Text | None, price: Float | None, paid: Bool | None):
+            1, "é", 1.5, True
+            1, "é", 1.5, True
+            2, None, None, False
+            4, "missing", 3.0, True
+            None, "unknown", -0.0, None
+    from orders
+    full join seed on orders.id == seed.id
+    select a = orders.id, b = seed.id, label = seed.label, cost = seed.price, paid = seed.paid
+""",
+    )
+    rows, handle = run(pa, seed, orders(pa, data))
+    assert all(field.nullable for field in pa.schema(handle))
+    assert bag(rows) == bag(
+        [dict(a=1, b=1, label="é", cost=1.5, paid=True)] * 2
+        + [
+            dict(a=2, b=2, label=None, cost=None, paid=False),
+            dict(a=3, b=None, label=None, cost=None, paid=None),
+            dict(a=None, b=4, label="missing", cost=3.0, paid=True),
+            dict(a=None, b=None, label="unknown", cost=-0.0, paid=None),
+        ]
+    )
+    unknown = next(r for r in rows if r["label"] == "unknown")
+    assert math.copysign(1, unknown["cost"]) < 0
+
+
+def test_staged_group_by_having_order_and_signed_sum(tmp_path: Path) -> None:
+    pa = _engine()
+    body = """table result:
+    from orders
+    group by note
+    select:
+        note
+        total = sum(o.amount for o in group if o.ok)
+    having total > 1
+    order by total desc
+    limit 2
+"""
+    query = compiled(tmp_path / "group", body)
+    data = (
+        (1, 1, "a", True, 1.0),
+        (2, 3, "a", False, 1.0),
+        (3, 4, "b", True, 1.0),
+        (4, 5, None, True, 1.0),
+        (5, -2, None, True, 1.0),
+    )
+    rows, _ = run(pa, query, orders(pa, data[::-1]))
+    assert rows == [dict(note="b", total=4), dict(note=None, total=3)]
+    over = ((1, 2**62, "a", True, 0.0),) * 2
+    assert _failed(_handle(pa, query, orders(pa, over))).code == "PIE-R3003"
+    aggregate = joined(
+        tmp_path / "aggregate",
+        "table result:\n    from orders\n    select total = sum(amount + id)\n",
+        HEADER,
+        narrowed(contract()),
+    )
+    assert run(pa, aggregate, orders(pa, data))[0] == [{"total": 26}]
+
+
+def test_staged_navigation_and_peer_exclusions(tmp_path: Path) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "p",
+        """table result:
+    from orders
+    select:
+        id
+        last_note = last_value(note) window(order by id)
+        second = nth_value(amount, 2) window(order by id)
+        prev = lag(note, 1, "empty") window(order by id)
+        peers = count() window(order by note groups between 1 preceding and current row)
+        alone = sum(amount) window(order by note range current row exclude ties)
+        others = count() window(order by note range current row exclude current row)
+    order by id
+""",
+    )
+    data = ((3, 30, "a", True, 1.0), (1, 10, "a", True, 1.0), (2, 20, None, True, 1.0))
+    rows, _ = run(pa, query, orders(pa, data))
+    assert [tuple(row.values()) for row in rows] == [
+        (1, "a", None, "empty", 2, 10, 1),
+        (2, None, 20, "a", 3, 20, 0),
+        (3, "a", 20, None, 2, 30, 1),
+    ]
+
+
+def test_staged_scalar_distinguishes_no_row_one_row_and_multiple_rows(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "p",
+        """table requested:
+    from orders
+    where ok
+    select id, amount
+table result:
+    from orders
+    select id, n = scalar requested.amount
+    order by id
+""",
+    )
+    first = (1, 17, "x", True, 0.0)
+    second = (2, 5, None, False, 0.0)
+    for data, expected in (((second,), None), ((first, second), 17)):
+        rows, handle = run(pa, query, orders(pa, data))
+        assert rows == [dict(id=row[0], n=expected) for row in data]
+        assert pa.schema(handle).field("n").nullable
+    assert _failed(_handle(pa, query, orders(pa, (first, first)))).code == "PIE-R3003"

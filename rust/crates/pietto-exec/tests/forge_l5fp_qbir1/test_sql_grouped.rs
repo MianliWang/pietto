@@ -17,9 +17,8 @@ use pietto_emit::_project::forge_hooks::patch;
 use pietto_emit::_project::project_sql_emission::{
     EmissionArtifact, EmissionOutcome, serialize_project_sql_emission,
 };
-use pietto_emit::_project::project_sql_emission_aggregation::{Problem, SPREAD_FUNCTIONS};
 use pietto_emit::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
-use pietto_emit::_project::project_sql_emission_rows::RowValue;
+use pietto_emit::_project::project_sql_emission_paired::closed;
 use pietto_emit::_project::project_sql_emission_sum_forms::Lv;
 use pietto_emit::_project::project_sql_emission_verification::verify_project_sql_emission;
 use pietto_exec::_project::project_execution_template::{
@@ -27,8 +26,6 @@ use pietto_exec::_project::project_execution_template::{
 };
 use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_exec::py::ArtifactFields;
-use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
-use pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregate;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_project_base::_project::project_compiled_schema::SchemaError;
 use pyvalue::PyStr;
@@ -38,8 +35,6 @@ use pyvalue::json_read::{Hooks, loads};
 use crate::forge::{artifact, emission, supported};
 use crate::{get, int, s};
 
-type SpreadCell = fn(&Ast, &ProjectSQLPlan, &Arc<ProjectSQLAggregate>, &RowValue) -> bool;
-type ArgumentLaw = fn(&str) -> Option<Problem>;
 type Blockers =
     fn(&Ast, &Arc<PreparedEmission>, Option<&dyn Fn(&PreparedEmission)>) -> Vec<Arc<Blocker>>;
 
@@ -169,8 +164,7 @@ fn assert_compiled_argument_refused(build: &CompiledBuild, id: &str) {
 
 /// `probe.numeric_readers_accept(outcome)` without its pure-boundary and `decode_public` halves:
 /// plain verification, the document's own status, compiled replay and both templates, with the
-/// emitted SQL byte for byte (these preserve-literals programs have no fixed value and no header
-/// parameter).
+/// emitted SQL byte for byte. Only one program has a header parameter, unused in the SQL.
 fn readers_accept(outcome: &Arc<EmissionOutcome>, id: &str) {
     assert_eq!(outcome.status, "VERIFIED", "{id}: {:?}", outcome.blockers);
     let (_, issues, ok) = verified(outcome);
@@ -188,21 +182,29 @@ fn readers_accept(outcome: &Arc<EmissionOutcome>, id: &str) {
         prepare_live_template(&live, None, None, &supported()),
     ] {
         let template = template.unwrap_or_else(|e| panic!("{id}: template: {e:?}"));
-        assert!(
-            template.slots.is_empty() && template.parameters.is_empty(),
-            "{id}"
-        );
-        let bound = bind_values(&template, &[], None).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+        assert!(template.slots.is_empty(), "{id}");
+        let named = if id == "[header_parameter]" {
+            let [low] = template.parameters.as_slice() else {
+                panic!("expected one parameter")
+            };
+            assert_eq!(low.name, "low");
+            Some([(low.clone(), crate::forge::int(1))])
+        } else {
+            assert!(template.parameters.is_empty(), "{id}");
+            None
+        };
+        let bound = bind_values(&template, &[], named.as_ref().map(|args| &args[..]))
+            .unwrap_or_else(|e| panic!("{id}: {e:?}"));
         assert_eq!(bound.artifact.fields().rendered().sql, sql, "{id}");
     }
 }
 
 /// tests/test_sql_grouped.py::test_a_forged_mysql_float_statistic_outside_its_cell_fails_every_reader
 ///
-/// The pure reader's and the public decoder's details (`FORGED_STATISTICS`) are the test-side
-/// readers' and retire with them.
+/// Direct finite Float fields now work in all seven contexts. They remain outside
+/// the recovery profile, which independently rejects live and compiled artifacts.
 #[test]
-fn test_a_forged_mysql_float_statistic_outside_its_cell_fails_every_reader() {
+fn test_mysql_float_statistics_work_for_execution_only() {
     let all = recorded("test_a_forged_mysql_float_statistic_outside_its_cell_fails_every_reader");
     let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(
@@ -218,34 +220,23 @@ fn test_a_forged_mysql_float_statistic_outside_its_cell_fails_every_reader() {
         ]
     );
     for (id, calls) in &all {
-        let (forged, published, build) = {
-            let _cell = patch::<SpreadCell>("grouping.mysql_spread_cell", |_, _, _, _| true);
-            let _law = (id == "[not_null_field]").then(|| {
-                patch::<ArgumentLaw>("grouping.resolved_argument_problem", |function| {
-                    SPREAD_FUNCTIONS.contains(&function).then_some(None)
-                })
-            });
-            let forged = emit(&calls[0]);
-            assert_eq!(forged.status, "VERIFIED", "{id}: {:?}", forged.blockers);
-            let published = document(&forged);
-            let build = built(&forged);
-            (forged, published, build)
-        };
-        assert_compiled_argument_refused(&build, id);
-        let (_, issues, ok) = verified(&forged);
-        assert!(
-            !ok && issues
-                .iter()
-                .any(|issue| issue == "plan_ast_correspondence"),
-            "{id}: {issues:?}"
-        );
-        {
+        let outcome = emit(&calls[0]);
+        readers_accept(&outcome, id);
+        let build = built(&outcome);
+        closed(|| {
+            assert_compiled_argument_refused(&build, id);
+            let (_, issues, ok) = verified(&outcome);
+            assert!(
+                !ok && issues
+                    .iter()
+                    .any(|issue| issue == "plan_ast_correspondence"),
+                "{id}: {issues:?}"
+            );
+            assert_eq!(status(&document(&outcome)), "BLOCKED", "{id}");
             // Its own aggregate body check refuses without its re-derived blockers.
             let _bypass = patch::<Blockers>("verification.emission_blockers", |_, _, _| Vec::new());
-            assert!(!verified(&forged).2, "{id}: blockers bypassed");
-        }
-        assert_eq!(status(&document(&forged)), "BLOCKED", "{id}");
-        assert_eq!(status(&published), "VERIFIED", "{id}");
+            assert!(!verified(&outcome).2, "{id}: blockers bypassed");
+        });
     }
 }
 

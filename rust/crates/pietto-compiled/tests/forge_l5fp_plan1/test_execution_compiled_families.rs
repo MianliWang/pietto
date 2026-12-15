@@ -1577,12 +1577,12 @@ mod semantic_verifier {
         Ok(Some(Cell::strs(items)))
     }
 
-    /// The address of the `max` value renamed `stddev` (`_renamed_statistic`'s `forged`).
-    fn stddev(records: &_CompiledRecords) -> _Compiled<Option<Address>> {
+    /// The address of the grouped Decimal MAX renamed SUM.
+    fn grouped_sum(records: &_CompiledRecords) -> _Compiled<Option<Address>> {
         Ok((records.values())
             .find(|r| {
                 r.address.kind == "aggregate_value"
-                    && matches!(r.get("function"), Ok(Value::Str(f)) if f == "stddev")
+                    && matches!(r.get("function"), Ok(Value::Str(f)) if f == "sum")
             })
             .map(|r| r.address.clone()))
     }
@@ -1593,11 +1593,11 @@ mod semantic_verifier {
         _: &Record,
         _: &str,
     ) -> _Compiled<Option<Address>> {
-        stddev(records)
+        grouped_sum(records)
     }
 
     fn mysql_spread_cell(records: &_CompiledRecords, _: &Record) -> _Compiled<Option<Address>> {
-        stddev(records)
+        grouped_sum(records)
     }
 
     /// `accepting_stage`: the stage built with `mysql_compiled_spread_cell` accepting the cell.

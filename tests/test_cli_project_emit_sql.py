@@ -1422,6 +1422,7 @@ def test_compiler_outcomes_keep_complete_diagnostics_without_candidate_sql(
         ("S_set_forms", "union_all", "query", 0),
         ("O_result_order", "ordinary_desc", "query", 0),
         ("Z_aggregate_joined", "inner_fanout", "query", 0),
+        ("V_join_full", "restricted", "query", 0),
         ("A_window_frame", "rows", "query", 0),
     ):
         root, item = project(tmp_path, target, case, variant, name=f"{case}-{variant}")
@@ -1440,11 +1441,6 @@ def test_compiler_outcomes_keep_complete_diagnostics_without_candidate_sql(
                 document["columns"] and document["requirements"] and document["ranges"]
             )
             assert "blockers" not in document and "cli_errors" not in document
-    # MySQL keeps FULL as a typed non-support while PostgreSQL admits it.
-    root, item = project(tmp_path, target, "V_join_full", "restricted", name="full")
-    code, out, err = run(argv(root, target, kind="query"))
-    assert out == api_bytes(root.parent / "full-api", item)
-    assert code == (0 if target == "postgres" else 1)
     # A whole-project parse or semantic ERROR blocks emission with every
     # diagnostic in order and no cli_errors. A cross-family comparison is such
     # an ERROR rather than an emission blocker, also for a sibling declaration.

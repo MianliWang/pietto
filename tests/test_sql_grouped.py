@@ -667,14 +667,8 @@ def test_mysql_counts_and_narrow_window_results(tmp_path, variant):
     [
         ("count_distinct(label, ratio)", "count_distinct_tuple_not_admitted_on_target"),
         ("count_distinct(flag, amount)", "count_distinct_tuple_not_admitted_on_target"),
-        (
-            "sum(rid) window(order by rid)",
-            "window_aggregate_approved_non_support_on_mysql",
-        ),
-        (
-            "avg(rid) window(order by rid)",
-            "window_aggregate_approved_non_support_on_mysql",
-        ),
+        ("variance(rid)", "variance_int_not_admitted_on_target"),
+        ("stddev(rid)", "stddev_int_not_admitted_on_target"),
     ],
 )
 def test_mysql_counts_do_not_expand_other_function_domains(
@@ -686,3 +680,48 @@ def test_mysql_counts_do_not_expand_other_function_domains(
     assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
         ("PIE-B1003", detail)
     ]
+
+
+@pytest.mark.parametrize("function", ["sum", "avg"])
+def test_mysql_float_window_overflow_needs_independent_proof(tmp_path, function):
+    body = f"""query result:
+    from agg
+    select x = {function}(ratio) window(order by rid)
+"""
+    result = document(emit_source(tmp_path, "mysql", body))
+    assert result["status"] == "BLOCKED"
+    assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
+        ("PIE-B1004", "float_aggregate_finite_result_proof_missing")
+    ]
+
+
+@pytest.mark.parametrize("variant", ["frame_bound", "wide_limits", "spread_grouped"])
+def test_mysql_analytics_keep_the_frame_and_checked_result(tmp_path, variant):
+    source, contract = probe.mysql_analytics(variant)
+    bound = variant == "frame_bound"
+    _, data = probe.compile_case(
+        tmp_path,
+        source,
+        probe.encoded(contract),
+        "bind_safe_literals" if bound else "preserve_literals",
+    )
+    result = document(data)
+    assert result["status"] == "VERIFIED", result
+    sql = result["sql"]
+    if variant == "spread_grouped":
+        for func in ("VAR_SAMP", "VAR_POP", "STDDEV_SAMP", "STDDEV_POP"):
+            assert sql.count(func + "(") == 1
+        for item in result["columns"][1:]:
+            assert item["nullable"] is True
+            assert item["representation"]["storage"] == {"kind": "my_double"}
+        return
+    # Named prior-row frames and inline running frames each execute once.
+    assert sql.count("SUM(") == 2
+    assert sql.count(" > 9223372036854775807 THEN ") == 2
+    assert sql.count(" < -9223372036854775808 THEN ") == 2
+    assert sql.count("AVG(CAST(") == 1 and " AS DOUBLE)) OVER " in sql
+    assert sql.count("?") == (2 if bound else 0)
+    assert column(result, "total")["representation"]["storage"] == {
+        "kind": "my_signed_int"
+    }
+    assert column(result, "mean")["representation"]["storage"] == {"kind": "my_double"}

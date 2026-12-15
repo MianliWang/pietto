@@ -152,6 +152,8 @@ fn expr(value: &Value) -> SQLiteExpression {
         "agg" => E::SQLiteAggregate(Arc::new(SQLiteAggregate {
             function: s(&p[1]),
             argument: opt(&p[2]),
+            second_argument: None,
+            order_by: vec![],
             collate: b(&p[3]),
             subject: sub(&p[4]),
         })),

@@ -1266,6 +1266,7 @@ fn execution_matches_the_oracle() {
                 let got = match string(get(&line, "route")).as_str() {
                     "sqlite" => _sqlite::_bound(
                         &SQLiteExecutionFacts {
+                            sum_keys: Default::default(),
                             sources: vec![],
                             sql: String::new(),
                             result: vec![],
@@ -1965,11 +1966,15 @@ fn execution_matches_the_oracle() {
                 let mut calls = strings("sqlite_calls");
                 for name in [
                     "coalesce",
+                    "glob",
                     "instr",
                     "length",
+                    "lower",
+                    "upper",
                     "nullif",
                     "replace",
                     "sign",
+                    "string_agg",
                     "substr",
                     "trim",
                     "cume_dist",
