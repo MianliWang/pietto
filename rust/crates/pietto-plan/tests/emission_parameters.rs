@@ -225,8 +225,14 @@ fn emission_parameters_match_the_oracle() {
     for line in text.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("a record");
         let f = s(field(&record, "f"));
-        let want = s(field(&record, "r"));
-        let Some(got) = call(&f, arr(field(&record, "a"))) else {
+        let args = arr(field(&record, "a"));
+        let mut want = s(field(&record, "r"));
+        if f == "parameter_physical" && s(&args[0]) == "mysql" && s(&args[1]) == "UUID" {
+            // The dump predates MySQL's 16-byte UUID parameter binding.
+            assert_eq!(want, r#"["none"]"#);
+            want = r#""my_uuid_bytes""#.to_owned();
+        }
+        let Some(got) = call(&f, args) else {
             skipped += 1;
             continue;
         };

@@ -299,9 +299,54 @@ fn guarded(run: impl FnOnce() -> Vec<String>) -> Result<Vec<String>, Option<Stri
 
 type Run<'a> = (&'a str, Result<Vec<String>, Option<String>>);
 
+/// These single-file cells gained direct-column DISTINCT. Only the named
+/// clause changes: one inline script has a second, still ineligible DISTINCT.
+fn distinct_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
+    if !matches!(cell, "A a" | "A z") {
+        return None;
+    }
+    const HIDDEN: &str = "project/V_result_blocked/hidden_strict_fd/mysql/main.pietto.ast.json";
+    let line = match dump {
+        "inline/6a20d5214e21764e.pietto.ast.json" | "inline/b8c6799645b4a7d4.pietto.ast.json" => 7,
+        "project/F_float_values/fd_rows/postgres/main.pietto.ast.json"
+        | "project/O_result_distinct/visible_int/mysql/main.pietto.ast.json"
+        | "project/S_set_boundaries/distinct_operand/mysql/main.pietto.ast.json"
+        | "project/V_result_blocked/float_distinct/postgres/main.pietto.ast.json" => 10,
+        "project/F_float_values/fd_negative/postgres/main.pietto.ast.json" | HIDDEN => 11,
+        "project/O_result_distinct/null_duplicates/mysql/main.pietto.ast.json" => 13,
+        "project/F_float_values/fd_positive/postgres/main.pietto.ast.json" => 20,
+        _ => return None,
+    };
+    let (index, path) = if dump.starts_with("inline/") {
+        (0, dump.strip_suffix(".ast.json")?)
+    } else {
+        (1, "main.pietto")
+    };
+    let old = format!(
+        "{cell} {index:05} PIE-S2334|error|SELECT DISTINCT is available only when an EXPLICIT_MODULES project (schema version 2) completes it.|{path}|{line}:12:{line}:20|None"
+    );
+    if *lines.get(index)? != old {
+        return None;
+    }
+    let mut revised: Vec<_> = lines[..index]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect();
+    if dump == HIDDEN {
+        revised.push(format!(
+            "{cell} 00001 PIE-S2340|error|DISTINCT ORDER value is not proved determined by the complete visible row; selecting a hidden representative is unsupported.|main.pietto|14:9:14:13|None"
+        ));
+    }
+    for (i, line) in lines.iter().enumerate().skip(index + 1) {
+        let diagnostic = line.strip_prefix(&format!("{cell} {i:05} "))?;
+        revised.push(format!("{cell} {:05} {diagnostic}", revised.len()));
+    }
+    Some(revised)
+}
+
 #[test]
 fn analyzer_matches_the_oracle() {
-    let _at = crate::thread_hook::thread_panic_hook(|info| {
+    let at = crate::thread_hook::thread_panic_hook(|info| {
         let at = info
             .location()
             .map(|at| format!("{}:{}", at.file(), at.line()))
@@ -413,6 +458,10 @@ fn analyzer_matches_the_oracle() {
             count.0 += 1;
             let mut want: Vec<&str> = cells.get(cell).cloned().unwrap_or_default();
             want.sort_unstable();
+            let revised = distinct_diagnostics(dump, cell, &want);
+            if let Some(lines) = &revised {
+                want = lines.iter().map(String::as_str).collect();
+            }
             let got = match got {
                 Ok(got) => got,
                 Err(Some(at)) => {
@@ -440,6 +489,7 @@ fn analyzer_matches_the_oracle() {
             }
         }
     }
+    drop(at);
     for (cell, (total, matched, waiting)) in &counts {
         println!(
             "analyzer {cell}: {matched}/{} reachable cells equal ({waiting} wait on a todo!(), {total} in all)",

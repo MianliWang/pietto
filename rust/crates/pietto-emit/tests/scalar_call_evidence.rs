@@ -1,7 +1,9 @@
 //! A `scalar_call` requirement over an aggregate argument call (`count(lower(r.label))` and its
 //! kin after a LEFT JOIN): Pietto's `test_sql_joins::test_a_scalar_call_in_an_aggregate_argument_over_join_rows`
 //! project, `emit-sql --project . --all --emission-contract contract.json --literal-policy
-//! preserve --format json`, against oracle 0.2.3's stdout, stderr and exit code.
+//! preserve --format json`, with byte-exact stdout, stderr and exit code. The MySQL success
+//! derives from the PostgreSQL 0.2.3 oracle with the MySQL contract, quoting, native
+//! function spellings and corresponding SQL byte offsets and source spans.
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::path::PathBuf;
@@ -18,7 +20,7 @@ fn scalar_call_evidence_matches_the_oracle() {
     // (case, project source and contract, --dialect, exit code)
     for (case, project, dialect, exit) in [
         ("postgres", "postgres", "postgres", 0),
-        ("mysql", "mysql", "mysql", 1),
+        ("mysql", "mysql", "mysql", 0),
         ("postgres-as-mysql", "postgres", "mysql", 2),
     ] {
         let root = base.join(case);

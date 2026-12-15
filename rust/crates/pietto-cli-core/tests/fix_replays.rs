@@ -111,10 +111,20 @@ fn replay(set: &str, expected_runs: usize) {
             String::from_utf8_lossy(&done.stdout).into_owned(),
             String::from_utf8_lossy(&done.stderr).into_owned(),
         );
+        let mut stderr = text(field(&entry, "stderr"));
+        if set == "fuzzi64" && argv == ["emit-sql", "sqlite.pietto", "--dialect", "sqlite"] {
+            // SQLite accepts the first projection, i64::MIN. Negating it in the
+            // second projection would leave the signed 64-bit range.
+            let prefix = stderr
+                .strip_suffix("has no arithmetic yet; a sign before a number is arithmetic too\n")
+                .expect("the original SQLite arithmetic refusal");
+            stderr =
+                format!("{prefix}cannot prove that negating this Int stays in signed 64 bits\n");
+        }
         let want = (
             Some(exit.decimal_unlimited()),
             text(field(&entry, "stdout")),
-            text(field(&entry, "stderr")),
+            stderr,
         );
         if got != want {
             failures.push(format!("{argv:?}\n  got  {got:?}\n  want {want:?}"));

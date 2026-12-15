@@ -630,6 +630,121 @@ fn oracle_cases() -> String {
     text
 }
 
+/// Only MySQL's recorded lowering gaps for these scalar functions changed.
+/// The signatures are dialect-neutral, so a dialect-qualified lookup still
+/// has no match. It now reports the ordinary reason for missing evidence.
+fn mysql_scalar(key: &[Value]) -> Option<&str> {
+    let [
+        Value::Str(domain),
+        _,
+        Value::Str(name),
+        _,
+        Value::Str(context),
+        _,
+        Value::Null,
+        ..,
+    ] = key
+    else {
+        return None;
+    };
+    if domain.as_str()? != "scalar_function" || context.as_str()? != "expression" {
+        return None;
+    }
+    let name = name.as_str()?;
+    matches!(
+        name,
+        "lpad" | "concat" | "add_months" | "matches" | "round" | "date_trunc"
+    )
+    .then_some(name)
+}
+
+/// Change only the reviewed evidence slots in the frozen leaf and composite.
+fn mysql_evidence(fact: &mut Value) {
+    let Value::Array(row) = fact else {
+        unreachable!()
+    };
+    let Some(operation) = mysql_scalar(row).map(str::to_owned) else {
+        return;
+    };
+    let Value::Array(entries) = &mut row[9] else {
+        unreachable!()
+    };
+    if !matches!(entries.get(8),Some(Value::Array(e)) if e[3..] == [
+        s(Some("dialect_lowering_gap")), s(Some("mysql")), s(Some("private-mysql")), Value::Null
+    ]) {
+        return;
+    }
+    let mut revise = |i: usize, path: &str, reference: &str| {
+        let Value::Array(e) = &mut entries[i] else {
+            unreachable!()
+        };
+        e[1] = s(Some(path));
+        e[2] = s(Some(reference));
+        e[3] = Value::Null;
+    };
+    if operation == "matches" {
+        revise(
+            8,
+            "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+            "_render_call uses REGEXP_LIKE with case-sensitive matching",
+        );
+        revise(
+            12,
+            "tests/test_sql_mysql_relations.py",
+            "test_matches_relation_uses_case_sensitive_native_regexp",
+        );
+        revise(14, "docs/language.md", "matches(value, pattern)");
+    } else {
+        revise(
+            8,
+            "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+            &format!("resolved_scalar_call_realization {operation} branch"),
+        );
+        let reference = match operation.as_str() {
+            "lpad" => "test_project_lpad_and_now_keep_other_blockers",
+            "concat" => "test_mysql_concat_declares_the_sum_of_character_bounds",
+            "add_months" => "test_mysql_project_sql_adds_months_from_literals_and_fields",
+            _ => return,
+        };
+        revise(
+            12,
+            "tests/test_sql_project_scalar_expressions.py",
+            reference,
+        );
+    }
+}
+
+fn expected(t: &str, input: &Value, out: &Value) -> String {
+    if t == "key"
+        && mysql_scalar(list(input)).is_some()
+        && list(input)[5] == s(Some("mysql"))
+        && list(out)[2..]
+            == [
+                s(Some("dialect_lowering_gap")),
+                arr(vec![s(Some("unknown")), s(Some("dialect_lowering_gap"))]),
+            ]
+    {
+        let mut fields = list(out).to_vec();
+        fields[2] = Value::Null;
+        fields[3] = arr(vec![s(Some("unknown")), s(Some("not_evidenced"))]);
+        return json(&arr(fields));
+    }
+    if t == "table"
+        && matches!(
+            text(input).as_deref(),
+            Some(
+                "pietto.semantic.capability_signatures._SCALAR_FUNCTION_FACTS"
+                    | "pietto.semantic.capability_signatures._CAPABILITY_SIGNATURE_FACTS"
+            )
+        )
+    {
+        let mut facts = list(out).to_vec();
+        facts.iter_mut().for_each(mysql_evidence);
+        return json(&arr(facts));
+    }
+    json(out)
+}
+
 #[test]
 fn capabilities_match_the_oracle() {
     let ix = Index::new();
@@ -651,7 +766,7 @@ fn capabilities_match_the_oracle() {
             "compose" => compose_case(&ix, input),
             other => panic!("unknown case {other}"),
         };
-        let (want, got) = (json(field(&case, "out")), json(&got));
+        let (want, got) = (expected(&t, input, field(&case, "out")), json(&got));
         let entry = counts.entry(t).or_default();
         entry.0 += 1;
         if want == got {
