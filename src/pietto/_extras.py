@@ -10,6 +10,7 @@ importing ``pietto.compiler`` loads no ``pietto.execution``.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import importlib
 import importlib.metadata
 import importlib.util
@@ -24,7 +25,36 @@ class ExecutionError(ValueError):
     pass
 
 
-def owner_versions(distribution, module) -> frozenset:
+def _record_paths(record):
+    """Parse a wheel RECORD as importlib.metadata does, including field validation.
+    Paths have no associated distribution, location or existence result.
+    """
+    import csv
+    from importlib.metadata import FileHash, PackagePath
+
+    def entry(name, digest=None, size=None):
+        path = PackagePath(name)
+        if digest:
+            FileHash(digest)
+        if size:
+            int(size)
+        return path
+
+    return tuple(entry(*row) for row in csv.reader(record.splitlines()))
+
+
+def _files(candidate, records):
+    if records is not None and type(candidate) is importlib.metadata.PathDistribution:
+        record = candidate.read_text("RECORD")
+        if record:
+            # Repeat Distribution.files' existence filter against this installation.
+            return [
+                path for path in records(record) if candidate.locate_file(path).exists()
+            ]
+    return candidate.files or ()
+
+
+def owner_versions(distribution, module, *, records=None) -> frozenset:
     """Versions of the installed distributions named `distribution` whose
     recorded files include the file `module` was imported from.
 
@@ -41,7 +71,7 @@ def owner_versions(distribution, module) -> frozenset:
     name = os.path.basename(target)
     owners = set()
     for candidate in distributions(name=distribution):
-        for recorded in candidate.files or ():
+        for recorded in _files(candidate, records):
             if recorded.name != name:
                 continue
             path = str(candidate.locate_file(recorded))
@@ -50,7 +80,7 @@ def owner_versions(distribution, module) -> frozenset:
     return frozenset(owners)
 
 
-def pinned_modules(pins, version_error, *, required_origins=()):
+def pinned_modules(pins, version_error, *, required_origins=(), records=None):
     """Import one selected route's own pinned (distribution, version, module or
     None) drivers, without I/O and never another route's. Every distribution is
     checked before any import: an absent one, or an absent module, is
@@ -84,7 +114,7 @@ def pinned_modules(pins, version_error, *, required_origins=()):
             if error.name is None or not (module + ".").startswith(error.name + "."):
                 raise
             raise ExecutionError("EXECUTION_DEPENDENCY_MISSING") from error
-        if owner_versions(distribution, imported) != {version}:
+        if owner_versions(distribution, imported, records=records) != {version}:
             raise ExecutionError(version_error)
         modules.append(imported)
     return modules
@@ -102,13 +132,13 @@ PYARROW_REFUSALS = {
 }
 
 
-def _owned(name):
+def _owned(name, records):
     """A loaded module of the pinned PyArrow distribution, or the version
     refusal; ``name`` is imported only when it is not loaded yet."""
     module = sys.modules.get(name)
     if module is None:
         module = importlib.import_module(name)
-    if owner_versions(PYARROW[0], module) != {PYARROW[1]}:
+    if owner_versions(PYARROW[0], module, records=records) != {PYARROW[1]}:
         raise ExecutionError("ARROW_DEPENDENCY_VERSION")
     return module
 
@@ -117,9 +147,11 @@ def pyarrow():
     """Check 12: the (pyarrow, pyarrow.compute) modules of the pinned
     distribution, or the (code, detail) of its refusal."""
     try:
-        (pa,) = pinned_modules((PYARROW,), "ARROW_DEPENDENCY_VERSION")
+        # Only identical RECORD text can reuse parsing, only in this call.
+        records = lru_cache(maxsize=1)(_record_paths)
+        (pa,) = pinned_modules((PYARROW,), "ARROW_DEPENDENCY_VERSION", records=records)
         for name in ("pyarrow.lib", "pyarrow.compute", "pyarrow._compute"):
-            _owned(name)
+            _owned(name, records)
         return (pa, sys.modules["pyarrow.compute"]), None
     except ExecutionError as error:
         word = error.args[0] if error.args else ""

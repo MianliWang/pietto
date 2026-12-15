@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from types import ModuleType
 
 import pytest
 
@@ -410,7 +411,7 @@ def _controlled(monkeypatch, versions, modules, owners=None):
             raise found
         return found
 
-    def recorded(distribution, module):
+    def recorded(distribution, module, *, records=None):
         if owners is not None and distribution in owners:
             return frozenset(owners[distribution])
         return frozenset({versions[distribution]})
@@ -418,6 +419,66 @@ def _controlled(monkeypatch, versions, modules, owners=None):
     monkeypatch.setattr(importlib.metadata, "version", version)
     monkeypatch.setattr(importlib, "import_module", load)
     monkeypatch.setattr(extras, "owner_versions", recorded)
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "record", "root", "version", "removed", "malformed"]
+)
+def test_arrow_rechecks_the_current_installation_at_each_import(
+    tmp_path, monkeypatch, change
+):
+    name, version, _ = extras.PYARROW
+    modules = {}
+    for suffix in ("", ".lib", ".compute", "._compute"):
+        module = ModuleType(name + suffix)
+        file = tmp_path / f"{module.__name__},test.py"
+        file.touch()
+        module.__file__ = str(file)
+        modules[module.__name__] = module
+        monkeypatch.delitem(sys.modules, module.__name__, raising=False)
+    lines = [f'"{Path(m.__file__).name}",,0\n' for m in modules.values()]
+    info = tmp_path / "pyarrow.dist-info"
+    info.mkdir()
+    record = info / "RECORD"
+    record.write_text("".join(lines), encoding="utf-8")
+    metadata = info / "METADATA"
+    metadata.write_text(f"Version: {version}\n", encoding="utf-8")
+    current = importlib.metadata.PathDistribution(info)
+    monkeypatch.setattr(importlib.metadata, "version", lambda dist: version)
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda **kw: [current])
+    order = []
+
+    def load(key):
+        nonlocal current
+        order.append(key)
+        if key == "pyarrow.compute":
+            if change == "record":
+                record.write_text("".join(lines[:2]), encoding="utf-8")
+            elif change == "root":
+                other = tmp_path / "other" / info.name
+                other.mkdir(parents=True)
+                (other / "RECORD").write_bytes(record.read_bytes())
+                (other / "METADATA").write_bytes(metadata.read_bytes())
+                current = importlib.metadata.PathDistribution(other)
+            elif change == "version":
+                metadata.write_text("Version: 0\n", encoding="utf-8")
+            elif change == "removed":
+                Path(modules[key].__file__).unlink()
+            elif change == "malformed":
+                record.write_text("".join(lines) + "other,,bad\n", encoding="utf-8")
+        monkeypatch.setitem(sys.modules, key, modules[key])
+        return modules[key]
+
+    monkeypatch.setattr(importlib, "import_module", load)
+    refused = (None, ("PIE-R2002", "ARROW_DEPENDENCY_VERSION"))
+    if change == "none":
+        assert extras.pyarrow() == ((modules[name], modules["pyarrow.compute"]), None)
+        assert order == list(modules)
+        record.write_text("".join(lines[1:]), encoding="utf-8")
+        assert extras.pyarrow() == refused
+    else:
+        assert extras.pyarrow() == refused
+        assert order == list(modules)[:3]
 
 
 PINS = (
