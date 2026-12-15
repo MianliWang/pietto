@@ -4050,15 +4050,20 @@ pub fn _aggregate_result_realization(
     }
     if function == "sum" {
         // Q1: a PostgreSQL bigint narrowed by its checked CAST, NULL when empty.
-        if matches!(family, "postgres" | "mysql")
+        if (family == "postgres" || family == "mysql" && !window)
             && int_tag(argument, "Decimal")
             && tag == "Decimal"
             && nullable_true
         {
             let argument = argument.expect("checked");
-            return rows::decimal_sum_realization(family, argument, &BoolOrStr::Bool(true))
-                .map(|result| (*result).clone())
-                .ok_or("decimal sum result domain");
+            if let Some(result) =
+                rows::decimal_sum_realization(family, argument, &BoolOrStr::Bool(true))
+            {
+                return Ok((*result).clone());
+            }
+            if family == "postgres" {
+                return Err("decimal sum result domain");
+            }
         }
         if !int_tag(argument, "Int")
             || tag != "Int"

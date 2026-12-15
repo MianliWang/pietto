@@ -1,6 +1,6 @@
 //! Differential test of the aggregation and window carrier laws and the rows Realization helpers against
-//! the oracle dump (`tools/emit2/dump_aggregation.py`): every recorded call gives the same value
-//! (dict insertion order included), or panics where the oracle raises.
+//! the oracle dump (`tools/emit2/dump_aggregation.py`), with an independent expected result
+//! for the newly supported MySQL Decimal sum carrier.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -219,6 +219,36 @@ fn aggregation_laws_match_the_oracle() {
         let i = int(v);
         (i >= 0).then(|| &catalog[usize::try_from(i).unwrap()])
     };
+    // Both bindings of the catalog's DECIMAL(10,2) give a fresh, nullable
+    // native DECIMAL(32,2). Preserve the oracle for all other calls.
+    let mysql_decimal = dict(&read(r#"{"kind":"my_decimal","precision":10,"scale":2}"#));
+    let domain = dict(&read(r#"{"kind":"decimal","precision":10,"scale":2}"#));
+    let native_sum = read(
+        r#"{"tag":"Decimal","storage":{"kind":"my_decimal","precision":32,"scale":2},
+            "nullable":true,"domain":{"kind":"decimal","precision":32,"scale":2},
+            "proven":null,"binding":false,"obligation":null}"#,
+    );
+    let amount = Realization::new(
+        "Decimal",
+        mysql_decimal,
+        BoolOrStr::Bool(true),
+        domain,
+        None,
+    );
+    let retained = ("Decimal".to_owned(), BoolOrStr::Bool(true));
+    let (result, failure) =
+        agg::result_realization("mysql", "sum", Some(&amount), &retained, false);
+    assert!(failure.is_none());
+    assert_eq!(encode(result.as_deref()), native_sum);
+    assert_eq!(agg::result_cast("mysql", "sum", Some(&amount), false), None);
+    for (function, window) in [("sum", true), ("filtered_sum", false)] {
+        let (result, problem) =
+            agg::result_realization("mysql", function, Some(&amount), &retained, window);
+        assert!(result.is_none() && problem.is_some());
+        assert!(
+            catch_unwind(|| agg::result_cast("mysql", function, Some(&amount), window)).is_err()
+        );
+    }
     let mut cases = 0;
     for raw in lines {
         let line = read(raw);
@@ -227,6 +257,15 @@ fn aggregation_laws_match_the_oracle() {
             items(&items(&line)[1]),
             &items(&line)[2],
         );
+        let want = if name == "decimal_sum_realization"
+            && text(&args[0]) == "mysql"
+            && real(&args[1]).is_some_and(|r| {
+                r.tag == "Decimal" && r.storage == amount.storage && r.domain == amount.domain
+            }) {
+            &native_sum
+        } else {
+            want
+        };
         let quiet = crate::thread_hook::thread_panic_hook(|_| {});
         let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "grouping_problem" => problem(agg::grouping_problem(real(&args[0]).unwrap())),

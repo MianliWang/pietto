@@ -1,7 +1,7 @@
 """Reviewed CLI outcomes for sources from the retired IR tests outside the corpus.
 
-The vectors start from Pietto 0.2.3. The numeric min/max row expressions
-now expect successful checks and the corresponding PostgreSQL statements.
+The vectors start from Pietto 0.2.3. They include accepted numeric min/max
+row expressions and PostgreSQL's widening of narrow integer operands.
 Each run specifies the arguments, exit code, stdout and stderr. Project runs
 use the manifest below. The original test names record source provenance.
 """

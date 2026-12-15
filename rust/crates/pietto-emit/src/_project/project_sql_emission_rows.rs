@@ -11340,23 +11340,28 @@ pub fn decimal_operand_parameters(
     })
 }
 
+pub(super) fn decimal_sum_parameters(
+    family: &str,
+    value: &Realization,
+) -> Option<(&'static str, i64, i64)> {
+    let (precision, scale) = _decimal_parameters(family, value)?;
+    let (kind, result_precision) = match family {
+        "postgres" => ("pg_numeric", precision + 19),
+        // The MySQL 8.4 SUM of a signed DECIMAL exposes 22 extra digits.
+        // The global aggregate's source key separately bounds every partial sum.
+        "mysql" if precision > 0 && value.storage.len() == 3 => ("my_decimal", precision + 22),
+        _ => return None,
+    };
+    (result_precision <= 65 && scale <= 30).then_some((kind, result_precision, scale))
+}
+
 /// py: `_project/project_sql_emission_rows.py:7633`
 pub fn decimal_sum_realization(
     family: &str,
     value: &Realization,
     nullable: &crate::py::BoolOrStr,
 ) -> Option<std::sync::Arc<Realization>> {
-    let (precision, scale) = _decimal_parameters(family, value)?;
-    let (kind, result_precision) = match family {
-        "postgres" => ("pg_numeric", precision + 19),
-        // The MySQL 8.4 SUM of a signed DECIMAL exposes 22 extra digits.
-        // The global aggregate's source key separately bounds every partial sum.
-        "mysql" if precision > 0 => ("my_decimal", precision + 22),
-        _ => return None,
-    };
-    if result_precision > 65 || scale > 30 {
-        return None;
-    }
+    let (kind, result_precision, scale) = decimal_sum_parameters(family, value)?;
     let mut storage = dict(&[("kind", kind)]);
     storage.insert("precision".to_owned(), int_value(result_precision));
     storage.insert("scale".to_owned(), int_value(scale));

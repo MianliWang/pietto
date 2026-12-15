@@ -891,7 +891,7 @@ pub fn result_realization(
         return (float8("pg_float8"), None);
     }
     if function == "sum" {
-        if matches!(family, "postgres" | "mysql")
+        if (family == "postgres" || family == "mysql" && !window)
             && argument.is_some_and(|a| a.tag == "Decimal")
             && tag == "Decimal"
             && is_true
@@ -902,7 +902,9 @@ pub fn result_realization(
             {
                 return (Some(result), None);
             }
-            return refuse("PIE-B1004", "decimal_aggregate_range_proof_missing".into());
+            if family == "postgres" {
+                return refuse("PIE-B1004", "decimal_aggregate_range_proof_missing".into());
+            }
         }
         let admitted = argument.is_some_and(|a| {
             a.tag == "Int"
@@ -1250,10 +1252,18 @@ pub fn mysql_compiled_spread_cell(
         return Ok(None);
     }
     let value = _py_at(records, &_py_first(stage.get("values")?)?)?;
+    if value.address.kind != "aggregate_value" {
+        return Ok(None);
+    }
+    let function = value.get("function")?;
+    let sum = text(function, "sum");
+    if !(matches!(function, Value::Str(f) if SPREAD_FUNCTIONS.contains(&f.as_str()))
+        || sum && value.get("logical")?.is_pair("Decimal", "nullable"))
+    {
+        return Ok(None);
+    }
     let arguments = value.get("arguments")?;
-    if value.address.kind != "aggregate_value"
-        || !matches!(value.get("function")?, Value::Str(f) if f == "sum" || SPREAD_FUNCTIONS.contains(&f.as_str()))
-        || !empty(value.get("order_by")?)
+    if !empty(value.get("order_by")?)
         || _py_len(arguments)? != 1
         || _py_kind(&_py_first(arguments)?)? != "read"
     {
@@ -1274,7 +1284,7 @@ pub fn mysql_compiled_spread_cell(
     if records.contains_key(&parameter) {
         return Ok(None);
     }
-    if text(value.get("function")?, "sum")
+    if sum
         && (!matches!(_py_at(records, read.get("port")?)?.get("logical")?.tuple(),
                 Some([Value::Str(tag), ..]) if tag == "Decimal")
             || !mysql_compiled_decimal_sum_key(records, source)?)
@@ -1510,7 +1520,7 @@ pub fn resolved_argument_problem(
     if function == "sum" && tag == "Decimal" {
         if direct_reference
             && (family == "postgres" || family == "mysql" && cell)
-            && rows::decimal_sum_realization(family, realization, &BoolOrStr::Bool(true)).is_some()
+            && rows::decimal_sum_parameters(family, realization).is_some()
         {
             return None;
         }
@@ -1632,6 +1642,13 @@ pub fn result_cast(
         }
         panic!("variance result cast requires its admitted argument");
     }
+    if family == "mysql"
+        && function == "sum"
+        && !window
+        && argument.is_some_and(|a| rows::decimal_sum_parameters(family, a).is_some())
+    {
+        return None;
+    }
     let function = if function == "filtered_sum" {
         "sum"
     } else {
@@ -1640,9 +1657,7 @@ pub fn result_cast(
     if function != "sum" || family == "postgres" && float_argument(argument) {
         return None;
     }
-    if family == "mysql"
-        && argument.is_some_and(|a| a.tag == "Decimal" || rows::mysql_s03_operand(a))
-    {
+    if family == "mysql" && argument.is_some_and(rows::mysql_s03_operand) {
         return None;
     }
     let (true, Some(realization)) = (family == "postgres", argument) else {
