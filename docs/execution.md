@@ -1486,6 +1486,9 @@ against the data each time the following condition holds.
   physical relation, only identical sets of physical columns share a scan.
   The first remaining key for that column set determines the column order
   in the scan and in `failure.key_fields`.
+  For example, if one source declares keys on `id`, on `(id, region)`
+  and on `email`, checking `id` also covers `(id, region)`. Checking
+  `email` costs another statement even if the query reads only `id`.
 - **How.** One statement per key, in the compiled query's source order and
   then its key order, on the attempt's own connection in its READ ONLY
   transaction, as the last step of opening: `SELECT 1 FROM

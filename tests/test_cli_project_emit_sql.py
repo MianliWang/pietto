@@ -2177,6 +2177,33 @@ def test_readme_example_is_copyable_verified_and_shared_with_the_package_smoke(
     )
     assert (tmp_path / "active_items.sql-emission.json").read_bytes() == out
 
+    section = readme.split("## Check a query before generating SQL", 1)[1].split(
+        "\n## ", 1
+    )[0]
+    commands = re.findall(r"```bash\n(.*?)```", section, re.S)
+    (root / "main.pietto").write_text(
+        blocks["pietto"].replace("table active_items:", "query active_items:"),
+        encoding="utf-8",
+    )
+    check, report, emit = (shlex.split(line)[1:] for line in commands[0].splitlines())
+    assert run(check)[0] == 0
+    code, out, err = run(report)
+    assert (code, err) == (0, "")
+    facts = json.loads(out)
+    assert facts["check"]["ok"] is True
+    assert (
+        facts["execution"]["limitation"]
+        == facts["result_reading"]["limitation"]
+        == "unknown"
+    )
+    code, out, err = run(emit)
+    assert (code, err) == (0, "")
+    assert (
+        facts["sql_emission"]["status"]
+        == probe.decode_public(out)["status"]
+        == "VERIFIED"
+    )
+
 
 # --- precise refusal reasons, places and remedies --------------------------------
 

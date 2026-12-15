@@ -1,6 +1,6 @@
 # Upgrading to 0.2.6
 
-This page lists in one place what changes when you upgrade to `0.2.6` from
+Use this checklist when you upgrade to `0.2.6` from
 `0.2.5`, `0.2.4`, `0.2.3` or `0.2.2`. Each item names the release that made
 the change, so skip the items of the releases you already run. It gathers the
 breaking changes and upgrading steps of the

@@ -674,7 +674,12 @@ directory is opened, and the CA file read, at the start of the run, so a
 missing or mistyped one stops the run before anything is read or contacted.
 With `--sources`, which also needs `--ca-file`, a dependency that is in no
 `--from` location is fetched from the `source` of the entry that declares it,
-after every `--from`. Fetch walks the dependencies as compiling does, from
+after every `--from`. This lets dependency manifests choose hosts your
+machine contacts. Use only `--from` to limit all downloads to locations
+you name yourself. Review the CA file and the [fetch rules](#fetching-dependencies)
+before enabling manifest locations.
+
+Fetch walks the dependencies as compiling does, from
 the root package, in declaration order:
 
 - a package whose directory exists is verified against its pin as every
@@ -1282,6 +1287,10 @@ owners. This is how the current release works, not a promise
 
 ### Exporting a dbt package
 
+Reserve a separate target schema before running dbt. It can replace models
+and remove temporary and backup tables there. Pietto checks for conflicts
+with relations in the contract. Other tables can be invisible to the export.
+
 `pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME
 --output DIR` writes the selected tables and queries of a PostgreSQL project,
 each VERIFIED, as a new dbt package: one model per statement, whose SQL is its
@@ -1601,8 +1610,7 @@ containing parameter reads remains `OUTSIDE_SCHEMA` for portable export.
 When one authored literal has a specialized use across SELECT and HAVING,
 all reads derived from that identity preserve its value. Equal literal text
 at a different source occurrence does not share that restriction; this is
-not a blanket refusal of bind-safe slots. B2 final validation and publication
-are pending; candidate emission is not a release claim.
+not a blanket refusal of bind-safe slots.
 
 These proofs belong to project SQL emission, not to `check --project`: the
 check accepts, for example, `avg` over a `Decimal` field, or `sum` over an
@@ -1931,20 +1939,19 @@ for the source and scope rules.
 
 ## Installing a release
 
-Install a release from PyPI into a virtual environment, as the
-[README](../README.md#install) shows: `pip install pietto`, or
-`pip install "pietto[arrow]"` for an optional extra. Since `0.2.0` the extras
+Use the [version-pinned installation commands](../README.md#install) in
+a virtual environment. For an optional extra, put its name in brackets
+before the version pin, for example `pietto[arrow]==0.2.6`.
+Since `0.2.0` the extras
 include the five `interop-*` extras of [Python interoperability](interop.md#installing),
-each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]"`,
+each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]==0.2.6"`,
 and `execute-duckdb` for the [DuckDB Arrow route](execution.md#duckdb-arrow-route),
 which includes the Arrow pin.
 The compiler and CLI are verified with CPython 3.13 and 3.14 on Linux
-x86-64. On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and
-`lsp`) and `pietto.compiler` are supported with CPython 3.13, where
-CI runs their tests and smoke-tests the installed wheel, as it also does on
-3.14; `0.2.3` adds CPython 3.14 and this Windows support. Execution is
-not claimed on Windows: no route, saved result, job or extra is qualified
-there. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
+x86-64. Windows x86-64 support covers the CLI (`check`, `emit-sql`, `fmt`,
+`explain` and `lsp`) and `pietto.compiler` on CPython 3.13 only. CI also
+tests the Windows wheel on 3.14, which remains unverified. No execution route,
+saved result, job or extra is qualified on Windows. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
 routes refuse an attempt before it connects, after the refused environment
 variables and the pins, since Windows has no null device to name in libpq's
 file options (`postgres_rows` PIE-R3999 `EXECUTION_NULL_DEVICE`,
@@ -1954,20 +1961,13 @@ file options (`postgres_rows` PIE-R3999 `EXECUTION_NULL_DEVICE`,
 Other platforms and Python versions are not covered by this evidence
 ([platforms and qualification](capabilities.md#platforms-and-qualification)).
 
-The published `0.2.6` wheels on PyPI are byte-identical to the files
-attached to the
-[v0.2.6 GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.6),
-together with `SHA256SUMS`, which lists the SHA-256 of the four wheels
-`pietto-0.2.6-cp313-abi3-macosx_11_0_arm64.whl`,
-`pietto-0.2.6-cp313-abi3-manylinux_2_28_aarch64.whl`,
-`pietto-0.2.6-cp313-abi3-manylinux_2_28_x86_64.whl` and
-`pietto-0.2.6-cp313-abi3-win_amd64.whl`; `0.2.6` has no sdist.
-To check files downloaded from that release, keep their names and run
-`sha256sum --ignore-missing -c SHA256SUMS` in the download directory. GitHub
-also offers an automatic source archive of the v0.2.6 repository tag,
-`pietto-0.2.6.tar.gz`; it is not an sdist, and it is not listed in
-`SHA256SUMS`. Earlier releases keep their own
-files and `SHA256SUMS` on their GitHub pre-releases.
+For the version you are installing, download `SHA256SUMS` from its
+[GitHub release](https://github.com/MianliWang/pietto/releases). It lists
+the four wheels attached to that release. Keep the original wheel
+filename and run `sha256sum --ignore-missing -c SHA256SUMS` in the
+download directory. Check that your wheel is listed as `OK`. GitHub's
+automatic source archives are outside the checksum list. Pietto publishes
+no sdist.
 
 Offline or behind a restricted network, the core package installs from its
 one wheel, since it needs no other distribution: check the wheel as above
@@ -1990,7 +1990,7 @@ the two above, whose second some of the extras' packages need, and the same
 two with `aarch64` on Linux aarch64; on Windows `win_amd64`; on macOS the
 target's own version, such as `macosx_14_0_arm64`, since the pinned
 PyArrow's macOS wheel needs macOS 12.0 or later. Keep the version pinned,
-so that a target without a `0.2.6` wheel fails instead of getting `0.2.3`.
+so that a target without a compatible wheel fails instead of getting `0.2.3`.
 There is no sdist, so pip never builds Pietto from source; a build from a
 checkout of the release tag
 ([install from a checkout](../README.md#install-from-a-checkout)) is not a
@@ -2039,7 +2039,7 @@ published `0.1.10` adds `26.0.0`); it changes
 available dependencies, not the public Python API or CLI. Phase67 result
 modules remain private under `pietto._project`; Phase69 exposes the three
 execution routes and saved-result APIs under `pietto.execution`, whose
-[guide](execution.md) states which of its names stay alpha. Package/CLI version is `0.2.6` and `requires-python`
+[guide](execution.md) states which of its names stay alpha. The package's `requires-python`
 is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-release and PyPI listing determine
 distribution availability once the accepted files are available.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`

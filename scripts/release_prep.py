@@ -261,11 +261,28 @@ EXACT = (
         "![Package version {n}](https://img.shields.io/badge/package-{n}-",
     ),
     ("README.md", "**Version {o}, public alpha.**", "**Version {n}, public alpha.**"),
+    (
+        "docs/project-package.md",
+        "pietto[arrow,interop-pandas]=={o}",
+        "pietto[arrow,interop-pandas]=={n}",
+    ),
+    (
+        "docs/project-package.md",
+        "pietto-{o}-cp313-abi3-manylinux_2_28_x86_64.whl",
+        "pietto-{n}-cp313-abi3-manylinux_2_28_x86_64.whl",
+    ),
 )
 # README links stay on blob/main and tree/main between releases; the release commit pins
 # every one of them (0.1.11 pinned nine blob/main links by hand), the post-release docs commit
 # moves them back. A README without such a link is a problem, not a silent no-op.
 EVERY = (
+    ("docs/project-package.md", "pietto[arrow]=={o}", "pietto[arrow]=={n}"),
+    ("README.md", "pietto=={o}", "pietto=={n}"),
+    (
+        "README.md",
+        "pietto[arrow,interop-pandas,interop-numpy]=={o}",
+        "pietto[arrow,interop-pandas,interop-numpy]=={n}",
+    ),
     (
         "README.md",
         "github.com/MianliWang/pietto/blob/main/",

@@ -264,16 +264,18 @@ query station_patterns:
         members_count = count()
 ```
 
+Save [the example contract](bikes-project.contract.json) as `contract.json`
+beside `bikes-project/pietto.toml`. It maps `members` and `rides` to the
+example PostgreSQL tables. In your project, check the column types and
+ranges against your data before using those
+[contract values](project-package.md#emission-contract-values). Paths to
+contracts are relative to the project root.
+
 ```bash
 pietto check --project bikes-project
 pietto emit-sql --project bikes-project --all --dialect postgres \
     --emission-contract contract.json
 ```
-
-`emit-sql --project` also needs an emission contract: a file `contract.json`
-in `bikes-project`, beside `pietto.toml`, that maps `members` and `rides` to
-their tables and columns. Its path is relative to the project root; see
-[emission contract values](project-package.md#emission-contract-values).
 
 **`rides_between`: typed parameters and aggregate windows.** The query takes
 two `Date` parameters; a caller passes `datetime.date` values, such as
@@ -366,14 +368,15 @@ query member_ride_counts:
     select name = members.name, rides_count = counted.rides_count
 ```
 
+Save [the two-module contract](bikes-modules.contract.json) as
+`bikes-modules/contract.json`. This example uses different fields and
+declares its sources in `models.pietto`.
+
 ```bash
 pietto check --project bikes-modules
 pietto emit-sql --project bikes-modules --all --dialect postgres \
     --emission-contract contract.json
 ```
-
-The `contract.json` of `bikes-modules` maps the `members` and `rides` of
-`models.pietto` to their tables, as for the project part above.
 
 **`models.pietto`: what other modules may use.** `export (...)` names each
 declaration with its kind, one per line. The shapes are not exported: a

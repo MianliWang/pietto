@@ -2172,6 +2172,11 @@ def test_release_prep_bump_finds_each_version_owner_once_in_the_repository() -> 
     }
 
     assert counts == dict.fromkeys(counts, 1)
+    for path, pattern, _ in release_prep.EVERY:
+        if "{o}" in pattern:
+            assert pattern.format(o=version) in (REPO_ROOT / path).read_text(
+                encoding="utf-8"
+            )
     # The version owner that publish_release.py's preflight reads is one that bump moves.
     assert (
         publish_release.RUST_VERSION,

@@ -29,11 +29,12 @@ available only from the explicit Python API described below.
 
 ## Status
 
-**Version 0.2.6, public alpha.** Pietto is pre-release. Until its public
-contracts are frozen, a release may carry breaking changes: it lists them at
-the top of its
-[release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md),
-and compiled bundles and saved jobs are not migrated between versions.
+**Version 0.2.6, public alpha.** Before the first stable
+release, upgrades can include breaking changes. The
+[release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
+list those changes first. Upgrading does not migrate compiled bundles
+or saved jobs. After publication, see `docs/status.md` on `main` for the
+validation and publication record.
 [Upgrading](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md)
 lists the changes since `0.2.2` in one place, each with the release that
 made it.
@@ -43,11 +44,11 @@ implementation gave a meaning, `parse_source(...).ast`, `pietto.semantic`,
 `pietto.indentation`, which now raise `ModuleNotFoundError`, `ImportError` or
 `AttributeError`
 ([the removed names](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md#the-python-implementation-is-retired)).
-From the freeze release `0.2.3`, the
-[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md)
-states what a later `0.2.x` release may change and the
+The compiler uses `0.2.3` as the regression reference. The
+[compatibility policy](https://github.com/MianliWang/pietto/blob/main/docs/spec/compatibility-policy-v1.md#before-the-first-stable-release)
+describes the checks on changes, and the
 [support matrix](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md)
-what each platform, target and route supports; a bundle or saved job made
+states what each platform, target and route supports; a bundle or saved job made
 by other code is still refused and never migrated, a bundle with
 `PIE-R1005` and a saved job with `PIE-R1009` by every call but
 `inspect_job`, provided every process that imported Pietto restarts after
@@ -57,36 +58,36 @@ states.
 
 ## Install
 
-Pietto needs CPython 3.13 or later on Linux x86-64 or aarch64 with glibc
-2.28 or later, macOS arm64 11.0 or later or Windows x86-64, the platforms
-with a wheel. Elsewhere an installer on Python 3.12 or later silently picks
-`0.2.3`, the last release with a pure wheel, as it does on Python 3.12, musl
-Linux, macOS x86-64 or Windows arm64; on Python 3.11 or older it installs
-nothing. Pin the version you want, as in `pip install "pietto==0.2.6"`,
-so that such an install fails instead; on Python 3.12 pip then reports no
-matching distribution without naming the cause, where uv names the Python
-requirement. Install it from
+Use standard CPython 3.13 or later on Linux x86-64 or aarch64 with glibc
+2.28 or later, macOS arm64 11.0 or later, or Windows x86-64. Each native
+wheel includes Pietto’s Rust implementation behind PyO3, DuckDB, SQLite and the
+PostgreSQL and MySQL clients. Allow about 36–44 MB for the download.
+An unpacked Linux x86-64 installation of `0.2.6` takes about 110 MiB
+before extras.
+
+**Pin the version.** On Python 3.12, free-threaded CPython, other Python
+implementations or a platform without a matching wheel (including musl
+Linux, macOS x86-64 and Windows arm64), an unpinned install may silently
+select `0.2.3` or fail. A pin makes a missing wheel explicit. Install from
 [PyPI](https://pypi.org/project/pietto/) into a virtual environment (where
 `python` is not found, the interpreter is usually called `python3`):
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install pietto
+pip install "pietto==0.2.6"
 pietto --version
 ```
 
 On Windows, activate the environment with `.venv\Scripts\activate`. With
-[uv](https://docs.astral.sh/uv/), `uv pip install pietto` installs into the
-active virtual environment, and `uv tool install --python 3.13 pietto` installs
+[uv](https://docs.astral.sh/uv/), `uv pip install "pietto==0.2.6"` installs into the
+active virtual environment, and `uv tool install --python 3.13 "pietto==0.2.6"` installs
 the `pietto` command in an environment of its own.
 The compiler and CLI are verified with CPython 3.13 and 3.14 on Linux
-x86-64. On Windows x86-64 the CLI (`check`, `emit-sql`, `fmt`, `explain` and
-`lsp`) and `pietto.compiler` are supported with CPython 3.13, where
-CI runs their tests and smoke-tests the installed wheel, as it also does on
-3.14; `0.2.3` adds CPython 3.14 and this Windows support. Execution is
-not claimed on Windows: no route, saved result, job or extra is qualified
-there. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
+x86-64. Windows x86-64 support covers the CLI (`check`, `emit-sql`, `fmt`,
+`explain` and `lsp`) and `pietto.compiler` on CPython 3.13 only. CI also
+tests the Windows wheel on 3.14, which remains unverified. No execution route,
+saved result, job or extra is qualified on Windows. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
 routes refuse an attempt before it connects, after the refused environment
 variables and the pins, since Windows has no null device to name in libpq's
 file options (`postgres_rows` PIE-R3999 `EXECUTION_NULL_DEVICE`,
@@ -103,7 +104,7 @@ Python APIs, and several combine in one install, for example typed Arrow
 results with pandas and NumPy output:
 
 ```bash
-pip install "pietto[arrow,interop-pandas,interop-numpy]"
+pip install "pietto[arrow,interop-pandas,interop-numpy]==0.2.6"
 ```
 
 | Extra | For |
@@ -225,6 +226,24 @@ file emits for X: a relation that X cannot emit is refused with `PIE-B1000`,
 and the other statements are kept. `check`, `explain` and `emit-sql` take
 `--format json`, and for one file `--check-mode loose`, `checked` (the
 default) or `strict`; `pietto --help` lists every command.
+
+## Review the rows before running SQL
+
+In `customer_totals`, one customer can have several orders. If that
+customer has a credit limit of 100 and two orders, summing the credit
+limit across the joined rows would give 200. Add `credit: Int` to
+`Customer` and replace `sum(order.amount)` with `sum(customers.credit)`.
+Pietto refuses the repeated amount with `PIE-S2381`. Decide which rows
+each measure should count [before aggregating](https://github.com/MianliWang/pietto/blob/main/docs/style.md).
+
+To count only positive orders, decide what should happen to a customer
+with no qualifying order.
+
+| Intent | Change to the original query | Result |
+| --- | --- | --- |
+| Keep every customer | Append `and order.amount > 0` to the LEFT JOIN condition | Zero matching orders gives a count of zero and a NULL sum |
+| Keep only customers with qualifying orders | Use `inner join` and add `where order.amount > 0` | The customer disappears |
+| Review an ambiguous edit | Leave `left join` and add the same WHERE | `PIE-S2383` warns that the filter drops unmatched rows |
 
 ## What works now
 
@@ -468,6 +487,25 @@ project emission refuses, gives a MySQL contract and describes `--all`, and
 the
 [worked example](https://github.com/MianliWang/pietto/blob/main/docs/worked-example.md)
 builds a larger project step by step.
+
+## Check a query before generating SQL
+
+On `main` after `0.2.6`, try the preceding project with
+`query active_items:` in place of `table active_items:` in `main.pietto`.
+Leave the source, selection and contract unchanged. The capability report
+takes a query, while SQL emission accepts both kinds.
+
+```bash
+pietto check --project demo-emit
+pietto capabilities --project demo-emit --module main.pietto --kind query --name active_items --dialect postgres --emission-contract contract.json
+pietto emit-sql --project demo-emit --module main.pietto --kind query --name active_items --dialect postgres --emission-contract contract.json
+```
+
+Look for `check.ok` equal to `true` and `sql_emission.status` equal to
+`VERIFIED`. The [report](https://github.com/MianliWang/pietto/blob/main/docs/spec/capability-report-v1.md)
+leaves execution and result reading as `unknown`. Review the SQL and
+confirm the contract against your deployment. In CI, check the exit
+status of each command and keep the report beside the SQL for review.
 
 ## Roadmap
 

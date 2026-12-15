@@ -79,102 +79,36 @@ def test_documented_example_is_already_formatted(
     assert main(["fmt", "--check", str(path)]) == 0, capsys.readouterr()
 
 
-BIKES_TABLES = {
-    "members": {"id": "Int", "plan": "Text | None"},
-    "rides": {
-        "id": "Int",
-        "member_id": "Int",
-        "station_id": "Int",
-        "started_on": "Date",
-        "fee_cents": "Int",
-    },
-}
-# The two-module part's tables, in `models.pietto`.
-MODULE_TABLES = {
-    "members": {"id": "Int", "name": "Text"},
-    "rides": {"id": "Int", "member_id": "Int", "minutes": "Int"},
-}
+def _example_contract(name: str) -> str:
+    return (REPO_ROOT / "docs" / f"{name}.contract.json").read_text(encoding="utf-8")
 
 
-def _bikes_contract(
-    module: str = "bikes.pietto",
-    tables: dict[str, dict[str, str]] = BIKES_TABLES,
-    family: str = "postgres",
-) -> str:
-    """A `contract.json` the page puts beside a project's `pietto.toml` (it
-    links its values): ``tables`` of ``module``, by declared field type."""
-    pg = family == "postgres"
-    whole = {"kind": "int_range", "min": "0", "max": "1000000"}
-    text = {
-        "kind": "text",
-        "max_characters": 32,
-        "encoding": "UTF8" if pg else "utf8mb4",
-        "collation": "C" if pg else "utf8mb4_0900_bin",
-        "padding": "NO PAD",
-    }
-    texts = {"kind": "pg_text"} if pg else {"kind": "my_varchar", "length": 32}
-    kinds = {
-        "Int": {
-            "storage": {"kind": "pg_int8" if pg else "my_bigint"},
-            "nullable": False,
-            "domain": whole,
-        },
-        "Text": {"storage": texts, "nullable": False, "domain": text},
-        "Text | None": {"storage": texts, "nullable": True, "domain": text},
-        "Date": {
-            "storage": {"kind": "pg_date"},
-            "nullable": False,
-            "domain": {"kind": "date"},
-        },
-    }
-    sources = [
-        {
-            "selector": {"module": module, "kind": "source", "name": name},
-            "relation": {"namespace": "bikes", "name": name},
-            "scan": "relation_rows",
-            "fields": [
-                {
-                    "ordinal": i,
-                    "name": field,
-                    "column": field,
-                    "representation": kinds[kind],
-                }
-                for i, (field, kind) in enumerate(fields.items())
-            ],
-            "premises": [
-                {"key": key, "scope": "source", "value": True}
-                for key in ("row_domain_matches", "read_only_object")
-            ],
-        }
-        for name, fields in tables.items()
-    ]
-    statement = (
-        {
-            "client_encoding": "UTF8",
-            "operator_environment": "builtin_only",
-            "identifier_case": "quoted_exact",
-            "parameter_protocol": "postgres_extended",
-        }
-        if pg
-        else {
-            "client_encoding": "utf8mb4",
-            "operator_environment": "builtin_only",
-            "identifier_case": "lower_case_table_names=0",
-            "parameter_protocol": "mysql_prepared",
-        }
-    )
-    return json.dumps(
-        {
-            "format": "pietto.emission-contract.v1",
-            "target": {"family": family, "release": "18.6" if pg else "8.4.12"},
-            "sources": sources,
-            "environment": [
-                {"key": key, "scope": "statement", "value": value}
-                for key, value in statement.items()
-            ],
-        },
-        indent=1,
-    )
+def _bikes_contract(module: str, family: str) -> str:
+    """Adapt the documented two-module contract to a different module or MySQL."""
+    contract = json.loads(_example_contract("bikes-modules"))
+    for source in contract["sources"]:
+        source["selector"]["module"] = module
+    if family == "mysql":
+        contract["target"] = {"family": "mysql", "release": "8.4.12"}
+        for source in contract["sources"]:
+            for field in source["fields"]:
+                rep = field["representation"]
+                if rep["storage"]["kind"] == "pg_int8":
+                    rep["storage"] = {"kind": "my_bigint"}
+                else:
+                    assert rep["storage"]["kind"] == "pg_text"
+                    rep["storage"] = {"kind": "my_varchar", "length": 32}
+                    rep["domain"].update(
+                        encoding="utf8mb4", collation="utf8mb4_0900_bin"
+                    )
+        for premise in contract["environment"]:
+            premise["value"] = {
+                "client_encoding": "utf8mb4",
+                "operator_environment": "builtin_only",
+                "identifier_case": "lower_case_table_names=0",
+                "parameter_protocol": "mysql_prepared",
+            }[premise["key"]]
+    return json.dumps(contract)
 
 
 def _project(root: Path, toml: str, modules: dict[str, str], contract: str) -> Path:
@@ -194,14 +128,18 @@ def test_worked_example_commands_run_as_the_page_shows(
     (toml,) = re.findall(r"^```toml\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
     commands = re.findall(r"^```bash\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
     (tmp_path / "rides.pietto").write_text(rides, encoding="utf-8")
+
     _project(
-        tmp_path / "bikes-project", toml, {"bikes.pietto": bikes}, _bikes_contract()
+        tmp_path / "bikes-project",
+        toml,
+        {"bikes.pietto": bikes},
+        _example_contract("bikes-project"),
     )
     _project(
         tmp_path / "bikes-modules",
         toml,
         {"models.pietto": models, "report.pietto": report},
-        _bikes_contract("models.pietto", MODULE_TABLES),
+        _example_contract("bikes-modules"),
     )
     monkeypatch.chdir(tmp_path)
     lines = "".join(commands).replace("\\\n", "").splitlines()
@@ -233,13 +171,13 @@ def test_the_two_module_example_has_the_sql_of_one_module(
             tmp_path / "two",
             toml,
             {"models.pietto": models, "report.pietto": report},
-            _bikes_contract("models.pietto", MODULE_TABLES, family),
+            _bikes_contract("models.pietto", family),
         ),
         "one.pietto": _project(
             tmp_path / "one",
             toml,
             {"one.pietto": one},
-            _bikes_contract("one.pietto", MODULE_TABLES, family),
+            _bikes_contract("one.pietto", family),
         ),
     }
     names = re.findall(r"^query (\w+):", report, re.MULTILINE)
