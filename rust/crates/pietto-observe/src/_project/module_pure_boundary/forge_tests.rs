@@ -70,3 +70,43 @@ fn test_document_validation_visits_each_record_exactly_once() {
     }
     assert!(accepted > 0);
 }
+
+#[test]
+fn lineage_paths_with_the_same_root_compare_their_intermediate_names() {
+    fn value<'a>(record: &'a mut ProjectPureRecord, key: &str) -> &'a mut ProjectPureValue {
+        &mut record.fields.iter_mut().find(|f| super::is(&f.key, key)).expect("declared field").value
+    }
+
+    let case = support::dumps("module")
+        .into_iter()
+        .flat_map(|(_, cases)| cases)
+        .find(|case| case.id == "direct_and_renamed_lineage")
+        .expect("lineage example");
+    let mut original = document(&case);
+    let start = original.records.iter().position(|r| super::is(&r.kind, "row_lineage_path")).expect("path");
+    value(&mut original.records[start - 1], "paths").integer = Some(2);
+
+    // Replace the direct path with two paths from id through an alias back to id.
+    let path = |ordinal, alias: &str| {
+        let mut root = original.records[start].clone();
+        let mut first = original.records[start + 1].clone();
+        value(&mut root, "path").integer = Some(ordinal);
+        value(&mut root, "hops").integer = Some(2);
+        value(&mut first, "path").integer = Some(ordinal);
+        value(&mut first, "projection_kind").text = Some("renamed".into());
+        let mut last = first.clone();
+        value(&mut last, "hop").integer = Some(1);
+        value(&mut first, "upstream_field_name").text = Some(alias.into());
+        value(&mut last, "output_field_name").text = Some(alias.into());
+        [root, first, last]
+    };
+    for (alias, status) in [("y", ProjectPureStatus::Ok), ("x", ProjectPureStatus::InconsistentScopeRelation)] {
+        let mut trial = original.clone();
+        let first = path(0, "x");
+        let second = start + first.len();
+        trial.records.splice(start..start + 2, first.into_iter().chain(path(1, alias)));
+        let outcome = evaluate_pure_document(&trial).expect("an outcome");
+        assert_eq!(outcome.status, status);
+        assert_eq!(outcome.record_position, (alias == "x").then_some(second));
+    }
+}

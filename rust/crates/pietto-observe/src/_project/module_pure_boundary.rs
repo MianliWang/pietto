@@ -447,8 +447,7 @@ struct PureFrame<'a> {
     membership_seen: HashSet<(&'static str, &'static str)>,
     collected: HashMap<(&'static str, &'static str), Vec<(usize, PyStr)>>,
     buckets: HashMap<&'static str, Buckets>,
-    subtree: Vec<Tokens>,
-    identity: Tokens,
+    subtree: Tokens,
     group_first: HashMap<&'static str, Vec<i128>>,
     grouped_tuples: HashMap<LedgerKey, Vec<Tokens>>,
     ledger_sets: HashMap<LedgerKey, (usize, HashSet<Tokens>)>,
@@ -478,7 +477,6 @@ impl<'a> PureFrame<'a> {
             collected: HashMap::new(),
             buckets: HashMap::new(),
             subtree: Vec::new(),
-            identity: Vec::new(),
             group_first: HashMap::new(),
             grouped_tuples: HashMap::new(),
             ledger_sets: HashMap::new(),
@@ -672,7 +670,10 @@ fn is_pure_module_path(value: &PyStr) -> bool {
 fn exact_token(value: &ProjectPureValue) -> PyStr {
     match value.tag {
         ProjectPureTag::Absent => token("n:"),
-        ProjectPureTag::Integer => token(&format!("i:{}", value.integer.map_or("None".to_owned(), |i| i.to_string()))),
+        ProjectPureTag::Integer => match value.integer {
+            Some(integer) => format!("i:{integer}").into(),
+            None => token("i:None"),
+        },
         ProjectPureTag::Boolean => token(if value.boolean == Some(true) { "b:true" } else { "b:false" }),
         ProjectPureTag::Text | ProjectPureTag::Enumeration => {
             let mut rendered = token(if value.tag == ProjectPureTag::Enumeration { "e:" } else { "s:" });
@@ -715,16 +716,14 @@ fn sibling_is_terminal(
     Ok(integer_of(record, ordinal_key)? == declared - 1)
 }
 
-/// `_identity_tokens`.
-fn identity_tokens(record: &ProjectPureRecord, specification: &PureKindSpec) -> Step<Tokens> {
-    let positional =
-        |key: &str| specification.parent_ordinal_keys.contains(&key) || specification.ordinal_key == Some(key);
-    specification
-        .keys
-        .iter()
-        .filter(|declared| !positional(declared.key))
-        .map(|declared| Ok(exact_token(value_of(record, declared.key)?)))
-        .collect()
+/// `validate_fields` has checked the exact number and order of these keys.
+fn append_identity(tokens: &mut Tokens, record: &ProjectPureRecord, specification: &PureKindSpec) {
+    for (supplied, declared) in record.fields.iter().zip(specification.keys) {
+        if !specification.parent_ordinal_keys.contains(&declared.key) && specification.ordinal_key != Some(declared.key)
+        {
+            tokens.push(exact_token(&supplied.value));
+        }
+    }
 }
 
 /// `_ordered_key`.
@@ -798,10 +797,10 @@ impl LedgerView {
     fn candidates(&self, record: &ProjectPureRecord, owner_record: Option<&ProjectPureRecord>) -> Step<Vec<Tokens>> {
         let prefix: Tokens =
             self.pairs.iter().map(|(key, _)| Ok(exact_token(value_of(record, key)?))).collect::<Step<_>>()?;
-        let mut prefixes = vec![prefix.clone()];
+        let mut candidates = vec![prefix];
         if !self.absent_alternative.is_empty() {
-            prefixes.push(
-                prefix
+            candidates.push(
+                candidates[0]
                     .iter()
                     .zip(self.pairs)
                     .map(
@@ -820,9 +819,8 @@ impl LedgerView {
                 .map(|(key, _)| Ok(exact_token(value_of(owner, key)?)))
                 .collect::<Step<_>>()?,
         };
-        let mut alternatives: Vec<Tokens> = vec![Vec::new()];
         for (_, admitted) in self.fixed {
-            alternatives = alternatives
+            candidates = candidates
                 .iter()
                 .flat_map(|chosen| {
                     admitted.iter().map(move |cell| {
@@ -833,12 +831,10 @@ impl LedgerView {
                 })
                 .collect();
         }
-        Ok(prefixes
-            .iter()
-            .flat_map(|chosen| {
-                alternatives.iter().map(|middle| chosen.iter().chain(middle).chain(&suffix).cloned().collect())
-            })
-            .collect())
+        for candidate in &mut candidates {
+            candidate.extend_from_slice(&suffix);
+        }
+        Ok(candidates)
     }
 }
 
@@ -855,7 +851,7 @@ fn grouped(collected: &[(usize, PyStr)]) -> Vec<Vec<&PyStr>> {
 }
 
 /// `_close_grouped_sequences`.
-fn close_grouped_sequences(frame: &PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) -> Step<()> {
+fn close_grouped_sequences(frame: &mut PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) -> Step<()> {
     let specification = schema_of(frame.kind);
     let position = frame.record_position;
     for rule in specification.scope_rules {
@@ -949,11 +945,9 @@ fn close_grouped_sequences(frame: &PureFrame<'_>, parent_frame: Option<&mut Pure
         && let Some(parent_frame) = parent_frame
     {
         let seen = parent_frame.seen_children.entry(frame.kind).or_default();
-        let member: Tokens = frame.identity.iter().chain(frame.subtree.iter().flatten()).cloned().collect();
-        if seen.contains(&member) {
+        if !seen.insert(std::mem::take(&mut frame.subtree)) {
             return scope_relation(position);
         }
-        seen.insert(member);
     }
     for buckets in frame.buckets.values() {
         for members in buckets.values() {
@@ -1381,7 +1375,7 @@ fn declared_counts(record: &ProjectPureRecord, specification: &PureKindSpec) -> 
 }
 
 /// `_close_frame`.
-fn close_frame(frame: &PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) -> Step<()> {
+fn close_frame(frame: &mut PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) -> Step<()> {
     let position = frame.record_position;
     for (child, child_key, _, expected) in &frame.membership_required {
         if frame.membership_seen.contains(&(*child, *child_key)) != *expected {
@@ -1418,8 +1412,8 @@ fn close_frame(frame: &PureFrame<'_>, parent_frame: Option<&mut PureFrame<'_>>) 
 
 /// Pop the innermost frame and settle it against its parent.
 fn close_top(stack: &mut Vec<PureFrame<'_>>) -> Step<()> {
-    let frame = stack.pop().expect("an open frame");
-    close_frame(&frame, stack.last_mut())
+    let mut frame = stack.pop().expect("an open frame");
+    close_frame(&mut frame, stack.last_mut())
 }
 
 /// Evaluate one portable document into canonical bytes or one rejection.
@@ -1502,10 +1496,12 @@ fn validate_structure(records: &[ProjectPureRecord]) -> Step<()> {
         let kind = specification.kind;
         *stack[parent].child_counts.entry(kind).or_insert(0) += 1;
         stack[parent].previous_child.insert(kind, record);
-        let identity = identity_tokens(record, specification)?;
+        // Only distinct-subtree checks consume this sequence. Each starts with its
+        // own fields, then each descendant's kind and fields in document order.
         for frame in &mut stack {
             if PURE_SUBTREE_KINDS.contains(&frame.kind) {
-                frame.subtree.push(std::iter::once(token(kind)).chain(identity.iter().cloned()).collect());
+                frame.subtree.push(token(kind));
+                append_identity(&mut frame.subtree, record, specification);
             }
         }
         for rule in specification.scope_rules {
@@ -1553,7 +1549,9 @@ fn validate_structure(records: &[ProjectPureRecord]) -> Step<()> {
             };
             let mut frame = PureFrame::new(kind, ordinal, position, declared_counts(record, specification)?, record);
             frame.membership_required = membership_required(record, specification, &stack)?;
-            frame.identity = identity;
+            if PURE_SUBTREE_KINDS.contains(&kind) {
+                append_identity(&mut frame.subtree, record, specification);
+            }
             stack.push(frame);
         }
     }
