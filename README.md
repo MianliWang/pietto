@@ -79,8 +79,8 @@ the selected dialect and prints SQL. Run it with your database tools.
 ## Next steps
 
 - [Runnable examples](https://github.com/MianliWang/pietto/tree/main/examples) cover
-  PostgreSQL, MySQL, DuckDB and SQLite. Each guide identifies which commands work with the
-  published wheel.
+  PostgreSQL, MySQL, DuckDB and SQLite. The guide marks which commands
+  work with the published wheel.
 - [Language guide](https://github.com/MianliWang/pietto/blob/main/docs/language.md)
   and [dialect support](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md)
   explain which queries each target accepts.
@@ -97,8 +97,6 @@ the selected dialect and prints SQL. Run it with your database tools.
 ## License
 
 Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
-See the [third-party notices](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md)
-for bundled components. The Pietto logo is © Mianli Wang, all rights reserved.
 Third-party material in the wheels and the source archive is listed
 in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
 with the original license texts in

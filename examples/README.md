@@ -4,20 +4,12 @@ Run these commands from the repository root with Pietto built from the same
 checkout. [Install from a checkout](../docs/development.md#install-from-a-checkout)
 explains how. No database is needed to compile a query.
 
-Using the published package? The [quick start](../README.md#quick-start)
-and the PostgreSQL query below work with 0.2.6. The other projects show
-newer features on this branch.
+**Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
+[active email addresses](queries/active_user_emails.pietto) or the
+`check` and `emit-sql` commands for [PostgreSQL order totals](#postgres).
+The other commands need a build from this checkout.
 
 ## Single files
-
-Try [paid customers](queries/paid_customers.pietto) with no tables to
-set up. The local `payments` relation contains four rows. The filter keeps
-two positive payments for the same customer, so the result has one row
-with `customer_id = 1` and `paid = 750` cents.
-
-```bash
-pietto emit-sql examples/queries/paid_customers.pietto --dialect postgres
-```
 
 For a table-backed query, open [active email addresses](queries/active_user_emails.pietto).
 The query removes deleted users before selecting the original and normalized
@@ -26,6 +18,15 @@ addresses. The optional email can still be NULL.
 ```bash
 pietto check examples/queries/active_user_emails.pietto
 pietto emit-sql examples/queries/active_user_emails.pietto --dialect postgres
+```
+
+With a checkout build, try [paid customers](queries/paid_customers.pietto).
+The local `payments` relation uses `let` and `values` to define four rows
+without a database table. The filter keeps two positive payments for the
+same customer. The single result row has `customer_id = 1` and `paid = 750` cents.
+
+```bash
+pietto emit-sql examples/queries/paid_customers.pietto --dialect postgres
 ```
 
 For individual language features, see [types](basic/types.pietto),
@@ -83,7 +84,11 @@ pietto emit-sql --project examples/projects/postgres --module main.pietto \
     --kind query --name order_totals --dialect postgres --emission-contract contract.json
 ```
 
-On this branch you can also [check the query's capabilities](../docs/spec/capability-report-v1.md).
+Project `emit-sql` prints JSON by default. Look for `"status":"VERIFIED"`
+and the statement in `sql`. Append `--format text` to read the SQL alongside
+the column details.
+
+With a checkout build, you can also [check the query's capabilities](../docs/spec/capability-report-v1.md).
 Look for `check.ok` set to `true` and `sql_emission.status` set to `VERIFIED`.
 Execution and result reading remain `unknown` until tested separately.
 
