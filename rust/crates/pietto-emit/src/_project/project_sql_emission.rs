@@ -2255,7 +2255,7 @@ pub fn _document(
                     ]),
                 ),
                 ("sources", Value::Array(sources)),
-                ("contract", contract.clone()),
+                ("contract", contract),
                 ("literal_policy", string(checked.literal_policy.value())),
             ]),
         ),

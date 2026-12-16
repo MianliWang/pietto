@@ -1860,8 +1860,7 @@ pub fn _run_project_emit_sql_batch(
     let data = _batch_document(&status, &items, None)?;
     let mut written = false;
     if let (Some(output), "VERIFIED") = (output, status.as_str()) {
-        let documents: Vec<Vec<u8>> = items.iter().map(|item| item.document.clone()).collect();
-        let errors = _publish_batch(output, &documents, &data, &context.protected);
+        let errors = _publish_batch(output, &items, &data, &context.protected);
         if let Some(error) = errors.first() {
             return Ok(_batch_rejected(error, text, dialect));
         }
@@ -1997,7 +1996,7 @@ fn _artifact_path(index: usize) -> String {
 /// owned names: `artifacts/NNNNNN.json`, then `manifest.json`, the completion point.
 pub fn _publish_batch(
     output: &Path,
-    artifacts: &[Vec<u8>],
+    items: &[_BatchItem],
     manifest: &[u8],
     protected: &[(PathBuf, (u64, u128))],
 ) -> Vec<Arc<InputError>> {
@@ -2007,8 +2006,8 @@ pub fn _publish_batch(
             "Project inputs changed before output was written.",
         )];
     }
-    let files: Vec<(String, &[u8])> = (artifacts.iter().enumerate())
-        .map(|(index, data)| (_artifact_path(index), data.as_slice()))
+    let files: Vec<(String, &[u8])> = (items.iter().enumerate())
+        .map(|(index, item)| (_artifact_path(index), item.document.as_slice()))
         .collect();
     let tree = pietto_cli_text::_batch_output::Tree {
         directories: &["artifacts"],

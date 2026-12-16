@@ -210,7 +210,8 @@ def test_project_default_json_preserve_is_the_installed_api_artifact(
 def test_project_batch_emission_reuses_each_single_document_once(
     tmp_path: Path, target: str
 ) -> None:
-    root, _ = batch_project(tmp_path, target)
+    root, fixture = batch_project(tmp_path, target)
+    contract = json.loads(fixture["contract"])
     code, out, err = run(batch_argv(root, target))
     assert (code, err) == (0, "")
     batch = batch_document(out)
@@ -220,6 +221,8 @@ def test_project_batch_emission_reuses_each_single_document_once(
         {"module": "main.pietto", "kind": "query", "name": "selected"},
     ]
     for item in batch["items"]:
+        assert item["document"]["request"]["contract"] == contract
+        assert item["document"]["target"]["environment"] == contract["environment"]
         arguments = argv(root, target, item["owner"]["kind"])
         for key in ("module", "name"):
             arguments[arguments.index("--" + key) + 1] = item["owner"][key]
