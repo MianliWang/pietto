@@ -383,7 +383,7 @@ def test_bag_null_oracle_r3_lemma_over_every_state_keys() -> None:
     def distinct(bag: ProjectFiniteBag, width: int) -> ProjectFiniteBag:
         return oracle.evaluate_project_bag_null_distinct(bag, width=width)
 
-    dropped = violated = 0
+    dropped = violated = repeated = partial = 0
     for size in range(1, 4):
         for chosen in combinations(rows, size):
             for multiplicities in ((1,) * size, (2,) + (1,) * (size - 1)):
@@ -423,4 +423,19 @@ def test_bag_null_oracle_r3_lemma_over_every_state_keys() -> None:
                     by_both, width=3, positions=(0,)
                 )
                 violated += distinct(ids, 1) != ids
-    assert dropped > 0 and violated > 0
+                # The composite key survives reordering and aliases, including
+                # NULLs. A duplicate field or an equal count can hide a collision.
+                for positions in ((1, 0, 0), (1, 0, 2)):
+                    complete = oracle.evaluate_project_bag_null_project(
+                        by_both, width=3, positions=positions
+                    )
+                    assert distinct(complete, 3) == complete
+                aliases = oracle.evaluate_project_bag_null_project(
+                    by_both, width=3, positions=(0, 0)
+                )
+                counts_by_v = oracle.evaluate_project_bag_null_project(
+                    by_both, width=3, positions=(1, 2)
+                )
+                repeated += distinct(aliases, 2) != aliases
+                partial += distinct(counts_by_v, 2) != counts_by_v
+    assert min(dropped, violated, repeated, partial) > 0

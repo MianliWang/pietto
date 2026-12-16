@@ -347,6 +347,17 @@ table ids:
     select distinct:
         id
 """
+# Unlike by_both, this grouping has no declared key masking its structural key.
+PAIRS = """table pairs:
+    from u
+    group by:
+        id
+        v
+    select:
+        id
+        v
+        n = count()
+"""
 FINAL_DISTINCT = "SELECT DISTINCT "
 
 
@@ -372,6 +383,10 @@ def plain(sql: str) -> str:
         distinct_query("distinct_v", "v"),
         distinct_query("first", "v"),
         distinct_query("nothing", "id"),
+        PAIRS + distinct_query("pairs", "k = v", "owner = id", "copy = id"),
+        PAIRS
+        + distinct_query("pairs", "v", "id", "n")
+        + "    order by n\n    limit 2\n",
         # F2: the DISTINCT of `ids` makes its declared key hold in every state.
         distinct_query("ids", "id"),
     ],
@@ -383,6 +398,8 @@ def plain(sql: str) -> str:
         "distinct",
         "limit-1",
         "limit-0",
+        "aliased-key",
+        "tied-counts",
         "lifted",
     ],
 )
@@ -393,11 +410,9 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
     for policy in ("preserve", "bind-safe"):
         off, v1 = emit(root, "off", policy), emit(root, "v1", policy)
         assert sql(v1) == plain(sql(off))
-        moved = {
-            key
-            for key, value in json.loads(off.document).items()
-            if json.loads(v1.document)[key] != value
-        }
+        original, rewritten = json.loads(off.document), json.loads(v1.document)
+        assert original.keys() == rewritten.keys()
+        moved = {key for key in original if original[key] != rewritten[key]}
         assert moved == {"sql", "ranges"}
 
 
@@ -424,6 +439,9 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
         # The selection drops the GROUP BY key; the DISTINCT's own key never serves.
         distinct_query("grouped", "n"),
         distinct_query("u", "id", "v"),
+        # Equal counts or two aliases of one field cannot stand for a missing key part.
+        PAIRS + distinct_query("pairs", "owner = id", "copy = id"),
+        PAIRS + distinct_query("pairs", "v", "n"),
         # u = [(1, -1), (2, 0)]: dropping DISTINCT can skip the error on the second row.
         distinct_query("grouped", "v", "y = 1 % v") + "    order by v\n    limit 1\n",
         "table projected:\n    from grouped\n    select v, y = 1 % v\n"
@@ -440,6 +458,8 @@ def test_r3_writes_a_proven_distinct_as_a_plain_select(
         "declared",
         "dropped",
         "own",
+        "repeated-key-part",
+        "partial-key-with-count",
         "fallible-limit",
         "fallible-limit-through-projection",
     ],
