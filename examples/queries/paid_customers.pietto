@@ -1,0 +1,13 @@
+query paid_customers:
+    let payments:
+        values(customer_id: Int, amount: Int | None):
+            1, 500
+            1, 250
+            2, None
+            3, 0
+    from payments
+    where amount > 0
+    group by customer_id
+    select:
+        customer_id
+        paid = sum(amount)

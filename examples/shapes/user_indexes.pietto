@@ -1,6 +1,6 @@
 shape User:
     tenant_id: UUID
-    email: Text(max = 255)
+    email: Text(max=255)
     deleted_at: Timestamp | None
 
     user_email_idx = index(email)

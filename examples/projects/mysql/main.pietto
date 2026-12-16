@@ -1,0 +1,15 @@
+shape Entry:
+    seq: Int
+    delta_cents: Int
+    entry_key = unique(seq)
+
+source entries: Entry = mysql.table("app.entries")
+
+query balances:
+    from entries
+    let through_entry = window(order by seq rows between unbounded preceding and current row)
+    select:
+        seq
+        delta_cents
+        balance_cents = sum(delta_cents) window through_entry
+    order by seq

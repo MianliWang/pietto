@@ -118,7 +118,9 @@ def test_the_extension_catalog_stays_metadata_in_what_ships() -> None:
 
 def test_official_examples_and_source_fixtures_use_pietto_suffix() -> None:
     examples = tuple(
-        path for path in (REPO_ROOT / "examples").rglob("*") if path.is_file()
+        path
+        for path in (REPO_ROOT / "examples").rglob("*")
+        if path.is_file() and path.suffix not in {".md", ".json", ".toml"}
     )
     postgres_fixtures = tuple(
         path
@@ -133,12 +135,17 @@ def test_official_examples_and_source_fixtures_use_pietto_suffix() -> None:
 
 
 def test_repository_contains_no_former_source_suffix_or_bare_diagnostic_codes() -> None:
-    legacy_paths = tuple(
-        path.relative_to(REPO_ROOT)
-        for path in REPO_ROOT.rglob(f"*{FORMER_SOURCE_SUFFIX}")
-        if ".git" not in path.parts and "__pycache__" not in path.parts
-    )
-    assert legacy_paths == ()
+    # The checkout's ignored cache can contain earlier compiler inputs.
+    for directory, children, files in REPO_ROOT.walk():
+        children[:] = [
+            child
+            for child in children
+            if child not in {".git", "__pycache__"}
+            and directory / child != REPO_ROOT / ".cache"
+        ]
+        assert not [
+            directory / name for name in files if name.endswith(FORMER_SOURCE_SUFFIX)
+        ]
 
     legacy_reference = re.compile(re.escape(FORMER_SOURCE_SUFFIX) + r"(?=\b|\")")
     # Every diagnostic code is written with its PIE- prefix.
@@ -176,19 +183,6 @@ def test_repository_contains_no_former_source_suffix_or_bare_diagnostic_codes() 
                 )
     assert matches == []
     assert bare_codes == []
-
-
-def test_current_user_facing_commands_use_pietto_suffix() -> None:
-    readme = _read("README.md")
-
-    readme_commands = {
-        line.removeprefix("uv run ")
-        for block in re.findall(r"```bash\n(.*?)\n```", readme, flags=re.DOTALL)
-        for line in block.splitlines()
-    }
-
-    assert "pietto check shop.pietto" in readme_commands
-    assert "pietto emit-sql shop.pietto --dialect postgres" in readme_commands
 
 
 def test_cli_remains_path_based_for_nonstandard_suffix(

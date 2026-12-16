@@ -1,8 +1,8 @@
 ### Try the examples with their emission contracts
 
 The [bike-share tutorial](../worked-example.md) now includes the PostgreSQL
-contract for each of its two projects. The [quick start](../../README.md#quick-start)
-shows how to spot a repeated measure and a filter that removes customers
+contract for each of its two projects. The [join examples](../../examples/README.md#which-customers-should-stay)
+show how to spot a repeated measure and a filter that removes customers
 with no orders. The project example uses the same inputs to check a query,
 inspect its [capability report](../spec/capability-report-v1.md) and emit SQL.
 

@@ -1,0 +1,10 @@
+shape Visit:
+    wait_minutes: Int | None
+
+source visits: Visit = duckdb.arrow("visits")
+
+query wait_summary:
+    from visits
+    select:
+        measured = count(wait_minutes)
+        median_minutes = median(wait_minutes)

@@ -662,12 +662,12 @@ def test_fmt_project_formats_only_the_root_packages_modules(
     )
 
 
-def test_fmt_project_formats_the_readme_split_as_a_schema_2_project(
+def test_fmt_project_formats_the_shop_packages_as_a_schema_2_project(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The README quick start split in two packages, its root's queries
+    # The shop example split in two packages, its root's queries
     # with trailing spaces, formats and exits as its schema-2 twin (every
-    # module at its K) does; the root's queries become the README's text and
+    # module at its K) does; the root's queries regain their formatting and
     # the model package is not written (D6). With no root pin, check passes
     # afterwards, as on schema 2.
     packages = tree(queries=QUERIES.replace(":\n", ":   \n"))

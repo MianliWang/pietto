@@ -1,0 +1,13 @@
+shape Event:
+    id: Int
+    occurred_at: Timestamp
+
+source events: Event = sqlite.table("events")
+
+query event_calendar:
+    from events
+    select:
+        id
+        event_date = date_of(occurred_at)
+        event_hour = hour(occurred_at)
+    order by id

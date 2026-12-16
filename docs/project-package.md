@@ -1160,7 +1160,7 @@ modules, or the declarations of that kind in the module.
 The emission contract is a normalized project-relative JSON file read once through the
 same pinned-root trust rules as project sources; legacy-flat projects and
 `schema_version = 3` package roots are rejected as `config_schema`. See the
-[README example](../README.md#project-sql-emission)
+[PostgreSQL example](../examples/README.md#postgresql)
 and the [Slice13 contract](spec/phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md).
 
 The project is checked as a whole before any owner is emitted, so one

@@ -1,7 +1,7 @@
 shape Sale:
     category: Text
     qty: Int | None
-    amount: Decimal | None
+    amount: Decimal(12, 2) | None
 
 source sales: Sale = postgres.table("sales")
 

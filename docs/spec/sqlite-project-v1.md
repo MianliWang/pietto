@@ -202,7 +202,7 @@ ordering. Extract `year`, `month` and `day` from either type, or `date_of`,
 with `SUBSTR` and casts numeric parts to integers. This preserves the day of
 `2024-02-29 23:59:59.999999` without rounding to the nearest millisecond.
 An invalid value anywhere in a checked source fails the scan, even if a
-filter would remove its row.
+filter would remove its row. See the [example](../../examples/README.md#sqlite).
 
 ### Text patterns and padding
 

@@ -1,0 +1,14 @@
+shape Line:
+    order_id: Int
+    qty: Int
+    unit_cents: Int
+
+source lines: Line = postgres.table("app.lines")
+
+query order_totals:
+    from lines
+    group by order_id
+    select:
+        order_id
+        total_cents = sum(qty * unit_cents)
+    order by order_id

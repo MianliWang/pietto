@@ -43,7 +43,7 @@ MYSQL_INPUT = Path("tests/fixtures/mysql/compatibility_ordering_metadata.pietto"
 MYSQL_GOLDEN = Path(
     "tests/fixtures/golden/emit_mysql_compatibility_ordering_metadata.json"
 )
-# The README "Project SQL emission" example, exercised through the installed
+# A self-contained table projection exercised through the installed
 # console entrypoint as a real subprocess from an unrelated working directory.
 PROJECT_EMIT_CONFIG = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 PROJECT_EMIT_SOURCE = """shape Item:

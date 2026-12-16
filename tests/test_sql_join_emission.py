@@ -217,18 +217,20 @@ def test_cli_join_golden_checks_and_emits_in_every_mode(
     assert emitted.out.encode() == (REPO_ROOT / GOLDEN_SQL).read_bytes()
 
 
-def test_readme_quick_start_checks_strictly_and_emits_the_sql_it_prints(
+def test_readme_quick_start_emits_the_guide_sql_and_detects_join_mistakes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The README quick start runs as written and prints the SQL it shows."""
+    """Run the quick start, then try the two mistakes from the examples guide."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     section = readme.split("## Quick start", 1)[1].split("\n## ", 1)[0]
     blocks = re.findall(r"```(\w+)\n(.*?)```", section, re.S)
-    assert [language for language, _ in blocks] == ["pietto", "bash", "sql"]
-    source, commands, sql = (body for _, body in blocks)
-    assert "`check` prints `OK: shop.pietto`" in section
+    assert [language for language, _ in blocks] == ["pietto", "bash"]
+    source, commands = (body for _, body in blocks)
+    guide = (REPO_ROOT / "examples/README.md").read_text(encoding="utf-8")
+    joins = guide.split("## Which customers should stay?", 1)[1].split("\n## ", 1)[0]
+    (sql,) = re.findall(r"```sql\n(.*?)```", joins, re.S)
     (tmp_path / "shop.pietto").write_text(source, encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     check, emit = (shlex.split(line) for line in commands.splitlines())
@@ -239,6 +241,27 @@ def test_readme_quick_start_checks_strictly_and_emits_the_sql_it_prints(
     assert capsys.readouterr() == ("OK: shop.pietto\n", "")
     assert cli.main(emit[1:]) == 0
     assert capsys.readouterr() == (sql, "")
+
+    for edited, code, severity, status in [
+        (
+            source.replace("    group by", "    where orders.amount > 0\n    group by"),
+            "PIE-S2383",
+            "warning",
+            0,
+        ),
+        (
+            source.replace(
+                "    customer_key", "    credit: Int\n    customer_key"
+            ).replace("sum(orders.amount)", "sum(customers.credit)"),
+            "PIE-S2381",
+            "error",
+            1,
+        ),
+    ]:
+        Path("shop.pietto").write_text(edited, encoding="utf-8")
+        assert cli.main([*check[1:], "--format", "json"]) == status
+        diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
+        assert [(d["code"], d["severity"]) for d in diagnostics] == [(code, severity)]
 
 
 @pytest.mark.parametrize("output_format", ["text", "json"])

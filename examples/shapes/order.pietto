@@ -1,4 +1,4 @@
 shape Order:
-    amount: Decimal
+    amount: Decimal(12, 2)
 
     valid_amount = check(amount >= 0)

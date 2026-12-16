@@ -17,7 +17,7 @@ import io
 import json
 import os
 import re
-import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from _pietto_repo_examples import guide_commands
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 import _pietto_sql_sqlite as sqlite
@@ -2133,71 +2134,42 @@ def test_real_subprocess_streams_and_exit_codes(tmp_path: Path) -> None:
     assert kinds(result.stdout) == [("emission_selector", None)]
 
 
-def test_readme_example_is_copyable_verified_and_shared_with_the_package_smoke(
+def test_postgres_example_exports_the_document_reported_by_capabilities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The documented project, contract and commands run exactly as written."""
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("## Project SQL emission", 1)[1].split("\n## ", 1)[0]
-    blocks = dict(
-        (language, body)
-        for language, body in re.findall(r"```(\w+)\n(.*?)```", section, re.S)
-        if language != "bash"
+    """Copy the documented project and run its commands outside the checkout."""
+    commands = guide_commands()
+    (report,) = (args for _, *args in commands if args[0] == "capabilities")
+    project = Path(report[report.index("--project") + 1])
+    (emit,) = (
+        args
+        for _, *args in commands
+        if args[0] == "emit-sql" and project.as_posix() in args
     )
-    commands = re.findall(r"```bash\n(.*?)```", section, re.S)
-    assert set(blocks) == {"text", "toml", "pietto", "json"} and len(commands) == 2
-    smoke = (REPO_ROOT / "scripts/package_smoke.py").read_text(encoding="utf-8")
-    assert blocks["pietto"] in smoke and blocks["json"] in smoke
-    root = tmp_path / "demo-emit"
-    root.mkdir()
-    (root / "pietto.toml").write_text(blocks["toml"], encoding="utf-8")
-    (root / "main.pietto").write_text(blocks["pietto"], encoding="utf-8")
-    (root / "contract.json").write_text(blocks["json"], encoding="utf-8")
+    shutil.copytree(REPO_ROOT / project, tmp_path / project)
     monkeypatch.chdir(tmp_path)
-    first, second = (
-        shlex.split(command.replace("\\\n", " "))[1:] for command in commands
-    )
-    assert all(c[0] == "emit-sql" for c in (first, second))
-    code, out, err = run(first)
+    code, out, err = run(emit)
     assert (code, err) == (0, "")
     document = probe.decode_public(out)
-    assert document["status"] == "VERIFIED" and document["sql"].startswith("SELECT ")
     assert document["request"]["owner"] == {
         "module": "main.pietto",
-        "kind": "table",
-        "name": "active_items",
+        "kind": "query",
+        "name": "order_totals",
     }
-    code, text, err = run(second)
+    code, text, err = run([*emit, "--format", "text", "--output", "totals.json"])
     assert (code, err) == (0, "") and text.startswith(
         b"pietto.sql-emission.v1 VERIFIED\n"
     )
-    assert (tmp_path / "active_items.sql-emission.json").read_bytes() == out
-
-    section = readme.split("## Check a query before generating SQL", 1)[1].split(
-        "\n## ", 1
-    )[0]
-    commands = re.findall(r"```bash\n(.*?)```", section, re.S)
-    (root / "main.pietto").write_text(
-        blocks["pietto"].replace("table active_items:", "query active_items:"),
-        encoding="utf-8",
-    )
-    check, report, emit = (shlex.split(line)[1:] for line in commands[0].splitlines())
-    assert run(check)[0] == 0
-    code, out, err = run(report)
+    assert (tmp_path / "totals.json").read_bytes() == out
+    code, report_out, err = run(report)
     assert (code, err) == (0, "")
-    facts = json.loads(out)
+    facts = json.loads(report_out)
     assert facts["check"]["ok"] is True
+    assert facts["sql_emission"]["status"] == document["status"] == "VERIFIED"
     assert (
         facts["execution"]["limitation"]
         == facts["result_reading"]["limitation"]
         == "unknown"
-    )
-    code, out, err = run(emit)
-    assert (code, err) == (0, "")
-    assert (
-        facts["sql_emission"]["status"]
-        == probe.decode_public(out)["status"]
-        == "VERIFIED"
     )
 
 

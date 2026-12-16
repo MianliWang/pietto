@@ -5,10 +5,9 @@ from pathlib import Path
 
 import pytest
 
-import pietto.cli as cli
+from _pietto_repo_examples import SINGLE_FILES
 
-EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
-assert EXAMPLE_PATHS
+import pietto.cli as cli
 
 
 def test_check_valid_file_returns_success(
@@ -337,7 +336,7 @@ def test_no_compile_to_ir_wrapper_was_added() -> None:
     assert not hasattr(cli, "compile_to_ir")
 
 
-@pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=str)
+@pytest.mark.parametrize("path", SINGLE_FILES, ids=str)
 def test_all_committed_examples_pass_cli_check(
     path: Path,
     capsys: pytest.CaptureFixture[str],

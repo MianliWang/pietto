@@ -5,7 +5,7 @@ strict` checks it. With nothing after `pietto` on its opening fence line it
 reports no diagnostic; otherwise the words after `pietto` are the codes it
 reports, in report order (an example that shows a diagnostic, or a form that a
 single file refuses, such as a project-only one). See docs/style.md,
-Documentation examples. Every block of README.md, docs/*.md and the
+Documentation examples. Every block of README.md, examples/README.md, docs/*.md and the
 release-note fragments docs/release-notes.d/*.md is also already formatted:
 `pietto fmt --check` accepts it. The commands of
 docs/worked-example.md also run as the page shows them, over the files it
@@ -22,12 +22,21 @@ import shlex
 
 import pytest
 
+from _pietto_repo_examples import PROJECTS, SOURCES, guide_commands
+
 from pietto.cli import main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = ("README.md", "docs/language.md", "docs/style.md", "docs/worked-example.md")
+DOCUMENTS = (
+    "README.md",
+    "examples/README.md",
+    "docs/language.md",
+    "docs/style.md",
+    "docs/worked-example.md",
+)
 FORMATTED = (
     "README.md",
+    "examples/README.md",
     *sorted(f"docs/{path.name}" for path in REPO_ROOT.glob("docs/*.md")),
     *sorted(
         f"docs/release-notes.d/{path.name}"
@@ -77,6 +86,42 @@ def test_documented_example_is_already_formatted(
     path = tmp_path / "example.pietto"
     path.write_text(source, encoding="utf-8")
     assert main(["fmt", "--check", str(path)]) == 0, capsys.readouterr()
+
+
+@pytest.mark.parametrize("path", SOURCES, ids=str)
+def test_example_is_formatted(path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["fmt", "--check", str(path)]) == 0, capsys.readouterr()
+
+
+def test_examples_guide_emits_each_project_on_its_own_target(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expected = {
+        "order_totals": [("order_id", "Int"), ("total_cents", "Int")],
+        "balances": [("seq", "Int"), ("delta_cents", "Int"), ("balance_cents", "Int")],
+        "wait_summary": [("measured", "Int"), ("median_minutes", "Float")],
+        "event_calendar": [
+            ("id", "Int"),
+            ("event_date", "Date"),
+            ("event_hour", "Int"),
+        ],
+    }
+    emitted = set()
+    for _, command, *args in guide_commands():
+        assert main([command, *args]) == 0, capsys.readouterr()
+        out = capsys.readouterr().out
+        if command == "emit-sql" and "--project" in args:
+            project = Path(args[args.index("--project") + 1])
+            doc = json.loads(out)
+            assert doc["status"] == "VERIFIED" and doc["sql"].strip()
+            assert doc["target"]["family"] == args[args.index("--dialect") + 1]
+            query = args[args.index("--name") + 1]
+            assert [
+                (column["label"], column["logical_type"]["name"])
+                for column in doc["columns"]
+            ] == expected[query]
+            emitted.add(project)
+    assert emitted == set(PROJECTS)
 
 
 def _example_contract(name: str) -> str:

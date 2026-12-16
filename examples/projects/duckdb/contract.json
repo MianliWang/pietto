@@ -1,0 +1,68 @@
+{
+  "format": "pietto.emission-contract.v1",
+  "target": {
+    "family": "duckdb",
+    "release": "2.0.1"
+  },
+  "sources": [
+    {
+      "selector": {
+        "module": "main.pietto",
+        "kind": "source",
+        "name": "visits"
+      },
+      "relation": {
+        "namespace": "arrow",
+        "name": "visits"
+      },
+      "scan": "arrow_registration",
+      "fields": [
+        {
+          "ordinal": 0,
+          "name": "wait_minutes",
+          "column": "wait_minutes",
+          "representation": {
+            "storage": {
+              "kind": "arrow_int64"
+            },
+            "domain": {
+              "kind": "int_range",
+              "min": "-9223372036854775808",
+              "max": "9223372036854775807"
+            },
+            "nullable": true
+          }
+        }
+      ],
+      "premises": [
+        {
+          "key": "row_domain_matches",
+          "scope": "source",
+          "value": true
+        },
+        {
+          "key": "read_only_object",
+          "scope": "source",
+          "value": true
+        }
+      ]
+    }
+  ],
+  "environment": [
+    {
+      "key": "client_encoding",
+      "scope": "statement",
+      "value": "UTF8"
+    },
+    {
+      "key": "operator_environment",
+      "scope": "statement",
+      "value": "builtin_only"
+    },
+    {
+      "key": "parameter_protocol",
+      "scope": "statement",
+      "value": "duckdb_prepared"
+    }
+  ]
+}

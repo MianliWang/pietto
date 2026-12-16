@@ -49,7 +49,7 @@ TLS = (
 
 
 def _project(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
-    """The README split vendored by hand at ``shop``, with a third package
+    """The shop example vendored by hand at ``shop``, with a third package
     nested in the model's directory and declared by the model; each
     dependency's stream in ``streams``, named by its pin; and the pins."""
     model, root = packages.tree(DIALECT)

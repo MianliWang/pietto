@@ -117,7 +117,7 @@ target's result type when saving or transferring this value.
    The positive endpoint rounds up, so averaging this pair gives 0.0.
    Rounding the final result cannot recover the lost half.
 
-Run [the project checks](../README.md#check-a-query-before-generating-sql)
+Run [the project checks](../examples/README.md#postgresql)
 for each target with its own source and contract. For DuckDB, use
 `emit-sql --project` directly. Then test the execution route with boundary
 values, NULLs and empty groups. A successful emission establishes the SQL

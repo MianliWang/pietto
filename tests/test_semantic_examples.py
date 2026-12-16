@@ -2,11 +2,9 @@ from pathlib import Path
 
 import pytest
 
+from _pietto_repo_examples import SINGLE_FILES
 from _pietto_semantic_public import Diagnostic, check
 
-
-EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
-assert EXAMPLE_PATHS, "Expected at least one committed Pietto example."
 
 EXPECTED_WARNINGS = {
     Path("examples/sources/users.pietto"): (
@@ -21,7 +19,7 @@ EXPECTED_WARNINGS = {
 }
 
 
-@pytest.mark.parametrize("path", EXAMPLE_PATHS, ids=str)
+@pytest.mark.parametrize("path", SINGLE_FILES, ids=str)
 def test_committed_example_parses_and_analyzes_with_only_its_expected_warnings(
     path: Path,
 ) -> None:
@@ -46,7 +44,7 @@ def test_committed_example_parses_and_analyzes_with_only_its_expected_warnings(
 
 
 def test_every_expected_example_warning_names_a_committed_example() -> None:
-    assert set(EXPECTED_WARNINGS) <= set(EXAMPLE_PATHS)
+    assert set(EXPECTED_WARNINGS) <= set(SINGLE_FILES)
     assert all(EXPECTED_WARNINGS.values())
 
 
