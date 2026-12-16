@@ -271,6 +271,10 @@ def test_native_checks_lint_test_duckdb_and_run_the_parse_oracle() -> None:
             "cargo clippy --locked --target x86_64-pc-windows-msvc -p pietto-winfs "
             "-p pietto-cli-text -p pietto-project-base --all-targets -- -D warnings\n",
             "run: python3 -I scripts/crate_graph.py rust\n",
+            "manifest=tools/pietto-review/Cargo.toml\n",
+            'cargo fmt --manifest-path "$manifest" --all --check\n',
+            'cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings\n',
+            'cargo test --locked --manifest-path "$manifest" --all-targets\n',
         ),
         "native_duckdb": (
             "cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending\n",

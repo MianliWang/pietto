@@ -971,6 +971,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
       - name: Restore the build cache
@@ -1006,6 +1007,23 @@ jobs:
       - name: Crate graph and crate policy (G6)
         # After the vendored duckdb's check, which fetched the index entry it reads.
         run: python3 -I scripts/crate_graph.py rust
+      - name: Check the standalone review workspace
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/review-target
+        run: |
+          # PRs check the merge tree. For a longer push or missing base, run all checks.
+          if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null &&
+             git diff --quiet "$BASE_SHA" HEAD -- tools/pietto-review rust rust-toolchain.toml \
+               .cargo grammar src/pietto examples/projects .github/workflows/ci.yml .github/actions/rust-cache
+          then
+            echo "Review inputs unchanged"
+            exit 0
+          fi
+          manifest=tools/pietto-review/Cargo.toml
+          cargo fmt --manifest-path "$manifest" --all --check
+          cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo test --locked --manifest-path "$manifest" --all-targets
       - name: Save the build cache
         uses: ./.github/actions/rust-cache/save
 

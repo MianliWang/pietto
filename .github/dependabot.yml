@@ -35,3 +35,41 @@ updates:
         update-types:
           - "minor"
           - "patch"
+
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:00"
+      timezone: "America/Toronto"
+    open-pull-requests-limit: 5
+    groups:
+      rust-workspace:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        # Review the patched engine and its native bindings separately.
+        exclude-patterns:
+          - "duckdb"
+          - "libduckdb-sys"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "cargo"
+    directory: "/tools/pietto-review"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:30"
+      timezone: "America/Toronto"
+    open-pull-requests-limit: 5
+    groups:
+      review-tools:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
