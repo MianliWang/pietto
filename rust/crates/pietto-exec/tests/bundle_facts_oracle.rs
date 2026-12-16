@@ -88,24 +88,21 @@ fn compatibility_of(line: &Value) -> Vec<CompiledValue> {
 /// These recorded refusals now export under the dump's compatibility
 /// identity. Keep each exact payload and all five independent refusal checks.
 fn admitted_mysql(id: &str) -> Option<Value> {
-    let (kind, main_emits, length, pin, producer) = match id {
+    let (kind, length, pin, producer) = match id {
         "project/V_row_blocked/bool_comparison/mysql" => (
             "table",
-            false,
             17559,
             "583a0d920bc980d0aaa8ff4f37ea931288c100c3c26e947da4f6bd376a3f3d5e",
             "92bdcb9e29c6922b038f87b6365069210920fd5e80665fcc86654ac995e9c05e",
         ),
         "project/V_row_blocked/modulo/mysql" => (
             "table",
-            true,
             17801,
             "1f4fa0998a683d2fb3485aac94d7767efc910d0bd2f5931e4b418b6f255bebc1",
             "b8e01e8875c0bc2abe4f886c937bb819e25caa730c586c89e97a64aa204f7ea0",
         ),
         "project/V_aggregate_blocked/spread_float/mysql" => (
             "query",
-            false,
             33751,
             "34099c20818894e80c4e0e6960d6148dbc78d8f57d428805a0ba08aa112a91ce",
             "00cc3476877e40aefdf5c9af540809c9dd1cff02de7abb1b2f2848abd12d1dcb",
@@ -115,7 +112,7 @@ fn admitted_mysql(id: &str) -> Option<Value> {
     let json = format!(
         r#"{{
             "status": "VERIFIED",
-            "main_emits": {main_emits},
+            "main_emits": false,
             "live": {{"value": ["main.pietto","{kind}","result","mysql","8.4.12","preserve",[],[]]}},
             "export": {{"value": [
                 {length}, "{pin}", "{producer}",

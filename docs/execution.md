@@ -1824,20 +1824,25 @@ states every rule; in short:
   mode, with trusted schema, extensions and memory mapping off,
   `query_only` on and an authorizer that allows only the reads, functions
   and checks the attempt needs.
-- **The source.** In one read transaction, before the statement: a UTF-8
-  file; one `STRICT` table of `main` with exactly the contract's name and
-  columns of the types its fields read, no generated column and no index on
-  an expression or with a `WHERE` clause; `PRAGMA integrity_check` of the
-  table `ok`; at most 1,048,576 rows; and every value in its field's
-  domain: no NULL in a non-null field, an `Int` within its `int_range`, a
-  `Bool` of 0 or 1, a finite `Float`, a BLOB for `Bytes`, and `Text` that is valid UTF-8
-  without NUL and within `max_characters`. A statement that joins sources
-  checks each of its source tables so, and when it also aggregates, it then
-  checks each `unique(...)` key that the verified plan keeps for each
+- **The source.** Before running the statement, the reader verifies UTF-8
+  encoding and checks each source in the same read transaction. Each source
+  must be a `STRICT` table of `main` with the contract's name and column types,
+  no generated column and no expression or partial index. The table must
+  pass `PRAGMA integrity_check` and contain at most 1,048,576 rows.
+  Every row must satisfy its declared domains, including rows that a filter
+  would discard. NULL requires a nullable field. An `Int` must fit its
+  `int_range`, a `Bool` must be 0 or 1 and a `Float` must be finite.
+  `Bytes` requires a BLOB and `UUID` a BLOB of exactly 16 bytes. `Text`
+  requires valid UTF-8 without NUL and within `max_characters`.
+  `Date` and `Timestamp` require valid civil values in the canonical formats
+  above. A statement that joins sources and aggregates then checks each
+  `unique(...)` key that the verified plan keeps for each
   source (the smallest declaration that supports it) with one bounded
   scan, comparing as Pietto's `==` does (`Text` by its bytes, `-0.0` equal
   to `0.0`): a duplicate key would make a JOIN repeat rows that an
-  aggregate then counts twice. A failed check is `PIE-R2007` (`SQLITE_*`
+  aggregate then counts twice. For one source, the reader checks the keys
+  used to prove a [sum bound or a unique order](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
+  A failed check is `PIE-R2007` (`SQLITE_*`
   details, `SQLITE_SOURCE_UNIQUE` for a duplicate key) or, for the limits,
   `PIE-R3004`; a missing or irregular file is `PIE-R2004`.
 - **Failures.** An error that SQLite raises is `PIE-R2004` before the first
@@ -2175,10 +2180,11 @@ or a successful semantic check alone establishes none of those premises.
   the first `next()`; `max_rows` and `max_bytes` limit only what is delivered to
   you, and exceeding them refuses the whole batch (`PIE-R3004`) instead of
   truncating it. Use `limit` to bound the native result.
-- `Timestamp` and `UUID` source fields carry meaning only under the qualified
-  physical mapping in [Language](language.md#timestamp-and-uuid-source-meaning):
-  PostgreSQL `timestamp without time zone(6)` and `uuid`, MySQL `DATETIME(6)`
-  and `BINARY(16)`. `compile_query` still refuses a field whose meaning it
+- On PostgreSQL and MySQL, `Timestamp` and `UUID` source fields require the
+  [qualified physical mapping](language.md#timestamp-and-uuid-source-meaning).
+  PostgreSQL uses `timestamp without time zone(6)` and `uuid`.
+  MySQL uses `DATETIME(6)` and `BINARY(16)`.
+  `compile_query` still refuses a field whose meaning it
   cannot derive, for example one declared through an alias of `Timestamp`
   (`CompileRejected` with status `BLOCKED` and `PIE-B1004`), and a contract
   that declares other storage for it (status `INPUT_REJECTED`); each attempt
@@ -2193,8 +2199,8 @@ or a successful semantic check alone establishes none of those premises.
   character set and 16-byte width. A source must still be `BINARY(16)` and each
   non-NULL result must contain exactly 16 bytes. Ordering by a UUID alone
   gives no such permission.
-- PostgreSQL `bytea`, MySQL `BLOB` or `VARBINARY(n)`, and SQLite `BLOB`
-  read as Arrow `binary`. Empty bytes and SQL NULL remain distinct.
+- `Bytes` fields stored as PostgreSQL `bytea`, MySQL `BLOB` or `VARBINARY(n)`,
+  or SQLite `BLOB` read as Arrow `binary`. Empty bytes and SQL NULL remain distinct.
   The PostgreSQL rows reader accepts both `hex` and `escape` bytea output.
   SQLite checks BLOB storage in a STRICT table. MySQL checks the
   binary character set, type flags and declared width before reading bytes.
@@ -2214,13 +2220,15 @@ or a successful semantic check alone establishes none of those premises.
   types that each route admits: on PostgreSQL `Bool`, `Int`, `Float`,
   `Text`, `Decimal`, `Date`, `Timestamp` and `UUID`. On MySQL the same
   types are available, with the [typed SELECT and WHERE limits](language.md#query-header-parameters-in-explicit-module-projects)
-  on `Decimal`, `Date`, `Timestamp` and `UUID`. On
-  DuckDB `Int`, `Text`, `Bool` and `Float`, and in a `where` also `Date`,
-  `Timestamp` and `Decimal` ([predicates](spec/duckdb-arrow-route-v1.md#admission));
-  and on SQLite `Int`, `Text`, `Bool` and `Float`
-  ([admission](spec/sqlite-project-v1.md#admission)); only the entry query
-  and its relation lets read them; queries do not pass parameters to each
-  other.
+  on `Decimal`, `Date`, `Timestamp` and `UUID`.
+  [DuckDB](spec/duckdb-arrow-route-v1.md#admission) and
+  [SQLite](spec/sqlite-project-v1.md#admission) accept `Int`, `Text`, `Bool`,
+  `Float`, `Date`, `Timestamp` and `UUID`. DuckDB also accepts
+  `Decimal(p, s)` up to 38 digits. Both routes allow a UUID parameter
+  in a direct projection, a NULL test or an equality or inequality test
+  with a UUID field in `where` or `select`. Supply every parameter by name,
+  including optional ones, which accept `None`. Queries do not pass
+  parameters to each other.
 - A compiled query is a snapshot of the project files `compile_query` read;
   edits take effect with the next `compile_query`, and a bundle keeps the query
   it was exported from.

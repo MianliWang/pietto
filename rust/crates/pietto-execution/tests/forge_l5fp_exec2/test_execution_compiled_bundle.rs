@@ -159,7 +159,11 @@ fn project(key: &str, main: impl Fn(&str) -> String) -> (PathBuf, String, &'stat
 
 /// The dumped case `key` compiled through `compile_query` and exported (`export_bundle`).
 pub fn built(key: &str) -> Built {
-    let query = compiled(key, str::to_owned).unwrap_or_else(|_| panic!("compile_query {key}"));
+    built_with(key, str::to_owned)
+}
+
+fn built_with(key: &str, main: impl Fn(&str) -> String) -> Built {
+    let query = compiled(key, main).unwrap_or_else(|_| panic!("compile_query {key}"));
     let Template::Live(template) = &query._template else {
         panic!("a live template")
     };
@@ -375,7 +379,46 @@ fn test_tampered_mysql_checked_int_cells_fail_compiled_and_pure_readers() {
                 "{shape}"
             );
         }
+        assert_eq!(
+            public(&built, &payload),
+            Some((
+                "PIE-R1004".to_owned(),
+                Some("COMPILED_PHYSICAL_DOMAIN".to_owned())
+            )),
+            "{shape}"
+        );
     }
+
+    // The same source column may occur in different places, even when
+    // the generated SQL reads the same value twice. Each read is its own site.
+    let with_body = |body: &str| {
+        built_with("numeric/nonnull_operand", |source| {
+            let (header, _) = source.split_once("    select:").expect("projection");
+            format!("{header}{body}\n")
+        })
+    };
+    for body in [
+        "    select s = n + b, n",
+        "    let bumped = n + b\n    select first = bumped, second = bumped",
+        "    let partitioned = window(partition by n)\n    select:\n        n\n        num = count(n) window partitioned\n        greatest = max(n) window partitioned",
+    ] {
+        untouched(&with_body(body));
+    }
+    let repeated = with_body("    select s = n + n, n, same = n");
+    untouched(&repeated);
+    let payload = reencoded(&repeated.payload, |record| {
+        if record.address.kind == "operation" {
+            let W::Tuple(inputs) = field(record, "operands") else {
+                panic!("operands")
+            };
+            assert_ne!(inputs[0], inputs[1]);
+            with_field(record, "operands", W::Tuple(vec![inputs[0].clone(); 2]))
+        } else {
+            record.clone()
+        }
+    });
+    assert_ne!(payload, repeated.payload);
+    refused(&repeated, &payload, "COMPILED_PHYSICAL_DOMAIN");
 }
 
 /// tests/test_execution_compiled_bundle.py::test_mysql_cell_operations_reused_in_their_row_fail_compiled_and_pure_readers

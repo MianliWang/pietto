@@ -202,18 +202,16 @@ ORACLES: dict[str, dict[str, Any]] = {
         "restated": {"empty_for_null": BINDING_VECTOR},
     },
     # k = id * low; a NULL high makes every s NULL. low 1: groups {BIG x2, 0,
-    # 1}, only c > 1 survives; low 0 collapses all four rows into k = 0.
+    # 1}, only c > 1 survives. Low 0 collapses all four rows into k = 0.
+    # Low 2 doubles each key. No group has more than two rows.
     "param_grouped": {
         "compile": (V2, [["low", "Int", False], ["high", "Int", True]], [], 2, 3),
         "bundle": _cell(OK, POSITIONS),
         "routes": _plain_routes(POSITIONS, r2=COMPUTED_KEY),
-        "rows": [[_row(BIG, 2, 0, None, None)], [_row(0, 4, 0, None, None)]],
+        "rows": [[_row(BIG, 2, 0, None, None)], [_row(0, 4, 0, None, None)], []],
         "negatives": {
-            "obligation": BINDING_INVALID,
             "null_for_not_null": ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
         },
-        # PostgreSQL's checked bigint `id * 2` accepts that binding (Q2).
-        "negative_dialects": {"obligation": ("mysql",)},
         "vectors": {},
     },
     # "a" is in "trail 😀  " (twice) and "a ", not in "A"; row_number over id
@@ -775,12 +773,7 @@ def check_shape(name: str, record: Any, mode: str, routes: Any) -> None:
                 reached,
             )
         negatives = _record(route_facts.get("negatives"), "NEGATIVE_" + reasons)
-        scoped = oracle.get("negative_dialects", {})
-        expected = {
-            negative: refusal
-            for negative, refusal in oracle["negatives"].items()
-            if ROUTES[route] in scoped.get(negative, (ROUTES[route],))
-        }
+        expected = oracle["negatives"]
         need(set(negatives) == set(expected), "NEGATIVE_" + reasons)
         for negative, refusal in expected.items():
             _check_probe(

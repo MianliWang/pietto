@@ -183,9 +183,10 @@ refused alike for every target.
 - **Projects.** `emit-sql --project ... --dialect sqlite`, `compile_sql` and
   `compile_all_sql` write SQLite SQL for typed VALUES, a single
   `sqlite.table` source or joins of such sources. Project fields and parameters
-  support canonical dates and timestamps. A UUID may be read, compared for
-  equality or inequality, or tested for NULL. DISTINCT compares the selected fields, including direct
-  fields of a supported JOIN. Text fields can also supply the first argument
+  support canonical dates and timestamps. A UUID field or parameter supports
+  projection, NULL tests, `==` and `!=` in `where` and `select`. DISTINCT
+  compares direct `Int`, `Text`, `Bool` and `Float` fields, including fields
+  of a supported JOIN. Text fields can also supply the first argument
   to `len` and `substr` and the search string for `replace` under the
   project's NUL-free text rule. Project SQL also admits `ends_with`,
   bounded `lpad`, literal `like` and `not like`, and a filtered integer sum
@@ -212,11 +213,12 @@ refused alike for every target.
   ([SQLite projects](language.md#sqlite-projects), alpha). PostgreSQL, MySQL
   and DuckDB emission refuse such a source with PIE-B1001
   `source_family_mismatch`. A source's shape holds only `Int`, `Text`,
-  `Bool`, `Float`, `Bytes`, `Date` and `Timestamp` fields. Dates and timestamps
+  `Bool`, `Float`, `Bytes`, `Date`, `Timestamp` and `UUID` fields. Dates and timestamps
   require [canonical civil text](spec/sqlite-project-v1.md#civil-dates-and-timestamps).
+  UUIDs require [16-byte BLOBs in network order](spec/sqlite-project-v1.md#uuid-byte-order).
   A `Bytes` field only supports direct
   reads, NULL tests, and equality or inequality between two such fields.
-  A `Decimal`, `Json` or `UUID` field blocks every statement that reads the source with
+  A `Decimal` or `Json` field blocks every statement that reads the source with
   PIE-B1003 `sqlite_field_type_not_admitted`. Give the SQLite source a shape
   that leaves such a column out; the table may still have it, since a
   contract names only the columns of its shape
@@ -225,8 +227,10 @@ refused alike for every target.
   compiles such a project query, and the `sqlite_file` route runs it
   read-only over one caller's file of `STRICT` tables, only on Linux x86-64
   with the measured build ([SQLite file route](execution.md#sqlite-file-route),
-  alpha); before a statement that joins sources and aggregates, it checks
-  each source's declared keys. A single file is never run.
+  alpha). It checks every declared field of each source before filtering.
+  A JOIN with aggregation requires checks of each source's declared keys.
+  A single-source query checks the keys used to prove a sum bound or
+  a unique order for `first` or `last`. A single file is never run.
 - **Support.** The SQL text and its goldens are tested wherever CI runs
   (CPython 3.13 and 3.14, 3.14 not in `0.2.2`). The native cells
   qualify the SQL in process on one measured SQLite library only: release
@@ -256,7 +260,7 @@ does not run against a DuckDB database of your own.
 
 For a verified query over typed VALUES with no physical inputs, pass
 `access=()`. The same PyArrow checks run even with no caller tables.
-Read UUIDs from `pa.binary(16)` columns or parameters, compare them with
+Read UUIDs from `pa.binary(16)` columns or `uuid.UUID` parameters, compare them with
 `==` and `!=` or test for NULL. UUID results have type `pa.uuid()`.
 The alpha route runs one read-only query. On main it supports derived
 queries, local relations, set operations and windows alongside projections,
@@ -284,19 +288,20 @@ covers the remaining cases.
 | Feature | Project, DuckDB | Stated in |
 | --- | --- | --- |
 | A direct projection of `Int`, `Text`, `Bool` and `Float` fields | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
-| `where` comparisons of a field with a literal or a query parameter of the same type, `Int`, `Text`, `Bool` or `Float`, joined by `and`, `or` and `not`, and `is None` tests, with any number of non-null parameters of those types | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
+| `where` comparisons of a field with a literal or a query parameter of the same type, `Int`, `Text`, `Bool` or `Float`, joined by `and`, `or` and `not`, and `is None` tests on fields | yes, including optional parameters | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | `select distinct` on admitted result columns | yes, with order keys restricted to selected values | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | A comparison of same-type fields (`amount > id`), a bare `Bool` field (`where ok`), an inclusive range (`1 <= id <= ceiling`), `in` or `not in` with a list | yes, including empty lists and SQL NULL semantics | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
-| A comparison of an `Int` with a `Float`, a computed side (`-amount > 3`), or a parameter tested with `is None` | BLOCKED PIE-B1003 `duckdb_filter_not_admitted`, beside `duckdb_parameter_not_admitted` for the parameter | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
+| A comparison of an `Int` with a `Float`, a computed side (`-amount > 3`), or `where k is None` for a parameter other than `UUID` | BLOCKED PIE-B1003 `duckdb_filter_not_admitted`, beside `duckdb_parameter_not_admitted` for the parameter | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | A `Text` literal that holds NUL | BLOCKED PIE-B1003 `duckdb_text_literal_nul_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
-| A nullable parameter, a parameter of another type such as `Decimal(39, 2)`, or a parameter selected as a value (`x = k`) | BLOCKED PIE-B1003 `duckdb_parameter_not_admitted`, beside `duckdb_filter_not_admitted` for a parameter of another type and `duckdb_projection_not_admitted` for a parameter selected as a value | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
+| A direct parameter projection (`x = k`) | yes for required and optional parameters of an admitted type | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
+| A parameter of type `Decimal(39, 2)` | BLOCKED PIE-B1003 `duckdb_parameter_not_admitted`. A filter or projection that uses it also reports its own blocker. | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `group by` source fields with `count()`, `count(field)`, `sum` of an `Int` field and `min` and `max` of an `Int` or `Float` field, or these aggregates without `group by` | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | A `having` that compares selected outputs with literals and parameters, joined by `and` and `or` | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | `count_distinct` of one or more direct fields, with or without grouping | yes, ignoring every row where any argument is NULL | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | `avg` of a direct `Int` or `Float`, `sum` of a `Float`, and `variance`, `pvariance`, `stddev` or `pstdev` of a `Float` | yes, with a finite result check. `avg(Int)` converts each input to DOUBLE | [Floating aggregates](spec/duckdb-arrow-route-v1.md#floating-aggregates) |
 | Decimal `avg` or integer variance and standard deviation | BLOCKED PIE-B1003 `duckdb_aggregate_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `order by` source fields, or in a grouped query selected keys and aggregates, ascending or descending, and a static `limit` | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
-| `Date`, `Timestamp` and `Decimal(p, s)` fields with `p` at most 38: read, grouped, ordered, `count`, `min` and `max`, and in a `where` compared with a `Text` literal of the `Date` or `Timestamp` spelling of a constant, a number literal beside a `Decimal`, or a non-null parameter of the same type, a `Decimal` one of the same precision and scale | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
+| Reads, grouping, ordering, `count`, `min`, `max` and `where` comparisons on `Date`, `Timestamp` and `Decimal(p, s)` fields with `p` at most 38 | yes. Compare a field with a valid date or timestamp string, a number literal for a Decimal, or a required or optional parameter of the same type. Decimal parameters must match precision and scale. | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | A `Date` literal that is no date (`day == "2024-02-30"`), a date beside a `Timestamp`, a number literal that needs more than 38 digits beside its `Decimal`, a `Decimal` parameter of another scale, or a `having` comparison of a `Date`, `Timestamp` or `Decimal` output | BLOCKED PIE-B1003 `duckdb_filter_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `sum` of a direct `Decimal(p, s)` field with one source read and no JOINs, with or without grouping | yes, nullable `Decimal(38, s)`. Overflow during accumulation or in the result fails with PIE-R3003 | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | `sum` of a `Decimal` field over JOIN rows or of a computed Decimal expression | BLOCKED PIE-B1003 `duckdb_aggregate_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
@@ -319,7 +324,8 @@ covers the remaining cases.
 | Filtered counts and integer sums, group `any` and `all`, ordered `first`, `last` and `string_agg` | yes on the supported inputs | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
 | A JOIN on another condition (`orders.amount < customers.id`) or Decimal keys of different precision or scale | BLOCKED PIE-B1003 `duckdb_relation_shape_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | A `let` that renames a `group by` field, selected by its name or as another output's whole value | BLOCKED PIE-B1003 `duckdb_relation_shape_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals); not in `0.2.2` |
-| A source field of type `UUID`, a plain `Decimal` or a `Decimal(p, s)` with `p` above 38 | BLOCKED PIE-B1003 `duckdb_field_type_not_admitted`, beside the contract's own blocker for that field | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
+| A `UUID` field or parameter in `where` or a row projection | yes for direct projections, NULL tests and `==` or `!=` with a UUID field | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
+| A source field of type plain `Decimal` or `Decimal(p, s)` with `p` above 38 | BLOCKED PIE-B1003 `duckdb_field_type_not_admitted`, beside the contract's own blocker for that field | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `--literal-policy bind-safe` | BLOCKED PIE-B1003 `literal_policy_not_admitted_on_target` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | A `postgres.table` or `mysql.table` source under `--dialect duckdb` | BLOCKED PIE-B1001 `source_family_mismatch`, beside PIE-B1006 `negative_original_target_evidence` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `duckdb.arrow("")` or another argument that is not one non-empty string literal | check PIE-S2306 | [Sources and relations](language.md#sources-and-relations) |

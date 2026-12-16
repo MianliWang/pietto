@@ -5542,11 +5542,19 @@ const _SCALAR_KINDS: &[&str] = &[
     "join_value",
 ];
 
-/// One MySQL operation represents one expression occurrence. Repeated source
-/// expressions have separate records. Reusing a let reads its output port.
+/// Each MySQL operation or read represents one expression occurrence. Repeated
+/// reads of a column or a let share the port but have separate read records.
 /// Count only inputs to evaluation, never port, block-use or requirement
-/// metadata that points back to the same operation.
-fn mysql_operation_sites_are_unique(records: &_CompiledRecords) -> _Compiled<bool> {
+/// metadata that points back to that occurrence. Report operation and read
+/// uniqueness separately so existing argument diagnostics precede read reuse.
+fn mysql_unique_expression_sites(
+    family: &str,
+    records: &_CompiledRecords,
+) -> _Compiled<(bool, bool)> {
+    if family != "mysql" {
+        return Ok((true, true));
+    }
+    let mut unique_reads = true;
     let mut seen = std::collections::HashSet::new();
     for record in records.values() {
         // The expression roots checked by compiled verification, plus each
@@ -5563,15 +5571,18 @@ fn mysql_operation_sites_are_unique(records: &_CompiledRecords) -> _Compiled<boo
             let value = record.get(field)?;
             for input in value.tuple().unwrap_or_else(|| std::slice::from_ref(value)) {
                 if let Some(address) = input.address()
-                    && address.kind == "operation"
+                    && matches!(address.kind.as_str(), "operation" | "read")
                     && !seen.insert(address)
                 {
-                    return Ok(false);
+                    if address.kind == "operation" {
+                        return Ok((false, unique_reads));
+                    }
+                    unique_reads = false;
                 }
             }
         }
     }
-    Ok(true)
+    Ok((true, unique_reads))
 }
 
 /// `records[value]` for a record value: a KeyError unless it is the address of a record.
@@ -6042,9 +6053,9 @@ pub fn derive_compiled_semantics(
         _ => "",
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
+    let (unique_operations, unique_reads) = mysql_unique_expression_sites(family, records)?;
     if family == "mysql"
-        && (!port.mysql_compiled_typed_cells(records, query)?
-            || !mysql_operation_sites_are_unique(records)?)
+        && (!port.mysql_compiled_typed_cells(records, query)? || !unique_operations)
     {
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
     }
@@ -7465,6 +7476,9 @@ pub fn derive_compiled_semantics(
     let declarations = crate::_project::module_attribution::compiled_declarations(root)?;
     let single_match_requests =
         crate::_project::project_single_match::compiled_requests(root, &declarations)?;
+    if !unique_reads {
+        return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
+    }
     Ok(Arc::new(CompiledCompletedSemanticResult {
         root: Arc::clone(root),
         values: values.to_vec(),
@@ -7816,10 +7830,9 @@ pub fn verify_compiled_semantics(
         _ => "",
     };
     let spread_cell = _spread_cell(port, records, query, family)?;
+    let (unique_operations, unique_reads) = mysql_unique_expression_sites(family, records)?;
     need(
-        family != "mysql"
-            || port.mysql_compiled_typed_cells(records, query)?
-                && mysql_operation_sites_are_unique(records)?,
+        family != "mysql" || port.mysql_compiled_typed_cells(records, query)? && unique_operations,
         "SEMANTIC_DOMAIN",
     )?;
     let ranked = _ranked_values(port, records, query, family)?;
@@ -9331,6 +9344,7 @@ pub fn verify_compiled_semantics(
             ),
         "SEMANTIC_RETENTION",
     )?;
+    need(unique_reads, "SEMANTIC_DOMAIN")?;
     Ok(())
 }
 

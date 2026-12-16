@@ -1563,7 +1563,10 @@ pub fn resolved_argument_problem(
     }
     if function == "sum" && tag == "Int" {
         if family == "postgres"
-            || family == "mysql" && !direct_reference && mysql_signed_int(realization)
+            || family == "mysql"
+                && rows::extended_expressions(family)
+                && !direct_reference
+                && mysql_signed_int(realization)
             || mysql_sum && direct_reference && rows::mysql_sum_operand(realization)
             || mysql_s03 && direct_reference && rows::mysql_s03_operand(realization)
         {
@@ -1622,7 +1625,9 @@ pub fn resolved_argument_problem(
 /// py: `_project/project_sql_emission_aggregation.py:1613`
 pub fn mysql_float_argument_problem(function: &str, realization: &Realization) -> Problem {
     // Tuple DISTINCT has already checked each member and excludes DOUBLE.
-    if rows::float_carrier(realization, Some("mysql"), false) {
+    if (function != "count_distinct" || rows::extended_expressions("mysql"))
+        && rows::float_carrier(realization, Some("mysql"), false)
+    {
         return None;
     }
     problem(

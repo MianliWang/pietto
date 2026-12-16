@@ -1961,8 +1961,8 @@ fn execution_matches_the_oracle() {
                         .collect::<Vec<_>>()
                 };
                 // Keep the authorizer check independent of the emitter's tables. The
-                // oracle predates these scalar and window calls. Both contains and
-                // starts_with use instr, while concat and same_value use operators.
+                // oracle predates these scalar, aggregate and window calls.
+                // Both median and the continuous percentile use percentile_cont.
                 let mut calls = strings("sqlite_calls");
                 for name in [
                     "coalesce",
@@ -1972,6 +1972,7 @@ fn execution_matches_the_oracle() {
                     "lower",
                     "upper",
                     "nullif",
+                    "percentile_cont",
                     "replace",
                     "sign",
                     "string_agg",
@@ -2000,7 +2001,12 @@ fn execution_matches_the_oracle() {
                     (name.to_owned(), value.map(str::to_owned))
                 };
                 let mut tags = pairs("sqlite_tags");
-                tags.push(owned(("sqlite_blob", Some("Bytes"))));
+                tags.extend([
+                    owned(("sqlite_blob", Some("Bytes"))),
+                    owned(("sqlite_date_text", Some("Date"))),
+                    owned(("sqlite_timestamp_text_us", Some("Timestamp"))),
+                    owned(("sqlite_uuid_blob", Some("UUID"))),
+                ]);
                 tags.sort_unstable();
                 assert_eq!(
                     _sqlite::_TAGS

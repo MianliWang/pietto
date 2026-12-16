@@ -148,7 +148,7 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "83635d0ef4514eba1b078d28e2d7e314ef501759077442c8e2acc48c940e78b3"
         }
         "C23/field-beyond-38-digits-forward" => {
-            "7c921ca93e20cd7f0459c444d78dbc00318471a00e7c1748ca503ceb6f74ccf1"
+            "af80dee0efc6effe352073a0697a9606ac68bc88303af530a5b35df941bc02e8"
         }
         "C24/inf-minus-inf-forward" => {
             "19fd159e7c7dae3bc1822c21a32d83c3d94d5610fcb135ce7281859bd4abc6ab"

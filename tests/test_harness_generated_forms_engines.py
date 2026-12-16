@@ -62,8 +62,7 @@ import pytest
 from pietto import cli, execution
 
 # For each route, registered cases it must accept and compare: a row case and
-# an aggregate case, on each project route its INNER and LEFT JOIN, and on
-# DuckDB its Date paths.
+# an aggregate case, each project route's JOIN and Date paths.
 WITNESSES = {
     "single-file sqlite": {(0, "narrow"), (17, "narrow"), (36, "broad")},
     "sqlite project": {
@@ -71,7 +70,9 @@ WITNESSES = {
         (17, "narrow"),
         (2, "narrow"),  # INNER JOIN
         (26, "narrow"),  # LEFT JOIN whose WHERE keeps matched rows only
+        (4, "broad"),  # FULL JOIN with a compound Boolean result
         (36, "broad"),  # negation of positive zero
+        (38, "broad"),  # Date projection and an optional Float comparison
     },
     "duckdb project": {
         (29, "broad"),
@@ -88,7 +89,14 @@ WITNESSES = {
 # does, and fewer cases of a form that stays open do not.
 REACH = {
     "single-file sqlite": {"row", "aggregate"},
-    "sqlite project": {"row", "aggregate", "inner join", "left join"},
+    "sqlite project": {
+        "row",
+        "aggregate",
+        "inner join",
+        "left join",
+        "full join",
+        "Date",
+    },
     "duckdb project": {"row", "aggregate", "inner join", "left join", "Date"},
 }
 SQLITE_ROUTES = ("single-file sqlite", "sqlite project")
@@ -225,6 +233,15 @@ def _sqlite_oracle(case: forms.Case) -> sqlite3.Connection:
     return connection
 
 
+def _sqlite_columns(case: forms.Case) -> list[tuple[str, str, str]]:
+    """SQLite represents an unknown export nullability as nullable
+    (docs/spec/sqlite-project-v1.md), including comparisons."""
+    return [
+        (name, kind, forms.NULLABLE if state == forms.UNKNOWN else state)
+        for name, kind, state in forms.expected_columns(case)
+    ]
+
+
 @pytest.fixture(scope="module")
 def sqlite_build(request: pytest.FixtureRequest) -> tuple[str | None, str]:
     """The part of this SQLite build's identity that differs from the
@@ -254,9 +271,11 @@ def _on_sqlite(
             routes.problems.append(f"oracle: NULL in non_null columns {nulls}")
         sql = _single_file_sql(case, root)
         query = _compiled(case, root, "sqlite")
-        columns = None if query is None else _columns(query.emission)
-        if columns not in (None, list(forms.expected_columns(case))):
-            routes.problems.append(f"sqlite project: {columns}")
+        if query is not None:
+            columns = _columns(query.emission)
+            expected = _sqlite_columns(case)
+            if columns != expected:
+                routes.problems.append(f"sqlite project: {columns} != {expected}")
         if category is None:  # the measured build: product SQL runs
             routes.compare(
                 "single-file sqlite",

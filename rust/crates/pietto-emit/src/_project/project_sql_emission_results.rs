@@ -189,13 +189,11 @@ pub(super) fn distinct_key_problem(
     realization: &crate::_project::project_sql_emission_rows::Realization,
     width: usize,
 ) -> Option<&'static str> {
+    use crate::_project::project_sql_emission_rows as rows;
     if width == 1
         && family == "mysql"
-        && crate::_project::project_sql_emission_rows::float_carrier(
-            realization,
-            Some(family),
-            false,
-        )
+        && rows::extended_expressions(family)
+        && rows::float_carrier(realization, Some(family), false)
     {
         return None;
     }

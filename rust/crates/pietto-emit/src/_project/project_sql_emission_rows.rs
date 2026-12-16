@@ -10657,6 +10657,10 @@ pub fn _target_checked_int(
 ) -> Option<std::sync::Arc<Realization>> {
     let _frame = crate::frames::enter("_target_checked_int");
     if family == "mysql" {
+        // Recovery qualification keeps the original checked BIGINT cells.
+        if !extended_expressions(family) && !mysql_checked_operands(mysql_operands) {
+            return None;
+        }
         if !storage.is_some_and(|s| dict_eq(s, &dict(&[("kind", "my_signed_int")])))
             || mysql_operands.is_empty()
             || !mysql_operands.iter().all(|v| mysql_signed_int(v))
@@ -10864,7 +10868,7 @@ pub fn _unary_int(
     low: i128,
     high: i128,
     nullable: &crate::py::BoolOrStr,
-    _mysql_checked: bool,
+    mysql_checked: bool,
 ) -> Option<std::sync::Arc<Realization>> {
     let _frame = crate::frames::enter("_unary_int");
     let storage = _arithmetic_storage(family, inner, inner);
@@ -10873,6 +10877,7 @@ pub fn _unary_int(
     match checked {
         Some(checked) => Some(with_binding(&checked, inner.binding)),
         None if inner.binding => deferred_int(storage.as_ref(), nullable),
+        None if family == "mysql" && !mysql_checked && !extended_expressions(family) => None,
         // Negation and ABS can overflow only at the signed minimum.
         // The claimed interval must come from one of those two operations.
         None if family == "mysql"
@@ -11219,7 +11224,9 @@ pub fn resolved_binary_realization(
         && operator == "%"
         && not_false
         && (mysql_remainder && mysql_remainder_operands(tag, &pair)
-            || tag == "Int" && pair.iter().all(|v| mysql_signed_int(v)));
+            || tag == "Int"
+                && extended_expressions(family)
+                && pair.iter().all(|v| mysql_signed_int(v)));
     let division = mysql_division
         && family == "mysql"
         && operator == "/"
@@ -11431,7 +11438,7 @@ pub fn resolved_binary_realization(
             low,
             high,
             nullable,
-            if mysql_checked || family == "mysql" {
+            if mysql_checked || family == "mysql" && extended_expressions(family) {
                 &pair[..]
             } else {
                 &[]

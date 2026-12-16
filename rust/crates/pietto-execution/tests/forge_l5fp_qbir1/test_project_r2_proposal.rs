@@ -156,6 +156,60 @@ fn test_mysql_r2_refuses_a_form_that_0111_refused() {
     }
 }
 
+/// Exercise newly emittable projections with the same source declarations and
+/// save/recover calls as the historical remainder case. Earlier R2 checks win.
+#[test]
+fn test_mysql_r2_keeps_extended_numeric_forms_unqualified() {
+    use pyvalue::json::{Key, Value as Json};
+
+    let (_, records) = nodes("test_mysql_r2_refuses_a_form_that_0111_refused")
+        .into_iter()
+        .find(|(node, _)| param(node) == "S15")
+        .expect("remainder case");
+    let [compile, calls @ ..] = &records[..] else {
+        panic!("missing project")
+    };
+    assert_eq!(calls.len(), 4);
+    let files = get(compile, "files");
+    let source = text(get(files, "main.pietto"));
+    let (head, _) = source.split_once("    select:").expect("selection");
+    let key = |name: &str| Key::Str(pyvalue::PyStr::from(name));
+    for (selection, refusal) in [
+        ("r = d + n", unqualified()),
+        ("r = abs(n)", unqualified()),
+        ("r = id % 2", unqualified()),
+        ("r = sum(n + 0)", unqualified()),
+        ("r = count_distinct(x)", unqualified()),
+        ("distinct x", r1004("REFINEMENT_COMPARISON_DOMAIN")),
+        (
+            "r = min(x) window(order by id)",
+            r1004("REFINEMENT_WINDOW_FUNCTION"),
+        ),
+    ] {
+        let Json::Object(mut project) = files.clone() else {
+            panic!("files")
+        };
+        let (_, module) = project
+            .iter_mut()
+            .find(|(k, _)| *k == key("main.pietto"))
+            .expect("module");
+        *module = Json::Str(pyvalue::PyStr::from(
+            format!("{head}    select {selection}\n").as_str(),
+        ));
+        let record = Json::Object(vec![
+            (key("args"), get(compile, "args").clone()),
+            (key("files"), Json::Object(project)),
+        ]);
+        let mut replay = Replay::new();
+        let query = replay.compile(&record).expect("ordinary compilation");
+        assert_eq!(query._main_emits, Some(false), "{selection}");
+        let query = Value::Object(Instance::CompiledQuery(query));
+        for call in calls {
+            assert_eq!(replay.call(call, Some(&query)), refusal, "{selection}");
+        }
+    }
+}
+
 /// tests/test_project_r2_proposal.py::test_mysql_r2_of_a_form_that_0111_compiled_does_not_change
 ///
 /// `main` emits each form as compile_query did (the replay compares `_main_emits` and the

@@ -92,8 +92,7 @@ class Shape:
     `sourceless` shape reads neither and its contract describes no source.
     `values` restates the slots of the literal policy, `bindings` gives the
     declared parameters of each execution (None: no header; the first one is
-    saved), `negatives` are execute bindings (one that names its dialects
-    applies to their routes only), `vectors` R1 value restatements
+    saved), `negatives` are invalid execute bindings, `vectors` R1 value restatements
     and `restated` R1 and R2 parameter restatements that must be refused.
     `recovers` is False for a shape of fewer than nine rows that R2 accepts:
     no prefix of it would fail, so R2 runs its probes only."""
@@ -222,13 +221,13 @@ SHAPES = (
     order by:
         n desc
 """,
-        bindings=({"low": 1, "high": None}, {"low": 0, "high": None}),
-        # `id * 2` may leave signed 64 bits: MySQL refuses the binding, while
-        # PostgreSQL's checked bigint `*` bounds it (Q2) and accepts it.
-        negatives=(
-            ("obligation", {"low": 2, "high": None}, ("mysql",)),
-            ("null_for_not_null", {"low": None, "high": None}),
+        # Both engines check id * 2 at execution. These rows fit.
+        bindings=(
+            {"low": 1, "high": None},
+            {"low": 0, "high": None},
+            {"low": 2, "high": None},
         ),
+        negatives=(("null_for_not_null", {"low": None, "high": None}),),
     ),
     # S04r: a builtin value argument, QUALIFY and a restated ORDER key.
     Shape(
@@ -247,8 +246,7 @@ SHAPES = (
         id * low
 """,
         bindings=({"low": 1, "label": "a"}, {"low": 1, "label": None}),
-        # `low + 1` past the int8 top never fits signed 64 bits, so both
-        # dialects refuse it; `id * low` alone PostgreSQL would check (Q2).
+        # Here the parameter alone proves that low + 1 cannot fit.
         negatives=(("obligation", {"low": 2**63 - 1, "label": "a"}),),
         recovers=False,
     ),
@@ -1352,8 +1350,7 @@ def target_facts(
                 "probe": probes,
                 "negatives": {
                     name: _probe(case, "execute", parameters, access, schemas)
-                    for name, parameters, *dialects in shape.negatives
-                    if not dialects or target in dialects[0]
+                    for name, parameters in shape.negatives
                 },
             }
             if native is not None:
