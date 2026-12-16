@@ -116,6 +116,10 @@ impl Workspace {
     }
 
     fn review(&self, labels: &[&str]) -> Value {
+        self.review_for("postgres", labels)
+    }
+
+    fn review_for(&self, dialect: &str, labels: &[&str]) -> Value {
         let root = self.0.join("reviews/first");
         let project = root.to_str().unwrap();
         let check = |args: &[&str]| -> Value {
@@ -139,7 +143,7 @@ impl Workspace {
             "--name",
             "report",
             "--dialect",
-            "postgres",
+            dialect,
             "--emission-contract",
             "contract.json",
             "--format",
@@ -152,12 +156,15 @@ impl Workspace {
             project,
             "main.pietto",
             "report",
-            "postgres",
+            dialect,
             "contract.json",
             true,
         );
         assert_eq!(review["document"], emitted);
-        assert_eq!(self.read("reviews/first/contract.json"), CONTRACT);
+        assert_eq!(
+            self.read("reviews/first/contract.json"),
+            self.read("contract.json")
+        );
         let report: Value = serde_json::from_str(&self.read("reviews/first/review.json")).unwrap();
         assert_eq!(report["target"], emitted["target"]);
         assert_eq!(report["check"], "passed");
@@ -339,4 +346,107 @@ fn dbt_file_drift_and_consistently_stale_builds_are_distinct() {
     );
     w.refuses(DBT, "dbt_expansion");
     w.no_candidate();
+}
+
+#[test]
+fn verified_projections_are_bound_to_target_and_namespace() {
+    for (dialect, ns, sql, labels) in [
+        (
+            "mysql",
+            "app",
+            "SELECT e.seq, e.delta_cents AS amount FROM app.entries AS e",
+            vec!["seq", "amount"],
+        ),
+        (
+            "duckdb",
+            "arrow",
+            "SELECT wait_minutes AS minutes FROM visits",
+            vec!["minutes"],
+        ),
+        (
+            "sqlite",
+            "main",
+            "SELECT id, occurred_at FROM main.events",
+            vec!["id", "occurred_at"],
+        ),
+    ] {
+        let w = Workspace::new(dialect);
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/projects")
+            .join(dialect)
+            .join("contract.json");
+        let contract = fs::read_to_string(example).unwrap();
+        let mut cmd = PLAIN.to_vec();
+        cmd[0] = dialect;
+        cmd[2] = ns;
+        w.write(cmd[1], sql);
+        w.refuses(&cmd, "contract_target");
+        w.write("contract.json", &contract);
+        cmd[2] = "wrong";
+        w.refuses(&cmd, "sql_source");
+        cmd[2] = ns;
+        for suffix in [" LIMIT ALL", " WHERE 1 = 1", " ORDER BY 1"] {
+            w.write(cmd[1], &format!("{sql}{suffix}"));
+            w.refuses(&cmd, "sql_unsupported");
+        }
+        w.no_candidate();
+        w.write(cmd[1], sql);
+        w.ok(&cmd);
+        let review = w.review_for(dialect, &labels);
+        assert_eq!(review["target"]["family"], dialect);
+        assert_eq!(w.read("reviews/first/original.sql"), sql);
+    }
+}
+
+#[test]
+fn closed_ctes_preserve_scope_and_reject_untranslated_blocks() {
+    let w = Workspace::new("cte");
+    for (sql, reason) in [
+        (
+            "WITH RECURSIVE r AS (SELECT qty FROM app.lines) SELECT qty FROM r",
+            "sql_unsupported",
+        ),
+        (
+            "WITH r AS MATERIALIZED (SELECT qty FROM app.lines) SELECT qty FROM r",
+            "sql_unsupported",
+        ),
+        (
+            "WITH r AS (SELECT qty FROM app.lines) SELECT qty FROM app.lines",
+            "sql_unused_cte",
+        ),
+        (
+            "WITH lines AS (SELECT qty FROM app.lines) SELECT qty FROM lines",
+            "sql_identifier",
+        ),
+    ] {
+        w.write(PLAIN[1], sql);
+        w.refuses(PLAIN, reason);
+    }
+    w.no_candidate();
+    let sql = "WITH raw_lines AS (SELECT qty FROM app.lines), qty_rows AS (SELECT qty AS amount FROM raw_lines WHERE qty > 0) SELECT amount FROM qty_rows";
+    w.write(PLAIN[1], sql);
+    w.ok(PLAIN);
+    w.review(&["amount"]);
+    let src = w.read("reviews/first/main.pietto");
+    assert!(src.contains("    let raw_lines:") && src.contains("    let qty_rows:"));
+}
+
+#[test]
+fn join_occurrences_use_query_order_and_keep_outer_nullability() {
+    let w = Workspace::new("join");
+    let mut c: Value = serde_json::from_str(CONTRACT).unwrap();
+    let mut right = c["sources"][0].clone();
+    right["selector"]["name"] = json!("extras");
+    right["relation"]["name"] = json!("extras");
+    c["sources"].as_array_mut().unwrap().insert(0, right);
+    w.write("contract.json", &c.to_string());
+    w.write(PLAIN[1], SQL);
+    w.refuses(PLAIN, "contract_sources");
+    w.write(PLAIN[1],"SELECT a.order_id AS oid, b.qty AS amount FROM app.lines AS a LEFT JOIN app.extras AS b ON a.order_id=b.order_id WHERE a.qty > 0");
+    w.ok(PLAIN);
+    let report = w.review(&["oid", "amount"]);
+    let occ = &report["source"]["occurrences"];
+    assert_eq!(occ[0]["project_source"], "lines");
+    assert_eq!(occ[1]["project_source"], "extras");
+    assert_eq!(report["columns"][1]["nullable"], true);
 }

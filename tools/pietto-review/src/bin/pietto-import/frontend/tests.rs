@@ -1,0 +1,229 @@
+//! Cross-check bindings and output identity independently of SQL emission.
+use super::*;
+
+fn sources() -> Vec<Source> {
+    fn source(name: &str, fields: &[(&str, &str, &str, bool)]) -> Source {
+        Source {
+            name: name.into(),
+            namespace: "app".into(),
+            relation: name.into(),
+            fields: fields
+                .iter()
+                .map(|&(column, logical, storage, nullable)| Field {
+                    column: column.into(),
+                    name: logical.into(),
+                    storage: storage.into(),
+                    nullable,
+                })
+                .collect(),
+        }
+    }
+    // Contract order differs from the FROM and JOIN order.
+    vec![
+        source(
+            "orders",
+            &[
+                ("id", "id", "pg_int8", false),
+                ("customer_id", "buyer", "pg_int8", true),
+                ("qty", "units", "pg_int4", true),
+            ],
+        ),
+        source(
+            "customers",
+            &[
+                ("id", "id", "pg_int8", false),
+                ("age", "age", "pg_int2", true),
+            ],
+        ),
+        source(
+            "lines",
+            &[
+                ("id", "id", "pg_int8", false),
+                ("order_id", "order_id", "pg_int8", false),
+            ],
+        ),
+    ]
+}
+
+fn translate_pg(sql: &str) -> Result<Candidate, &'static str> {
+    translate(sql, &sources(), "report", "warehouse")
+}
+
+fn projection(sql: &str) -> Vec<(String, String, bool)> {
+    parsed(sql, "postgres", |statements| {
+        let [Statement::Query(q)] = statements else {
+            panic!("expected one query")
+        };
+        let b = block(q, &sources(), "warehouse")?;
+        Ok(b.fields
+            .into_iter()
+            .map(|f| (f.column, f.storage, f.nullable))
+            .collect())
+    })
+    .unwrap()
+}
+
+#[test]
+fn joins_keep_authored_order_predicates_and_null_extension() {
+    let sql = "SELECT c.id, o.id AS order_id, l.id AS line_id FROM app.customers c
+        LEFT JOIN app.orders o ON c.id = o.customer_id AND o.id = c.id
+        INNER JOIN app.lines l ON l.order_id = o.id
+        WHERE (o.qty >= 3 AND c.age <= 4) AND l.id IS NOT NULL";
+    let c = translate_pg(sql).unwrap();
+    assert_eq!(c.source_index, 1);
+    let bindings: Vec<_> = c
+        .bindings
+        .iter()
+        .map(|b| {
+            (
+                b.source_index,
+                b.qualifier.as_str(),
+                b.name.as_str(),
+                b.join,
+            )
+        })
+        .collect();
+    assert_eq!(
+        bindings,
+        [
+            (1, "c", "c", None),
+            (0, "o", "o", Some("left")),
+            (2, "l", "l", Some("inner"))
+        ]
+    );
+    assert!(c.text.ends_with(
+        "query report:
+    let c = customers
+    from c
+    let o = orders
+    left join o on c.id == o.buyer and o.id == c.id
+    let l = lines
+    inner join l on l.order_id == o.id
+    where o.units >= 3 and c.age <= 4 and l.id is not None
+    select:
+        id = c.id
+        order_id = o.id
+        line_id = l.id
+"
+    ));
+    let cols = projection(sql);
+    assert!(!cols[0].2 && cols[1].2 && !cols[2].2);
+}
+
+#[test]
+fn self_join_occurrences_do_not_share_field_identity() {
+    let sql = "SELECT a.id, b.id AS peer FROM app.customers a LEFT OUTER JOIN app.customers b ON b.id = a.id WHERE b.age IS NULL ORDER BY peer DESC NULLS FIRST";
+    let c = translate_pg(sql).unwrap();
+    assert_eq!(c.bindings[0].source_index, c.bindings[1].source_index);
+    assert_ne!(c.bindings[0].name, c.bindings[1].name);
+    assert!(
+        c.text
+            .contains("left join b on b.id == a.id\n    where b.age is None")
+    );
+    assert!(c.text.ends_with("    order by b.id desc\n"));
+    let grouped = "SELECT a.id, COUNT(*) AS n FROM app.customers a JOIN app.customers b ON a.id=b.id GROUP BY ";
+    assert!(translate_pg(&format!("{grouped}a.id")).is_ok());
+    assert!(translate_pg(&format!("{grouped}b.id")).is_err());
+}
+
+#[test]
+fn no_guessing_column_ownership_or_moving_an_on_filter() {
+    for sql in [
+        "SELECT id FROM app.orders o JOIN app.customers c ON o.customer_id=c.id",
+        "SELECT orders.id FROM app.orders o JOIN app.customers c ON o.customer_id=c.id",
+        "SELECT o.id FROM app.orders o JOIN app.customers o ON o.id=o.id",
+        "SELECT o.id FROM app.orders o JOIN app.customers c ON o.id=o.customer_id",
+        "SELECT o.id FROM app.orders o LEFT JOIN app.customers c ON c.id=o.id AND c.age>1",
+        "SELECT o.id FROM app.orders o JOIN app.customers c ON c.id=other.id",
+        "SELECT o.id FROM app.orders o JOIN app.customers c ON c.id!=o.id",
+        "SELECT o.id FROM app.orders o RIGHT JOIN app.customers c ON c.id=o.id",
+        "SELECT o.id FROM app.orders o JOIN app.customers c USING(id)",
+        "SELECT o.id FROM app.orders o JOIN app.customers c ON c.id=o.id WHERE c.age>1 OR o.qty IS NULL",
+        "SELECT o.id FROM app.orders o JOIN app.customers c ON l.id=o.id JOIN app.lines l ON l.id=o.id",
+        "SELECT o.id,c.id FROM app.orders o JOIN app.customers c ON c.id=o.customer_id",
+    ] {
+        assert!(translate_pg(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn aggregates_preserve_postgres_width_and_count_only_non_null_arguments() {
+    let sql = "SELECT COUNT(*), COUNT(id) AS ids, COUNT(qty) AS known, SUM(qty), MIN(qty), MAX(qty) FROM app.orders";
+    let c = translate_pg(sql).unwrap();
+    assert!(
+        c.text
+            .contains("count = count()\n        ids = count(id)\n        known = count(units)")
+    );
+    let fields = projection(sql);
+    let actual: Vec<_> = fields
+        .iter()
+        .map(|(n, t, null)| (n.as_str(), t.as_str(), *null))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("count", "pg_int8", false),
+            ("ids", "pg_int8", false),
+            ("known", "pg_int8", false),
+            ("sum", "pg_int8", true),
+            ("min", "pg_int4", true),
+            ("max", "pg_int4", true)
+        ]
+    );
+    assert_eq!(
+        projection("SELECT SUM(age) FROM app.customers")[0].1,
+        "pg_int8"
+    );
+    for q in [
+        "SELECT SUM(id) FROM app.orders",
+        "SELECT COUNT(DISTINCT qty) FROM app.orders",
+        "SELECT SUM(qty+1) FROM app.orders",
+        "SELECT AVG(qty) FROM app.orders",
+        "SELECT COUNT(1) FROM app.orders",
+        "SELECT count(qty) FILTER (WHERE qty > 0) FROM app.orders",
+    ] {
+        assert!(translate_pg(q).is_err(), "{q}");
+    }
+}
+
+#[test]
+fn order_by_uses_visible_labels_and_only_native_null_placement() {
+    let s = "SELECT qty FROM app.orders WHERE qty > 1 AND qty < 4 ORDER BY qty";
+    let c = translate_pg(s).unwrap();
+    assert!(c.text.contains("where units > 1 and units < 4"));
+    assert!(c.text.ends_with("order by orders.units asc\n"));
+    assert!(translate_pg(&format!("{s} ASC NULLS LAST")).is_ok());
+    assert!(translate_pg(&format!("{s} DESC NULLS FIRST")).is_ok());
+    let grouped = "SELECT qty, count(*) AS n FROM app.orders GROUP BY qty ORDER BY n DESC, qty ASC NULLS LAST";
+    assert!(
+        translate_pg(grouped)
+            .unwrap()
+            .text
+            .ends_with("order by n desc, qty asc\n")
+    );
+    for suffix in [
+        " ASC NULLS FIRST",
+        " DESC NULLS LAST",
+        " USING >",
+        " + 1",
+        ", id",
+    ] {
+        assert!(translate_pg(&format!("{s}{suffix}")).is_err());
+    }
+    for key in ["where", "all"] {
+        let sql = format!("SELECT qty AS \"{key}\" FROM app.orders ORDER BY ");
+        assert!(translate_pg(&format!("{sql}{key}")).is_err());
+        assert!(translate_pg(&format!("{sql}\"{key}\"")).is_ok());
+    }
+}
+
+#[test]
+fn one_physical_source_cannot_hide_a_dbt_self_join_through_a_cte() {
+    let sql = "WITH r AS (SELECT id FROM app.orders) SELECT a.id, b.id AS peer FROM r a LEFT JOIN r b ON a.id = b.id";
+    let input = sources();
+    assert_eq!(translate_pg(sql).unwrap().bindings.len(), 1);
+    assert_eq!(
+        super::translate_pg(sql, &input, "report", "warehouse", true).unwrap_err(),
+        "dbt_dependency"
+    );
+}

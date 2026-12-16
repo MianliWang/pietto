@@ -1,19 +1,24 @@
 //! Only a candidate generator. Original SQL stays with its caller, and every
 //! candidate still needs ordinary Pietto validation and independent review.
 
+mod cte;
+pub(super) mod direct;
+
 use std::{collections::BTreeSet, fmt::Write, thread};
 
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-        GroupByExpr, Ident, Query, Select, SelectFlavor, SelectItem, Statement, TableFactor, Value,
+        GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByKind, OrderBySort, Query,
+        Select, SelectFlavor, SelectItem, Statement, TableFactor, Value,
     },
-    dialect::{PostgreSqlDialect, dialect_from_str},
+    dialect::dialect_from_str,
     keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::{Token, Tokenizer},
 };
 
+#[derive(Clone)]
 pub(crate) struct Source {
     pub(crate) name: String,
     pub(crate) namespace: String,
@@ -21,6 +26,7 @@ pub(crate) struct Source {
     pub(crate) fields: Vec<Field>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) column: String,
@@ -32,6 +38,22 @@ pub(crate) struct Field {
 pub(crate) struct Candidate {
     pub(crate) text: String,
     pub(crate) source_index: usize,
+    pub(crate) bindings: Vec<Binding>,
+}
+
+/// A binding is one SQL input occurrence. A self-join repeats the source index.
+#[derive(Debug)]
+pub(crate) struct Binding {
+    pub(crate) source_index: usize,
+    pub(crate) qualifier: String,
+    pub(crate) name: String,
+    pub(crate) join: Option<&'static str>,
+}
+
+struct Block {
+    text: String,
+    bindings: Vec<Binding>,
+    fields: Vec<Field>,
 }
 
 /// Report only a syntactic classification. A query can contain a modifying CTE.
@@ -45,23 +67,60 @@ pub(crate) fn translate(
     query: &str,
     database: &str,
 ) -> Result<Candidate, &'static str> {
+    translate_pg(sql, sources, query, database, false)
+}
+
+pub(super) fn translate_pg(
+    sql: &str,
+    sources: &[Source],
+    query: &str,
+    database: &str,
+    dbt: bool,
+) -> Result<Candidate, &'static str> {
     parsed(sql, "postgres", |statements| {
         let [Statement::Query(statement)] = statements else {
             return Err("sql_multiple");
         };
+        if dbt && statement.with.is_some() {
+            return Err("dbt_dependency");
+        }
         let candidate = candidate(statement, sources, query, database)?;
-        preserve_tokens(sql, statement)?;
+        preserve_tokens(sql, statement, "postgres")?;
         Ok(candidate)
     })
+}
+
+pub(super) fn parsed<T: Send>(
+    sql: &str,
+    dialect: &str,
+    consume: impl FnOnce(&[Statement]) -> Result<T, &'static str> + Send,
+) -> Result<T, &'static str> {
+    with_parser(sql, dialect, |parser| {
+        let statements = parser.parse_statements().map_err(parser_error)?;
+        if statements.is_empty() {
+            return Err("sql_empty");
+        }
+        if !statements.iter().all(|s| matches!(s, Statement::Query(_))) {
+            return Err("sql_not_query");
+        }
+        consume(&statements)
+    })
+}
+
+pub(super) fn parser_error(error: ParserError) -> &'static str {
+    match error {
+        ParserError::RecursionLimitExceeded => "sql_limit",
+        _ => "sql_syntax",
+    }
 }
 
 // Bound lexical work first. The parser's recursion counter does not cover all
 // code paths (notably JOINs), and left-associative trees can be deep on drop.
 // Finish parsing, translation and destruction on one bounded, joined stack.
-fn parsed<T: Send>(
+pub(super) fn with_parser<T: Send>(
     sql: &str,
     dialect: &str,
-    consume: impl FnOnce(&[Statement]) -> Result<T, &'static str> + Send,
+    consume: impl FnOnce(&mut Parser<'_>) -> Result<T, &'static str> + Send,
 ) -> Result<T, &'static str> {
     if sql.len() > 64 * 1024 {
         return Err("sql_limit");
@@ -105,21 +164,10 @@ fn parsed<T: Send>(
                         return Err("sql_limit");
                     }
                 }
-                let statements = Parser::new(&*dialect)
+                let mut parser = Parser::new(&*dialect)
                     .with_recursion_limit(16)
-                    .with_tokens_with_locations(tokens)
-                    .parse_statements()
-                    .map_err(|e| match e {
-                        ParserError::RecursionLimitExceeded => "sql_limit",
-                        _ => "sql_syntax",
-                    })?;
-                if statements.is_empty() {
-                    return Err("sql_empty");
-                }
-                if !statements.iter().all(|s| matches!(s, Statement::Query(_))) {
-                    return Err("sql_not_query");
-                }
-                consume(&statements)
+                    .with_tokens_with_locations(tokens);
+                consume(&mut parser)
             })
             .map_err(|_| "sql_parser")?
             .join()
@@ -130,9 +178,10 @@ fn parsed<T: Send>(
 // A veto only, after the AST allowlist. For example the parser can turn
 // PostgreSQL '==' into '=', or silently omit LIMIT ALL. Never use the printer
 // to recover source text or to approve a node outside the allowlist.
-fn preserve_tokens(sql: &str, query: &Query) -> Result<(), &'static str> {
-    fn tokens(text: &str) -> Result<Vec<Token>, &'static str> {
-        let mut tokens = Tokenizer::new(&PostgreSqlDialect {}, text)
+pub(super) fn preserve_tokens(sql: &str, query: &Query, dialect: &str) -> Result<(), &'static str> {
+    let d = dialect_from_str(dialect).ok_or("sql_dialect")?;
+    let tokens = |text: &str| -> Result<Vec<Token>, &'static str> {
+        let mut tokens = Tokenizer::new(&*d, text)
             .tokenize()
             .map_err(|_| "sql_syntax")?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_) | Token::SemiColon));
@@ -144,7 +193,7 @@ fn preserve_tokens(sql: &str, query: &Query) -> Result<(), &'static str> {
             }
         }
         Ok(tokens)
-    }
+    };
     let mut original = tokens(sql)?.into_iter().peekable();
     for token in tokens(&query.to_string())? {
         // PostgreSQL permits a bare alias. The printer adds AS.
@@ -193,6 +242,9 @@ fn identifier(ident: &Ident) -> Result<String, &'static str> {
 }
 
 fn declarations(sources: &[Source], query: &str) -> Result<String, &'static str> {
+    declare(sources, query, "postgres")
+}
+fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'static str> {
     let mut text = String::new();
     let mut names = BTreeSet::from([pietto_name(query)?.to_owned()]);
     for (i, source) in sources.iter().enumerate() {
@@ -210,37 +262,65 @@ fn declarations(sources: &[Source], query: &str) -> Result<String, &'static str>
             {
                 return Err("sql_column");
             }
-            let ty = match field.storage.as_str() {
-                "pg_int2" | "pg_int4" | "pg_int8" => "Int",
-                "pg_bool" => "Bool",
-                "pg_text" => "Text",
-                "pg_float8" => "Float",
-                "pg_timestamp" => "Timestamp",
-                "pg_date" => "Date",
-                "pg_uuid" => "UUID",
-                "pg_bytea" => "Bytes",
-                "pg_json" | "pg_jsonb" => "Json",
+            let ty = match (dialect, field.storage.as_str()) {
+                ("postgres", "pg_int2" | "pg_int4" | "pg_int8")
+                | ("mysql", "my_bigint" | "my_int" | "my_smallint")
+                | ("duckdb", "arrow_int64")
+                | ("sqlite", "sqlite_integer") => "Int",
+                ("postgres", "pg_bool")
+                | ("mysql", "my_bool01")
+                | ("duckdb", "arrow_bool")
+                | ("sqlite", "sqlite_bool01") => "Bool",
+                ("postgres", "pg_text")
+                | ("mysql", "my_utf8mb4_text" | "my_varchar")
+                | ("duckdb", "arrow_string")
+                | ("sqlite", "sqlite_text") => "Text",
+                ("postgres", "pg_float8")
+                | ("mysql", "my_double")
+                | ("duckdb", "arrow_float64")
+                | ("sqlite", "sqlite_real") => "Float",
+                ("postgres", "pg_timestamp")
+                | ("mysql", "my_datetime")
+                | ("duckdb", "arrow_timestamp_us")
+                | ("sqlite", "sqlite_timestamp_text_us") => "Timestamp",
+                ("postgres", "pg_date")
+                | ("mysql", "my_date")
+                | ("duckdb", "arrow_date32")
+                | ("sqlite", "sqlite_date_text") => "Date",
+                ("postgres", "pg_uuid")
+                | ("mysql", "my_uuid_bytes")
+                | ("duckdb", "arrow_uuid_fixed_size_binary_16")
+                | ("sqlite", "sqlite_uuid_blob") => "UUID",
+                ("postgres", "pg_bytea")
+                | ("mysql", "my_blob" | "my_varbinary")
+                | ("duckdb", "arrow_binary")
+                | ("sqlite", "sqlite_blob") => "Bytes",
+                ("postgres", "pg_json" | "pg_jsonb")
+                | ("mysql", "my_json")
+                | ("duckdb", "arrow_json_utf8") => "Json",
                 _ => return Err("sql_storage"),
             };
             let optional = if field.nullable { " | None" } else { "" };
             writeln!(text, "    {}: {ty}{optional}", field.name).unwrap();
         }
-        writeln!(
-            text,
-            "\nsource {}: {shape} = postgres.table(\"{}.{}\")\n",
-            source.name,
-            name(&source.namespace)?,
-            name(&source.relation)?
-        )
-        .unwrap();
+        let relation = name(&source.relation)?;
+        let target = match dialect {
+            "postgres" | "mysql" => format!(
+                "{dialect}.table(\"{}.{relation}\")",
+                name(&source.namespace)?
+            ),
+            "sqlite" if source.namespace == "main" => format!("sqlite.table(\"{relation}\")"),
+            "duckdb" if source.namespace == "arrow" => format!("duckdb.arrow(\"{relation}\")"),
+            _ => return Err("sql_source"),
+        };
+        writeln!(text, "\nsource {}: {shape} = {target}\n", source.name).unwrap();
     }
     Ok(text)
 }
 
-fn select_only(query: &Query) -> Result<&Select, &'static str> {
+pub(super) fn select_only(query: &Query) -> Result<&Select, &'static str> {
     let s = query.body.as_select().ok_or("sql_unsupported")?;
     if query.with.is_some()
-        || query.order_by.is_some()
         || query.limit_clause.is_some()
         || query.fetch.is_some()
         || !query.locks.is_empty()
@@ -272,14 +352,15 @@ fn select_only(query: &Query) -> Result<&Select, &'static str> {
     Ok(s)
 }
 
-fn bind(
-    select: &Select,
-    sources: &[Source],
-    database: &str,
-) -> Result<(usize, String), &'static str> {
-    let [from] = &select.from[..] else {
-        return Err("sql_unsupported");
-    };
+pub(super) fn plain_table(
+    relation: &TableFactor,
+) -> Result<
+    (
+        &sqlparser::ast::ObjectName,
+        Option<&sqlparser::ast::TableAlias>,
+    ),
+    &'static str,
+> {
     let TableFactor::Table {
         name,
         alias,
@@ -292,27 +373,35 @@ fn bind(
         sample: None,
         index_directives,
         inheritance: None,
-    } = &from.relation
+    } = relation
     else {
         return Err("sql_unsupported");
     };
-    if !from.joins.is_empty()
-        || !with_hints.is_empty()
-        || !partitions.is_empty()
-        || !index_directives.is_empty()
-    {
+    if !with_hints.is_empty() || !partitions.is_empty() || !index_directives.is_empty() {
         return Err("sql_unsupported");
     }
+    Ok((name, alias.as_ref()))
+}
+
+fn bind(
+    relation: &TableFactor,
+    sources: &[Source],
+    database: &str,
+    joined: bool,
+    join: Option<&'static str>,
+) -> Result<Binding, &'static str> {
+    let (name, alias) = plain_table(relation)?;
     let (schema, table) = match &name.0[..] {
-        [schema, table] => (schema, table),
+        // Only an already-bound local relation can have an empty namespace.
+        [table] => (String::new(), table),
+        [schema, table] => (identifier(schema.as_ident().ok_or("sql_source")?)?, table),
         [catalog, schema, table]
             if identifier(catalog.as_ident().ok_or("sql_source")?)? == database =>
         {
-            (schema, table)
+            (identifier(schema.as_ident().ok_or("sql_source")?)?, table)
         }
         _ => return Err("sql_source"),
     };
-    let schema = identifier(schema.as_ident().ok_or("sql_source")?)?;
     let table = identifier(table.as_ident().ok_or("sql_source")?)?;
     let mut matches = sources
         .iter()
@@ -338,122 +427,340 @@ fn bind(
         }
         _ => return Err("sql_unsupported"),
     };
-    Ok((index, qualifier))
-}
 
-fn field<'a>(expr: &Expr, source: &'a Source, qualifier: &str) -> Result<&'a Field, &'static str> {
-    let column = match expr {
-        Expr::Identifier(id) => {
-            let column = identifier(id)?;
-            // These can be SQL value functions even without parentheses.
-            if id.quote_style.is_none()
-                && matches!(
-                    column.as_str(),
-                    "user"
-                        | "session_user"
-                        | "system_user"
-                        | "current_user"
-                        | "current_role"
-                        | "current_catalog"
-                        | "current_schema"
-                        | "current_date"
-                        | "current_time"
-                        | "current_timestamp"
-                        | "localtime"
-                        | "localtimestamp"
-                )
-            {
-                return Err("sql_unsupported");
-            }
-            column
-        }
-        Expr::CompoundIdentifier(parts) => {
-            let [prefix, id] = &parts[..] else {
-                return Err("sql_column");
-            };
-            if identifier(prefix)? != qualifier {
-                return Err("sql_column");
-            }
-            identifier(id)?
-        }
-        _ => return Err("sql_unsupported"),
+    let name = if joined && alias.is_some() {
+        pietto_name(&qualifier)?.to_owned()
+    } else {
+        sources[index].name.clone()
     };
-    source
-        .fields
+    if sources
         .iter()
-        .find(|f| f.column == column)
-        .ok_or("sql_column")
+        .enumerate()
+        .any(|(i, s)| i != index && s.name == name)
+    {
+        return Err("sql_source");
+    }
+    Ok(Binding {
+        source_index: index,
+        qualifier,
+        name,
+        join,
+    })
 }
 
-fn predicate(expr: &Expr, source: &Source, qualifier: &str) -> Result<String, &'static str> {
-    match expr {
-        Expr::IsNull(e) => Ok(format!("{} is None", field(e, source, qualifier)?.name)),
-        Expr::IsNotNull(e) => Ok(format!("{} is not None", field(e, source, qualifier)?.name)),
-        Expr::BinaryOp { left, op, right } => {
-            let f = field(left, source, qualifier)?;
-            let Expr::Value(value) = right.as_ref() else {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Column {
+    input: usize,
+    index: usize,
+}
+
+struct Scope<'a> {
+    sources: &'a [Source],
+    bindings: Vec<Binding>,
+}
+
+// SQL value functions may be parsed as bare columns.
+pub(super) fn value_function(id: &Ident) -> bool {
+    id.quote_style.is_none()
+        && matches!(
+            id.value.to_ascii_lowercase().as_str(),
+            "user"
+                | "session_user"
+                | "system_user"
+                | "current_user"
+                | "current_role"
+                | "current_catalog"
+                | "current_schema"
+                | "current_date"
+                | "current_time"
+                | "current_timestamp"
+                | "localtime"
+                | "localtimestamp"
+        )
+}
+
+impl Scope<'_> {
+    fn resolve(&self, expr: &Expr) -> Result<Column, &'static str> {
+        let (input, column) = match expr {
+            Expr::Identifier(id) if self.bindings.len() == 1 => {
+                let column = identifier(id)?;
+                if value_function(id) {
+                    return Err("sql_unsupported");
+                }
+                (0, column)
+            }
+            Expr::CompoundIdentifier(parts) => {
+                let [prefix, id] = &parts[..] else {
+                    return Err("sql_column");
+                };
+                let prefix = identifier(prefix)?;
+                let input = self
+                    .bindings
+                    .iter()
+                    .position(|b| b.qualifier == prefix)
+                    .ok_or("sql_column")?;
+                (input, identifier(id)?)
+            }
+            _ => return Err("sql_unsupported"),
+        };
+
+        let source = &self.sources[self.bindings[input].source_index];
+        let index = source
+            .fields
+            .iter()
+            .position(|f| f.column == column)
+            .ok_or("sql_column")?;
+        Ok(Column { input, index })
+    }
+
+    fn field(&self, c: Column) -> &Field {
+        &self.sources[self.bindings[c.input].source_index].fields[c.index]
+    }
+
+    fn qualified(&self, c: Column) -> String {
+        format!("{}.{}", self.bindings[c.input].name, self.field(c).name)
+    }
+
+    fn read(&self, c: Column) -> String {
+        if self.bindings.len() == 1 {
+            self.field(c).name.clone()
+        } else {
+            self.qualified(c)
+        }
+    }
+
+    fn condition(&self, expr: &Expr, on: bool) -> Result<String, &'static str> {
+        match expr {
+            Expr::Nested(e) => self.condition(e, on),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => Ok(format!(
+                "{} and {}",
+                self.condition(left, on)?,
+                self.condition(right, on)?
+            )),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } if on => {
+                let a = self.resolve(left)?;
+                let b = self.resolve(right)?;
+                let last = self.bindings.len() - 1;
+                if (a.input == last) == (b.input == last)
+                    || !integer(self.field(a))
+                    || !integer(self.field(b))
+                {
+                    return Err("sql_unsupported");
+                }
+                Ok(format!("{} == {}", self.read(a), self.read(b)))
+            }
+            _ if on => Err("sql_unsupported"),
+            Expr::IsNull(e) => Ok(format!("{} is None", self.read(self.resolve(e)?))),
+            Expr::IsNotNull(e) => Ok(format!("{} is not None", self.read(self.resolve(e)?))),
+            Expr::BinaryOp { left, op, right } => {
+                let c = self.resolve(left)?;
+                let Expr::Value(value) = right.as_ref() else {
+                    return Err("sql_unsupported");
+                };
+                let Value::Number(value, false) = &value.value else {
+                    return Err("sql_unsupported");
+                };
+                if !integer(self.field(c))
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                    || value.parse::<i64>().is_err()
+                {
+                    return Err("sql_unsupported");
+                }
+                let operator = match op {
+                    BinaryOperator::Eq => "==",
+                    BinaryOperator::NotEq => "!=",
+                    BinaryOperator::Gt => ">",
+                    BinaryOperator::GtEq => ">=",
+                    BinaryOperator::Lt => "<",
+                    BinaryOperator::LtEq => "<=",
+                    _ => return Err("sql_unsupported"),
+                };
+                Ok(format!("{} {operator} {value}", self.read(c)))
+            }
+            _ => Err("sql_unsupported"),
+        }
+    }
+
+    fn from(
+        &mut self,
+        select: &Select,
+        database: &str,
+        text: &mut String,
+    ) -> Result<(), &'static str> {
+        let [from] = &select.from[..] else {
+            return Err("sql_unsupported");
+        };
+        let joined = !from.joins.is_empty();
+        let first = bind(&from.relation, self.sources, database, joined, None)?;
+        self.add(first, text)?;
+        writeln!(text, "    from {}", self.bindings[0].name).unwrap();
+        for join in &from.joins {
+            if join.global {
+                return Err("sql_unsupported");
+            }
+            let (kind, JoinConstraint::On(expr)) = (match &join.join_operator {
+                JoinOperator::Join(c) | JoinOperator::Inner(c) => ("inner", c),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ("left", c),
+                _ => return Err("sql_unsupported"),
+            }) else {
                 return Err("sql_unsupported");
             };
-            let Value::Number(value, false) = &value.value else {
-                return Err("sql_unsupported");
+            let next = bind(&join.relation, self.sources, database, true, Some(kind))?;
+            self.add(next, text)?;
+            let condition = self.condition(expr, true)?;
+            writeln!(
+                text,
+                "    {kind} join {} on {condition}",
+                self.bindings.last().unwrap().name
+            )
+            .unwrap();
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, binding: Binding, text: &mut String) -> Result<(), &'static str> {
+        if self
+            .bindings
+            .iter()
+            .any(|b| b.qualifier == binding.qualifier || b.name == binding.name)
+        {
+            return Err("sql_source");
+        }
+        let name = &self.sources[binding.source_index].name;
+        if binding.name != *name {
+            writeln!(text, "    let {} = {name}", binding.name).unwrap();
+        }
+        self.bindings.push(binding);
+        Ok(())
+    }
+
+    fn aggregate(&self, function: &Function) -> Result<(String, String, &str, bool), &'static str> {
+        let [name] = &function.name.0[..] else {
+            return Err("sql_unsupported");
+        };
+        let name = identifier(name.as_ident().ok_or("sql_unsupported")?)?;
+        let FunctionArguments::List(args) = &function.args else {
+            return Err("sql_unsupported");
+        };
+        if function.uses_odbc_syntax
+            || !matches!(function.parameters, FunctionArguments::None)
+            || args.duplicate_treatment.is_some()
+            || !args.clauses.is_empty()
+            || !function.within_group.is_empty()
+            || function.filter.is_some()
+            || function.null_treatment.is_some()
+            || function.over.is_some()
+        {
+            return Err("sql_unsupported");
+        }
+        let [FunctionArg::Unnamed(arg)] = &args.args[..] else {
+            return Err("sql_unsupported");
+        };
+        if matches!(arg, FunctionArgExpr::Wildcard) && name == "count" {
+            return Ok(("count()".into(), name, "pg_int8", false));
+        }
+        let FunctionArgExpr::Expr(e) = arg else {
+            return Err("sql_unsupported");
+        };
+        let c = self.resolve(e)?;
+        let field = self.field(c);
+        let (storage, nullable) = match name.as_str() {
+            "count" => ("pg_int8", false),
+            "min" | "max" if integer(field) => (field.storage.as_str(), true),
+            // SUM(bigint) returns numeric in PostgreSQL. Pietto promises Int.
+            "sum" if matches!(field.storage.as_str(), "pg_int2" | "pg_int4") => ("pg_int8", true),
+            _ => return Err("sql_unsupported"),
+        };
+        Ok((format!("{name}({})", self.read(c)), name, storage, nullable))
+    }
+
+    fn order(
+        &self,
+        order: &OrderBy,
+        fields: &[Field],
+        origins: &[Option<Column>],
+        grouped: bool,
+    ) -> Result<String, &'static str> {
+        let OrderByKind::Expressions(items) = &order.kind else {
+            return Err("sql_unsupported");
+        };
+        if order.interpolate.is_some() || items.is_empty() {
+            return Err("sql_unsupported");
+        }
+        let mut keys = Vec::new();
+        for item in items {
+            let descending = match item.options.sort {
+                None | Some(OrderBySort::Asc) => false,
+                Some(OrderBySort::Desc) => true,
+                Some(OrderBySort::Using(_)) => return Err("sql_unsupported"),
             };
-            if !matches!(f.storage.as_str(), "pg_int2" | "pg_int4" | "pg_int8")
-                || !value.bytes().all(|b| b.is_ascii_digit())
-                || value.parse::<i64>().is_err()
+            // The PostgreSQL emitter retains its target's native NULL order.
+            if item.with_fill.is_some()
+                || item
+                    .options
+                    .nulls_first
+                    .is_some_and(|first| first != descending)
             {
                 return Err("sql_unsupported");
             }
-            let operator = match op {
-                BinaryOperator::Eq => "==",
-                BinaryOperator::NotEq => "!=",
-                BinaryOperator::Gt => ">",
-                BinaryOperator::GtEq => ">=",
-                BinaryOperator::Lt => "<",
-                BinaryOperator::LtEq => "<=",
-                _ => return Err("sql_unsupported"),
+            let index = match &item.expr {
+                Expr::Identifier(id) => {
+                    let label = identifier(id)?;
+                    // A token such as WHERE or ALL can look like a column in
+                    // this parser even when PostgreSQL requires quotes here.
+                    if id.quote_style.is_none()
+                        && !matches!(
+                            label.as_str(),
+                            "id" | "name" | "count" | "sum" | "min" | "max"
+                        )
+                        && sqlparser::keywords::ALL_KEYWORDS
+                            .iter()
+                            .any(|k| k.eq_ignore_ascii_case(&label))
+                    {
+                        return Err("sql_identifier");
+                    }
+                    fields.iter().position(|f| f.name == label)
+                }
+                Expr::CompoundIdentifier(_) => {
+                    let column = self.resolve(&item.expr)?;
+                    origins.iter().position(|c| *c == Some(column))
+                }
+                _ => None,
+            }
+            .ok_or("sql_unsupported")?;
+            let key = match origins[index] {
+                Some(column) if !grouped => self.qualified(column),
+                _ => fields[index].name.clone(),
             };
-            Ok(format!("{} {operator} {value}", f.name))
+            let direction = if descending { "desc" } else { "asc" };
+            keys.push(format!("{key} {direction}"));
         }
-        _ => Err("sql_unsupported"),
+        Ok(keys.join(", "))
     }
 }
 
-fn count_star(function: &Function) -> bool {
-    let [name] = &function.name.0[..] else {
-        return false;
-    };
-    let FunctionArguments::List(args) = &function.args else {
-        return false;
-    };
-    name.as_ident()
-        .is_some_and(|id| identifier(id).as_deref() == Ok("count"))
-        && !function.uses_odbc_syntax
-        && matches!(function.parameters, FunctionArguments::None)
-        && args.duplicate_treatment.is_none()
-        && args.clauses.is_empty()
-        && matches!(
-            &args.args[..],
-            [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
-        )
-        && function.within_group.is_empty()
-        && function.filter.is_none()
-        && function.null_treatment.is_none()
-        && function.over.is_none()
+fn integer(field: &Field) -> bool {
+    matches!(field.storage.as_str(), "pg_int2" | "pg_int4" | "pg_int8")
 }
 
-fn candidate(
-    statement: &Query,
-    sources: &[Source],
-    query: &str,
-    database: &str,
-) -> Result<Candidate, &'static str> {
+fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block, &'static str> {
     let select = select_only(statement)?;
-    let (source_index, qualifier) = bind(select, sources, database)?;
-    let source = &sources[source_index];
-    let mut text = declarations(sources, query)?;
-    writeln!(text, "query {query}:\n    from {}", source.name).unwrap();
+    let mut text = String::new();
+    let mut scope = Scope {
+        sources,
+        bindings: Vec::new(),
+    };
+    scope.from(select, database, &mut text)?;
     if let Some(expr) = &select.selection {
-        writeln!(text, "    where {}", predicate(expr, source, &qualifier)?).unwrap();
+        writeln!(text, "    where {}", scope.condition(expr, false)?).unwrap();
     }
     let GroupByExpr::Expressions(group, modifiers) = &select.group_by else {
         return Err("sql_unsupported");
@@ -463,33 +770,45 @@ fn candidate(
     }
     let keys = group
         .iter()
-        .map(|expr| field(expr, source, &qualifier).map(|f| f.name.as_str()))
+        .map(|expr| scope.resolve(expr))
         .collect::<Result<Vec<_>, _>>()?;
     if !keys.is_empty() {
-        writeln!(text, "    group by {}", keys.join(", ")).unwrap();
+        let names = keys
+            .iter()
+            .map(|&k| scope.read(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(text, "    group by {names}").unwrap();
     }
     writeln!(text, "    select:").unwrap();
+    let mut fields = Vec::new();
+    let mut origins = Vec::new();
     let mut labels = BTreeSet::new();
-    let (mut aggregate, mut ungrouped) = (false, false);
     for item in &select.projection {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(e) => (e, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(identifier(alias)?)),
             _ => return Err("sql_unsupported"),
         };
-        let (value, label) = match expr {
-            Expr::Function(f) if count_star(f) => {
-                aggregate = true;
-                ("count()", "count")
+        let (value, label, storage, nullable) = match expr {
+            Expr::Function(f) => {
+                origins.push(None);
+                scope.aggregate(f)?
             }
             _ => {
-                let f = field(expr, source, &qualifier)?;
-                ungrouped |= !keys.contains(&f.name.as_str());
-                (f.name.as_str(), f.column.as_str())
+                let c = scope.resolve(expr)?;
+                let f = scope.field(c);
+                origins.push(Some(c));
+                (
+                    scope.read(c),
+                    f.column.clone(),
+                    f.storage.as_str(),
+                    f.nullable || scope.bindings[c.input].join == Some("left"),
+                )
             }
         };
-        let label = alias.as_deref().unwrap_or(label);
-        if !labels.insert(pietto_name(label)?.to_owned()) {
+        let label = alias.unwrap_or(label);
+        if !labels.insert(pietto_name(&label)?.to_owned()) {
             return Err("sql_output");
         }
         if label == value {
@@ -497,12 +816,55 @@ fn candidate(
         } else {
             writeln!(text, "        {label} = {value}").unwrap();
         }
+        fields.push(Field {
+            name: label.clone(),
+            column: label,
+            storage: storage.into(),
+            nullable,
+        });
     }
-    if ungrouped && (aggregate || !keys.is_empty()) {
+    let grouped = !keys.is_empty() || origins.contains(&None);
+    if grouped && origins.iter().flatten().any(|c| !keys.contains(c)) {
         return Err("sql_unsupported");
     }
-    Ok(Candidate { text, source_index })
+    if let Some(order) = &statement.order_by {
+        writeln!(
+            text,
+            "    order by {}",
+            scope.order(order, &fields, &origins, grouped)?
+        )
+        .unwrap();
+    }
+    Ok(Block {
+        text,
+        bindings: scope.bindings,
+        fields,
+    })
 }
+
+fn candidate(
+    statement: &Query,
+    sources: &[Source],
+    query: &str,
+    database: &str,
+) -> Result<Candidate, &'static str> {
+    if statement.with.is_some() {
+        return cte::translate(statement, sources, query, database);
+    }
+    let body = block(statement, sources, database)?;
+    debug_assert!(!body.fields.is_empty());
+    let mut text = declarations(sources, query)?;
+    writeln!(text, "query {query}:").unwrap();
+    text.push_str(&body.text);
+    Ok(Candidate {
+        text,
+        source_index: body.bindings[0].source_index,
+        bindings: body.bindings,
+    })
+}
+#[cfg(test)]
+#[path = "frontend/tests.rs"]
+mod joins;
 
 #[cfg(test)]
 mod tests {
@@ -626,7 +988,6 @@ mod tests {
             "SELECT qty, count(*) FROM app.lines",
             "SELECT qty, count(*) FROM app.lines GROUP BY line_id",
             "SELECT qty AS n, count(*) FROM app.lines GROUP BY n",
-            "SELECT count(qty) FROM app.lines",
             "SELECT count(*) FILTER (WHERE qty > 1) FROM app.lines",
             "SELECT count(*) OVER () FROM app.lines",
             "SELECT count(*) FROM app.lines GROUP BY qty HAVING count(*) > 0",
@@ -665,7 +1026,6 @@ mod tests {
             "qty = 1.5",
             "qty = '5'",
             "qty > line_id",
-            "qty > 1 AND qty < 4",
             r#""Note" = 3"#,
         ] {
             assert_eq!(
@@ -685,7 +1045,6 @@ mod tests {
             "SELECT DISTINCT qty FROM app.lines",
             "SELECT qty FROM ONLY app.lines",
             "SELECT qty FROM app.lines AS l(a,b,c)",
-            "SELECT qty FROM app.lines ORDER BY qty",
             "SELECT qty FROM app.lines LIMIT 1",
             "SELECT qty FROM app.lines UNION ALL SELECT qty FROM app.lines",
             "SELECT qty FROM app.lines JOIN app.lines l USING(line_id)",

@@ -18,9 +18,12 @@ const CONTRACT: usize = 1024 * 1024;
 const CONFIG: &str = "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\"]\n";
 
 fn digest(text: &str) -> String {
+    hex_digest(&Sha256::digest(text.as_bytes()))
+}
+fn hex_digest(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(text.as_bytes()) {
+    for byte in bytes {
         write!(hex, "{byte:02x}").unwrap();
     }
     hex
@@ -29,22 +32,39 @@ fn field(v: &Value) -> R<&str> {
     v.as_str().ok_or("contract_field")
 }
 
-fn sources(text: &str) -> R<Vec<Source>> {
+fn sources(text: &str, dialect: &str) -> R<Vec<Source>> {
     let c = input::parse(text.as_bytes())?;
-    if c["target"] != json!({"family":"postgres","release":"18.6"})
+    let release = match dialect {
+        "postgres" => "18.6",
+        "mysql" => "8.4.12",
+        "sqlite" => "3.53.1",
+        "duckdb" => "2.0.1",
+        _ => return Err("sql_dialect"),
+    };
+    if c["target"] != json!({"family":dialect,"release":release})
         || c["format"] != "pietto.emission-contract.v1"
     {
         return Err("contract_target");
     }
-    let [s] = c["sources"]
-        .as_array()
-        .ok_or("contract_sources")?
-        .as_slice()
-    else {
+    let items = c["sources"].as_array().ok_or("contract_sources")?;
+    if items.is_empty() || items.len() > 9 || (dialect != "postgres" && items.len() != 1) {
         return Err("contract_sources");
+    }
+    let scan = if dialect == "duckdb" {
+        "arrow_registration"
+    } else {
+        "relation_rows"
     };
+    items.iter().map(|s| source(s, scan)).collect()
+}
+
+fn source(s: &Value, scan: &str) -> R<Source> {
     let sel = &s["selector"];
-    if sel["kind"] != "source" || sel["module"] != "main.pietto" || s["scan"] != "relation_rows" {
+    if sel["kind"] != "source"
+        || sel["module"] != "main.pietto"
+        || s["scan"] != scan
+        || field(&s["relation"]["namespace"])?.is_empty()
+    {
         return Err("contract_source");
     }
     let mut fields = vec![];
@@ -65,12 +85,12 @@ fn sources(text: &str) -> R<Vec<Source>> {
             nullable: repr["nullable"].as_bool().ok_or("contract_nullable")?,
         });
     }
-    Ok(vec![Source {
+    Ok(Source {
         name: field(&sel["name"])?.into(),
         namespace: field(&s["relation"]["namespace"])?.into(),
         relation: field(&s["relation"]["name"])?.into(),
         fields,
-    }])
+    })
 }
 
 fn classify(text: &str, dialect: Option<&str>) -> (&'static str, Option<usize>) {
@@ -170,7 +190,7 @@ fn inventory(root: &Path, dialect: Option<&str>) -> R<Value> {
     )
 }
 
-fn checked(root: &str, query: &str) -> R<Value> {
+fn checked(root: &str, query: &str, dialect: &str) -> R<Value> {
     let (exit, out, err) = run(&["check", "--project", root, "--format", "json"]);
     if exit != 0 || !err.is_empty() || input::parse(&out)?["ok"] != true {
         return Err("candidate_check");
@@ -186,7 +206,7 @@ fn checked(root: &str, query: &str) -> R<Value> {
         "--name",
         query,
         "--dialect",
-        "postgres",
+        dialect,
         "--emission-contract",
         "contract.json",
         "--format",
@@ -217,20 +237,30 @@ fn dbt_input<'a>(dir: &std::fs::File, m: &'a Value, id: &str) -> R<(&'a str, &'a
     Ok((path, compiled, src))
 }
 
-fn candidate(
+struct Prepared {
+    dialect: String,
+    origin: std::path::PathBuf,
+    text: String,
+    query: String,
+    contract: String,
+    sql: String,
+    original: Option<String>,
+    source: Value,
+}
+fn prepare_for(
+    dialect: &str,
     root: &Path,
     model: Option<&str>,
     database: &str,
     contract: &Path,
     query: &str,
-    out: &Path,
-) -> R<Value> {
+) -> R<Prepared> {
     if database.is_empty() || database.len() > 63 || database.chars().any(char::is_control) {
         return Err("database");
     }
     let (parent, name) = files::split(contract).map_err(|_| "contract_path")?;
     let contract = files::read(&parent, name, CONTRACT).map_err(|_| "contract_file")?;
-    let sources = sources(&contract)?;
+    let sources = sources(&contract, dialect)?;
     let mut manifest_id = None;
     let mut original = None;
     let (path, sql, translated) = if let Some(id) = model {
@@ -239,7 +269,10 @@ fn candidate(
             files::read(&dir, "target/manifest.json", MANIFEST).map_err(|_| "dbt_manifest_file")?;
         let m = input::parse(text.as_bytes())?;
         let (path, compiled, src) = dbt_input(&dir, &m, id)?;
-        let parsed = frontend::translate(compiled, &sources, query, database)?;
+        let parsed = frontend::translate_pg(compiled, &sources, query, database, true)?;
+        if parsed.bindings.len() != 1 || sources.len() != 1 || dialect != "postgres" {
+            return Err("dbt_dependency");
+        }
         dbt::bind(&m, id, &sources[parsed.source_index], database)?;
         manifest_id = Some(digest(&text));
         original = Some(src);
@@ -250,11 +283,15 @@ fn candidate(
             return Err("sql_path");
         }
         let sql = files::read(&dir, name, SQL)?;
-        let parsed = frontend::translate(&sql, &sources, query, database)?;
+        let parsed = if dialect == "postgres" {
+            frontend::translate(&sql, &sources, query, database)?
+        } else {
+            frontend::direct::translate(&sql, &sources, query, dialect, database)?
+        };
         (name.to_owned(), sql, parsed)
     };
     let source = &sources[translated.source_index];
-    let text = &translated.text;
+
     let origin = if model.is_some() {
         root
     } else {
@@ -262,20 +299,61 @@ fn candidate(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
     };
-    files::publish(out, origin, |save, project| {
+    if (0..sources.len()).any(|i| !translated.bindings.iter().any(|b| b.source_index == i)) {
+        return Err("contract_sources");
+    }
+    let mut info = json!({"input_path_sha256":digest(root.to_str().ok_or("invalid_path")?),"file":path,"model":model,"manifest_sha256":manifest_id,"model_sha256":original.as_deref().map(digest),
+                      "sql_sha256":digest(&sql),"contract_sha256":digest(&contract),"database":database,
+                      "namespace":source.namespace,"relation":source.relation,"project_source":source.name});
+    if translated.bindings.len() > 1 {
+        info["occurrences"] = Value::Array(
+            translated
+                .bindings
+                .iter()
+                .map(|b| {
+                    let source = &sources[b.source_index];
+                    json!({"namespace":source.namespace,"relation":source.relation,
+              "project_source":source.name, "qualifier":b.qualifier,"binding":b.name,"join":b.join})
+                })
+                .collect(),
+        );
+    }
+    Ok(Prepared {
+        dialect: dialect.into(),
+        origin: origin.to_owned(),
+        text: translated.text,
+        query: query.to_owned(),
+        contract,
+        sql,
+        original,
+        source: info,
+    })
+}
+
+impl Prepared {
+    fn write(&self, save: &mut dyn FnMut(&'static str, &str) -> R<()>, project: &str) -> R<()> {
+        let Self {
+            text,
+            query,
+            contract,
+            sql,
+            original,
+            ..
+        } = self;
+
         let inputs = [
             ("pietto.toml", CONFIG),
             ("main.pietto", text.as_str()),
             ("contract.json", contract.as_str()),
-            ("original.sql", &sql),
+            ("original.sql", sql.as_str()),
         ];
         for (name, content) in inputs {
             save(name, content)?;
         }
-        if let Some(src) = &original {
+        if let Some(src) = original {
             save("model.sql", src)?;
         }
-        let artifact = checked(project, query)?;
+        let artifact = checked(project, query, &self.dialect)?;
         let emitted = field(&artifact["sql"])?;
         save("generated.sql", emitted)?;
         let mut columns = vec![];
@@ -285,9 +363,7 @@ fn candidate(
         let report = json!({
             "format":"pietto-review-trial","config_sha256":digest(CONFIG),
             "scope":"observed bytes only","project_freshness":"unknown","server_version":"unverified",
-            "source":{"input_path_sha256":digest(root.to_str().ok_or("invalid_path")?),"file":path,"model":model,"manifest_sha256":manifest_id,"model_sha256":original.as_deref().map(digest),
-                      "sql_sha256":digest(&sql),"contract_sha256":digest(&contract),"database":database,
-                      "namespace":source.namespace,"relation":source.relation,"project_source":source.name},
+            "source":self.source,
             "target":artifact["target"],"query":query,"parser":"sqlparser 0.64.0",
             "pietto_sha256":digest(text),"generated_sha256":digest(emitted),
             "columns":columns,"diagnostics":artifact["diagnostics"],"check":"passed","emission":"VERIFIED",
@@ -298,6 +374,12 @@ fn candidate(
             "review.json",
             &(serde_json::to_string_pretty(&report).map_err(|_| "review_json")? + "\n"),
         )
+    }
+}
+
+fn emit(prepared: Prepared, out: &Path) -> R<Value> {
+    files::publish(out, &prepared.origin, |save, project| {
+        prepared.write(save, project)
     })?;
     Ok(
         json!({"operation":"candidate","check":"passed","emission":"VERIFIED","review":"pending","equivalence":"unknown"}),
@@ -356,20 +438,33 @@ fn execute(args: &[String]) -> R<Value> {
         ["changes", path] => changes(Path::new(path)),
         ["scan", path] => inventory(Path::new(path), None),
         ["scan", path, dialect] => inventory(Path::new(path), Some(dialect)),
-        ["dbt-postgres", root, id, db, contract, query, out] => candidate(
-            Path::new(root),
-            Some(id),
-            db,
-            Path::new(contract),
-            query,
+        ["dbt-postgres", root, id, db, contract, query, out] => emit(
+            prepare_for(
+                "postgres",
+                Path::new(root),
+                Some(id),
+                db,
+                Path::new(contract),
+                query,
+            )?,
             Path::new(out),
         ),
-        ["postgres", file, db, contract, query, out] => candidate(
-            Path::new(file),
-            None,
+        [
+            dialect @ ("postgres" | "mysql" | "sqlite" | "duckdb"),
+            file,
             db,
-            Path::new(contract),
+            contract,
             query,
+            out,
+        ] => emit(
+            prepare_for(
+                dialect,
+                Path::new(file),
+                None,
+                db,
+                Path::new(contract),
+                query,
+            )?,
             Path::new(out),
         ),
         _ => Err("usage"),

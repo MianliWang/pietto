@@ -1,8 +1,8 @@
 # Review a legacy SQL query with Pietto
 
-Start with a read-only inventory. Then choose one PostgreSQL query and a
-matching source contract. The experimental `pietto-import` binary creates
-a new Pietto project for review and leaves the old repository in place.
+Start with a read-only inventory. Then choose one query and a matching
+source contract. The experimental `pietto-import` binary creates a new Pietto
+project for review on the same target and leaves the old repository in place.
 Keep running the existing pipeline until you have independently checked the
 result, permissions and downstream consumers.
 
@@ -58,6 +58,62 @@ The scan can return `parsed_unbound`, but conversion rejects the wildcard
 with `sql_unsupported`. List the intended columns explicitly after checking
 their names and order. Keep unsupported queries in the existing project.
 
+## Check which rows survive a join
+
+For plain PostgreSQL, try a second report with the same contract. Each
+line with at least one unit should appear once per matching line of two
+or more units in its order. Keep the original line if nothing matches.
+
+```sh
+cat > "$work/legacy/matches.sql" <<'SQL'
+WITH larger AS (
+    SELECT order_id, qty FROM app.lines WHERE qty >= 2
+)
+SELECT a.order_id, b.qty AS matching_qty
+FROM app.lines AS a
+LEFT JOIN larger AS b ON a.order_id = b.order_id
+WHERE a.qty >= 1
+ORDER BY order_id ASC NULLS LAST
+SQL
+pietto_import postgres "$work/legacy/matches.sql" warehouse \
+    examples/projects/postgres/contract.json matching_lines "$work/reviews/matches"
+```
+
+The CTE becomes a local `let larger:` in `main.pietto`. The filter
+`qty >= 2` stays inside that block. An order with just one line of one
+unit produces a row with NULL `matching_qty`. Moving the filter to
+`WHERE b.qty >= 2` after the join would lose that row. An order with
+two qualifying two-unit lines produces four rows, including self-matches.
+
+When the SQL mentions more than one physical input occurrence,
+`review.json` lists them in `source.occurrences`. The example reads
+`app.lines` twice. Each reference to a physical source appears where
+written, first in CTE declaration order and then in the outer query.
+Read the local bindings in `main.pietto` for joins involving a CTE.
+
+## Try other targets
+
+Use the same shell and [example projects](../../examples/projects).
+These targets accept direct columns and aliases from one input.
+
+```sh
+echo 'SELECT e.seq, e.delta_cents AS amount FROM app.entries AS e' > "$work/legacy/deltas.sql"
+pietto_import mysql "$work/legacy/deltas.sql" app \
+    examples/projects/mysql/contract.json deltas "$work/reviews/mysql"
+
+echo 'SELECT wait_minutes AS minutes FROM visits' > "$work/legacy/waits.sql"
+pietto_import duckdb "$work/legacy/waits.sql" arrow \
+    examples/projects/duckdb/contract.json waits "$work/reviews/duckdb"
+
+echo 'SELECT id, occurred_at FROM main.events' > "$work/legacy/times.sql"
+pietto_import sqlite "$work/legacy/times.sql" main \
+    examples/projects/sqlite/contract.json times "$work/reviews/sqlite"
+```
+
+DuckDB uses the Arrow registration key `visits`. The generated SQL
+expects the compiler's Arrow input layout. Check both registrations
+against the same data when comparing the two queries.
+
 ## Read an inventory
 
 `scan PATH [DIALECT]` accepts a SQL file or directory. Choose `postgres`,
@@ -98,8 +154,10 @@ pietto_import dbt-postgres "$dbt_root" model.trial.report warehouse \
 Set `dbt_root` to your project path and use its exact model ID and contract.
 The example expects a project-owned SQL view whose query uses
 `FROM {{ source('shop', 'lines') }} AS l`. That source must resolve to
-`"warehouse"."app"."lines"` in the compiled SQL. Only one literal source
-call is eligible. The rest of the SQL must match exactly.
+`"warehouse"."app"."lines"` in the compiled SQL. The model must use
+one literal source call, one table occurrence and a one-source contract.
+The rest of the SQL must match exactly. The dbt command rejects `WITH`
+and joins, including a second occurrence of the same source.
 
 `snapshot_matches_files` records agreement between the manifest, the model
 and the compiled file. The model comparison normalizes line endings and
@@ -113,30 +171,73 @@ materialization, scheduling, tests and grants.
 
 ## Check the limits
 
-Use a [PostgreSQL emission contract](../../docs/project-package.md#writing-a-contract-for-an-existing-database)
-for release 18.6 with one `relation_rows` source in `main.pietto`.
-Supply field order, physical names, storage, nullability and premises.
-The tool cannot verify the server version or database contents. Review
-those facts separately. The example contract applies only to its example
-schema.
+Use an [emission contract](../../docs/project-package.md#writing-a-contract-for-an-existing-database)
+for the selected target. The argument immediately after the SQL file
+identifies the database or namespace. No server is contacted to check it.
 
-Candidates use one schema-qualified relation. A three-part name must match
-the supplied database. Supported forms include direct columns and aliases,
-one integer-column comparison with a nonnegative signed 64-bit literal or
-a column NULL test, and `COUNT(*)` with optional direct grouping keys.
-The pilot rejects joins, CTEs, ordering, limits, windows, arithmetic and
-unmapped storage such as `pg_numeric`. Conversion must also pass the
-ordinary Pietto project checks and PostgreSQL emitter.
+| Command | Contract release | Argument | Physical input in SQL |
+| --- | --- | --- | --- |
+| `postgres` | 18.6 | Database name | `schema.table` or `database.schema.table` with matching database |
+| `mysql` | 8.4.12 | Database name | `database.table` |
+| `duckdb` | 2.0.1 | `arrow` | Bare registration name |
+| `sqlite` | 3.53.1 | `main` | `main.table` |
+
+In the contract, give each physical input one source selector
+with module `main.pietto`. Use
+`arrow_registration` for DuckDB and `relation_rows` elsewhere. Supply
+field order, physical names, storage, nullability and premises. Unused
+sources and ambiguous bindings fail. Mappings include selected integer,
+boolean, text, float, date, timestamp, UUID and byte storages, plus
+JSON outside SQLite. Unmapped storage such as `pg_numeric` blocks the
+whole contract, even on an unselected field.
+
+Use one SELECT with unique output labels. Identifiers must fit 63 ASCII
+characters, starting with a letter or underscore and continuing with
+letters, digits or underscores. Some keywords are reserved. Wildcards
+in the projection, arithmetic, DISTINCT, HAVING, windows, set operations
+and limits are outside the conversion scope.
+
+For **MySQL, DuckDB and SQLite**, select only direct columns from one
+input. Match physical names and qualifiers exactly. Use backticks for
+quoted MySQL identifiers and double quotes for DuckDB and SQLite. Labels
+must remain distinct ignoring ASCII case. Omit comments, filters, joins,
+grouping, functions, ordering and CTEs.
+
+For **plain PostgreSQL**, supply one to nine sources. Unquoted SQL
+names fold to lowercase. Double quotes preserve case.
+
+- Use `JOIN`, `INNER JOIN` or `LEFT [OUTER] JOIN`. Qualify columns in a
+  joined block and use distinct aliases for self-joins. Each `ON` term
+  must equate an integer column of the new input with one from an earlier
+  input. Combine terms with `AND`.
+- In `WHERE`, combine column NULL tests and integer comparisons with
+  `AND`. Put the integer column on the left and a nonnegative signed
+  64-bit integer literal on the right.
+- Group by direct input columns. Aggregates include `COUNT(*)`,
+  `COUNT(column)`, integer `MIN` and `MAX`, and `SUM` on `pg_int2` or
+  `pg_int4`. PostgreSQL returns numeric for `SUM(bigint)`, so the tool
+  refuses that conversion. The compiler can also refuse a combination
+  such as counting a right-hand column after a left join.
+- Order the outer result by output labels or qualified projected columns.
+  Use the native NULL placement, last for ascending and first for descending.
+- Up to eight nonrecursive CTEs can refer to earlier blocks. Use every
+  block. Omit nested `WITH`, CTE column lists, materialization directives
+  and ordering inside a CTE.
+
+Each candidate must also pass normal Pietto project checks and SQL
+emission for its target. A failed check or emission leaves no candidate.
 
 Use UTF-8 files and ordinary paths without parent traversal, symlinks or
 hard-linked inputs. Keep each SQL file within 64 KiB and 256 non-whitespace
-tokens. The parser also limits nesting and joins. The manifest limit is
+tokens. The parser limits nesting and accepts at most eight JOIN tokens
+across the whole query. The manifest limit is
 16 MiB and the contract limit is 1 MiB. Large scans have additional
 directory, file count and byte limits.
 
 ## Review changes before switching
 
 Choose a private, existing output parent outside the legacy repository.
+Reserve names beginning with `.pietto-` for staging.
 Keep it idle during generation. The tool refuses an existing destination.
 The candidate contains `pietto.toml`, `main.pietto`, `contract.json`,
 `original.sql`, `generated.sql` and `review.json`. For dbt, `original.sql`
