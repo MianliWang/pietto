@@ -14,3 +14,6 @@ pub fn run(args: &[&str]) -> (i64, Vec<u8>, Vec<u8>) {
         cli::capture(|| cli::main(Some(args.iter().map(|s| (*s).into()).collect())))
     })
 }
+
+pub mod context;
+pub mod input;

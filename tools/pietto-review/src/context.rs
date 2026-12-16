@@ -1,0 +1,494 @@
+//! Project review adapter. The caller owns the fixed target and permission
+//! to disclose it. Only the operation can vary between requests.
+use serde_json::{Value, json};
+
+const MAX_DOCUMENT: usize = 1024 * 1024;
+const MAX_ITEMS: usize = 64;
+const MAX_RELATED: usize = 8;
+
+fn path(value: &str, root: bool) -> bool {
+    if root && value == "." {
+        return true;
+    }
+    if value.len() > 4096 || value.contains(['\\', ':']) || value.chars().any(char::is_control) {
+        return false;
+    }
+    let relative = if root {
+        value
+            .strip_prefix('/')
+            .or_else(|| value.strip_prefix("./"))
+            .unwrap_or(value)
+    } else {
+        value
+    };
+    relative.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && part.trim() == part && !part.starts_with('-')
+    })
+}
+
+pub fn valid_target(
+    project: &str,
+    module: &str,
+    query: &str,
+    dialect: &str,
+    contract: &str,
+) -> bool {
+    path(project, true)
+        && path(module, false)
+        && path(contract, false)
+        && matches!(dialect, "postgres" | "mysql" | "duckdb" | "sqlite")
+        && (1..=4096).contains(&query.len())
+        && !query.as_bytes()[0].is_ascii_digit()
+        && query
+            .bytes()
+            .all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+pub fn report(
+    operation: &str,
+    project: &str,
+    module: &str,
+    query: &str,
+    dialect: &str,
+    contract: &str,
+    detailed: bool,
+) -> Value {
+    if !matches!(operation, "check" | "compile")
+        || !valid_target(project, module, query, dialect, contract)
+    {
+        return json!({"status":"INVALID_REQUEST"});
+    }
+    let captured = if operation == "check" {
+        crate::run(&["check", "--project", project, "--format", "json"])
+    } else {
+        crate::run(&[
+            "emit-sql",
+            "--project",
+            project,
+            "--module",
+            module,
+            "--kind",
+            "query",
+            "--name",
+            query,
+            "--dialect",
+            dialect,
+            "--emission-contract",
+            contract,
+            "--format",
+            "json",
+        ])
+    };
+    summarize(operation, captured, detailed).unwrap_or_else(|| json!({"status":"UNKNOWN"}))
+}
+
+// Restrict codes to the reviewed check / emission families of docs/spec/diagnostics.md.
+// An unfamiliar code never becomes a new free-text channel.
+fn code(value: &Value) -> Option<&str> {
+    let text = value.as_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() != 9 || !text.starts_with("PIE-") || !bytes[5..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = text.get(5..)?.parse::<u16>().ok()?;
+    let known = match bytes[4] {
+        b'B' => (1000..=1008).contains(&number),
+        b'I' => number == 1000,
+        b'P' => matches!(number, 1000 | 1003..=1009 | 1011..=1012),
+        b'S' => matches!(number,
+            2001..=2006 | 2102..=2107 | 2110..=2113 | 2202 | 2301..=2388 |
+            2391..=2392 | 2395..=2399 | 2401..=2402 | 2501..=2504 |
+            2601..=2604 | 2701..=2708 | 2801..=2807),
+        _ => false,
+    };
+    known.then_some(text)
+}
+
+fn location(value: &Value) -> Value {
+    let mut result = json!({});
+    for name in ["line", "column", "end_line", "end_column"] {
+        if let Some(n) = value[name]
+            .as_u64()
+            .filter(|v| (1..=u32::MAX as u64).contains(v))
+        {
+            result[name] = json!(n);
+        }
+    }
+    result
+}
+
+fn items(rows: &[Value], truncated: &mut bool) -> Vec<Value> {
+    *truncated |= rows.len() > MAX_ITEMS;
+    rows.iter()
+        .take(MAX_ITEMS)
+        .map(|item| {
+            let mut out =
+                json!({"code":code(&item["code"]),"location":location(&item["location"])});
+            if let Some(s @ ("error" | "warning" | "info")) = item["severity"].as_str() {
+                out["severity"] = json!(s);
+            }
+            // Diagnostics wrap a location. Blockers carry it directly.
+            if let Some(related) = item["related_locations"]
+                .as_array()
+                .or_else(|| item["related"].as_array())
+                .filter(|a| !a.is_empty())
+            {
+                *truncated |= related.len() > MAX_RELATED;
+                out["related_locations"] = Value::Array(
+                    related
+                        .iter()
+                        .take(MAX_RELATED)
+                        .map(|r| location(r.get("location").unwrap_or(r)))
+                        .collect(),
+                );
+            }
+            out
+        })
+        .collect()
+}
+
+fn summarize(
+    operation: &str,
+    (exit, stdout, stderr): (i64, Vec<u8>, Vec<u8>),
+    detailed: bool,
+) -> Option<Value> {
+    // Capture still uses the CLI's own project and presentation budgets.
+    if !stderr.is_empty() || stdout.len() > MAX_DOCUMENT {
+        return None;
+    }
+    let doc = crate::input::parse(&stdout).ok()?;
+    let diagnostics = doc["diagnostics"].as_array()?;
+    if exit == 0 && diagnostics.iter().any(|d| d["severity"] == "error") {
+        return None;
+    }
+    let (status, blockers, errors): (&str, &[Value], usize) = match operation {
+        "check"
+            if doc["schema_version"] == 2
+                && doc["mode"] == "project"
+                && doc["command"] == "check" =>
+        {
+            let errors = doc["cli_errors"].as_array()?.len();
+            let status = match (exit, doc["ok"].as_bool()?, errors) {
+                (0, true, 0) => "CHECKED",
+                (1, false, 0) => "BLOCKED",
+                (2, false, 1..) => "INPUT_REJECTED",
+                _ => return None,
+            };
+            (status, &[], errors)
+        }
+        "compile" => match (exit, doc["format"].as_str()?, doc["status"].as_str()?) {
+            (0, "pietto.sql-emission.v1" | "pietto.sql-emission.v2", "VERIFIED")
+                if doc["sql"]
+                    .as_str()
+                    .is_some_and(|sql| !sql.trim().is_empty())
+                    && doc.get("blockers").is_none()
+                    && doc.get("cli_errors").is_none() =>
+            {
+                ("VERIFIED", &[], 0)
+            }
+            (1, "pietto.sql-emission.v1", "BLOCKED")
+            | (2, "pietto.sql-emission.v1", "INPUT_REJECTED")
+                if doc.get("sql").is_none() =>
+            {
+                (
+                    doc["status"].as_str()?,
+                    doc["blockers"].as_array()?,
+                    doc["cli_errors"].as_array()?.len(),
+                )
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut truncated = false;
+    let brief = items(diagnostics, &mut truncated);
+    let blocked = items(blockers, &mut truncated);
+    let mut out = json!({
+        "status": status, "exit": exit,
+        "diagnostic_count": diagnostics.len(), "diagnostics": brief,
+        "blocker_count": blockers.len(), "blockers": blocked,
+        "cli_error_count": errors, "truncated": truncated,
+    });
+    if detailed {
+        out["document"] = doc;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+    const EXAMPLE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/projects/postgres"
+    );
+    fn invoke(op: &str, root: &str, detail: bool) -> Value {
+        report(
+            op,
+            root,
+            "main.pietto",
+            "order_totals",
+            "postgres",
+            "contract.json",
+            detail,
+        )
+    }
+
+    #[test]
+    fn detailed_documents_match_cli() {
+        let root = fs::canonicalize(EXAMPLE).unwrap();
+        let root = root.to_str().unwrap();
+        for (op, status, args) in [
+            (
+                "check",
+                "CHECKED",
+                vec!["check", "--format", "json", "--project", root],
+            ),
+            (
+                "compile",
+                "VERIFIED",
+                vec![
+                    "emit-sql",
+                    "--format",
+                    "json",
+                    "--project",
+                    root,
+                    "--dialect",
+                    "postgres",
+                    "--emission-contract",
+                    "contract.json",
+                    "--kind",
+                    "query",
+                    "--name",
+                    "order_totals",
+                    "--module",
+                    "main.pietto",
+                ],
+            ),
+        ] {
+            let (exit, bytes, err) = crate::run(&args);
+            assert_eq!(exit, 0);
+            assert!(err.is_empty());
+            let mut detail = invoke(op, root, true);
+            assert_eq!(detail["status"], status);
+            assert_eq!(
+                detail.as_object_mut().unwrap().remove("document").unwrap(),
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            );
+            assert_eq!(detail, invoke(op, root, false));
+            assert_eq!(detail["diagnostic_count"], 0);
+            assert!(!detail.to_string().contains("order_"));
+        }
+        let missing = report(
+            "compile",
+            root,
+            "main.pietto",
+            "private_query",
+            "postgres",
+            "contract.json",
+            false,
+        );
+        assert_eq!(missing["status"], "INPUT_REJECTED");
+        assert_eq!(missing["cli_error_count"], 1);
+        assert!(!missing.to_string().contains("private"));
+    }
+
+    #[test]
+    fn warnings_and_errors_keep_coordinates_without_names() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pietto-context-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let tmp = Temp(dir);
+        let root = tmp.0.to_str().unwrap();
+        for name in ["pietto.toml", "contract.json"] {
+            fs::copy(PathBuf::from(EXAMPLE).join(name), tmp.0.join(name)).unwrap();
+        }
+        let source = r#"shape Line:
+    order_id: Int
+    qty: Int
+    unit_cents: Int
+source lines: Line = postgres.table("app.lines")
+query order_totals:
+    from lines
+    let private_alias = lines
+    left join private_alias on lines.order_id == private_alias.order_id
+    where private_alias.qty > 4321
+    select lines.order_id
+"#;
+        let file = tmp.0.join("main.pietto");
+        fs::write(&file, source).unwrap();
+        for (op, status) in [("check", "CHECKED"), ("compile", "VERIFIED")] {
+            let detailed = invoke(op, root, true);
+            assert_eq!(detailed["status"], status, "{detailed}");
+            let brief = invoke(op, root, false);
+            assert_eq!(brief["diagnostic_count"], 1);
+            let warning = &brief["diagnostics"][0];
+            assert_eq!(warning["code"], "PIE-S2383");
+            assert_eq!(warning["severity"], "warning");
+            for key in ["line", "column", "end_line", "end_column"] {
+                assert_eq!(
+                    warning["location"][key],
+                    detailed["document"]["diagnostics"][0]["location"][key]
+                );
+            }
+            assert!(warning["location"]["line"].is_number());
+            for hidden in [
+                "private_alias",
+                "lines",
+                "4321",
+                "main.pietto",
+                "order_totals",
+                root,
+            ] {
+                assert!(!brief.to_string().contains(hidden));
+            }
+        }
+        fs::write(
+            file,
+            source.replace("private_alias.qty", "private_alias.unknown_field"),
+        )
+        .unwrap();
+        for op in ["check", "compile"] {
+            let brief = invoke(op, root, false);
+            assert_eq!(brief["status"], "BLOCKED", "{brief}");
+            assert_eq!(brief["exit"], 1);
+            assert_eq!(brief["diagnostics"][0]["severity"], "error");
+            assert!(!brief.to_string().contains("unknown_field"));
+        }
+    }
+
+    fn check_doc(diags: Value) -> Value {
+        json!({"schema_version":2,"command":"check","mode":"project","ok":true,
+            "diagnostics":diags,"cli_errors":[]})
+    }
+    #[test]
+    fn unfamiliar_fields_do_not_escape_and_lists_are_bounded() {
+        let d = json!({"code":"PIE-S9999","severity":"private","message":"private",
+            "location":{"path":"private","line":2,"column":"private","end_line":-1},
+            "related_locations":vec![json!({"location":{"line":5,"column":4,"path":"private"}});MAX_RELATED+1]});
+        let doc = check_doc(json!(vec![d; MAX_ITEMS + 1]));
+        let out = summarize(
+            "check",
+            (0, serde_json::to_vec(&doc).unwrap(), vec![]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["truncated"], true);
+        assert_eq!(out["diagnostic_count"], MAX_ITEMS + 1);
+        assert_eq!(out["diagnostics"].as_array().unwrap().len(), MAX_ITEMS);
+        assert_eq!(out["diagnostics"][0]["location"], json!({"line":2}));
+        let related = out["diagnostics"][0]["related_locations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(related.len(), MAX_RELATED);
+        assert_eq!(related[0], json!({"line":5,"column":4}));
+        for text in ["private", "PIE-S9999"] {
+            assert!(!out.to_string().contains(text));
+        }
+    }
+    #[test]
+    fn blockers_keep_only_coordinates_and_known_codes() {
+        let doc = json!({
+            "format":"pietto.sql-emission.v1","status":"BLOCKED","diagnostics":[],"cli_errors":[],
+            "blockers":[{
+                "code":"PIE-B1003","location":{"line":3,"column":5,"path":"private"},
+                "related":[{"path":"private","line":12,"column":7}],
+                "subject":{"detail":"private"},"suggestion":"private"
+            }]
+        });
+        let brief = summarize(
+            "compile",
+            (1, serde_json::to_vec(&doc).unwrap(), vec![]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            brief["blockers"],
+            json!([{
+                "code":"PIE-B1003","location":{"line":3,"column":5},
+                "related_locations":[{"line":12,"column":7}]
+            }])
+        );
+        assert_eq!(brief["blocker_count"], 1);
+        assert!(!brief.to_string().contains("private"));
+    }
+
+    #[test]
+    fn unknown_or_oversized_results_never_become_successes() {
+        let ok = serde_json::to_vec(&check_doc(json!([]))).unwrap();
+        for capture in [
+            (1, ok.clone(), vec![]),
+            (
+                0,
+                serde_json::to_vec(&check_doc(json!([{"severity":"error"}]))).unwrap(),
+                vec![],
+            ),
+            (0, ok, b"private".to_vec()),
+            (0, b"private".to_vec(), vec![]),
+            (0, vec![b' '; MAX_DOCUMENT + 1], vec![]),
+            (0, br#"{"status":"new","diagnostics":[]}"#.to_vec(), vec![]),
+        ] {
+            assert!(summarize("check", capture, true).is_none());
+        }
+        for doc in [
+            json!({"format":"pietto.sql-emission.v1","status":"VERIFIED","diagnostics":[]}),
+            json!({"format":"pietto.sql-emission.v1","status":"VERIFIED","diagnostics":[],"sql":"x","blockers":[{}]}),
+            json!({"format":"pietto.sql-emission.v3","status":"VERIFIED","diagnostics":[],"sql":"x"}),
+        ] {
+            assert!(
+                summarize(
+                    "compile",
+                    (0, serde_json::to_vec(&doc).unwrap(), vec![]),
+                    false
+                )
+                .is_none()
+            );
+        }
+    }
+    #[test]
+    fn arguments_cannot_select_options_or_other_paths() {
+        let fixed = [
+            "check",
+            ".",
+            "main.pietto",
+            "q",
+            "postgres",
+            "contract.json",
+        ];
+        for index in 0..fixed.len() {
+            for value in [
+                "--output",
+                "--output=secret",
+                "-o",
+                "--",
+                "../secret",
+                "a/../b",
+                "a//b",
+                "a/--output",
+                "\\tmp",
+                "a\0b",
+                "a\nb",
+                "",
+            ] {
+                let mut args = fixed;
+                args[index] = value;
+                let [op, project, module, query, dialect, contract] = args;
+                assert_eq!(
+                    report(op, project, module, query, dialect, contract, true),
+                    json!({"status":"INVALID_REQUEST"})
+                );
+            }
+        }
+        for input in ["/absolute", "C:/data", "./other", "/", "a/.", "a/.."] {
+            assert!(!path(input, false));
+        }
+        assert!(path("a b/project", true));
+        assert!(path("models/main.pietto", false));
+    }
+}

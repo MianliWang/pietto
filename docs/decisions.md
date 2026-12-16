@@ -2768,3 +2768,9 @@ The owner chose optional disk reuse as well as session reuse for
 Revalidate inputs every time. Retain only successful output under an
 explicit request. Ordinary commands and Python functions remain stateless.
 Keep packages outside the cache until a complete binding is available.
+
+For [MCP](phases/phase-98/route.md) the owner chose a local read-only
+adapter to existing operations. The launcher fixes the inputs and the
+disclosure level. The review skill remains independent. The recursive,
+multi-provider and policy work ends with runnable counterexamples and
+acceptance criteria. Writes, continuous queries and AI actions stay closed.
