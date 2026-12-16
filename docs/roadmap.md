@@ -699,7 +699,7 @@ before its owner's Gate 1 takes it.
 | dbt export beyond its alpha ([dbt export](spec/dbt-export-v1.md)): data tests, `ref()` between models, a key outside the output, `uuid` columns, MySQL and SQLite, JSON or a Python API, a macOS writer | the export owner, each with the trigger of Phase84's deferral rows; data tests return to the owner at Phase84's completion audit (PL.161 EQ4 A) |
 | Wildcard imports, `constraint` and `derive` exports, qualified calls | the module owner, until a Gate 1 admits one (D74.12) |
 | Conversions other than `Float(value)` and `Text(value)` of an `Int` | their later owner; unscheduled |
-| SQL-to-Pietto conversion | the tentative candidate 105 below |
+| SQL-to-Pietto conversion | the limited [offline trial](phases/phase-105/route.md) and proposed follow-up below |
 | SQLite RIGHT, FULL, CROSS and asof JOINs, a JOIN to a query or relation `let`, other `on` forms, `Float` keys, relationship matches, single-match obligations and `any` and `not any` reads; `qualify`, `lag`, `lead`, `ntile`, the value functions, `percent_rank`, `cume_dist`, a window `avg`, named windows, windows over grouped or joined rows, a window `sum` in another frame and `count()` with no partition or order key in a frame other than the default | a later SQLite Gate 1 with a use case; each untaken one a Phase82 freeze input (D78.14; [second tier record](phases/phase-78/route.md#b2-second-tier-record)) |
 | SQLite run-time guarded and `Float` arithmetic, `/` and `%`, and arithmetic that reads a parameter; arithmetic in `having`, SQLite emission of arithmetic arguments to `min` or `max`, and `abs` in an aggregate's argument; `Text` that holds NUL; SQLite bundles, saved results, relay, jobs and R2; other SQLite builds and platforms; the SQLite capability-facts profile | a later Gate 1 with a use case for the arithmetic; the owner for what `check` refuses, since opening it changes the `check` that every target shares (D78.15 (1), P5 of the [second tier stops](phases/phase-78/route.md#b2-second-tier-order-and-stop-points)); a later SQLite execution Gate 1 for NUL; the later execution and recovery owners; the Phase82 support matrix, where each is not qualified; the editor capability-facts Gate 1; each untaken one a Phase82 freeze input ([B2 deferred owners](phases/phase-78/route.md#b2-deferred-owners)) |
 | The MySQL project `sum(Int)` forms that MC did not open | no target: an approved exception listed under J12 (3) in each release, and the Phase82 freeze ledger's MC.10 row (D77.76, MC.10; [MC completion audit](mysql-catchup/completion-audit.md#handoff)) |
@@ -814,21 +814,21 @@ depends on recursion, multiple providers, policies or side effects.
 
 | Tentative phase | Owner |
 | ---: | --- |
-| 91 | Require a sufficient invalidation argument before any cross-call state or incremental Project IR. See [the first review](phases/phase-91/completion-audit.md). |
+| 91 | Keep [reuse](phases/phase-91/completion-audit.md) local to explicit project batches. Require complete manifest, lock and package evidence before caching package results. Incremental Project IR needs a separate invalidation argument. |
 | 92 | Recursive relations, fixpoints, iterative planning, and bounded recursive provenance |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Cloud/federation semantics, planning, and transport |
 | 95 | DML, DDL, and migrations |
 | 96 | Governance and security policy semantics |
 | 97 | Continuous/streaming query semantics distinct from finite-result streaming |
-| 98 | MCP compile and context (check and compile only) |
+| 98 | Recheck [MCP review](phases/phase-98/route.md) when the CLI, protocol or disclosure rules change. |
 | 99 | Recheck the [review skill](phases/phase-99/route.md) when the CLI workflow changes. |
 | 100 | Controlled AI actions |
 | 101 | Metrics and analysis models |
 | 102 | Nested extensions |
 | 103 | Remaining function and semantic gaps |
 | 104 | User model tests and drift |
-| 105 | Evaluate whole-report migration effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding conversion. |
+| 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding the [trial](phases/phase-105/route.md) to more versions or targets. |
 | 106 | Result browsing and multi-host presentation |
 
 Compiler acceptance, private capability facts, backend support, database

@@ -1,0 +1,342 @@
+//! Drive the review binary through its public commands. All SQL and dbt files
+//! are synthetic. A separate compiler call reopens each published project.
+#![forbid(unsafe_code)]
+
+#[path = "../src/bin/pietto-import/manifest_fixture.rs"]
+mod fixture;
+
+use fixture::{ID, UP, sample};
+use pietto_review::run;
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
+
+const CONTRACT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/projects/postgres/contract.json"
+));
+const SQL: &str = "-- Old report\nSELECT l.order_id, COUNT(*) AS n FROM app.lines AS l WHERE l.qty >= 2 GROUP BY l.order_id;\n";
+const PLAIN: &[&str] = &[
+    "postgres",
+    "legacy/report.sql",
+    "warehouse",
+    "contract.json",
+    "report",
+    "reviews/first",
+];
+const DBT: &[&str] = &[
+    "dbt-postgres",
+    "legacy",
+    ID,
+    "warehouse",
+    "contract.json",
+    "report",
+    "reviews/first",
+];
+const SCAN: &[&str] = &["scan", "legacy", "postgres"];
+const CHANGES: &[&str] = &["changes", "reviews/first"];
+const RAW: &str = "legacy/models/report.sql";
+const BUILT: &str = "legacy/target/compiled/trial/models/report.sql";
+const MANIFEST: &str = "legacy/target/manifest.json";
+
+struct Workspace(PathBuf);
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+impl Workspace {
+    fn new(test: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("pietto-import-{}-{test}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let space = Self(root);
+        for dir in ["legacy", "reviews"] {
+            fs::create_dir(space.0.join(dir)).unwrap();
+        }
+        space.write("contract.json", CONTRACT);
+        space
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        fs::write(self.0.join(path), content).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn dbt(&self) {
+        let m = sample();
+        fs::create_dir_all(self.0.join("legacy/models")).unwrap();
+        fs::create_dir_all(self.0.join("legacy/target/compiled/trial/models")).unwrap();
+        self.write("legacy/dbt_project.yml", "name: trial\n");
+        self.write(MANIFEST, &m.to_string());
+        let raw = m["nodes"][ID]["raw_code"].as_str().unwrap();
+        self.write(RAW, &format!("{}\r\n", raw.replace('\n', "\r\n")));
+        self.write(BUILT, m["nodes"][ID]["compiled_code"].as_str().unwrap());
+    }
+
+    fn invoke(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_pietto-import"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let out = self.invoke(args);
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{args:?}: {out:?}"
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn refuses(&self, args: &[&str], code: &str) {
+        let out = self.invoke(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            json!({"error":code})
+        );
+    }
+
+    fn no_candidate(&self) {
+        // The parent must also be free of any partially staged directories.
+        assert!(
+            fs::read_dir(self.0.join("reviews"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    fn review(&self, labels: &[&str]) -> Value {
+        let root = self.0.join("reviews/first");
+        let project = root.to_str().unwrap();
+        let check = |args: &[&str]| -> Value {
+            let (exit, out, err) = run(args);
+            assert_eq!(exit, 0, "{args:?}");
+            assert!(err.is_empty());
+            serde_json::from_slice(&out).unwrap()
+        };
+        assert_eq!(
+            check(&["check", "--project", project, "--format", "json"])["ok"],
+            true
+        );
+        let emitted = check(&[
+            "emit-sql",
+            "--project",
+            project,
+            "--module",
+            "main.pietto",
+            "--kind",
+            "query",
+            "--name",
+            "report",
+            "--dialect",
+            "postgres",
+            "--emission-contract",
+            "contract.json",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(emitted["status"], "VERIFIED");
+        assert_eq!(emitted["sql"], self.read("reviews/first/generated.sql"));
+        let review = pietto_review::context::report(
+            "compile",
+            project,
+            "main.pietto",
+            "report",
+            "postgres",
+            "contract.json",
+            true,
+        );
+        assert_eq!(review["document"], emitted);
+        assert_eq!(self.read("reviews/first/contract.json"), CONTRACT);
+        let report: Value = serde_json::from_str(&self.read("reviews/first/review.json")).unwrap();
+        assert_eq!(report["target"], emitted["target"]);
+        assert_eq!(report["check"], "passed");
+        assert_eq!(report["emission"], "VERIFIED");
+        for key in [
+            "execution",
+            "readback",
+            "policy",
+            "equivalence",
+            "project_freshness",
+        ] {
+            assert_eq!(report[key], "unknown");
+        }
+        assert_eq!(report["review"], "pending");
+        assert_eq!(report["columns"].as_array().unwrap().len(), labels.len());
+        for (i, &label) in labels.iter().enumerate() {
+            let column = &emitted["columns"][i];
+            assert_eq!(column["label"], label);
+            assert_eq!(
+                report["columns"][i],
+                json!({
+                    "ordinal":i,"label":label,"type":column["logical_type"],"nullable":column["nullable"]
+                })
+            );
+        }
+        assert_eq!(self.ok(CHANGES)["changed_or_unreadable"], json!([]));
+        report
+    }
+}
+
+fn file<'a>(scan: &'a Value, path: &str) -> &'a Value {
+    scan["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["path"] == path)
+        .unwrap()
+}
+
+#[test]
+fn scan_keeps_unselected_and_unreadable_files_without_exposing_sql() {
+    let w = Workspace::new("scan");
+    w.write("legacy/report.sql", SQL);
+    w.write("legacy/script.SQL", "SELECT 'private;note'; SELECT 2");
+    w.write("legacy/empty.sql", "  ");
+    w.write("legacy/write.sql", "DELETE FROM app.lines");
+    symlink("report.sql", w.0.join("legacy/link.sql")).unwrap();
+    let undetermined = w.ok(&["scan", "legacy"]);
+    assert_eq!(
+        file(&undetermined, "report.sql")["status"],
+        "dialect_required"
+    );
+    let scan = w.ok(SCAN);
+    assert_eq!(scan, w.ok(SCAN));
+    for path in ["legacy/report.sql/", "legacy/report.sql/."] {
+        w.refuses(&["scan", path, "postgres"], "invalid_path");
+    }
+    assert_eq!(scan["execution"], "unknown");
+    assert_eq!(scan["binding"], "unknown");
+    assert_eq!(file(&scan, "report.sql")["status"], "parsed_unbound");
+    assert_eq!(file(&scan, "script.SQL")["queries"], 2);
+    assert_eq!(file(&scan, "empty.sql")["status"], "sql_empty");
+    assert_eq!(file(&scan, "write.sql")["status"], "sql_not_query");
+    assert_eq!(file(&scan, "link.sql")["status"], "not_regular");
+    assert!(!scan.to_string().contains("private;note"));
+    assert_eq!(w.read("legacy/report.sql"), SQL);
+    w.no_candidate();
+}
+
+#[test]
+fn plain_query_round_trip_and_manual_edits_are_preserved() {
+    let w = Workspace::new("plain");
+    w.write("legacy/report.sql", SQL);
+    assert_eq!(w.ok(PLAIN)["review"], "pending");
+    let report = w.review(&["order_id", "n"]);
+    assert!(report["source"]["model"].is_null());
+    assert_eq!(w.read("legacy/report.sql"), SQL);
+    assert_eq!(w.read("reviews/first/original.sql"), SQL);
+    w.write("legacy/report.sql", "SELECT qty FROM app.lines");
+    let local = w.ok(CHANGES);
+    assert_eq!(local["upstream"], "unknown");
+    assert_eq!(local["changed_or_unreadable"], json!([]));
+    w.write("reviews/first/main.pietto", "# reviewer edit\n");
+    fs::remove_file(w.0.join("reviews/first/generated.sql")).unwrap();
+    assert_eq!(
+        w.ok(CHANGES)["changed_or_unreadable"],
+        json!(["main.pietto", "generated.sql"])
+    );
+    w.refuses(PLAIN, "output_exists");
+    assert_eq!(w.read("reviews/first/main.pietto"), "# reviewer edit\n");
+    assert!(!w.0.join("reviews/first/generated.sql").exists());
+}
+
+#[test]
+fn contract_and_publish_failures_leave_no_project_or_staging_files() {
+    let w = Workspace::new("rejected");
+    w.write("legacy/report.sql", SQL);
+    fs::remove_file(w.0.join("contract.json")).unwrap();
+    w.refuses(PLAIN, "contract_file");
+    w.no_candidate();
+    let mut contract: Value = serde_json::from_str(CONTRACT).unwrap();
+    contract["sources"][0]["premises"] = json!([]);
+    w.write("contract.json", &contract.to_string());
+    // Validation fails after the initial project files were written.
+    w.refuses(PLAIN, "candidate_emission");
+    w.no_candidate();
+    w.write("contract.json", CONTRACT);
+    let mut inside = PLAIN.to_vec();
+    *inside.last_mut().unwrap() = "legacy/converted";
+    w.refuses(&inside, "output_path");
+    assert!(!w.0.join("legacy/converted").exists());
+    w.write("legacy/report.sql", "SELECT * FROM app.lines");
+    w.refuses(PLAIN, "sql_unsupported");
+    w.no_candidate();
+}
+
+#[test]
+fn dbt_snapshot_has_one_model_and_preserves_both_texts() {
+    let w = Workspace::new("dbt");
+    w.dbt();
+    let (raw, built, manifest) = (w.read(RAW), w.read(BUILT), w.read(MANIFEST));
+    let scan = w.ok(SCAN);
+    assert_eq!(scan["manifest"], "inventory");
+    assert_eq!(scan["models"].as_array().unwrap().len(), 1);
+    let model = &scan["models"][0];
+    assert_eq!(model["id"], ID);
+    assert_eq!(model["dependencies"], json!([UP]));
+    assert_eq!(model["snapshot"], "snapshot_matches_files");
+    assert_eq!(model["binding"], "unknown");
+    assert_eq!(file(&scan, "models/report.sql")["model_ids"], json!([ID]));
+    assert_eq!(file(&scan, "models/report.sql")["status"], "sql_template");
+    assert_eq!(file(&scan, "target")["status"], "excluded");
+    w.ok(DBT);
+    let report = w.review(&["order_id"]);
+    assert_eq!(report["source"]["model"], ID);
+    assert_eq!(w.read("reviews/first/original.sql"), built);
+    assert_eq!(w.read("reviews/first/model.sql"), raw);
+    assert_eq!(
+        (w.read(RAW), w.read(BUILT), w.read(MANIFEST)),
+        (raw, built, manifest)
+    );
+    for file in ["pietto.toml", "contract.json", "original.sql", "model.sql"] {
+        w.write(&format!("reviews/first/{file}"), "edited");
+    }
+    assert_eq!(
+        w.ok(CHANGES)["changed_or_unreadable"],
+        json!(["pietto.toml", "contract.json", "original.sql", "model.sql"])
+    );
+    for key in ["model", "manifest_sha256", "model_sha256"] {
+        let mut broken = report.clone();
+        broken["source"].as_object_mut().unwrap().remove(key);
+        w.write("reviews/first/review.json", &broken.to_string());
+        w.refuses(CHANGES, "review_format");
+    }
+}
+
+#[test]
+fn dbt_file_drift_and_consistently_stale_builds_are_distinct() {
+    let w = Workspace::new("drift");
+    w.dbt();
+    let raw = w.read(RAW);
+    w.write(RAW, &raw.replace("SELECT  ", "SELECT "));
+    // A whitespace change can leave the normalized dbt checksum unchanged.
+    assert_eq!(w.ok(SCAN)["models"][0]["snapshot"], "dbt_source_changed");
+    w.refuses(DBT, "dbt_source_changed");
+    w.write(RAW, &raw);
+    let stale = w.read(BUILT).replace("order_id", "qty");
+    fs::remove_file(w.0.join(BUILT)).unwrap();
+    w.refuses(DBT, "dbt_compiled_file");
+    w.write(BUILT, &stale);
+    assert_eq!(w.ok(SCAN)["models"][0]["snapshot"], "dbt_compiled_changed");
+    w.refuses(DBT, "dbt_compiled_changed");
+    let mut manifest = sample();
+    manifest["nodes"][ID]["compiled_code"] = json!(stale);
+    w.write(MANIFEST, &manifest.to_string());
+    assert_eq!(
+        w.ok(SCAN)["models"][0]["snapshot"],
+        "snapshot_matches_files"
+    );
+    w.refuses(DBT, "dbt_expansion");
+    w.no_candidate();
+}

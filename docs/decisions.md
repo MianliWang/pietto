@@ -2774,3 +2774,9 @@ adapter to existing operations. The launcher fixes the inputs and the
 disclosure level. The review skill remains independent. The recursive,
 multi-provider and policy work ends with runnable counterexamples and
 acceptance criteria. Writes, continuous queries and AI actions stay closed.
+
+The [import trial](phases/phase-105/route.md) uses a separate Linux
+Rust workspace with an exact parser pin. It may inventory SQL and dbt
+offline. Generation requires explicit selection, a PostgreSQL contract,
+successful project checking and SQL emission, and a new destination.
+This grants no database access, automatic migration or wheel dependency.
