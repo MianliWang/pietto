@@ -3,6 +3,8 @@
 MySQL and DuckDB can emit more project arithmetic on signed 64-bit values.
 Some previously blocked expressions now fail at execution if an actual
 operand causes overflow. Aggregate inputs must preserve intermediate checks.
+Very deep MySQL integer expressions that previously stopped at the range
+check (`PIE-B1002`) can now reach the existing recursion limit (`PIE-S2006`).
 DuckDB also accepts integer medians and the 0.5 quantile.
 PostgreSQL and MySQL support more numeric inputs to window aggregates.
 

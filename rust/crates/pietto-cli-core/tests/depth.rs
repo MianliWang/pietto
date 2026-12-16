@@ -562,12 +562,14 @@ fn realization_edges() -> Vec<Edge> {
 
 /// MySQL's edges (the same fixture on a MySQL source): its `_binary` also asks the MySQL cells,
 /// whose first `_mysql_float_statement` of a plan walks the plan's items (Python caches it).
+/// Signed sums now reach `_checked_int` where the oracle stopped at PIE-B1002, so the
+/// integer SELECT chains emit SQL up to one term below the old depth boundary.
 fn mysql_realization_edges() -> Vec<Edge> {
     vec![
         (
             "select item",
-            1,
-            326,
+            0,
+            325,
             |n| {
                 owner(
                     "table",
@@ -583,8 +585,8 @@ fn mysql_realization_edges() -> Vec<Edge> {
         ),
         (
             "select comparison",
-            1,
-            325,
+            0,
+            324,
             |n| {
                 owner(
                     "table",
@@ -709,8 +711,8 @@ fn mysql_realization_edges() -> Vec<Edge> {
         ),
         (
             "batch select item",
-            1,
-            326,
+            0,
+            325,
             |n| {
                 owner(
                     "table",

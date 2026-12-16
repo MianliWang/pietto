@@ -1566,8 +1566,15 @@ def test_literal_relation_keeps_types_and_requires_a_real_file(tmp_path: Path) -
     )
     path = tmp_path / "db"
     failure = _failed(_handle(query, path, parameters=None)).failure
-    assert failure.code == "PIE-R2004"
     assert not path.exists()
+    if importlib.util.find_spec("pyarrow") is None:
+        # A table-free query still checks its result dependency before file I/O.
+        assert (failure.code, failure.detail) == (
+            "PIE-R2001",
+            "EXECUTION_DEPENDENCY_MISSING",
+        )
+    _pyarrow()
+    assert (failure.code, failure.detail) == (R2004, "SQLITE_FILE_TYPE")
     _database(path, (), "CREATE TABLE unrelated(id INTEGER)")
     _judged(
         _handle(query, path, parameters=None),
