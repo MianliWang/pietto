@@ -1147,6 +1147,32 @@ pub fn prepare_project_sql_emission(
     scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
     read_sources_only: bool,
 ) -> Preparation {
+    prepare_contract(
+        ast,
+        verification,
+        ContractInput::Bytes(data),
+        target_request,
+        scalar_meaning,
+        read_sources_only,
+    )
+}
+
+/// Only the JSON document and its canonical bytes depend on the opened bytes alone.
+pub const CONTRACT_JSON: &str = "project_sql_emission_contract.read_contract";
+
+pub(super) enum ContractInput<'a> {
+    Bytes(&'a [u8]),
+    Opened(&'a Arc<Vec<u8>>),
+}
+
+pub(super) fn prepare_contract(
+    ast: &Arc<Ast>,
+    verification: &Arc<ProjectSQLPlanVerification>,
+    input: ContractInput<'_>,
+    target_request: Option<Arc<ProjectSQLTargetRequest>>,
+    scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
+    read_sources_only: bool,
+) -> Preparation {
     #[cfg(feature = "forge-hooks")]
     crate::_project::forge_hooks::called("contract.prepare_project_sql_emission");
     let roots = "Invalid current planning roots.";
@@ -1198,6 +1224,10 @@ pub fn prepare_project_sql_emission(
             Some(bundle)
         }
     };
+    let data = match input {
+        ContractInput::Bytes(bytes) => bytes,
+        ContractInput::Opened(bytes) => bytes.as_slice(),
+    };
     if data.len() as i64 > MAX_INPUT_BYTES {
         let message = "Emission input byte limit or type is invalid.";
         return failure(
@@ -1205,7 +1235,17 @@ pub fn prepare_project_sql_emission(
             &diagnostics,
         );
     }
-    let (document, normalized) = match read_contract(data) {
+    // Only this allocation shares a successful parse within the call. A plan's
+    // trimmed input has its own bytes. Bind and verify every owner independently.
+    let parsed = match input {
+        ContractInput::Bytes(_) => read_contract(data).map(Arc::new),
+        ContractInput::Opened(bytes) => {
+            use pietto_project_base::_project::project_verification_scope::{Subject, shared};
+            let subject: Subject = bytes.clone();
+            shared(CONTRACT_JSON, &[subject], || read_contract(data))
+        }
+    };
+    let parsed = match parsed {
         Ok(read) => read,
         Err(message) => {
             return failure(
@@ -1216,7 +1256,8 @@ pub fn prepare_project_sql_emission(
     };
     let mut errors: Vec<Arc<InputError>> = Vec::new();
     let top = ["format", "target", "sources", "environment"];
-    let Some(doc) = _object(&document, &top, None, &mut errors) else {
+    let (document, normalized) = parsed.as_ref();
+    let Some(doc) = _object(document, &top, None, &mut errors) else {
         return failure(errors, &diagnostics);
     };
     let target = contract_header(doc, &mut errors);
@@ -1329,7 +1370,7 @@ pub fn prepare_project_sql_emission(
             .iter()
             .map(|b| Arc::as_ptr(&b.source.owner()))
             .collect();
-        let trimmed = trimmed_contract(&document, &binding, &read);
+        let trimmed = trimmed_contract(document, &binding, &read);
         return prepare_project_sql_emission(
             ast,
             verification,
@@ -1404,7 +1445,7 @@ pub fn prepare_project_sql_emission(
         arena: ast.clone(),
         verification: verification.clone(),
         accepted_bytes: data.to_vec(),
-        normalized_bytes: normalized,
+        normalized_bytes: normalized.clone(),
         family,
         release,
         sources,

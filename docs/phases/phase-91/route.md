@@ -18,7 +18,21 @@ failure unchanged.
 Use the previous compiler as the byte oracle for each selector and for
 the batch. Also compare the files with their manifest and measure peak
 memory during publication. The [first audit](completion-audit.md) records
-the result and the limits of a separate experiment with JSON parsing.
+the results for both slices.
+
+## S02 · Parse the opened contract once
+
+Within one PostgreSQL or MySQL emission call, share the parsed JSON and
+canonical bytes after a successful parse. Use the existing verification
+scope keyed by the exact opened allocation. A new open gets a new identity
+even when the bytes are equal. A failed parse leaves no entry. The scope
+ends with the call. A contract trimmed to a plan's reads is a separate
+input and goes through preparation again.
+
+Every owner still checks the planning roots and contract schema, binds
+its sources, checks premises and verifies its own artifact. A parse hit
+does not establish that any owner can emit SQL. DuckDB and SQLite retain
+their own contract readers.
 
 ## When an answer can change
 
@@ -42,5 +56,5 @@ can change the SQL itself.
   A proof of reuse would have to cover additions, removals and changes in
   available evidence as well as edits to an existing definition.
 
-These are necessary checks. This review establishes no sufficient key
-for persistent caching or for retaining Project IR across calls.
+These comparisons rule out using SQL text, a selected owner or metadata
+alone. They leave incremental Project IR outside this work.

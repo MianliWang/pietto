@@ -62,8 +62,8 @@ use crate::_project::project_sql_emission::{
     serialize_project_sql_emission,
 };
 use crate::_project::project_sql_emission_contract::{
-    Blocker, InputError, MAX_INPUT_BYTES, Preparation, RELEASES, bounded_listing, canonical,
-    canonical_bytes, prepare_project_sql_emission,
+    Blocker, ContractInput, InputError, MAX_INPUT_BYTES, Preparation, RELEASES, bounded_listing,
+    canonical, canonical_bytes, prepare_contract,
 };
 use crate::_project::project_sql_emission_paired as pairing;
 use crate::_project::project_sqlite_emission::emit_sqlite_sql;
@@ -945,7 +945,7 @@ pub struct _EmissionContext {
     pub bundle: Arc<ProjectIRQueryBlockAnalysisBundle>,
     pub modules: Vec<Arc<ProjectLogicalModule>>,
     pub owners: Vec<Arc<ProjectDeclarationOccurrence>>,
-    pub contract_bytes: Vec<u8>,
+    pub contract_bytes: Arc<Vec<u8>>,
     pub protected: _Protected,
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub unnamed: Vec<PyStr>,
@@ -1245,7 +1245,7 @@ fn prepare_context(
         completed,
         bundle,
         owners,
-        contract_bytes,
+        contract_bytes: Arc::new(contract_bytes),
         protected,
         diagnostics,
         unnamed,
@@ -1468,24 +1468,30 @@ pub fn _emit_owner_at(
             Some("target/family"),
         );
     }
-    let prepared =
-        match prepare_project_sql_emission(ast, &checked, data, None, None, read_sources_only) {
-            Preparation::Prepared(prepared) => prepared,
-            Preparation::Failure(prepared) => {
-                let status = if prepared.errors.is_empty() {
-                    "BLOCKED"
-                } else {
-                    "INPUT_REJECTED"
-                };
-                return failure(
-                    status,
-                    &prepared.diagnostics,
-                    &prepared.errors,
-                    &prepared.blockers,
-                    prepared.family.as_deref(),
-                );
-            }
-        };
+    let prepared = match prepare_contract(
+        ast,
+        &checked,
+        ContractInput::Opened(data),
+        None,
+        None,
+        read_sources_only,
+    ) {
+        Preparation::Prepared(prepared) => prepared,
+        Preparation::Failure(prepared) => {
+            let status = if prepared.errors.is_empty() {
+                "BLOCKED"
+            } else {
+                "INPUT_REJECTED"
+            };
+            return failure(
+                status,
+                &prepared.diagnostics,
+                &prepared.errors,
+                &prepared.blockers,
+                prepared.family.as_deref(),
+            );
+        }
+    };
     if prepared.family != dialect {
         return rejected(
             "emission_contract_schema",

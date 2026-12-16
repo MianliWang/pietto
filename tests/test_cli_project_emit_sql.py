@@ -1136,10 +1136,11 @@ def test_owner_selection_is_exact_and_never_first_match(
     (root / "other.pietto").write_text(
         (root / "main.pietto").read_text(), encoding="utf-8"
     )
-    code, out, err = run(argv(root, target))
+    code, main_output, err = run(argv(root, target))
     assert (
         code == 0
-        and probe.decode_public(out)["request"]["owner"]["module"] == "main.pietto"
+        and probe.decode_public(main_output)["request"]["owner"]["module"]
+        == "main.pietto"
     )
     arguments = argv(root, target)
     arguments[4] = "other.pietto"
@@ -1147,6 +1148,13 @@ def test_owner_selection_is_exact_and_never_first_match(
     document = failure(out)
     assert code == 1 and document["status"] == "BLOCKED"
     assert [b["code"] for b in document["blockers"]] == ["PIE-B1001"]
+    # The batch can share a parse, but each module still binds its own source.
+    code, batch, err = run(batch_argv(root, target))
+    assert (code, err) == (1, "")
+    assert [probe.encoded(i["document"]) for i in batch_document(batch)["items"]] == [
+        main_output,
+        out,
+    ]
 
 
 @pytest.mark.parametrize("target", TARGETS)

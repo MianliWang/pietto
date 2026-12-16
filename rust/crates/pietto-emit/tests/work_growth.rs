@@ -7,6 +7,7 @@
 //! 2026-12-12, X1 A; PL.161).
 
 use pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at;
+use pietto_emit::_project::project_sql_emission_contract::CONTRACT_JSON;
 use pietto_plan::_project::project_sql_plan::ANALYSIS_BUNDLE_CHECK;
 use pietto_plan::_project::project_sql_plan_source_maps::{MEMBERSHIP, source_entries_indexed};
 use pietto_project_base::_project::project_verification_scope::audit::{Audit, audited};
@@ -171,6 +172,38 @@ fn membership_is_read_once_per_call() {
         assert!(membership_reads(&audit, true) >= 1, "{audit:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn only_a_successful_parse_of_the_same_opened_contract_is_shared() {
+    use pietto_project_base::_project::project_verification_scope::entry;
+
+    let root = project("contract", 1);
+    let check = |code: i64, reused: [bool; 2]| {
+        let (actual, audit) = emit(&root, &["--all"]);
+        assert_eq!(actual, code);
+        let reads: Vec<_> = audit
+            .shared
+            .iter()
+            .filter_map(|&(key, hit)| (key == CONTRACT_JSON).then_some(hit))
+            .collect();
+        assert_eq!(reads, reused);
+    };
+    // Keep the enclosing scope live so even reopening the same bytes under
+    // the same name has to supply a new identity. Each batch has two owners.
+    entry(|| {
+        check(0, [false, true]);
+        check(0, [false, true]);
+        let path = root.join("contract.json");
+        std::fs::write(&path, r#"{"x":0,"x":1}"#).expect("duplicate key");
+        check(2, [false, false]);
+        // A successful JSON parse does not imply a valid emission contract.
+        std::fs::write(&path, "{}").expect("missing fields");
+        check(2, [false, true]);
+        std::fs::write(&path, CONTRACT).expect("restored");
+        check(0, [false, true]);
+    });
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

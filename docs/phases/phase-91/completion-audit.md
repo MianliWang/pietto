@@ -1,8 +1,7 @@
-# Phase91 first project emission review
+# Phase91 project emission review
 
-The [first slice](route.md) starts at `07d02bbd8042794b06bbc578e8e38b6887ac2173`.
-S01 removes two copies. The other measurements below assess where reuse
-would need stronger evidence.
+The [first two slices](route.md) start from `07d02bbd8042794b06bbc578e8e38b6887ac2173`.
+S01 removes two copies. S02 shares a successful JSON parse within one call.
 
 ## Publication and output
 
@@ -49,7 +48,7 @@ size and modification time. Replacing the first brace with a bracket
 under the same conditions caused rejection. Restoring the inputs restored
 the original bytes. The hit counts describe this sequence only.
 
-## Isolated parse experiment
+## S02 contract parsing
 
 A separate build reused only the successful JSON parse and canonical
 bytes of the same opened contract within one call. It still bound and
@@ -57,23 +56,33 @@ verified every owner. The table gives median milliseconds for 32 simple
 queries over 128 declared sources, with eight timed samples per build
 after warmup. The same four-target output comparisons passed.
 
-| Target | Original | S01 | S01 with experimental reuse |
+| Target | Original | S01 | S02 trial |
 | --- | ---: | ---: | ---: |
 | PostgreSQL | 619.9 | 592.7 | 537.2 |
 | MySQL | 495.1 | 476.7 | 435.1 |
 
 Small, unpadded one-source contracts showed little gain. Adding 256 KiB
 of whitespace to one source's contract made parsing material again.
-The medians for S01 and experimental reuse were 65.5 and 52.7 ms on
+The medians for S01 and the S02 trial were 65.5 and 52.7 ms on
 PostgreSQL and 55.0 and 45.2 ms on MySQL. In a separate run of the
 96-query publication case the experiment kept the document live longer
-and used 850 KiB more peak memory than S01. The experiment stays outside
-the compiler.
+and used 850 KiB more peak memory than S01.
+
+The [work tests](../../../rust/crates/pietto-emit/tests/work_growth.rs)
+keep one scope alive while reopening the same file. A successful parse
+serves the second owner. Reopening the file parses it anew. A duplicate
+JSON key fails independently for both owners. An empty object parses
+once but still fails the contract checks. The existing
+[route audit](../../../rust/crates/pietto-exec/tests/forge_l5fp_plan2/test_project_verification_scope.rs)
+checks that the shared results are limited to the project membership walk
+and this JSON parse. For PostgreSQL and MySQL one additional batch over the
+existing owner-selection fixture compares both documents with standalone
+emission. The two modules have identical source text, but only one has
+a source mapping. Its result is verified and the other's is blocked.
 
 ## Handoff
 
-Keep the current fresh-call contract for later phases. Any proposal to
-retain analysis between calls still needs an explicit lifetime, ownership
-and invalidation design, including package and source identity, with
-independent comparisons to fresh analysis. S01 introduces no cache,
-session or incremental Project IR.
+The ordinary compile API keeps its fresh-call contract. A separate tool
+that retains work between calls needs its own lifetime, ownership and
+invalidation rules, including package and source identity, with independent
+comparisons to fresh analysis. Neither slice retains Project IR between calls.
