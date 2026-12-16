@@ -135,10 +135,8 @@ hash them into a tree id. The contract is bound to the Python
 implementation and holds only in the freeze release `0.2.3`: `0.2.4`
 retired `pietto.generated`, `pietto.indentation` and the AST
 objects of `pietto.parser_api` (see the
-[roadmap](roadmap.md#phase90-scope)). The script on the extension's `main`
-still imports them, so it syncs only against `0.2.3` until the extension's
-next sync ports it to the [vocabulary file](#the-vocabulary-file-alpha), as
-that section describes. In `0.2.3` the module paths and names below hold;
+[roadmap](roadmap.md#phase90-scope)). For newer versions use the
+[vocabulary file](#the-vocabulary-file-alpha). In `0.2.3` the module paths and names below hold;
 what they return follows the installed
 release's grammar and vocabulary, so tokens, keywords, rules and built-in
 names may change in any release. Any other name of these modules is
@@ -200,18 +198,10 @@ semantic catalogs. The file is a JSON object:
   `groupTestAggregates` and the `windowFunctions`.
 - `schema` is `pietto.vocabulary.v1`.
 
-From `0.2.4`, which retired the modules of the tool contract above, a sync
-script reads the names from this file; the extension's script is ported to
-it at the extension's next sync. No data file carries the lexer, the
-indentation passes or the parse tree. ANTLR 4.13.2 generates the lexer and
-the parser from `grammar/Pietto.g4`, which gives the `pietto.generated` of
-`0.2.3`, but the grammar only declares the `INDENT` and `DEDENT` tokens:
-the passes that join parenthesized lines and inject those tokens,
-`join_parenthesized_lines` and `inject_indentation` of `0.2.3`'s
-`pietto.indentation`, exist from `0.2.4` only inside the native parser, so
-a script keeps its own copy of those two functions. A script that tested
-`parse_source(text).ast is not None` tests that
-`parse_source(text).diagnostics` is empty instead, or reads diagnostics from
+From `0.2.4` read names from the vocabulary. It carries no lexer or
+parse tree. When regenerating fixtures from trusted sources, use the
+matching native parser and the development oracle in `tools/parser_oracle`.
+For syntax checks use `parse_source(text).diagnostics` or
 `pietto check FILE --format json` ([CLI JSON v1](spec/cli-json-v1.md)).
 
 The file is alpha and for the editor extension only: its name, location and

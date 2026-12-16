@@ -6,6 +6,1249 @@ Phase82 freeze, are in the [archive](release-notes-archive.md), unchanged,
 with every heading and anchor. [Upgrading](upgrading.md) lists the changes
 since `0.2.2` in one place, each with the release that made it.
 
+## Reviewing changes and migrating reports — 0.2.7
+
+**Public alpha.** Pietto 0.2.7 adds checked changes, finite recursive
+queries and more project SQL across the four targets. It ships as four
+native wheels for CPython 3.13 and later. Check the
+[support matrix](spec/support-matrix-v1.md) for the combinations with
+receipts. Publication requires the matching files on the versioned GitHub
+pre-release and on PyPI.
+
+### Breaking changes and repairs against 0.2.6
+
+- Recompile from source after upgrading. Bundles and saved jobs belong
+  to the installed code that produced them. Keep a matching environment
+  with `pietto==0.2.6` for old state. There is no in-place conversion.
+- Review generated SQL, diagnostic snapshots and result schemas.
+  PostgreSQL can widen an integer before arithmetic. MySQL uses its
+  native decimal result widths. Project checking can now warn about a
+  filter dropping unmatched left rows or locate a missing sort key
+  alongside an independent projection error.
+- Verify package sources and regenerate dependency locks when changing
+  the dependency graph. Check declared keys before relying on them.
+  On PostgreSQL and MySQL, `verify_keys` defaults to false.
+- Read the target-specific sections below before moving a query. A shared
+  spelling can use different storage, precision, overflow and regular
+  expression rules. The [compatibility policy](spec/compatibility-policy-v1.md)
+  describes changes before the first stable release.
+
+### Highlights
+
+- Review DML and DDL next to the queries that use their shapes.
+  `pietto check` checks a file, and `pietto emit-change` emits the SQL
+  for one named change. No command applies that change to a database.
+- Express a finite graph walk with an anchor, a step and an explicit
+  choice between distinct results and bounded repeated walks.
+- Explore project capabilities and use the new [examples](../examples/README.md)
+  to compare generated SQL and emission contracts. PostgreSQL project
+  rewrites require an explicit selection.
+- Fetch pinned dependencies and export supported PostgreSQL projects to
+  dbt or Cube. Separate [development tools](../tools/pietto-review/README.md)
+  help review an existing warehouse, compare readers and inspect SQL
+  migration candidates. Build these from the source tree.
+
+### Upgrading from 0.2.6
+
+Install `pietto==0.2.7` in a fresh environment with the extras your route
+uses. Restart the editor server. Check the project, inspect emitted SQL
+and compare results on representative inputs before running a replacement.
+For changes to existing workflows see [Upgrading](upgrading.md).
+
+### Export PostgreSQL projects to Cube
+
+The alpha command `pietto export-cube --project ROOT --emission-contract FILE`
+writes a YAML model to standard output. It maps sources to physical tables,
+keeps VERIFIED SQL for tables and queries, and exposes fields as dimensions.
+Map every source field in declaration order, even with `--kind source`.
+A refusal leaves standard output empty. See [Cube export](spec/cube-export-v1.md)
+for selectors, reserved names, text literal restrictions and an example
+that adds a measure in a separate file.
+
+### Package manifests are checked in linear time
+
+Every command that loads a package, `check --project` and `pietto fetch`
+among them, now checks the `[[assets]]`, `[[dependencies]]`,
+`[[capability_requirements.entries]]` and `[[extension_signature_selectors]]`
+entries of a package manifest, and the capability profile, fact, target and
+overlay entries of a project's `pietto.toml`, in time that grows with their
+number, where `0.2.5` took time that grew with its square: a manifest near
+its 1 MiB limit, with about 18,000 assets, took seconds each time it was
+read. The diagnostics do not change.
+
+### A dependency's `source` and the package stream
+
+A `[[dependencies]]` entry of a package manifest, in schemas 1 to 3, may now
+name a `source`: an https location such as `https://pkgs.example/streams`,
+under which the dependency's stream is the file named by its pin. Every
+command that reads the package tree checks its spelling, and only
+`pietto fetch --sources` reads the location. Two entries of one manifest that differ only in their `source` now
+conflict, and the conflict names each `source` after the entry's resolved
+path (`resolved='deps/geo' source='https://pkgs.example/streams'`).
+[Projects and packages](project-package.md#laying-out-a-package-root-project)
+gives the grammar and a standard-library script, `package_pack.py`, that
+writes a package's stream: the one file whose SHA-256 is the package's pin.
+A manifest without `source` reads exactly as before. `0.2.6` and earlier
+refuse a manifest whose entry has a `source`, even in a package placed by
+hand.
+
+| Case | Before | After |
+| --- | --- | --- |
+| an entry with a valid `source` | `config_schema`: `Package manifest dependencies[N] contains unsupported key: source.` | accepted; only `pietto fetch --sources` reads the location |
+| an entry with an invalid `source` | the same `config_schema` | `config_schema`: `Package manifest dependencies[N].source is not a valid https location: <reason>.`, or `... .source must be a string when present.` for a value that is not a string |
+| two entries that differ only in `source` | the same `config_schema` | `project_path`: `Dependency conflict (non-identical dependency occurrences converge on one authority): ...`, naming each `source` |
+
+### `pietto fetch` places pinned dependency packages
+
+A new command, `pietto fetch --project ROOT --from DIR`, places each
+dependency package of a `schema_version = 4` project whose directory is
+missing, from the package's stream in a local directory: the file that
+`package_pack.py` writes, named by the package's pin. `--from` may be given
+more than once and is tried in order. Each stream must match its pin and
+pass every rule that loading the package checks before anything is written;
+fetch only creates, never overwrites, and on any refusal removes what the run
+created. After the project loads as `check --project` loads it, fetch prints
+`placed NS/NAME@VER at <mount> from <location>` or
+`present NS/NAME@VER at <mount>` for each package. It writes text only, is
+refused on Windows, and is kept alpha with the stream format and the
+manifest's `source` key
+([Fetching dependencies](project-package.md#fetching-dependencies)).
+
+| Case | Before | After |
+| --- | --- | --- |
+| `pietto fetch ...` | usage error: `pietto: error: argument command: invalid choice: 'fetch' (choose from check, emit-sql, explain, migrate, fmt, lsp)`, exit 2 | the run described above; a refusal prints `pietto fetch: error: <kind>: <text>` (`fetch_location`, `fetch_content` or `fetch_destination`) or the loader's errors as `check --project` prints them, exit 2 |
+| `pietto fetch --sources ...` without `--ca-file` | the same usage error | usage error: `pietto fetch: error: --sources needs --ca-file`, exit 2 |
+| `pietto fetch` on Windows | the same usage error | `fetch_destination`: `pietto fetch is unavailable on Windows; place each package directory by hand.`, exit 2 |
+| `pietto --help`, and the usage line of every error of the main parser | `{check,emit-sql,explain,migrate,fmt,lsp}` | `{check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities,emit-change}`; `--help` also lists `fetch` with its help line |
+
+### `pietto fetch` over HTTPS
+
+`pietto fetch` now also takes https locations, `--from
+https://pkgs.example/streams --ca-file ca.crt`, and with `--sources` fetches
+a dependency that is in no `--from` location from the `source` of the entry
+that declares it. Each GET is `GET <location>/<pin>`, one per connection and
+one at a time, over TLS 1.3 or 1.2 verified against the CA file alone, with
+no proxy, credential, cookie, compression, retry or redirect; only a 200 with
+one `Content-Length` of at most 64 MiB is taken, a 404 or 410 moves on to the
+next location, and the stream must still match its pin before any of it is
+decoded. A GET has 60 seconds and the run 10 minutes, counted only while
+fetch waits on the network. A `source` may name only a DNS name on port 443;
+the CA file is the boundary for what it may reach
+([Fetching dependencies](project-package.md#fetching-dependencies)).
+GitHub release assets answer with a redirect, which fetch does not follow:
+download them with `gh release download` or `curl -L` and pass the directory
+with `--from DIR`.
+
+| Case | Before | After |
+| --- | --- | --- |
+| `pietto fetch --from https://... --ca-file FILE` | usage error: `pietto: error: argument command: invalid choice: 'fetch' (choose from check, emit-sql, explain, migrate, fmt, lsp)`, exit 2 | the GETs described above; without `--ca-file`, `fetch_location`: `Location <LOCATION> is an https location; pass --ca-file.`, exit 2 |
+| `pietto fetch --sources --ca-file FILE ...` | the same usage error | each dependency in no `--from` location comes from its declarer's `source` |
+| a transport failure of `pietto fetch` | the same usage error | `fetch_transport`: the host is not resolved or connected, TLS fails (`certificate` or `handshake`), another HTTP status (3xx included), a malformed response (with its stage), the time limit, or an unusable CA file; exit 2, and nothing of the run is left |
+
+### dbt models from a PostgreSQL project (alpha)
+
+`pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME
+--output DIR [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]`
+writes the selected tables and queries of a PostgreSQL project as a new dbt
+package ([dbt export](spec/dbt-export-v1.md)): one model
+`<prefix>_<name>` per statement whose SQL is the statement's VERIFIED `sql`
+after one `-- depends_on: {{ source(...) }}` line per relation it reads,
+`models/_pietto_models.yml` with an enforced column contract and
+`config.meta.pietto`, `models/_pietto_sources.yml` with the relations the
+models read, and `dbt_project.yml` with
+`require-dbt-version: [">=1.12.0", "<2.0.0"]`, written last. A statement
+that ends in ORDER BY or LIMIT keeps it; its keys go into
+`config.meta.pietto.order_by` and the model's description. The run writes
+nothing on any refusal: a statement that is not VERIFIED, and every refusal
+that `emit-sql --project --all` makes, print as there; the export's own
+refusals print `pietto export-dbt: error: dbt_statement: ...` (exit 1) or
+`dbt_input` (exit 2), among them query header parameters, an order key
+outside the output, `collect` and `uuid` columns, names that are not
+lowercase snake case or longer than 51 bytes, model names that dbt would
+build over a relation of the contract, and characters that YAML or Jinja
+would read; a tree over 64 MiB is `batch_output_limit`. It writes on Linux
+and Windows and refuses on macOS with `batch_output_platform`. It is
+witnessed with dbt Core `1.12.8` and dbt-postgres `1.11.0` on Linux x86-64:
+a package that it writes parses offline and builds against PostgreSQL 18.6
+as views and as tables, in dbt's default mode and under `--warn-error`,
+each model holding the rows of its VERIFIED SQL
+([support matrix](spec/support-matrix-v1.md#features-by-target)); no
+other dbt minor or materialization is verified. It exports
+no data tests, no `ref()` and no other dialect, and has no JSON output or
+Python API. If several sources map to a physical table that a model reads,
+the exporter checks the column names from all its contract mappings in
+contract order, even if the model uses only one alias. An exact repeat
+names one column. A case-folding collision or a forbidden column name
+refuses the export with `dbt_input` (exit 2) before writing any files.
+The command, the tree and its texts are alpha. `pietto --help`
+and the main parser's usage and invalid-choice messages now list
+`export-dbt`.
+
+### Packages share a dependency that they declare alike
+
+Two packages of a `schema_version = 4` package tree may now declare one
+dependency: when their `[[dependencies]]` entries name the same namespace,
+name, version and `sha256` and their paths resolve to the same
+project-relative path, such as `deps/model` in the root's manifest and
+`../model` in `deps/queries/pietto-package.toml`, the dependency is one
+package, verified and checked once, and each of them imports it with its own
+`package:` target. `check`, `emit-sql`, `explain` and `fmt` with
+`--project`, `pietto lsp`, `pietto.compiler.compile_sql` and `compile_all_sql`,
+and `pietto.execution.compile_query` read such a tree. `0.2.6` and earlier
+refuse it as `project_path`
+`Dependency diamond: ... the no-winner policy rejects deduplication.`, a text
+that no command gives any more.
+
+Entries that differ still refuse the tree, as
+[Projects and packages](project-package.md#what-is-checked) lists: another
+version or `sha256`, two directories for one namespace and name, one
+directory at two project paths, or a package's second entry for the
+dependency that differs from its first in path or `source`. Pietto selects no
+version: two versions of one package in a tree stay refused. A conflict now
+names every entry that reached the package, in the order the graph is
+walked, then the conflicting one, where it named only the first and the
+conflicting one; a stale pin in one of two entries is refused naming its
+declarer, as its own `project_resource` when its entry is reached first and
+as a conflict otherwise.
+
+| Case | Before | After |
+| --- | --- | --- |
+| two packages declare one dependency alike | `project_path`: `Dependency diamond: ...` | accepted: one package with an edge from each |
+| a conflict after a package accepted two entries | names the first entry and the conflicting one | names all three |
+
+In the conformance corpus, the five cells of
+`harvest-project/120f92471068713e` (`check --project` JSON and text,
+`fmt --project --check`, and `explain --project` JSON and text), a tree whose
+root module does not parse and whose packages share a dependency, now report
+the root module's PIE-P1000 diagnostics (exit 1) instead of the diamond
+refusal (exit 2); they stay registered differences from `0.2.3` (RG-PC-1,
+RG-PC2-1, RG-PC2-3).
+
+### Fetching a shared dependency
+
+`pietto fetch` places a shared dependency once and checks every declaration
+against the installed bytes. For a directory declared by the root it uses
+the root's pin and, after all `--from` locations, only the root's `source`
+with `--sources`. A conflicting coordinate or pin fails as `project_path`.
+
+For a dependency declared only by other packages, the first declaration
+reached supplies the source hint. Every root dependency leading to that
+directory must allow its placement. A violation gives `fetch_destination`
+and fetch cleans up its new entries. The
+[shared model example](project-package.md#sharing-the-model-between-two-packages)
+shows how to keep the pins aligned.
+
+On Linux a missing parent declared by the root can also follow a nested
+dependency using the [creation check](project-package.md#fetching-dependencies).
+Fetch leaves pre-existing package directories untouched.
+
+### `to_scipy_coo`: sparse arrays beyond 4,096
+
+`pietto.interop.to_scipy_coo(batch, row, column, value, shape)` turns one
+open `ResultBatch` into a canonical `scipy.sparse.coo_array` whose shape may
+reach 2147483647 (`2**31 - 1`) in each dimension, where `to_scipy_csr` stops
+at 4096: coordinates such as user and item ids. It admits what
+`to_scipy_csr` admits, three distinct non-nullable fields, `Int` row and
+column coordinates and an `Int` or `Float` value, and refuses everything
+else in the same order, with the same messages but for its own name and
+shape bound. Each record is one entry, in row-major order, with int32
+coordinates and the value field's dtype; a repeated coordinate is refused
+before SciPy is imported, never summed. The arrays share no memory with the
+batch, and `has_canonical_format` is set only after Pietto has checked the
+order of the built coordinates. A coordinate that two batches repeat is
+summed by SciPy when you add their arrays; grouping the query by both
+coordinate fields prevents it
+([SciPy](interop.md#scipy)).
+The function needs the `interop-scipy` extra, whose pin is unchanged, and it
+is frozen from this release with the rest of `pietto.interop`; the other six
+functions are unchanged.
+
+| Entry point | Case | Before | After |
+| --- | --- | --- | --- |
+| `pietto.interop` | `__all__` and the module's docstring | six functions | seven: `to_scipy_coo` added; a difference from `0.2.3` (RG-P86-1) |
+| `pietto.interop.to_scipy_coo` | a batch of admitted fields | `AttributeError` | a canonical `coo_array` |
+
+### Declared-key checks on the PostgreSQL routes
+
+`PostgresDeploymentPremise` takes `verify_keys`, keyword-only and `False` by
+default. With `verify_keys=True`, an `execute()` attempt on `postgres_rows` or
+`postgres_adbc` of a statement that joins sources and aggregates, an
+aggregate window over JOIN rows included, checks every declared
+`unique(...)` key of each source relation that it reads, under Pietto's `==`,
+as the last step of opening: one `GROUP BY ... HAVING (count(*) > 1) LIMIT 1`
+statement per key in the attempt's own READ ONLY transaction, before any
+statement or batch. Two rows equal under a key fail the attempt with
+`PIE-R2007` and `detail` `POSTGRES_SOURCE_UNIQUE`; the error carries no
+value ([Declared-key verification](execution.md#declared-key-verification)).
+
+On a duplicate, `failure.relation` gives the physical namespace and
+relation as a pair and `failure.key_fields` gives the column names in
+scan order. Both optional fields default to `None` and stay out of `repr`.
+
+With the field off nothing changes: no statement is added, and the
+premise's `repr()` is as before. A `verify_keys` that is not exactly a `bool`
+is `PIE-R1002`, with the premise's `POSTGRES_DEPLOYMENT_PREMISE_SCOPE` or
+`POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE` detail, before any connection, and
+`save`, `save_recoverable`, `recover` and `relay_live` refuse a premise with
+`verify_keys=True` with `PIE-R1002` `PREMISE_VERIFY_KEYS` before they open a
+workspace, sink or connection. `0.2.6` and earlier have no such field there:
+passing it raises `TypeError`.
+
+**Upgrading Python snapshots.** Rebuild any application cache that used
+Python pickle to store `Failure` objects from earlier versions. Such
+objects may load without the two new fields and then raise
+`AttributeError` during comparison or hashing. Pietto's saved results
+and compiled bundles do not use these snapshots.
+
+### Declared-key checks on `mysql_rows`
+
+`MySQLDeploymentPremise` takes `verify_keys`, keyword-only and `False` by
+default, as `PostgresDeploymentPremise` does. With `verify_keys=True`, an
+`execute()` attempt on `mysql_rows` of a statement that joins sources and
+aggregates checks every declared `unique(...)` key of each source relation
+that it reads, under Pietto's `==`, as the last step of opening: one
+statement per key in the attempt's own READ ONLY transaction, before any
+statement or batch, with `COLLATE utf8mb4_0900_bin` on `Text` fields and a
+`CASE` that groups a `Float` `-0.0` with `0.0`. Two rows equal under a key
+fail the attempt with `PIE-R2007` and `detail` `MYSQL_SOURCE_UNIQUE`; the
+error carries no value
+([Declared-key verification](execution.md#declared-key-verification)).
+
+Each check carries `MAX_EXECUTION_TIME` of the attempt's time left, at most
+10 seconds, so the server ends it itself; a check that this limit ends is
+`PIE-R3002`, or `PIE-R3001` once the attempt's deadline has passed. Under
+`serializable`, InnoDB holds a shared lock on every row that a check reads
+until the attempt's transaction ends; `stable` takes none.
+
+On a duplicate, `failure.relation` gives the physical namespace and
+relation as a pair and `failure.key_fields` gives the column names in
+scan order. Both optional fields default to `None` and stay out of `repr`.
+
+With the field off nothing changes: no statement is added, and the
+premise's `repr()` is as before. A `verify_keys` that is not exactly a `bool`
+is `PIE-R1002` with the premise's `MYSQL_DEPLOYMENT_PREMISE_SCOPE` detail
+before any connection, and `save`, `save_recoverable`, `recover` and
+`relay_live` refuse a MySQL premise with `verify_keys=True` with `PIE-R1002`
+`PREMISE_VERIFY_KEYS` before they open a workspace, sink or connection.
+`0.2.6` and earlier have no such field there: passing it raises `TypeError`.
+
+### A WHERE test that drops unmatched rows in a project
+
+An EXPLICIT_MODULES project now gets the single-file warning `PIE-S2383`
+for one ordinary `left join` when a WHERE test such as `o.amount > 100`
+rejects its unmatched rows. Project checking, compilation diagnostics and
+the editor identify the first such test once per relation. A condition
+in `on` can keep customers without a qualifying order. An `inner join`
+makes the intent to keep only matches explicit. The warning itself changes
+no SQL or exit codes. Its bytes count toward the document
+and batch limits. A document near its limit may exceed it and trigger
+the usual fallback or refusal. Conformance row `RG-R-12` covers the
+text and JSON diagnostics of project `check` and `explain`.
+
+### The `--rewrite-rules` option (alpha)
+
+`emit-sql --project`, in both forms, takes `--rewrite-rules {off,v1}`, and
+`compile_sql` and `compile_all_sql` take the keyword `rewrite_rules`, `"off"`
+or `"v1"` ([rewrite rules](language.md#rewrite-rules)). `off`, the
+default, keeps every byte of the default compile. A rule set asks for the
+compiler's rewrites on PostgreSQL 18.6 project emission only. A PostgreSQL
+emission with `v1` and no site of a `v1` rule gives the default compile's
+JSON document, and its VERIFIED text output gains only the line
+`rewrite_rules: v1` after its `literal_policy:` line. No JSON document gains
+a member. The option, its keyword and values and its text line are alpha.
+
+With a value other than `off`, a MySQL, DuckDB or SQLite emission is BLOCKED
+with PIE-B1003 `rewrite_rules_not_admitted_on_target` at the statement,
+beside its other blockers: on DuckDB and SQLite as rule 3a of their rule
+tables, after `literal_policy_not_admitted_on_target`, and on MySQL after the
+contract's `inconsistent_declared_scope` blockers and
+`target_release_not_reviewed` and before every other blocker of the default's
+document, alone for a statement that the default verifies. Its suggestion is,
+on MySQL, `MySQL emission takes --rewrite-rules off only; rewrite rules are
+reviewed for PostgreSQL 18.6`, and the same with `DuckDB` or `SQLite`. A value
+outside `off` and `v1` is a `usage` error (exit 2), which `compile_sql` and
+`compile_all_sql` return as its document; a single file, `check` and
+`explain` report the option as an unrecognized argument, and
+`compile_query`, `execute()`, bundles, jobs and relay take no such argument.
+
+The help and usage texts that list the option change: `emit-sql --help`, the
+project `--help` of both forms and the usage text of a text-format usage
+error, fifteen corpus cells registered under PL.150 (2) (`RG-P88A-01` to
+`RG-P88A-15`), and the signatures of `compile_sql` and `compile_all_sql`.
+
+### Rule set `v1`: `not in` as guarded NOT EXISTS reads (alpha)
+
+With `--rewrite-rules v1` (or `rewrite_rules="v1"`), a PostgreSQL 18.6
+project emission writes each `x not in r` that rule R1 proves as three
+NOT EXISTS reads of the same relation, `(NOT EXISTS (SELECT 1 FROM <block>
+AS e<n> WHERE e<n>.<column> = x) AND NOT EXISTS (SELECT 1 FROM <block> AS
+e<n> WHERE e<n>.<column> IS NULL) AND (x IS NOT NULL OR NOT EXISTS (SELECT 1
+FROM <block> AS e<n>)))`, in place of `(x NOT IN (SELECT ...))`. WHERE keeps
+the same rows ([rewrite rules](language.md#rewrite-rules), R1's law). Both
+rules first check evaluation safety across the entire statement.
+A remainder in an upstream projection, a row let or another WHERE test
+can otherwise introduce a division by zero. When the check cannot prove
+safety, the statement keeps its original SQL. R1 then proves a test that
+is the WHERE's condition or one of its `and` conjuncts,
+whose `x` is a field read or a literal written inline (no placeholder), and
+whose `r` is a source or a chain of single-input projections with only row
+lets and filters. All their expressions must be field reads or inline literals
+because the NULL guard can run before the outer scan. Every other test
+keeps the default compile's form. A rewritten
+statement's JSON document differs from the default's only in its `sql` and
+`ranges`, whose new roles are `not_in_match_open`, `not_in_match_equal`,
+`not_in_null_open`, `not_in_null_close`, `not_in_empty_open`, `not_in_close`,
+`not_in_from`, `not_in_where` and `not_in_sentinel`; a statement that the
+default compile does not verify, or whose rewritten SQL would pass a
+contract limit, keeps its default document. `off`, the default, changes no
+byte.
+
+### Rewrite rule R3: a DISTINCT over distinct input (alpha)
+
+Rule set `v1` of `--rewrite-rules` (and `rewrite_rules="v1"` of `compile_sql`
+and `compile_all_sql`) gains its rule R3
+([rewrite rules](language.md#rewrite-rules)). On PostgreSQL 18.6
+project emission, after the statement passes the evaluation safety check,
+a `select distinct` whose input already carries a key over
+the fields it compares, unique in every database state with NULLs equal, is
+written as a plain `SELECT`: the keys of a GROUP BY, the row of a
+`select distinct` below, the empty key of a `limit 0` or `limit 1` input, and
+their images through the operators that keep them. A key that rests on an
+authored `unique(...)`, one whose origin the compiler cannot trace, one that
+the selection drops and the DISTINCT's own key never serve; such a DISTINCT
+keeps its form, as does one over a GLOBAL aggregate, whose row carries no key
+yet, and one over a GROUP BY whose input's declared key survives the grouping.
+A fallible projection such as `1 % v` also keeps the original statement.
+Removing DISTINCT could otherwise let LIMIT skip the division by zero.
+The rewritten statement's JSON document differs from the default compile's
+only in its `sql` and that SQL's `ranges`; a statement that the default
+compile blocks keeps the default's document. With `off`, the default, nothing
+changes.
+
+### Deduplicate direct columns and compare Boolean values
+
+Single files can use `select distinct` on direct columns of one typed
+PostgreSQL, MySQL or SQLite source, including nullable columns and
+aliases. Only visible keys can order the rows. All three admit `Bool`,
+`Int` and `Text`. PostgreSQL and SQLite also admit `Float`, and PostgreSQL
+and MySQL also admit `Date`, `Timestamp`, `Decimal` and `UUID`. MySQL
+still reports PIE-S2334 for a `Float` column in this form.
+
+SQLite single files can count distinct finite floats and filter with
+inclusive ranges and `in` or `not in` lists of the same type. A NULL in
+the list leaves a non-match unknown.
+
+PostgreSQL and MySQL projects accept all six Boolean comparisons,
+including `where paid == True`. Use `same_value(a, b)` to match two NULLs.
+
+### MySQL projects can combine counts, group tests and window aggregates
+
+MySQL project SQL now checks the operands of a conditional count,
+`any` or `all` over a group, and multi-column `count_distinct` independently
+of the surrounding query's exact layout. For example, a query can select
+`sum(1 for r in group if r.flag)` beside `count_distinct(text, flag)`.
+Only true predicates contribute to the count. On empty input the count
+is zero, `any` is false and `all` is true. A distinct tuple can read
+signed `Int`, `Bool` and binary-collated, non-padding `Text` fields.
+A NULL in any position excludes that row from the distinct count.
+
+Windows can count rows or a direct `Int`, `Date`, `Timestamp` or `UUID`
+field, and take `min` or `max` of `Int`, `Date` or `Timestamp` fields.
+An empty frame returns zero for counts and NULL for extrema. Pietto
+casts window extrema of `SMALLINT` and `INT` to `SIGNED` so the result
+has the same 64-bit representation through a derived table.
+Several calls can use the same named frame with literal offsets. Pietto
+keeps each use and its place in the literal policy during compiled replay.
+
+When MySQL rejects a conditional count, group test, distinct tuple or
+window aggregate, the suggestion points to the supported operands or
+functions. A tuple containing a Decimal field still needs PostgreSQL.
+
+### MySQL projects can truncate dates, shift months and reuse the statement clock
+
+`date_trunc("month", d)` keeps a `Date`. Truncating a `Timestamp` also
+supports hours and minutes and returns `DATETIME(6)`. Calls can nest.
+`add_months(d, n)` uses MySQL's end-of-month rule, so January 31 moves
+to February 29 in a leap year. `now()` and `date_of(now())` use the same
+UTC statement time in SELECT expressions and WHERE predicates.
+
+`lag` and `lead` accept static text defaults on a `VARCHAR` using
+`utf8mb4_0900_bin` with NO PAD. The column's length and the literal's
+UTF-8 byte length must each be at most 512. A larger result can change
+the wire type when the query reads it from a derived table.
+
+### SQLite adds joins, value windows and expressions
+
+Use `select distinct` on direct Int, Text, Bool and Float fields of one
+SQLite source or of supported joins. Repeated NULLs in a column compare
+alike for DISTINCT. Projects compare Text byte for byte even on columns
+declared with `NOCASE`. Single files assume `BINARY` collation.
+`count_distinct` now accepts a finite Float field and ignores NULLs.
+
+An inclusive range such as `1 <= amount <= 10`, and `in` and `not in`
+lists, accept operands of one type. A NULL option keeps SQL's three-valued
+logic. For example, `amount not in (1, None)` passes no rows.
+
+Both SQLite entry points now emit conditional expressions, `coalesce`,
+`nullif`, `same_value`, `concat`, `trim`, `contains` and `starts_with`.
+Projects can also use `len`, `substr` and `replace` on text columns.
+Single files need a literal text input for `len` and `substr`, and a
+literal search string for `replace`, since SQLite can store embedded NUL.
+
+Use `sign`, `Float` and `Text` on an Int, unary `+` on either numeric type
+and unary `-` or `abs` on a Float. Signed integer literals include the
+64-bit minimum. Project `count`, `min` and `max` also accept Int arithmetic
+when every intermediate value stays in range. Windows can count Text
+and Bool fields or average an Int field over a cumulative frame or a
+whole partition.
+
+SQLite projects can also use RIGHT, FULL and CROSS joins. Match two
+Int, Text, Bool or Float fields of the same type using `==` or `same_value`.
+Only `same_value` matches two NULL keys. CROSS pairs every row with
+every row of the new input and takes no `on` clause.
+
+Projects can use `lag`, `lead`, `first_value`, `last_value` and `nth_value`
+with a direct field from one source. Projects also support `percent_rank`,
+`cume_dist` and `ntile`.
+Window offsets, positions, bucket counts and defaults must be literals.
+
+The PIE-B1003 suggestions for unsupported query shapes, expressions and
+aggregates describe the [SQLite project limits](spec/sqlite-project-v1.md#admission).
+
+SQLite single files and projects can read `Bytes` from `BLOB` columns.
+Test for NULL or compare two such columns with `==` and `!=`. The project
+contract uses `sqlite_blob` storage and the `bytes` domain. The file route
+returns Arrow binary data, preserving embedded zero bytes and empty values.
+
+### DuckDB Arrow supports more predicates, expressions, aggregates and joins
+
+- DuckDB Arrow projects can use `select distinct`, `count_distinct` of one
+  or more direct fields, same-type field comparisons, Boolean tests,
+  inclusive ranges and value lists. A multi-field count skips a row when
+  any argument is NULL. A distinct result can order by selected fields.
+- DuckDB also emits one level of [scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)
+  over fields or group keys, including date and time extraction, text
+  operations, NULL handling, conditionals and integer conversions. Boolean
+  calls can filter source rows. Refusal hints for relations, projections,
+  aggregates and field types reflect these additions.
+- DuckDB now proves integer signs, division and remainder from input ranges
+  and widens exact Decimal operands before addition, subtraction or
+  multiplication. Decimal results must fit 38 digits. `avg(Int)` casts
+  inputs to `DOUBLE`. Float sums, averages, variance and standard deviation
+  reject non-finite results with `DUCKDB_FLOAT_OVERFLOW`.
+- DuckDB supports `right`, `full` and `cross` JOINs, plus both backward
+  `asof` forms. The latest-row test keeps all latest ties when the
+  declared key is unchecked. Outer joins preserve unmatched rows.
+- `Bytes` and `Json` can be read directly and tested for NULL. Binary
+  equality compares octets. JSON keeps its validated text, so `null`
+  remains distinct from SQL NULL. `matches` uses DuckDB's regular
+  expression syntax and character classes.
+
+### MySQL project arithmetic uses native Decimal widths
+
+Projects can combine signed integer fields, integer literals and typed
+integer parameters with direct Decimal fields using `+`, `-` or `*`.
+Decimal signs preserve the input precision and scale. Addition and
+subtraction can also combine Decimal fields of different scales.
+
+For `cash: Decimal(9, 2)`, `cash * 2` now reports `Decimal(29, 2)` in the
+result schema, up from `Decimal(28, 2)`. The SQL stays the same. MySQL
+assigns 20 digits to an integer cast to `SIGNED` and 19 to a `BIGINT`
+column. A literal or parameter therefore gives `Decimal(23, 2)` for
+`cash + n` and `Decimal(29, 2)` for `cash * n`. A `BIGINT` column gives
+`Decimal(22, 2)` and `Decimal(28, 2)`. A result requiring more than
+65 digits or 30 fractional digits is blocked with PIE-B1002.
+
+### Comparisons and expressions beside a JOIN
+
+PostgreSQL and MySQL projects allow one `None` bound on an inclusive
+comparison chain. The result is false if the other bound fails and NULL
+otherwise. Both targets recognize `Timestamp(6)` source fields with the
+existing microsecond contract.
+
+In MySQL projects a JOIN can read a filtered query whose predicate uses
+a conditional. Aggregates over a JOIN can use calls such as
+`count(lower(r.label))`. Changing a comment or adding an unrelated definition
+leaves their SQL unchanged. The checks on a joined WHERE or ON still apply.
+
+MySQL single files combining ASOF and FULL JOIN now tolerate whole-line
+comments, blank lines, CRLF and repeated spaces in the query. Both the
+source form and emitted SQL still have to match a qualified example.
+
+### Compose MySQL text expressions
+
+Use `concat(code, "雪", code)` with a bounded text column. MySQL projects
+cast the result to the sum of the character bounds in the shared text
+profile. A NULL argument makes the result NULL. Pietto checks the width
+against the server packet limit before execution.
+
+You can also use `lpad(code, 6, "0")` inside a filter or a query with
+joins, ordering or a limit. A longer code passes through unchanged. Use
+a row `let` to name a calculated input before padding it. The width must
+be proven between 0 and 256.
+
+### Project sources can return binary fields and JSON documents
+
+Read `Bytes` on PostgreSQL, MySQL, DuckDB and SQLite. Test for SQL NULL
+or compare byte fields for equality and inequality, including empty values
+and embedded zero bytes. PostgreSQL, MySQL and DuckDB also support direct
+`Json` reads and SQL null tests. The result carries the database's JSON
+text. JSON `null` remains a present value.
+
+Invalid storage declarations now list the new storage choices. The SQLite
+single-file diagnostic for unsupported types identifies the field or
+expression and its type. Error codes and source locations stay the same.
+
+See the [project storage contracts](project-package.md) for the
+corresponding representations.
+
+### MySQL project rounding preserves ties and Decimal result widths
+
+`round(price, 1)` rounds a Decimal halfway between two tenths away
+from zero. Both literal policies return the same precision and scale,
+including when a carry adds a whole digit. For example, rounding
+`9999999.99` of type `Decimal(9, 2)` to tenths gives `10000000.0`.
+
+`round(ratio)` rounds a Float field or literal to the nearest whole
+number. A literal can have one leading sign. For example, `round(-2.5)`
+gives `-3.0`. The generated formula reads the operand several times,
+so a nested Float call stays blocked with PIE-B1003.
+
+### MySQL projects accept typed UUID parameters
+
+`where identifier == wanted` compares the binary UUID field with
+`UUID_TO_BIN(?, 0)` when `wanted` is a UUID parameter. The field remains
+unchanged, and each read binds the corresponding canonical UUID in SQL
+order. A direct SELECT item can return a parameter as an Arrow UUID,
+including a nullable parameter. The driver checks its parameter origin,
+binary metadata and sixteen-byte width.
+
+### PostgreSQL and MySQL support native regular expression searches
+
+`matches(text, pattern)` now works in PostgreSQL and MySQL projects and
+in MySQL single files. It uses PostgreSQL's `~` operator or MySQL's
+`REGEXP_LIKE` with case-sensitive matching. A NULL input gives NULL.
+Both operands may be project Text parameters. The selected engine
+interprets the pattern at execution time. Pattern syntax and errors can
+differ between engines.
+
+### DuckDB projects can combine analytical queries
+
+Use ranking, navigation and aggregate windows, derived tables, local
+relations and set operations over Arrow inputs. Ordered frames retain
+their bounds. UNION, INTERSECT and EXCEPT retain the requested ALL or
+DISTINCT semantics. A nonempty typed VALUES relation can accompany an
+Arrow source. Scalar subqueries return NULL for no rows and fail on a
+second row. The [route specification](spec/duckdb-arrow-route-v1.md#admission)
+lists the supported combinations, aggregates, types and remaining limits.
+
+DuckDB also supports case-sensitive `like` and `not like`, UTC statement
+time, calendar month shifts and rounding with ties away from zero. The
+hints on refused relation and JOIN shapes now name the relevant limits.
+
+### SQLite accepts more text, aggregate and join expressions
+
+Single files and projects support native `lower` and `upper`, which
+change ASCII letters only. For example, `lower("ÉCOLE")` gives `"École"`.
+They also accept literal suffix tests, filtered counts, group `any`
+and `all`, and ordered `string_agg`. Projects gain case-sensitive
+literal patterns, bounded padding and more JOIN conditions.
+
+A SQLite project may sum mixed signs when the compiler proves that
+every partial sum fits. A bound can follow from a filter, a group or
+partition key, or a declared unique key with a sufficiently small
+domain. The file route checks supporting keys. A duplicate fails with
+`PIE-R2007` and `SQLITE_SOURCE_UNIQUE` before the query runs. See
+[SQLite project SQL](spec/sqlite-project-v1.md).
+
+Conformance row RG-R-31 covers nested ASCII functions and the remaining
+Date field refusal.
+
+### MySQL projects keep unmatched rows and check integer frame sums
+
+A [FULL JOIN](language.md#mysql-project-full-join) on supported field
+equalities keeps duplicates and unmatched rows from both sides.
+Integer window `sum` checks the signed 64-bit limits and `avg` converts
+each input to DOUBLE. Both return NULL for an empty frame. Direct
+finite DOUBLE fields support `stddev`, `variance`, `pvariance` and
+`pstdev`. Overflow can fail the statement. Conformance rows RG-R-27
+and RG-R-28 record the newly verified forms.
+
+### MySQL projects can run typed VALUES without a physical table
+
+SQL generation, query export and execution accept a verified VALUES
+statement with no physical input. Deployment, session, parameter and
+result checks still apply. Recovery still refuses VALUES with
+`PIE-R1004`. Conformance rows RG-R-29 and RG-R-33 cover the table-free form
+and the compile request. RG-R-30 records the remaining Float equality
+refusals after the source blocker is removed.
+
+### Decimal parameter declarations use the source type limits
+
+`Decimal(p, s)` parameters accept up to 65 total digits with scale
+from zero through the precision. Invalid declarations retain `PIE-S2353`
+with the revised bound. SQL generation checks the selected target even
+when a parameter goes unread. PostgreSQL project fields, parameters and
+results may use all 65 fractional digits. DuckDB supports up to 38 total
+digits. Result verification also rejects wider DuckDB decimal128 metadata,
+even at scale zero. MySQL still limits scale to 30 and reports an unsupported
+parameter at emission with `PIE-B1003`. An execution binding must fit
+exactly. See [numeric types](numeric-types.md#choosing-a-precision-and-scale).
+
+Conformance row RG-R-32 records the `PIE-S2353` message change for
+invalid declarations in project checks and explanations.
+
+### More integer calculations and window results
+
+MySQL and DuckDB can emit more project arithmetic on signed 64-bit values.
+Some previously blocked expressions now fail at execution if an actual
+operand causes overflow. Aggregate inputs must preserve intermediate checks.
+Very deep MySQL integer expressions that previously stopped at the range
+check (`PIE-B1002`) can now reach the existing recursion limit (`PIE-S2006`).
+DuckDB also accepts integer medians and the 0.5 quantile.
+PostgreSQL and MySQL support more numeric inputs to window aggregates.
+
+MySQL projects now support single-column DISTINCT and `count_distinct`
+on a finite DOUBLE. Both treat `-0.0` and `0.0` as one value. A composite
+DISTINCT key containing a Float remains unsupported.
+
+MySQL recoverable execution keeps its existing eligibility rules.
+Repeated column references such as `n + n` remain valid. When loading
+a MySQL bundle, Pietto rejects a single read record reused in place of
+two independent operands.
+
+### Local queries with typed rows and calendar fields
+
+A project can run a verified table-free VALUES query on DuckDB with
+`access=()` or on SQLite with a checked file. SQLite projects also gain
+[date and timestamp fields](spec/sqlite-project-v1.md#civil-dates-and-timestamps),
+additional bounded integer calculations, window frames and ordered aggregates.
+Use canonical text storage for the new calendar fields.
+
+Both engines can read UUIDs, bind UUID parameters, compare UUIDs with
+`==` or `!=` and test for NULL. Use 16 bytes in network order in Arrow
+`fixed_size_binary[16]` inputs or SQLite BLOBs. Results use Arrow UUID.
+
+### Run a query for each target
+
+The [quick start](../README.md#quick-start) counts orders while keeping
+customers without orders. The [examples](../examples/README.md) include
+complete projects with contracts for order totals, running balances, wait
+times and calendar fields. The guide identifies the commands that also
+work with 0.2.6. Run them from the repository root.
+
+### A file checks JOIN repetition from the aggregated value
+
+In a single file, an internal `order by` key or a `string_agg` delimiter
+could hide a JOIN that repeated the aggregated value. The compiler now
+follows the value alone through `let` bindings when applying the
+[fan-out rule](language.md#aggregates-and-grouping), as a project
+already does. This can reject a previously accepted file with `PIE-S2381`.
+The diagnostic still suggests how to aggregate in two steps.
+
+| Aggregate | Over | `0.2.6` and earlier | Now | Project (unchanged) |
+| --- | --- | --- | --- | --- |
+| `string_agg(prod.name, ", ", order by lines.id)`, grouped by `lines.order_id` | `lines` joined to `prod` by its key | accepted | `PIE-S2381`: rows repeated by `JOIN prod`; match a unique key of `lines` in `on` | `PIE-S2333`, the same cause |
+| `string_agg(prod.name, lines.sku, order by prod.id)`, grouped by `lines.order_id` | `lines` joined to `prod` by its key | accepted | `PIE-S2381` | `PIE-S2333` |
+| `string_agg(orders.code, ", ", order by li.product_id)`, grouped by `orders.customer_id` | `orders` joined to its lines `li` | accepted, each code once per line (`A, A, B`) | `PIE-S2381`: rows repeated by `JOIN li`; match a unique key of `li` in `on` | `PIE-S2333`, the same cause |
+| `string_agg("x", ",", order by orders.id)`, a value that reads no input | `orders` joined to `customers` by its key | accepted | `PIE-S2381` as for `sum(1)`: rows that a JOIN repeats; match a unique key of `orders` in `on` | `PIE-S2315` |
+| `first(prod.name, order by lines.id)`, `last` alike, grouped by `lines.order_id` | `lines` joined to `prod` by its key | `PIE-S2334` | `PIE-S2381` alone, as `first(prod.name, order by prod.id)` already was | `PIE-S2333` and `PIE-S2334` |
+| `first("x", order by lines.id)`, also `last` | `lines` joined to `prod` by its key | `PIE-S2315` | `PIE-S2315` and `PIE-S2381` | `PIE-S2315` |
+
+Both modes continue to reject `first` and `last` over JOIN rows.
+
+### Check whether one project query can emit SQL
+
+The new [`pietto capabilities` command](spec/capability-report-v1.md)
+reports project checking and SQL emission separately for a query in a
+schema-version-2 project. Pass the same module, query name, dialect
+(`postgres` or `mysql`) and emission contract as for `emit-sql`. The JSON
+report identifies an unsupported MySQL FULL JOIN and preserves the locations
+of all blockers. Execution and result reading remain unknown. The main
+help and command-choice errors now list `capabilities`.
+
+### Updated data frame extras
+
+The `interop-pandas` extra now requires pandas 3.1.2. The `interop-polars`
+extra requires Polars 2.2.0, which installs polars-runtime-32 2.2.0.
+When upgrading Pietto, include the extras you use so the installer
+updates their exact versions. The locked Matplotlib test environment
+also moves to fonttools 4.69.1.
+
+The database conformance tests use Psycopg 3.3.10 with libpq 18.7 against
+PostgreSQL 18.6. The `postgres_rows` route still uses its built-in client.
+
+### Composing row predicates
+
+A `relationship` can now call a visible `relationship` with its own
+shape-typed row parameters. Single files, explicit modules and package
+projects accept these calls, including same-module forward references.
+Imported predicates retain their defining scope. Row bindings and JOIN
+proofs follow the expanded expression in its original clause.
+
+PIE-S2604 reports invalid row arguments, shape mismatches, cycles and
+excessive expansion. Existing scalar calls, diagnostic codes and command
+output formats are unchanged.
+
+### Percentiles accept a renamed field
+
+A chain of row-level `let` bindings may give a field a shorter name for
+`median` and `quantile`. For example, after `let w = orders.amount`,
+`median(w)` reads the same column as `median(orders.amount)`. The direct
+field's type and target requirements still apply. A computed value still
+requires an upstream projection. The fraction in `quantile(w, 0.9)` must
+still be a literal in the call.
+
+### Grouped relationship parameters
+
+You can now write `relationship same(a, b: Order): a.id == b.id`. The
+roles bind in the same order as in `same(a: Order, b: Order)`. Both
+forms keep their spelling through `fmt` and editor formatting.
+
+Each group requires a shape. Duplicate parameters still give PIE-S2604.
+Extra copies of shared shape names above 1,048,576 UTF-8 bytes per source
+give PIE-P1000. See [relationship predicates](language.md#named-inputs-and-reusable-relationship-predicates).
+
+### Hints for repeated aggregates
+
+When HAVING or ORDER BY repeats a selected aggregate in a simple grouped
+query, Pietto suggests its alias if exactly one matches. For example,
+after `select revenue = sum(amount)`, the hint suggests writing
+`having revenue > 0`. The editor, the CLI and its JSON `suggestion` field
+share the hint. Diagnostic codes and source ranges stay the same.
+
+### Compute a numeric row value inside min or max
+
+You can write `min(amount + tax)` and `max(score * weight)` directly in a
+grouped or ungrouped projection over one input of known shape. They follow
+the numeric argument rules of `sum` and `avg`. The SQL target still checks
+the expression's range. JOIN and window argument rules stay the same.
+
+### Computed window keys
+
+Over an ungrouped input without JOINs, write a row expression directly in a
+window's `partition by` or `order by`, as in
+`row_number() window(order by score + 1 desc, id)`. Scalar `def` calls,
+named windows and windows in QUALIFY follow the same rules as explicit
+row `let` keys. Existing restrictions on window arguments, frame bounds,
+query parameters and target SQL still apply.
+
+A deeply nested arithmetic key can now reach the normal row-expression
+limits. A key that previously stopped at `PIE-S2103` may instead reach
+`PIE-S2006` during SQL generation or `PIE-R1004` when preparing a
+compiled query for execution.
+
+### Either field can come first in an asof JOIN
+
+In a single file or a project, you can write
+`asof left join price on price.product_id == orders.product_id and price.valid_from <= orders.ordered_at`.
+The key and time tests can each be swapped independently. An `asof inner join`
+allows the same forms. The time test still comes last and includes an exact
+match. A repeated key in either order still gives PIE-S2336.
+
+### PostgreSQL DISTINCT in a single file
+
+A table or query over one typed `postgres.table` source can now select
+distinct `Int` columns, including nullable columns. For example,
+`select distinct customer = orders.customer_id` returns one row for
+each customer and at most one NULL. ORDER BY can name the selected
+columns or their aliases, then LIMIT applies to the distinct rows.
+A hidden ORDER key now gives PIE-S2340 at the key. Other single-file
+DISTINCT forms and schema version 1 projects keep PIE-S2334.
+
+### Typed VALUES and local relations in a PostgreSQL file
+
+Single-file `check` and PostgreSQL `emit-sql` now accept fixed rows with
+typed columns. For example, `values(id: Int, label: Text | None)` declares
+an empty relation. Add a colon and indented rows for a nonempty one.
+Duplicate rows keep their multiplicity. A typed `Float` cell preserves
+the sign of `-0.0`. Invalid rows now receive specific VALUES diagnostics,
+such as PIE-S2364 for `None` in an `Int` column.
+
+A `let name:` block can name an intermediate relation inside one table or
+query. Repeated reads share one CTE and the block produces no separate
+statement. A cycle gives PIE-S2302 and an unused block gives PIE-S2359.
+Keep `any(...)` filters in declarations without local relation blocks.
+See [single-file relations](language.md#typed-values-and-local-relations-in-a-single-file)
+for the limits. Files with non-PostgreSQL sources, single-file `explain`,
+MySQL and SQLite emission and schema-version-1 projects keep PIE-S2345
+and PIE-S2347. Captures, set operations and query header parameters still
+require a project.
+
+### Independent ORDER BY errors in project queries
+
+In a simple query with a known input and unique output names,
+`select id, y = nosuch + 1` followed by `order by k` now reports
+PIE-S2102 at both `nosuch` and `k` when both fields are missing.
+Writing `order by y` reports only the original error at `nosuch`.
+This extra check covers bare keys in explicit modules and leaves
+computed keys, joins, filters, bindings, grouping and windows alone.
+
+### Project emission builds its source lookups and reads every module once per call
+
+Each time project emission built or verified an owner's source map, seven times per owner, it
+indexed the whole project's attribution (declarations, imports, facades, references and their
+provenance) and read every module's syntax tree again, so in
+`pietto emit-sql --project ROOT --all` (and the Python compile API's `compile_all_sql`) the
+indexing and the reading grew with the square of the project. Both now happen once per call:
+the attribution lookups are built with the project's attribution facts, every module is read
+once, and the call's owners share them. The owner's decision PL.161 (9) allows this reuse of
+the modules' reading inside one call only, so it ends with the call and is never kept across
+calls. On Linux x86-64 with pietto-cli-core's standalone `pietto` binary,
+`emit-sql --project ROOT --all` over 240 queries in eight modules takes 1.2 s instead of 3.1 s
+in 0.2.6 and 7.3 s in 0.2.5, and over 480 queries in sixteen modules 3.4 s instead of 11.3 s
+and 41 s; the installed command adds about 35 ms per command. A batch still grows faster than
+linearly with the project: each owner's plan and source maps still read records of the whole
+project. Every output is byte-identical.
+
+### Reuse successful plan checks within one compile_query call
+
+`compile_query` now shares one verification scope across SQL emission,
+live template preparation and serialization. Only a successful check of the
+same objects can be reused. A changed input or a new call requires a fresh
+check. Execution attempts still have their own verification boundaries.
+
+### Project checks share the inputs to layered JOINs
+
+When a query joins two earlier queries with common inputs, project checking
+and editor analysis can now keep each JOIN once. A plain projection no
+longer builds a separate list of row-grain factors for every path through
+those inputs. Each JOIN still distinguishes its left and right uses,
+including their NULL extensions. A consumer that needs individual paths,
+such as a grouped aggregate or IR verification, still reads the full
+ordered list. Its size can grow exponentially with the number of layers.
+
+### Project checks defer functional dependencies on keyed JOINs
+
+A projection over a chain of keyed JOINs can now share the inputs to each
+step's functional dependencies within one analysis. When a proof needs
+those dependencies, Pietto maps them to that step's own fields in the
+original order. Reading a later step no longer builds an index at each
+earlier step. Compiled replay still verifies the complete facts and
+indexes, and requests for all proofs still incur their full cost.
+
+JOINs and their proofs no longer keep each other alive after a check or
+editor analysis finishes. This applies even when no index was requested.
+
+### Release shared inputs when a project check ends
+
+Project checks and editor analyses now release intermediate inputs when
+the last JOIN using them goes away. This prevents repeated checks of
+queries with shared inputs from retaining earlier JOINs and their proofs.
+The compiler still checks that each consumer uses the original input and
+its exact properties.
+
+### Update the development tools
+
+The development lock updates pytest-xdist from 3.8.0 to 3.9.0 and
+Ruff from 0.17.6 to 0.17.7. Runtime requirements and the selection
+and scheduling of tests are unchanged.
+
+### Build the package fetch tests on macOS
+
+The Unix tests for `pietto fetch` now use `mkfifo` to create named pipes.
+This fixes a macOS test build failure and keeps both checks. Fetch refuses
+a named pipe as a package stream and skips it when the package is already
+present. The command's behavior is unchanged.
+
+A focused macOS workflow builds these tests and runs the two named-pipe
+cases when their build inputs change.
+
+### Check Ruff in the development lock
+
+The installation tests check that the development group includes Ruff
+and the lock records its version. A Ruff update no longer requires a
+matching edit to the tests. The checks of runtime and extra versions
+are unchanged.
+
+### Keep project work counters in test builds
+
+The compiler no longer counts copied syntax nodes, hashed ledger tuples
+or plan entries read during ordinary project analysis. The Rust tests
+still measure how this work grows with the number of queries.
+
+### Try the examples with their emission contracts
+
+The [bike-share tutorial](worked-example.md) now includes the PostgreSQL
+contract for each of its two projects. The [join examples](../examples/README.md#which-customers-should-stay)
+show how to spot a repeated measure and a filter that removes customers
+with no orders. The project example uses the same inputs to check a query,
+inspect its [capability report](spec/capability-report-v1.md) and emit SQL.
+
+The installation examples pin the requested version so an incompatible
+platform cannot silently install an older wheel.
+
+### Choose numeric fields and check aggregate results
+
+The [numeric guide](numeric-types.md) compares signed integers and
+fixed-point amounts on PostgreSQL, MySQL and DuckDB over Arrow. It shows
+when a sum overflows and how averaging two integers can lose precision.
+The accepted types and SQL are unchanged.
+
+### Read MySQL UUID results from value windows
+
+The MySQL rows route can now read a UUID returned by `lag`, `lead`,
+`first_value`, `last_value` or `nth_value`, including through a later
+projection. MySQL can describe these results as variable-length binary
+data. Such a result used to fail with `PIE-R3005`. Pietto checks the
+value's origin, the reported width and the actual bytes. A source still
+requires `BINARY(16)`.
+
+### Check a repeated DuckDB input key once per execution
+
+When several JOIN inputs declare the same key over the same copied Arrow
+columns in the same order, the DuckDB route reuses the first successful
+check. Each source still has to satisfy its own contract. A later call
+checks its own inputs from scratch.
+
+The [DuckDB Arrow guide](spec/duckdb-arrow-route-v1.md) now describes
+the Rust hash set used to check keys before connecting. Its memory is
+outside DuckDB's limit. Earlier measurements used a PyArrow sort.
+
+### Compute PostgreSQL integer expressions in 64 bits
+
+Single-file PostgreSQL SQL now widens potentially narrow `Int` operands
+before `+`, `-`, `*`, `/`, `%`, unary `-` and `abs`. For example, adding
+1 to an `integer` column holding 2147483647 now yields 2147483648.
+These expressions can return `bigint` where PostgreSQL used to report
+`smallint` or `integer`, even for an empty result. Direct reads,
+`min(x)`, `max(x)`, `lag(x)`, `first(x, order by id)` and
+`last(x, order by id)` keep their original widths. Integer division
+still truncates toward zero. A zero divisor or a result outside signed
+64 bits can still raise a PostgreSQL error.
+
+### Join and sum exact decimals on DuckDB
+
+DuckDB now accepts direct Decimal fields as equality keys in inner and left
+joins when both sides have the same precision and scale. NULL keys never
+match. Duplicate keys keep every matching pair.
+
+With one source read and no joins, `sum(amount)` on a `Decimal(p, s)` field
+returns a nullable `Decimal(38, s)`. An empty input or an all-NULL group
+gives NULL. DuckDB can report overflow during accumulation even if the
+final sum would fit. The route reports PIE-R3003 in the query phase.
+
+The PIE-B1003 suggestions for unsupported joins and aggregates describe
+these limits. See the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md#admission).
+
+### MySQL projects can sum a Decimal field exactly
+
+For a [whole-source sum](language.md#aggregates-and-grouping), a project
+can select `total = sum(amount)` alone when the source declares a unique
+key on one non-null `Int` and `amount` is `Decimal(p, s)` with `p <= 43`
+and `s <= min(p, 30)`. The key bounds every partial sum. It is trusted,
+including when the source is a view.
+
+MySQL emits native `SUM`. For example, `Decimal(12, 2)` yields a nullable
+`Decimal(34, 2)`. The result is NULL for empty or all-NULL input.
+`mysql_rows` checks the result's precision and scale before delivery.
+Wider inputs, missing key evidence and other MySQL Decimal sum forms
+keep `PIE-B1004`.
+
+### Reuse expression analysis and prepare only the requested test inputs
+
+The expression tests now read types and diagnostics from the same analysis.
+The row execution tests prepare only the examples under test when checking
+the result judge. Full database runs still prepare every case, and the
+judge still reports missing cases independently of the supplied results.
+
+### Exercise aggregate argument errors in the semantic crate
+
+Rust tests check the aggregate argument matrix directly. The installed
+CLI tests also verify the diagnostic code and source range for a missing
+argument, an unsupported argument type and an unknown field.
+
+### Share execution error definitions
+
+The Python execution helpers use the Rust definitions of the existing
+`PIE-R` codes, categories and explanations. The public exceptions and
+their text stay the same.
+
+### Reduce repeated PyArrow metadata work
+
+Within one dependency check, Pietto can reuse the parsing of identical
+`RECORD` text. It still reads the installation records and checks the
+version and file ownership of each module separately.
+
+### Check join rewrites with stale estimates
+
+The [join-order](phases/phase-88/route.md#testing-overlap-and-stale-inputs)
+and [filter propagation](phases/phase-89/route.md#propagating-a-key-filter)
+experiments found substantial gains on some indexed chains and slowdowns
+when the assumed indexes were missing. The optimizer options and emitted
+join order stay unchanged.
+
+### Lower memory use when publishing project SQL
+
+`pietto emit-sql --project --all --output` writes each artifact directly
+from the batch it has already built. PostgreSQL and MySQL emission also
+avoids duplicating the entire contract when building each JSON document.
+The manifest, artifacts and checks before publication stay the same.
+
+### Parse a project emission contract once per call
+
+PostgreSQL and MySQL project emission can reuse a successful JSON parse
+of the same opened contract across a batch. Each table and query still
+checks the contract and its own source bindings. The ordinary compile
+API rereads the files on every call.
+
+### Inspect repeated SQL batches locally
+
+The optional Linux developer tool `pietto-cache` rechecks an explicit-module
+project on each request and can reuse the last successful batch JSON in
+a session or private local directory. The CLI and Python APIs keep their
+fresh-call behavior. The tool is built separately from the wheel.
+
+### Compare recursive rows and paths
+
+The standalone Linux command [`pietto-import replay-graph`](../tools/pietto-review/GRAPH.md)
+shows how a finite graph changes under vertex deduplication, deduplication
+by vertex and depth, or one row per walk. It lists the contributing
+anchors and edges and distinguishes reaching a depth limit from leaving
+more rows to discover. The last two modes require an explicit depth
+bound. Exceeding the row or derivation limit rejects the entire report.
+
+### Express graph traversal in a relation
+
+A [recursive let](language.md#recursive-relation-lets) distinguishes
+reachable vertices from repeated visits. Use a literal graph for
+distinct reachability or bounded walks. Explicit-module PostgreSQL, MySQL
+and DuckDB projects can also follow integer source columns for a stated
+number of steps. No depth is inferred for a table.
+
+### Check duplicate and NULL handling in project rewrites
+
+The [rewrite review](phases/phase-93/route.md) adds reproducible checks
+for removing redundant DISTINCT and filtering with NOT IN. Regression
+tests cover reordered composite keys and repeated fields. PostgreSQL
+project rewrites remain opt-in with the same SQL and diagnostics.
+
+### Review a proposed evaluation across providers
+
+The separate [plan review](../tools/pietto-review/PLAN.md) compares
+declared snapshots, ordered column contracts and transfer permissions for
+each occurrence in a selected SQL report. Missing evidence or a changed
+epoch holds the plan. The tool opens no provider connection.
+
+### Inspect a legacy SQL migration before translating its queries
+
+[Review effects](../tools/pietto-review/EFFECTS.md) in script order.
+The offline tool records DML and DDL, nested statements, locks and
+transaction boundaries. It preserves unknown effects and discards a
+partial list on parse failure. The tool never executes the script.
+
+### Review changes alongside a query
+
+A [change block](language.md#change-blocks) can create, alter or drop
+a table and insert, update or delete rows. Share plain shapes in the
+same file. The new [`emit-change`](spec/cli-json-v1.md#emit-change)
+command returns one checked block as ordered SQL and review information
+for an explicit target. Top-level help and usage list the command.
+Existing query commands never execute a change.
+
+### Compare the original and proposed reader
+
+[Review plans](../tools/pietto-review/PLAN.md) also check per-reader
+evidence for roles, view authority, policies, filters, column masks and
+grants. A matching report leaves authorization with the provider.
+
+### Hold migration plans with ambiguous column references
+
+Regenerate offline `review-plan` observations for queries using unqualified
+SQLite `TRUE` or `FALSE`, MySQL `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`
+or double quotes, or ambiguous whitespace on any target.
+These forms can hide a column read or be mistaken for one. The tool now
+reports `unresolved_query` and keeps the plan on hold.
+
+### Distinguish closing a result from completing delivery
+
+The [execution guide](execution.md) explains why an early stop on
+SQLite can leave delivery incomplete after the read transaction has
+committed. The [report review examples](references/legacy-query-review.md)
+show where recursive rows, snapshot timing and view access change a
+result. These examples add no database operations to the compiler.
+
+### Check late arrivals and retractions
+
+The standalone Linux command [`pietto-import replay-events`](../tools/pietto-review/STREAM.md)
+reviews a finite JSON trace. It shows which arrivals changed the count
+for each key and which windows settled under the supplied watermarks.
+Windows still open at the end of the file remain pending. Conflicting
+IDs, unknown retraction targets and decreasing watermarks reject the trace.
+
+### Check a local project from an MCP client
+
+Build `pietto-mcp` separately on Linux to check a fixed project and compile
+one selected query over stdio. The default summary omits SQL and source
+text. The launcher can explicitly allow detailed compiler documents.
+The client cannot choose other inputs or execute SQL.
+
+### Review a query using the installed CLI
+
+The optional [Pietto review skill](../skills/pietto-review/SKILL.md)
+walks through checking and compiling a selected file or project. It covers
+missing rows after a left join, blocked SQL generation and the limits of
+compiler evidence. The skill is available in the source tree. The wheel
+and command interface are unchanged.
+
+### Approve one reviewed SQL conversion
+
+The separate [proposal workflow](../tools/pietto-review/ACTIONS.md)
+previews a plain SQL conversion for any of the four supported profiles.
+A trusted operator can confirm the exact proposal locally, write a new
+review directory and verify its contents after an interruption. Existing
+projects, the MCP adapter and the installed CLI stay unchanged.
+
+### Review legacy SQL and dbt reports offline
+
+The standalone Linux tool `pietto-import` inventories SQL and dbt projects.
+For a small PostgreSQL SELECT with an explicit source contract it can
+create a separate Pietto candidate, check it and generate SQL. The original
+report stays in place. Database comparison and cutover remain manual.
+
+### Review SQL candidates on four targets
+
+The experimental Linux tool `pietto-import` can now convert selected
+PostgreSQL joins, filters, aggregates, ordering and nonrecursive CTEs.
+It also accepts direct single-input projections on MySQL, DuckDB and
+SQLite. Each conversion requires a matching contract and a new review
+directory. A filtered CTE on the right of a left join keeps its filter
+inside the CTE. The dbt path still requires one PostgreSQL source
+without joins or `WITH`. Compare results independently before switching
+an existing report.
+
+### Keep SQL null tests and labels distinct during import
+
+The experimental `pietto-import` tool refuses postfix null tests that
+could turn into column renames on PostgreSQL, DuckDB and SQLite.
+It also distinguishes MySQL clock expressions such as `UTC_DATE` from
+qualified column reads. Conversion checks keyword placement, PostgreSQL
+numeric token boundaries and ambiguous whitespace. Offline inventory
+still classifies syntax without certifying conversion.
+
+### Review SQL filters and CTE usage before migration
+
+The separate Rust tool `pietto-import` accepts signed integer comparisons,
+column NULL tests and combinations of `AND` and `OR` on its four targets.
+Project emission can still refuse a literal or a combination of clauses.
+Each candidate's `review.json` now includes the source blocks, joins,
+filters, grouping, projections and sort choices. Generate and review a
+fresh proposal before applying it. This outline cannot certify equivalence.
+
+### Known limitations of 0.2.7
+
+Single files and projects have different coverage. Target checks can
+refuse a checked query. Finite recursive lets do not support general
+table traversal. Review a change separately with the database owner
+for permissions, transactions and recovery.
+
+The SQL import trial covers a subset of SELECT queries. Recompilation
+checks a candidate against a Pietto contract. Confirm meaning against
+the original version, session, data and readers. No generated plan
+certifies equivalence, grants access, transfers data between providers
+or runs a continuous service. See the [roadmap](roadmap.md) for open
+work.
+
 ## The external review public alpha release notes — 0.2.6
 
 **Status:** These notes cover `0.2.6`, the release of the repairs that an

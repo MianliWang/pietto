@@ -148,7 +148,7 @@ after a LEFT JOIN or MySQL's two branches of a FULL JOIN
 ([single-file JOINs](../language.md#single-file-joins)), is not a rewrite.
 A compile-time optimizer's
 rewrite comes only behind an option that a caller enables explicitly: no
-release through `0.2.6` has such an option, and the current revision adds
+release through `0.2.6` has such an option, and `0.2.7` adds
 [`--rewrite-rules`](../language.md#rewrite-rules), off by default, whose
 rule sets apply to PostgreSQL project emission only.
 
@@ -172,7 +172,7 @@ From `0.2.4`, these Python names are public:
 - `pietto.parser_api.parse_source(source)`, with the `.diagnostics` of its
   result.
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
-  function of `0.2.4`, `0.2.5` or `0.2.6` returns them.
+  function of `0.2.4`, `0.2.5`, `0.2.6` or `0.2.7` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter`. The seventh function, `to_scipy_coo`,
   joins them from the first release that includes it

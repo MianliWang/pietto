@@ -1,13 +1,13 @@
 # Pietto by example
 
-Run these commands from the repository root with Pietto built from the same
-checkout. [Install from a checkout](../docs/development.md#install-from-a-checkout)
+Run these commands from the repository root with `pietto==0.2.7` or a
+matching local build. [Install from a checkout](../docs/development.md#install-from-a-checkout)
 explains how. No database is needed to compile a query.
 
 **Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
 [active email addresses](queries/active_user_emails.pietto) or the
 `check` and `emit-sql` commands for [PostgreSQL order totals](#postgres).
-The other commands need a build from this checkout.
+Use 0.2.7 for the other commands.
 
 ## Single files
 
@@ -20,7 +20,7 @@ pietto check examples/queries/active_user_emails.pietto
 pietto emit-sql examples/queries/active_user_emails.pietto --dialect postgres
 ```
 
-With a checkout build, try [paid customers](queries/paid_customers.pietto).
+Try [paid customers](queries/paid_customers.pietto).
 The local `payments` relation uses `let` and `values` to define four rows
 without a database table. The filter keeps two positive payments for the
 same customer. The single result row has `customer_id = 1` and `paid = 750` cents.
@@ -98,7 +98,7 @@ Project `emit-sql` prints JSON by default. Look for `"status":"VERIFIED"`
 and the statement in `sql`. Append `--format text` to read the SQL alongside
 the column details.
 
-With a checkout build, you can also [check the query's capabilities](../docs/spec/capability-report-v1.md).
+You can also [check the query's capabilities](../docs/spec/capability-report-v1.md).
 Look for `check.ok` set to `true` and `sql_emission.status` set to `VERIFIED`.
 Execution and result reading remain `unknown` until tested separately.
 

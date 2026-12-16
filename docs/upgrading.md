@@ -1,7 +1,7 @@
-# Upgrading to 0.2.6
+# Upgrading to 0.2.7
 
-Use this checklist when you upgrade to `0.2.6` from
-`0.2.5`, `0.2.4`, `0.2.3` or `0.2.2`. Each item names the release that made
+Use this checklist when you upgrade to `0.2.7` from
+`0.2.6`, `0.2.5`, `0.2.4`, `0.2.3` or `0.2.2`. Each item names the release that made
 the change, so skip the items of the releases you already run. It gathers the
 breaking changes and upgrading steps of the
 [release notes](release-notes.md), which stay the full record, each release
@@ -12,12 +12,28 @@ release owes compatibility with an earlier one
 and the [support matrix](spec/support-matrix-v1.md) states what each
 platform, target and route supports.
 
+## Moving from 0.2.6 to 0.2.7
+
+- Keep the original environment for old bundles and saved jobs. Install
+  the route's extras together and recompile from the original source.
+  Check the new pandas and Polars pins if you use the data frame adapters.
+- Review SQL and schemas for integer expressions, Decimal calculations and
+  aggregates. Check values at the limits and all-NULL groups on each target.
+  Update diagnostic snapshots for independent sort-key errors, warnings
+  after a left join and grouped aliases.
+- Verify declared unique keys before relying on them. The PostgreSQL
+  and MySQL execution routes offer `verify_keys=True` for qualifying
+  joins with aggregates. The default remains off.
+- Keep `change` out of read-only workflows. Inspect one block at a time
+  with `emit-change`. The [migration tools](../tools/pietto-review/README.md)
+  have their own build and require fresh approval for revised proposals.
+
 ## Install and platforms
 
 - **CPython 3.13 or later (`0.2.4`).** `0.2.4` dropped CPython 3.12, on
   which an installer silently keeps or picks `0.2.3`. Pin the version, as
-  in `pip install "pietto==0.2.6"`, so that an install on an interpreter or
-  platform without a `0.2.6` wheel fails instead
+  in `pip install "pietto==0.2.7"`, so that an install on an interpreter or
+  platform without a `0.2.7` wheel fails instead
   ([installing a release](project-package.md#installing-a-release)).
 - **Four native wheels and no sdist (`0.2.4`).** The wheels are for Linux
   x86-64 and aarch64 with glibc 2.28 or later, macOS arm64 11.0 or later
@@ -169,11 +185,13 @@ platform, target and route supports.
 
 ## Staying on an older release
 
-`pip install "pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
+`pip install "pietto==0.2.6"`, `"pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
 `"pietto==0.2.2"`, with an extra as in
 `pip install "pietto[execute-postgres]==0.2.5"`, keeps that release's
 behaviour; `0.2.3` is the last release for CPython 3.12. Each release's own
-lists: `0.2.6`'s
+lists: `0.2.7`'s
+[breaking changes](release-notes.md#breaking-changes-and-repairs-against-026)
+and [upgrading steps](release-notes.md#upgrading-from-026), `0.2.6`'s
 [breaking changes](release-notes.md#breaking-changes-and-repairs-against-025)
 and [upgrading steps](release-notes.md#upgrading-from-025), `0.2.5`'s
 [breaking changes](release-notes.md#breaking-changes-and-repairs-against-024)
