@@ -65,9 +65,9 @@ required-features = ["sqlite"]
 pyvalue = { path = "../pyvalue" }
 pietto-adbc = { path = "../pietto-adbc", optional = true }
 arrow-array = { version = "=60.1.0", optional = true, default-features = false }
-arrow-schema = { version = "=60.1.0", optional = true, default-features = false }
-postgres-protocol = { version = "=0.6.12", optional = true }
-rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+arrow-schema = { version = "=60.2.0", optional = true, default-features = false }
+postgres-protocol = { version = "=0.6.13", optional = true }
+rustls = { version = "=0.23.49", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 ring = { version = "=0.17.14", optional = true }
 bytes = { version = "=1.12.2", optional = true }
 fallible-iterator = { version = "=0.2.0", optional = true }

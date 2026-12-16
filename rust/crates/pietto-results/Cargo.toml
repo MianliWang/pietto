@@ -13,12 +13,12 @@ workspace = true
 [dependencies]
 # Arrow (lead ruling R-W9-27): official arrow-rs crates, one pinned version, default features off.
 arrow-array = { version = "=60.1.0", default-features = false }
-arrow-buffer = { version = "=60.1.0", default-features = false }
+arrow-buffer = { version = "=60.2.0", default-features = false }
 arrow-data = { version = "=60.1.0", default-features = false }
 arrow-ipc = { version = "=60.1.0", default-features = false }
-arrow-schema = { version = "=60.1.0", default-features = false }
+arrow-schema = { version = "=60.2.0", default-features = false }
 flatbuffers = { version = "=25.12.19", default-features = false }
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-ast = { path = "../pietto-ast" }
 pietto-observe = { path = "../pietto-observe" }
 pietto-project-core = { path = "../pietto-project-core" }
@@ -37,7 +37,7 @@ pyvalue = { path = "../pyvalue" }
 arrow-select = { version = "=60.1.0", default-features = false }
 # The forge fixtures (L5-FORGE-INDEX §3): projects built from source text, `match=` as a regex.
 pietto-project = { path = "../pietto-project" }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"
