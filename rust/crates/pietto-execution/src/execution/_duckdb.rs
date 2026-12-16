@@ -317,7 +317,8 @@ pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool,
                     "cannot unpack non-iterable NoneType object",
                 )
             })?;
-            within(bounds, Box::new(_values::<Int64Type>(column)))
+            // The checked Arrow type already proves the full signed range.
+            bounds == (i64::MIN, i64::MAX) || within(bounds, Box::new(_values::<Int64Type>(column)))
         }
         "Float" => _values::<Float64Type>(column).all(f64::is_finite),
         // A NUL is one code point like any other: it reaches DuckDB and the caller unchanged.

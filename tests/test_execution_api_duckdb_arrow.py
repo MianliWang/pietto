@@ -1434,6 +1434,7 @@ source later: Item = duckdb.arrow("later")
         source_entry(name, fields, "shared") for name in ("base", "limited", "mapped")
     )
     limited["fields"][0]["representation"]["domain"]["max"] = "2"
+    mapped["fields"][0]["representation"]["domain"]["min"] = "1"
     mapped["fields"][1]["column"] = "alternate"
     document = contract(base, limited, mapped, source_entry("later", fields))
     query = joined(tmp_path / "p", body, header, document)
@@ -1460,6 +1461,7 @@ source later: Item = duckdb.arrow("later")
         "mapped": inputs(shared | {"alternate": duplicate}, valid),
         "later": inputs(shared, valid | {"seq": duplicate}),
         "limited": inputs(shared | {"id": (1, 2, 3)}, valid),
+        "mapped minimum": inputs(shared | {"id": (0, 2, 2)}, valid),
     }.items():
         assert _refusal(query, access=access) == schema, read
 
