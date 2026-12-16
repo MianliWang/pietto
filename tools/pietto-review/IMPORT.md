@@ -91,6 +91,21 @@ When the SQL mentions more than one physical input occurrence,
 written, first in CTE declaration order and then in the outer query.
 Read the local bindings in `main.pietto` for joins involving a CTE.
 
+For a quick check, take three lines with `(order_id, qty)` equal to
+`(1, 2)`, `(1, 3)` and `(2, 1)`. Project just `a.order_id` to see how
+identical columns can hide different results.
+
+| Join with `larger` on order ID | Rows for order 1 | Rows for order 2 |
+| --- | ---: | ---: |
+| One inner join | 4 | 0 |
+| One left join | 4 | 1 |
+| Two left joins, each matching `a` independently | 8 | 1 |
+
+In the last case each of the first two lines matches two rows twice.
+The CTE still has only one definition. Count each use of it when
+checking multiplicity. Keep the original sort direction and NULL
+placement when a reader depends on which rows appear first.
+
 ## Try other targets
 
 Use the same shell and [example projects](../../examples/projects).
@@ -201,10 +216,34 @@ For **MySQL, DuckDB and SQLite**, select only direct columns from one
 input. Match physical names and qualifiers exactly. Use backticks for
 quoted MySQL identifiers and double quotes for DuckDB and SQLite. Labels
 must remain distinct ignoring ASCII case. Omit comments, filters, joins,
-grouping, functions, ordering and CTEs.
+grouping, functions, ordering and CTEs. Prefer ordinary spaces, tabs or
+line breaks. A Unicode line separator can become part of a DuckDB label.
+SQLite rejects a vertical tab at the start of a whitespace sequence.
+
+If the source has a column named like a keyword, confirm the intent
+on the original engine before attempting a rename.
+
+| Target | Expression in the original SELECT | Meaning |
+| --- | --- | --- |
+| MySQL | `UTC_DATE` | Current date, even with a column of that name. Conversion refuses it. |
+| MySQL | `e.UTC_DATE` | Column on input `e`. Keep the dot next to the column. |
+| MySQL | `seq ISNULL` | Column `seq` with label `ISNULL`. |
+| DuckDB | `wait_minutes ISNULL` | Boolean test. Use `AS isnull` only for a rename. |
+| SQLite | `id ISNULL` | Integer test result. A rename needs quotes, as in `id AS "isnull"`. |
+
+The direct targets accept only the column reads and renames in this
+table. For qualified MySQL names, quote each keyword with backticks
+when writing the original query. Whitespace around a dot can change
+whether the server accepts an unquoted keyword.
 
 For **plain PostgreSQL**, supply one to nine sources. Unquoted SQL
 names fold to lowercase. Double quotes preserve case.
+
+Keep the distinction between a label and a predicate. PostgreSQL reads
+`SELECT qty ISNULL` as a boolean expression and `SELECT qty AS isnull`
+as the original quantity with a label. The importer refuses the first
+form. For a row filter, write `WHERE qty IS NULL`. Keep separators
+between numbers and keywords, as in `qty = 2 AND order_id = 1`.
 
 - Use `JOIN`, `INNER JOIN` or `LEFT [OUTER] JOIN`. Qualify columns in a
   joined block and use distinct aliases for self-joins. Each `ON` term

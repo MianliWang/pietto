@@ -93,6 +93,56 @@ also exercised a left self-join and four CTE reports, including chained
 definitions, a reused block and a filter over an aggregate. These
 synthetic comparisons establish no success rate for existing projects.
 
+## Checks against other reports
+
+We compiled the installed dbt 1.12.8 starter project offline with
+dbt-postgres 1.11.0. We filled in the project and profile names, keeping
+both original models and their schema tests unchanged. Inventory linked
+the second model to the first. The manifest also has uniqueness and
+non-null tests on each model's ID. Both conversion attempts stopped
+at `dbt_configuration` and wrote no project. The first model builds a
+table with a NULL row, and the second reads that model through `ref`.
+Converting a projection alone would leave the materialization, the
+reader and all four tests unresolved. No model or test ran on a server.
+
+We also split the named reports in the existing
+[PostgreSQL](../../../tests/fixtures/golden/emit_sql_join_mvp.sql) and
+[MySQL](../../../tests/fixtures/golden/emit_mysql_join_mvp.sql) fixtures,
+supplying example contracts adapted to the referenced tables. All 30
+statements parsed. Only two PostgreSQL reports and no MySQL reports
+produced candidates, both before and after the spelling fixes. These
+are teaching and compiler examples. They do not measure operator time
+or production coverage.
+
+## Keyword and whitespace comparisons
+
+The old tool could turn a PostgreSQL postfix null test into a column
+rename. On quantities 2 and 9 the original returned two false values.
+The candidate returned 2 and 9. We used `pg_get_keywords()` on PostgreSQL
+18.6 and checked unquoted names in different positions, including bare
+labels and labels after `AS`. Of 3,054 directed inputs covering 494
+keywords, separators and numeric boundaries, 1,521 produced candidates.
+All matched the original labels, type codes and row multisets. Eleven
+additional reports matched on three snapshots each, including requested
+ordering. In a separate test of [repeated CTE references](../../../tools/pietto-review/IMPORT.md#check-which-rows-survive-a-join),
+the inner, left and repeated left joins gave 4, 5 and 9 rows respectively
+on both paths.
+
+For MySQL 8.4.12 we compared conversion decisions with native observations
+from 11,730 keyword, quoting and dot-placement cases. The revised tool
+refused 1,488 invalid inputs and nine clock expressions previously
+mistaken for columns. It retained the same generated SQL for all 5,525
+previously accepted matches. Another 2,901 valid cases remain outside
+the trial. The cases include repeated statements in different roles.
+
+On DuckDB 2.0.1 and SQLite 3.53.1, we compared 84 spellings at four
+positions per engine against a synthetic integer column. The revised
+tool refused the 27 DuckDB and four SQLite cases that failed or changed
+meaning. These included unquoted `ISNULL`. We also checked whitespace
+separately. In DuckDB a Unicode line separator at the end of an alias
+could silently disappear from the converted label. Inventory still
+reported the same results on the original 354 parser examples.
+
 ## Handoff
 
 The pilot has no permission to run arbitrary input SQL. These controlled

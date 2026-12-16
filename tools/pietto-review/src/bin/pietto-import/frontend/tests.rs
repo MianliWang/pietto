@@ -64,6 +64,67 @@ fn projection(sql: &str) -> Vec<(String, String, bool)> {
 }
 
 #[test]
+fn postgres_checks_column_and_relation_heads_without_restricting_suffixes() {
+    for q in [
+        r#"SELECT select.id FROM app.orders AS "select""#,
+        r#"SELECT "analyse".id FROM app.orders AS analyse"#,
+        r#"WITH isnull AS (SELECT id FROM app.orders) SELECT id FROM "isnull""#,
+        r#"WITH "select" AS (SELECT id FROM app.orders) SELECT id FROM select"#,
+        "SELECT id AS analyse FROM app.orders ORDER BY analyse",
+    ] {
+        assert_eq!(translate_pg(q).unwrap_err(), "sql_identifier", "{q}");
+    }
+    let mut inputs = sources();
+    inputs[0].namespace = "order".into();
+    inputs[0].relation = "select".into();
+    inputs[0].fields[0].column = "select".into();
+    let convert = |sql| translate(sql, &inputs, "report", "warehouse");
+    for q in [
+        "SELECT id FROM order.select",
+        r#"SELECT select AS n FROM "order".select"#,
+        r#"SELECT qty FROM "order".select WHERE select = 1"#,
+    ] {
+        assert_eq!(convert(q).unwrap_err(), "sql_identifier", "{q}");
+    }
+    let q = r#"SELECT "order".select AS select FROM "order".select AS "order" WHERE "select" = 1"#;
+    assert!(convert(q).unwrap().text.contains("select = id"));
+}
+
+#[test]
+fn postgres_postfix_null_test_cannot_be_reinterpreted_as_an_alias() {
+    // Only projection aliases can reach this veto on the current PG subset.
+    for word in PG_NEEDS_AS.split_ascii_whitespace() {
+        assert!(relation_alias(&Ident::new(word)).is_err(), "{word}");
+    }
+    for q in [
+        "SELECT qty ISNULL FROM app.orders",
+        "SELECT qty /* 中文 */ isnull FROM app.orders",
+        "SELECT qty year FROM app.orders",
+        "WITH r AS (SELECT qty isnull FROM app.orders) SELECT r.isnull FROM r",
+    ] {
+        assert_eq!(inspect(q, "postgres"), Ok(1));
+        assert_eq!(translate_pg(q).unwrap_err(), "sql_unsupported", "{q}");
+    }
+    for alias in ["AS ISNULL", "AS /* 中文 */ isnull", r#""isnull""#] {
+        let q = format!("SELECT qty {alias} FROM app.orders");
+        assert!(translate_pg(&q).unwrap().text.contains("isnull = units"));
+    }
+    assert!(translate_pg("SELECT qty AS year FROM app.orders").is_ok());
+    assert!(translate_pg("SELECT qty total FROM app.orders").is_ok());
+}
+
+#[test]
+fn postgres_requires_a_separator_between_integer_and_word() {
+    let q = |s| format!("SELECT qty FROM app.orders WHERE qty=2{s}AND id=1");
+    assert_eq!(inspect(&q(""), "postgres"), Ok(1));
+    assert_eq!(translate_pg(&q("")).unwrap_err(), "sql_syntax");
+    for sep in [" ", "\t", "\u{b}", "/* 中文 */", "-- 中文\u{2028}\n"] {
+        assert!(translate_pg(&q(sep)).is_ok(), "{sep:?}");
+    }
+    assert!(translate_pg("SELECT qty AS total\u{2028} FROM app.orders").is_err());
+}
+
+#[test]
 fn joins_keep_authored_order_predicates_and_null_extension() {
     let sql = "SELECT c.id, o.id AS order_id, l.id AS line_id FROM app.customers c
         LEFT JOIN app.orders o ON c.id = o.customer_id AND o.id = c.id

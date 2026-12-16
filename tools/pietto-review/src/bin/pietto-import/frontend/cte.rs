@@ -1,6 +1,6 @@
 //! Translate closed non-recursive blocks in declaration order. The empty
 //! namespace is reserved for local relations and never comes from a contract.
-use super::{Candidate, Query, Source, block, declarations, identifier, pietto_name};
+use super::{Candidate, Query, Source, block, declarations, pietto_name, relation_alias};
 use crate::R;
 use std::{collections::BTreeSet, fmt::Write};
 
@@ -30,15 +30,9 @@ pub(super) fn translate(
         {
             return Err("sql_unsupported");
         }
-        let name = identifier(&cte.alias.name)?;
+        let name = relation_alias(&cte.alias.name)?;
         pietto_name(&name)?;
-        if name == query
-            || scope.iter().any(|s| s.name == name)
-            || (cte.alias.name.quote_style.is_none()
-                && sqlparser::keywords::ALL_KEYWORDS
-                    .iter()
-                    .any(|kw| kw.eq_ignore_ascii_case(&name)))
-        {
+        if name == query || scope.iter().any(|s| s.name == name) {
             return Err("sql_identifier");
         }
         let body = block(&cte.query, &scope, database)?;

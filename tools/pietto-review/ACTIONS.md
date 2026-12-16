@@ -75,6 +75,13 @@ file identities and change times, dialect, database, query, executable
 and destination path and parent identity. Preserve the reviewed digest
 separately from the project.
 
+When a preview changes, compare the SQL, the local bindings in
+`main.pietto` and the generated SQL side by side. Check every use of a
+[repeated relation](IMPORT.md#check-which-rows-survive-a-join), the side
+of a join on which a filter runs, output labels, ordering and NULL
+placement. Then check the file identities in `approval.json`. A changed
+file timestamp can require a fresh review even when the SQL bytes match.
+
 ## Apply only after review
 
 If the operator approves, enter the reviewed 64-character digest at the

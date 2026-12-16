@@ -85,7 +85,7 @@ pub(super) fn translate_pg(
             return Err("dbt_dependency");
         }
         let candidate = candidate(statement, sources, query, database)?;
-        preserve_tokens(sql, statement, "postgres")?;
+        check_tokens(sql, statement, "postgres", true)?;
         Ok(candidate)
     })
 }
@@ -175,15 +175,42 @@ pub(super) fn with_parser<T: Send>(
     })
 }
 
+// PostgreSQL 18.6: SELECT word FROM pg_get_keywords() WHERE NOT barelabel.
+const PG_NEEDS_AS: &str = "array as char character create day except fetch filter for from
+        grant group having hour intersect into isnull limit minute month notnull offset on
+        order over overlaps precision returning second to union varying where window with
+        within without year";
+
+pub(super) fn preserve_tokens(sql: &str, query: &Query, dialect: &str) -> Result<(), &'static str> {
+    check_tokens(sql, query, dialect, false)
+}
+
 // A veto only, after the AST allowlist. For example the parser can turn
 // PostgreSQL '==' into '=', or silently omit LIMIT ALL. Never use the printer
 // to recover source text or to approve a node outside the allowlist.
-pub(super) fn preserve_tokens(sql: &str, query: &Query, dialect: &str) -> Result<(), &'static str> {
+fn check_tokens(
+    sql: &str,
+    query: &Query,
+    dialect: &str,
+    conversion: bool,
+) -> Result<(), &'static str> {
     let d = dialect_from_str(dialect).ok_or("sql_dialect")?;
     let tokens = |text: &str| -> Result<Vec<Token>, &'static str> {
         let mut tokens = Tokenizer::new(&*d, text)
             .tokenize()
             .map_err(|_| "sql_syntax")?;
+        if conversion && dialect == "mysql" {
+            direct::mysql_words(&tokens)?;
+        }
+        // 2AND is trailing junk. Whitespace and comments separate tokens.
+        if conversion
+            && dialect == "postgres"
+            && tokens.windows(2).any(
+                |p| matches!(p, [Token::Number(..), Token::Word(w)] if w.quote_style.is_none()),
+            )
+        {
+            return Err("sql_syntax");
+        }
         tokens.retain(|t| !matches!(t, Token::Whitespace(_) | Token::SemiColon));
         for token in &mut tokens {
             if let Token::Word(word) = token
@@ -195,11 +222,28 @@ pub(super) fn preserve_tokens(sql: &str, query: &Query, dialect: &str) -> Result
         Ok(tokens)
     };
     let mut original = tokens(sql)?.into_iter().peekable();
+    // The three direct targets have exactly one SELECT and one FROM.
+    // Some words require AS for a column label but not for a table alias.
+    let mut before_from = true;
     for token in tokens(&query.to_string())? {
-        // PostgreSQL permits a bare alias. The printer adds AS.
+        if matches!(&token, Token::Word(w) if w.keyword == Keyword::FROM) {
+            before_from = false;
+        }
+        // The printer can add AS, even when native SQL reads a predicate.
         if matches!(&token, Token::Word(w) if w.keyword == Keyword::AS)
             && original.peek() != Some(&token)
         {
+            if conversion
+                && let Some(Token::Word(w)) = original.peek()
+                && w.quote_style.is_none()
+                && match dialect {
+                    // PostgreSQL relation aliases already exclude these words.
+                    "postgres" => PG_NEEDS_AS.split_ascii_whitespace().any(|s| s == w.value),
+                    _ => before_from && direct::requires_as(dialect, &w.value),
+                }
+            {
+                return Err("sql_unsupported");
+            }
             continue;
         }
         if original.next() != Some(token) {
@@ -239,6 +283,38 @@ fn identifier(ident: &Ident) -> Result<String, &'static str> {
         None => Ok(value.to_ascii_lowercase()),
         _ => Err("sql_identifier"),
     }
+}
+
+// PostgreSQL 18.6: SELECT word FROM pg_get_keywords() WHERE catcode IN ('R', 'T').
+// ColId rules apply to the first component only. Labels after AS and components
+// after a dot can use all keywords.
+fn first_identifier(ident: &Ident) -> Result<String, &'static str> {
+    const RESERVED: &str = "all analyse analyze and any array as asc asymmetric authorization
+        binary both case cast check collate collation column concurrently constraint create
+        cross current_catalog current_date current_role current_schema current_time current_timestamp
+        current_user default deferrable desc distinct do else end except false fetch for foreign
+        freeze from full grant group having ilike in initially inner intersect into is isnull join
+        lateral leading left like limit localtime localtimestamp natural not notnull null offset
+        on only or order outer overlaps placing primary references returning right select
+        session_user similar some symmetric system_user table tablesample then to trailing true
+        union unique user using variadic verbose when where window with";
+    let word = identifier(ident)?;
+    if ident.quote_style.is_none() && RESERVED.split_ascii_whitespace().any(|w| w == word) {
+        return Err("sql_identifier");
+    }
+    Ok(word)
+}
+
+fn relation_alias(ident: &Ident) -> Result<String, &'static str> {
+    let word = first_identifier(ident)?;
+    if ident.quote_style.is_none()
+        && sqlparser::keywords::ALL_KEYWORDS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&word))
+    {
+        return Err("sql_identifier");
+    }
+    Ok(word)
 }
 
 fn declarations(sources: &[Source], query: &str) -> Result<String, &'static str> {
@@ -394,15 +470,23 @@ fn bind(
     let (schema, table) = match &name.0[..] {
         // Only an already-bound local relation can have an empty namespace.
         [table] => (String::new(), table),
-        [schema, table] => (identifier(schema.as_ident().ok_or("sql_source")?)?, table),
+        [schema, table] => (
+            first_identifier(schema.as_ident().ok_or("sql_source")?)?,
+            table,
+        ),
         [catalog, schema, table]
-            if identifier(catalog.as_ident().ok_or("sql_source")?)? == database =>
+            if first_identifier(catalog.as_ident().ok_or("sql_source")?)? == database =>
         {
             (identifier(schema.as_ident().ok_or("sql_source")?)?, table)
         }
         _ => return Err("sql_source"),
     };
-    let table = identifier(table.as_ident().ok_or("sql_source")?)?;
+    let table = table.as_ident().ok_or("sql_source")?;
+    let table = if schema.is_empty() {
+        first_identifier(table)?
+    } else {
+        identifier(table)?
+    };
     let mut matches = sources
         .iter()
         .enumerate()
@@ -414,16 +498,7 @@ fn bind(
     let qualifier = match alias {
         None => table,
         Some(alias) if alias.columns.is_empty() && alias.at.is_none() => {
-            let word = identifier(&alias.name)?;
-            // sqlparser accepts unquoted AS where, which cannot name a PG table alias.
-            if alias.name.quote_style.is_none()
-                && sqlparser::keywords::ALL_KEYWORDS
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(&word))
-            {
-                return Err("sql_identifier");
-            }
-            word
+            relation_alias(&alias.name)?
         }
         _ => return Err("sql_unsupported"),
     };
@@ -483,17 +558,16 @@ impl Scope<'_> {
     fn resolve(&self, expr: &Expr) -> Result<Column, &'static str> {
         let (input, column) = match expr {
             Expr::Identifier(id) if self.bindings.len() == 1 => {
-                let column = identifier(id)?;
                 if value_function(id) {
                     return Err("sql_unsupported");
                 }
-                (0, column)
+                (0, first_identifier(id)?)
             }
             Expr::CompoundIdentifier(parts) => {
                 let [prefix, id] = &parts[..] else {
                     return Err("sql_column");
                 };
-                let prefix = identifier(prefix)?;
+                let prefix = first_identifier(prefix)?;
                 let input = self
                     .bindings
                     .iter()
@@ -713,7 +787,7 @@ impl Scope<'_> {
             }
             let index = match &item.expr {
                 Expr::Identifier(id) => {
-                    let label = identifier(id)?;
+                    let label = first_identifier(id)?;
                     // A token such as WHERE or ALL can look like a column in
                     // this parser even when PostgreSQL requires quotes here.
                     if id.quote_style.is_none()

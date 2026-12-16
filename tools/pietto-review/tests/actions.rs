@@ -144,6 +144,27 @@ fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output()
 }
 
 #[test]
+fn a_postfix_null_test_cannot_be_approved_as_an_integer_rename() {
+    let w = Workspace::new("postfix");
+    let source = w.0.join(PLAN[1]);
+    fs::write(&source, "SELECT qty AS isnull FROM app.lines").unwrap();
+    let preview = w.invoke(&PLAN, None);
+    let report: Value =
+        serde_json::from_str(preview["files"]["review.json"].as_str().unwrap()).unwrap();
+    assert_eq!(report["columns"][0]["label"], "isnull");
+    let approved = apply(preview["sha256"].as_str().unwrap());
+    for sql in [
+        "SELECT qty ISNULL FROM app.lines",
+        r#"WITH r AS (SELECT qty NOTNULL FROM app.lines) SELECT "notnull" FROM r"#,
+    ] {
+        fs::write(&source, sql).unwrap();
+        w.invoke(&PLAN, Some("sql_unsupported"));
+        w.invoke(&approved, Some("sql_unsupported"));
+        w.empty();
+    }
+}
+
+#[test]
 fn approval_cannot_be_transferred_or_reused_after_input_changes() {
     let w = Workspace::new("stale");
     let preview = w.invoke(&PLAN, None);
