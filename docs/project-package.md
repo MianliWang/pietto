@@ -671,6 +671,14 @@ only `--from`. Review the CA roots before allowing manifest locations.
 The pins identify exact package contents. Fetch does not choose versions
 or generate a separate lockfile.
 
+**A successful fetch can print nothing.** A valid `schema_version = 2`
+project selects local modules and has no package dependencies to place.
+From a checkout, `pietto fetch --project examples/projects/postgres`
+exits 0 with empty stdout and stderr. Use `pietto check --project
+examples/projects/postgres` to check the project. A successful fetch
+alone gives no evidence that a package was downloaded. The location
+and CA checks below still apply when you supply those options.
+
 `pietto fetch` places each dependency package of a `schema_version = 4`
 project whose directory is missing, from the package's stream (the file that
 `package_pack.py` writes), found in a local directory or at an https
@@ -2005,7 +2013,13 @@ for the source and scope rules.
 ## Installing a release
 
 Use the [version-pinned installation commands](../README.md#install) in
-a virtual environment. For an optional extra, put its name in brackets
+a virtual environment. The [four 0.2.7 wheels](releases/0.2.7.md#artifact-verification)
+range from 36.7 to 44.1 MB (35 to 42 MiB). On Linux x86-64 the unpacked
+installation occupies about 111 MiB, including the native engine even
+for compiler-only use. A platform without a matching wheel may otherwise
+resolve to 0.2.3. Check the [platform matrix](spec/support-matrix-v1.md#interpreters-and-platforms).
+
+For an optional extra, put its name in brackets
 before the version pin, for example `pietto[arrow]==0.2.7`.
 Since `0.2.0` the extras
 include the five `interop-*` extras of [Python interoperability](interop.md#installing),
