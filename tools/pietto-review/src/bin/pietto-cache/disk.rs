@@ -7,13 +7,12 @@ use rustix::{
     io::Errno,
     process::geteuid,
 };
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::{
     fs::{File, Metadata},
     io::Read,
     os::{fd::AsFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 type Tag = Hmac<Sha256>;
@@ -52,26 +51,6 @@ fn read(dir: &File, name: &str, limit: usize) -> Option<Vec<u8>> {
     let mut content = Vec::new();
     f.take((limit + 1) as u64).read_to_end(&mut content).ok()?;
     (content.len() <= limit).then_some(content)
-}
-
-fn compiler() -> Option<&'static [u8; 32]> {
-    // Bind the running executable, including the tool, compiler and every
-    // dependency. A release string or source revision can cover many builds.
-    static ID: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    ID.get_or_init(|| {
-        let mut exe = File::open("/proc/self/exe").ok()?;
-        let mut h = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = exe.read(&mut buf).ok()?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        Some(h.finalize().into())
-    })
-    .as_ref()
 }
 
 pub(super) struct Slot {
@@ -128,7 +107,7 @@ impl Slot {
         }
         let mut tag = Tag::new_from_slice(secret).ok()?;
         tag.update(VERSION);
-        tag.update(compiler()?);
+        tag.update(pietto_review::compiler()?);
         tag.update(key);
         let slot = Self { dir, path, tag };
         slot.current().then_some(slot)

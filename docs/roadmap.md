@@ -805,30 +805,31 @@ restore incorrect SQL.
 
 The remaining owners authorize no implementation on their own. Follow the
 [legacy report decision](decisions.md#reviewing-legacy-reports-and-compiler-reuse-december-16-2026)
-for the independent Phase105 trial. The next evidence should come from
-permitted projects with repeatable inputs and readers. Keep 98 and 99 to
-check and compile without database credentials. 95, 97 and 106 stay out
-unless `AGENTS.md` changes. AI actions require their own authority.
+and [local follow-up](decisions.md#offline-migration-review-december-16-2026).
+The next evidence should come from permitted projects with repeatable
+inputs and readers. Keep 98 and 99 to check and compile without database
+credentials. Database writes, continuous services and automatic deployment
+remain outside the current scope.
 Use the [review examples](references/legacy-query-review.md) when a report
 depends on recursion, multiple providers, policies or side effects.
 
 | Tentative phase | Owner |
 | ---: | --- |
 | 91 | Keep [reuse](phases/phase-91/completion-audit.md) local to explicit project batches. Require complete manifest, lock and package evidence before caching package results. Incremental Project IR needs a separate invalidation argument. |
-| 92 | Recursive relations, fixpoints, iterative planning, and bounded recursive provenance |
+| 92 | Extend [graph replay](phases/phase-92/completion-audit.md) only with explicit typed anchors, steps, equality and termination rules for actual recursive reports. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
-| 94 | Cloud/federation semantics, planning, and transport |
-| 95 | DML, DDL, and migrations |
-| 96 | Governance and security policy semantics |
-| 97 | Continuous/streaming query semantics distinct from finite-result streaming |
+| 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. |
+| 95 | Extend [DML and DDL review](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |
+| 96 | Recheck [reader evidence](phases/phase-96/completion-audit.md) against actual policy versions, grants and revocations for permitted projects. |
+| 97 | Use [finite event traces](phases/phase-97/completion-audit.md) to specify recovery, retention and delivery before considering continuous operation. |
 | 98 | Recheck [MCP review](phases/phase-98/route.md) when the CLI, protocol or disclosure rules change. |
 | 99 | Recheck the [review skill](phases/phase-99/route.md) when the CLI workflow changes. |
-| 100 | Controlled AI actions |
+| 100 | Evaluate [manual proposals](phases/phase-100/completion-audit.md) with operators. Keep publication and deployment decisions separate. |
 | 101 | Metrics and analysis models |
 | 102 | Nested extensions |
 | 103 | Remaining function and semantic gaps |
 | 104 | User model tests and drift |
-| 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding the [trial](phases/phase-105/route.md) to more versions or targets. |
+| 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding the [trial](phases/phase-105/route.md) to more engine versions, providers or report families. |
 | 106 | Result browsing and multi-host presentation |
 
 Compiler acceptance, private capability facts, backend support, database

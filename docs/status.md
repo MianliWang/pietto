@@ -195,9 +195,12 @@ documentation does not supersede that evidence.
 | Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. The default remains off. Statistics and join ordering (88B) need further evidence and approval. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
 | Phase89 | [Design and measurements](phases/phase-89/route.md) are on `main`. Each physical strategy needs a separate Gate 1 addendum. |
 | Phases 91 and 93 | [Batch emission](phases/phase-91/completion-audit.md) reduces copying and repeated parsing. [Optional local reuse](../tools/pietto-review/CACHE.md) is separate from installed commands. [Two rewrite laws](phases/phase-93/completion-audit.md) have independent proofs under stated premises. |
-| Phases 92, 94–97 and 100 | [Native counterexamples and review boundaries](references/legacy-query-review.md). No new recursion, federation, policy engine, write execution, stream processor or AI actions. |
+| Phases 92 and 97 | Local [recursive graph](phases/phase-92/completion-audit.md) and [event-time](phases/phase-97/completion-audit.md) replays over finite inputs. No continuous service. |
+| Phases 94 and 96 | Compare [transport](phases/phase-94/completion-audit.md) and [reader](phases/phase-96/completion-audit.md) evidence offline. No shipment or policy enforcement. |
+| Phase95 | [Ordered DML and DDL review](phases/phase-95/completion-audit.md) in the separate tool workspace. No database writes. |
 | Phases 98–99 | [Local read-only MCP](phases/phase-98/route.md) and the [review skill](phases/phase-99/route.md) use existing compiler operations. The skill also works with the CLI alone. |
-| Phase105 | [Offline migration trial](phases/phase-105/route.md) in a separate Linux [tool workspace](../tools/pietto-review/README.md). Four-dialect inventory and limited PostgreSQL candidate generation. No importer in the wheel. |
+| Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
+| Phase105 | [Offline migration trial](phases/phase-105/route.md) in a separate Linux [tool workspace](../tools/pietto-review/README.md). PostgreSQL joins, aggregates and closed CTEs, direct projections for MySQL, DuckDB and SQLite. The dbt candidate path remains PostgreSQL only. No importer in the wheel. |
 | Next | The [roadmap](roadmap.md) and phase handoffs identify the conditions for further work. The [integrated batch](phases/phase-84/completion-audit.md#integration-and-validation) includes the authoring and compiler changes. No package release accompanies it. |
 
 The 2026-11-09 continuation found the earlier `/tmp` candidate snapshots and

@@ -2780,3 +2780,26 @@ Rust workspace with an exact parser pin. It may inventory SQL and dbt
 offline. Generation requires explicit selection, a PostgreSQL contract,
 successful project checking and SQL emission, and a new destination.
 This grants no database access, automatic migration or wheel dependency.
+
+## Offline migration review, December 16, 2026
+
+The follow-up extends the local trial. The owner asked for explicit DML
+and DDL support and approved a wider import trial, approval of individual
+proposals and deeper work on the previous counterexamples. The following
+scope supersedes the earlier limits on these developer tools.
+
+- Keep [script review](phases/phase-95/route.md) outside query execution.
+  The product boundary permits explicit DML and DDL authoring and SQL
+  generation. The installed query grammar, database execution routes and
+  MCP commands gain no write operations.
+- Extend [plain SQL conversion](phases/phase-105/route.md) to PostgreSQL
+  joins, conjunctions, closed CTEs, grouping and ordering under explicit
+  contracts. Allow direct one-table projections in MySQL, DuckDB and
+  SQLite. Retain the one-source PostgreSQL path for dbt.
+- A trusted operator can [confirm one proposed conversion](phases/phase-100/route.md)
+  into a fresh private directory. Keep human approval outside the agent.
+  No edits in place, access grants, automatic cutovers or deployments.
+- Evaluate [recursive steps](phases/phase-92/route.md) and [event traces](phases/phase-97/route.md)
+  on finite local inputs. Compare [provider](phases/phase-94/route.md)
+  and [reader](phases/phase-96/route.md) evidence for one report. These
+  experiments require no running service, transport or credentials.

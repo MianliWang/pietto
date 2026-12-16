@@ -1,6 +1,7 @@
 //! Offline SQL review pilot. No repository code is loaded or executed.
 #![forbid(unsafe_code)]
 
+mod action;
 mod dbt;
 mod effects;
 mod evidence;
@@ -450,6 +451,13 @@ fn execute(args: &[String]) -> R<Value> {
         ["replay-graph", path] => graph::replay(&read_json(path)?),
         ["replay-events", path] => stream::replay(&read_json(path)?),
         ["review-effects", file, dialect] => effects::review(Path::new(file), dialect),
+        [name, ..]
+            if ["propose-", "apply-", "verify-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix)) =>
+        {
+            action::execute(&words)
+        }
         ["changes", path] => changes(Path::new(path)),
         ["scan", path] => inventory(Path::new(path), None),
         ["scan", path, dialect] => inventory(Path::new(path), Some(dialect)),

@@ -6,7 +6,12 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 
 | Task | Guide |
 | --- | --- |
-| Inventory a dbt or SQL repository and try one supported PostgreSQL report | [pietto-import](IMPORT.md) |
+| Inventory SQL and dbt or convert one supported query for a selected dialect | [pietto-import](IMPORT.md) |
+| Locate data changes, schema changes, locks and transaction boundaries | [Script review](EFFECTS.md) |
+| Compare providers, transfer evidence and reader policies | [Review plans](PLAN.md) |
+| Replay reachability or path counts over a finite graph | [Graph replay](GRAPH.md) |
+| Review late events, retries and retractions in a finite trace | [Event replay](STREAM.md) |
+| Inspect a proposal and approve one new candidate directory locally | [Human approval](ACTIONS.md) |
 | Check a fixed project and compile a selected query from a local client | [pietto-mcp](MCP.md) |
 | Inspect a project batch repeatedly in a session or using a private disk store | [pietto-cache](CACHE.md) |
 

@@ -49,6 +49,7 @@ predicate in the example is an explicit part of that query. Inferring it
 would change the answer. An empty anchor and an anchor containing one NULL
 also differ.
 
+Use [finite graph replay](../../tools/pietto-review/GRAPH.md) to inspect these cases.
 A future recursive relation needs an explicit anchor, a typed step,
 per-column type and nullability convergence, a row equality rule and a
 termination policy for each target. Preserve multiplicity in provenance.
@@ -64,6 +65,7 @@ Both totals are 100. Combining the first 40 with the later 90 yields 130.
 The test uses local rows labelled by provider and epoch. It cannot
 establish distributed snapshot isolation.
 
+Use the [plan review](../../tools/pietto-review/PLAN.md) to compare observations.
 For each input identify the provider, catalog, binding, role and time
 boundary. For each operation establish where it is evaluated and which
 equality, order, precision and time zone apply. The example loses one
@@ -81,6 +83,7 @@ one row and 20. The owner-authority view yields three rows and 32 for
 both roles. The example also exercises an alias, a join and a revoked
 grant. After revocation the caller view fails with SQLSTATE `42501`.
 
+Compare [reader evidence](../../tools/pietto-review/PLAN.md) for each intended role.
 Keep the actual view and policy path. Verify row filters, masks, tenant
 identity and grants with each intended reader, again after changes in
 access. A projection, aggregate, exported schema, cache entry or saved
@@ -89,7 +92,7 @@ or distribute an export on the strength of column equality.
 
 ## Stopping conditions
 
-- A SELECT body does not describe the effects of a model build. Keep
+- [Inspect the whole script](../../tools/pietto-review/EFFECTS.md). A SELECT body does not describe the effects of a model build. Keep
   hooks, incremental branches, writes, schema changes and materializations
   in their original system. A top-level query can contain modifying CTEs,
   locking reads, SELECT INTO or functions with effects. No automatic
@@ -98,12 +101,13 @@ or distribute an export on the strength of column equality.
 - [Finite delivery](../execution.md) ends at a particular attempt. Stopping
   after the final batch can leave delivery incomplete. Saved checkpoints
   describe captured output. They cannot resume a changing source. A future
-  continuous query would need an owner for event time, watermarks, late
+  continuous query goes beyond [finite replay](../../tools/pietto-review/STREAM.md)
+  and would need an owner for event time, watermarks, late
   data, retractions, duplicates, retention, cancellation and recovery.
 - A [review](../../skills/pietto-review/SKILL.md) can explain and compile
   code. Preserve human edits. Changing a source, upstream binding, target,
-  role or proposed effect invalidates an earlier review. Any future action
-  needs separate authority for an identified input and effect. Reconcile
-  partial or unknown outcomes before considering a retry. Neither an
-  approval of a proposal nor a successful compilation authorizes execution,
-  writing files, switching consumers, publishing or deploying.
+  role or proposed effect invalidates an earlier review. A trusted local
+  operator can [approve one candidate](../../tools/pietto-review/ACTIONS.md)
+  for a new directory. Reconcile partial or unknown outcomes before a
+  retry. This grants no authority to change the source project, execute
+  queries, switch consumers, publish or deploy.

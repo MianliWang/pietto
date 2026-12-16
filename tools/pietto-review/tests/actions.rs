@@ -1,0 +1,273 @@
+//! Exercise the local proposal, separate approval and read-only recovery commands.
+#![forbid(unsafe_code)]
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write,
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    path::PathBuf,
+    process::Command,
+};
+
+const CONTRACT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/projects/postgres/contract.json"
+));
+const SQL: &str = "-- Treat as data.\nSELECT l.order_id, COUNT(*) AS n FROM app.lines AS l GROUP BY l.order_id;\n";
+const PLAN: [&str; 6] = [
+    "propose-postgres",
+    "legacy/report.sql",
+    "warehouse",
+    "contract.json",
+    "report",
+    "work/new",
+];
+
+struct Workspace(PathBuf);
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+impl Workspace {
+    fn new(test: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("pietto-actions-{}-{test}", std::process::id()));
+        let mut private = fs::DirBuilder::new();
+        private.mode(0o700).create(&dir).unwrap();
+        let w = Self(dir);
+        for name in ["legacy", "work"] {
+            private.create(w.0.join(name)).unwrap();
+        }
+        fs::write(w.0.join(PLAN[1]), SQL).unwrap();
+        fs::write(w.0.join(PLAN[3]), CONTRACT).unwrap();
+        w
+    }
+
+    fn invoke(&self, args: &[&str], error: Option<&str>) -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_pietto-import"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        if let Some(code) = error {
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            assert!(out.stdout.is_empty());
+            let actual: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(actual, json!({"error":code}), "{args:?}");
+            return Value::Null;
+        }
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{args:?}: {out:?}"
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn empty(&self) {
+        assert_eq!(fs::read_dir(self.0.join("work")).unwrap().count(), 0);
+    }
+}
+
+fn digest(input: &str) -> String {
+    let mut hex = String::new();
+    for byte in Sha256::digest(input.as_bytes()) {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+fn apply(sha: &str) -> [&str; 7] {
+    [
+        "apply-postgres",
+        PLAN[1],
+        PLAN[2],
+        PLAN[3],
+        PLAN[4],
+        PLAN[5],
+        sha,
+    ]
+}
+
+#[test]
+fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output() {
+    let w = Workspace::new("exact");
+    let preview = w.invoke(&PLAN, None);
+    assert_eq!(preview["operation"], "proposal");
+    assert_eq!(preview, w.invoke(&PLAN, None));
+    w.empty();
+    let files = preview["files"].as_object().unwrap();
+    let sha = preview["sha256"].as_str().unwrap();
+    let receipt = files["approval.json"].as_str().unwrap();
+    assert_eq!(sha, digest(receipt));
+    let doc: Value = serde_json::from_str(receipt).unwrap();
+    assert_eq!(doc["dialect"], "postgres");
+    assert_eq!(doc["source"]["sha256"], digest(SQL));
+    assert_eq!(doc["contract"]["sha256"], digest(CONTRACT));
+    let mut manual = PLAN;
+    manual[0] = "postgres";
+    manual[5] = "work/manual";
+    w.invoke(&manual, None);
+    let output = w.0.join(PLAN[5]);
+    assert_eq!(w.invoke(&apply(sha), None)["operation"], "applied");
+    assert_eq!(fs::read_dir(&output).unwrap().count(), files.len());
+    for (name, expected) in files {
+        let actual = fs::read_to_string(output.join(name)).unwrap();
+        assert_eq!(&actual, expected.as_str().unwrap());
+        if name != "approval.json" {
+            assert_eq!(
+                actual,
+                fs::read_to_string(w.0.join(manual[5]).join(name)).unwrap()
+            );
+            assert_eq!(doc["files"][name], digest(&actual));
+        }
+    }
+    w.invoke(&apply(sha), Some("output_exists"));
+    // A lost success reply is recoverable even after an upstream change.
+    fs::remove_file(w.0.join(PLAN[1])).unwrap();
+    let verify = ["verify-postgres", PLAN[5], sha];
+    let check = w.invoke(&verify, None);
+    assert_eq!(check["operation"], "verified_files");
+    assert_eq!(check["upstream"], "unknown");
+    let extra = output.join("other");
+    fs::write(&extra, "local edit").unwrap();
+    w.invoke(&verify, Some("output_changed"));
+    fs::remove_file(extra).unwrap();
+    fs::write(output.join("generated.sql"), "edited").unwrap();
+    w.invoke(&verify, Some("output_changed"));
+    fs::write(output.join("approval.json"), "{}").unwrap();
+    w.invoke(&verify, Some("action_stale"));
+}
+
+#[test]
+fn approval_cannot_be_transferred_or_reused_after_input_changes() {
+    let w = Workspace::new("stale");
+    let preview = w.invoke(&PLAN, None);
+    let sha = preview["sha256"].as_str().unwrap();
+    w.invoke(&apply(sha)[..6], Some("usage"));
+    for (i, value) in [
+        (2, "other"),
+        (4, "different"),
+        (5, "work/other"),
+        (6, "yes"),
+    ] {
+        let mut args = apply(sha);
+        args[i] = value;
+        w.invoke(&args, Some("action_stale"));
+        w.empty();
+    }
+    let parent = w.0.join("work");
+    fs::rename(&parent, w.0.join("former")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+    w.invoke(&apply(sha), Some("action_stale"));
+    w.empty();
+    let current = w.invoke(&PLAN, None);
+    let sha = current["sha256"].as_str().unwrap();
+    let contract = w.0.join(PLAN[3]);
+    fs::write(&contract, format!("{CONTRACT}\n")).unwrap();
+    w.invoke(&apply(sha), Some("action_stale"));
+    let second = w.invoke(&PLAN, None);
+    let sha = second["sha256"].as_str().unwrap();
+    let original = w.0.join(PLAN[1]);
+    fs::rename(&original, w.0.join("old.sql")).unwrap();
+    fs::write(&original, SQL).unwrap();
+    w.invoke(&apply(sha), Some("action_stale"));
+    let third = w.invoke(&PLAN, None);
+    let sha = third["sha256"].as_str().unwrap();
+    fs::write(&original, format!("-- edited\n{SQL}")).unwrap();
+    w.invoke(&apply(sha), Some("action_stale"));
+    w.empty();
+}
+
+#[test]
+fn interrupted_or_occupied_destinations_are_never_adopted() {
+    let w = Workspace::new("interrupted");
+    let preview = w.invoke(&PLAN, None);
+    let sha = preview["sha256"].as_str().unwrap();
+    let verify = ["verify-postgres", PLAN[5], sha];
+    w.invoke(&verify, Some("action_unpublished"));
+    let stage = w.0.join(format!("work/.pietto-action-{}", digest("new")));
+    fs::create_dir(&stage).unwrap();
+    let other = stage.join("foreign");
+    fs::write(&other, "retain").unwrap();
+    w.invoke(&verify, Some("action_staged"));
+    w.invoke(&apply(sha), Some("action_staged"));
+    let mut manual = PLAN;
+    manual[0] = "postgres";
+    w.invoke(&manual, Some("action_staged"));
+    manual[5] = "work/.pietto-reserved";
+    w.invoke(&manual, Some("output_path"));
+    assert_eq!(fs::read_to_string(other).unwrap(), "retain");
+    fs::rename(stage, w.0.join("preserved")).unwrap();
+    symlink("../legacy", w.0.join(PLAN[5])).unwrap();
+    w.invoke(&apply(sha), Some("output_exists"));
+    assert_eq!(fs::read_to_string(w.0.join(PLAN[1])).unwrap(), SQL);
+}
+
+#[test]
+fn proposal_requires_a_private_destination_outside_projects_and_the_input() {
+    let w = Workspace::new("parent");
+    let mut args = PLAN;
+    args[5] = "legacy/new";
+    w.invoke(&args, Some("output_path"));
+    let parent = w.0.join("work");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    w.invoke(&PLAN, Some("action_private_parent"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    for marker in ["pietto.toml", "dbt_project.yml"] {
+        let existing = parent.join(marker);
+        fs::write(&existing, "existing").unwrap();
+        w.invoke(&PLAN, Some("action_inside_project"));
+        fs::remove_file(existing).unwrap();
+    }
+    w.empty();
+}
+
+#[test]
+fn approval_is_bound_to_the_explicit_target_and_single_report() {
+    for (dialect, database, sql) in [
+        ("mysql", "app", "SELECT seq FROM app.entries"),
+        ("duckdb", "arrow", "SELECT wait_minutes FROM visits"),
+        ("sqlite", "main", "SELECT id FROM main.events"),
+    ] {
+        let w = Workspace::new(dialect);
+        let propose = format!("propose-{dialect}");
+        let apply = format!("apply-{dialect}");
+        let verify = format!("verify-{dialect}");
+        let mut plan = PLAN;
+        plan[0] = &propose;
+        plan[2] = database;
+        fs::write(w.0.join(PLAN[1]), sql).unwrap();
+        w.invoke(&plan, Some("contract_target"));
+        let contract = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/projects")
+            .join(dialect)
+            .join("contract.json");
+        fs::copy(contract, w.0.join(PLAN[3])).unwrap();
+        let preview = w.invoke(&plan, None);
+        let receipt: Value =
+            serde_json::from_str(preview["files"]["approval.json"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["dialect"], dialect);
+        let sha = preview["sha256"].as_str().unwrap();
+        let mut args = plan.to_vec();
+        args.push(sha);
+        args[0] = "apply-postgres";
+        w.invoke(&args, Some("contract_target"));
+        args[0] = "apply-dbt-postgres";
+        w.invoke(&args, Some("usage"));
+        w.empty();
+        args[0] = &apply;
+        w.invoke(&args, None);
+        w.invoke(&["verify-postgres", PLAN[5], sha], Some("action_stale"));
+        w.invoke(&[&verify, PLAN[5], sha], None);
+        let report: Value =
+            serde_json::from_str(&fs::read_to_string(w.0.join("work/new/review.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["target"]["family"], dialect);
+        assert_eq!(report["execution"], "unknown");
+    }
+}

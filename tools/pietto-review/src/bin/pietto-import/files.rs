@@ -58,19 +58,24 @@ pub(super) fn directory(path: &Path) -> R<File> {
 }
 
 pub(super) fn read(dir: &File, path: &str, limit: usize) -> R<String> {
+    read_pinned(dir, path, limit).map(|(_, text)| text)
+}
+
+pub(super) fn read_pinned(dir: &File, path: &str, limit: usize) -> R<(File, String)> {
     let mut file = dir.try_clone().map_err(|_| "unreadable")?;
     let mut parts = path.split('/').peekable();
     while let Some(name) = parts.next() {
         file = child(&file, name, parts.peek().is_some())?;
     }
     let mut data = Vec::new();
-    file.take((limit + 1) as u64)
+    (&file)
+        .take((limit + 1) as u64)
         .read_to_end(&mut data)
         .map_err(|_| "unreadable")?;
     if data.len() > limit {
         return Err("size_limit");
     }
-    String::from_utf8(data).map_err(|_| "encoding")
+    Ok((file, String::from_utf8(data).map_err(|_| "encoding")?))
 }
 
 pub(super) fn split(path: &Path) -> R<(File, &str)> {
@@ -86,7 +91,7 @@ pub(super) fn split(path: &Path) -> R<(File, &str)> {
     Ok((directory(path.parent().ok_or("invalid_path")?)?, name))
 }
 
-fn exists(dir: &File, name: &str) -> R<bool> {
+pub(super) fn exists(dir: &File, name: &str) -> R<bool> {
     match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(rustix::io::Errno::NOENT) => Ok(false),
@@ -169,29 +174,66 @@ pub(super) fn publish<F>(out: &Path, origin: &Path, build: F) -> R<()>
 where
     F: FnOnce(&mut dyn FnMut(&'static str, &str) -> R<()>, &str) -> R<()>,
 {
+    stage(out, origin, Stage::Candidate, build)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stage {
+    Candidate,
+    Preview,
+    Apply,
+}
+
+pub(super) fn pending(leaf: &str) -> String {
+    format!(".pietto-action-{}", super::digest(leaf))
+}
+
+pub(super) fn exact(dir: &File, known: impl Fn(&str) -> bool) -> R<()> {
+    for entry in Dir::read_from(dir).map_err(|_| "output_changed")? {
+        let entry = entry.map_err(|_| "output_changed")?;
+        let name = entry.file_name().to_str().map_err(|_| "output_changed")?;
+        if !matches!(name, "." | "..") && !known(name) {
+            return Err("output_changed");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn destination(out: &Path) -> R<(File, &str, PathBuf)> {
     let (parent, leaf) = split(out).map_err(|_| "output_parent")?;
-    let parent_path = out
-        .parent()
-        .map(|x| {
-            if x.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                x.to_owned()
-            }
-        })
-        .ok_or("output_path")?;
+    let parent_path = out.parent().ok_or("output_path")?;
+    let parent_path = if parent_path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent_path
+    };
     let real = parent_path.canonicalize().map_err(|_| "output_path")?;
-    if real.starts_with(origin.canonicalize().map_err(|_| "input_path")?)
+    if leaf.starts_with(".pietto-")
         || leaf.contains(['/', '\\'])
         || leaf.chars().any(char::is_control)
     {
+        return Err("output_path");
+    }
+    Ok((parent, leaf, real))
+}
+
+pub(super) fn stage<F>(out: &Path, origin: &Path, mode: Stage, build: F) -> R<()>
+where
+    F: FnOnce(&mut dyn FnMut(&'static str, &str) -> R<()>, &str) -> R<()>,
+{
+    let (parent, leaf, real) = destination(out)?;
+    if real.starts_with(origin.canonicalize().map_err(|_| "input_path")?) {
         return Err("output_path");
     }
     match fs::statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => {}
         _ => return Err("output_exists"),
     }
-    let tmp = format!(".pietto-{}-candidate", std::process::id());
+    // Every writer reserves the same destination, including manual imports.
+    let tmp = pending(leaf);
+    if exists(&parent, &tmp)? {
+        return Err("action_staged");
+    }
     let dir =
         File::from(_new_directory(parent.as_fd(), Path::new(&tmp)).map_err(|_| "output_create")?);
     let path = real.join(&tmp);
@@ -227,19 +269,25 @@ where
                 return Err("output_changed");
             }
         }
-        let names = Dir::read_from(&dir).map_err(|_| "output_changed")?;
-        for entry in names {
-            let entry = entry.map_err(|_| "output_changed")?;
-            let name = entry.file_name().to_str().map_err(|_| "output_changed")?;
-            if !matches!(name, "." | "..") && !written.iter().any(|(n, _, _)| *n == name) {
-                return Err("output_changed");
-            }
-        }
+        exact(&dir, |name| written.iter().any(|(n, _, _)| *n == name))?;
         check()?;
+        if mode == Stage::Preview {
+            return Ok(());
+        }
+        if mode == Stage::Apply {
+            dir.sync_all().map_err(|_| "output_sync")?;
+        }
         fs::renameat_with(&parent, &tmp, &parent, leaf, RenameFlags::NOREPLACE)
             .map_err(|_| "output_publish")
     })();
-    if result.is_err() && check().is_ok() {
+    if result.is_err() || mode == Stage::Preview {
+        if check().is_err() {
+            return if mode == Stage::Candidate {
+                result
+            } else {
+                Err("output_cleanup_incomplete")
+            };
+        }
         // Remove only files we installed that retain their identity and bytes.
         for (name, identity, data) in written.iter().rev() {
             if _matches_file(dir.as_fd(), Path::new(name), identity, data.as_bytes())
@@ -248,9 +296,12 @@ where
                 let _ = fs::unlinkat(&dir, *name, AtFlags::empty());
             }
         }
-        if check().is_ok() && fs::unlinkat(&parent, &tmp, AtFlags::REMOVEDIR).is_err() {
+        if check().is_err() || fs::unlinkat(&parent, &tmp, AtFlags::REMOVEDIR).is_err() {
             return Err("output_cleanup_incomplete");
         }
+    } else if mode == Stage::Apply {
+        // A failed parent sync does not undo a completed rename.
+        parent.sync_all().map_err(|_| "action_verify_required")?;
     }
     result
 }
