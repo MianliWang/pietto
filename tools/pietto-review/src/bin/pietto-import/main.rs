@@ -4,6 +4,8 @@
 mod dbt;
 mod files;
 mod frontend;
+mod graph;
+mod stream;
 
 use frontend::{Field, Source};
 use pietto_review::{input, run};
@@ -432,9 +434,16 @@ fn changes(root: &Path) -> R<Value> {
     )
 }
 
+fn read_json(path: &str) -> R<Value> {
+    let (dir, name) = files::split(Path::new(path))?;
+    input::parse(files::read(&dir, name, CONTRACT)?.as_bytes())
+}
+
 fn execute(args: &[String]) -> R<Value> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["replay-graph", path] => graph::replay(&read_json(path)?),
+        ["replay-events", path] => stream::replay(&read_json(path)?),
         ["changes", path] => changes(Path::new(path)),
         ["scan", path] => inventory(Path::new(path), None),
         ["scan", path, dialect] => inventory(Path::new(path), Some(dialect)),

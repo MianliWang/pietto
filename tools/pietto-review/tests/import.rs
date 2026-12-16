@@ -450,3 +450,26 @@ fn join_occurrences_use_query_order_and_keep_outer_nullability() {
     assert_eq!(occ[1]["project_source"], "extras");
     assert_eq!(report["columns"][1]["nullable"], true);
 }
+
+#[test]
+fn finite_replays_reject_duplicate_keys_and_leave_the_input_alone() {
+    let w = Workspace::new("replay");
+    for (cmd, doc) in [
+        (
+            "replay-events",
+            json!({"window_ms":5,"allowed_lateness_ms":0,"events":[{"kind":"add","time_ms":4,"id":"one","key":"k"}]}),
+        ),
+        (
+            "replay-graph",
+            json!({"mode":"distinct","anchors":[1],"edges":[[1,2],[2,1]]}),
+        ),
+    ] {
+        let args = [cmd, "replay.json"];
+        w.write(args[1], r#"{"a":1,"\u0061":2}"#);
+        w.refuses(&args, "invalid_or_duplicate_json");
+        w.write(args[1], &doc.to_string());
+        assert!(w.ok(&args).is_object());
+        assert_eq!(w.read(args[1]), doc.to_string());
+    }
+    w.no_candidate();
+}
