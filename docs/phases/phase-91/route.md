@@ -58,3 +58,19 @@ can change the SQL itself.
 
 These comparisons rule out using SQL text, a selected owner or metadata
 alone. They leave incremental Project IR outside this work.
+
+## S03 · Explicit local reuse
+
+The [offline tool](../../../tools/pietto-review/CACHE.md) accepts one
+fixed project batch invocation. Every request calls the ordinary
+preparation path before looking for a previous document. Its prepared
+batch owns the exact context for both key construction and emission.
+A failed preparation keeps its original failure. No inputs are reopened
+between key construction and emission.
+
+Use a one-entry session, with an optional single-user local disk store
+bound to this exact build. Cache only successful complete JSON. Require
+fresh comparison after changing any selector, source, selection, contract
+or target. A busy or damaged store falls back to ordinary computation.
+Keep the separate [package checks](../../project-package.md#what-is-checked)
+on the full compilation path. Leave the installed API stateless.

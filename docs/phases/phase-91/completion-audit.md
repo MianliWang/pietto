@@ -80,9 +80,42 @@ existing owner-selection fixture compares both documents with standalone
 emission. The two modules have identical source text, but only one has
 a source mapping. Its result is verified and the other's is blocked.
 
+## S03 · Repeating a batch
+
+The [standalone tool](../../../tools/pietto-review/CACHE.md) repeats
+analysis before consulting the last successful batch. In seven local
+release-build measurements per mode, we alternated the order of fresh
+processes, hits in a warm session and disk hits in new processes.
+The synthetic PostgreSQL projects used a common shape, one source per
+physical table and a direct column query per owner. The times include
+reading stdout. Every response matched the fresh document byte for byte.
+
+| Sources | Queries | Full, median ms | Session, median ms | Disk, median ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 5.13 | 1.28 | 21.18 |
+| 16 | 32 | 113.06 | 7.70 | 29.98 |
+| 128 | 32 | 542.96 | 21.88 | 48.57 |
+| 128 | 96 | 1,635.63 | 36.45 | 69.67 |
+
+For 96 queries the first write took 1,712 ms and occupied 12,223,431
+bytes. Disk hits ranged from 68 to 75 ms. A separate run measured peaks
+of 70,272 KiB for a full call, 70,580 KiB when creating the store and
+44,396 KiB on a disk hit. A single small query cost more with disk reuse.
+The first write on that case took 33 ms. Use the ordinary CLI for
+one-off work. These local observations give no latency guarantee.
+
+[Cache tests](../../../tools/pietto-review/tests/cache.rs) use the same
+example inputs and compare against CLI batches. Distinct processes are
+needed for persistence, a live session for edits and a held lock for
+contention. Additional local comparisons covered 18 edit and recovery
+steps with full and filtered batches, 96 seeded edits across two projects
+and 60 competing requests sharing a directory. No stale result appeared.
+A 550-query batch exceeded the 64 MiB output limit and returned the same
+rejection without initializing a store. Four package projects bypassed
+reuse across repeated calls, manifest drift and restoration.
+
 ## Handoff
 
-The ordinary compile API keeps its fresh-call contract. A separate tool
-that retains work between calls needs its own lifetime, ownership and
-invalidation rules, including package and source identity, with independent
-comparisons to fresh analysis. Neither slice retains Project IR between calls.
+Keep existing commands stateless. Revisit package reuse only with a
+complete manifest and lock binding. Revisit new targets, automatic reuse
+or incremental Project IR with their own correctness and cost evidence.

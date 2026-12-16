@@ -2760,3 +2760,11 @@ The check and compile direction permits [instructions for reviewers](phases/phas
 No database credentials, automatic cutover, changes to the wheel dependency
 set, persistent compilation cache, write execution, continuous queries
 or delegated AI actions are implied by these trials.
+
+## Local review tools, December 16, 2026
+
+The owner chose optional disk reuse as well as session reuse for
+[project batches](phases/phase-91/route.md).
+Revalidate inputs every time. Retain only successful output under an
+explicit request. Ordinary commands and Python functions remain stateless.
+Keep packages outside the cache until a complete binding is available.

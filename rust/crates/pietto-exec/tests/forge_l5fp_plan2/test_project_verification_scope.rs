@@ -971,7 +971,7 @@ const ENTRIES: [(&str, &str); 30] = [
     ("project_result_output", "prepare_output"),
     ("project_result_output", "verify_output"),
     ("project_sql_emission_cli", "_emit_batch_owner"),
-    ("project_sql_emission_cli", "_run_project_emit_sql_batch"),
+    ("project_sql_emission_cli", "emit_batch"),
     ("project_sql_emission_cli", "_run_project_emit_sql_single"),
     (
         "project_sql_emission_inspection",

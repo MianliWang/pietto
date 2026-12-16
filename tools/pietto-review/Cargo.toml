@@ -1,0 +1,18 @@
+[package]
+name = "pietto-review"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+pietto-project-core = { path = "../../rust/crates/pietto-project-core" }
+pietto-emit = { path = "../../rust/crates/pietto-emit" }
+hmac = "=0.13.0"
+getrandom = "=0.4.3"
+pietto-cli-core = { path = "../../rust/crates/pietto-cli-core" }
+pietto-cli-text = { path = "../../rust/crates/pietto-cli-text" }
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
+sha2 = "=0.11.1"

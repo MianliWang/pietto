@@ -1,0 +1,290 @@
+//! Compare the public cache process with fresh batch compilation after every edit.
+#![forbid(unsafe_code)]
+
+use pietto_review::run;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+struct Project {
+    dir: PathBuf,
+    cache: PathBuf,
+    dialect: &'static str,
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        fs::remove_dir_all(self.dir.parent().unwrap()).unwrap();
+    }
+}
+
+impl Project {
+    fn new(test: &str, dialect: &'static str) -> Self {
+        let name = format!("pietto-cache-{}-{test}-{dialect}", std::process::id());
+        let root = std::env::temp_dir().canonicalize().unwrap().join(name);
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("project");
+        fs::create_dir(&dir).unwrap();
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/projects")
+            .join(dialect);
+        for file in ["pietto.toml", "main.pietto", "contract.json"] {
+            fs::copy(example.join(file), dir.join(file)).unwrap();
+        }
+        Self {
+            dir,
+            cache: root.join("cache"),
+            dialect,
+        }
+    }
+
+    fn args(&self) -> [&str; 6] {
+        [
+            "--project",
+            self.dir.to_str().unwrap(),
+            "--dialect",
+            self.dialect,
+            "--emission-contract",
+            "contract.json",
+        ]
+    }
+
+    fn oracle(&self, options: &[&str]) -> (i64, Vec<u8>) {
+        let mut args = vec!["emit-sql", "--all", "--format", "json"];
+        args.extend(self.args());
+        args.extend_from_slice(options);
+        let (exit, bytes, err) = run(&args);
+        assert!(err.is_empty());
+        assert!(bytes.ends_with(b"\n"));
+        (exit, bytes)
+    }
+
+    fn command(&self, disk: bool) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pietto-cache"));
+        cmd.args(self.args());
+        if disk {
+            cmd.arg("--cache-dir").arg(&self.cache);
+        }
+        cmd
+    }
+
+    fn once(&self, options: &[&str], state: &str) {
+        let (exit, bytes) = self.oracle(options);
+        let got = self
+            .command(state != "cold")
+            .args(options)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code().map(i64::from), Some(exit));
+        assert!(got.stdout == bytes, "{} {options:?} {state}", self.dialect);
+        check_state(exit, &String::from_utf8(got.stderr).unwrap(), state);
+    }
+}
+
+fn check_state(exit: i64, observed: &str, expected: &str) {
+    if expected == "error" {
+        assert_ne!(exit, 0);
+        assert!(
+            matches!(observed, "miss\n" | "bypass\n" | "cold\n"),
+            "{observed:?}"
+        );
+    } else {
+        assert_eq!(exit, 0);
+        assert_eq!(observed, format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn all_targets_match_fresh_json_across_processes() {
+    for dialect in ["postgres", "mysql", "duckdb", "sqlite"] {
+        let p = Project::new("batch", dialect);
+        p.once(&[], "cold");
+        assert!(!p.cache.exists());
+        p.once(&[], "miss");
+        p.once(&[], "disk");
+    }
+}
+
+#[test]
+fn selection_and_sql_options_replace_the_previous_entry() {
+    let p = Project::new("options", "postgres");
+    let path = p.dir.join("main.pietto");
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        source.replace("    group by", "    where qty >= 2\n    group by"),
+    )
+    .unwrap();
+    p.once(&[], "miss");
+    let mut flags = [
+        "--module",
+        "main.pietto",
+        "--kind",
+        "query",
+        "--name",
+        "order_totals",
+        "--literal-policy",
+        "bind-safe",
+        "--rewrite-rules",
+        "v1",
+    ];
+    for end in [2, 4, 6, 8, 10] {
+        p.once(&flags[..end], "miss");
+        p.once(&flags[..end], "disk");
+    }
+    flags[9] = "off";
+    p.once(&flags, "miss");
+    flags[7] = "preserve";
+    p.once(&flags, "miss");
+    p.once(&flags, "disk");
+    p.once(&[], "miss");
+    let file = p.cache.join("batch.v1");
+    let before = fs::read(&file).unwrap();
+    for _ in 0..2 {
+        p.once(&["--name", "missing"], "error");
+    }
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
+fn session_rereads_files_and_keeps_failures_out_of_memory() {
+    let p = Project::new("session", "postgres");
+    let mut child = p
+        .command(true)
+        .arg("--session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut step = |expected: &str| {
+        let (exit, bytes) = p.oracle(&[]);
+        writeln!(child.stdin.as_mut().unwrap(), "compile").unwrap();
+        let mut line = Vec::new();
+        stdout.read_until(b'\n', &mut line).unwrap();
+        assert!(line == bytes, "session output differs at {expected}");
+        let mut state = String::new();
+        stderr.read_line(&mut state).unwrap();
+        check_state(exit, &state, expected);
+    };
+    step("miss");
+    step("memory");
+    let main = p.dir.join("main.pietto");
+    let source = fs::read_to_string(&main).unwrap();
+    fs::write(&main, format!("\n{source}")).unwrap();
+    step("miss");
+    let duplicate = p.dir.join("copy.pietto");
+    fs::write(&duplicate, &source).unwrap();
+    step("error");
+    let config = p.dir.join("pietto.toml");
+    let original_config = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{original_config}\nexclude = [\"copy.pietto\"]\n"),
+    )
+    .unwrap();
+    step("memory");
+    fs::write(config, original_config).unwrap();
+    step("error");
+    fs::remove_file(duplicate).unwrap();
+    fs::remove_file(&main).unwrap();
+    step("error");
+    fs::write(&main, "query broken:\n    from absent\n    select id\n").unwrap();
+    step("error");
+    step("error");
+    fs::write(main, source.replace("order_totals", "fixed")).unwrap();
+    step("miss");
+    let contract = p.dir.join("contract.json");
+    let original = fs::read_to_string(&contract).unwrap();
+    fs::write(&contract, "{}").unwrap();
+    step("error");
+    fs::write(contract, format!("\n{original}")).unwrap();
+    step("miss");
+    step("memory");
+    assert!(child.wait().unwrap().success());
+    p.once(&[], "disk");
+}
+
+#[test]
+fn damaged_entries_and_nonprivate_directories_never_supply_results() {
+    let p = Project::new("damage", "postgres");
+    let file = p.cache.join("batch.v1");
+    p.once(&[], "miss");
+    let mut bytes = fs::read(&file).unwrap();
+    let middle = bytes.len() / 2;
+    fs::write(&file, &bytes[..middle]).unwrap();
+    p.once(&[], "miss");
+    p.once(&[], "disk");
+    bytes[middle] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    p.once(&[], "miss");
+    p.once(&[], "disk");
+    fs::set_permissions(&p.cache, fs::Permissions::from_mode(0o755)).unwrap();
+    p.once(&[], "bypass");
+    let before = fs::read(&file).unwrap();
+    let main = p.dir.join("main.pietto");
+    fs::write(&main, format!("\n{}", fs::read_to_string(&main).unwrap())).unwrap();
+    p.once(&[], "bypass");
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
+fn only_a_success_can_initialize_an_empty_destination() {
+    let p = Project::new("foreign", "postgres");
+    use std::os::unix::ffi::OsStrExt;
+    let bad = p
+        .command(true)
+        .arg("--name")
+        .arg(std::ffi::OsStr::from_bytes(&[0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    p.once(&["--name", "missing"], "error");
+    assert!(!p.cache.exists());
+    fs::create_dir(&p.cache).unwrap();
+    fs::set_permissions(&p.cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let names = ["key.v1", "pending.v1", "batch.v1"];
+    for file in names {
+        let f = p.cache.join(file);
+        fs::write(&f, [7; 32]).unwrap();
+        fs::set_permissions(f, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    p.once(&[], "bypass");
+    for file in names {
+        assert_eq!(fs::read(p.cache.join(file)).unwrap(), [7; 32]);
+    }
+    let mut in_tree = Project::new("inside", "postgres");
+    in_tree.cache = in_tree.dir.join("cache");
+    in_tree.once(&[], "bypass");
+    assert!(!in_tree.cache.exists());
+}
+
+#[test]
+fn busy_and_interrupted_writers_leave_valid_results() {
+    let p = Project::new("writers", "postgres");
+    p.once(&[], "miss");
+    let lock = fs::File::open(&p.cache).unwrap();
+    lock.lock().unwrap();
+    p.once(&[], "bypass");
+    lock.unlock().unwrap();
+    p.once(&[], "disk");
+    let pending = p.cache.join("pending.v1");
+    fs::write(&pending, b"partial").unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    let contract = p.dir.join("contract.json");
+    let text = fs::read_to_string(&contract).unwrap();
+    let edited = text.replace("\"column\": \"qty\"", "\"column\": \"pcs\"");
+    assert_ne!(text, edited);
+    assert_eq!(text.len(), edited.len());
+    fs::write(&contract, edited).unwrap();
+    p.once(&[], "miss");
+    assert!(!pending.exists());
+    p.once(&[], "disk");
+    fs::write(contract, text).unwrap();
+    p.once(&[], "miss");
+}

@@ -379,20 +379,7 @@ pub fn run_project_emit_sql_at(
             output.as_deref(),
             python,
         )
-        .or_else(|stop| match stop {
-            _BatchStop::Limit => Ok(_batch_rejected(
-                &Arc::new(InputError {
-                    kind: "batch_output_limit".into(),
-                    message:
-                        "Batch JSON exceeds the 64 MiB output limit; narrow the exact selectors."
-                            .into(),
-                    path: None,
-                }),
-                text,
-                &dialect,
-            )),
-            _BatchStop::Unencodable(error) => Err(error),
-        });
+        .or_else(|stop| finish_batch_error(stop, text, &dialect));
     }
     Ok(_run_project_emit_sql_single(
         &namespace,
@@ -1753,6 +1740,74 @@ pub fn _emit_batch_owner(
     })
 }
 
+fn finish_batch_error(
+    stop: _BatchStop,
+    text: bool,
+    dialect: &str,
+) -> Result<Arc<ProjectEmitResult>, PyError> {
+    match stop {
+        _BatchStop::Limit => Ok(_batch_rejected(
+            &Arc::new(InputError {
+                kind: "batch_output_limit".into(),
+                message: "Batch JSON exceeds the 64 MiB output limit; narrow the exact selectors."
+                    .into(),
+                path: None,
+            }),
+            text,
+            dialect,
+        )),
+        _BatchStop::Unencodable(error) => Err(error),
+    }
+}
+
+/// A batch whose trusted inputs, semantic analysis and IR were acquired
+/// together. The offline review tool can inspect the inputs and emit the
+/// same batch without reopening the project between those two operations.
+pub struct PreparedBatch(Result<Arc<_EmissionContext>, Arc<EmissionOutcome>>);
+
+impl PreparedBatch {
+    pub fn open(project: &Path, contract: &str) -> Self {
+        Self(_prepare_emission_context_at(
+            project,
+            &PyStr::from(contract),
+            BATCH_FRAMES,
+        ))
+    }
+
+    pub fn context(&self) -> Option<&_EmissionContext> {
+        self.0.as_deref().ok()
+    }
+
+    pub fn json(
+        self,
+        module: Option<&PyStr>,
+        kind: Option<&str>,
+        name: Option<&PyStr>,
+        dialect: &str,
+        policy: ProjectSQLLiteralPolicy,
+        rewrite_rules: &str,
+    ) -> Result<Arc<ProjectEmitResult>, PyError> {
+        emit_batch(
+            || self.0,
+            module,
+            kind,
+            name,
+            dialect,
+            policy,
+            rewrite_rules,
+            false,
+            None,
+            Version::ANCHOR,
+        )
+        .or_else(|stop| finish_batch_error(stop, false, dialect))
+    }
+}
+
+// Python's frames at `load_project_config` on `emit-sql --project --all`'s path: the console
+// script, `main`, `_main`, `_run_project_emit_sql`, `run_project_emit_sql`, this,
+// `_prepare_emission_context`, `check_project_parse_only` and `_check_project_parse_only`.
+const BATCH_FRAMES: u32 = 1000 - 9;
+
 /// py: `_project/project_sql_emission_cli.py:894`: emit every selector-matching module-level
 /// owner, exported or not, from one prepared project; `python` is the interpreter
 /// `_batch_output.supported()` asks about.
@@ -1763,6 +1818,32 @@ pub fn _run_project_emit_sql_batch(
     name: Option<&PyStr>,
     dialect: &str,
     contract: &PyStr,
+    policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
+    text: bool,
+    output: Option<&Path>,
+    python: Version,
+) -> Result<Arc<ProjectEmitResult>, _BatchStop> {
+    emit_batch(
+        || _prepared(project, contract, BATCH_FRAMES),
+        module,
+        kind,
+        name,
+        dialect,
+        policy,
+        rewrite_rules,
+        text,
+        output,
+        python,
+    )
+}
+
+fn emit_batch(
+    prepare: impl FnOnce() -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>>,
+    module: Option<&PyStr>,
+    kind: Option<&str>,
+    name: Option<&PyStr>,
+    dialect: &str,
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
     text: bool,
@@ -1801,10 +1882,7 @@ pub fn _run_project_emit_sql_batch(
     if let Some(problem) = output.and_then(|output| _validate_batch_output(output, python)) {
         return failed(&_emission_failure("INPUT_REJECTED", &[], &[problem]), false);
     }
-    // Python's frames at `load_project_config` on `emit-sql --project --all`'s path: the console
-    // script, `main`, `_main`, `_run_project_emit_sql`, `run_project_emit_sql`, this,
-    // `_prepare_emission_context`, `check_project_parse_only` and `_check_project_parse_only`.
-    let context = match _prepared(project, contract, 1000 - 9) {
+    let context = match prepare() {
         Ok(context) => context,
         Err(common) => return failed(&common, true),
     };
