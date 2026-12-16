@@ -18,14 +18,14 @@ pietto-syntax = { path = "../pietto-syntax" }
 pietto-project-base = { path = "../pietto-project-base" }
 pietto-project = { path = "../pietto-project" }
 pietto-package = { path = "../pietto-package" }
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 unicode-normalization = "=0.1.26"
 pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
 # `pyvalue::path::forge_seam` (the tests' `FoldedPath`); test builds only.
 pyvalue = { path = "../pyvalue", features = ["forge-seam"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [[test]]
 name = "integration"

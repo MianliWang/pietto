@@ -15,7 +15,7 @@ workspace = true
 forge-counters = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pyvalue = { path = "../pyvalue" }
 
 [[test]]

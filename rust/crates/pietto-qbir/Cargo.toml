@@ -16,7 +16,7 @@ workspace = true
 forge-counters = ["pietto-project-core/forge-counters"]
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-ast = { path = "../pietto-ast" }
 pietto-semantic = { path = "../pietto-semantic" }
 pietto-project-base = { path = "../pietto-project-base" }
@@ -27,7 +27,7 @@ pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
 pietto-project = { path = "../pietto-project" }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"

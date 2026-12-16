@@ -30,7 +30,7 @@ pietto-winfs = { path = "../pietto-winfs" }
 [dev-dependencies]
 pietto-cli-text = { path = ".", features = ["forge-hooks"] }
 pietto-ir = { path = "../pietto-ir", features = ["oracle-codec"] }
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 
 [[test]]
 name = "integration"

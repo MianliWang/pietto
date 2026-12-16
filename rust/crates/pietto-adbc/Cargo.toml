@@ -22,4 +22,4 @@ adbc_ffi = "=0.25.0"
 adbc_core = "=0.25.0"
 libloading = "=0.9.1"
 arrow-array = { version = "=60.1.0", default-features = false, features = ["ffi"] }
-arrow-schema = { version = "=60.1.0", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "=60.2.0", default-features = false, features = ["ffi"] }
