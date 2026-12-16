@@ -815,10 +815,11 @@ and fresh trust, source, value and deployment inputs.
   `values` gives one value per slot of the query (see [Values](#values)) and
   `parameters` one value per declared parameter, by name (see
   [Parameters](#parameters)).
-- `ResultHandle` runs that one attempt. Use it in a `with` block or iterate it:
-  entering, or the first `next()`, connects; each `next()` returns a
-  `ResultBatch`; the end of the result commits and closes it; `close()` before
-  the end stops early and rolls back. `pa.schema(result)` gives the schema
+- `ResultHandle` runs that one attempt. Entering a `with` block or calling
+  `next()` for the first time opens it. Iterate until the handle reports the
+  end of the result. Closing it after receiving a batch can still stop
+  delivery early, even if the batch contains the last row. Check the
+  transaction outcome separately. `pa.schema(result)` gives the schema
   of its batches without opening or consuming the attempt. `outcome` returns a
   fresh `Outcome` snapshot. Use a handle from one thread; it cannot be pickled.
 - `ResultBatch` is one checked batch you own. Export it through the Arrow
@@ -839,14 +840,20 @@ and fresh trust, source, value and deployment inputs.
 | `NOT_STARTED` | Not opened yet, or closed before it was opened. |
 | `OPEN` | Opened and not closed. |
 | `COMPLETE` | Read to the end of the result and committed (`transaction` is `COMMIT_ACK`), with no failure. |
-| `STOPPED_EARLY` | Closed before the end; the transaction was rolled back. |
+| `STOPPED_EARLY` | Closed before delivery reached the end. Inspect `transaction` for the outcome of the read. |
 | `DEADLINE` | `limits.seconds` expired. |
 | `CANCELLED` | `cancel()` won before the attempt completed. |
 | `FAILED` | A failure ended it; `primary` says which. This includes a result read to the end and committed whose cleanup then failed (see below). |
 | `FAILED_REMOTE_UNOBSERVED` | PostgreSQL ADBC cleanup has failed or timed out and remains available only for an explicit `close()` retry. The handle is not closed, but cannot read, reopen or claim remote completion. |
 | `DROPPED` | Only in an `UnclosedHandleWarning`: the open handle was garbage-collected, or was still open at interpreter exit. |
 
-`transaction` is `COMMIT_ACK` or `ROLLBACK_ACK` only after the server
+On [SQLite](spec/sqlite-project-v1.md), the read transaction can already
+have committed when the first batch is delivered. A consumer that stops
+then can see `STOPPED_EARLY`, `COMMIT_ACK` and `INCOMPLETE` together.
+On [DuckDB Arrow](spec/duckdb-arrow-route-v1.md), an early stop before
+the reader reports the end can leave `transaction` at `UNKNOWN`.
+
+For a remote database, `transaction` is `COMMIT_ACK` or `ROLLBACK_ACK` only after the server
 acknowledged it; `UNKNOWN` stays `UNKNOWN`, and `remote_source_use_end` is then
 `REMOTE_QUIESCENCE_UNCONFIRMED`. It is `REMOTE_QUIESCENCE_UNCONFIRMED` for an
 attempt that never connected too: Pietto reports the end of remote use only

@@ -194,6 +194,10 @@ documentation does not supersede that evidence.
 | Phases 84–87 | `COMPLETED / PUBLISHED` on `main`. See the audits for [package fetch and exports](phases/phase-84/completion-audit.md), [shared dependencies](phases/phase-85/completion-audit.md), [sparse COO](phases/phase-86/completion-audit.md) and [declared-key verification](phases/phase-87/completion-audit.md). |
 | Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. The default remains off. Statistics and join ordering (88B) need further evidence and approval. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
 | Phase89 | [Design and measurements](phases/phase-89/route.md) are on `main`. Each physical strategy needs a separate Gate 1 addendum. |
+| Phases 91 and 93 | [Batch emission](phases/phase-91/completion-audit.md) reduces copying within one call. [Two rewrite laws](phases/phase-93/completion-audit.md) have independent proofs under stated premises. Persistent compilation state and new SQL rewrites remain outside this work. |
+| Phases 92, 94–97 and 100 | [Native counterexamples and review boundaries](references/legacy-query-review.md). No new recursion, federation, policy engine, write execution, stream processor or AI actions. |
+| Phases 98–99 | The [review skill](phases/phase-99/route.md) uses an existing CLI. It needs no MCP server or database credentials. |
+| Phase105 | [Isolated migration trial](decisions.md#reviewing-legacy-reports-and-compiler-reuse-december-16-2026). The installed CLI and compiler have no SQL importer. |
 | Next | The [roadmap](roadmap.md) and phase handoffs identify the conditions for further work. The [integrated batch](phases/phase-84/completion-audit.md#integration-and-validation) includes the authoring and compiler changes. No package release accompanies it. |
 
 The 2026-11-09 continuation found the earlier `/tmp` candidate snapshots and

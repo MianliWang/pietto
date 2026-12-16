@@ -2736,3 +2736,27 @@ checks the size of every non-NULL value. The result is an Arrow UUID.
 Read fields and parameters directly, compare for equality or inequality,
 and test for NULL. A text spelling would require a separate normalization
 rule and a variable-width binary input would lose the Arrow width check.
+
+## Reviewing legacy reports and compiler reuse, December 16, 2026
+
+The owner selected an isolated Phase105 import trial alongside Phase91.
+Inventory dbt and plain SQL together. First reconstruct one compiled
+dbt-postgres SELECT with its matching project artifacts, then try a
+plain PostgreSQL SELECT under the same contract. Trial sqlparser-rs in
+Rust outside the compiler. SQLGlot remains a development comparison.
+A parser supplies syntax only. Avoid a separate SQL grammar per engine
+version. Record exact evidence for the features, environment and versions
+that each report needs.
+
+Leave the original project intact. The default activity is inventory.
+Generating a candidate requires selecting a report and a fresh directory.
+Keep the original SQL, the generated Pietto and the proof of their
+association available to a reviewer. Treat check, emission, comparison
+on a database, human review and switching an existing consumer as
+separate events. [Review examples](references/legacy-query-review.md)
+illustrate missing premises. Cube follows the dbt assessment.
+
+The check and compile direction permits [instructions for reviewers](phases/phase-99/route.md).
+No database credentials, automatic cutover, changes to the wheel dependency
+set, persistent compilation cache, write execution, continuous queries
+or delegated AI actions are implied by these trials.

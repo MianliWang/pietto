@@ -38,13 +38,12 @@ new explicit product decision changes them.
 
 ## Priorities before Phase91
 
-Before opening any later phase, verify the
-[three work packages](decisions.md#work-before-phase91--december-14-2026)
-through Phase90 against their handoffs. Reconsider 88B and Phase89 only
+Use the [three work packages](decisions.md#work-before-phase91--december-14-2026)
+through Phase90 as the baseline. Reconsider 88B and Phase89 only
 when independent measurements address the recorded regressions.
 Keep row expansion explicit.
 
-Complete dialect coverage in the [agreed order](decisions.md#dialect-coverage-before-phase91).
+Extend dialect coverage in the [agreed order](decisions.md#dialect-coverage-before-phase91).
 For each family record the difference between checking the source, emitting
 the selected SQL, executing it and reading the exact declared result. Keep
 a counterexample or the missing premise for each remaining refusal.
@@ -804,31 +803,32 @@ restore incorrect SQL.
 
 ## Tentative later ownership
 
-These separately numbered owners are `TENTATIVE / OWNER ONLY` and authorize no
-implementation. Of 98–106 (owner, 2026-11-07), only 98 and 99 are open as
-limited directions, for check and compile only and with no database
-credentials; 95 (writes), 97 (streams) and 106 (a web UI) stay out unless
-`AGENTS.md` changes. 105 is also open, as a direction planned on paper: the
-dbt and then Cube to Pietto migration tool, after the export line, with its
-own Gate 1 and no implementation before it (PL.161 (2)).
+The remaining owners authorize no implementation on their own. Follow the
+[legacy report decision](decisions.md#reviewing-legacy-reports-and-compiler-reuse-december-16-2026)
+for the independent Phase105 trial. The next evidence should come from
+permitted projects with repeatable inputs and readers. Keep 98 and 99 to
+check and compile without database credentials. 95, 97 and 106 stay out
+unless `AGENTS.md` changes. AI actions require their own authority.
+Use the [review examples](references/legacy-query-review.md) when a report
+depends on recursion, multiple providers, policies or side effects.
 
 | Tentative phase | Owner |
 | ---: | --- |
-| 91 | Persistent incremental-cache identity and incremental/differential Project IR |
+| 91 | Require a sufficient invalidation argument before any cross-call state or incremental Project IR. See [the first review](phases/phase-91/completion-audit.md). |
 | 92 | Recursive relations, fixpoints, iterative planning, and bounded recursive provenance |
-| 93 | Formal rewrite certification |
+| 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Cloud/federation semantics, planning, and transport |
 | 95 | DML, DDL, and migrations |
 | 96 | Governance and security policy semantics |
 | 97 | Continuous/streaming query semantics distinct from finite-result streaming |
 | 98 | MCP compile and context (check and compile only) |
-| 99 | Official user skills (check and compile only) |
+| 99 | Recheck the [review skill](phases/phase-99/route.md) when the CLI workflow changes. |
 | 100 | Controlled AI actions |
 | 101 | Metrics and analysis models |
 | 102 | Nested extensions |
 | 103 | Remaining function and semantic gaps |
 | 104 | User model tests and drift |
-| 105 | Bounded SQL-to-Pietto import of existing SQL (the owner's wish) |
+| 105 | Evaluate whole-report migration effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding conversion. |
 | 106 | Result browsing and multi-host presentation |
 
 Compiler acceptance, private capability facts, backend support, database
