@@ -1079,7 +1079,7 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "duckdb",
- "fallible-iterator 0.2.0",
+ "fallible-iterator 0.3.0",
  "pietto-adbc",
  "postgres-protocol",
  "pyvalue",
