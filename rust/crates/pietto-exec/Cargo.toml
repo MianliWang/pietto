@@ -44,7 +44,7 @@ arrow-schema = { version = "=60.1.0", default-features = false }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # The scripted PostgreSQL server's SCRAM-SHA-256: the versions already in the lock.
 ring = "=0.17.14"
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 # Forge ports (L5-FORGE-INDEX §3): `match=` patterns as regexes; regex 1.13.1 is in Cargo.lock.
 regex = "=1.13.1"
 # Forge ports (L5 rulings 09:18Z/10:37Z): pietto-emit's builder seam, test builds only.
