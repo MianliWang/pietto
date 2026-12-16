@@ -82,7 +82,14 @@ table names, ordinary aliases, explicit JOIN ON, direct columns, literals,
 binary expressions and NULL tests. It checks ON conditions, the filter
 and projections, preserving repeated references. Unsupported forms such
 as subqueries, CTEs, wildcard projections, locks and set operations
-remain on hold. Examine [other effects](EFFECTS.md) separately.
+remain on hold. In SQLite a bare `TRUE` or `FALSE` can read a column of
+that name. In MySQL an unqualified `UTC_DATE`, `UTC_TIME` or
+`UTC_TIMESTAMP` reads the clock even if a column has the same name.
+MySQL can read a double-quoted value as a column under `ANSI_QUOTES`.
+Ambiguous separators also need review. For example DuckDB can read a
+trailing U+2028 as part of the column name.
+The comparison reports `unresolved_query` for these cases. Examine
+[other effects](EFFECTS.md) separately.
 
 `manual_review` means the supplied facts passed these comparisons.
 A parser cannot establish binding or full lineage. The tool cannot tell

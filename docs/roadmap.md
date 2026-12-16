@@ -825,12 +825,30 @@ depends on recursion, multiple providers, policies or side effects.
 | 98 | Recheck [MCP review](phases/phase-98/route.md) when the CLI, protocol or disclosure rules change. |
 | 99 | Recheck the [review skill](phases/phase-99/route.md) when the CLI workflow changes. |
 | 100 | Evaluate [manual proposals](phases/phase-100/completion-audit.md) with operators. Keep publication and deployment decisions separate. |
-| 101 | Metrics and analysis models |
-| 102 | Nested extensions |
-| 103 | Remaining function and semantic gaps |
-| 104 | User model tests and drift |
+| 101 | Identify repeated definitions of grain, measures and joins. Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
+| 102 | Assess nested results against reports needing more than one grain. Specify empty, NULL and ordering behavior before adding syntax. |
+| 103 | Prioritize missing expressions by blocked reports. Check source versions, target arithmetic, collation and NULL handling against native engines. |
+| 104 | Compare user model tests, schema drift, keys and nullability against the evidence used for migration. |
 | 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding the [trial](phases/phase-105/route.md) to more engine versions, providers or report families. |
 | 106 | Result browsing and multi-host presentation |
+
+### Suggested sequence for migration evidence
+
+1. Inventory old SQL, templates and dependencies separately. Record the
+   source dialect, version, session settings and unresolved files. Keep a
+   pinned parser and use other parsers as independent cross-checks.
+2. For each report, distinguish parsed structure, bound columns, verified
+   assumptions and gaps needing human repair. Preserve the original.
+   Report the fraction of whole reports recovered and the time to review
+   them, including refusals.
+3. Compare original and candidate on permitted snapshots and small
+   counterexamples with empty inputs, NULLs, duplicate keys and fan-out.
+   Check types, multiplicity and meaningful order. Send general rewrite
+   claims to Phase 93. Successful samples alone cannot justify a rule.
+4. Recheck dependent files, readers and grants before suggesting a
+   replacement. Use the same checks for later refactors and downstream
+   dbt or Cube handoffs. Defer broader presentation work until review
+   bottlenecks are measured.
 
 Compiler acceptance, private capability facts, backend support, database
 installation, public exposure, local graph behavior, remote I/O, solving, and

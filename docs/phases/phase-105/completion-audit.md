@@ -143,6 +143,29 @@ separately. In DuckDB a Unicode line separator at the end of an alias
 could silently disappear from the converted label. Inventory still
 reported the same results on the original 354 parser examples.
 
+## Filter and outline review
+
+We compared 306 filtered reports against their generated SQL on six
+synthetic inputs each. The inputs included empty, singleton, populated,
+reversed, doubled and all-NULL measures. The 1,836 pairs matched on
+column labels, driver type codes where available and row multiplicity.
+The ordered PostgreSQL example also matched on order. The queries used
+nullable integers, reversed comparisons, unary signs, signed boundaries,
+NULL tests and nested combinations of `AND` and `OR`.
+
+| Engine | Reports | Comparisons |
+| --- | ---: | ---: |
+| PostgreSQL 18.6 | 71 | 426 |
+| MySQL 8.4.12 | 69 | 414 |
+| DuckDB 2.0.1 | 83 | 498 |
+| SQLite 3.53.1 | 83 | 498 |
+
+PostgreSQL and MySQL still refuse the most negative signed 64-bit
+literal during emission. The other engines included both operand
+orders for it. [Proposal tests](../../../tools/pietto-review/tests/actions.rs)
+check repeated CTE inputs, implicit and explicit sort options and the
+binding of the source outline to the review digest.
+
 ## Handoff
 
 The pilot has no permission to run arbitrary input SQL. These controlled

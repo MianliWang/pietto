@@ -1,4 +1,4 @@
-//! A single table with direct columns, without expression or ordering rewrites.
+//! A single table with direct projections and optional checked filters.
 use super::{
     Binding, Candidate, Source, declare, name, parsed, pietto_name, plain_table, select_only,
 };
@@ -97,7 +97,7 @@ fn head<'a>(id: &'a Ident, dialect: &str) -> R<&'a str> {
     Ok(word)
 }
 
-fn ambiguous_space(sql: &str, dialect: &str) -> bool {
+pub(super) fn ambiguous_space(sql: &str, dialect: &str) -> bool {
     // A separator to sqlparser may be an identifier character to the engine.
     // DuckDB also treats a final non-breaking space differently from an interior one.
     if sql.ends_with('\u{a0}') {
@@ -145,7 +145,6 @@ pub(crate) fn translate(
             return Err("sql_unsupported");
         };
         if !from.joins.is_empty()
-            || select.selection.is_some()
             || q.order_by.is_some()
             || !matches!(&select.group_by, GroupByExpr::Expressions(v,m) if v.is_empty() && m.is_empty())
         {
@@ -170,20 +169,7 @@ pub(crate) fn translate(
             None => source.relation.clone(),
             _ => return Err("sql_unsupported"),
         };
-        let mut text = declare(sources, query, dialect)?;
-        writeln!(
-            text,
-            "query {query}:\n    from {}\n    select:",
-            source.name
-        )
-        .unwrap();
-        let mut labels = BTreeSet::new();
-        for item in &select.projection {
-            let (expr, alias) = match item {
-                SelectItem::UnnamedExpr(e) => (e, None),
-                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(exact(alias, dialect)?)),
-                _ => return Err("sql_unsupported"),
-            };
+        let resolve = |expr: &Expr| {
             let column = match expr {
                 Expr::Identifier(col) if !super::value_function(col) => head(col, dialect)?,
                 Expr::CompoundIdentifier(path) => match path.as_slice() {
@@ -200,7 +186,27 @@ pub(crate) fn translate(
             if f.column != column || matched.next().is_some() {
                 return Err("sql_column");
             }
-            let label = pietto_name(alias.unwrap_or(column))?;
+            Ok(f)
+        };
+        let mut text = declare(sources, query, dialect)?;
+        writeln!(text, "query {query}:\n    from {}", source.name).unwrap();
+        if let Some(expr) = &select.selection {
+            let condition = super::filter::render(expr, &|e| {
+                let f = resolve(e)?;
+                Ok((f.name.clone(), f.is_integer(dialect)))
+            })?;
+            writeln!(text, "    where {condition}").unwrap();
+        }
+        writeln!(text, "    select:").unwrap();
+        let mut labels = BTreeSet::new();
+        for item in &select.projection {
+            let (expr, alias) = match item {
+                SelectItem::UnnamedExpr(e) => (e, None),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(exact(alias, dialect)?)),
+                _ => return Err("sql_unsupported"),
+            };
+            let f = resolve(expr)?;
+            let label = pietto_name(alias.unwrap_or(&f.column))?;
             if !labels.insert(label.to_ascii_lowercase()) {
                 return Err("sql_output");
             }
@@ -251,6 +257,42 @@ mod tests {
             }],
         };
         translate(sql, &[source], "report", dialect, ns)
+    }
+
+    #[test]
+    fn direct_filters_bind_the_source_column_and_keep_integer_boundaries() {
+        for (dialect, table) in [
+            ("sqlite", "main.visits"),
+            ("duckdb", "visits"),
+            ("mysql", "app.visits"),
+        ] {
+            let run = |predicate: &str| {
+                let sql = format!("SELECT r.seq AS n FROM {table} r WHERE {predicate}");
+                convert(dialect, "seq", &sql)
+            };
+            let c = run(
+                "(-9223372036854775808 <= r.seq OR seq IS NULL) AND seq < +09223372036854775807",
+            )
+            .unwrap();
+            assert!(c.text.contains(
+                "where (-9223372036854775808 <= id or id is None) and id < 09223372036854775807"
+            ));
+            for predicate in [
+                "seq <= -9223372036854775809",
+                "9223372036854775808 > seq",
+                "seq = +-1",
+                "seq = 2AND seq > 0",
+                "seq = '2'",
+                "seq = NULL",
+                "seq = 1e1",
+                "seq = 0x01",
+                "seq = seq",
+                "n = 2",
+                "other.seq = 2",
+            ] {
+                assert!(run(predicate).is_err(), "{dialect} {predicate}");
+            }
+        }
     }
 
     #[test]

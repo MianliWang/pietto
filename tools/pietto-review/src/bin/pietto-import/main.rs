@@ -8,6 +8,7 @@ mod evidence;
 mod files;
 mod frontend;
 mod graph;
+mod outline;
 mod plan;
 mod stream;
 
@@ -369,7 +370,7 @@ impl Prepared {
         let report = json!({
             "format":"pietto-review-trial","config_sha256":digest(CONFIG),
             "scope":"observed bytes only","project_freshness":"unknown","server_version":"unverified",
-            "source":self.source,
+            "source":self.source,"outline":outline::review(sql, &self.dialect)?,
             "target":artifact["target"],"query":query,"parser":"sqlparser 0.64.0",
             "pietto_sha256":digest(text),"generated_sha256":digest(emitted),
             "columns":columns,"diagnostics":artifact["diagnostics"],"check":"passed","emission":"VERIFIED",

@@ -199,12 +199,25 @@ fn no_guessing_column_ownership_or_moving_an_on_filter() {
         "SELECT o.id FROM app.orders o JOIN app.customers c ON c.id!=o.id",
         "SELECT o.id FROM app.orders o RIGHT JOIN app.customers c ON c.id=o.id",
         "SELECT o.id FROM app.orders o JOIN app.customers c USING(id)",
-        "SELECT o.id FROM app.orders o JOIN app.customers c ON c.id=o.id WHERE c.age>1 OR o.qty IS NULL",
+        "SELECT o.id FROM app.orders o JOIN app.customers c ON c.id=o.id OR c.age=o.qty",
         "SELECT o.id FROM app.orders o JOIN app.customers c ON l.id=o.id JOIN app.lines l ON l.id=o.id",
         "SELECT o.id,c.id FROM app.orders o JOIN app.customers c ON c.id=o.customer_id",
     ] {
         assert!(translate_pg(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn filters_keep_column_identity_on_both_sides_of_a_left_join() {
+    let sql = "SELECT o.id FROM app.orders o LEFT JOIN app.customers c ON c.id=o.id
+        WHERE (c.age>1 OR o.qty IS NULL) AND (-2 <= o.qty OR c.id IS NOT NULL)";
+    let c = translate_pg(sql).unwrap();
+    assert!(c.text.contains("left join c on c.id == o.id\n    where (c.age > 1 or o.units is None) and (-2 <= o.units or c.id is not None)\n"));
+    let c = translate_pg("SELECT qty FROM app.orders WHERE qty=5 OR (qty<0 AND id<3)").unwrap();
+    assert!(
+        c.text
+            .contains("where units == 5 or (units < 0 and id < 3)")
+    );
 }
 
 #[test]

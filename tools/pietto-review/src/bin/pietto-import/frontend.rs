@@ -3,6 +3,7 @@
 
 mod cte;
 pub(super) mod direct;
+mod filter;
 
 use std::{collections::BTreeSet, fmt::Write, thread};
 
@@ -10,7 +11,7 @@ use sqlparser::{
     ast::{
         BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
         GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByKind, OrderBySort, Query,
-        Select, SelectFlavor, SelectItem, Statement, TableFactor, Value,
+        Select, SelectFlavor, SelectItem, Statement, TableFactor,
     },
     dialect::dialect_from_str,
     keywords::Keyword,
@@ -182,6 +183,9 @@ const PG_NEEDS_AS: &str = "array as char character create day except fetch filte
         within without year";
 
 pub(super) fn preserve_tokens(sql: &str, query: &Query, dialect: &str) -> Result<(), &'static str> {
+    if direct::ambiguous_space(sql, dialect) {
+        return Err("sql_unsupported");
+    }
     check_tokens(sql, query, dialect, false)
 }
 
@@ -204,7 +208,6 @@ fn check_tokens(
         }
         // 2AND is trailing junk. Whitespace and comments separate tokens.
         if conversion
-            && dialect == "postgres"
             && tokens.windows(2).any(
                 |p| matches!(p, [Token::Number(..), Token::Word(w)] if w.quote_style.is_none()),
             )
@@ -276,7 +279,7 @@ fn pietto_name(value: &str) -> Result<&str, &'static str> {
     }
 }
 
-fn identifier(ident: &Ident) -> Result<String, &'static str> {
+pub(super) fn identifier(ident: &Ident) -> Result<String, &'static str> {
     let value = name(&ident.value)?;
     match ident.quote_style {
         Some('"') => Ok(value.to_owned()),
@@ -339,10 +342,7 @@ fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'s
                 return Err("sql_column");
             }
             let ty = match (dialect, field.storage.as_str()) {
-                ("postgres", "pg_int2" | "pg_int4" | "pg_int8")
-                | ("mysql", "my_bigint" | "my_int" | "my_smallint")
-                | ("duckdb", "arrow_int64")
-                | ("sqlite", "sqlite_integer") => "Int",
+                _ if field.is_integer(dialect) => "Int",
                 ("postgres", "pg_bool")
                 | ("mysql", "my_bool01")
                 | ("duckdb", "arrow_bool")
@@ -603,61 +603,33 @@ impl Scope<'_> {
         }
     }
 
-    fn condition(&self, expr: &Expr, on: bool) -> Result<String, &'static str> {
+    fn join_condition(&self, expr: &Expr) -> Result<String, &'static str> {
         match expr {
-            Expr::Nested(e) => self.condition(e, on),
+            Expr::Nested(e) => self.join_condition(e),
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::And,
                 right,
             } => Ok(format!(
                 "{} and {}",
-                self.condition(left, on)?,
-                self.condition(right, on)?
+                self.join_condition(left)?,
+                self.join_condition(right)?
             )),
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::Eq,
                 right,
-            } if on => {
+            } => {
                 let a = self.resolve(left)?;
                 let b = self.resolve(right)?;
                 let last = self.bindings.len() - 1;
                 if (a.input == last) == (b.input == last)
-                    || !integer(self.field(a))
-                    || !integer(self.field(b))
+                    || !self.field(a).is_integer("postgres")
+                    || !self.field(b).is_integer("postgres")
                 {
                     return Err("sql_unsupported");
                 }
                 Ok(format!("{} == {}", self.read(a), self.read(b)))
-            }
-            _ if on => Err("sql_unsupported"),
-            Expr::IsNull(e) => Ok(format!("{} is None", self.read(self.resolve(e)?))),
-            Expr::IsNotNull(e) => Ok(format!("{} is not None", self.read(self.resolve(e)?))),
-            Expr::BinaryOp { left, op, right } => {
-                let c = self.resolve(left)?;
-                let Expr::Value(value) = right.as_ref() else {
-                    return Err("sql_unsupported");
-                };
-                let Value::Number(value, false) = &value.value else {
-                    return Err("sql_unsupported");
-                };
-                if !integer(self.field(c))
-                    || !value.bytes().all(|b| b.is_ascii_digit())
-                    || value.parse::<i64>().is_err()
-                {
-                    return Err("sql_unsupported");
-                }
-                let operator = match op {
-                    BinaryOperator::Eq => "==",
-                    BinaryOperator::NotEq => "!=",
-                    BinaryOperator::Gt => ">",
-                    BinaryOperator::GtEq => ">=",
-                    BinaryOperator::Lt => "<",
-                    BinaryOperator::LtEq => "<=",
-                    _ => return Err("sql_unsupported"),
-                };
-                Ok(format!("{} {operator} {value}", self.read(c)))
             }
             _ => Err("sql_unsupported"),
         }
@@ -689,7 +661,7 @@ impl Scope<'_> {
             };
             let next = bind(&join.relation, self.sources, database, true, Some(kind))?;
             self.add(next, text)?;
-            let condition = self.condition(expr, true)?;
+            let condition = self.join_condition(expr)?;
             writeln!(
                 text,
                 "    {kind} join {} on {condition}",
@@ -748,7 +720,7 @@ impl Scope<'_> {
         let field = self.field(c);
         let (storage, nullable) = match name.as_str() {
             "count" => ("pg_int8", false),
-            "min" | "max" if integer(field) => (field.storage.as_str(), true),
+            "min" | "max" if field.is_integer("postgres") => (field.storage.as_str(), true),
             // SUM(bigint) returns numeric in PostgreSQL. Pietto promises Int.
             "sum" if matches!(field.storage.as_str(), "pg_int2" | "pg_int4") => ("pg_int8", true),
             _ => return Err("sql_unsupported"),
@@ -821,8 +793,16 @@ impl Scope<'_> {
     }
 }
 
-fn integer(field: &Field) -> bool {
-    matches!(field.storage.as_str(), "pg_int2" | "pg_int4" | "pg_int8")
+impl Field {
+    fn is_integer(&self, dialect: &str) -> bool {
+        matches!(
+            (dialect, self.storage.as_str()),
+            ("postgres", "pg_int2" | "pg_int4" | "pg_int8")
+                | ("mysql", "my_bigint" | "my_int" | "my_smallint")
+                | ("duckdb", "arrow_int64")
+                | ("sqlite", "sqlite_integer")
+        )
+    }
 }
 
 fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block, &'static str> {
@@ -834,7 +814,11 @@ fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block,
     };
     scope.from(select, database, &mut text)?;
     if let Some(expr) = &select.selection {
-        writeln!(text, "    where {}", scope.condition(expr, false)?).unwrap();
+        let condition = filter::render(expr, &|e| {
+            let c = scope.resolve(e)?;
+            Ok((scope.read(c), scope.field(c).is_integer("postgres")))
+        })?;
+        writeln!(text, "    where {condition}").unwrap();
     }
     let GroupByExpr::Expressions(group, modifiers) = &select.group_by else {
         return Err("sql_unsupported");

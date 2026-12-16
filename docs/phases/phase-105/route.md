@@ -34,6 +34,8 @@ project compiler before accepting any combination.
 
 For MySQL, DuckDB and SQLite, require a single direct projection against
 the specified database, Arrow registration or SQLite main schema.
+On each target, preserve the placement and grouping of integer filters
+and NULL tests. Review CTE uses and sorting through the source outline.
 Keep the dbt route limited to one PostgreSQL view, one literal source
 call and one physical input without `WITH`. The [conversion limits](../../../tools/pietto-review/IMPORT.md#check-the-limits)
 list versions and supported forms. Expansion of plain SQL grants no

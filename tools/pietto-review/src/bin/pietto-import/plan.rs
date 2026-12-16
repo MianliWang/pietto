@@ -369,6 +369,54 @@ mod tests {
     }
 
     #[test]
+    fn dialect_dependent_literals_and_clock_reads_require_manual_binding() {
+        for (dialect, query) in [
+            ("duckdb", "SELECT qty\u{2028} FROM app.ledger"),
+            ("mysql", r#"SELECT id, "amount" FROM app.ledger"#),
+            ("sqlite", "SELECT id, TRUE FROM main.ledger"),
+            (
+                "sqlite",
+                "SELECT id FROM main.ledger WHERE (false OR id = 1)",
+            ),
+            ("mysql", "SELECT utc_date FROM app.ledger"),
+            ("mysql", "SELECT utc_time FROM app.ledger"),
+            (
+                "mysql",
+                "SELECT id FROM app.ledger WHERE utc_timestamp IS NULL",
+            ),
+        ] {
+            let expected = template(query, dialect).unwrap();
+            assert!(expected["inputs"][0]["references"].is_null(), "{query}");
+            let result = reconcile(&expected, &filled(&expected)).unwrap();
+            assert_eq!(result["status"], "hold");
+            assert_eq!(result["holds"], json!(["unresolved_query"]));
+        }
+        for (dialect, query, references) in [
+            ("duckdb", "SELECT qty FROM app.ledger", json!(["qty"])),
+            (
+                "mysql",
+                "SELECT id, 'amount' FROM app.ledger",
+                json!(["id"]),
+            ),
+            ("sqlite", "SELECT id, 1 FROM main.ledger", json!(["id"])),
+            ("mysql", "SELECT id, FALSE FROM app.ledger", json!(["id"])),
+            (
+                "mysql",
+                "SELECT l.utc_date FROM app.ledger l",
+                json!(["utc_date"]),
+            ),
+            (
+                "postgres",
+                "SELECT utc_time FROM app.ledger",
+                json!(["utc_time"]),
+            ),
+        ] {
+            let expected = template(query, dialect).unwrap();
+            assert_eq!(expected["inputs"][0]["references"], references, "{query}");
+        }
+    }
+
+    #[test]
     fn expressions_locks_and_disagreeing_self_join_facts_stay_on_hold() {
         for word in ["current_role", "current_schema", "system_user"] {
             let query = format!("SELECT {word} FROM app.ledger");

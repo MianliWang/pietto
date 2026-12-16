@@ -108,6 +108,10 @@ fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output()
     assert_eq!(doc["dialect"], "postgres");
     assert_eq!(doc["source"]["sha256"], digest(SQL));
     assert_eq!(doc["contract"]["sha256"], digest(CONTRACT));
+    let report: Value = serde_json::from_str(files["review.json"].as_str().unwrap()).unwrap();
+    let block = &report["outline"]["blocks"][0];
+    assert_eq!(block["group_by"], json!(["l.order_id"]));
+    assert_eq!(block["select"], json!(["l.order_id", "COUNT(*) AS n"]));
     let mut manual = PLAN;
     manual[0] = "postgres";
     manual[5] = "work/manual";
@@ -141,6 +145,58 @@ fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output()
     w.invoke(&verify, Some("output_changed"));
     fs::write(output.join("approval.json"), "{}").unwrap();
     w.invoke(&verify, Some("action_stale"));
+}
+
+#[test]
+fn review_binds_each_cte_reference_and_distinguishes_defaults_from_explicit_ordering() {
+    let w = Workspace::new("outline");
+    let sql = r#"-- Keep source spelling and comments in original.sql
+WITH "BaseLines" AS (SELECT order_id, qty FROM app.lines),
+Larger AS (SELECT order_id, qty FROM "BaseLines" WHERE qty>=2)
+SELECT a.order_id AS oid, b.qty AS matched_qty FROM "app".lines a
+LEFT JOIN larger b ON a.order_id=b.order_id
+INNER JOIN "larger" c ON a.order_id=c.order_id
+WHERE a.qty>=1 ORDER BY matched_qty DESC NULLS FIRST, oid"#;
+    fs::write(w.0.join(PLAN[1]), sql).unwrap();
+    let files = &w.invoke(&PLAN, None)["files"];
+    assert_eq!(files["original.sql"], sql);
+    let mut report: Value = serde_json::from_str(files["review.json"].as_str().unwrap()).unwrap();
+    let outline = &report["outline"];
+    assert_eq!(outline["basis"], "normalized_ast");
+    assert_eq!(outline["original"], "original.sql");
+    assert_eq!(outline["row_count"], "unknown");
+    let blocks = &outline["blocks"];
+    assert_eq!(blocks[0]["cte"], "BaseLines");
+    assert_eq!(blocks[1]["inputs"][0]["cte"], "BaseLines");
+    assert_eq!(blocks[1]["cte"], "larger");
+    assert_eq!(blocks[1]["where"], "qty >= 2");
+    let outer = &blocks[2];
+    assert!(outer["cte"].is_null());
+    assert_eq!(outer["where"], "a.qty >= 1");
+    assert_eq!(
+        outer["inputs"],
+        json!([
+            {"kind":"source","name":"\"app\".lines","cte":null,"alias":"a","join":null,"on":null},
+            {"kind":"cte","name":"larger","cte":"larger","alias":"b","join":"left","on":"a.order_id = b.order_id"},
+            {"kind":"cte","name":"\"larger\"","cte":"larger","alias":"c","join":"inner","on":"a.order_id = c.order_id"}
+        ])
+    );
+    assert_eq!(
+        outer["order_by"],
+        json!([
+            {"expr":"matched_qty","direction":"desc","nulls":"first","direction_explicit":true,"nulls_explicit":true},
+            {"expr":"oid","direction":"asc","nulls":"last","direction_explicit":false,"nulls_explicit":false}
+        ])
+    );
+
+    // An otherwise identical receipt without the outline requires fresh review.
+    let mut receipt: Value =
+        serde_json::from_str(files["approval.json"].as_str().unwrap()).unwrap();
+    report.as_object_mut().unwrap().remove("outline").unwrap();
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap() + "\n";
+    receipt["files"]["review.json"] = json!(digest(&pretty(&report)));
+    w.invoke(&apply(&digest(&pretty(&receipt))), Some("action_stale"));
+    w.empty();
 }
 
 #[test]
@@ -250,10 +306,10 @@ fn proposal_requires_a_private_destination_outside_projects_and_the_input() {
 
 #[test]
 fn approval_is_bound_to_the_explicit_target_and_single_report() {
-    for (dialect, database, sql) in [
-        ("mysql", "app", "SELECT seq FROM app.entries"),
-        ("duckdb", "arrow", "SELECT wait_minutes FROM visits"),
-        ("sqlite", "main", "SELECT id FROM main.events"),
+    for (dialect, database, column, table) in [
+        ("mysql", "app", "seq", "app.entries"),
+        ("duckdb", "arrow", "wait_minutes", "visits"),
+        ("sqlite", "main", "id", "main.events"),
     ] {
         let w = Workspace::new(dialect);
         let propose = format!("propose-{dialect}");
@@ -262,6 +318,7 @@ fn approval_is_bound_to_the_explicit_target_and_single_report() {
         let mut plan = PLAN;
         plan[0] = &propose;
         plan[2] = database;
+        let sql = format!("SELECT {column} FROM {table} WHERE {column}>=-2");
         fs::write(w.0.join(PLAN[1]), sql).unwrap();
         w.invoke(&plan, Some("contract_target"));
         let contract = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -290,5 +347,10 @@ fn approval_is_bound_to_the_explicit_target_and_single_report() {
                 .unwrap();
         assert_eq!(report["target"]["family"], dialect);
         assert_eq!(report["execution"], "unknown");
+        let block = &report["outline"]["blocks"][0];
+        assert_eq!(block["inputs"][0]["kind"], "source");
+        assert_eq!(block["inputs"][0]["name"], table);
+        assert_eq!(block["where"], format!("{column} >= -2"));
+        assert_eq!(block["order_by"], json!([]));
     }
 }

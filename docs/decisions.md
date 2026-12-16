@@ -2824,3 +2824,21 @@ verification and per-target evidence about type convergence, equality
 and stopping. Until then, refuse unbounded table walks. These choices
 leave execution, transaction management and durable event delivery with
 their existing owners.
+
+## Reader checks, migration filters and 0.2.7, December 16, 2026
+
+The owner selected signed integer comparisons and column null tests
+combined with `AND` and `OR` on all four migration targets. Preserve
+the grouping of the original condition. Keep the source and the generated
+query available for comparison. Bind a per-block outline of sources, joins,
+filters, groups, projections and ordering into each proposal. Regenerate
+earlier proposals. A plausible outline cannot authorize application or
+replace result comparisons.
+
+The owner approved 0.2.7 as a GitHub pre-release and four PyPI wheels.
+Keep the separate development tools out of the package. For this release
+only, record and retain the existing Codex and Copilot editor processes
+after stopping other Pietto work. The same-account exposure in PL.161 (8)
+still applies. Update the VS Code repository on its own main branch after
+testing the packaged vocabulary and language examples. No extension
+publication is included.

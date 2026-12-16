@@ -2,11 +2,12 @@
 //! a lock or a nested read forces the whole statement back to manual analysis.
 use super::super::frontend::{plain_table, preserve_tokens, select_only, value_function};
 use sqlparser::ast::{
-    Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, Query, SelectItem, TableFactor,
+    Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, Query, SelectItem, TableFactor, Value,
 };
 
 #[derive(Default)]
-struct Scope {
+struct Scope<'a> {
+    dialect: &'a str,
     aliases: Vec<String>,
     columns: Vec<Vec<String>>,
 }
@@ -22,7 +23,7 @@ fn simple(id: &Ident) -> Option<String> {
     .then(|| s.clone())
 }
 
-impl Scope {
+impl Scope<'_> {
     fn add(&mut self, table: &TableFactor) -> Option<()> {
         let (name, alias) = plain_table(table).ok()?;
         let parts = name
@@ -48,7 +49,15 @@ impl Scope {
 
     fn read(&mut self, e: &Expr) -> Option<()> {
         let (index, id) = match e {
-            Expr::Identifier(id) if self.aliases.len() == 1 && !value_function(id) => (0, id),
+            Expr::Identifier(id) if self.aliases.len() == 1 && !value_function(id) => {
+                // In MySQL these unqualified names read the clock even with a matching column.
+                if self.dialect == "mysql"
+                    && matches!(id.value.as_str(), "utc_date" | "utc_time" | "utc_timestamp")
+                {
+                    return None;
+                }
+                (0, id)
+            }
             Expr::CompoundIdentifier(parts) => {
                 let [alias, id] = parts.as_slice() else {
                     return None;
@@ -60,6 +69,16 @@ impl Scope {
             Expr::BinaryOp { left, right, .. } => {
                 self.read(left)?;
                 return self.read(right);
+            }
+            // SQLite can resolve TRUE and FALSE as column names before treating them as literals.
+            Expr::Value(v) if self.dialect == "sqlite" && matches!(v.value, Value::Boolean(_)) => {
+                return None;
+            }
+            // ANSI_QUOTES changes a double-quoted string into an identifier.
+            Expr::Value(v)
+                if self.dialect == "mysql" && matches!(v.value, Value::DoubleQuotedString(_)) =>
+            {
+                return None;
             }
             Expr::Value(_) => return Some(()),
             _ => return None,
@@ -80,7 +99,10 @@ pub(super) fn required(sql: &str, q: &Query, dialect: &str) -> Option<Vec<Vec<St
     {
         return None;
     }
-    let mut scope = Scope::default();
+    let mut scope = Scope {
+        dialect,
+        ..Scope::default()
+    };
     scope.add(&from.relation)?;
     for j in &from.joins {
         use JoinOperator::*;

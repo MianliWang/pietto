@@ -89,7 +89,10 @@ When the SQL mentions more than one physical input occurrence,
 `review.json` lists them in `source.occurrences`. The example reads
 `app.lines` twice. Each reference to a physical source appears where
 written, first in CTE declaration order and then in the outer query.
-Read the local bindings in `main.pietto` for joins involving a CTE.
+Trace each reference through `outline.blocks` in `review.json` and compare
+it with the local bindings in `main.pietto`. In this example the first
+block defines `larger` and filters by quantity. The outer block has two
+inputs, a physical source and a reference to `larger`, joined on order ID.
 
 For a quick check, take three lines with `(order_id, qty)` equal to
 `(1, 2)`, `(1, 3)` and `(2, 1)`. Project just `a.order_id` to see how
@@ -109,14 +112,15 @@ placement when a reader depends on which rows appear first.
 ## Try other targets
 
 Use the same shell and [example projects](../../examples/projects).
-These targets accept direct columns and aliases from one input.
+These targets accept direct columns and aliases from one input with
+an optional filter.
 
 ```sh
 echo 'SELECT e.seq, e.delta_cents AS amount FROM app.entries AS e' > "$work/legacy/deltas.sql"
 pietto_import mysql "$work/legacy/deltas.sql" app \
     examples/projects/mysql/contract.json deltas "$work/reviews/mysql"
 
-echo 'SELECT wait_minutes AS minutes FROM visits' > "$work/legacy/waits.sql"
+echo 'SELECT wait_minutes AS minutes FROM visits WHERE wait_minutes >= -3 OR wait_minutes IS NULL' > "$work/legacy/waits.sql"
 pietto_import duckdb "$work/legacy/waits.sql" arrow \
     examples/projects/duckdb/contract.json waits "$work/reviews/duckdb"
 
@@ -212,10 +216,20 @@ letters, digits or underscores. Some keywords are reserved. Wildcards
 in the projection, arithmetic, DISTINCT, HAVING, windows, set operations
 and limits are outside the conversion scope.
 
+For **all four targets**, a `WHERE` clause may test a column with
+`IS NULL` or `IS NOT NULL`, or compare an integer column with a signed
+decimal integer on either side. Use `=`, `<>`, `!=`, `<`, `<=`, `>` or `>=`.
+Combine predicates with `AND`, `OR` and parentheses. For example,
+`(x >= -3 OR x IS NULL) AND x <> 0` drops a NULL row because the final
+comparison is unknown. Removing the parentheses keeps it. Comparisons
+with a NULL literal, implicit text conversions, fractions and out-of-range
+integers are refused. Emission still checks the target. The minimum
+signed 64-bit integer literal fails emission on PostgreSQL and MySQL.
+
 For **MySQL, DuckDB and SQLite**, select only direct columns from one
 input. Match physical names and qualifiers exactly. Use backticks for
 quoted MySQL identifiers and double quotes for DuckDB and SQLite. Labels
-must remain distinct ignoring ASCII case. Omit comments, filters, joins,
+must remain distinct ignoring ASCII case. Omit comments, joins,
 grouping, functions, ordering and CTEs. Prefer ordinary spaces, tabs or
 line breaks. A Unicode line separator can become part of a DuckDB label.
 SQLite rejects a vertical tab at the start of a whitespace sequence.
@@ -249,9 +263,8 @@ between numbers and keywords, as in `qty = 2 AND order_id = 1`.
   joined block and use distinct aliases for self-joins. Each `ON` term
   must equate an integer column of the new input with one from an earlier
   input. Combine terms with `AND`.
-- In `WHERE`, combine column NULL tests and integer comparisons with
-  `AND`. Put the integer column on the left and a nonnegative signed
-  64-bit integer literal on the right.
+- Keep `WHERE` tests in their original block. The wider filter syntax
+  does not extend the equality rules for `ON`.
 - Group by direct input columns. Aggregates include `COUNT(*)`,
   `COUNT(column)`, integer `MIN` and `MAX`, and `SUM` on `pg_int2` or
   `pg_int4`. PostgreSQL returns numeric for `SUM(bigint)`, so the tool
@@ -274,6 +287,17 @@ across the whole query. The manifest limit is
 directory, file count and byte limits.
 
 ## Review changes before switching
+
+The `outline` in each new report describes the source query as normalized
+by the parser. Read `original.sql` for exact spelling and comments.
+`blocks` lists CTE definitions in declaration order, followed by the
+outer query with `cte: null`. Each block lists every input in order,
+including repeated aliases, the join kind and `on` condition, then
+`where`, `group_by`, `select` and `order_by`. A CTE input's `cte`
+identifies its definition. For PostgreSQL, sort keys record direction,
+NULL placement and whether each was explicit. Row count remains unknown.
+Use the outline to compare intent with the generated SQL. It provides
+no proof of equivalence or business meaning.
 
 Choose a private, existing output parent outside the legacy repository.
 Reserve names beginning with `.pietto-` for staging.

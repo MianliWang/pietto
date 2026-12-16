@@ -75,6 +75,10 @@ file identities and change times, dialect, database, query, executable
 and destination path and parent identity. Preserve the reviewed digest
 separately from the project.
 
+The [source outline](IMPORT.md#review-changes-before-switching) in
+`review.json` is covered by the approval digest. Generate a new preview
+and review it before applying a proposal from an older tool.
+
 When a preview changes, compare the SQL, the local bindings in
 `main.pietto` and the generated SQL side by side. Check every use of a
 [repeated relation](IMPORT.md#check-which-rows-survive-a-join), the side
