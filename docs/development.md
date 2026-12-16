@@ -1,5 +1,11 @@
 # Development
 
+[Build](#install-from-a-checkout) · [Review and release](#lean-gate-v3) ·
+[Runner requirements](#validation-runner-acceptance) · [Native validation](#native-validation) ·
+[Review tools](#standalone-review-tools) · [Test acquisition](#phase-end-acquisition-consolidation) ·
+[SQLite](#sqlite-target-validation) · [DuckDB](#duckdb-native-qualification) ·
+[Target conformance](#explicit-target-conformance) · [All guides](README.md)
+
 ## Install from a checkout
 
 Install `uv`, the Rust toolchain pinned in `rust-toolchain.toml` and a
@@ -100,6 +106,23 @@ changes; `0.2.3`'s section is the first that follows the notes' pointer to it.
 Between releases, README links to repository files stay on `blob/main` and
 `tree/main`; the release commit pins them to `vX.Y.Z`, and the post-release
 documentation commit moves them back to `main`.
+
+**Record release evidence.** Reconcile the published features against
+the [support matrix](spec/support-matrix-v1.md), [capability overview](capabilities.md),
+installation guidance and upgrade examples. Distinguish compiler support,
+a platform build and a route receipt. Keep separate tools out of the
+installed command list. Before sealing the release, link the versioned
+GitHub tag, checksums and PyPI project in the matrix. The release-note
+tests check those destinations against the package version offline.
+Label forthcoming links as pending until both channels have been read
+back. Review each feature and its supporting evidence by hand. Neither
+the link check nor the publication script verifies that mapping.
+
+After publication, use the
+[0.2.7 record](releases/0.2.7.md) as a template for the exact commit, tree,
+tag, validation counts and skips, interpreter, times, workflow links,
+artifact digests, rebuilds, channel readback and dispositions of failures.
+Keep credentials and raw process logs out of public records.
 
 **Release scripts.** The release commit also uses `scripts/release_prep.py`
 (link migration, the version bump, the notes' hand-written parts, the anchor
@@ -353,6 +376,33 @@ owner-controlled Teach account/scheduler is an execution trust premise;
 returned JSON and hashes bind bytes but do not independently prove execution.
 Natural CI, with its Windows workflow, still owns final Python 3.13 and 3.14
 coverage.
+
+## Standalone review tools
+
+[Review tools](../tools/pietto-review/README.md) use a separate
+[lock and dependency inventory](../tools/pietto-review/DEPENDENCIES.md).
+From the repository root on Linux, run the same commands as the
+`Native / Rust lint` job.
+
+```sh
+manifest=tools/pietto-review/Cargo.toml
+cargo fmt --manifest-path "$manifest" --all --check
+cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+cargo test --locked --manifest-path "$manifest" --all-targets
+```
+
+The job compares the tested tree with the pull request base or the
+previous push tip. It skips these commands only if the base is present
+and the tools, compiler inputs, project examples and CI inputs are
+unchanged. A shallow checkout without that base runs the checks.
+
+[Dependabot](../.github/dependabot.yml) groups weekly Cargo patch and
+minor version proposals separately for each workspace. Review major
+versions independently. In the wheel workspace, review `duckdb` and
+`libduckdb-sys` separately because the vendored patch and engine contract
+must agree. Check the exact manifest pins, both resolutions, upstream
+notices and the [support matrix](spec/support-matrix-v1.md) before merging.
+A dependency proposal grants no permission to change a target version.
 
 ## Native validation
 
@@ -1345,7 +1395,7 @@ CI maintenance 的 Gate2 使用一次 Python3.13 coverage-equivalent rehearsal�
 所有重负载使用 guard on。
 这消耗一个 full-suite-equivalent start，不能再额外跑 monolithic suite 作为“保险”。
 
-Dependabot 保留两生态的 daily/timezone/open-PR-limit；仅将 Ruff、Pyright、pytest、pytest-cov、
+当时的 Dependabot 配置（现行 Cargo 策略见[独立工具](#standalone-review-tools)）保留两生态的 daily/timezone/open-PR-limit；仅将 Ruff、Pyright、pytest、pytest-cov、
 pytest-xdist 的 minor/patch version updates 组成 tooling group，并将 Actions minor/patch 分组。
 major 独立，driver/runtime/target pins 不入 tooling group；不忽略安全更新、不自动合并、不升级版本。
 分组节省尚未观察，只能报告配置与代表性匹配检查。

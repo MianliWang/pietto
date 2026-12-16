@@ -2,16 +2,28 @@
 
 ## Status
 
-From the freeze release `0.2.3` the SQLite emission that this page specifies
-is frozen, and its `sqlite_file` route stays alpha (below). It is the first
-tier of Phase78's second vertical, SQLite B2: project-mode SQLite SQL from a
-separate SQLite project adapter, with `having`, `count_distinct`, `avg` of an
-`Int` and a guarded `sum` of an `Int` in project mode, the same aggregates
-except `sum` in single files, and (in tier 1b) the read-only execution of a
-caller's SQLite file. It is qualified only for SQLite `3.53.1` with the
-source id and the 46 compile options of the measured build, under CPython
-3.13.13 on Linux x86-64; every other build and platform is not
-qualified, and there the SQL text is the same but nothing runs.
+Pietto 0.2.7 emits SQL for SQLite 3.53.1 from a schema 2 or 4 project.
+See [admission](#admission) for project queries, [single files](#single-files)
+for the smaller single-file language and [change reports](cli-json-v1.md#emit-change)
+for SQL that Pietto never runs.
+
+The alpha [`sqlite_file` route](#execution) executes compiled project
+queries on one existing file. Install `pietto[arrow]==0.2.7`. Even a
+query that reads only [literal rows](#literal-relations-and-projected-inputs)
+needs a checked file. The route limits the file and its WAL to 128 MiB
+together. Review the [file checks and side effects](#attempt) before use.
+
+| Question | Scope in 0.2.7 |
+| --- | --- |
+| Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_not_reviewed` at emission. |
+| Which builds were measured? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and distinguishes the interpreter's SQLite for SQL tests from the wheel's SQLite for execution. Both have 46 compile options. Their `COMPILER` entries differ. |
+| Where is execution qualified? | Linux x86-64, CPython 3.13.13, the wheel's exact SQLite build and `pyarrow==26.0.1`. Other interpreters have no execution qualification. |
+| What does the route check? | `execute()` checks the Linux x86-64 target and the linked SQLite release, source ID and all compile options. A mismatch gives `RequestRejected` with `PIE-R2002` `SQLITE_BUILD` before opening the requested file. It does not select the interpreter's `sqlite3`. |
+
+The [qualification record](#qualification) gives the limits of the native
+tests and saved PostgreSQL comparisons. A successful SQL emission does
+not check a database file, establish the execution platform or qualify
+a later SQLite build.
 
 From the freeze release `0.2.3`, the emission side changes only as the
 [compatibility policy](compatibility-policy-v1.md) allows: the `sqlite`
@@ -25,64 +37,16 @@ inputs; its route name, its existing request fields and their types, the
 error classes and `PIE-R` codes of its refusals, `ResultBatch` and the
 result contract stay ([execution](../execution.md)).
 
-The rules come from the owner's answer PL.47, which approves the SQLite B2
-Gate 1, and from the decisions it keeps: the third-dialect seam AD78.03,
-SQLite B1's value rules D78.02 (revised by PL.47 for the collation premise in
-project mode only), target identity D78.03, errors D78.04 and the replay rules
-D78.08, D78.10 and D78.11 ([decision record](../decisions.md)). The
-[Phase78 route](../phases/phase-78/route.md#b2-route) holds the slices.
-Rows marked *derived* are consequences of those decisions that this page
-fixes; the lead states them to the owner as inform before this page binds
-(see [open items](#open-items)). A text outside the tables of this page, or
-a new diagnostic code, needs the owner.
+### Background
 
-The second tier opens three forms under the owner's answers to its own
-Gate 1 of 2026-11-17 (D78.14): range-proved `Int` arithmetic (S14), windows
-over one source read (S15), and INNER and LEFT JOINs of `sqlite.table`
-sources with their execution on the `sqlite_file` route (S13a, S13b). Each
-form ships refused until its native cells pass and its replay (R2 for S14
-and S15, R3 for S13) ends `PASS`; the three forms of S14 and S15 and the
-JOINs of S13a on a `Bool` key that PostgreSQL project emission does not
-write, which [qualification](#qualification) lists, open on their native
-cells alone (D78.15, D78.16, D78.17). The tier's
-two batches are pushed after
-the `0.2.2` release commit (PL.64 (3)), and the route's
-[second tier](../phases/phase-78/route.md#b2-second-tier) holds its slices.
-
-Construction state: FIRST TIER PUBLISHED, SECOND TIER PUBLISHED (JOINs,
-arithmetic and windows). S06 wrote this page before any B2 code.
-S07 added the shared connector entry and the three family mappings, so a
-project's `check` accepts a `sqlite.table` source and PostgreSQL, MySQL and
-DuckDB emission refuse it as [compile refusals](#compile-refusals) states.
-S08 added the adapter and the T1 forms, so `emit-sql --project --dialect
-sqlite`, `compile_sql` and `compile_all_sql` emit them. S09 added their native
-qualification under CPython 3.13.13 and 3.12.13. S10 added the T2
-aggregates in both modes with their native cells. S11 added
-`compile_query(dialect="sqlite")` and the `sqlite_file` route of
-[execution](#execution). S12 added the route's native qualification and,
-by its timing, the file cap of 128 MiB. R1 added the PostgreSQL replay,
-which passed, and S16 closed the tier; the second tier has its own
-Gate 1 (PL.54, PL.58, D78.14). In the second tier, S14 added range-proved
-`Int` arithmetic (D78.14 (3), rule 9b), S15 windows over one source read and
-S13a INNER and LEFT JOINs of `sqlite.table` sources ([admission](#admission)),
-each with its native cells; S13a started from a head that carries the JOIN
-facts decision PL.61 and its fence, and S13b opened their
-[execution](#execution) on the `sqlite_file` route with its native cells.
-R2 and R3 replayed the second tier's PostgreSQL bytes, and both passed.
-Each ran once, on its batch's head before that batch was rebased; on a
-later tree its result counts only while that tree emits the bytes, over the
-fixture rows, that the run judged, which
-`test_each_r2_postgres_replay_binds_the_bytes_it_ran` and
-`test_each_r3_postgres_replay_binds_the_bytes_it_ran` assert, and an R2
-`row_number` entry only while no two rows of its window tie in the
-window's order, which `test_each_r2_row_number_entry_has_no_peers` checks
-by running the statement on SQLite under the qualified class; the native
-cells are qualification evidence only where they run on that tree under
-the qualified class ([qualification](#qualification)).
-Each slice edits the rows it lands.
-`0.2.2` carries the first tier's forms (PL.55, PL.56);
-`0.2.1` and earlier refuse a project `sqlite.table` with `PIE-S2306`
-`Unknown source connector: sqlite.table`.
+The [decision record](../decisions.md) and [Phase78 route](../phases/phase-78/route.md#b2-route)
+describe the original value rules, target identity, adapter and execution
+checks (PL.47, AD78.03, D78.02–04, D78.08, D78.10 and D78.11). The
+[second tier](../phases/phase-78/route.md#b2-second-tier) added integer
+range checks, windows and joins (D78.14–17). Later releases added the
+forms below. The [release notes](../release-notes.md) record when they
+became available. The [open items](#open-items) table records the
+decisions behind the original specifications.
 
 ## Admission
 
@@ -90,16 +54,16 @@ Each slice edits the rows it lands.
 | --- | --- |
 | Project and source | An explicit-module project (`schema_version = 2`), or from `0.2.5` for emission and execution a package-root project (`schema_version = 4`, [Compiling a package-root project](../project-package.md#compiling-a-package-root-project)), whose inputs are declared `source x: Shape = sqlite.table("name")` or typed `values` relations. |
 | Relational shape | A single input or the JOINs below can use `where`, `group by`, `having`, `order by`, `limit` and a final projection. Ungrouped rows without an aggregate can also use windows. An ungrouped, unaggregated query without windows can use `select distinct` on direct `Int`, `Text`, `Bool` or `Float` fields of its inputs. A single path of intermediate tables or local relations can rename direct fields and filter rows. A selected integer window can be filtered as described below. No grouped window, `any(...)` read, set operation or table function. |
-| JOINs | `inner`, `left`, `right` and `full join x on ...` read a source bound by `let x = source`, including a self-join. Each match compares a field of `x` to one from an earlier input of the same type (`Int`, `Text`, `Bool` or `Float`). Use `==`, `!=`, `<`, `<=`, `>`, `>=` or `same_value(a, b)`. Combine tests with `and` or `or`. A `cross join x` has no `on` clause. Subsequent expressions can read fields of any input. An aggregate over rows a JOIN can repeat still fails `check` with `PIE-S2333`. A typed `values` relation can appear on either side. No asof JOIN, JOIN to a computed relation, relationship match or other `on`. |
+| JOINs | `inner`, `left`, `right` and `full join x on ...` read a source bound by `let x = source`, including a self-join. Each match compares a field of `x` to one from an earlier input of the same type (`Int`, `Text`, `Bool` or `Float`). Use `==`, `!=`, `<`, `<=`, `>`, `>=` or `same_value(a, b)`. Combine tests with `and` or `or`. A `cross join x` has no `on` clause. Subsequent expressions can read fields of any input. Aggregates sensitive to repeated rows can fail `check` with `PIE-S2333`. See the [fan-out rules](../language.md#aggregates-and-grouping). A typed `values` relation can appear on either side. No asof JOIN, JOIN to a computed relation, relationship match or other `on`. |
 | Columns | Source fields are `Int`, `Text`, `Bool`, `Float`, `Bytes`, `Date`, `Timestamp` or `UUID`, each with its compiled nullability. Results follow the projection. |
 | Binary fields | A `Bytes` field only supports direct projection, NULL tests and `==` or `!=` against another `Bytes` field. No parameter, grouping, ordering, DISTINCT, aggregate, JOIN match or window use. |
 | UUIDs | A `UUID` field or parameter supports projection, NULL tests and `==` or `!=` against another UUID in `select` or `where`. No grouping, ordering, DISTINCT, aggregate, JOIN match or window use. |
 | Expressions | In `select`, `where` and `having`: a field of the source, a literal, a query parameter, a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two values of one type, inclusive chains (`lo <= x <= hi`) and nonempty `in` or `not in` lists of one type, `and`, `or`, `not`, `is None` and `is not None`; in `having` and in the `select` of an aggregated relation also an admitted aggregate. In `select` and `where` also `Int` arithmetic with `+`, `-`, `*`, `/`, `%`, unary `-` and `abs(x)`, whose operands are `Int` fields of the source, `Int` literals and such arithmetic, when the bounds of every result lie inside signed 64 bits (rule 9b). `check` refuses arithmetic in `having` (PIE-S2327) and arithmetic over `group by` keys in the `select` of an aggregated relation that selects no aggregate (PIE-S2319); beside an aggregate, rules 9 and 11 refuse such arithmetic. Arithmetic that reads an aggregate passes `check`, and rule 9 refuses it, beside rules 10 and 11. Unary `+` accepts either numeric type, and unary `-` and `abs` accept `Float`. The calls `sign`, `Text` and `Float` take an `Int`. A divisor must exclude zero. No binary arithmetic on parameters, aggregates or `Float`, or `any(...)` read. A `None` literal can stand for one bound, some but not all list options or a typed branch or argument. |
-| Conditional and scalar expressions | In an ungrouped `select` or `where`, a conditional, `coalesce`, `nullif` or `same_value` over a single type. Text operations are `lower`, `upper`, `trim`, `len`, `substr`, `replace`, `concat`, `contains`, `starts_with`, `ends_with`, bounded `lpad` and literal `like` or `not like`. The compiler keeps the [language rules](../language.md#expressions) for arguments, including literal indices of `substr`. Other scalar calls are limited to the numeric forms above. |
+| Conditional and scalar expressions | In an ungrouped `select` or `where`, a conditional, `coalesce`, `nullif` or `same_value` over a single type. Text operations are `lower`, `upper`, `trim`, `len`, `substr`, `replace`, `concat`, `contains`, `starts_with`, `ends_with`, bounded `lpad` and literal `like` or `not like`. The compiler keeps the [language rules](../language.md#expressions) for arguments, including literal indices of `substr`. For calendar operations see [civil dates and timestamps](#civil-dates-and-timestamps). Other scalar calls are limited to the numeric forms above. |
 | Aggregates | `count()` and `count(x)`; `count_distinct(x)` of one `Int`, `Text`, `Bool` or `Float` field; `min(x)` and `max(x)` of an `Int` or `Float` field; `avg(x)` of an `Int` field or of admitted `Int` arithmetic (S14); and `sum(x)` of the same with the proof described below (rule 35). `count`, `min` and `max` also accept range-proved `Int` row arithmetic. See below for multi-field `count_distinct`, `median`, `quantile`, `first`, `last`, filtered counts and integer sums, group `any` and `all` and ordered `string_agg`. `check` refuses `abs` in an aggregate argument (PIE-S2315). |
 | Windows | Each window occupies one result field. Window input fields must be `Int`, `Text`, `Bool` or `Float`. The ranking and distribution functions are `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()` and `ntile(n)`. The value functions are `lag(x)`, `lead(x)`, `first_value(x)`, `last_value(x)` and `nth_value(x, n)` over a direct field. For `lag` and `lead` an optional offset may be followed by a literal default. The offset is a nonnegative Int literal, the bucket count and position positive Int literals. The aggregate forms are `count()`, which with no partition or order key takes only the default frame, `range` from `unbounded preceding` to `current row`, where every row is a peer, since another frame counts rows in the order SQLite scans them (D78.16); `count(x)` of any supported field, `min(x)` and `max(x)` of a numeric field, and either `avg(x)` of an `Int` field or `sum(x)` of an `Int` field with a proof under rule 35, in a frame that starts at `unbounded preceding` and ends at `current row` or `unbounded following`, the omitted frame included. A finite `rows` frame can also sum bounded integers under the proof below. Inline and named windows admit field keys and range-proved integer arithmetic as partition and order keys. A frame is `rows`, `range` or `groups`, with no `exclude` other than `exclude no others`, which excludes nothing and is left out, and, in `range`, no offset. A selected window can supply an `order by` key. Computed value arguments remain outside the tier. |
 | Grouping and order | A `group by` key is a direct `Int`, `Text`, `Bool` or `Float` field. In an aggregated relation a result field is a `group by` key, an admitted aggregate or a literal (`check` refuses a query parameter there with `PIE-S2355`), and an `order by` key is a selected `group by` key or aggregate; elsewhere an `order by` key is an input field other than `Bytes` or `UUID`, or a selected window result. With DISTINCT the field must appear in the selected row. A `limit` is an `Int` literal from 0 to 9223372036854775807. |
-| Parameters | Query header parameters of type `Int`, `Text`, `Bool`, `Float`, `Date` or `Timestamp`, optional or not, read in `select`, `where` or `having`. An integer can also bound a `qualify` comparison. UUID parameters have the narrower scope above. |
+| Parameters | Query headers admit required or optional `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` and `UUID` parameters. Read them in `select` or `where`. A `having` can also read any of these except `UUID`. An `Int` can bound a `qualify` comparison. See [UUID byte order](#uuid-byte-order) for binding. |
 | Literal policy | `preserve` only. |
 | Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`; `compile_sql` and `compile_all_sql` with `dialect="sqlite"`; `compile_query` with `dialect="sqlite"`, and `execute` on the `sqlite_file` route ([execution](#execution)), from `0.2.5` for a query of a package-root project too, whose `export_bundle` stays `SQLITE_BUNDLE_ENTRY` as for every SQLite query. |
 
@@ -123,30 +87,24 @@ ignores NULL. A missing bound or list option follows
 For example, `id not in (1, None)` is never true. In a single file a `None`
 option still produces the warning PIE-S2107.
 
-`having`, `count_distinct`, `avg` and `sum` are the T2 forms that S10
-landed. A `having` reads selected `group by` keys and aggregates by their
-output names, literals and parameters, as `check` requires: it refuses a
-field read (`PIE-S2325`), a direct aggregate call (`PIE-S2308`), `not` and
-null tests (`PIE-S2327`) there, and a `having` without `group by`
-(`PIE-S2323`).
+`having` reads selected keys and aggregates by output name. It also
+admits literals and parameters. `check` refuses a direct field read
+(`PIE-S2325`), a direct aggregate call (`PIE-S2308`), `not` or a NULL
+test (`PIE-S2327`), and a `having` without `group by` (`PIE-S2323`).
 
-Not in this tier: `Decimal`, `Json`,
-enum and nested fields; `--literal-policy bind-safe`; arithmetic other than
-that of the expressions row above, `Float` `sum` and `avg`,
-regular expressions and dynamic `like` patterns; the JOINs and windows
-that the table above leaves out; schema-qualified or attached tables; query
-bundles, saved results, relay, jobs and R2 recovery; and any change to PostgreSQL,
-MySQL or DuckDB SQL bytes, contracts or diagnostics beyond the refusal of a
-`sqlite.table` source that [compile refusals](#compile-refusals) states. No
-claim of parity across
-databases is made.
+[Compile refusals](#compile-refusals) include these limits.
 
-The remaining exclusions include `any` and `not any` reads, a JOIN to a
-computed relation, a relationship match and single-match obligations.
-Binary `Float` arithmetic, binary arithmetic that reads a parameter
-and arithmetic under a run-time guard stay outside this tier. So do
-compound `qualify` predicates, a sliding window `avg`, grouped windows and a moving `sum`
-without a finite frame proof.
+- Inputs exclude Decimal, Json, enums and nested fields. Use bare table
+  names. Attached databases and schema-qualified names are unsupported.
+- Queries exclude relation `any` and `not any`, joins to computed relations,
+  relationship matches and single-match obligations.
+- Binary arithmetic cannot read a parameter or operate on Float values.
+  SQLite requires range proofs. Float sums and averages, regular expressions
+  and dynamic `like` patterns are also excluded.
+- Windows exclude compound `qualify` predicates, grouped windows, moving
+  averages and moving sums without a finite frame proof.
+- Use `--literal-policy preserve`. The [route](#request) excludes query
+  bundles, saved results, relay, jobs and R2 recovery.
 
 ### Filtering a selected window
 
@@ -711,18 +669,38 @@ the command prints. A verified document's bytes come only from the adapter.
 
 ## Execution
 
-`execute(query, route="sqlite_file", access=SQLiteFileInput(path),
-premise=None)` runs a query compiled with `dialect="sqlite"` once, in
-process and read-only, over one SQLite file that the caller names. This is
-tier 1b of PL.47; with Q6a and Q6b it is D78.01's trust Gate 1, and the
+Use the [calendar project](../../examples/projects/sqlite/main.pietto)
+from the repository root with an existing database matching
+[its contract](../../examples/projects/sqlite/contract.json). The example
+expects a STRICT `events` table with a non-null INTEGER `id` and a non-null
+TEXT `occurred_at` in the [canonical timestamp format](#civil-dates-and-timestamps).
+For example, `2026-12-15 13:02:03.123456` gives date `2026-12-15` and hour `13`.
+
+```python
+import pyarrow as pa
+from pietto.execution import SQLiteFileInput, compile_query, execute
+
+query = compile_query(
+    "examples/projects/sqlite",
+    module="main.pietto",
+    kind="query",
+    name="event_calendar",
+    dialect="sqlite",
+    emission_contract="contract.json",
+)
+with execute(
+    query, route="sqlite_file", access=SQLiteFileInput("events.sqlite"), premise=None
+) as result:
+    for batch in result:
+        print(pa.record_batch(batch).to_pylist())
+```
+
+Pietto opens the file read-only. SQLite can still create or update
+sidecars and temporary files as described under [Attempt](#attempt).
+The checks below cover the file and values the query reads. They cannot
+guarantee SQLite's memory safety on a malformed file. See the
 [external reference record](../phases/phase-78/route.md#b2-external-reference-untrusted-sqlite-files)
-of untrusted SQLite files informs it. The file's bytes are untrusted:
-Pietto checks what it reads before the statement runs, but the memory
-safety of the SQLite library on a malformed file is no part of its
-guarantee. Pietto writes no database content and takes no content digest.
-It runs only on Linux x86-64 with the measured build of
-[status](#status); everywhere else `execute()` refuses before any file
-opens, while the SQL text stays the same.
+and the [execution platform limits](#status).
 
 ### Request
 
@@ -756,9 +734,9 @@ None, else `PIE-R1002` `PUBLIC_PREMISE_TYPE`), it checks in this order:
 3. `isolation` is `"stable"`, the attempt's one read transaction
    (`PIE-R1002` `EXECUTION_ISOLATION`), and the limits are valid
    (`PIE-R1002` `EXECUTION_LIMITS`).
-4. Defence 9: the platform is Linux x86-64 and the linked SQLite's release,
-   source id and compile options, read from a `:memory:` database, are the
-   measured build's (`PIE-R2002` `SQLITE_BUILD`, raised as
+4. Defence 9: the platform is Linux x86-64 and the SQLite library in the wheel
+   reports the expected release, source ID and compile options in a
+   `:memory:` database (`PIE-R2002` `SQLITE_BUILD`, raised as
    `RequestRejected`).
 
 ### Attempt
@@ -872,7 +850,11 @@ or on a grouped key, and the route reads the keys, not the proof, from the
 verified plan. A key that the plan keeps is the smallest of the
 declarations that support it, so a declared key that holds one of them
 holds when it does. A statement that joins sources without aggregating is
-not scanned: its fan-out adds rows but enlarges no value.
+not scanned for keys. For a single source the route checks the keys
+used in an [integer sum proof](#aggregate-inputs-and-integer-sums) or
+to prove a unique order for `first` or `last`. A duplicate can therefore
+fail a query even without a JOIN. The check includes rows that a later
+`where` would discard.
 
 Such a statement reads its result in batches as delivery cuts and measures
 them, `batch_rows` rows at a time with the bytes that delivery counts, and
@@ -977,43 +959,40 @@ statement that joins sources without aggregating checks no key.
 
 ## Qualification
 
-Qualification is in process on the measured build (D78.03, PL.47): native
-cells in `tests/test_sql_sqlite_native.py` over `:memory:` or test-owned
-files, against oracles written before the run, under CPython 3.13.13 and
-3.12.13, with a coverage law read from the adapter's vocabulary, so a form
-without a passing cell ships refused. One PostgreSQL replay campaign, R1,
-covers the new project bytes of T1 and every T2 form under D78.08's
-conditions and the method of D78.10 and D78.11, on one PostgreSQL slot; its
-`avg` entries pass on data whose sum does not depend on the order, and a
-cancelling case is recorded as an observed difference, not a failure.
-S15's window cells, and a window query on the route, run beside them
-under the same law, outside R1's saved runs; R2 covers them, with
-S14's. The route's
-[qualification rules](../phases/phase-78/route.md#b2-qualification-and-replay)
-hold the rest. The route's native cells in
-`tests/test_execution_api_sqlite_file.py` open test-owned files under the
-same SQLite class, judge each result by its types as well as its values,
-and give each defence and value check a cell that breaks it, on a file
-where a file can, with control cells that show the harm behind several;
-S12 ran them under CPython 3.13.13 and 3.12.13. They need the `arrow`
-extra: without PyArrow they skip with the counted line
-`PIETTO_NOT_RUN sqlite-native ARROW`, and Gate 2 qualifies them in a run of
-their file with the extra and no skip. Natural CI's `Qualified 3.13`
-job runs the native cells, the route's with the `arrow` extra and no skip,
-on uv's CPython 3.13.13. Every other hosted job that runs them asserts the
-refusal of the native classes, and the byte and golden tests run everywhere.
+The [support matrix](support-matrix-v1.md#receipts) records the original
+SQLite cases and the native-wheel requalification separately. The
+original Python implementation ran SQLite tests on CPython 3.13.13 and
+3.12.13. The published 0.2.7 wheels require CPython 3.13 or later. The
+earlier 3.12 evidence applies to the original implementation only.
 
-The second tier adds two campaigns under the first one's conditions and
-method (D78.14): R2 covers the new bytes of S14 and S15 that PostgreSQL
+Two kinds of tests run under the [qualified 3.13 job](../../.github/workflows/ci.yml)
+on Linux x86-64, CPython 3.13.13, with the Arrow extra.
+
+- [Native SQL tests](../../tests/test_sql_sqlite_native.py) run emitted
+  SQL through the interpreter's SQLite on `:memory:` or test-owned files.
+  The [fixture](../../tests/_pietto_sql_sqlite.py) checks that build.
+- [Execution tests](../../tests/test_execution_api_sqlite_file.py) check
+  result values, types and failure modes on test-owned files through the
+  installed Pietto wheel. Its [build identity](../../rust/crates/pietto-sql/src/sql/sqlite.rs)
+  and [platform check](../../rust/crates/pietto-execution/src/execution/_sqlite.rs)
+  are separate from the interpreter fixture. See
+  [SQLite target validation](../development.md#sqlite-target-validation).
+
+A skipped check provides no evidence. A saved PostgreSQL comparison
+covers only its recorded SQL, parameters, rows and results. The first
+campaign, R1, covered eligible project cases of the first tier under
+D78.08, D78.10 and D78.11. The `avg` comparisons used inputs whose sum
+did not depend on order. Cancellation in one other input was recorded
+as a difference. See [replay scope](../phases/phase-78/route.md#b2-qualification-and-replay).
+
+The second tier added two campaigns under the same conditions
+(D78.14). R2 covers the new bytes of S14 and S15 that PostgreSQL
 project emission also writes, and R3 those of S13 and of S13 with S14. A
 window `count`, `min` or `max` of a `Float`, `count()` with no partition
 or order key, which takes only the empty window's frame, and the `Int`
-minimum written as one signed literal have no PostgreSQL project emission,
-so they have native cells only and no R2 entry; the owner ruled that their
-native
-cells alone open them (D78.15, D78.16). An INNER or LEFT JOIN on a `Bool`
-key, which PostgreSQL project mode refuses as it refuses every `Bool`
-comparison, likewise has native cells only and no R3 entry (D78.17).
+minimum written as one signed literal had no PostgreSQL project SQL at
+the time. Their qualification rests on native tests alone (D78.15, D78.16).
+The same applies to INNER and LEFT JOINs on a `Bool` key (D78.17).
 A `row_number` entry compares only
 results that do not depend on the order of peers. R2 ran once, on the
 first batch's head before its rebase, and ended `PASS` with 13 entries and
@@ -1022,7 +1001,7 @@ once, on the second batch's head before its rebase, and ended `PASS` with
 13 entries and no divergence
 (`tests/fixtures/sqlite/postgres_replay_r3.json`). Neither ran on a
 rebased tree: each saved result carries to a later tree only while its
-binding tests (see the construction state above) pass there, and a tree on
+[binding tests](../../tests/test_sql_sqlite_native.py) pass there, and a tree on
 which one fails has no PostgreSQL reference for that entry until a new
 campaign, which needs the owner. Beside the JOINs on a
 `Bool` key, R3 does not verify `COLLATE NOCASE` key columns, which run
@@ -1045,6 +1024,9 @@ repeated projections and a negative zero passed as a parameter.
 | `source orders: Order = sqlite.table("orders")` in an explicit-module module | As written; `pietto fmt` keeps it byte for byte | `check --project`; `emit-sql --project --dialect sqlite`; `compile_sql`, `compile_all_sql` | Not one non-empty string literal: `PIE-S2306` `Invalid source connector arguments for sqlite.table`. A legacy-flat project: `PIE-S2306` `Unknown source connector: sqlite.table`. Another dialect: `PIE-B1001` `source_family_mismatch`. An unsupported form: `PIE-B1003` with a detail and suggestion above | The source connectors of the language guide, this page, the capability page's SQLite section and the release notes |
 
 ## Shared-page hunks
+
+These are historical edits from Phase78. Use [Status](#status) and
+[Admission](#admission) for current limits.
 
 The slice that lands a behavior applies its hunks to the shared pages at
 integration, one page at a time, in the route's single-writer order.
@@ -1089,6 +1071,8 @@ integration, one page at a time, in the route's single-writer order.
   schedules apart from P03.
 
 ## Open items
+
+This table records the decisions at the time of Phase78.
 
 | Item | Owner | Latest point |
 | --- | --- | --- |

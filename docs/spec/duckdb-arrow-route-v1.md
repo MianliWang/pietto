@@ -2,38 +2,22 @@
 
 ## Status
 
-From the freeze release `0.2.3` the DuckDB emission that this page specifies
-is frozen, and its `duckdb_arrow` route stays alpha (below). It is Phase79's
-first vertical, B1: a read-only executor of one projection over one Arrow
-table that
-the caller supplies, compiled for DuckDB `2.0.1` and run in process. It admits
-an explicit-module project only, one `duckdb.arrow` source, a direct
-projection of `Int`, `Text`, `Bool` and finite `Float` fields and at most one
-comparison of an `Int` field with one non-null `Int` query parameter
-([admission](#admission)), and B2's slice T02 adds `group by` with `count`,
-`sum`, `min` and `max` and a `having` of the same comparison, T03
-`order by` and a static `limit`, and T04 `where` and `having` predicates
-that compare fields and outputs with literals and with any number of
-parameters of the four types and join the tests with `and` and `or`, a
-`where` also with NULL tests and `not`; T05 raises the capture limits.
-Tier 2 adds `Date`, `Timestamp` and `Decimal(p, s)` fields with
-`p` at most 38, read, grouped, ordered, counted, compared in a `where` with
-literals and parameters of their type and taken by `min` and `max`; `Int`
-and `Float` arithmetic in the final projection ([arithmetic](#arithmetic));
-several sources joined by equality, cross and backward asof JOINs over a tuple of
-input tables ([admission](#admission)); and it reads every result in
-batches. The current route also admits matching `Decimal(p, s)` equality
-keys and native Decimal sums of direct fields from one source read without
-JOINs. It also admits `select distinct`, direct `count_distinct` arguments,
-same-type field comparisons, Boolean reads, inclusive ranges, value lists
-and the [scalar expressions](#scalar-expressions) below.
-It refuses an input table of more than 1,048,576 rows, or inputs
-whose selected columns measure more than 256 MiB together
-([capture](#capture)). B1 and both tiers of B2 are qualified only for
-`duckdb` `2.0.1` with `pyarrow` `26.0.1` on CPython 3.13 (`0.2.3`: 3.12 and
-3.13), Linux x86-64 with glibc 2.28 or later; every other release and
-platform is not qualified. The published `0.2.2` pins `duckdb` `2.0.0`, on which they were
-qualified first (D79.32).
+Pietto 0.2.7 emits DuckDB query SQL for schema 2 and 4 projects. A
+single-file query cannot target DuckDB. [Change reports](cli-json-v1.md#emit-change)
+can target DuckDB from a file or a project. Pietto never applies a change.
+
+The alpha [`duckdb_arrow` route](#execute-api) runs one compiled project
+query in memory. Install `pietto[execute-duckdb]==0.2.7`. The wheel
+includes DuckDB 2.0.1 and the extra installs `pyarrow==26.0.1`.
+A separate Python `duckdb` package has no role in execution.
+
+| Question | Scope in 0.2.7 |
+| --- | --- |
+| What can I read? | [Typed VALUES and Arrow tables](#admission). Supply one input per distinct key, or `access=()` for no physical inputs. The route copies the named columns. |
+| What can I express? | For joins, filters and grouping see [Admission](#admission). For windows, ordered aggregates, local relations and set operations see [Multiple stages](#multiple-stages). [Arithmetic](#arithmetic) gives the overflow checks. |
+| What are the limits? | [Capture](#capture) accepts up to 1,048,576 rows per input and 256 MiB of selected columns in total. [Session and attempt](#session-and-attempt) covers the engine memory limit and result delivery. These limits do not bound process memory. |
+| Where is execution qualified? | Linux x86-64 with glibc 2.28 or later, CPython 3.13.13, the bundled engine and the pinned PyArrow. See [Qualification](#qualification). Other combinations, including CPython 3.14, remain unverified. |
+| What is checked at run time? | PyArrow identity before capture, then the engine version and source ID and the session settings when the attempt opens. There is no check that restricts requests to the qualified operating system. |
 
 From the freeze release `0.2.3`, the emission side changes only as the
 [compatibility policy](compatibility-policy-v1.md) allows: the `duckdb`
@@ -47,77 +31,27 @@ inputs; its route name, its existing request fields and their types, the
 error classes and `PIE-R` codes of its refusals, `ResultBatch` and the
 result contract stay ([execution](../execution.md)).
 
-B1 does not complete Phase79, and neither does B2, Phase79's second slice
-(PL.47, [roadmap](../roadmap.md#third-dialect)), which adds `group by` with
-`count`, `sum`, `min` and `max`, `having`, `order by`, `limit`, the wider
-`where` filters and the higher capture limits. `0.2.2` is the first
-release that carries B2, its first tier (PL.55) and its second tier
-(D79.21), whose types this page also specifies.
-B2's slice T01 wrote its rules as a section at the end of this page before
-any B2 code; T02–T05 moved the rows they landed into the sections above,
-and T08 moved the rest and removed that section.
+### Qualification
 
-The rules come from the Phase79 Gate 1 decisions D79.01–D79.08, the
-third-dialect seam AD78.03 and the failure rule AD79.01 in the
-[decision record](../decisions.md). B2's come from PL.47, the owner's answer
-of 2026-11-15 to the B2 Gate 1 sheet, which revises D79.04's capture limits
-and this page's `memory_limit` rule; from the lead's choices that PL.47
-records, NULLS clauses that place NULL as the PostgreSQL emitter does (as
-D78.02 for SQLite) and B1's qualification framework; and from PL.50, the
-owner's agreement to the refusal texts as written. Tier 2's come from
-D79.17–D79.30, the owner's answers of 2026-11-17 to its Gate 1 sheet and
-to the previews of its texts, and the lead's rulings, restatements and
-correction under them: D79.17 opens its three families and
-revises D79.04's list of Arrow types (`int64`, `string`, `bool` and
-`float64` only), to which tier 2 adds `date32`, `timestamp[us]` and
-`decimal128`. Rows marked *derived* are
-consequences of those decisions, and for B2 also of the T00 probe
-([B2 pin facts](#b2-pin-facts-t00)), that this page fixes; the lead states
-them to the owner as inform (see [open items](#open-items)). The second
-tier's arithmetic fails at run time where a `Float` result leaves binary64
-or a product of non-zero `Float` values underflows to 0, with a hint that
-only the documentation gives (D79.18). The original tier restricted `Int`
-arithmetic to statically proved ranges (D79.25). The owner approved the
-original texts as previewed, with the hints in the SQL's words (D79.26).
-The [current arithmetic rules](#arithmetic) also allow runtime checks.
-Its batch reading restates D79.10 and D79.14 (D79.27, whose words on a
-batch's size D79.30 corrects), and its JOINs and several inputs land as
-D79.28 states; the owner passed the texts of both as previewed and admitted
-one source read twice (D79.29).
+The [support matrix](support-matrix-v1.md#receipts) records the DuckDB
+v10 run on the native wheel on 9 December 2026. The receipt covers
+its own cases and identifies two differences from the Python implementation.
+It predates the 0.2.7 additions. See the [SQL tests](../../tests/test_sql_duckdb_emission.py)
+and [execution tests](../../tests/test_execution_api_duckdb_arrow.py) for
+current examples. The Arrow readiness checks on 3.13 and 3.14 cover a
+subset of queries. Passing them does not qualify a new platform.
 
-Construction state: B1 PUBLISHED, B2's first tier PUBLISHED, B2's second
-tier PUBLISHED (types, arithmetic, batch reading, several inputs and
-JOINs). For B1, S02
-landed the shared connector and dialect
-sets and the family firewall, S03 the independent adapter with the DuckDB
-target identity, S04 the execution route, S05 the `execute-duckdb` extra and
-S06 the native qualification, and S08 applied the shared-page hunks below.
-B1 reached `main` on 2026-11-14 in one fast-forward push ending at
-`94b4097a` and ships in `0.2.0`; the
-[B1 audit](../phases/phase-79/completion-audit.md) records its Gate 2 and
-natural CI. B2's first tier reached `main` in one push ending at
-`107df991`, and its second tier in one push ending at `df8817d3`; both
-ship in `0.2.2`. T02 landed grouping, the
-aggregates and `having`, T03 `order by` and `limit`, T04 the predicates,
-literals and parameters, and T05 the capture limits and the session; T06
-qualified them natively (preregistration v6, every unit accepted on its first
-attempt on 2026-11-16), T07 added B2's queries to the `arrow-ready` cell of
-natural CI, and T08 applied B2's shared-page hunks below. The
-[B2 audit](../phases/phase-79/b2-completion-audit.md) records them. Tier 2's
-U02–U05 landed its three types, its arithmetic, its batch reading and its
-several inputs and JOINs, and a later commit one source read twice
-(D79.29); U06 qualified them natively (preregistration v7, every unit
-accepted on its first attempt on 2026-11-18), U07 added three of their
-queries to the `arrow-ready` cell of natural CI, and U08 applied their
-remaining shared-page hunks below. The
-[Phase79 completion audit](../phases/phase-79/t2-completion-audit.md)
-records them. The DuckDB `2.0.1` upgrade (D79.32) moved the pin, the
-engine profile, the contract target and one read-back name, and
-preregistration v8 ran the native matrix again on `2.0.1` (every unit accepted
-on its first attempt on 2026-11-27). From `0.2.4` the route runs in the native
-extension, and preregistration v10 ran the matrix's public sub-cases there
-through `pietto.execution`'s public names (its one unit accepted on its first
-attempt on 2026-12-09).
+The [first release of this route](../phases/phase-79/completion-audit.md)
+and the [grouping](../phases/phase-79/b2-completion-audit.md) and
+[second-tier](../phases/phase-79/t2-completion-audit.md) audits record
+the original scope and tests. The Python route in 0.2.2 used DuckDB
+2.0.0. Version 0.2.3 moved to 2.0.1 (D79.32). From 0.2.4 the route
+uses the [engine in the extension](#duckdb-201-pin-facts-d7932).
+The Python 3.12 checks in [Pin facts](#pin-facts) predate the native
+wheels. See the [decision record](../decisions.md) for the original
+limits, including D79.04, D79.17–30, PL.47 and PL.50. The original
+integer rules required static bounds. The [current rules](#arithmetic)
+also admit calculations with runtime overflow checks.
 
 ## Admission
 
@@ -129,8 +63,8 @@ attempt on 2026-12-09).
 | Predicates | A `where` reads fields of the read sources and a `having` reads the query's selected outputs. Each is built from comparisons `a <op> b`, where `<op>` is `==`, `!=`, `<`, `<=`, `>` or `>=`, one side is a direct read (of a source field in `where`, of a selected output in `having`), the other is a direct read, a literal or a parameter read, and both have one type, `Int`, `Text`, `Bool` or `Float`, or in a `where` also `Date`, `Timestamp` or one `Decimal(p, s)` (the next row gives the literals they take); in a `where` also from `x is None` and `x is not None` of such a read; and from `and` and `or` of these, and in a `where` also `not`. The language refuses a NULL test, `not` and a unary `-` or `+` in a `having` on every target (PIE-S2327), the checker's `having` restrictions still apply. A `where` also takes a Boolean field, a supported Boolean scalar, an inclusive chain `lo <= x <= hi` and `x in (...)` or `x not in (...)`. Here `x` is a direct read. Each non-NULL bound or option follows the same matching rule as a comparison. Decimal operands must fit a common exact width of at most 38 digits. A mixed `Int` and `Float` comparison, unequal Decimal field shapes, and a `having` comparison of a `Date`, `Timestamp` or `Decimal` output stay refused. |
 | Literals | `Int`, `Float`, `Text` and `Bool` literals. An explicit-module project has no constants (PIE-S2392, [Top-level constants](../language.md#top-level-constants)), and the language reads a sign before a number as a unary operator, so in a `where`, and as an operand of selected arithmetic (such as `price * -2.0`), a unary `-` whose operand is an `Int` or `Float` literal is admitted as one signed literal, that literal's negation, such as `-5`, or `-0.0`, a negative zero (*derived*). A sign applied to a direct read is also admitted in a projection under the [arithmetic rules](#arithmetic). Other forms such as `+5` or `- -5` stay refused; in a `having` the language refuses every unary operator (PIE-S2327), and a parameter carries a negative bound there. A `Text` literal that holds NUL is refused (rule 8b). A `Date` or `Timestamp` read compares with a `Text` literal that spells one value of its type as a [top-level constant](../language.md#top-level-constants) does: `"YYYY-MM-DD"` from 1000-01-01 to 9999-12-31, or `"YYYY-MM-DD HH:MM:SS"` with up to six fractional digits from 1000-01-01 00:00:00 to 9999-12-31 23:59:59.499999; any other text, such as `"2024-02-30"`, a date for a `Timestamp` or a `T` separator, is refused (rule 8) (*derived*). A `Decimal(p, s)` read compares with an `Int` or `Float` literal, signed or not, read as the exact decimal number that it writes, an `Int` literal's value or a `Float` literal's source text (D76.02 E8), whose own precision `q` and scale `t`, its digits and its fractional digits, fit with `p` and `s` in 38 digits, `max(p − s, q − t) + max(s, t) <= 38`; another such literal is refused (rule 8), and so is a `Float` literal of an inlined `def` body, whose copy has the call's location rather than its source text (*derived*). |
 | Projection | Without `group by` or an aggregate: direct reads of source fields. With either: direct reads of `group by` keys and the aggregates `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field `f` or, with exactly one source read and no JOINs, a `Decimal(p, s)` field `f`, `avg` of an `Int` or `Float`, `stddev`, `pstdev`, `variance` and `pvariance` of a `Float`, and `min(f)` and `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field `f`, each over a direct read of a source field. Also arithmetic ([below](#arithmetic)): `a + b`, `a - b`, `a * b`, `-a` and `+a` over `Int`, `Float` or exact Decimal operands, and integer `/` and `%` with a divisor proved nonzero, each operand a direct read of a source field (of a `group by` key, when the statement groups or aggregates), a literal, a signed literal as the literals row states (`price * -2.0`) or a parameter, and one at least a read: `-1.5` and `1 + 2` stay constants, refused as `1.5` is. In a grouped query the language refuses a parameter there (PIE-S2355). The [scalar expressions](#scalar-expressions) below are also admitted. Other computed values and aggregates including `avg` of a `Decimal` and `sum` of a `Decimal` over JOIN rows stay refused; for computed inputs to aggregates and windows see [Multiple stages](#multiple-stages). |
-| Grouping | Each `group by` key is a direct read of a source field of an admitted type (the columns row), optional or not. NULL keys form one group, and a `Float` key puts `-0.0` and `0.0` in one group (see [Float values](../language.md#float-values)). The number of keys has no limit of its own beyond `columns` and `nodes`. |
-| Order and limit | With `distinct`, every order key must be among the selected values. Each `order by` key has an admitted type and is ascending or descending. In a query without `group by` or an aggregate it is a direct read of a source field; a key that names an output other than the source field of that name, such as `order by label` after `label = note` or `order by more` after `more = amount + 1`, leaves the plan unavailable, so rule 5 refuses it. In a grouped query it is a selected `group by` key or aggregate: the language admits only a selected output there (PIE-S2321), and an arithmetic output, such as `order by r` after `r = price * 2.0`, is a computed key, which rule 8a refuses. With an aggregate and no `group by` the language refuses any `order by` (PIE-S2333). The `limit` is the static non-negative `Int` that the language takes, from 0 to 2^63−1 (PIE-S2307; PIE-S2355 for a parameter). |
+| Grouping | Each `group by` key is a direct read of a source field, optional or required. `Bytes`, `Json` and `UUID` are excluded. NULL keys form one group, and a `Float` key puts `-0.0` and `0.0` in one group (see [Float values](../language.md#float-values)). The number of keys has no limit of its own beyond `columns` and `nodes`. |
+| Order and limit | With `distinct`, every order key must be among the selected values. Each `order by` key is ascending or descending. `Bytes`, `Json` and `UUID` are excluded. In a query without `group by` or an aggregate it is a direct read of a source field; a key that names an output other than the source field of that name, such as `order by label` after `label = note` or `order by more` after `more = amount + 1`, leaves the plan unavailable, so rule 5 refuses it. In a grouped query it is a selected `group by` key or aggregate: the language admits only a selected output there (PIE-S2321), and an arithmetic output, such as `order by r` after `r = price * 2.0`, is a computed key, which rule 8a refuses. With an aggregate and no `group by` the language refuses any `order by` (PIE-S2333). The `limit` is the static non-negative `Int` that the language takes, from 0 to 2^63−1 (PIE-S2307; PIE-S2355 for a parameter). |
 | Parameter | Any number of declared parameters, each optional or required `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID` or `Decimal(p, s)` with `p` at most 38, each read at least once in an admitted predicate, direct projection or computation; one parameter may be read several times. A `Decimal` parameter compares only with a `Decimal` of its precision and scale, the law of PostgreSQL's `decimal_comparison_parameter_conflict` (here rule 8). Values bind through the existing exact binding (`execute(parameters=...)`, PIE-R1006). |
 | Columns | Source and result fields are `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp`, `UUID`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, its precision and scale written in the field's type or the alias it uses, each with its compiled nullability, in source order. A plain `Decimal`, a `Decimal` with `p` above 38 and every other type are refused (rule 10). A `left join` makes the joined read nullable, a `right join` makes all earlier reads nullable and a `full join` does both. An arithmetic value is nullable when an operand is an optional parameter, a field declared optional or a field that a JOIN makes nullable; it takes no proof from an `inner join`'s `on`, which can make a direct read of the same field non-null (*derived*). |
 | Literal policy | `preserve` only. |
@@ -264,8 +198,8 @@ own binding. The same source, width, node and SQL size limits still apply.
   `any` and `all` over a group test whether each predicate is true.
   Over an empty group their results are false and true, respectively.
   Ordered `first` and `last` can select a NULL. Ordered `string_agg`
-  skips NULL values. The route checks the declared keys used to establish
-  order against the copied input before execution.
+  skips NULL values. The route checks the [declared keys](#capture) on
+  the copied input before execution, even for one source.
 
 ### Scalar expressions
 
@@ -697,17 +631,29 @@ operands can be NULL.
 
 ## Execute API
 
+From the repository root, run the [wait time example](../../examples/projects/duckdb/main.pietto)
+with the [matching contract](../../examples/projects/duckdb/contract.json).
+The result is one row with `measured = 3` and `median_minutes = 8.0`.
+Both calculations ignore the missing wait time.
+
 ```python
+import pyarrow as pa
 from pietto.execution import DuckDBArrowInput, compile_query, execute
 
-query = compile_query("shop", module="models/queries.pietto", kind="query",
-                      name="large_orders", dialect="duckdb",
-                      emission_contract="duckdb-contract.json")
-with execute(query, route="duckdb_arrow",
-             access=DuckDBArrowInput(name="orders", table=orders),
-             premise=None, parameters={"min_amount": 100}) as result:
+query = compile_query(
+    "examples/projects/duckdb",
+    module="main.pietto",
+    kind="query",
+    name="wait_summary",
+    dialect="duckdb",
+    emission_contract="contract.json",
+)
+visits = pa.table({"wait_minutes": pa.array([6, None, 12, 8], type=pa.int64())})
+with execute(
+    query, route="duckdb_arrow", access=DuckDBArrowInput("visits", visits), premise=None
+) as result:
     for batch in result:
-        ...
+        print(pa.record_batch(batch).to_pylist())
 ```
 
 A query over typed VALUES with no physical inputs takes the empty tuple
@@ -747,9 +693,10 @@ These checks run in `execute()`, in this order, and the first failure is
 raised as `RequestRejected`: nothing has connected (see
 [the error classes](../execution.md#errors)). Its code is a PIE-R1xxx code,
 except that check 12 refuses with `PIE-R2001` or `PIE-R2002` (below).
-Checks 1–11 import nothing;
-check 12 verifies PyArrow before capture, including on a query with no
-physical inputs, and no check imports DuckDB.
+Checks 1–11 do not load PyArrow. Check 12 verifies PyArrow before
+capture, including on a query with no physical inputs. No check imports
+DuckDB. Omitting `limits` or `isolation` uses the defaults in the
+[execution API](../execution.md).
 
 | # | Check | Refusal |
 | ---: | --- | --- |
@@ -767,44 +714,13 @@ physical inputs, and no check imports DuckDB.
 | 12 | PyArrow is the installed `pyarrow` `26.0.1` distribution's own files | `PIE-R2001` `ARROW_DEPENDENCY_MISSING`; `PIE-R2002` `ARROW_DEPENDENCY_VERSION` |
 | 13 | The capture admits the tables (next section) | `PIE-R1002` `DUCKDB_ARROW_CAPTURE_LIMIT`, `DUCKDB_ARROW_SCHEMA` |
 
-Check 12 runs in `execute()` because capture uses PyArrow before anything
-connects. With `access=()`, PyArrow is still needed to return Arrow batches. A PyArrow whose distribution is not installed is refused with
-`PIE-R2001` `ARROW_DEPENDENCY_MISSING`; one of another version, not that
-distribution's own files or that cannot be loaded, with `PIE-R2002`
-`ARROW_DEPENDENCY_VERSION`. These are the codes that the other Arrow routes
-give their PyArrow, with this route's own details, raised here from
-`execute()` as `RequestRejected`; the owner chose the codes on 2026-11-11
-over a new `PIE-R1002` detail. The `PIE-R2001` and `PIE-R2002` rows of
-[diagnostics](diagnostics.md) already cover the selected route's PyArrow and
-hold. The class sentence of [the errors section](../execution.md#errors)
-(`RequestRejected` (PIE-R1xxx) means nothing connected) changes to admit
-them, and to name its precedent: `PIE-R2003`
-`EXECUTION_AMBIENT_CONNECTION_PROFILE`, which `mysql_rows` and
-`postgres_adbc` already raise as `RequestRejected`, because their ambient
-check runs while `execute()` prepares the attempt. The docstrings of
-`RequestRejected` and `AttemptFailed` in `src/pietto/execution/_errors.py`
-repeat that sentence where `help()` shows it, and change with it.
-
-Three passages of `docs/execution.md` also gain a `duckdb_arrow` clause:
-
-- the `execute()` entry ("the driver and the environment are checked when the
-  attempt opens, except MySQL's refused OpenSSL names");
-- the request-check paragraph of the errors section, which lists the
-  route/dialect pairs of `PIE-R1003` (`postgres_rows` or
-  `postgres_adbc`/`postgres`, or `mysql_rows`/`mysql`) and the value checks up
-  to `limits`: the pairs gain `duckdb_arrow`/`duckdb`, the relation-name check
-  (check 9) follows `access`, and the PyArrow check (check 12) and the
-  capture (check 13) follow `limits`;
-- the attempt-open order of the errors section (environment, then the pinned
-  driver, then pinned PyArrow).
-
-On `duckdb_arrow` the PyArrow check runs in `execute()`, before the capture,
-and the driver check when the attempt opens, as step 1 of
-[the session](#session-and-attempt).
-
-`execute()` returns an unopened `ResultHandle` only after the capture copy
-exists. The PostgreSQL and MySQL routes keep their required premises and
-every refusal they have today.
+Check 12 runs in `execute()` before copying the input. Even `access=()`
+needs PyArrow for the result batches. A missing distribution gives
+`PIE-R2001` `ARROW_DEPENDENCY_MISSING`. A wrong version, mismatched
+files or load failure gives `PIE-R2002` `ARROW_DEPENDENCY_VERSION`.
+These are [request errors](../execution.md#errors). After a successful
+capture, `execute()` returns an unopened `ResultHandle`. The engine
+check runs when [the attempt opens](#session-and-attempt).
 
 ## Capture
 
@@ -875,11 +791,11 @@ once, and it is copied once (D79.19, D79.29).
    the input refusals above. The Rust reader builds a fresh array from
    the selected chunks with Arrow's `MutableArrayData`.
 
-6. **Declared keys** (D79.24). When the
-   statement has a JOIN and an aggregate, each source read's every declared
-   `unique(...)` key, whichever one a fan-out proof used, as the verified
-   plan gives each JOIN input's keys, holds on the copied columns under
-   Pietto's `==`: no two rows have equal values in every field of the key,
+6. **Declared keys.** A JOIN with an aggregate, or any aggregate with
+   its own `order by`, triggers a check of each source read's keys in the
+   verified plan. This includes `first`, `last` and ordered `string_agg`
+   on a single source. For each `unique(...)` key, no two rows may have
+   equal values in every field of the key under Pietto's `==`,
    where a `Float` `-0.0` equals `0.0` and `Text` compares by code point, and
    a row with a NULL in a field of the key is left out (NULLS_DISTINCT,
    [shapes](../language.md)). Otherwise `DUCKDB_ARROW_SCHEMA`. Before
@@ -888,8 +804,7 @@ once, and it is copied once (D79.19, D79.29).
    declaration of the same ordered sequence of copied columns can reuse a
    successful check. An input name and a physical column name together
    identify a copy. Each source still checks its own fields and domains.
-   No check carries over to another execution. A statement without a JOIN
-   or without an aggregate checks no key.
+   No check carries over to another execution.
 
 Because the bytes are measured over the selected columns, the schema check
 comes before the byte limit: a table whose selected columns exceed 256 MiB
@@ -987,12 +902,15 @@ reused. Every failure from here on is an `AttemptFailed` (AD79.01).
 | `enable_progress_bar_print` | `false` (*derived*) | `false` |
 | `max_temp_directory_size` | `'0B'` | `0 bytes` |
 | `memory_limit` | `'1GiB'` (PL.47) | `1.0 GiB` |
-| `python_enable_replacements` | `false` | `false` |
-| `python_scan_all_frames` | `false` | `false` |
 | `temp_directory` | `''` | the empty string |
 | `threads` | `1` (*derived* value) | `1` |
 | `enable_external_access` | `false`, after every row above | `false` |
 | `lock_configuration` | `true`, last | `true` |
+
+The Python driver in 0.2.3 also set `python_enable_replacements` and
+`python_scan_all_frames` to `false`. The native engine lacks both options.
+The [session implementation](../../rust/crates/pietto-execution/src/execution/_duckdb.rs)
+omits both from SET and read-back. See [pin facts](#duckdb-201-pin-facts-d7932).
 
 The rows marked *derived* go beyond the D79.06 items; the value of `threads`
 is this page's choice within D79.06's "explicit", and that of `memory_limit`
@@ -1000,7 +918,7 @@ is PL.47's.
 
 `enable_external_access = false` must come after `temp_directory`: on
 `2.0.0` and `2.0.1`, `SET temp_directory` after it fails with `Modifying the
-temp_directory has been disabled by configuration`. A connect-time
+temp_directory has been disabled by configuration`. In the Python driver experiments, a connect-time
 configuration of only these two values succeeded and read both back, but one
 of all 17 values that `connect(config=...)` accepts one by one failed with
 that same message, with `lock_configuration` in it and without; and
@@ -1067,9 +985,10 @@ a result at its first batch beyond the limit instead.
 
 ## Failures
 
-DuckDB errors become the existing `AttemptFailed` and `Failure` (AD79.01):
-`phase` names the step, `cause` is the class name of the exception that the
-route receives, and `sqlstate` is `None`; no vendor code is kept. On `2.0.1`
+DuckDB errors produce `AttemptFailed` and `Failure` (AD79.01).
+`phase` names the step. The [native driver](../../rust/crates/pietto-drivers/src/duckdb/mod.rs)
+maps engine errors to the class names in `cause`. `sqlstate` is `None`
+and no vendor code is kept. On `2.0.1`
 an error raised while a batch is read reaches the route as `OSError`,
 whatever DuckDB's own class, even when no batch has been delivered yet, and
 one raised while the reader is created keeps its class, such as
@@ -1537,6 +1456,10 @@ raw outputs are owner-held working records outside Git.
 
 ## Shared-page hunks
 
+These are historical edits from Phase79. The Python paths and original
+limits here refer to the implementation at the time. See [Status](#status)
+for current entry points and [Qualification](#qualification) for evidence.
+
 S08 applied these to the shared pages at integration, one page at a time.
 
 - `docs/spec/diagnostics.md`: the `PIE-R1001` row adds `premise=None` on
@@ -1656,6 +1579,8 @@ had left out:
   `parameter_uses`.
 
 ## Open items
+
+This table records the decisions at the time of Phase79.
 
 | Item | Owner | Latest point |
 | --- | --- | --- |

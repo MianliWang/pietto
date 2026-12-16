@@ -9,9 +9,17 @@ JSON output is a machine-readable presentation layer for single-file developer
 tooling. It covers `check` and `emit-sql`; it does not add compiler stages or
 change their behavior.
 
-JSON schema version 1 remains exclusively single-file. Explicit project checks
-use the separate JSON schema version 2 contract in
-`docs/spec/project-cli-json-v2.md`; that contract does not change this one.
+Only single-file `check` and `emit-sql` return this `schema_version: 1`
+envelope. Choose a decoder by command and mode. Other reports that have
+`v1` in their `format` use separate schemas.
+
+| Request | JSON contract |
+| --- | --- |
+| `check --project` | [Project check v2](project-cli-json-v2.md#check-result) |
+| `explain --project` | [Project relation columns](project-relation-columns-v1.md) |
+| `emit-sql --project` | [SQL emission](project-cli-json-v2.md#emit-sql-result) or [batch](project-cli-json-v2.md#project-invocation) with `--all` |
+| `capabilities --project` | [Query capability report](capability-report-v1.md) |
+| `emit-change` with a file or project | [Change SQL report](#emit-change) |
 
 Source syntax and JSON schema version are independent. Commands parse the
 modern language described in [Language](../language.md); its `None`, `True` and
@@ -122,7 +130,7 @@ results and errors:
 - leave stderr empty;
 - produce output accepted by `json.loads()`.
 
-Serialization uses Python's standard-library
+Serialization follows the escaping rules of Python's
 `json.dumps(..., ensure_ascii=True)`. Quotes, backslashes, control characters,
 DEL, and non-ASCII text are represented by JSON escaping and round-trip to
 their original field values after decoding.
@@ -614,9 +622,15 @@ project-relative path of one selected module. Selection uses the source
 snapshot checked with the project. Errors anywhere in that check prevent
 emission. Choose `postgres`, `mysql`, `duckdb` or `sqlite` explicitly.
 
-This command has its own JSON report, with optional `--format json`.
-It never produces a query artifact. It accepts no execution or output
-file option. SQL contains the authored literal values.
+JSON is the only format and the default. The command writes one report to
+stdout, including on a handled input or check failure. It accepts no
+execution or output file option. SQL contains the authored literal values.
+For example, from a checkout run
+
+```bash
+pietto emit-change examples/queries/review_changes.pietto \
+    --name prepare_tickets --dialect postgres
+```
 
 | Field | Meaning |
 | --- | --- |
@@ -638,8 +652,15 @@ and `predicate_declaration_column`, `comparison` set to `native` and
 `review` set to `predicate_may_match_every_row`. A drop carries
 `review` set to `removes_table_and_data`.
 
-Success exits 0. Check errors exit 1. Input, project loading and selection
-errors exit 2. Failed reports contain no statements or external tables.
-An invalid argument list rejected by the command parser exits 2 with
-usage on stderr. After parsing, a missing project or module partner
-produces a JSON usage error.
+Success exits 0 and can include warnings. Even then, check `external_tables`
+and the `review` fields before using the SQL. Check errors exit 1. Input,
+project loading and selection errors exit 2. On failure, `statements` and
+`external_tables` are both empty arrays.
+
+Each `errors` entry has `kind`, `message` and `path` (possibly null).
+The command reports `file_read` for a file it cannot read, project loading
+errors with their [project kinds](project-cli-json-v2.md#cli-error-object),
+`module_not_found` for a module outside the selection and `change_not_found`
+when no single change matches. After argument parsing, a missing project or
+module partner gives a JSON `usage` error. An argument list rejected by
+the command parser itself exits 2 with usage on stderr and empty stdout.

@@ -1,5 +1,14 @@
 # Status
 
+Start with the [documentation guide](README.md). For `0.2.7`, the
+[publication record](releases/0.2.7.md) identifies the final tree,
+test counts, artifacts and CI runs. For later changes see the
+[roadmap](roadmap.md#tentative-later-ownership) and [pending notes](release-notes.d/).
+
+Rows below record the work at each milestone. A completed experiment
+can leave a feature disabled or available only in the source tree.
+Use the [support matrix](spec/support-matrix-v1.md) for current coverage.
+
 Current lifecycle authority is live `main` plus its natural exact-head CI;
 documentation does not supersede that evidence.
 
@@ -202,7 +211,8 @@ documentation does not supersede that evidence.
 | Phase95 | [Change blocks](language.md#change-blocks) and `emit-change` for SQL review. [Legacy script inspection](phases/phase-95/completion-audit.md) in the separate tool workspace. No database writes. |
 | Phases 98–99 | [Local read-only MCP](phases/phase-98/route.md) and the [review skill](phases/phase-99/route.md) use existing compiler operations. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
-| Phase105 | [Offline migration trial](phases/phase-105/route.md) in a separate Linux [tool workspace](../tools/pietto-review/README.md). PostgreSQL joins, aggregates and closed CTEs, direct projections for MySQL, DuckDB and SQLite, and limited integer and NULL filters on all four targets. The dbt candidate path remains PostgreSQL only. No importer in the wheel. |
+| Phase104 | [Contract comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) in the current checkout. Compares supplied snapshots and optional key dependencies offline. Live drift and reader compatibility remain unverified. |
+| Phase105 | [Offline migration trial](phases/phase-105/route.md) in a separate Linux [tool workspace](../tools/pietto-review/README.md). PostgreSQL joins, aggregates and closed CTEs, direct projections for MySQL, DuckDB and SQLite, and limited integer and NULL filters on all four targets. The checkout adds complete PostgreSQL CTE labels, selected integer casts, row counts and positional grouping and ordering. The dbt candidate path remains PostgreSQL only. No importer in the wheel. |
 | Next | The [roadmap](roadmap.md) and phase handoffs identify the conditions for further work. The [integrated batch](phases/phase-84/completion-audit.md#integration-and-validation) includes the authoring and compiler changes. No package release accompanies it. |
 
 The 2026-11-09 continuation found the earlier `/tmp` candidate snapshots and

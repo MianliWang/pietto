@@ -229,6 +229,11 @@ paths, formatting, and ordinary hashes do not require new authority.
 
 ## Current documentation
 
+- [Documentation guide](docs/README.md), [reference index](docs/spec/README.md)
+  and [historical records](docs/history.md) separate current usage from earlier evidence.
+- [Standalone Linux review tools](tools/pietto-review/README.md) use a
+  [separate validation path](docs/development.md#standalone-review-tools).
+
 - [Product architecture](docs/architecture/product-architecture-v1.md): durable
   cross-phase product boundaries and layer ownership.
 - [Phase initiation gate](docs/architecture/phase-initiation-gate-v1.md):
@@ -253,6 +258,7 @@ paths, formatting, and ordinary hashes do not require new authority.
   [CLI JSON v1](docs/spec/cli-json-v1.md),
   [diagnostics](docs/spec/diagnostics.md), [project JSON v2](docs/spec/project-cli-json-v2.md),
   [semantic metadata artifact v1](docs/spec/semantic-metadata-artifact-v1.md),
+  [query capability report](docs/spec/capability-report-v1.md),
   [configuration](docs/spec/pietto-config-v1.md),
   [golden fixtures](docs/spec/golden-fixture-policy-v1.md), the
   [relation column view](docs/spec/project-relation-columns-v1.md), the

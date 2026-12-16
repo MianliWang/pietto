@@ -2,6 +2,23 @@
 
 This document describes the public API of `0.2.7`. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.7)
 and [PyPI](https://pypi.org/project/pietto/0.2.7/) carry the same wheels.
+
+Use `pietto.execution.compile_query()` to compile one project query.
+Call `execute()` with an explicit read-only route to obtain typed Arrow
+batches and a terminal outcome. A [change block](language.md#change-blocks)
+cannot be an execution input. The CLI can emit its SQL for review only.
+
+| Task | Guide |
+| --- | --- |
+| Set up an environment | [Route support](#support-matrix) · [Install](#install) · [Example](#example) |
+| Choose a data source | [PostgreSQL or MySQL](#connection-and-trust-requirements) · [DuckDB Arrow](#duckdb-arrow-route) · [SQLite file](#sqlite-file-route) |
+| Check assumptions | [Declared keys](#declared-key-verification) · [Values](#values) · [Parameters](#parameters) |
+| Consume a result | [Results](#results) · [Errors](#errors) · [Python libraries](interop.md) |
+| Repeat or save work | [Repeated calls](#repeated-calls-and-invalidation) · [Bundles](#query-bundles) · [Saved results](#saved-result-api) · [Limits](#known-limitations) |
+
+<details>
+<summary>Earlier dependency pins and validation history</summary>
+
 The published `0.1.2` distributions select `pyarrow==25.0.1`; the published
 `0.1.3`, `0.1.4`, `0.1.5`, `0.1.6`, `0.1.7`, `0.1.8`, `0.1.9`
 and `0.1.10` distributions select `pyarrow==26.0.0`, and the published
@@ -37,11 +54,11 @@ delivery, early close, cancellation and a typed `Timestamp` on
 `postgres_adbc`. PyArrow and `mysql-connector-python` did not change, so the
 MySQL cases were not rerun.
 
-`pietto.execution` compiles one query of your project, runs it explicitly on
-PostgreSQL 18.6 through the PostgreSQL rows route, and hands you typed Arrow
-batches and the attempt's real terminal state. A compiled query can also be
-exported as a query bundle and loaded elsewhere under your own trust records,
-and a `bind-safe` query can run with explicit parameter values.
+</details>
+
+For eligible PostgreSQL and MySQL queries, use a [query bundle](#query-bundles)
+to move a compiled query under your own trust records. A `bind-safe` query
+can run with explicit parameter values.
 
 `compile_query()` is the ordinary live-query compiler entry. It has no R2
 mode, guard constructor, refinement constructor or source-recovery authority.
@@ -142,8 +159,8 @@ Linux-only (see [Known limitations](#known-limitations)).
 | `postgres_rows` | PostgreSQL 18.6; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `psycopg[binary]`: `3.3.9`, and the published `0.1.10` selects `3.3.5` and `26.0.0`, and `0.1.11` to `0.2.2` select `3.3.8`) | One TCP host, `PostgresAccess`, `PostgresDeploymentPremise`, and SCRAM-SHA-256; TLS `require`, or `verify-full` against a caller-supplied `ca_file`. | Linux x86-64, CPython 3.13.13 with 3.3.5/26.0.0; the new pins passed the maintenance runs listed above. | Windows native execution; another PostgreSQL release, libpq closure or TLS profile (client certificates, revocation lists, `verify-ca`, a system CA store). |
 | `mysql_rows` | MySQL 8.4.12; `pyarrow==26.0.1`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another MySQL release, connector version or provider profile. |
 | `postgres_adbc` | PostgreSQL 18.6; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==26.0.1` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above. | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
-| `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` from one or more `duckdb.arrow` sources, a `DuckDBArrowInput(name, table)` or a tuple of them, one for each key, and `premise=None`. | Linux x86-64, CPython 3.13.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27), these on CPython 3.13.13 and 3.12.13 with the Python route of `0.2.x`; preregistration v10's run of its public sub-cases on `0.2.4`'s native wheel on CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-09); and the `arrow-ready` cell of natural CI on CPython 3.13 and 3.14. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
-| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` from one `sqlite.table` source or JOINs of such sources, `SQLiteFileInput(path)` naming a file of `STRICT` tables and `premise=None`. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
+| `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==26.0.1` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` and `premise=None`. Supply `DuckDBArrowInput(name, table)` or a tuple with one input per key. Use `access=()` for verified table-free VALUES. | Linux x86-64, CPython 3.13.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27), these on CPython 3.13.13 and 3.12.13 with the Python route of `0.2.x`; preregistration v10's run of its public sub-cases on `0.2.4`'s native wheel on CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-09); and the `arrow-ready` cell of natural CI on CPython 3.13 and 3.14. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
+| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==26.0.1` | A query compiled with `--dialect sqlite` and `premise=None`. Pass `SQLiteFileInput(path)` even for table-free VALUES. Each source must map to a `STRICT` table. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
 
 The qualified profile is the integration host with the lock's exact artifacts.
 Installing an extra selects no route, grants no execution, opens no source and
@@ -192,9 +209,9 @@ x86-64, with the lock's exact artifacts; the 3.3.8/26.0.1 that `0.1.11` to
 and so did the `3.3.9` of the later maintenance.
 Other platforms, interpreters and driver versions are not covered.
 
-Pietto source examples below use the modern syntax of this checkout. Installed
-release documentation remains the authority for that release's source surface;
-the retained package version and `pietto NUMBER` metadata do not select syntax.
+The examples use current source syntax. Follow the documentation for your
+installed release. [Legacy headers](language.md#source-structure) such as
+`pietto NUMBER` are rejected outside migration.
 Source migration, when needed, is the separate stdout-only `pietto migrate PATH`
 command. It does not migrate compiled bundles or saved-job records, whose code
 identity and compatibility requirements remain unchanged.
@@ -1471,6 +1488,17 @@ Nested IPC remains an internal checked transport, not a public IPC API.
 
 ## Declared-key verification
 
+**Estimate the read and lock cost before enabling `verify_keys`.** This
+option arrived in 0.2.7 and defaults to `False` on both PostgreSQL routes
+and `mysql_rows`. A check can scan the entire relation. With MySQL
+`serializable`, shared locks can delay writers until the attempt ends.
+The option applies to live `execute()` calls. It cannot certify future data.
+
+DuckDB uses a separate [capture check](spec/duckdb-arrow-route-v1.md#capture).
+For a JOIN with an aggregate it checks declared keys on the copied inputs.
+An identical ordered key on the same copied columns can reuse a successful
+check within that capture. Both DuckDB and SQLite require `premise=None`.
+
 A `unique(...)` key in a shape is a trusted declaration: the compiler admits
 an aggregate over JOIN rows when the keys prove that the JOIN repeats no row
 the aggregate reads, and it never reads the data. A source that breaks such a
@@ -1722,8 +1750,9 @@ PIE-R3004 FAILED 2
 
 ## DuckDB Arrow route
 
-`duckdb_arrow` runs one read-only query of an explicit-module project over
-the Arrow tables that your program supplies, in process, on DuckDB `2.0.1`.
+`duckdb_arrow` runs one read-only project query in process on DuckDB `2.0.1`.
+The query can use Arrow tables supplied by your program or typed VALUES
+with no physical inputs.
 The [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md) states every rule; in
 short:
 
@@ -1802,7 +1831,7 @@ short:
 
 ## SQLite file route
 
-`sqlite_file` runs one read-only query of an explicit-module project over
+`sqlite_file` runs one read-only project query over
 one SQLite file that your program names, in process, through the SQLite
 that the wheel carries, the measured `3.53.1` build. The file's content
 is treated as untrusted. [SQLite project mode](spec/sqlite-project-v1.md#execution)
@@ -2188,7 +2217,7 @@ or a successful semantic check alone establishes none of those premises.
   truncating it. Use `limit` to bound the native result.
 - On PostgreSQL and MySQL, `Timestamp` and `UUID` source fields require the
   [qualified physical mapping](language.md#timestamp-and-uuid-source-meaning).
-  PostgreSQL uses `timestamp without time zone(6)` and `uuid`.
+  PostgreSQL uses `timestamp(6) without time zone` and `uuid`.
   MySQL uses `DATETIME(6)` and `BINARY(16)`.
   `compile_query` still refuses a field whose meaning it
   cannot derive, for example one declared through an alias of `Timestamp`

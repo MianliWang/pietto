@@ -41,7 +41,7 @@ From the freeze release `0.2.3`, these pages are Pietto's public contracts:
 - this policy and the [support matrix](support-matrix-v1.md).
 
 The [query capability report v1](capability-report-v1.md) joins this scope
-from the release that introduces the command.
+from `0.2.7`.
 
 Every other page is a historical record and promises nothing beyond the
 sentences that the [freeze ledger](../roadmap.md#phase82-freeze-ledger)
@@ -175,7 +175,7 @@ From `0.2.4`, these Python names are public:
   function of `0.2.4`, `0.2.5`, `0.2.6` or `0.2.7` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter`. The seventh function, `to_scipy_coo`,
-  joins them from the first release that includes it
+  joins them from `0.2.7`
   ([Python interoperability](../interop.md)).
 - `pietto.execution`, with its names in the groups that the
   [execution reference](../execution.md) states.

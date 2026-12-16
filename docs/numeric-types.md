@@ -15,12 +15,18 @@ A missing amount and a zero amount mean different things. For amounts
 `10.00`, `0.00` and NULL, `count()` returns 3, `count(amount)` returns 2
 and `min(amount)` returns `0.00`.
 
+Start with [physical storage](#match-the-actual-column), then check the
+[operation](#check-the-operation-as-well-as-the-field). The examples cover
+[precision and scale](#choosing-a-precision-and-scale),
+[integer multipliers](#multiplying-money-by-an-integer-on-mysql),
+[money totals](#summing-money) and [averages](#integer-range-and-averages).
+
 ## Match the actual column
 
-| Field | PostgreSQL | MySQL | DuckDB over Arrow |
-| --- | --- | --- | --- |
-| `id` | `bigint` → `pg_int8` | signed `BIGINT` → `my_bigint` | `int64` → `arrow_int64` |
-| `amount` | `numeric(12,2)` → `pg_numeric` | `DECIMAL(12,2)` → `my_decimal` | `decimal128(12,2)` → `arrow_decimal128` |
+| Field | PostgreSQL | MySQL | DuckDB over Arrow | SQLite |
+| --- | --- | --- | --- | --- |
+| `id` | `bigint` → `pg_int8` | signed `BIGINT` → `my_bigint` | `int64` → `arrow_int64` | `INTEGER` → `sqlite_integer` |
+| `amount` | `numeric(12,2)` → `pg_numeric` | `DECIMAL(12,2)` → `my_decimal` | `decimal128(12,2)` → `arrow_decimal128` | No `Decimal` mapping |
 
 - `Int` runs from −9223372036854775808 to 9223372036854775807.
   MySQL `BIGINT UNSIGNED` and DuckDB `HUGEINT` exceed this domain.
@@ -38,10 +44,25 @@ and `min(amount)` returns `0.00`.
 - Use `Float` only when binary floating-point approximation is acceptable.
   Keep money in fixed-point form when it must be exact.
 
+### Exact amounts in SQLite
+
+The [SQLite project contract](spec/sqlite-project-v1.md#emission-contract-values)
+requires a `STRICT` table. If you control the schema, an `INTEGER` column
+of cents can represent `10.00` exactly as `1000`. Use a separate `Int`
+field such as `amount_cents` and document the unit. A column declared
+`NUMERIC` cannot be used as a fixed-scale `Decimal` input on this route.
+
+Check the [integer sum rules](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums)
+before aggregating. An unrestricted signed field with both positive and
+negative values may fail to compile. A nonnegative range, a required
+sign filter or a suitable unique key can supply the missing proof.
+`avg(Int)` uses floating point. Keep counts and exact integer totals if
+you must choose the rounding rule yourself.
+
 ## Check the operation as well as the field
 
-These examples use direct fields and ordinary aggregates in explicit
-projects. A join, a window or an expression inside an aggregate can add
+These examples use direct fields and ordinary aggregates in projects on
+the three targets that map `Decimal`. A join, a window or an expression inside an aggregate can add
 conditions. See [aggregates and grouping](language.md#aggregates-and-grouping)
 and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 
@@ -117,8 +138,9 @@ target's result type when saving or transferring this value.
    The positive endpoint rounds up, so averaging this pair gives 0.0.
    Rounding the final result cannot recover the lost half.
 
-Run [the project checks](../examples/README.md#postgresql)
-for each target with its own source and contract. For DuckDB, use
-`emit-sql --project` directly. Then test the execution route with boundary
+Run the project checks for [PostgreSQL](../examples/README.md#postgresql),
+[MySQL](../examples/README.md#mysql), [DuckDB](../examples/README.md#duckdb)
+or [SQLite](../examples/README.md#sqlite) with the corresponding source and
+contract. Then test the execution route with boundary
 values, NULLs and empty groups. A successful emission establishes the SQL
 under the stated assumptions. It does not inspect the database.

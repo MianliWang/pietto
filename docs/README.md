@@ -1,0 +1,59 @@
+# Pietto documentation
+
+Pietto checks typed queries and emits SQL for a chosen target. Start with
+[one report](../README.md), then [change a join](../examples/README.md#which-customers-should-stay)
+to see how a filter can drop a customer.
+
+## Choose a task
+
+| I want to… | Start here | Check before relying on the result |
+| --- | --- | --- |
+| Install or upgrade | [Install](../README.md#install) · [Upgrade](upgrading.md) | [Interpreter, platform and wheel availability](spec/support-matrix-v1.md#interpreters-and-platforms) |
+| Write and format a query | [Style](style.md) · [Worked example](worked-example.md) · [Language](language.md) | [Diagnostics](spec/diagnostics.md) · [Editor and VS Code](editor-lsp.md) |
+| Move from one file to modules | [Projects and packages](project-package.md) · [Configuration](spec/pietto-config-v1.md) | [Bind a database contract](project-package.md#writing-a-contract-for-an-existing-database) |
+| Select a database | [Feature overview](capabilities.md) · [Numbers and precision](numeric-types.md) | [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
+| Investigate a refusal | [Check and emission by mode](capabilities.md) | [Ask about a PostgreSQL or MySQL project query](spec/capability-report-v1.md) |
+| Inspect a proposed database change | [Write a change block](language.md#change-blocks) | `emit-change` emits a review artifact. Check the actual catalog, permissions, effects and rollback plan separately. |
+| Use Python | [Compile SQL](spec/python-compile-api-v1.md) · [Run read-only queries](execution.md) · [Exchange data](interop.md) | [Route requirements](spec/support-matrix-v1.md#execution-routes) |
+| Integrate with other tools | [Export a dbt project](spec/dbt-export-v1.md) · [Export Cube models](spec/cube-export-v1.md) | Confirm the supported target, tool version and generated files. |
+| Assess an old report | [Compare the original and candidate](references/legacy-query-review.md) | [Build the separate review tools](../tools/pietto-review/README.md) from a matching checkout. |
+
+A successful `check` establishes facts about the source. SQL emission can
+still fail for a particular dialect or contract. Execution and result
+decoding require separate evidence. For example, a query may group valid
+integers while its sum exceeds the result type.
+
+## Which version am I reading?
+
+- **Installed package.** Use `pietto --version`. Match it to the
+  [release notes](release-notes.md), [upgrade guide](upgrading.md) and
+  [release evidence](releases/0.2.7.md). The [support matrix](spec/support-matrix-v1.md)
+  distinguishes a published file from a tested combination.
+- **Current checkout.** [Status](status.md) identifies the last publication.
+  [Pending notes](release-notes.d/) describe changes between releases.
+  The Linux [review workspace](../tools/pietto-review/README.md) and
+  [review skill](../skills/pietto-review/SKILL.md) are source-only.
+- **Contracts.** Use the [reference index](spec/README.md) and
+  [compatibility policy](spec/compatibility-policy-v1.md). A phase report
+  records the decision and evidence at that time. Later releases can change
+  behavior under the policy.
+- **Future work.** The [roadmap](roadmap.md) and [decisions](decisions.md)
+  explain open questions. See [historical records](history.md) for earlier
+  experiments and their limits.
+
+## Develop and verify
+
+[Build and test](development.md) · [Product architecture](architecture/product-architecture-v1.md)
+· [Identity](architecture/identity-and-authority-laws-v1.md)
+· [Layering](architecture/layering-and-coupling-laws-v1.md)
+· [Workload governance](architecture/ci-workload-governance-v1.md)
+· [Conformance corpus](../tests/conformance/README.md)
+· [Third-party material](../THIRD_PARTY_NOTICES.md)
+· [Logo files](assets/brand/README.md)
+
+Compiler contributors can also consult the [value layer](../rust/crates/pyvalue/README.md)
+and its [call sites](../rust/crates/pyvalue/inventory/value-layer-sites.md).
+
+For design work, start with the [phase initiation review](architecture/phase-initiation-gate-v1.md),
+[engineering lessons](references/engineering-lessons.md) and
+[product lessons](references/product-design-lessons-v1.md).

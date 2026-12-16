@@ -1,12 +1,14 @@
 # Pietto by example
 
-Run these commands from the repository root with `pietto==0.2.7` or a
-matching local build. [Install from a checkout](../docs/development.md#install-from-a-checkout)
-explains how. No database is needed to compile a query.
+Run these commands from the repository root with the
+[0.2.7 wheel](../README.md#install) or a [matching local build](../docs/development.md#install-from-a-checkout).
+No database is needed. Start with [one file](#single-files), try
+[two join mistakes](#which-customers-should-stay), or choose a project
+for [PostgreSQL](#postgresql), [MySQL](#mysql), [DuckDB](#duckdb) or [SQLite](#sqlite).
 
 **Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
 [active email addresses](queries/active_user_emails.pietto) or the
-`check` and `emit-sql` commands for [PostgreSQL order totals](#postgres).
+`check` and `emit-sql` commands for [PostgreSQL order totals](#postgresql).
 Use 0.2.7 for the other commands.
 
 ## Single files
@@ -29,22 +31,39 @@ same customer. The single result row has `customer_id = 1` and `paid = 750` cent
 pietto emit-sql examples/queries/paid_customers.pietto --dialect postgres
 ```
 
-[Reachable vertices](queries/reachable.pietto) visits vertex 4 by two
-paths and returns it once. [Review changes](queries/review_changes.pietto)
-uses one shape in a change and in a separate query. The second command
-shows the statements in order. Neither command connects to a database.
+[Reachable vertices](queries/reachable.pietto) follows two paths to vertex
+4 and an edge back to 1. `recursive union distinct` returns each vertex
+once. Expect 1, 2, 3 and 4 when the SQL runs.
 
 ```bash
 pietto emit-sql examples/queries/reachable.pietto --dialect postgres
+```
+
+[Review changes](queries/review_changes.pietto) shares a shape between
+the `open_tickets` query and a `change` block. Compare the outputs.
+`emit-sql` prints the read query. `emit-change` shows the CREATE, INSERT
+and UPDATE in order. Pietto applies none of them. Check the schema before
+using the SQL. The query names `public.tickets`, while the change uses
+`tickets` and leaves name resolution to the database.
+
+```bash
+pietto emit-sql examples/queries/review_changes.pietto --dialect postgres
 pietto emit-change examples/queries/review_changes.pietto --name prepare_tickets --dialect postgres
 ```
 
 For individual language features, see [types](basic/types.pietto),
-[checking a decimal amount](shapes/order.pietto), [unique keys](shapes/user_uniques.pietto) and
-[reusing grouped results](queries/aggregate_composition.pietto).
-In [source declarations](sources/users.pietto), the users table has a
-known ID column. The staging table has no declared shape and produces
-warning `PIE-S2303`.
+[checking a decimal amount](shapes/order.pietto), [unique keys](shapes/user_uniques.pietto)
+and [reusing grouped results](queries/aggregate_composition.pietto).
+
+To see how a missing declaration affects checking, try
+[source declarations](sources/users.pietto). The users table has a known
+ID column. The staging table has no shape. The command below warns with
+`PIE-S2303` and exits 0. Add `--check-mode strict` to make it an error
+with exit 1.
+
+```bash
+pietto check examples/sources/users.pietto
+```
 
 ## Which customers should stay?
 
@@ -77,8 +96,11 @@ of the condition determines who appears in the report.
 
 A second trap is counting a customer attribute once per order. Add
 `credit: Int` to `Customer` and replace `sum(orders.amount)` with
-`sum(customers.credit)`. A customer with two orders would contribute their
-credit twice. `pietto check` rejects this query with error `PIE-S2381`.
+`sum(customers.credit)`. Two orders would turn 500 cents of credit into
+1,000. `pietto check` rejects this query with error `PIE-S2381`.
+For a [monthly report](../docs/worked-example.md#the-layers-top-to-bottom)
+that avoids this error, see how `ride_repairs` counts repairs per ride
+before `member_month` adds the fees.
 
 ## PostgreSQL
 
@@ -100,7 +122,8 @@ the column details.
 
 You can also [check the query's capabilities](../docs/spec/capability-report-v1.md).
 Look for `check.ok` set to `true` and `sql_emission.status` set to `VERIFIED`.
-Execution and result reading remain `unknown` until tested separately.
+The command reports `unknown` for execution and result reading. It does
+not run the query or record results from earlier tests.
 
 ```bash
 pietto capabilities --project examples/projects/postgres --module main.pietto \

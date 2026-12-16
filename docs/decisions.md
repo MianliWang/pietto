@@ -2845,6 +2845,9 @@ publication is included.
 
 ## Publication of 0.2.7, 2026-12-16
 
+See the [release record](releases/0.2.7.md) for the exact tree and tag,
+the final counts, failed predecessors, elapsed times and wheel digests.
+
 The owner approved the GitHub pre-release and PyPI wheels. Release
 [`0b11f5c31`](https://github.com/MianliWang/pietto/commit/0b11f5c31661cf941358ae4f88b17d8423a47664) passed release Gate 2,
 [natural CI](https://github.com/MianliWang/pietto/actions/runs/49871380520),
@@ -2857,3 +2860,17 @@ local rebuilds. Both channels returned the four files listed in the
 The editor process exception was limited to this publication.
 The separate [extension sync](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7)
 did not publish a new Marketplace version.
+
+## Source tools and evidence, 2026-12-16
+
+The owner approved an offline [comparison of supplied contracts](../tools/pietto-review/IMPORT.md#compare-two-contracts)
+and the [limited conversion forms](../tools/pietto-review/IMPORT.md#check-the-limits)
+tested in the [migration trial](phases/phase-105/completion-audit.md#generated-reports).
+Keep key dependencies explicit. Missing evidence cannot establish
+uniqueness, equivalence or safe deployment.
+
+The existing [Linux lint job](development.md#standalone-review-tools)
+checks the review tools when inputs change. Both Rust workspaces get
+separate groups for routine dependency proposals. The tool workspace
+remains source-only with its own lock and [notices](../tools/pietto-review/DEPENDENCIES.md).
+These changes apply to the checkout after the 0.2.7 release.

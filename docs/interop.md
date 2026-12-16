@@ -6,13 +6,24 @@ own Axes.
 It sits beside `pietto.compiler` and `pietto.execution`, which it leaves
 unchanged, and adds no Pietto syntax, CLI command or diagnostic code.
 
-From `0.2.3` this contract is frozen within `0.2.x`: the six functions of
+Start with the [DuckDB example](#an-arrow-table-through-duckdb) for a local
+round trip. Check [field admission](#field-admission) before choosing a
+conversion. The [calls](#calls) use column positions. [Errors](#errors)
+lists checks in the order the caller sees them.
+
+| Destination | Guide |
+| --- | --- |
+| DataFrame | [pandas](#pandas) · [Polars](#polars) |
+| Array | [NumPy](#numpy) · [SciPy CSR and COO](#scipy) |
+| Plot | [Matplotlib](#matplotlib) |
+
+From `0.2.3` this contract is frozen within `0.2.x`: the six original functions of
 [Calls](#calls) and what each returns, what each admits in
 [Field admission](#field-admission), the order of [Errors](#errors), and
 the five extras of
-[Installing](#installing) with their pins. This revision adds a seventh function,
-`to_scipy_coo`, frozen in the same way from the first release that
-includes it. A pin moves only after the cells that it covers are
+[Installing](#installing) with their pins. Version `0.2.7` added
+`to_scipy_coo` as the seventh function under the same freeze.
+A pin moves only after the cells that it covers are
 requalified. The release notes record the move in the upgrade section.
 The functions and their return values stay the same. A
 function added later may raise a `ValueError` for a value after that order,
@@ -167,7 +178,7 @@ It prints:
 2.5
 ```
 
-The route's results have no order, so the example sorts the frame. Both
+This query has no `order by`, so the example sorts the frame. Both
 fields are non-nullable, so with their extras `to_numpy(batch, 1)` and
 `plot_line(batch, 0, 1, ax=ax)` take the same batch.
 
@@ -255,7 +266,8 @@ instead.
 | `Int` (int16, int32, int64) | yes; nullable too | yes; nullable too | yes; nullable: no (A) | yes; nullable: no (A) | yes, every value within ±2**53 (D); nullable too, a null as NaN |
 | `Float` (float64) | yes; nullable too | yes; nullable too | yes; nullable too, a null as NaN | as the value, not as a coordinate (B); nullable: no (A) | yes; nullable too, a null as NaN |
 | `Bool` (bool) | yes; nullable too | yes; nullable too | yes; nullable: no (A) | no (C) | no (C) |
-| `Text` (string, large_string) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
+| `Text` (string, large_string) or `Json` read as an Arrow string | yes, including nulls | yes, including nulls | no (B) | no (B) | no (B) |
+| `Bytes` (binary) | no (F) | no (F) | no (F) | no (F) | no (F) |
 | `Date` (date32) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
 | `Timestamp` (timestamp[us], no time zone) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
 | `Decimal` up to precision 38 (decimal128) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
@@ -263,6 +275,12 @@ instead.
 | `UUID` (extension `arrow.uuid`) | yes, as its 16 bytes; nullable too | yes, as its 16 bytes; nullable too | no (B) | no (B) | no (B) |
 | nested: one level, a list of non-null structs of the types above | yes; nullable too | yes, unless a child is a decimal256 (E); nullable too | no (B; E if a child is a decimal256) | no (B; E if a child is a decimal256) | no (B; E if a child is a decimal256) |
 | any other Arrow type, such as a deeper nesting | no (F) | no (F) | no (F) | no (F) | no (F) |
+
+The adapters inspect the [Arrow batch](execution.md#results). A JSON
+document in a string column remains text, so JSON `null` is the string
+`"null"` and SQL NULL is a missing value. For a `Bytes` field use
+`pyarrow.record_batch(batch)` directly. UUID output has its own Arrow
+extension type and follows the UUID row above.
 
 pandas and Polars admit nullable fields and keep each null where it is, a
 nested field's null container too, distinct from an empty list. `to_numpy`

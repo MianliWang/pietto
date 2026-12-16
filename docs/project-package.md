@@ -1,10 +1,18 @@
 # Projects and packages
 
-Pietto has an explicit, compiler-only local project model. Project and package
-features do not add database execution, runtime loading, a package registry,
-or network access, but for [`pietto fetch`](#fetching-dependencies), which
-reads the https locations that its command line names and, with `--sources`,
-a dependency's `source`.
+Pietto checks a local project at the root you specify. Checking and
+compiling work offline. To download pinned dependencies, use
+[`pietto fetch`](#fetching-dependencies) explicitly. A project grants
+no authority to execute SQL.
+
+| Task | Start here |
+| --- | --- |
+| Start a project | [Configuration](#project-invocation-and-configuration) · [Schema versions](#schema-compatibility) · [Modules](#modules) |
+| Share definitions | [Package layout](#laying-out-a-package-root-project) · [Compilation](#compiling-a-package-root-project) · [Fetching dependencies](#fetching-dependencies) |
+| Review a query | [List columns](#listing-relation-columns) · [Emit SQL](#project-sql-emission) · [Map physical fields](#emission-contract-values) |
+| Export PostgreSQL models | [dbt package](#exporting-a-dbt-package) · [Cube YAML](#exporting-a-cube-model) |
+| Review a change | [Change blocks](language.md#change-blocks) · [Select a module and change](spec/cli-json-v1.md#emit-change) |
+| Install a wheel | [Installation](#installing-a-release) · [Route dependencies](execution.md#install) |
 
 ## Project invocation and configuration
 
@@ -29,9 +37,10 @@ schema_version = 2
 include = ["models/*.pietto"]
 ```
 
-`exclude` is optional and defaults to `[]`. This is the mode that the README
-examples, JOINs and `any(...)` in `check --project`, and `emit-sql --project`
-need. `schema_version = 1` selects the older legacy-flat mode, which checks no
+`exclude` is optional and defaults to `[]`. Use explicit modules for
+JOINs, `any(...)` and `emit-sql --project`. Schema 2 selects local modules.
+[Schema 4](#compiling-a-package-root-project) also supports dependencies.
+`schema_version = 1` selects the older legacy-flat mode, which checks no
 JOIN and no `any(...)` and emits no SQL; keep it only for an existing
 legacy-flat project (see [Schema compatibility](#schema-compatibility)).
 
@@ -487,8 +496,9 @@ from "package:example/model/shop.pietto" import (
 )
 ```
 
-- Every kind crosses: `type`, `enum`, `shape`, `source`, `table`, `query`,
-  `def` and `relationship`. An importer sees every export of every module of
+- Packages can share `type`, `enum`, `shape`, `source`, `table`, `query`,
+  `def` and `relationship`. A `change` stays local to its file.
+  An importer sees every export of every module of
   a direct dependency, re-exports included, under the rules of
   [Modules](#modules).
 - Only a dependency that the importer's own package declares is a target. A
@@ -653,6 +663,13 @@ the root and finally the optional root pin. Leaving the old model pin in
 | `from "package:example/model/shop.pietto" import def large, relationship PlacedBy` in a module of a package-root project | As written; `pietto fmt` keeps the string byte for byte | `check --project`, `emit-sql --project`, `explain --project`, `compile_sql`, `compile_all_sql`, `compile_query` and `pietto lsp` on `schema_version = 4` | A target that names no module of a direct dependency, or that two dependencies spell: PIE-S2701; an export that is missing or of another kind: PIE-S2705; a name bound twice: PIE-S2706 | This section, [Modules](#modules), the PIE-S2701 row of the [diagnostics](spec/diagnostics.md#semantic-diagnostics) and the release notes |
 
 ## Fetching dependencies
+
+**Choose download locations before enabling `--sources`.** In 0.2.7 this
+flag lets dependency manifests name HTTPS hosts. A name can resolve to an
+internal or loopback address. To keep control of the destinations, use
+only `--from`. Review the CA roots before allowing manifest locations.
+The pins identify exact package contents. Fetch does not choose versions
+or generate a separate lockfile.
 
 `pietto fetch` places each dependency package of a `schema_version = 4`
 project whose directory is missing, from the package's stream (the file that
@@ -1151,7 +1168,8 @@ Their historical-looking names do not make them lifecycle status authority;
 
 `pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query} --name NAME
 --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE` compiles exactly one declaration of an
-explicit-module project (`schema_version = 2`) into the `pietto.sql-emission.v1` artifact
+explicit-module project (schema 2) or the [root package](#compiling-a-package-root-project)
+of a schema 4 project into the `pietto.sql-emission.v1` artifact
 (`pietto.sql-emission.v2` for a VERIFIED query with header parameters, see
 [project CLI JSON v2](spec/project-cli-json-v2.md#emit-sql-result)).
 `--module` is the module's project-relative path with `/` separators, such as
@@ -1162,6 +1180,11 @@ same pinned-root trust rules as project sources; legacy-flat projects and
 `schema_version = 3` package roots are rejected as `config_schema`. See the
 [PostgreSQL example](../examples/README.md#postgresql)
 and the [Slice13 contract](spec/phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md).
+
+Use [`emit-change`](spec/cli-json-v1.md#emit-change) for a file-local
+change. `emit-sql --all` selects tables and queries only. A
+[recursive relation let](language.md#recursive-relation-lets) belongs to
+its enclosing relation and has no independent selector.
 
 The project is checked as a whole before any owner is emitted, so one
 module's error stops every owner: a parse or semantic error in any selected
@@ -1295,6 +1318,23 @@ written all or nothing on Linux and Windows. It is alpha; the
 [dbt export page](spec/dbt-export-v1.md) gives its layout, mapping and
 refusals.
 
+Pietto writes files only. Running dbt is a separate operation. The
+[tested combination](spec/dbt-export-v1.md#status) is dbt Core 1.12
+with dbt-postgres 1.11.0 on Linux x86-64.
+
+### Exporting a Cube model
+
+`pietto export-cube --project ROOT --emission-contract FILE` writes one
+YAML document to standard output. This alpha command maps PostgreSQL
+sources to physical relations and verified tables and queries to SQL.
+It exposes dimensions. Add measures separately in Cube.
+
+Even with `--kind source`, map every declared field once in declaration
+order. An incomplete, empty or reordered list gives `cube_input`, exit 2
+and no YAML. Cube reserves `constructor` for cube names and `sql` and
+`sql_table` for dimension names. See [Cube export](spec/cube-export-v1.md)
+for selectors, SQL literal limits and an example.
+
 ### Emission contract values
 
 The contract `target` is `{"family": "postgres", "release": "18.6"}`,
@@ -1392,8 +1432,9 @@ key in one bound scope with different canonical values are BLOCKED with
 described once: a second description of it is INPUT_REJECTED
 (`emission_selector`, `Duplicate source description.`).
 
-The README example on MySQL declares
-`source items: Item = mysql.table("fixture.items")` and uses this contract:
+For a MySQL example, declare `source items: Item = mysql.table("fixture.items")`
+in `main.pietto`. The shape has required fields `id: Int` and `label: Text`
+in that order. The contract maps them to `item_id` and `item_label`.
 
 ```json
 {
@@ -1487,10 +1528,13 @@ JSON to add, such as
 
 ### Emission rules
 
-The selected project path carries only contract-qualified physical values.
-Timestamp requires PostgreSQL `timestamp without time zone(6)` or MySQL
-`DATETIME(6)` and the fixed civil law; UUID requires PostgreSQL `uuid` or MySQL
-`BINARY(16)` and standard big-endian bytes. It does not infer either law from a
+The next rules cover PostgreSQL and MySQL projects. For the other targets
+see [DuckDB admission](spec/duckdb-arrow-route-v1.md#admission) and
+[SQLite admission](spec/sqlite-project-v1.md#admission).
+
+Timestamp requires PostgreSQL `timestamp(6) without time zone` or MySQL
+`DATETIME(6)` and the fixed civil law. UUID requires PostgreSQL `uuid` or MySQL
+`BINARY(16)` and standard big-endian bytes. The compiler infers neither law from a
 declared logical type, result metadata, or a compatible-looking backend value.
 The same boundary admits the closed Q1 scalar surface and the bounded Q2 numeric
 results only when their retained carrier/range facts close. PostgreSQL `substr`
@@ -1502,9 +1546,10 @@ MySQL `DATE` and the civil range 1000-01-01 to 9999-12-31 without a time zone,
 which `row_domain_matches` declares. A source or derived Date supports
 carrying, `==` and `!=`, `count`, `count_distinct`, DISTINCT, GROUP BY and
 `year`/`month`/`day`, and a source Date field is an equality JOIN key
-(INNER, LEFT, RIGHT), as on PostgreSQL is a derived Date column of a table or
-query the JOIN reads; a Date has no literal, parsing, arithmetic or time-zone
-admission. On PostgreSQL two Date values of one carrier also make a
+(INNER, LEFT, RIGHT). Both targets also admit a Date column derived by
+`date_of(ts)` in a table or query that the JOIN reads. Use `add_months`
+for calendar offsets. Date has no literal, parsing, general arithmetic
+operators or time-zone conversion. On PostgreSQL two Date values of one carrier also make a
 conditional (`a if c else b`), so `max(a, b)` and `min(a, b)` of two Date
 values; MySQL refuses it (`conditional_realization_not_admitted`). Timestamp and Date values of one carrier
 also compare with `<`, `<=`, `>`, `>=` and an inclusive comparison chain, in
@@ -1517,8 +1562,10 @@ GROUP BY compares them. UUID values of one carrier also compare with `<`,
 window, by their 16 bytes compared as unsigned big-endian values (the order of
 PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` comparison and of Python
 `uuid.UUID`). `min`/`max` of a UUID stay refused
-(`PIE-S2314`), and a Timestamp never compares with a Date. A FULL or CROSS
-JOIN (on MySQL a CROSS JOIN) carries a Timestamp or UUID field that the
+(`PIE-S2314`), and a Timestamp never compares with a Date.
+[MySQL project FULL JOINs](language.md#mysql-project-full-join) accept
+direct equality keys of type Date, Timestamp and UUID.
+A PostgreSQL FULL JOIN or either target's CROSS JOIN carries a Timestamp or UUID field that the
 relation never reads through it, unchanged and never output. A relation that
 reads a Timestamp, Date or UUID field through such a JOIN while an input has
 a Timestamp or UUID field is BLOCKED (`PIE-B1003`
@@ -1531,8 +1578,9 @@ its authored direction and target NULL/collation behavior; hidden-input reuse
 is rejected. Q2 accepts only independently proved numeric realizations:
 signed-range Int arithmetic and direct `avg(Int)` with an input range and a
 target Float carrier, and, on PostgreSQL, the `Int` results its checked
-`bigint` operations bound, as on MySQL in the `0.1.12` (Phase77 S01/S02)
-cells that the [language page](language.md) states. PostgreSQL emits
+`bigint` operations bound. MySQL uses
+[checked arithmetic and guarded sums](language.md#aggregates-and-grouping).
+PostgreSQL emits
 `sum(Int)` of a direct `Int` input as
 `CAST(SUM(CAST(x AS pg_catalog.int8)) AS pg_catalog.int8)`: the sum
 accumulates exactly, and its result is a nullable `Int` with storage
@@ -1555,13 +1603,13 @@ outside signed 64 bits, such as that of a constant, stays `PIE-B1002`, as
 such an operation could only fail. Single-file PostgreSQL `emit-sql` uses the
 same checked `sum(Int)` spelling, so a sum of a `bigint` column outside signed
 64 bits also fails with 22003 rather than returning an out-of-range `numeric`.
-MySQL keeps project `sum(Int)` BLOCKED with `PIE-B1004`,
-as its `CAST(DECIMAL AS SIGNED)` would clamp an out-of-range sum, and Int
-arithmetic not proved to fit signed 64 bits BLOCKED with `PIE-B1002`,
-outside the `0.1.12` (Phase77 S01/S02) cells, the S02 cell as `0.2.2` (MC G1
-to G7) widens it, the chains of levels of MC G8, the S03 forms and their
-MC s03n conditional and multi-level neighbours that the
-[language page](language.md) states.
+MySQL can check a signed operation such as `id + 1` on a full-range
+`BIGINT`. If the computed range falls wholly outside signed 64 bits,
+emission is BLOCKED with `PIE-B1002`. The sum of a signed expression such
+as `sum(id + 1)` carries its own overflow guard. MySQL's unguarded
+`CAST(DECIMAL AS SIGNED)` would clamp an out-of-range sum. A direct
+`sum(Int)` without a [supported guard](language.md#mysql-project-sumint-forms)
+remains BLOCKED with `PIE-B1004`.
 PostgreSQL and MySQL admit exact Decimal/Int addition and subtraction and addition
 or subtraction of Decimals with different scales. Let `s = max(s1, s2)`;
 the result has precision `max(p1 - s1, p2 - s2) + 1 + s`. A physical Int
@@ -1570,9 +1618,12 @@ read contributes 5, 10 or 19 integer digits for `pg_int2`, `pg_int4` or
 use the narrower proof for a retained exact Int literal. MySQL renders Int
 literals and parameters as `CAST(... AS SIGNED)`, which contributes 20 digits.
 Every retained Int range must fit its signed physical storage. These
-results stay within precision 65. MySQL also limits scale to 30. Qualified typed parameters
-participate in the newly admitted mixed Decimal/Int or different-scale
-Decimal pairs; same-scale Decimal parameter pairs remain refused.
+results stay within precision 65. MySQL also limits scale to 30.
+PostgreSQL admits Decimal parameters in these mixed Decimal/Int and
+different-scale Decimal pairs. Same-scale Decimal parameter pairs remain
+refused. MySQL allows an Int parameter in arithmetic with a Decimal field,
+but a Decimal parameter must meet the narrower
+[MySQL parameter rules](language.md#query-header-parameters-in-explicit-module-projects).
 
 For multiplication of `Decimal(p, s)` by `Int` in either order, the result
 carrier is `Decimal(p + n, s)`, admitted only while `p + n <= 65`.
@@ -1580,8 +1631,9 @@ PostgreSQL reserves 19 digits for every signed Int. MySQL uses the same
 digit count as for addition, so `Decimal(46, 30)` can multiply a `BIGINT`
 field but multiplying by an Int parameter exceeds 65 digits (PIE-B1002).
 Unary `+` and `-` keep `(p, s)` and
-operand nullability. Qualified Decimal/Int parameters use the same rule;
-Decimal parameter multiplication by another Decimal remains refused.
+operand nullability. PostgreSQL also admits a Decimal parameter multiplied
+by an Int. Neither target admits a Decimal parameter multiplied by another
+Decimal.
 Arithmetic uses its static digit proof, not SUM's overflow evidence.
 Existing Decimal/Decimal multiplication retains its SQL. Project Decimal
 division and project Decimal average remain refused. On MySQL a binary
@@ -1716,13 +1768,12 @@ aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
 directly in a SELECT item. MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
-extreme, and the same row expression arguments (`count(lower(label))`),
-except that it keeps BLOCKED `count_distinct` of a `Float`
-(`count_distinct_argument_outside_reviewed_int_domain`: MySQL kept `-0.0` and
-`0.0` apart in deduplication beside a wide key), `sum`, `avg` and, outside
-the one shape below, `stddev` of a `Float`
-(`float_aggregate_finite_result_proof_missing`), `sum` of an `Int`
-(`sum_int_aggregate_range_proof_missing`, so `sum(qty * 2)` too) outside the
+extreme, and row expression arguments such as `count(lower(label))`
+and `sum(qty * 2)`. MySQL supports `count_distinct` on a
+[single finite DOUBLE](language.md#float-values). A wider distinct key
+can separate `-0.0` from `0.0`. A `sum` or `avg` of a `Float` stays BLOCKED
+(`float_aggregate_finite_result_proof_missing`). A direct `sum` of an `Int`
+stays BLOCKED (`sum_int_aggregate_range_proof_missing`) outside the
 `0.1.12` (Phase77 S02) cell of a direct nullable `BIGINT` field, as `0.2.2`
 (MC G1) widens it to a `BIGINT` or `INT` field, nullable or not, or a value
 `let` that reads one (MC G2: also beside any `count_distinct` of a `BIGINT`,
@@ -1737,10 +1788,7 @@ RIGHT JOINs of sources whose `on` links an `Int` field of each side as it
 states them; MC G8: also at every level of a chain of levels as it states
 them), and outside the S03 JOIN and two-level forms and the MC s03n
 two- and three-level forms that the
-[language page](language.md) states,
-and an `Int` row expression not proved
-to fit signed 64 bits (`PIE-B1002`) outside its `0.1.12` (Phase77 S01)
-cell there.
+[language page](language.md#mysql-project-sumint-forms) states.
 
 PostgreSQL project SQL emits `stddev`, `variance`, `pvariance` and `pstdev` of
 one direct `Int` field, whose carrier is `int2`, `int4` or `int8`, as
@@ -1915,7 +1963,7 @@ A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
 direct keys and excludes Float equality. MySQL also reports
 BLOCKED `group by` over a `Float` outside the one-source forms that
 [Float values](language.md#float-values) lists (since `0.1.12`),
-`select distinct:` over a `Float`, a Float UNION DISTINCT, INTERSECT or
+a composite `select distinct:` key containing a `Float`, a Float UNION DISTINCT, INTERSECT or
 EXCEPT, and a Float `==` or `!=` whose two operands both read rows (a JOIN
 `on`, a WHERE comparison across inputs, a correlated
 `any`/`exists`/scalar/capture predicate, or two fields of one row, such as
@@ -2058,14 +2106,16 @@ modules remain private under `pietto._project`; Phase69 exposes the three
 execution routes and saved-result APIs under `pietto.execution`, whose
 [guide](execution.md) states which of its names stay alpha. The package's `requires-python`
 is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-release and PyPI listing determine
-distribution availability once the accepted files are available.
+distribution availability.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`
-was verified with PyArrow26.0.0, and the CI Arrow compatibility jobs check
-this checkout's PyArrow26.0.1.
+was verified with PyArrow 26.0.0, and the CI Arrow compatibility jobs check
+this checkout's PyArrow 26.0.1.
 See [how to install an extra from a checkout](development.md#install-from-a-checkout).
 This is not a broader platform/version support promise.
 
-Phase68 S18 adds three route selectors, each Arrow plus one route's exact pins:
+For the [five execution routes](execution.md#install), `execute-duckdb`
+and `arrow` select the same PyArrow dependency. SQLite uses `arrow`.
+The three server routes introduced in Phase68 S18 use the following extras.
 `execute-postgres` (`psycopg[binary]==3.3.9` through `0.2.3`, and Arrow alone
 since the PostgreSQL client is built into the wheel; the published `0.1.10`
 selects `3.3.5`, and `0.1.11` to `0.2.2` select `3.3.8`), `execute-mysql`
@@ -2074,8 +2124,7 @@ the wheel; the published `0.1.5` selects `26.7.0`) and `execute-postgres-adbc`
 (`adbc-driver-postgresql==1.13.0`, and through `0.2.3` `adbc-driver-manager==1.13.0`, which the wheel now
 builds in; the published `0.1.5` selects `1.12.0`); see the
 [execution install](execution.md#install). Installation never chooses
-a route, grants execution or qualifies storage; all three routes are
-[public interfaces](execution.md). The
+a route, grants execution or qualifies storage. The
 [S18 contract](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-18.md) records the verified domain.
 
 The [Phase67 audit and handoff](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/completion-audit.md) identifies

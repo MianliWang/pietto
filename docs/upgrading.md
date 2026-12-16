@@ -1,26 +1,34 @@
 # Upgrading to 0.2.7
 
-Use this checklist when you upgrade to `0.2.7` from
-`0.2.6`, `0.2.5`, `0.2.4`, `0.2.3` or `0.2.2`. Each item names the release that made
-the change, so skip the items of the releases you already run. It gathers the
-breaking changes and upgrading steps of the
-[release notes](release-notes.md), which stay the full record, each release
-against the one before it; the notes of releases before `0.2.3` are in the
-[archive](release-notes-archive.md). Until the first stable release no
-release owes compatibility with an earlier one
-([compatibility policy](spec/compatibility-policy-v1.md#before-the-first-stable-release)),
-and the [support matrix](spec/support-matrix-v1.md) states what each
-platform, target and route supports.
+Start with the [0.2.7 checklist](#moving-from-026-to-027). If you use
+`0.2.2` through `0.2.5`, also review the items below it marked with
+versions newer than yours. Alpha releases can break compatibility.
+Check the [support matrix](spec/support-matrix-v1.md) for your platform,
+target and execution route.
+
+Use `pietto --version` in the shell. To identify the package installed for
+a specific Python interpreter, use its package metadata. Pietto 0.2.7
+has no `pietto.__version__` attribute.
+
+```sh
+python -c "from importlib.metadata import version; print(version('pietto'))"
+``` The [release notes](release-notes.md) and
+[archive](release-notes-archive.md) give the full history.
 
 ## Moving from 0.2.6 to 0.2.7
 
-- Keep the original environment for old bundles and saved jobs. Install
-  the route's extras together and recompile from the original source.
-  Check the new pandas and Polars pins if you use the data frame adapters.
-- Review SQL and schemas for integer expressions, Decimal calculations and
-  aggregates. Check values at the limits and all-NULL groups on each target.
-  Update diagnostic snapshots for independent sort-key errors, warnings
-  after a left join and grouped aliases.
+- Keep the original environment for old bundles and saved jobs. In a new
+  environment, install `pietto==0.2.7` with the [extras](interop.md#installing)
+  you use. Check the pandas and Polars pins, restart the editor server and
+  recompile from source.
+- Check each project and emit its SQL for each target. Review
+  [integer arithmetic and Decimal result widths](numeric-types.md),
+  especially near overflow and for all-NULL groups. Update snapshots
+  for independent sort-key errors, [left join warnings](../examples/README.md#which-customers-should-stay)
+  and suggestions to use a grouped alias.
+- If a package changes, verify its source and update the
+  [dependency pins](project-package.md#laying-out-a-package-root-project)
+  up to the root. Pietto projects have no separate dependency lock file.
 - Verify declared unique keys before relying on them. The PostgreSQL
   and MySQL execution routes offer `verify_keys=True` for qualifying
   joins with aggregates. The default remains off.
@@ -31,22 +39,24 @@ platform, target and route supports.
 ## Install and platforms
 
 - **CPython 3.13 or later (`0.2.4`).** `0.2.4` dropped CPython 3.12, on
-  which an installer silently keeps or picks `0.2.3`. Pin the version, as
-  in `pip install "pietto==0.2.7"`, so that an install on an interpreter or
+  which an installer may silently keep or pick `0.2.3`. Pin the version, as
+  in `python -m pip install "pietto==0.2.7"`, so that an install on an interpreter or
   platform without a `0.2.7` wheel fails instead
   ([installing a release](project-package.md#installing-a-release)).
 - **Four native wheels and no sdist (`0.2.4`).** The wheels are for Linux
   x86-64 and aarch64 with glibc 2.28 or later, macOS arm64 11.0 or later
   and Windows x86-64. Free-threaded CPython, other Python implementations,
   musl, glibc before 2.28, macOS before 11.0, macOS x86-64 and Windows
-  arm64 get `0.2.3` or nothing; pip never builds Pietto from source
+  arm64 may get `0.2.3` or nothing. PyPI provides no source distribution
+  for these native releases
   ([native wheels](release-notes.md#native-wheels-for-four-platforms-and-no-sdist)).
 - **What is verified (`0.2.3`, `0.2.4`).** The compiler and CLI are
   qualified with CPython 3.13 and 3.14 on Linux x86-64; `0.2.4` dropped
   the CPython 3.12 cells. Linux aarch64 and macOS arm64 install and are not
   verified. Windows x86-64 is compile-only with CPython 3.13, as since
-  `0.2.3`: execution has never been claimed there, and the
-  [README](../README.md#install) states which routes refuse there.
+  `0.2.3`. [Both PostgreSQL routes](release-notes.md#the-postgresql-routes-refuse-on-windows-before-connecting)
+  refuse on Windows before connecting. See the [platform table](spec/support-matrix-v1.md#interpreters-and-platforms)
+  for all routes.
 - **Extras (`0.2.4`).** The extras keep their names. Each `execute-*`
   extra pins PyArrow, and `execute-postgres-adbc` also
   `adbc-driver-postgresql`, since the wheel carries the PostgreSQL, MySQL
@@ -56,9 +66,10 @@ platform, target and route supports.
   `interop-*` extra only its own library, so install an `interop-*` extra
   beside `arrow` ([Python interoperability](interop.md#installing)). Install
   each extra you use again with the new version, for example
-  `pip install -U "pietto[execute-postgres]"`. `antlr4-python3-runtime`,
+  `python -m pip install "pietto[execute-postgres]==0.2.7"`. `antlr4-python3-runtime`,
   `psycopg`, `psycopg-binary`, `mysql-connector-python` and `duckdb` stay
-  installed until you remove them; nothing of Pietto uses them.
+  installed after an in-place upgrade. Check other packages before
+  removing them.
 
 ## Python code
 
@@ -93,6 +104,10 @@ platform, target and route supports.
   run again as a new database execution
   ([installing a release](project-package.md#installing-a-release),
   [bundles and saved jobs](spec/compatibility-policy-v1.md#bundles-and-saved-jobs)).
+- **Job locks (`0.2.5`).** In `0.2.4`, opening a SQLite file in another
+  thread could make a just-released lock appear busy. A new claim now
+  waits for that check to finish. Keep handling PIE-R1009 for a lock
+  another caller still holds ([job lock repair](release-notes.md#a-job-lock-that-the-process-released-is-free)).
 
 ## Source, SQL and projects
 
@@ -143,6 +158,11 @@ platform, target and route supports.
 
 ## Execution
 
+- **Native clients (`0.2.4`).** The [implementation notes](release-notes.md#the-python-implementation-is-retired)
+  restate three contracts. Pietto supplies CLI usage text for supported
+  Python versions, checks server certificates with its own TLS clients
+  and uses the wheel's SQLite for files, the job store and reference sinks.
+  The restatement itself requires no changes. Check the repairs below.
 - **`mysql_rows` certificates (`0.2.4`).** `mysql_rows` trusts only the
   caller's `ca_file`, no longer the system's CA store as well, and refuses
   a server certificate that names the host only in its common name

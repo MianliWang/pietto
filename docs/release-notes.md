@@ -6,6 +6,12 @@ Phase82 freeze, are in the [archive](release-notes-archive.md), unchanged,
 with every heading and anchor. [Upgrading](upgrading.md) lists the changes
 since `0.2.2` in one place, each with the release that made it.
 
+[0.2.7](#reviewing-changes-and-migrating-reports--027) ·
+[0.2.6](#the-external-review-public-alpha-release-notes--026) ·
+[0.2.5](#the-package-compilation-public-alpha-release-notes--025) ·
+[0.2.4](#the-native-switch-public-alpha-release-notes--024) ·
+[0.2.3](#the-02x-freeze-public-alpha-release-notes--023)
+
 ## Reviewing changes and migrating reports — 0.2.7
 
 **Public alpha.** Pietto 0.2.7 adds checked changes, finite recursive
@@ -14,6 +20,17 @@ native wheels for CPython 3.13 and later. Check the
 [support matrix](spec/support-matrix-v1.md) for the combinations with
 receipts. Publication requires the matching files on the versioned GitHub
 pre-release and on PyPI.
+
+Jump to [upgrade steps](#upgrading-from-026), [exports](#export-postgresql-projects-to-cube),
+[package fetching](#pietto-fetch-over-https), [SQLite](#sqlite-adds-joins-value-windows-and-expressions),
+[DuckDB](#duckdb-arrow-supports-more-predicates-expressions-aggregates-and-joins),
+[MySQL](#mysql-project-arithmetic-uses-native-decimal-widths),
+[PostgreSQL](#compute-postgresql-integer-expressions-in-64-bits),
+[capabilities](#check-whether-one-project-query-can-emit-sql),
+[recursion](#express-graph-traversal-in-a-relation),
+[changes](#review-changes-alongside-a-query),
+[migration tools](#review-legacy-sql-and-dbt-reports-offline) or
+[known limitations](#known-limitations-of-027).
 
 ### Breaking changes and repairs against 0.2.6
 

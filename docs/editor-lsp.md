@@ -108,6 +108,16 @@ not.
 
 ## The Pietto extension for VS Code
 
+For Pietto `0.2.7`, the [extension source](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7)
+reads the [vocabulary file](#the-vocabulary-file-alpha) and tests examples
+against a trusted compiler checkout. It includes snippets for change
+blocks and recursive queries. The [extension CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582)
+tested this revision, including the Windows host. The Marketplace
+package `0.4.0` predates this work. The server still comes from the
+Pietto installation selected by the user.
+
+### Earlier extension checks
+
 The Phase75 acceptance used the Pietto extension for VS Code `0.2.0`, commit
 `5484ebdb` of the repository `MianliWang/pietto-vscode-extension`. It starts
 `pietto lsp` through `vscode-languageclient` 9.0.1 and sends its setting
@@ -127,6 +137,10 @@ status that the command exits with, so `main(["lsp"])` runs `pietto lsp`. Its
 name, signature and meaning hold from the freeze release `0.2.3`.
 
 ### The sync script's tool contract (`0.2.3` only)
+
+This historical section is for maintainers reproducing the old Python
+implementation. For the Rust compiler, skip to the
+[packaged vocabulary](#the-vocabulary-file-alpha).
 
 The extension's language sync script, `tests/sync_language.py` in the
 extension repository, depends on the names and files below, and only on

@@ -2,72 +2,59 @@
 
 ## Status
 
-This page states, for each platform, interpreter, target and surface,
-whether Pietto supports it, which release carries that statement and on
-which receipt it rests. It joins the public contracts at the `0.2.x`
-freeze, beside the [compatibility policy](compatibility-policy-v1.md), and
-it is the authority for support claims; the
-[capability page](../capabilities.md) stays a hand-kept snapshot of what
-`check` and `emit-sql` do, of which only the `check`, refused and BLOCKED
-cells that [Refusals](#refusals) relies on are incorporated, at the `0.2.3`
-revision, as the compatibility policy's
-[Scope](compatibility-policy-v1.md#scope) states. The page adds no
-capability: each cell restates
-what the page it links states, narrowed to what a receipt covers. A CI
-skip or candidate code qualifies nothing.
+**Pietto 0.2.7 shipped as a public alpha on 16 December 2026.** The [release record](../decisions.md#publication-of-027-2026-12-16)
+identifies the release commit and its checks. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.7)
+and [PyPI](https://pypi.org/project/pietto/0.2.7/) carry four native wheels.
+Pin `pietto==0.2.7` and check `pietto --version`. Without the pin, a
+machine that cannot use a native wheel may install the older pure Python
+release `0.2.3`.
 
-Each cell has one status:
+Start with [platforms](#interpreters-and-platforms), then check the
+[database version](#targets-and-accepted-releases), [feature](#features-by-target)
+and [execution route](#execution-routes). A release can include a compiler
+feature even when a particular runtime or platform has no qualification.
 
-- **qualified**: a receipt names the release or build, the interpreter and
-  the platform, and the cell claims no more than that receipt ran.
-- **compile-only**: the CLI and `pietto.compiler` run there, as on Windows;
-  no execution route, saved result, job or extra is claimed.
-- **alpha**: the surface stays alpha at the freeze, and its change clause
-  is on the page that the cell links; the cell names its receipt.
-- **not verified**: no receipt qualifies it; it may work, and nothing is
-  promised.
-- **unsupported**: Pietto refuses it, with the code, detail or error that
-  the cell names.
+| Status | What the evidence covers |
+| --- | --- |
+| Qualified | Only the build, interpreter, platform and behavior named by the [receipt](#receipts). |
+| Compile-only | Compiler and CLI only. No execution route, saved result, job or extra is claimed. |
+| Alpha | The linked surface has its own change rules. Its evidence applies within the limits shown. |
+| Not verified | No qualification for this combination. A wheel can install and pass a smoke test here. |
+| Unsupported | No compatible wheel or spelling, or a refusal as described below. |
 
-Each cell also says which release carries it:
+This page is the authority for support claims under the
+[compatibility policy](compatibility-policy-v1.md#scope). The
+[capability guide](../capabilities.md) describes example queries.
+[Refusals](#refusals) explains which historical examples enter the contract.
+A skipped test or a development build alone cannot qualify a release.
 
-- **from 0.2.3**: the freeze release `0.2.3` is the first release that
-  carries the cell as this page states it. Until `0.2.3` is published the
-  cell describes `main`; an earlier release states its own claims in its
-  own pages and [release notes](../release-notes.md).
-- **from 0.2.4**: `0.2.4`, the first release of the native build, is the
-  first release that carries the cell as this page states it; until it is
-  published the cell describes `main`.
-- **from 0.2.5**: `0.2.5`, the first release of package compilation, is
-  the first release that carries the cell as this page states it; until it
-  is published the cell describes `main`.
-- **no release yet**: no release carries the cell, and none is named to
-  carry it yet; the cell says what it waits for.
+### What shipped in 0.2.7
 
-The additions on `main` for `fetch` and manifest sources, dbt and Cube
-export, `to_scipy_coo`, `verify_keys` and `--rewrite-rules v1` (including
-its refusals) have **no release yet**. They wait for the first release
-that includes them. For these additions use the named
-[receipts](#receipts) below, even in a cell shared with an older feature.
-Single-file PostgreSQL integer widening, MySQL and DuckDB project
-Decimal sums and DuckDB same-type Decimal join keys also have **no
-release yet**. For their exact scope see the [numeric guide](../numeric-types.md).
-Use the numeric checks below for these additions. DuckDB v10 covers
-the earlier forms. The [DuckDB Arrow route](duckdb-arrow-route-v1.md#admission)
-also admits additional predicates, DISTINCT, scalar expressions, arithmetic,
-aggregates and JOINs, plus binary and JSON fields. These additions have
-**no release yet**. See [DuckDB emission tests](../../tests/test_sql_duckdb_emission.py),
-[Arrow execution tests](../../tests/test_execution_api_duckdb_arrow.py)
-and [native qualification](../development.md#duckdb-native-qualification)
-for their checks. The earlier receipt covers only the forms tested then.
-Other cells that name no release are `from 0.2.3`.
+| Surface | Published scope | Evidence and limits |
+| --- | --- | --- |
+| Change review | File-local [change blocks](../language.md#change-blocks) and `emit-change` for all four SQL dialects | [Change JSON](cli-json-v1.md#emit-change). Checks and SQL for review only. No database changes are applied. |
+| Recursive relations | [Literal graph walks and bounded source walks](../language.md#recursive-relation-lets) | See [Features by target](#features-by-target) for the differences between files and projects. |
+| `pietto capabilities` | [One query](capability-report-v1.md) in a schema 2 project, PostgreSQL or MySQL | Separate checking and SQL emission results. Execution and result reading stay unknown. |
+| Packages and exports | [Fetch](../project-package.md#fetching-dependencies), the manifest `source` key, the package stream, [dbt](dbt-export-v1.md) and [Cube](cube-export-v1.md) export | Alpha. See the Fetch, dbt 1.12 and Cube 1.8 receipts. Both exporters take PostgreSQL contracts. |
+| Keys and rewrites | [Declared-key checks](../execution.md#declared-key-verification) on PostgreSQL and MySQL, opt-in [rewrite rules](../language.md#rewrite-rules) on PostgreSQL | Declared keys and Rewrites receipts. `verify_keys` defaults to false. The alpha rewrite option defaults to `off`. |
+| Numbers and expressions | Single-file PostgreSQL integer widening, MySQL and DuckDB Decimal sums, DuckDB Decimal join keys of equal precision and scale, and more forms on all four targets | [Numeric guide](../numeric-types.md), [release notes](../release-notes.md), Numeric checks and Dialect checks. Earlier qualification covers only the forms it measured. |
+| Local queries | Additional DuckDB Arrow predicates, expressions, grouping, windows, joins and set operations. SQLite adds join conditions, windows and calendar fields. Both project targets admit verified VALUES without a physical source and 16-byte UUIDs. | [DuckDB](duckdb-arrow-route-v1.md#admission) and [SQLite](sqlite-project-v1.md#admission) describe the limits. The execution routes remain alpha. |
+| Interop | [`to_scipy_coo`](../interop.md#scipy) | Sparse COO receipt. Use the pinned Arrow and SciPy extras. |
+
+The [review tools](../../tools/pietto-review/README.md), including SQL
+import and the local MCP server, are separate source builds. The wheel
+installs the `pietto` CLI. Its `migrate` command works on Pietto source.
+
+For earlier versions see the [release notes](../release-notes.md).
+The support contract starts at `0.2.3`, native wheels at `0.2.4` and
+package-root compilation at `0.2.5`.
 
 ## Interpreters and platforms
 
-From `0.2.4` Pietto ships only native wheels: one `cp313-abi3` wheel for
-each platform below, which installs on CPython 3.13 or later (PL.149 (2)), and
-no sdist (PL.143 (7)). Each wheel builds its native code, its SQLite and its DuckDB
-engine in. From 0.2.4:
+Pietto ships one `cp313-abi3` wheel per platform below and no source
+distribution. The native wheels require GIL-enabled CPython 3.13 or later
+and include SQLite and DuckDB. The tables distinguish wheel availability, CI coverage and qualified uses. A platform without a matching wheel
+cannot install the pinned release.
 
 | Platform | Wheel | Status |
 | --- | --- | --- |
@@ -78,28 +65,25 @@ engine in. From 0.2.4:
 | Linux with musl or with glibc before 2.28, macOS x86-64, Windows arm64 and other architectures | none | unsupported: no wheel from `0.2.4` on; an installer finds `0.2.3`'s pure wheel or installs nothing; pip 26.1.1 and uv 0.11.19 resolve to that wheel on each, measured offline |
 | Free-threaded CPython, such as `3.14t`, and another Python implementation | none | unsupported: the wheels need CPython's stable ABI with the GIL; an installer finds `0.2.3`'s pure wheel or installs nothing; pip 26.1.1 resolves to it on CPython 3.14t, measured offline, and other implementations were not measured |
 
-| Interpreter | Linux x86-64 | Windows x86-64 | macOS | Linux aarch64 and other architectures |
+| Interpreter | Linux x86-64 | Windows x86-64 | macOS arm64 | Linux aarch64 |
 | --- | --- | --- | --- | --- |
-| CPython 3.12 | unsupported, from 0.2.4: the wheels declare `Requires-Python: >=3.13` (PL.149 (2)), so an installer resolves to `0.2.3`, whose cells cover it (qualified: compiler and CLI, CI on 3.12.14) | as on Linux (`0.2.3`: compile-only, CI on 3.12.10) | as on Linux | as on Linux |
+| CPython 3.12 | Unsupported since 0.2.4. An unpinned install may resolve to 0.2.3, whose compiler and CLI ran on 3.12.14. | Unsupported since 0.2.4. Version 0.2.3 covered compilation on 3.12.10. | Unsupported | Unsupported |
 | CPython 3.13 | qualified: compiler and CLI (CI, 3.13.15; Gate 2, 3.13.13) | compile-only (CI, 3.13.15) | not verified | not verified |
 | CPython 3.14 | qualified: compiler and CLI (CI, 3.14.10); its extras, SQLite build, `save` and R2 not verified, stated only as measured (P04) | not verified: Windows is claimed on 3.13 only; CI's `Windows 3.14` job runs the Windows tests on 3.14.10, which qualifies nothing | not verified | not verified |
-| CPython 3.15 and later | not verified, from 0.2.4: the abi3 wheel installs, and nothing is verified there; the command line's usage text is that of CPython 3.14.10 ([Python compile API](python-compile-api-v1.md#equality-law)), and `pietto.toml` and other TOML inputs are read as CPython 3.13's `tomllib` reads them (TOML 1.0) | as on Linux x86-64, not verified | not verified | not verified |
+| CPython 3.15 and later | Not verified. The wheel tag permits later GIL-enabled CPython versions. CLI usage follows 3.14.10 and TOML follows 3.13 (TOML 1.0). | Not verified | Not verified | Not verified |
 | CPython 3.11 and older | unsupported: the distribution declares `requires-python = ">=3.13"` (`0.2.3`: `">=3.12"`), so an installer refuses it | unsupported, as on Linux | unsupported, as on Linux | unsupported, as on Linux |
 | Another Python implementation | unsupported, from 0.2.4: no wheel (see above) | as on Linux | as on Linux | as on Linux |
 
-On every interpreter the native build answers as CPython 3.13.13, the
-reference interpreter, where the pure build followed the interpreter it
-ran on, in the cells that the release notes of `0.2.4` list
-(a `Timestamp` at `24:00:00`, and module import names and R2's `purpose`, read with Unicode 15.1's tables); the command line's usage text still
-follows the interpreter's own `argparse`, as the
-[Python compile API](python-compile-api-v1.md#equality-law) states.
+The native build uses CPython 3.13.13 as the reference for the time and
+Unicode cases listed in the `0.2.4` [release notes](../release-notes.md).
+Usage text follows the [CLI rules for the running interpreter](python-compile-api-v1.md#equality-law).
 
-The compiler and CLI are `check`, `emit-sql`, `fmt` and `explain` of
-single files and projects, `migrate` of one file and the diagnostic
-protocol of `lsp`, with `pietto.compiler`; the rest of `lsp` is alpha
-([Features by target](#features-by-target)).
-The surfaces beyond them narrow as follows; a surface not named on a
-platform is not verified there.
+Compiler and CLI coverage includes `check`, `emit-sql`, `fmt` and `explain`
+for files and projects, `migrate` for files, `pietto.compiler` and the
+diagnostic protocol of `lsp`. For additions in `0.2.7` use the scope and
+tests under [Features by target](#features-by-target) and [Receipts](#receipts).
+Platform-specific restrictions below also apply. An unlisted combination
+is unverified.
 
 | Surface | Linux x86-64 | Windows x86-64 | macOS and other platforms |
 | --- | --- | --- | --- |
@@ -109,7 +93,7 @@ platform is not verified there.
 | Saved results, relay, jobs and R2 | alpha on CPython 3.13.13 over the PostgreSQL routes (MySQL: [Features by target](#features-by-target)), with the wheel's own SQLite build and ext4 mounted read-write (Gate 2; Qualified 3.13 beside it); CPython 3.14 not verified, although from 0.2.4 the SQLite build check passes on every interpreter | unsupported: reading a workspace or saved-result name from `pietto.execution` raises `ModuleNotFoundError` for `fcntl`, as in `0.2.3` ([known limitations](../execution.md#known-limitations)); `create_reference_sink` and `ReferenceSinkDescriptor` import, and a call refuses with `PIE-R1009` (`RequestRejected`) | unsupported on Linux aarch64, from 0.2.4: the job store refuses its SQLite build (`WORKSPACE_PROFILE_SQLITE`) where `0.2.3` accepted a qualified ext4 mount (L3's rehearsal run `47816895531`; PL.148 (4)), a difference that the release notes of `0.2.4` list; on macOS refused with `WORKSPACE_PROFILE_PLATFORM`, as in `0.2.3`; elsewhere not verified |
 | `duckdb_arrow` | alpha on CPython 3.13.13 with glibc 2.28 or later (DuckDB v10); CPython 3.14 not verified | not verified | not verified |
 | `sqlite_file` | alpha on CPython 3.13.13 with the wheel's own SQLite build, the measured build (SQLite native); any other build unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` | unsupported: `PIE-R2002` `SQLITE_BUILD` |
-| SQLite SQL run in process by the native cells | qualified on the measured build under CPython 3.13.13 (SQLite native) | not verified | not verified |
+| SQLite SQL run in process by the native cells | Qualified on the interpreter build under CPython 3.13.13 (SQLite native). See the two [SQLite builds](#targets-and-accepted-releases). | Not verified | Not verified |
 | `pietto fetch`, local directories and https locations | alpha on CPython 3.13 and 3.14 (Fetch), its https cases against a loopback server with a test CA; the manifest's `source` key is checked on every platform | unsupported: refused before any location or CA file is read (`fetch_destination`) | command unverified. The Linux aarch64 and macOS arm64 jobs cover the crate, including its transport |
 | `pietto.interop` with an `interop-*` extra | qualified on CPython 3.13 with glibc 2.28 or later, only with the pins of its [table](../interop.md#installing), on the batches that its receipts build (CI, DEP); beside a route's extra not verified ([Features by target](#features-by-target)) | not verified: CI runs only the interop tests that need no PyArrow | not verified |
 
@@ -122,18 +106,24 @@ system; the macOS arm64 wheel adds none, since macOS is not verified.
 
 ## Targets and accepted releases
 
-Each family has one set of accepted releases. At the freeze each set holds
-one release. An emission contract names one release of its family; a
-contract that names another is BLOCKED with `PIE-B1003`
-`target_release_not_reviewed`. How a release joins a set, and what its SQL
-must then equal, is the [compatibility policy](compatibility-policy-v1.md)'s.
+Pietto 0.2.7 accepts one release per target family. A contract naming a
+different release of the selected family is BLOCKED with `PIE-B1003`
+`target_release_not_reviewed`. The [compatibility policy](compatibility-policy-v1.md)
+sets the rules for adding a target release and comparing its SQL.
 
 | Family | Accepted releases | Identity | Contract target | Receipt |
 | --- | --- | --- | --- | --- |
 | PostgreSQL | 18.6 | server 18.6, image `postgres:18.6-bookworm` by the digests in `tests/phase66_target_pins.json` | `{"family": "postgres", "release": "18.6"}` | Targets, DEP, Gate 2 |
 | MySQL | 8.4.12 | server 8.4.12, image `container-registry.oracle.com/mysql/community-server:8.4.12` by the digests in `tests/phase66_target_pins.json` | `{"family": "mysql", "release": "8.4.12"}` | Targets, MC families, MySQL witness |
 | DuckDB | 2.0.1 | the engine built into the wheel, with `pyarrow==26.0.1`; it reports `v2.0.1` with source id `8d78114e90` ([pin facts](duckdb-arrow-route-v1.md#duckdb-201-pin-facts-d7932)) | `{"family": "duckdb", "release": "2.0.1"}` | DuckDB v10 |
-| SQLite | 3.53.1 as its exact build | source id `2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9` and the 46 compile options of `QUALIFIED_SQLITE_BUILD` in `rust/crates/pietto-sql/src/sql/sqlite.rs`, with the release recipe's `COMPILER=gcc-14.2.1 20250110 (Red Hat 14.2.1-11)`; from 0.2.4 the wheel's own SQLite is that build on Linux x86-64 | `{"family": "sqlite", "release": "3.53.1"}` | SQLite native |
+| SQLite | 3.53.1 with exact build checks | Source ID `2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9` and 46 compile options. See below. | `{"family": "sqlite", "release": "3.53.1"}` | SQLite native |
+
+The [SQLite target tests](../development.md#sqlite-target-validation) use
+the interpreter library in [the Python fixture](../../tests/_pietto_sql_sqlite.py)
+with `COMPILER=clang-22.1.3`. The `sqlite_file` route uses
+[the wheel's library](../../rust/crates/pietto-sql/src/sql/sqlite.rs)
+with `COMPILER=gcc-14.2.1 20250110 (Red Hat 14.2.1-11)` on Linux x86-64.
+The other compile options match. A version string by itself qualifies neither build.
 
 Each extra pins exact releases, which the [execution guide](../execution.md#install)
 and the [interop guide](../interop.md#installing) list. An environment with
@@ -148,20 +138,32 @@ When an existing extra's pin may move is the compatibility policy's.
 
 | Surface | PostgreSQL 18.6 | MySQL 8.4.12 | DuckDB 2.0.1 | SQLite 3.53.1 |
 | --- | --- | --- | --- | --- |
-| `check` | qualified, the same for every target (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
-| Single-file `emit-sql FILE --dialect` | qualified (CI, Gate 2) | qualified (CI, Gate 2), with the refusals of [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks refused at the `0.2.3` revision | unsupported: `--dialect` takes `postgres`, `mysql` or `sqlite`, so `--dialect duckdb` is a usage error (exit 2), and a single file refuses `duckdb.arrow` with `PIE-S2306` | qualified for the forms of [SQLite single files](../language.md#sqlite-single-files) on the measured build (SQLite native); CI checks the same SQL text elsewhere, where no build is qualified |
-| Project `emit-sql --project` | qualified (CI, Gate 2, Targets), with the [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks BLOCKED at the `0.2.3` revision | qualified (Targets, MC families, PFX E4B count), MC's families and E4B's cells included, the `count`s of an operation that M1-4 opens by PFX E4B count alone, with the [Refusals](#refusals) and the forms that the [capability page](../capabilities.md) marks BLOCKED at the `0.2.3` revision | qualified for the DuckDB v10 forms of the [DuckDB Arrow route](duckdb-arrow-route-v1.md#admission), with the unreleased additions described above. Other forms BLOCKED | qualified for the forms of [SQLite project mode](sqlite-project-v1.md#admission) (SQLite native); its three forms with no PostgreSQL reference and its JOINs on `Bool` keys rest on native cells alone ([qualification](sqlite-project-v1.md#qualification)) |
+| `check` | qualified, dialect-independent (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
+| Single-file `emit-sql FILE --dialect` | Qualified within [single-file limits](../capabilities.md) (CI, Gate 2) | Qualified within single-file limits (CI, Gate 2) | Unsupported. The command rejects this dialect with exit 2. A single-file `duckdb.arrow` source gives `PIE-S2306`. | Qualified for [SQLite single files](../language.md#sqlite-single-files) on the measured build (SQLite native) |
+| Project `emit-sql --project` | Qualified for the tested forms (CI, Gate 2, Targets) | Qualified for the tested forms (Targets, MC families, PFX E4B count). [FULL JOIN](../language.md#mysql-project-full-join) takes direct, supported cross-input equalities. | Qualified for the [forms in DuckDB v10](duckdb-arrow-route-v1.md#admission). See [0.2.7 additions](#what-shipped-in-027) for later forms. | Qualified for the measured [SQLite forms](sqlite-project-v1.md#admission). Some cases, including Boolean join keys, have [native evidence only](sqlite-project-v1.md#qualification). |
+| [`emit-change`](cli-json-v1.md#emit-change) | One named change in a file or selected project module | Same | Same, including single files | Same |
+| [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Explicit-module project | Explicit-module project | Explicit-module project |
+| Recursive `let` over source columns | Explicit-module project, `union all limit` with depth 0–8 | Same | Same | Unsupported. The generated joins and set operation are outside project admission. |
+| [`capabilities --project`](capability-report-v1.md) | One schema 2 query and its contract | Same | Unsupported CLI choice, exit 2 | Unsupported CLI choice, exit 2 |
 | `--rewrite-rules v1` of project `emit-sql`, `compile_sql` and `compile_all_sql` | alpha ([rewrite rules](../language.md#rewrite-rules), Rewrites); rule set `v1` holds R1, `not in` as guarded NOT EXISTS reads, and R3, a DISTINCT over distinct input as a plain SELECT | unsupported: BLOCKED `PIE-B1003` `rewrite_rules_not_admitted_on_target` | as MySQL | as MySQL |
 | [Cube export](cube-export-v1.md) | alpha, stdout YAML on Linux x86-64 (Cube 1.8) | unsupported | unsupported | unsupported |
-| `execute()` with the deployment premise's `verify_keys=True` | opt-in for joined aggregations over `postgres_rows` or `postgres_adbc` (Declared keys) | opt-in over `mysql_rows` (Declared keys) | no such switch | automatic key checks for joined aggregations |
+| `execute()` with the deployment premise's `verify_keys=True` | Opt-in for joined aggregations over `postgres_rows` or `postgres_adbc` (Declared keys) | Opt-in over `mysql_rows` (Declared keys) | Automatic checks for joined aggregations and keys required by ordered aggregates | Automatic checks for joined aggregations and keys used for sum or order proofs |
 | `pietto export-dbt` | alpha ([dbt export](dbt-export-v1.md#status)): on Linux x86-64 with dbt Core `1.12` (dbt-core `1.12.8`, dbt-postgres `1.11.0`), its package parsed and built with the `view` and `table` materializations, in dbt's default mode and under `--warn-error` (dbt 1.12); another dbt minor or materialization is not verified; written on Linux and Windows, refused on macOS | unsupported: the contract must be PostgreSQL's (`emission_contract_schema`) | unsupported: as MySQL | unsupported: as MySQL |
 | Execution routes with `compile_query` and `execute` | `postgres_rows`, `postgres_adbc`: qualified ([Execution routes](#execution-routes)) | `mysql_rows`: qualified | `duckdb_arrow`: alpha (DuckDB v10; [status](duckdb-arrow-route-v1.md#status)) | `sqlite_file`: alpha (SQLite native; [status](sqlite-project-v1.md#status)) |
 | Query bundles (`export_bundle`, `load_bundle`) | qualified (Gate 2) | qualified (Gate 2, MySQL witness) | unsupported: `PIE-R1004` `DUCKDB_BUNDLE_ENTRY` | unsupported: `PIE-R1004` `SQLITE_BUNDLE_ENTRY` |
-| `save`, `save_recoverable`, `recover`, `relay_live` and jobs | alpha (Gate 2; Qualified 3.13 beside it; [saved-result API](../execution.md#saved-result-api)) | not verified: no receipt runs them on MySQL; R2 refuses the forms of [Refusals](#refusals), and an R2 attempt whose first page holds a form that R2 does not read ends `FAILED` with no public reason ([known limitations](../execution.md#known-limitations)) until MC2 measures it again: no release yet | unsupported: `PIE-R1003` ([DuckDB Arrow route](../execution.md#duckdb-arrow-route)) | unsupported: `PIE-R1003` ([SQLite file route](../execution.md#sqlite-file-route)) |
+| `save`, `save_recoverable`, `recover`, `relay_live` and jobs | alpha (Gate 2; Qualified 3.13 beside it; [saved-result API](../execution.md#saved-result-api)) | not verified: no receipt runs them on MySQL; R2 refuses the forms of [Refusals](#refusals), and an R2 attempt whose first page holds a form that R2 does not read ends `FAILED` with no public reason ([known limitations](../execution.md#known-limitations)) | unsupported: `PIE-R1003` ([DuckDB Arrow route](../execution.md#duckdb-arrow-route)) | unsupported: `PIE-R1003` ([SQLite file route](../execution.md#sqlite-file-route)) |
 | TLS | qualified: `require` with SCRAM-SHA-256, which without a caller's `ca_file` encrypts but does not verify the server, and with one verifies the server's certificate and host name against it (DEP; [TLS](#tls)) | qualified: one profile, a caller's CA with certificate and server-identity verification (MySQL witness; [TLS](#tls)) | —: in process, with no connection | —: in process, with no connection |
 | `pietto.interop` | the functions of the five extras are qualified on the batches that their receipts build, on the platforms above (CI, DEP, Sparse COO; [field admission](../interop.md#field-admission)); a `postgres_rows` or `postgres_adbc` batch, with the route's extra beside an interop extra, is not verified: it is expected to work but not tested on its own ([installing](../interop.md#installing)) | as PostgreSQL, for a `mysql_rows` batch | as PostgreSQL, for a `duckdb_arrow` batch | as PostgreSQL, for a `sqlite_file` batch |
 | `pietto lsp` | qualified: the diagnostic protocol (CI); alpha (CI): partial analysis, the five editor-only messages, formatting of the open buffer, document symbols, workspace symbols, import links, completion, hover and definition ([editor support](../editor-lsp.md)) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | The VS Code extension | [Repository CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582) checks the [language sync](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7) with Pietto `0.2.7`. This evidence applies to that extension commit. The [published extension](../editor-lsp.md#the-pietto-extension-for-vs-code) `0.4.0` requires Pietto `0.1.10` or later. Its separate CI covered through `0.2.2`. See [vocabulary sync](../editor-lsp.md#the-vocabulary-file-alpha). | as PostgreSQL | as PostgreSQL | as PostgreSQL |
+
+A successful [change report](cli-json-v1.md#emit-change) still says
+`catalog: not_read` and `execution: not_run`. Its SQL includes literal values.
+It gives no evidence of binding, permissions or the rows affected.
+For recursion, `union distinct` over literals returns reachable vertices
+once. `union all limit N` keeps paths through the inclusive depth.
+Source walks expand to joins and UNION ALL, so their depth limit does
+not bound the number of returned rows.
 
 ## Execution routes
 
@@ -222,16 +224,13 @@ common name. The MySQL witness's six cases ran through it.
 
 ## Refusals
 
-Each form below is unsupported on the targets named, with the code or detail
-that Pietto reports and the page that documents it. A refusal that `check`
-makes holds for every target. Forms marked *no spelling* have no syntax or
-API, so nothing accepts them. The [capability page](../capabilities.md)
-lists further forms that a target refuses, in its `check`, refused and
-BLOCKED cells; each is unsupported as its cell states at the `0.2.3`
-revision, which the compatibility policy's
-[Scope](compatibility-policy-v1.md#scope) incorporates, and this list does
-not repeat them. Where such a cell and a contract page differ, the
-contract page governs.
+A refusal during `check` holds for every target. *No spelling* means that
+there is no syntax or API for the feature. For additional examples see
+[capabilities by mode](../capabilities.md). The
+[compatibility policy](compatibility-policy-v1.md#scope) incorporates the
+relevant `check`, refused and BLOCKED examples from the `0.2.3` revision.
+Later releases can open a refusal under that policy. The current contract
+page for a feature governs when a historical example differs.
 
 | Form | Targets | Refusal | Documented in |
 | --- | --- | --- | --- |
@@ -240,9 +239,9 @@ contract page governs.
 | Nested results | single files | check `PIE-S2801` | [Nested relations](../language.md#nested-relations-collect-and-unnest) |
 | Nested results on `postgres_adbc` | PostgreSQL | `PIE-R1003` `COLLECTION_ROUTE` before any connection | [Bounded Collect and Unnest](../execution.md#bounded-collect-and-unnest) |
 | Grouping extensions (ROLLUP, CUBE, GROUPING SETS) | all | *no spelling*: `group by rollup(...)` is `PIE-P1000` | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
-| Automatic fan-out repair or reaggregation | all | an aggregate that may read rows a JOIN repeats is refused: `PIE-S2333` in projects, or `PIE-S2381` after `PIE-S2312` in a project relation that mixes an aggregate with another projection without GROUP BY; `PIE-S2381` in single files; `count()`, `min`, `max` and `count_distinct` are never refused | [Aggregates and grouping](../language.md#aggregates-and-grouping), [diagnostics](diagnostics.md#semantic-diagnostics) |
+| Automatic fan-out repair or reaggregation | all | an aggregate that may read rows a JOIN repeats is refused: `PIE-S2333` in projects, or `PIE-S2381` after `PIE-S2312` in a project relation that mixes an aggregate with another projection without GROUP BY; `PIE-S2381` in single files; `count()`, `min`, `max` and `count_distinct` are exempt from this fan-out check | [Aggregates and grouping](../language.md#aggregates-and-grouping), [diagnostics](diagnostics.md#semantic-diagnostics) |
 | A public aggregate state | all | *no spelling*: an aggregate gives its finished value only, and an aggregate inside another is check `PIE-S2311` | [Aggregates and grouping](../language.md#aggregates-and-grouping), [Deferred subjects](../roadmap.md#deferred-subjects) |
-| A package-root project (`schema_version = 4`) beyond `check --project`, `emit-sql --project`, `explain --project` (the root package's relation columns), `fmt --project` (the root package's modules), `pietto lsp`, `compile_sql`, `compile_all_sql`, and `compile_query` with `execute()` as on schema 2 | all | from 0.2.5: `export_bundle`, saved results and jobs (`save`), `relay_live` and R2 (`save_recoverable`, `recover`) `RequestRejected` `PIE-R1004` `PACKAGE_ROOT_ENTRY` (a DuckDB or SQLite query's `export_bundle` keeps its route's detail); `schema_version = 3` `config_schema`; a dependency package's table or query `emission_selector` | [Compiling a package-root project](../project-package.md#compiling-a-package-root-project) |
+| A dependency's table or query selected for project SQL, or a package-root statement used for a bundle, saved results, jobs, relay or R2 | Package roots (schema 4) | A dependency selector gives `emission_selector`. Unsupported execution entries give `PIE-R1004` `PACKAGE_ROOT_ENTRY`. DuckDB and SQLite bundles retain their route-specific detail. Schema 3 as a project gives `config_schema`. | [Compiling a package-root project](../project-package.md#compiling-a-package-root-project) |
 | A built-in table function other than `generate_series(Int, Int, Int)`, and a user-written table function | all | check `PIE-S2373` in projects; a single file refuses every table function with `PIE-S2352` | [Relation blocks](../language.md#relation-blocks-and-relation-references) |
 | `generate_series(Int, Int, Int)` | MySQL, DuckDB and SQLite projects | MySQL BLOCKED `PIE-B1003` `table_function_not_admitted_on_target`; DuckDB and SQLite BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` or `sqlite_relation_shape_not_admitted`, beside the details that the statement's shape draws, such as `duckdb_source_count_not_admitted` or `sqlite_source_count_not_admitted` when it is the only input | [Relation blocks](../language.md#relation-blocks-and-relation-references), [DuckDB compile refusals](duckdb-arrow-route-v1.md#compile-refusals), [SQLite compile refusals](sqlite-project-v1.md#compile-refusals) |
 | A PostgreSQL extension function, such as `similarity` | all | check `PIE-S2103` `Unknown function` | [diagnostics](diagnostics.md#semantic-diagnostics) |
@@ -252,31 +251,31 @@ contract page governs.
 | `Decimal` division | all projects | a SELECT item that reads the quotient: check `PIE-S2333` at the relation; a quotient elsewhere, as in a `where`, passes check and is BLOCKED `PIE-B1003`: `expression_evidence_unavailable` on PostgreSQL and MySQL, `duckdb_relation_shape_not_admitted` on DuckDB, `sqlite_relation_shape_not_admitted` on SQLite | [Emission rules](../project-package.md#emission-rules) |
 | `avg` of a `Decimal` | PostgreSQL and MySQL projects | grouped or whole-relation: BLOCKED `PIE-B1004` `decimal_aggregate_range_proof_missing`; in a window: PostgreSQL `PIE-B1004` `decimal_aggregate_range_proof_missing`, MySQL `PIE-B1003` `window_aggregate_approved_non_support_on_mysql` | [Aggregates and grouping](../language.md#aggregates-and-grouping), [Emission rules](../project-package.md#emission-rules) |
 | `round` of a `Float` with digits | all | check `PIE-S2104` | [Expressions](../language.md#expressions) |
-| JOIN conditions outside the [admitted forms](duckdb-arrow-route-v1.md#admission), `Decimal` keys of different precision or scale, windows, set operations and a table that reads another | DuckDB | BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
-| `Int` division or remainder without the [required range proof](duckdb-arrow-route-v1.md#arithmetic), `Decimal` arithmetic needing more than 38 digits and nested arithmetic in a SELECT item | DuckDB | BLOCKED `PIE-B1003` `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
-| Arithmetic outside a SELECT item | DuckDB | BLOCKED `PIE-B1003`: `duckdb_filter_not_admitted` in a `where`; `duckdb_aggregate_not_admitted` in an aggregate's argument; `duckdb_order_not_admitted` as an `order by` key, or `duckdb_relation_shape_not_admitted` (rule 5) when the key names an arithmetic output; `duckdb_relation_shape_not_admitted` in a `let`, a derived table or a JOIN `on`; in a `having`, check `PIE-S2327` as below | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
-| `sum` of a `Decimal` over JOIN rows and `avg` of a `Decimal` | DuckDB | BLOCKED `PIE-B1003` `duckdb_aggregate_not_admitted`. In a window, as for every window, `duckdb_relation_shape_not_admitted` and `duckdb_projection_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
+| Unsupported JOIN conditions or Decimal keys of different precision or scale | DuckDB | BLOCKED `PIE-B1003` `duckdb_relation_shape_not_admitted`. Supported [multi-stage queries](duckdb-arrow-route-v1.md#multiple-stages) include windows, set operations and derived tables. | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
+| Integer division or remainder with a possibly zero divisor, or Decimal arithmetic needing more than 38 digits | DuckDB | BLOCKED `PIE-B1003` `duckdb_projection_not_admitted` for a direct projection. Admitted integer operations check overflow at execution. | [Arithmetic](duckdb-arrow-route-v1.md#arithmetic) |
+| A computed filter operand such as `-amount > 3` or a final sort key such as `order by -amount` | DuckDB | BLOCKED `PIE-B1003` `duckdb_filter_not_admitted` or `duckdb_order_not_admitted`. Integer expressions can feed supported aggregate inputs and window keys. | [Multiple stages](duckdb-arrow-route-v1.md#multiple-stages) |
+| `sum` of a Decimal over joined rows, or Decimal `avg` | DuckDB | A direct aggregate gives `PIE-B1003` `duckdb_aggregate_not_admitted`. A window or derived table cannot bypass the single-read limit on Decimal sums. | [Multiple stages](duckdb-arrow-route-v1.md#multiple-stages) |
 | A `having` over a `Date`, `Timestamp` or `Decimal` output | DuckDB | BLOCKED `PIE-B1003` `duckdb_filter_not_admitted` | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
-| `UUID` and nested fields, `--literal-policy bind-safe`, and the other forms that the route's compile refusals list | DuckDB | BLOCKED with the detail that [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) gives | [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
+| Nested fields, `--literal-policy bind-safe`, or UUID operations outside direct reads, binding, NULL tests and equality or inequality | DuckDB | BLOCKED with the applicable detail. A UUID input column uses network-order 16-byte fixed-size binary. | [Admission](duckdb-arrow-route-v1.md#admission), [Compile refusals](duckdb-arrow-route-v1.md#compile-refusals) |
 | Bundles; saved results, relay, jobs and R2 | DuckDB | `PIE-R1004` `DUCKDB_BUNDLE_ENTRY`; `PIE-R1003` | [DuckDB Arrow route](../execution.md#duckdb-arrow-route) |
-| Single-file DuckDB | DuckDB | `--dialect duckdb` is a usage error (exit 2); `duckdb.arrow` in a single file is `PIE-S2306` | [DuckDB local path](../capabilities.md#duckdb-local-path) |
+| Single-file DuckDB query SQL | DuckDB | `emit-sql FILE --dialect duckdb` is a usage error (exit 2). A `duckdb.arrow` source in a single file gives `PIE-S2306`. Use `emit-change` for a change block. | [DuckDB local path](../capabilities.md#duckdb-local-path) |
 | Another DuckDB release | DuckDB | BLOCKED `PIE-B1003` `target_release_not_reviewed`. From `0.2.4`, the wheel uses its bundled engine. An installed `duckdb` package is ignored. | [DuckDB Arrow route](../execution.md#duckdb-arrow-route) |
-| asof JOINs, relationship matches and `on` forms outside field `==` and `same_value` matches joined by `and` | SQLite projects | BLOCKED `PIE-B1003` `sqlite_join_not_admitted` (rule 5a) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
-| A JOIN to a query or relation `let` | SQLite projects | BLOCKED `PIE-B1003` `sqlite_relation_shape_not_admitted` (rule 5) beside `sqlite_join_not_admitted` (rule 5a) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
-| `any` and `not any` | SQLite projects | BLOCKED `PIE-B1003` `sqlite_relation_shape_not_admitted` (rule 5), `sqlite_source_count_not_admitted` (rule 6) and `sqlite_expression_not_admitted` (rule 9) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
-| `qualify`; a window over joined rows | SQLite projects | BLOCKED `PIE-B1003` `sqlite_relation_shape_not_admitted` (rule 5), beside `sqlite_window_not_admitted` (rule 5b) for a ranking function over joined rows | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
-| A window `avg` outside a cumulative or whole-partition frame, named windows, windows over grouped rows, and `count()` with no partition or order key in a frame other than the empty window's | SQLite projects | BLOCKED `PIE-B1003` `sqlite_window_not_admitted` (rule 5b); over grouped rows beside rules 5 and 11 | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
-| A window `sum` outside a cumulative or whole-partition frame | SQLite projects | BLOCKED `PIE-B1003` `sqlite_window_sum_frame_not_admitted` (rule 5c) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
-| Binary `Float` arithmetic, `/`, `%`, binary arithmetic that reads a parameter, and a `Text` literal that holds NUL | SQLite projects | BLOCKED `PIE-B1003` `sqlite_expression_not_admitted` (rule 9) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
+| ASOF, relationship matches and unsupported JOIN conditions | SQLite projects | BLOCKED `PIE-B1003` `sqlite_join_not_admitted`. Direct comparisons include inequalities and `same_value` on supported matching types, combined with `and` or `or`. | [Admission](sqlite-project-v1.md#admission) |
+| A JOIN to a computed relation outside the admitted input forms | SQLite projects | BLOCKED `PIE-B1003` `sqlite_relation_shape_not_admitted` or `sqlite_join_not_admitted`. Admitted typed VALUES may appear on either side. | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
+| A relation read in `where any(c.id == orders.id for c in customers)` | SQLite projects | BLOCKED `PIE-B1003` `sqlite_relation_shape_not_admitted` (rule 5), `sqlite_source_count_not_admitted` (rule 6) and `sqlite_expression_not_admitted` (rule 9) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
+| A window over joined rows, or a `qualify` outside tests on selected integer windows | SQLite projects | BLOCKED `PIE-B1003` `sqlite_relation_shape_not_admitted`. A ranking function on joined rows can also give `sqlite_window_not_admitted`. | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
+| A moving window `avg`, a grouped window or a disallowed frame on a keyless `count()` | SQLite projects | BLOCKED `PIE-B1003` `sqlite_window_not_admitted`. Named and inline windows over one source can use supported keys. | [Admission](sqlite-project-v1.md#admission) |
+| A window `sum` without a cumulative frame, a whole partition or a proved finite ROWS frame | SQLite projects | BLOCKED `PIE-B1003` `sqlite_window_sum_frame_not_admitted` | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
+| Binary Float arithmetic, binary arithmetic reading a parameter, or a Text literal containing NUL | SQLite projects | BLOCKED `PIE-B1003` `sqlite_expression_not_admitted`. Integer division and remainder need a nonzero divisor and safe bounds. | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
 | `Int` arithmetic that no range proves, which other targets guard at run time | SQLite projects | BLOCKED `PIE-B1004` `int_arithmetic_range_proof_missing` (rule 9b) | [Compile refusals](sqlite-project-v1.md#compile-refusals) |
 | Arithmetic in `having` and `abs` in an aggregate's argument | all | check `PIE-S2327` and `PIE-S2315` respectively | [SQLite projects](../language.md#sqlite-projects), [Deferred subjects](../roadmap.md#deferred-subjects) |
 | Bundles; saved results, relay, jobs and R2 | SQLite | `PIE-R1004` `SQLITE_BUNDLE_ENTRY`; `PIE-R1003` | [SQLite file route](../execution.md#sqlite-file-route) |
-| Another SQLite build or platform | SQLite | `PIE-R2002` `SQLITE_BUILD` before any file opens | [SQLite file route](../execution.md#sqlite-file-route) |
+| A different SQLite build or a platform other than Linux x86-64 | `sqlite_file` execution | `PIE-R2002` `SQLITE_BUILD` before any file opens | [SQLite file route](../execution.md#sqlite-file-route) |
 | `Text` that holds NUL | SQLite projects | a literal: BLOCKED `PIE-B1003` `sqlite_expression_not_admitted`; a parameter: `PIE-R1006` `BINDING_PARAMETER:<i>:<tag>`; a stored value: `PIE-R2007` `SQLITE_SOURCE_VALUES` | [Differences from PostgreSQL and MySQL](sqlite-project-v1.md#differences-from-postgresql-and-mysql), [Execution](sqlite-project-v1.md#execution) |
 | A SQLite capability-facts profile for editors | SQLite | *no spelling* | [Deferred subjects](../roadmap.md#deferred-subjects) |
-| A project `sum` of an `Int` outside the forms of MC's families | MySQL projects | BLOCKED `PIE-B1004` `sum_int_aggregate_range_proof_missing`; of `Int` arithmetic that may leave 64 bits (`sum(qty * 2)`), `PIE-B1002` `arithmetic_outside_physical_range` | [MySQL project sum(Int) forms](../language.md#mysql-project-sumint-forms), [capability page](../capabilities.md) |
+| A direct integer field sum outside the guarded forms | MySQL projects | BLOCKED `PIE-B1004` `sum_int_aggregate_range_proof_missing`. Admitted signed expressions such as `sum(qty * 2)` check the arithmetic and guard the final sum. | [MySQL project sum(Int) forms](../language.md#mysql-project-sumint-forms) |
 | `Float` arithmetic and signs outside E4's cell and E4B's cells, in a JOIN `on` and beside a header parameter's `*` among them | MySQL projects | BLOCKED `PIE-B1003`: `float_literal_operands_required` for `+`, `-` and `*`; `unary_sign_requires_int_operand` for a sign; `float_division_not_realized` for `/`; `float_remainder_exact_binary64_not_realized` for `%` outside its one cell | [E4B's cells](../language.md#mysql-float-wider-cells), [capability page](../capabilities.md) |
-| FULL JOIN | MySQL projects | BLOCKED `PIE-B1003` `mysql_full_join_approved_non_support` | [Aggregates and grouping](../language.md#aggregates-and-grouping) |
+| FULL JOIN on an inequality, a disjunction or a null-safe test | MySQL projects | BLOCKED `PIE-B1003` `mysql_full_join_approved_non_support`. Supported direct cross-input equalities joined by `and` can emit SQL. | [MySQL project FULL JOIN](../language.md#mysql-project-full-join) |
 | `stddev` of an `Int` | MySQL | BLOCKED `PIE-B1003` `stddev_int_not_admitted_on_target` in projects; refused `PIE-B1000` in single files | [Emission rules](../project-package.md#emission-rules) |
 | R2 (`save_recoverable`, `recover`) of a form that `0.1.11` refused, of the forms opened since, and of MC's and E4B's forms | MySQL | `PIE-R1004` `PUBLIC_R2_UNQUALIFIED_FORM` before any workspace access or connection; it is R2's last check, so a query that an earlier one refuses keeps that refusal (`PUBLIC_R2_PAIRED_FORM`, `PUBLIC_R2_STATEMENT_SNAPSHOT` for `now()`, `REFINEMENT_COMPARISON_DOMAIN`, `MEANING_OUTPUT`) | [Known limitations](../execution.md#known-limitations) |
 | R2 of a paired form | MySQL | `PIE-R1004` `PUBLIC_R2_PAIRED_FORM` | [Saved-result API](../execution.md#saved-result-api) |
@@ -301,6 +300,27 @@ a statement for recovery.
 | `Decimal` and `Int` arithmetic and signs | 14 | [Expressions](../language.md#expressions) |
 
 ## Receipts
+
+### Release evidence for 0.2.7
+
+The [publication record](../releases/0.2.7.md)
+binds these checks to release commit
+[`0b11f5c31`](https://github.com/MianliWang/pietto/commit/0b11f5c31661cf941358ae4f88b17d8423a47664).
+A green workflow establishes only what its jobs ran.
+
+| Evidence | Scope |
+| --- | --- |
+| [Linux CI](https://github.com/MianliWang/pietto/actions/runs/49871380520) and [Windows and macOS](https://github.com/MianliWang/pietto/actions/runs/49874295661) | See [compiler tests for change reports](../../tests/test_cli_emit_change.py), [recursive relation emission](../../tests/test_sql_compile_api.py) and [capability reports](../../tests/test_cli_capabilities.py). These are checks of compilation and diagnostics. |
+| [macOS fetch](https://github.com/MianliWang/pietto/actions/runs/49871380696) | Targeted build and named-pipe checks. The macOS CLI remains unverified. |
+| [Release wheels](https://github.com/MianliWang/pietto/actions/runs/49874300799) and [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.7/SHA256SUMS) | Four native wheels. The publication record links the Linux x86-64 wheel to release Gate 2 and two local rebuilds. |
+
+### Feature and historical receipts
+
+The receipts named CI, Qualified 3.13, Targets and Gate 2 below identify
+historical runs. They do not give the totals for `0.2.7`. For example,
+DuckDB v10 predates the additional [emission](../../tests/test_sql_duckdb_emission.py)
+and [execution](../../tests/test_execution_api_duckdb_arrow.py) cases in
+`0.2.7`. Keep each receipt limited to the cases it actually measured.
 
 A receipt is named by the cells it covers. Its corpus is what it ran; its
 SQL or plan digest is the one that the receipt binds and that this page can
@@ -345,11 +365,11 @@ still the pure build's runs on `5233358b`).
 | Targets | the same run's `Target postgres` and `Target mysql` jobs on CPython 3.13.15, against the images that `tests/phase66_target_pins.json` pins, and its `Target conformance aggregate` job, which verifies both receipts | the target manifest: 60 cases and 181 public documents per target ([explicit target conformance](../development.md#explicit-target-conformance)) | not bound | project `emit-sql` on PostgreSQL and MySQL |
 | Gate 2 | the Python 3.13 Gate 2 on tree `ba5b7e28` of `5233358b`: 37,353 passed, 326 skipped, on the integration host, CPython 3.13.13, Linux x86-64 ([Gate 0](../phases/phase-82/route.md#gate-0)) | the whole repository | not bound | Linux CPython 3.13 cells |
 | DEP | runs on the integration host after `0.2.2` with `psycopg[binary]==3.3.9`: CPython 3.13.13, Linux x86-64, PostgreSQL 18.6 ([execution guide](../execution.md), [status](../status.md)) | the 18 TLS cells of both PostgreSQL routes, 4 of them without a CA, and the lifecycle cases; the NumPy interop cells with `numpy==2.5.5` | not bound | the PostgreSQL routes, TLS, interop |
-| MySQL witness | the six `mysql_rows` native cases (rows, empty, schema, bundle, cancel and deadline) with `pyarrow==26.0.1`: CPython 3.13.13, Linux x86-64, MySQL 8.4.12; not rerun after `0.2.2`, since no MySQL pin changed ([execution guide](../execution.md)) | those six cases | not bound | `mysql_rows`, MySQL TLS |
+| MySQL witness | the six historical `mysql_rows` native cases (rows, empty, schema, bundle, cancel and deadline) with `pyarrow==26.0.1`: CPython 3.13.13, Linux x86-64, MySQL 8.4.12 before the native wheel requalification above ([execution guide](../execution.md)) | those six cases | not bound | `mysql_rows`, MySQL TLS |
 | MC families | MC's and E4B's preregistered two-database matrices on PostgreSQL 18.6 and MySQL 8.4.12 ([MC qualification](../mysql-catchup/completion-audit.md#qualification)) | each family's frozen list | not bound | MySQL project emission of those forms |
 | PFX E4B count | M1-4's native run ([PFX record](../phases/phase-82/route.md#pfx-record)): the statements that `emit-sql --project` writes for its forms byte for byte (checked on CPython 3.13.13, Linux x86-64), run once against the pinned PostgreSQL 18.6 and MySQL 8.4.12 images | 49 `count` forms, 31 of them neighbours, over E4B's chain C table, its nullable-declared `DOUBLE` columns `NOT NULL` and then nullable and holding NULLs, on 16 seeds: each result equal to a float8 oracle in 784 cells, both databases failing with 22003 in the same 191 | not bound | MySQL project emission of the `count`s of an operation that M1-4 opens, and their `CASE` SQL |
 | DuckDB v10 | preregistration v10's run of Phase79's native matrix through `pietto.execution`'s public names on the native wheel, DuckDB `2.0.1` in the extension, its one unit accepted on its first attempt on 2026-12-09: cancellation and a deadline ended as `CANCELLED` and `DEADLINE`, and every public sub-case passed but C24's `overflow after batches forward` (RD-R-W9-51) and C03 c, whose shadowing `_duckdb` module the route no longer checks or loads (RD-PL150-5); beside it, a Rust probe of the engine's extensions, collations, functions and settings; CPython 3.13.13, Linux x86-64 (v8's run binds `0.2.3`'s Python route; [DuckDB native qualification](../development.md#duckdb-native-qualification)) | `tests/_pietto_execution_duckdb_native_cases.py` | not bound | `duckdb_arrow`, DuckDB emission |
-| SQLite native | the native cells of `tests/test_sql_sqlite_native.py` and `tests/test_execution_api_sqlite_file.py` on the measured build under CPython 3.13.13 and 3.12.13, Linux x86-64 ([qualification](sqlite-project-v1.md#qualification)) | those cells; the PostgreSQL replays R1–R3 of the forms that PostgreSQL also emits | each replayed entry's `postgres_sql_sha256` in `tests/fixtures/sqlite/postgres_replay_r1.json`, `postgres_replay_r2.json` and `postgres_replay_r3.json` | `sqlite_file`, SQLite emission |
+| SQLite native | Original SQL and execution cases on Linux x86-64 under CPython 3.13.13 and 3.12.13. Native wheels were requalified on 3.13.13 as recorded above. See [qualification](sqlite-project-v1.md#qualification). | Cases of `tests/test_sql_sqlite_native.py` and `tests/test_execution_api_sqlite_file.py` at the time of each run, plus the PostgreSQL replays R1–R3 for the recorded forms. | each replayed entry's `postgres_sql_sha256` in `tests/fixtures/sqlite/postgres_replay_r1.json`, `postgres_replay_r2.json` and `postgres_replay_r3.json` | `sqlite_file`, SQLite emission |
 | Cube 1.8 | Linux x86-64, Node 22.24.0, `@cubejs-backend/schema-compiler` 1.8.40 and the native wheel under CPython 3.13.13 on 2026-12-13 | Offline compilation of 331 different YAML documents covering 336 cubes. All 943 dimensions retained their types and one-dimension SQL included the original query or physical table. A separate file added a count measure to each cube. Against PostgreSQL 18.6, the six golden cubes matched direct queries on all 30 dimensions and six counts. The compiler rejected a duplicate cube and a brace in SQL. The 64-byte alias control exceeded PostgreSQL's identifier bound. | not bound | [Cube export](cube-export-v1.md) |
 | Fetch | Linux x86-64, [push CI on `ceac5fee1`](https://github.com/MianliWang/pietto/actions/runs/49196976909), native wheels on CPython 3.13.15 and 3.14.10 | Local and loopback HTTPS sources, CA and pin checks, placement and refusal before output. | not bound | [Package fetch](../project-package.md#fetching-dependencies) |
 | Rewrites | Linux x86-64, native development wheel, PostgreSQL 18.6 on 2026-12-13 | Two sets of 100 seeds compared result bags. The four-target checks compare project CLI and API behavior, including refusals. | not bound | [Rewrite rules](../language.md#rewrite-rules) |

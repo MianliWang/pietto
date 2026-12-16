@@ -244,8 +244,10 @@ query monthly_mean:
 
 ### Ranking by a computed key
 
-A window key is a name: an input field or a `let`. To order or partition by a
-computed value, give it a name with `let` first; the `let` may call a `def`:
+On ungrouped input without joins, a window can use a
+[computed key](release-notes.md#computed-window-keys) directly. Give the key
+a name with `let` when it expresses a business rule or appears more than
+once. Here the `let` calls a `def`.
 
 ```pietto
 shape Member:

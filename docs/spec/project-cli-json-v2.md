@@ -7,6 +7,18 @@ Pietto project checking. `pietto check --project ROOT` loads the selected
 `pietto.toml` without upward discovery and can emit JSON schema version 2.
 Single-file CLI JSON version 1 remains a separate compatibility contract.
 
+The `schema_version` inside `pietto.toml` selects the project model.
+Projects with [configuration version 1, 2 or 4](../project-package.md#schema-compatibility)
+all use the same [v2 check result](#check-result) for `check --project --format json`.
+Other project commands identify their JSON by `format`.
+
+| Need | Command and result |
+| --- | --- |
+| Inspect relation columns | [`explain --project`](project-relation-columns-v1.md) |
+| Check whether one query can emit SQL | [`capabilities --project`](capability-report-v1.md) for explicit modules on PostgreSQL or MySQL |
+| Obtain SQL for tables and queries | [`emit-sql --project`](#emit-sql-result) or [`--all`](#project-invocation) |
+| Review DML and DDL for one block | [`emit-change --project`](cli-json-v1.md#emit-change) |
+
 The current source language is documented in [Language](../language.md).
 Modern source spelling does not alter JSON v2 keys, field meanings or schema
 selection: JSON keeps its own `null`, `true` and `false`, and the retired
@@ -17,7 +29,7 @@ compatibility baseline below remains a historical record of that contract.
 
 ## Goals
 
-The future project interface must:
+The project interface must:
 
 - require an explicit project invocation;
 - preserve every current single-file command;
@@ -88,7 +100,7 @@ Phase 8 adds no command or option to this baseline.
 
 ## Project Invocation
 
-The implemented project commands are:
+To check a project, inspect columns or generate query SQL, use these forms.
 
 ```bash
 pietto check --project ROOT
@@ -265,6 +277,13 @@ no JSON mode ([dbt export](dbt-export-v1.md)).
 standard output on success.
 The `capabilities` command has its own
 [query capability report v1](capability-report-v1.md) JSON contract.
+`emit-change --project ROOT --module PATH --name NAME --dialect DIALECT`
+checks the project, selects one file-local block and writes a
+[change report](cli-json-v1.md#emit-change). No change appears in
+`emit-sql --all`. Neither command applies a change to a database.
+
+The [alpha surfaces](compatibility-policy-v1.md#alpha-surfaces) include
+`fetch`, `export-dbt`, `export-cube` and the `--rewrite-rules` option.
 
 ## Exit Codes
 
@@ -296,8 +315,7 @@ The JSON Boolean `ok` remains separate from the process exit code.
 
 ## Text Output
 
-Future project text mode should preserve the current division between
-diagnostics and artifacts:
+Project text output separates diagnostics from artifacts.
 
 - handled compiler and CLI diagnostics are human-readable records;
 - project source diagnostics use normalized project-relative paths;
@@ -314,8 +332,13 @@ diagnostics and artifacts:
   text;
 - project SQL artifacts use deterministic project ordering.
 
-Exact project success text is deferred to implementation planning. It must not
-change current single-file success text.
+For example, `pietto check --project .` on a successful one-file project
+writes the following to stdout. Warnings go to stderr and keep exit 0.
+
+```text
+Project check OK: .
+Files checked: 1
+```
 
 ## JSON v1 Compatibility Boundary
 
@@ -333,29 +356,29 @@ breaking v1 changes:
 - changing artifact ordering to project traversal order;
 - changing output metadata to project layout.
 
-Project mode therefore uses `schema_version: 2`. Implementing v2 does not
-deprecate or migrate v1.
+Project `check` therefore uses `schema_version: 2`. The single-file v1
+contract remains in force.
 
 ## JSON v2 Stream Contract
 
-Handled project JSON results and errors should mirror the established v1
-stream guarantees:
+Handled `check --project --format json` results and errors follow the
+single-file stream rules.
 
 - write exactly one complete JSON document to stdout;
 - append exactly one trailing newline;
 - write no human-readable prefix or suffix to stdout;
 - leave stderr empty;
-- use the standard-library JSON encoder;
-- use `ensure_ascii=True`;
+- use JSON escaping equivalent to Python's `json.dumps(..., ensure_ascii=True)`;
 - preserve raw structured values rather than text presentation escaping;
 - expose no Python traceback or internal exception object;
 - follow the CLI JSON v1
   [stdout-failure rule](cli-json-v1.md#stream-and-encoding-contract) when
   stdout is closed or cannot be written, exiting `2`.
 
-Errors before a recognized command, project mode, and JSON format can be
-identified may retain argparse-style text on stderr. Slice 5 does not implement
-or finalize that argument-recognition algorithm.
+Argument parsing can fail before a project check runs. For example, combining
+`--project` with a positional path or with `--set` gives exit 2, usage on stderr
+and empty stdout even with `--format json`. A project loading error after
+parsing gives exit 2 and a JSON document with `cli_errors`.
 
 ## Common JSON v2 Fields
 
@@ -402,7 +425,7 @@ which may be a host path, is not echoed.
 
 ## Check Result
 
-The planned project check shape is:
+For example, checking one valid module produces this document.
 
 ```json
 {
@@ -491,10 +514,16 @@ is then the part of that range inside signed 64 bits, and PostgreSQL's checked
 `bigint` narrowing or operator refuses any other value with SQLSTATE 22003, so
 the statement may fail while PostgreSQL plans or executes it and never returns
 a wrong value; whether and when it fails depends on the execution plan. A consumer that requires a
-statically proved range refuses a document with this evidence. Every other
-requirement's `evidence` is unchanged, and no MySQL document carries it
-outside the `0.1.12` cells below, as `0.2.2` (MC G1 to G8 and s03n) widens
-them.
+statically proved range refuses a document with this evidence.
+
+MySQL uses the same marker for checked signed arithmetic and guarded
+integer sums. For example, with a full-range signed `BIGINT` field,
+`sum(id + 1)` has separate overflow evidence for the addition and sum.
+With an `INT` field the addition fits signed 64 bits, so only the sum
+needs that evidence. An arithmetic range wholly outside signed 64 bits,
+such as `9223372036854775807 + 1`, still blocks emission. See
+[integer aggregates](../language.md#aggregates-and-grouping) for the
+current rules and the earlier direct-field cases below.
 
 The additive `ranges` roles for these PostgreSQL forms are
 `expression_range` role `int8_widen`, and `syntax` roles `int8_widen_open`,
@@ -838,32 +867,33 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
   `{"parameter": j, "name", "tag", "nullable", "reads": [refs]}`; `reads`
   lists every rendered read in plan order: expression reads, then window
   argument reads (`{"kind": "window_argument", "position": i}`). `tag` is
-  `Bool`, `Int`, `Float` or `Text`, and on PostgreSQL also `Decimal`, `Date`,
-  `Timestamp` or `UUID`, whose `parameter_uses[i].physical_type` is
-  `pg_numeric`, `pg_date`, `pg_timestamp` or `pg_uuid`; a Decimal's precision
-  and scale are those of its declaration and of its anchor cast
-  `pg_catalog.numeric(p,s)`. On MySQL `tag` is also `Decimal`, `Date` or
-  `Timestamp` in the positions that
-  [Query header parameters](../language.md#query-header-parameters-in-explicit-module-projects)
-  lists ([0.1.12](../release-notes-archive.md#mysql-project-decimal-date-and-timestamp-parameters)),
-  whose `physical_type` is `my_decimal`, `my_date` or `my_datetime` and whose
-  read is the anchor cast `CAST(? AS DECIMAL(p,s))`, with the declaration's
-  precision and scale, `CAST(? AS DATE)` or `CAST(? AS DATETIME(6))`; MySQL
-  has no `UUID` tag. On DuckDB `tag` is also `Decimal`, `Date` or
-  `Timestamp`, read only as one side of a `where` comparison whose other
-  side reads a source field of its type, and of its precision and scale for
-  a `Decimal` ([DuckDB Arrow route](duckdb-arrow-route-v1.md#admission)),
-  whose `physical_type` is `duckdb_decimal`, `duckdb_date` or
-  `duckdb_timestamp` and whose read is `CAST($n AS DECIMAL(p,s))`, with the
-  declaration's precision and scale, `CAST($n AS DATE)` or
-  `CAST($n AS TIMESTAMP)`; DuckDB has no `UUID` tag. These reads have no
-  binding obligation.
+  `Bool`, `Int`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` or, except on
+  SQLite, `Decimal`. See [query header parameters](../language.md#query-header-parameters-in-explicit-module-projects)
+  for the positions allowed on each target. The last four types have the
+  following `parameter_uses[i].physical_type` values in accepted queries.
+
+  | `tag` | PostgreSQL | MySQL | DuckDB | SQLite |
+  | --- | --- | --- | --- | --- |
+  | `Date` | `pg_date` | `my_date` | `duckdb_date` | `sqlite_date_text` |
+  | `Timestamp` | `pg_timestamp` | `my_datetime` | `duckdb_timestamp` | `sqlite_timestamp_text_us` |
+  | `UUID` | `pg_uuid` | `my_uuid_bytes` | `duckdb_blob` | `sqlite_uuid_blob` |
+  | `Decimal` | `pg_numeric` | `my_decimal` | `duckdb_decimal` | unavailable |
+
+  PostgreSQL casts `$n` to `pg_catalog.date`, `pg_catalog.timestamp`,
+  `pg_catalog.uuid` or `pg_catalog.numeric(p,s)`. MySQL emits
+  `CAST(? AS DATE)`, `CAST(? AS DATETIME(6))`, `UUID_TO_BIN(?, 0)` or
+  `CAST(? AS DECIMAL(p,s))`. DuckDB casts `$n` to `DATE`, `TIMESTAMP`,
+  `BLOB` or `DECIMAL(p,s)`. SQLite uses `?n` with
+  [the required storage](sqlite-project-v1.md#emission-contract-values).
+  Each Decimal cast uses the declared
+  [precision and scale](../numeric-types.md). These typed reads add no
+  binding obligation of their own.
 - `parameter_uses[i]` names its owner instead of a slot:
   `{"use", "owner": {"kind": "slot", "slot": i} | {"kind": "parameter",
   "parameter": j}, "server_index", "physical_type", "range"}`. Reads and
-  bind-safe slots share one occurrence order: PostgreSQL gives each owner one
-  `server_index`, MySQL one per occurrence. DuckDB gives each owner one
-  `server_index` too, and repeats a parameter operand of a checked `Float`
+  bind-safe slots share one occurrence order. PostgreSQL, DuckDB and
+  SQLite give each owner one `server_index`. MySQL gives each occurrence
+  its own `server_index`. DuckDB repeats a parameter operand of a checked `Float`
   `+` or `-` twice and of a `*` four times, each an entry here and a read in
   its `reads` ([SQL](duckdb-arrow-route-v1.md#sql)).
 - `binding_obligations`: `[{"obligation": k, "kind", "subject", "parameters"}]`
@@ -1117,12 +1147,14 @@ JSON v2 retains the v1 object shape:
 The fields `kind`, `message`, and `path` are always present. `path` is a string
 or `null`. CLI errors do not receive fabricated `PIE-*` codes.
 
-The planned v2 project kinds are:
+The table covers project commands with the same error object. Contract,
+selector and output errors concern SQL emission. `check --project` needs
+no contract, selector, dialect or output path.
 
 | Kind | Meaning |
 |---|---|
 | `usage` | Recognized project JSON command has invalid or missing arguments |
-| `unsupported_dialect` | Supplied or configured SQL dialect is unsupported |
+| `unsupported_dialect` | The original project design used this kind for an unsupported dialect. Project `emit-sql` reports an invalid `--dialect` as `usage`. Single-file `emit-sql` uses `unsupported_dialect`. |
 | `project_root` | Explicit root is missing, invalid, inaccessible, or not a directory |
 | `config_read` | `pietto.toml` cannot be read, or, for a `schema_version = 4` package root, the root's or a dependency's `pietto-package.toml` |
 | `config_parse` | TOML syntax is invalid, the bytes of `pietto.toml` are not UTF-8, or it starts with a UTF-8 byte-order mark; for a `schema_version = 4` package root, the same for the root's or a dependency's `pietto-package.toml` |
@@ -1140,7 +1172,9 @@ The planned v2 project kinds are:
 The design retains `output_path` and `output_write` rather than introducing a
 less precise `project_output` umbrella kind.
 
-These values are v2-only. The stable v1 kinds remain unchanged.
+Some kinds, including `usage` and `output_write`, also occur in
+[single-file JSON](cli-json-v1.md#cli-error-object). The project-specific
+kinds do not extend that contract.
 
 ## Artifact Object
 
@@ -1186,6 +1220,8 @@ backend artifact order.
 
 ## Output Metadata
 
+This section records the superseded [Phase 8 proposal](#artifact-object).
+
 The first project CLI design supports only one optional combined SQL output
 file. Artifact-directory output is deferred.
 
@@ -1219,6 +1255,9 @@ Directory artifact layout, naming, collisions, and atomic directory
 replacement require a later design.
 
 ## Partial-Result Policy
+
+This section describes the superseded [Phase 8 envelope](#artifact-object).
+For current batch behavior see [Project Invocation](#project-invocation).
 
 Project CLI results are whole-project results:
 
@@ -1273,7 +1312,7 @@ guarantees.
 
 ## Security And Privacy
 
-The future implementation must address:
+The project interface must guard against these risks.
 
 - canonical absolute project-root leakage;
 - configuration and source path confusion;
@@ -1293,7 +1332,8 @@ serialization are required controls.
 
 ## Non-Goals
 
-Phase 8 Slice 5 adds no:
+This section records the scope of the original design, before the commands
+above shipped. Phase 8 Slice 5 excluded the following changes.
 
 - project CLI implementation or `--project` option;
 - CLI command, flag, exit-code, stream, or text-output change;
@@ -1313,8 +1353,8 @@ Phase 8 Slice 5 adds no:
 
 ## Implementation Prerequisites
 
-Before project CLI or JSON v2 code is approved, an implementation plan must
-cover tests for:
+The original Phase 8 plan called for tests covering the following cases,
+including its superseded artifact proposal.
 
 - every existing single-file command and JSON v1 key set remaining unchanged;
 - positional directories not activating project mode;
@@ -1338,7 +1378,7 @@ cover tests for:
 - no SQL execution, database, connector, schema, network, or runtime behavior.
 
 Project behavior remains explicit and compiler-only. Current path, resource,
-and trust boundaries are summarized in `docs/project-package.md`.
+and trust boundaries are summarized in [Projects and packages](../project-package.md).
 
 ## Related Documents
 

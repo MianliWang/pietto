@@ -1,14 +1,21 @@
 # A worked example: one month of a bike-share
 
-This page builds a monthly report for an invented bike-share, layer by layer,
-with the forms of [Pietto style](style.md). The first part is one file that
-`pietto check --check-mode strict` passes and `pietto emit-sql --dialect
-postgres` turns into SQL. The second part is a project module, for the forms
-that only a `schema_version = 2` project has. The third part shares a `def`
-and a relationship between two modules of a project. Every name and value
-here is made up.
+How much did each active member spend in March? One ride can have several
+repairs. The report needs the repair count and must charge the ride only
+once. Work through three independent PostgreSQL examples with the
+[published wheel](../README.md#install). No connection is needed.
+
+1. [One file](#the-file) builds the monthly report. Follow the
+   [grouping steps](#the-layers-top-to-bottom) to see why the totals work.
+2. [One project](#the-project-part) takes date parameters and produces
+   ordered lists.
+3. [Two modules](#two-modules) share a function and a relationship.
 
 ## The file
+
+Save this example as `rides.pietto`. It uses fictional tables and amounts
+in cents. The report includes members who rode in the selected month and
+are active when the SQL runs.
 
 ```pietto
 # rides.pietto: one month of an invented bike-share
@@ -118,8 +125,7 @@ query member_report:
     order by fee_cents desc
 ```
 
-Check it, print its SQL, and print it again for April without editing the
-file:
+Check the file, print its SQL, then change the month for one invocation.
 
 ```bash
 pietto check --check-mode strict rides.pietto
@@ -127,10 +133,11 @@ pietto emit-sql --dialect postgres rides.pietto
 pietto emit-sql --dialect postgres --set month_start=2024-04-01 rides.pietto
 ```
 
-`emit-sql` prints one statement per query; a query that reads another query
-carries it in a `WITH` clause. Emit this file with `--dialect postgres`: its
-sources are `postgres.table(...)`, and MySQL does not emit a conditional sum
-yet and has no `median` or `quantile`.
+`emit-sql` prints one statement per query. Look for `member_report` and
+the `WITH` clause that brings in its dependencies. The sources here use
+`postgres.table(...)`. When adapting the example, check the target's
+[aggregate support](capabilities.md) for conditional sums, `median` and
+`quantile`.
 
 ## The layers, top to bottom
 
@@ -164,18 +171,25 @@ and `quantile(minutes, 0.9)` are the interpolated median and 90th percentile,
 as pandas computes them, and are Float. See
 [counting the rows that match](style.md#counting-the-rows-that-match).
 
-**`ride_places`: ranking by a computed key.** A window key is a name, so the
-length band is a `let` that calls the `def` `length_band`, and the named
-window orders by it and then by `id`. See
+**Ranking rides.** In `ride_places`, the local name `band` makes the first
+sort key visible. `length_band` puts rides of 30 minutes or less first.
+The window uses `id` to break ties within each station. You can also
+omit the `let band` line and write `order by length_band(minutes), id`
+inside the window. See
 [ranking by a computed key](style.md#ranking-by-a-computed-key).
 
-**`ride_repairs` and `member_month`: totals in two levels.** The left join
-repeats a ride once per repair, so one query that added up `fee_cents` per
-member over it would count a fee once per repair; Pietto refuses that query
-(PIE-S2381). The first query groups by the ride's key, declared as
-`ride_key = unique(id)`, so each group is one ride and `count(repair.id)`
-counts its repairs; a ride without repairs is kept, with 0. The second query
-reads the first with `from` and adds the rides up per member. See
+**Counting each fee once.** Suppose one member has two rides.
+
+| Ride | Fee in cents | Repairs | Rows after the left join |
+| --- | ---: | ---: | ---: |
+| 1 | 500 | 2 | 2 |
+| 2 | 300 | 0 | 1 |
+
+Summing joined fees per member would give 1,300 cents. Pietto rejects that
+query with PIE-S2381. `ride_repairs` groups by ride first, using the
+declared key `unique(id)`. For ride 2 the join keeps one row, and
+`count(repair.id)` counts zero repairs. Now `member_month` adds up the two
+rides and reports **800 cents and two repairs**. See
 [totals over a JOIN that repeats rows](style.md#totals-over-a-join-that-repeats-rows-two-levels).
 
 **`member_report`: the result.** It joins the totals to today's members, so a
@@ -183,8 +197,8 @@ paused member is left out, and puts the members who paid most first.
 
 ## The project part
 
-A few forms need an explicit-module project and emit on PostgreSQL. Put
-`pietto.toml` and one module in a directory, `bikes-project`:
+Create a directory called `bikes-project`. Save this configuration as
+`bikes-project/pietto.toml`.
 
 ```toml
 schema_version = 2
@@ -193,8 +207,9 @@ schema_version = 2
 include = ["*.pietto"]
 ```
 
-`bikes.pietto`, which a single file refuses, so the block shows the codes a
-single-file check reports:
+Save the module as `bikes-project/bikes.pietto`. Run the commands below in
+project mode. Checking this module alone would reject the parameters and
+correlated queries.
 
 ```pietto PIE-S2346 PIE-S2346 PIE-S2345 PIE-S2351 PIE-S2801 PIE-S2345 PIE-S2351 PIE-S2801
 shape Member:
@@ -277,13 +292,13 @@ pietto emit-sql --project bikes-project --all --dialect postgres \
     --emission-contract contract.json
 ```
 
-**`rides_between`: typed parameters and aggregate windows.** The query takes
-two `Date` parameters; a caller passes `datetime.date` values, such as
-`parameters={"start": date(2024, 3, 1), "stop": date(2024, 4, 1)}`. A single
-file writes a constant instead. `sum(fee_cents) window(partition by
-member_id)` puts each member's total beside each of the member's rides, and
-with `order by id` the sum is a running total. In a project the argument of an
-aggregate window is a field. See
+**Totals beside each ride.** `rides_between` takes two `Date` parameters.
+A Python caller can pass
+`parameters={"start": date(2024, 3, 1), "stop": date(2024, 4, 1)}`
+after importing `date` from `datetime`. The single file above uses a
+constant. `sum(fee_cents) window(partition by member_id)` puts the
+member's total beside each ride. Adding `order by id` gives a running
+total. See
 [totals beside each row](style.md#totals-beside-each-row-aggregate-windows)
 and [a project query's parameters](style.md#a-project-querys-parameters).
 
@@ -299,9 +314,10 @@ the ride's unique key, so the order never ties. Grouping by that list counts the
 members who rode from the same stations in the same order. See
 [grouping by a collected list](style.md#grouping-by-a-collected-list).
 
-MySQL refuses the `Date` parameters of `rides_between`, project aggregate
-windows and collected lists (PIE-B1003); emit this project with `--dialect
-postgres`.
+This contract targets PostgreSQL. MySQL supports some typed date
+parameters and [running totals](../examples/README.md#mysql), but cannot
+emit the collected lists here. Recheck each query with sources and a
+contract for the selected target.
 
 ## Two modules
 
@@ -398,5 +414,6 @@ without rides is kept, with a `rides_count` of None. See
 
 Moving the def and the relationship into `report.pietto` changes no byte of
 the SQL; `compile_query` and a bundle that `export_bundle` wrote and
-`load_bundle` read carry that SQL too. With `mysql.table(...)` sources the same
-modules emit with `--dialect mysql`.
+`load_bundle` read carry that SQL too. To target MySQL, use
+`mysql.table(...)` sources and a [MySQL contract](project-package.md#emission-contract-values)
+for the columns in `models.pietto`.

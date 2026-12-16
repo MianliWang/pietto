@@ -14,6 +14,15 @@ Unsupported combinations fail closed with deterministic diagnostics.
 This page is the complete reference. [Pietto style](style.md) shows one
 recommended way to write each thing.
 
+| Task | Start here |
+| --- | --- |
+| Choose a target | [Single files and projects](#single-files-and-projects) · [Feature support](#feature-support-by-target) · [Project contracts](project-package.md#emission-contract-values) |
+| Declare inputs | [Types and shapes](#types-and-shapes) · [Numbers](numeric-types.md) · [Sources](#sources-and-relations) · [Parameters](#query-header-parameters-in-explicit-module-projects) |
+| Follow the rows | [Single-file JOINs](#single-file-joins) · [Relations](#relation-blocks-and-relation-references) · [Recursive walks](#recursive-relation-lets) · [Collect and unnest](#nested-relations-collect-and-unnest) |
+| Compute results | [Expressions](#expressions) · [Aggregates](#aggregates-and-grouping) · [Windows](#windows) · [QUALIFY](#qualify) |
+| Reuse definitions | [Inline functions](#inline-functions-def) · [Modules and relationships](#modules-and-relationships) |
+| Review SQL | [Change blocks](#change-blocks) · [Rewrite rules](#rewrite-rules) · [Diagnostics and output](#diagnostics-ir-sql-and-output) |
+
 ## Source structure
 
 Blocks use a trailing colon and spaces-only indentation. Braces are not block
@@ -41,10 +50,12 @@ mode with `--check-mode loose`, `checked`, or `strict`; the default is
 `checked`. The mode sets the severity of two diagnostics: a source without a
 shape (PIE-S2303) and a computed projection without an alias (PIE-S2304).
 `loose` omits them, `checked` reports them as warnings, and `strict` reports
-them as errors. Project commands reject `--check-mode`. SQL emission always
-takes its dialect from `--dialect`; PostgreSQL and MySQL are the current
-backends, and a single file can also be emitted as SQLite SQL for a flat
-subset ([SQLite single files](#sqlite-single-files)).
+them as errors. Project commands reject `--check-mode`. Choose the target with
+`--dialect`. Single-file `emit-sql` accepts PostgreSQL, MySQL and a
+[flat SQLite subset](#sqlite-single-files). Project `emit-sql` also accepts
+[DuckDB](spec/duckdb-arrow-route-v1.md#admission). The separate
+[`emit-change` command](#change-blocks) accepts all four targets in either
+mode.
 
 A file has no header. The older header lines `pietto <number>`,
 `mode <mode>`, `dialect <name>` and `encoding <name>`, which warned with
@@ -620,10 +631,11 @@ parameter stays PIE-S2346, whose message now points to constants.
 ### Feature support by target
 
 [Capabilities by mode and target](capabilities.md) shows, for each feature
-family, what single files and projects accept and emit on each target. The
-features added after 0.1.8 emit as follows. "Project" is
-`emit-sql --project` of an explicit-module project; the sections named in the
-first column give every rule.
+family, what single files and projects accept and emit on each target.
+The table below compares PostgreSQL and MySQL. "Project" means
+`emit-sql --project` with explicit modules. For the other targets see
+[SQLite files](#sqlite-single-files), [SQLite projects](#sqlite-projects)
+and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 
 | Feature | PostgreSQL single file | MySQL single file | PostgreSQL project | MySQL project |
 | --- | --- | --- | --- | --- |
@@ -2444,8 +2456,17 @@ lowercase ASCII letters, digits or underscores.
   A reference to a pre-existing table is an external requirement.
   Its existing columns and constraints are unverified.
 
-`check` validates the file. Use [`emit-change`](spec/cli-json-v1.md#emit-change)
-to inspect one change for a selected dialect. SQL includes literal values.
+`check` validates the file. To inspect one change, run
+`pietto emit-change FILE --name prepare --dialect postgres`. For a project,
+replace `FILE` with `--project ROOT --module PATH`. The path identifies the
+file that declares the change. An error anywhere in the project check
+prevents emission. The [JSON report](spec/cli-json-v1.md#emit-change)
+lists the ordered statements and the `external_tables` they require.
+`--format json` is optional.
+
+**The SQL includes literal values.** Even a successful report can include a
+`DROP TABLE` for an external table. The JSON fields `catalog: "not_read"`
+and `execution: "not_run"` apply even when `ok` is true.
 Review the actual schema, search path, temporary objects, triggers, permissions,
 affected rows and transaction behavior with the database owner. The compiler
 does not open the database or apply the SQL.
@@ -2806,6 +2827,9 @@ inputs are typed VALUES bodies also supports SQL generation, export and
 [execution](execution.md) on both targets. MySQL verifies that the plan
 has no physical read or table function before accepting the empty source
 set. It still checks deployment, session, bindings and result metadata.
+For a project with no physical reads, the [DuckDB route](execution.md#duckdb-arrow-route)
+takes `access=()`. The [SQLite route](execution.md#sqlite-file-route) still
+opens and checks the named file. Each target checks its own VALUES subset.
 R2 refuses a query with a VALUES body
 before connecting (`PIE-R1004`), because a fixed row has no recovery
 coordinate.
@@ -3461,9 +3485,14 @@ placeholder in that carrier, `CAST($n AS pg_catalog.numeric(p,s))`,
 `pg_catalog.date`, `pg_catalog.timestamp` or `pg_catalog.uuid`, with no binding
 check of its own. The existing laws of each type apply unchanged: a `Decimal`
 parameter compares only with a `Decimal` of the same precision and scale
-(PIE-B1005 `decimal_comparison_parameter_conflict`) and, like any Decimal
-that is not a source field, is no arithmetic operand (PIE-B1003
-`decimal_direct_source_operands_required`); a `Timestamp` or `UUID` value
+(PIE-B1005 `decimal_comparison_parameter_conflict`). In a PostgreSQL project
+a Decimal parameter also admits a unary sign and, within the
+[precision limits](project-package.md#emission-rules), addition,
+subtraction and multiplication with an Int. Two Decimals can add or
+subtract with a parameter when their scales differ. The same-scale case
+and Decimal-by-Decimal multiplication with a parameter remain blocked
+(PIE-B1003 `decimal_direct_source_operands_required`).
+A PostgreSQL `Timestamp` or `UUID` value
 carries its meaning only from a source field or, for a `Timestamp`, from a
 selected `now()`, so selecting such a parameter as an output emits, compiles,
 exports and binds, but `execute()` refuses it when it prepares the result and
@@ -3506,17 +3535,23 @@ not write (`operator_not_implemented_in_slice6`,
 `join_shape_not_admitted_in_slice7` or `non_field_projection_or_later_shape`),
 as for a JOIN whose `on` calls `coalesce`.
 
-DuckDB project SQL (Phase79's second tier, which `0.2.2` is the first
-release to carry) writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
-`CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`,
-as one side of a `where` comparison whose other side reads a source field of
-the parameter's type, and of its precision and scale for a `Decimal`, `p` at
-most 38; `execute()` sends a `Decimal` value as its canonical text. There, a
+DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
+`CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`.
+Direct projections and comparisons with a source field of the parameter's
+type are supported. Decimal comparisons require matching precision and
+scale. Precision can reach 38. `execute()` sends a `Decimal` value as its
+canonical text. A
 `Text` literal beside a `Date` or `Timestamp` field must spell one value of
 that type as a [top-level constant](#top-level-constants) does, and a number
 literal beside a `Decimal` field is the exact decimal that it writes; the
 [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md#admission) gives every
 rule.
+
+DuckDB and [SQLite](spec/sqlite-project-v1.md#uuid-byte-order) projects
+also admit a `UUID` parameter in a direct projection, a NULL test, or
+`==` or `!=` with a UUID field. Both take `uuid.UUID` values in Python.
+SQLite also supports [civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps).
+It has no Decimal parameter mapping.
 
 A read, or a `let` binding or output whose value reads one, is available
 beneath unary, binary, comparison, null-test, BETWEEN, conditional,
@@ -4756,8 +4791,9 @@ as PostgreSQL `DATE` or MySQL `DATE`; `year`, `month`, and `day` also accept
 that derived Date. A `Date` source field requires PostgreSQL `date` or MySQL
 `DATE` over the same civil interval without a time zone, as its source's
 `row_domain_matches` premise declares, and is carried and compared as the
-paragraph on Timestamp and UUID source meaning below describes. Date has no
-literal, parsing, arithmetic, or timezone surface. There is no arbitrary Python
+paragraph on Timestamp and UUID source meaning below describes. Use
+`add_months(d, n)` for a whole-month offset. Date has no literal, parsing,
+general arithmetic operators or timezone conversion. There is no arbitrary Python
 evaluation, user code execution, or general cast language.
 
 ## Inline functions (`def`)
@@ -5677,9 +5713,12 @@ such as `lines > idn(0)`, a call in place of the whole test, such as
 underlying read for those spellings (D77.24).
 
 <a id="mysql-project-sumint-forms"></a>
-**MySQL project `sum(Int)` forms at a glance.** This summary follows the
-S03 paragraph above, which stays the rule, and states the conditions of
-the nine forms themselves. A statement that the G7 paragraph above opens,
+**MySQL project `sum(Int)` forms at a glance.** A signed integer
+expression such as `sum(qty * 2)` can use checked arithmetic and a guarded
+sum. Each step can fail on overflow. Direct field reads still have separate
+rules. For example, a direct `sum` of a `SMALLINT` field alone lacks the
+required proof. The following summary covers the nine S03 forms.
+A statement that the G7 paragraph above opens,
 such as C1 to C4 with a qualified read, a WHERE, a `count`, a carrier of
 the S02 cell as G1 and G2 widen it, or C3 under `bind-safe`, or that the s03n
 paragraph above opens, such as C1 with `order by customer` or T2 under a third
@@ -5888,13 +5927,12 @@ to declare. Declaring that value is the whole fix: the query is then
 VERIFIED, without its sum blockers. `per_order`, which holds no sum,
 reports only the premise's blocker.
 
-Any other MySQL project `sum` of an `Int`, outside these forms, S02's
+Other direct MySQL project `sum` reads of an `Int`, outside these forms, S02's
 cell as G1 to G7 widen it, G8's chains of levels and s03n's conditional
-and two- or three-level forms, is BLOCKED with PIE-B1004
+and two- or three-level forms, are BLOCKED with PIE-B1004
 `sum_int_aggregate_range_proof_missing`.
-This refusal is by design, not a defect: MySQL sums a `BIGINT` as a
-`DECIMAL`, which `CAST(... AS SIGNED)` would clamp, so a MySQL project emits
-only the guarded `SUM` of that cell and these forms. A plain `sum(amount)`
+MySQL sums a `BIGINT` as a `DECIMAL`. An unguarded `CAST(... AS SIGNED)`
+could clamp an out-of-range sum. A plain `sum(amount)`
 shows it: without its last line, the query below over the module's `orders`
 is S02's cell with G3's ORDER BY and VERIFIED; with `limit 2` after an ORDER
 BY whose first key is no aggregate it is BLOCKED with that one blocker, at
@@ -7562,13 +7600,23 @@ Civil Timestamp values are timezone-free proleptic Gregorian microseconds in
 the inclusive interval `1000-01-01 00:00:00.000000` through
 `9999-12-31 23:59:59.499999`; the last fractional bound applies only at that
 final endpoint. UUID values preserve all 128 bits in standard big-endian order,
-with no version restriction. The selected source mapping is PostgreSQL
-`timestamp without time zone(6)`/`uuid` and MySQL `DATETIME(6)`/`BINARY(16)`.
-Qualified project SQL admits carrying and projecting these values, and a
+with no version restriction. The [project contract](project-package.md#emission-contract-values)
+maps timestamps and UUIDs to Arrow microsecond timestamps and 16-byte
+fixed-size binary for [DuckDB](spec/duckdb-arrow-route-v1.md#admission),
+and to canonical text and 16-byte BLOBs for
+[SQLite](spec/sqlite-project-v1.md#admission). Each route has its own
+operation limits.
+
+On PostgreSQL use `timestamp(6) without time zone` and `uuid`. On MySQL use
+`DATETIME(6)` and `BINARY(16)`. These two targets admit carrying and
+projecting these values, and a
 source or derived `Date` too, `==`/`!=`, `count`, `count_distinct`,
 `DISTINCT`, `GROUP BY`, and a window partition key, which compares by equality
-as `GROUP BY` does; a source field of these types, but not a derived `Date`,
-is also a key of a direct inner/left/right equality join. Timestamp and Date
+as `GROUP BY` does. A direct equality key of an inner, left or right join
+can also be a source field of these types or a `Date` column already
+projected by a table or query, for example `day = date_of(ts)`.
+MySQL also admits these keys in a
+[project FULL JOIN](#mysql-project-full-join). Timestamp and Date
 values of one carrier also compare with `<`, `<=`, `>`, `>=` and inclusive
 comparison chains, in WHERE and in a JOIN ON condition alike, and order a
 result or a window; they are also `min`/`max` arguments, whose result keeps
@@ -7578,7 +7626,7 @@ with `<`, `<=`, `>`, `>=` and inclusive comparison chains and order a result
 or a window, by their 16 bytes compared as unsigned big-endian values: the
 order of PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` byte comparison and of
 Python `uuid.UUID`. `min`/`max` of a UUID, a
-Timestamp compared with a Date, full joins on these keys, a RANGE frame offset
+Timestamp compared with a Date, PostgreSQL full joins on these keys, a RANGE frame offset
 over a temporal or UUID order key, range relationships, timezone conversion,
 parsing, and other casts remain unavailable (the latest earlier row is the
 [backward asof JOIN](#backward-asof-join)); `min` and `max` refuse a UUID argument with

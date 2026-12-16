@@ -2160,6 +2160,20 @@ def test_release_prep_bump_writes_nothing_while_one_version_owner_is_missing(
     } == texts
 
 
+def test_support_matrix_points_to_the_package_version_on_both_channels() -> None:
+    # These are versioned destinations. Before publication they may not exist yet.
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = project["project"]["version"]
+    matrix = (REPO_ROOT / "docs/spec/support-matrix-v1.md").read_text(encoding="utf-8")
+    targets = set(release_prep.links(release_notes, matrix))
+    releases = "https://github.com/MianliWang/pietto/releases"
+    assert {
+        f"{releases}/tag/v{version}",
+        f"{releases}/download/v{version}/SHA256SUMS",
+        f"https://pypi.org/project/pietto/{version}/",
+    } <= targets
+
+
 def test_release_prep_bump_finds_each_version_owner_once_in_the_repository() -> None:
     # A text that moves off a version owner makes the release commit's bump refuse.
     project = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")

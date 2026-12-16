@@ -5,6 +5,19 @@ can emit SQL for **one query** under a particular emission contract. A project
 can pass checking while a MySQL FULL JOIN on an inequality prevents emission. The
 report keeps these answers separate.
 
+To try a supported query from a checkout, run
+
+```bash
+pietto capabilities --project examples/projects/mysql --module main.pietto \
+    --kind query --name balances --dialect mysql --emission-contract contract.json
+```
+
+The [running balance](../../examples/projects/mysql/main.pietto) checks and
+gives `sql_emission.status` of `VERIFIED`. Both `execution` and
+`result_reading` still report `unknown`. Use
+[`emit-sql --project`](project-cli-json-v2.md#emit-sql-result) with the same
+selection for the SQL.
+
 ## Invocation
 
 ```text
@@ -24,6 +37,12 @@ and the default. Missing required options, repeated or abbreviated
 options, unsupported choices, positional arguments and
 other options such as `--all` or `--output` are usage errors. They give exit 2,
 usage information on stderr and empty stdout.
+
+A DuckDB or SQLite dialect is a usage error for this command. Both targets
+remain available to project `emit-sql`. A legacy-flat project (schema 1)
+or package root (schema 4) reaches project loading and gives a JSON report
+with `INPUT_REJECTED`, `check.ok` set to `null` and `config_schema` in
+`cli_errors`.
 
 For a valid invocation the command writes one UTF-8 JSON object followed by
 a newline to stdout and leaves stderr empty. It uses the same project inputs,
@@ -110,7 +129,9 @@ blockers contribute to one verdict. Empty arrays are present.
   Locations keep their original paths and spans. An absent location remains
   `null`.
 - `diagnostics` retains each emission diagnostic's `code`, `severity` and
-  `location`. Warnings can accompany success.
+  `location`. For example, a WHERE test that drops unmatched LEFT JOIN rows
+  can give [PIE-S2383](diagnostics.md#semantic-diagnostics) alongside
+  `check.ok: true`, `VERIFIED` and exit 0.
 - `cli_errors` retains each [CLI error](project-cli-json-v2.md#cli-error-object)'s
   `kind`.
 

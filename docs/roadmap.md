@@ -1,5 +1,12 @@
 # Roadmap
 
+For the next work, go to [open topics](#tentative-later-ownership) and
+[migration evidence](#suggested-sequence-for-migration-evidence).
+The numbered owner map below includes original design constraints from
+earlier releases. Check [what shipped](status.md) and the
+[supported targets](spec/support-matrix-v1.md) before treating a proposal
+as an available feature.
+
 Pietto is a readable, typed, modular SQL authoring compiler. Future work must
 be selected by current user/product need, not by an inherited phase number.
 Every substantive slice begins by identifying its authority roots, current
@@ -829,7 +836,7 @@ depends on recursion, multiple providers, policies or side effects.
 | 101 | Identify repeated definitions of grain, measures and joins. Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
 | 102 | Assess nested results against reports needing more than one grain. Specify empty, NULL and ordering behavior before adding syntax. |
 | 103 | Prioritize missing expressions by blocked reports. Check source versions, target arithmetic, collation and NULL handling against native engines. |
-| 104 | Compare user model tests, schema drift, keys and nullability against the evidence used for migration. |
+| 104 | Extend the [offline comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) with evidence from user model tests and reader dependencies. Verify key and nullability assumptions against permitted data. |
 | 105 | Measure whole-report effort and incorrect acceptances on held-out dbt and plain SQL repositories before expanding the [trial](phases/phase-105/route.md) to more engine versions, providers or report families. |
 | 106 | Result browsing and multi-host presentation |
 

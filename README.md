@@ -9,30 +9,34 @@
 ![Python 3.13 and 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776AB?logo=python&logoColor=white)
 ![Package version 0.2.7](https://img.shields.io/badge/package-0.2.7-6f42c1)
 
-Write typed queries with Python-style indentation and review the SQL before
-you run it. Pietto checks field names, types and whether a join might count
-the same row twice. The compiler works offline.
+Write typed queries with Python-style indentation. Pietto checks names,
+types and joins that can inflate totals, then emits SQL for PostgreSQL,
+MySQL, DuckDB or SQLite.
 
 ## Install
 
-**Version 0.2.7, public alpha.** In a virtual environment with standard
-CPython 3.13 or 3.14, install the native Rust wheel from
-[PyPI](https://pypi.org/project/pietto/).
+**Version 0.2.7, public alpha.** Install the [PyPI](https://pypi.org/project/pietto/)
+wheel in a standard CPython 3.13 or 3.14 virtual environment.
 
 ```bash
 python -m pip install "pietto==0.2.7"
 pietto --version
 ```
 
-Check [platform support](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md)
-before installing. Upgrades can break compatibility. See the
-[release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
-before updating.
+Native Rust wheels cover Linux x86-64 and arm64 (glibc 2.28+), macOS 11+
+arm64 and Windows x86-64. Allow 35–42 MiB to download and about 111 MiB
+unpacked on Linux x86-64. This release has no PyPI source distribution.
+
+Without the pin, pip may select 0.2.3 on unsupported systems, including
+CPython 3.12 and free-threaded builds such as 3.14t. Windows support covers
+compilation on 3.13 only. The arm64 wheels are unverified.
+Check [platform support](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
+and [upgrade steps](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md).
 
 ## Quick start
 
-**How many orders has each customer placed, and how much did they spend?**
-Save this as `shop.pietto`. The amount is in cents.
+**How many orders and how much spending per customer?**
+Save this as `shop.pietto`. Amounts are in cents.
 
 ```pietto
 shape Customer:
@@ -63,36 +67,32 @@ pietto check shop.pietto
 pietto emit-sql shop.pietto --dialect postgres
 ```
 
-The `left join` keeps customers without orders. Counting `orders.id` skips
-the missing order. Summing an empty set of amounts gives SQL `NULL`.
-[Try changing the join](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
-to see which customers a filter removes.
+`check` validates the query. `emit-sql` prints SQL. Both work offline.
+
+The `left join` keeps customers without orders. `count(orders.id)` skips
+NULLs. With no amounts to sum, SQL returns `NULL`.
 
 | Customer | Orders in cents | `order_count` | `total_amount` |
 | --- | --- | ---: | ---: |
 | 1 | 1200, 800 | 2 | 2000 |
 | 2 | None | 0 | NULL |
 
-`check` validates the query against the declarations. `emit-sql` checks
-the selected dialect and prints SQL. Run it with your database tools.
+[Try two mistakes](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
+that drop customers or double-count credit.
 
 ## Next steps
 
-- [Runnable examples](https://github.com/MianliWang/pietto/tree/main/examples) cover
-  PostgreSQL, MySQL, DuckDB and SQLite. The guide marks which commands
-  work with the published wheel.
-- [Language guide](https://github.com/MianliWang/pietto/blob/main/docs/language.md)
-  and [dialect support](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md)
-  explain which queries each target accepts.
-- [Project mode](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#project-sql-emission)
-  connects declarations to physical columns through a contract. DuckDB
-  requires a project.
-- [Python execution](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)
-  and [data exchange](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)
-  use optional dependencies. For Arrow, pandas and NumPy together, install
+- [Run examples](https://github.com/MianliWang/pietto/tree/main/examples) for all four targets,
+  including finite recursion and `emit-change` for reviewing DDL and DML.
+  Pietto never applies those changes.
+- [Browse the guides](https://github.com/MianliWang/pietto/blob/main/docs/README.md)
+  for project contracts, dialect differences and Python execution. DuckDB
+  requires a project. For Arrow, pandas and NumPy together, install
   `pietto[arrow,interop-pandas,interop-numpy]==0.2.7`.
-- [Build from source](https://github.com/MianliWang/pietto/blob/main/docs/development.md#install-from-a-checkout)
-  to try changes on this branch.
+- [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
+  cover `capabilities`, `fetch`, `export-dbt` and `export-cube`.
+- [SQL migration and MCP tools](https://github.com/MianliWang/pietto/tree/main/tools/pietto-review)
+  are Linux experiments built separately from source.
 
 ## License
 
