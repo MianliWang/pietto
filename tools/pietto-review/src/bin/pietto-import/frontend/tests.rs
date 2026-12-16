@@ -54,7 +54,7 @@ fn projection(sql: &str) -> Vec<(String, String, bool)> {
         let [Statement::Query(q)] = statements else {
             panic!("expected one query")
         };
-        let b = block(q, &sources(), "warehouse")?;
+        let b = block(q, &sources(), "warehouse", &[])?;
         Ok(b.fields
             .into_iter()
             .map(|f| (f.column, f.storage, f.nullable))
@@ -253,11 +253,81 @@ fn aggregates_preserve_postgres_width_and_count_only_non_null_arguments() {
         "SELECT COUNT(DISTINCT qty) FROM app.orders",
         "SELECT SUM(qty+1) FROM app.orders",
         "SELECT AVG(qty) FROM app.orders",
-        "SELECT COUNT(1) FROM app.orders",
+        "SELECT COUNT(2) FROM app.orders",
         "SELECT count(qty) FILTER (WHERE qty > 0) FROM app.orders",
     ] {
         assert!(translate_pg(q).is_err(), "{q}");
     }
+}
+
+#[test]
+fn cte_names_follow_position_and_hide_the_inner_labels() {
+    let input = "WITH r(k, v) AS (SELECT customer_id AS old, qty AS price FROM app.orders)";
+    let c = translate_pg(&format!("{input} SELECT v, k FROM r")).unwrap();
+    assert!(c.text.contains("k = buyer\n            v = units"));
+    assert!(translate_pg(&format!("{input} SELECT old FROM r")).is_err());
+    for list in ["k", "k,v,w", "k,K", "k,select"] {
+        assert!(
+            translate_pg(&format!(
+                "WITH r({list}) AS (SELECT id, qty FROM app.orders) SELECT k FROM r"
+            ))
+            .is_err(),
+            "{list}"
+        );
+    }
+}
+
+#[test]
+fn typed_integer_filters_and_sum_do_not_imply_general_cast_elision() {
+    for ty in ["pg_catalog.int8", "BIGINT", r#""pg_catalog"."int8""#] {
+        let q = format!(
+            "SELECT CAST(SUM(CAST(id AS {ty})) AS {ty}) AS total FROM app.orders WHERE CAST(-12 AS {ty}) < id"
+        );
+        let c = translate_pg(&q).unwrap();
+        assert!(c.text.contains("where -12 < id"));
+        assert!(c.text.contains("total = sum(id)"));
+        assert_eq!(projection(&q), [("total".into(), "pg_int8".into(), true)]);
+    }
+    for e in [
+        "CAST(0 AS foo.int8)",
+        "CAST(0 AS pg_catalog.int4)",
+        "CAST(1.2 AS BIGINT)",
+        "CAST(9223372036854775808 AS BIGINT)",
+        "TRY_CAST(1 AS BIGINT)",
+        "CAST(qty AS BIGINT)",
+    ] {
+        assert!(
+            translate_pg(&format!("SELECT id FROM app.orders WHERE id > {e}")).is_err(),
+            "{e}"
+        );
+    }
+    for e in [
+        "SUM(CAST(qty AS BIGINT))",
+        "CAST(SUM(id) AS BIGINT)",
+        "CAST(COUNT(CAST(id AS BIGINT)) AS BIGINT)",
+        "CAST(SUM(CAST(id AS BIGINT)) AS INT)",
+        "CAST(SUM(DISTINCT CAST(id AS BIGINT)) AS BIGINT)",
+    ] {
+        assert!(
+            translate_pg(&format!("SELECT {e} AS t FROM app.orders")).is_err(),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn positions_resolve_in_projection_order_and_count_cannot_be_null() {
+    let s = "SELECT COUNT(1) AS n, qty AS x FROM app.orders GROUP BY 2";
+    let translated = translate_pg(&format!("{s} ORDER BY 1 DESC NULLS LAST, 2")).unwrap();
+    assert!(translated.text.contains("group by units\n"));
+    assert!(translated.text.contains("n = count()"));
+    assert!(translated.text.ends_with("order by n desc, x asc\n"));
+    for pos in ["0", "-1", "1.0", "3", "9999999999999999999999999", "1+1"] {
+        assert!(translate_pg(&format!("{s} ORDER BY {pos}")).is_err());
+        assert!(translate_pg(&format!("SELECT qty FROM app.orders GROUP BY {pos}")).is_err());
+    }
+    assert!(translate_pg("SELECT COUNT(1) AS n FROM app.orders GROUP BY 1").is_err());
+    assert!(translate_pg(&format!("{s} ORDER BY 2 DESC NULLS LAST")).is_err());
 }
 
 #[test]

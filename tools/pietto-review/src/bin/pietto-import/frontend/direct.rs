@@ -97,6 +97,18 @@ fn head<'a>(id: &'a Ident, dialect: &str) -> R<&'a str> {
     Ok(word)
 }
 
+// REGION is a keyword in other dialects. DuckDB 2.0.1
+// resolves it in column position, including after a dot.
+fn column_name<'a>(id: &'a Ident, dialect: &str, first: bool) -> R<&'a str> {
+    if dialect == "duckdb" && id.quote_style.is_none() && id.value.eq_ignore_ascii_case("region") {
+        Ok(id.value.as_str())
+    } else if first {
+        head(id, dialect)
+    } else {
+        exact(id, dialect)
+    }
+}
+
 pub(super) fn ambiguous_space(sql: &str, dialect: &str) -> bool {
     // A separator to sqlparser may be an identifier character to the engine.
     // DuckDB also treats a final non-breaking space differently from an interior one.
@@ -171,9 +183,11 @@ pub(crate) fn translate(
         };
         let resolve = |expr: &Expr| {
             let column = match expr {
-                Expr::Identifier(col) if !super::value_function(col) => head(col, dialect)?,
+                Expr::Identifier(col) if !super::value_function(col) => {
+                    column_name(col, dialect, true)?
+                }
                 Expr::CompoundIdentifier(path) => match path.as_slice() {
-                    [q, col] if head(q, dialect)? == qualifier => exact(col, dialect)?,
+                    [q, col] if head(q, dialect)? == qualifier => column_name(col, dialect, false)?,
                     _ => return Err("sql_column"),
                 },
                 _ => return Err("sql_unsupported"),
@@ -191,7 +205,7 @@ pub(crate) fn translate(
         let mut text = declare(sources, query, dialect)?;
         writeln!(text, "query {query}:\n    from {}", source.name).unwrap();
         if let Some(expr) = &select.selection {
-            let condition = super::filter::render(expr, &|e| {
+            let condition = super::filter::render(expr, dialect, &|e| {
                 let f = resolve(e)?;
                 Ok((f.name.clone(), f.is_integer(dialect)))
             })?;
@@ -257,6 +271,22 @@ mod tests {
             }],
         };
         translate(sql, &[source], "report", dialect, ns)
+    }
+
+    #[test]
+    fn duckdb_region_is_a_column_without_broadening_other_roles() {
+        for path in ["region", "v.region", "\"region\""] {
+            let sql = format!("SELECT {path} FROM visits v WHERE {path} > 1");
+            assert!(
+                convert("duckdb", "region", &sql)
+                    .unwrap()
+                    .text
+                    .contains("region = id")
+            );
+        }
+        assert!(convert("duckdb", "region", "SELECT region FROM visits region").is_err());
+        assert!(convert("duckdb", "region", "SELECT REGION FROM visits").is_err());
+        assert!(convert("sqlite", "region", "SELECT region FROM main.visits").is_err());
     }
 
     #[test]

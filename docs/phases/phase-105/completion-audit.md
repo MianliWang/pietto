@@ -166,6 +166,34 @@ orders for it. [Proposal tests](../../../tools/pietto-review/tests/actions.rs)
 check repeated CTE inputs, implicit and explicit sort options and the
 binding of the source outline to the review digest.
 
+## Generated reports
+
+After 0.2.7, the same five synthetic reports were re-imported from
+hand-written and generated SQL. They cover a filter, grouped counts,
+filtered counts, a left join and a sum. A candidate had to pass project
+checking and SQL emission. Counts include repeated SQL from different tools.
+
+| Original SQL | Candidates before | Candidates after |
+| --- | ---: | ---: |
+| PostgreSQL, six variants per report | 15/30 | 25/30 |
+| DuckDB, three variants per report | 1/15 | 2/15 |
+| Distinct pairs of dialect and SQL text | 12/41 | 23/41 |
+
+The PostgreSQL set comprised manual SQL, Pietto, PRQL, Malloy, Cube and
+a SQLGlot round trip. DuckDB used manual SQL, PRQL and Malloy.
+PostgreSQL accepted all five Pietto inputs after the expanded translation.
+Some casts, joins and sums still failed. DuckDB conversion still stops at
+one input with direct columns and selected filters.
+
+Each accepted pair ran against five populations on its original engine,
+including empty inputs, NULL, repeated rows, missing join partners and
+integer boundaries. All 125 PostgreSQL 18.6 and 10 DuckDB 2.0.1 comparisons
+agreed on output labels, driver type codes and row multiplicities. For
+ordered reports the count sequence agreed, allowing ties. The tests cover
+only these inputs and do not estimate success on an unseen repository.
+See the [end-to-end cases](../../../tools/pietto-review/tests/import.rs)
+for supported shapes and refusals.
+
 ## Handoff
 
 The pilot has no permission to run arbitrary input SQL. These controlled

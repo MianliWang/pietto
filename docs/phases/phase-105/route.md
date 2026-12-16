@@ -45,3 +45,17 @@ Run comparisons only on synthetic fixtures in an isolated database.
 Keep inventory, generation, comparison and any later deployment separate.
 SQLGlot remains a development comparator. The trial needs no database
 library or second runtime parser in Pietto.
+
+## Before moving a report
+
+Start with the [snapshot comparison](../../../tools/pietto-review/IMPORT.md#compare-two-contracts)
+when both contracts exist. Supply the keys readers actually rely on.
+Check source identity and column position before interpreting a missing
+field as a rename. This first Phase104 step cannot verify database
+contents, user tests or downstream compatibility.
+
+For generated PostgreSQL reports, compare [projection positions, CTE
+labels, integer result widths and NULL placement](../../../tools/pietto-review/IMPORT.md#check-the-limits).
+A syntactically valid ordinal can still name an aggregate in a grouping
+list. Track repeated SQL separately from distinct examples in the
+[comparison](completion-audit.md#generated-reports).

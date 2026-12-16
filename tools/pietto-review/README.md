@@ -7,6 +7,8 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 | Task | Guide |
 | --- | --- |
 | Inventory SQL and dbt or convert one supported query for a selected dialect | [pietto-import](IMPORT.md) |
+| Compare two emission contracts and inspect affected keys | [Contract comparison](IMPORT.md#compare-two-contracts) |
+| Inspect the locked dependencies and Apache notice | [Dependency inventory](DEPENDENCIES.md) |
 | Locate data changes, schema changes, locks and transaction boundaries | [Script review](EFFECTS.md) |
 | Compare providers, transfer evidence and reader policies | [Review plans](PLAN.md) |
 | Replay reachability or path counts over a finite graph | [Graph replay](GRAPH.md) |
@@ -30,8 +32,8 @@ first build. Once cached, add `--offline` for an offline build.
 manifest=tools/pietto-review/Cargo.toml
 cargo build --locked --manifest-path "$manifest" --bins
 cargo test --locked --manifest-path "$manifest" --all-targets
-cargo clippy --locked --manifest-path "$manifest" --all-targets --no-deps -- -D warnings
-cargo fmt --manifest-path "$manifest" --check
+cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+cargo fmt --manifest-path "$manifest" --all --check
 ```
 
 The workspace has its own lockfile. Run these checks separately from

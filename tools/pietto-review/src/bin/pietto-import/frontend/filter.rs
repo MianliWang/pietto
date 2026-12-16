@@ -37,7 +37,11 @@ fn integer(e: &Expr) -> R<String> {
     Ok(text)
 }
 
-pub(super) fn render(expr: &Expr, resolve: &impl Fn(&Expr) -> R<(String, bool)>) -> R<String> {
+pub(super) fn render(
+    expr: &Expr,
+    dialect: &str,
+    resolve: &impl Fn(&Expr) -> R<(String, bool)>,
+) -> R<String> {
     match inner(expr) {
         Expr::BinaryOp {
             left,
@@ -47,7 +51,7 @@ pub(super) fn render(expr: &Expr, resolve: &impl Fn(&Expr) -> R<(String, bool)>)
             // Preserve explicit grouping across AND/OR. Keep the previous
             // flat spelling for redundant parentheses in a conjunction.
             let operand = |e: &Expr| -> R<String> {
-                let text = render(e, resolve)?;
+                let text = render(e, dialect, resolve)?;
                 if matches!(e, Expr::Nested(_))
                     && (*op == Op::Or || matches!(inner(e), Expr::BinaryOp { op: Op::Or, .. }))
                 {
@@ -77,7 +81,11 @@ pub(super) fn render(expr: &Expr, resolve: &impl Fn(&Expr) -> R<(String, bool)>)
             let (name, true) = resolve(column)? else {
                 return Err("sql_unsupported");
             };
-            let number = integer(literal)?;
+            let number = integer(if dialect == "postgres" {
+                super::int8_operand(literal).unwrap_or(literal)
+            } else {
+                literal
+            })?;
             let (a, b) = if first {
                 (name, number)
             } else {

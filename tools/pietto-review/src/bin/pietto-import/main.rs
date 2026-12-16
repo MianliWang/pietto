@@ -3,6 +3,7 @@
 
 mod action;
 mod dbt;
+mod drift;
 mod effects;
 mod evidence;
 mod files;
@@ -447,6 +448,8 @@ fn read_json(path: &str) -> R<Value> {
 fn execute(args: &[String]) -> R<Value> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["compare-contracts", old, new] => drift::compare(old, new, None),
+        ["compare-contracts", old, new, keys] => drift::compare(old, new, Some(keys)),
         ["review-plan", file, dialect] => plan::review(file, dialect, None),
         ["review-plan", file, dialect, doc] => plan::review(file, dialect, Some(doc)),
         ["replay-graph", path] => graph::replay(&read_json(path)?),

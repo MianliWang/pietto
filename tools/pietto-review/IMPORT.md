@@ -250,6 +250,10 @@ table. For qualified MySQL names, quote each keyword with backticks
 when writing the original query. Whitespace around a dot can change
 whether the server accepts an unquoted keyword.
 
+DuckDB 2.0.1 also accepts an unquoted `region` column in these projections
+and filters. Match the contract spelling, including the case. This exception
+does not authorize `region` as an unquoted relation name or alias.
+
 For **plain PostgreSQL**, supply one to nine sources. Unquoted SQL
 names fold to lowercase. Double quotes preserve case.
 
@@ -265,16 +269,29 @@ between numbers and keywords, as in `qty = 2 AND order_id = 1`.
   input. Combine terms with `AND`.
 - Keep `WHERE` tests in their original block. The wider filter syntax
   does not extend the equality rules for `ON`.
-- Group by direct input columns. Aggregates include `COUNT(*)`,
-  `COUNT(column)`, integer `MIN` and `MAX`, and `SUM` on `pg_int2` or
-  `pg_int4`. PostgreSQL returns numeric for `SUM(bigint)`, so the tool
-  refuses that conversion. The compiler can also refuse a combination
-  such as counting a right-hand column after a left join.
-- Order the outer result by output labels or qualified projected columns.
-  Use the native NULL placement, last for ascending and first for descending.
+- An integer comparison may use `CAST(3 AS pg_catalog.int8)` or
+  `CAST(3 AS BIGINT)` in place of a supported integer literal.
+- Group by direct columns or their one-based SELECT positions. `GROUP BY 1`
+  fails when the first expression is an aggregate. Zero, fractions and
+  positions outside the output fail in both grouping and ordering.
+- `COUNT(1)` and `COUNT(*)` count rows. `COUNT(column)` skips NULL.
+  Integer `MIN` and `MAX` and `SUM` on `pg_int2` or `pg_int4` are supported.
+  The compiler can still reject counting a right-hand column after a left join.
+- PostgreSQL returns numeric for `SUM(bigint)`. The tool refuses this bare
+  form. It can translate `CAST(SUM(CAST(qty AS BIGINT)) AS BIGINT) AS total`
+  over a signed integer column. Both casts matter. The result is a nullable
+  signed 64-bit integer and an out-of-range sum can fail. Use `BIGINT` or
+  `pg_catalog.int8` in the casts and name the output.
+- Order the outer result by output labels, qualified projected columns
+  or SELECT positions. Use native NULL placement, last for ascending
+  and first for descending. A `COUNT` result cannot be NULL, so the
+  opposite placement also works for that result.
 - Up to eight nonrecursive CTEs can refer to earlier blocks. Use every
-  block. Omit nested `WITH`, CTE column lists, materialization directives
-  and ordering inside a CTE.
+  block. A list such as `WITH r(item, amount) AS (SELECT order_id, qty
+  FROM app.lines)` replaces the inner labels in order. Supply one distinct
+  name per column or omit the list. Check `cte_columns` in the review
+  outline against `original.sql`. Omit nested `WITH`, materialization
+  directives and ordering inside a CTE.
 
 Each candidate must also pass normal Pietto project checks and SQL
 emission for its target. A failed check or emission leaves no candidate.
@@ -285,6 +302,59 @@ tokens. The parser limits nesting and accepts at most eight JOIN tokens
 across the whole query. The manifest limit is
 16 MiB and the contract limit is 1 MiB. Large scans have additional
 directory, file count and byte limits.
+
+## Compare two contracts
+
+Use `compare-contracts BEFORE AFTER [KEYS]` before converting a report.
+It reads two `pietto.emission-contract.v1` snapshots and prints one JSON
+report. It needs neither a database nor a destination directory. With
+the shell function from [Try one report](#try-one-report), run this
+control first.
+
+```sh
+base=examples/projects/postgres/contract.json
+pietto_import compare-contracts "$base" "$base"
+```
+
+Expect `changed: false` and `key_evidence: "unknown"`. Substitute a newer
+snapshot for the second argument to inspect drift. If you know which keys
+the original report relies on, pass a third file such as this one.
+
+```json
+[
+  {
+    "selector": {"module": "main.pietto", "kind": "source", "name": "lines"},
+    "fields": ["order_id", "qty"]
+  }
+]
+```
+
+This example describes a dependency to review. It makes no uniqueness
+claim. A change in `qty` nullability affects that pair. A change only to
+a different field leaves the pair out of `affected_keys`. A target or
+environment change affects all supplied keys. A changed relation, scan
+or premise affects the keys of that source.
+
+Read `pietto.contract-comparison.v1` as a structural comparison.
+
+- `sources` lists changed, removed and added selectors. Source position
+  changes are visible. Exact logical names identify fields. A rename
+  appears as removal and addition. Changed fields include before and
+  after positions, physical column names, storage details and nullability.
+  `representation_changes` names changed members without listing domain bounds.
+- Provide ordered, nonempty keys referring to the first snapshot only.
+  An explicit empty list records supplied evidence with no keys.
+  Duplicate selectors, ambiguous columns, incorrect field ordinals or
+  unknown key references fail the comparison. Physical column names
+  match exactly for PostgreSQL and DuckDB Arrow registrations. For MySQL
+  and SQLite, names that differ only by ASCII case collide.
+  List fields in ordinal order starting at zero. Use strings for range
+  bounds. A JSON number that needs floating-point decoding is refused
+  to avoid hiding changes through rounding.
+- Exit 0 means the comparison succeeded, including when `changed` is true.
+  Exit 2 indicates a refusal. The report never reads a live schema,
+  establishes full contract validity, proves equivalence or updates files.
+  Recheck each candidate with the compiler and the intended target.
 
 ## Review changes before switching
 

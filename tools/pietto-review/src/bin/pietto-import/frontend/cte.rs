@@ -21,8 +21,7 @@ pub(super) fn translate(
     let mut bindings = Vec::new();
     let mut used = BTreeSet::new();
     for cte in with.cte_tables {
-        if !cte.alias.columns.is_empty()
-            || cte.alias.at.is_some()
+        if cte.alias.at.is_some()
             || cte.materialized.is_some()
             || cte.from.is_some()
             || cte.query.order_by.is_some()
@@ -35,7 +34,7 @@ pub(super) fn translate(
         if name == query || scope.iter().any(|s| s.name == name) {
             return Err("sql_identifier");
         }
-        let body = block(&cte.query, &scope, database)?;
+        let body = block(&cte.query, &scope, database, &cte.alias.columns)?;
         writeln!(text, "    let {name}:").unwrap();
         for line in body.text.lines() {
             writeln!(text, "    {line}").unwrap();
@@ -54,7 +53,7 @@ pub(super) fn translate(
             fields: body.fields,
         });
     }
-    let body = block(&outer, &scope, database)?;
+    let body = block(&outer, &scope, database, &[])?;
     text.push_str(&body.text);
     for bound in body.bindings {
         if bound.source_index < sources.len() {

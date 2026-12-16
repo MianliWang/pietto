@@ -9,9 +9,10 @@ use std::{collections::BTreeSet, fmt::Write, thread};
 
 use sqlparser::{
     ast::{
-        BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-        GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByKind, OrderBySort, Query,
-        Select, SelectFlavor, SelectItem, Statement, TableFactor,
+        BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+        FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByKind,
+        OrderBySort, Query, Select, SelectFlavor, SelectItem, Statement, TableAliasColumnDef,
+        TableFactor, Value,
     },
     dialect::dialect_from_str,
     keywords::Keyword,
@@ -688,7 +689,11 @@ impl Scope<'_> {
         Ok(())
     }
 
-    fn aggregate(&self, function: &Function) -> Result<(String, String, &str, bool), &'static str> {
+    fn aggregate(
+        &self,
+        function: &Function,
+        cast_sum: bool,
+    ) -> Result<(String, String, &str, bool), &'static str> {
         let [name] = &function.name.0[..] else {
             return Err("sql_unsupported");
         };
@@ -710,16 +715,27 @@ impl Scope<'_> {
         let [FunctionArg::Unnamed(arg)] = &args.args[..] else {
             return Err("sql_unsupported");
         };
-        if matches!(arg, FunctionArgExpr::Wildcard) && name == "count" {
+        if cast_sum && name != "sum" {
+            return Err("sql_unsupported");
+        }
+        if name == "count"
+            && (matches!(arg, FunctionArgExpr::Wildcard)
+                || matches!(arg, FunctionArgExpr::Expr(e) if ordinal(e, 1) == Some(0)))
+        {
             return Ok(("count()".into(), name, "pg_int8", false));
         }
         let FunctionArgExpr::Expr(e) = arg else {
             return Err("sql_unsupported");
         };
-        let c = self.resolve(e)?;
+        let c = self.resolve(if cast_sum {
+            int8_operand(e).ok_or("sql_unsupported")?
+        } else {
+            e
+        })?;
         let field = self.field(c);
         let (storage, nullable) = match name.as_str() {
             "count" => ("pg_int8", false),
+            "sum" if cast_sum && field.is_integer("postgres") => ("pg_int8", true),
             "min" | "max" if field.is_integer("postgres") => (field.storage.as_str(), true),
             // SUM(bigint) returns numeric in PostgreSQL. Pietto promises Int.
             "sum" if matches!(field.storage.as_str(), "pg_int2" | "pg_int4") => ("pg_int8", true),
@@ -748,13 +764,7 @@ impl Scope<'_> {
                 Some(OrderBySort::Desc) => true,
                 Some(OrderBySort::Using(_)) => return Err("sql_unsupported"),
             };
-            // The PostgreSQL emitter retains its target's native NULL order.
-            if item.with_fill.is_some()
-                || item
-                    .options
-                    .nulls_first
-                    .is_some_and(|first| first != descending)
-            {
+            if item.with_fill.is_some() {
                 return Err("sql_unsupported");
             }
             let index = match &item.expr {
@@ -779,9 +789,19 @@ impl Scope<'_> {
                     let column = self.resolve(&item.expr)?;
                     origins.iter().position(|c| *c == Some(column))
                 }
-                _ => None,
+                e => ordinal(e, fields.len()),
             }
             .ok_or("sql_unsupported")?;
+            // The target uses native NULL ordering. An explicit deviation
+            // is immaterial only for a proven non-null output, such as COUNT.
+            if (fields[index].nullable || origins[index].is_some())
+                && item
+                    .options
+                    .nulls_first
+                    .is_some_and(|first| first != descending)
+            {
+                return Err("sql_unsupported");
+            }
             let key = match origins[index] {
                 Some(column) if !grouped => self.qualified(column),
                 _ => fields[index].name.clone(),
@@ -805,8 +825,51 @@ impl Field {
     }
 }
 
-fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block, &'static str> {
+// Accept only a built-in BIGINT or the exact PostgreSQL catalog type.
+// A bare custom type could depend on search_path.
+fn int8_operand(e: &Expr) -> Option<&Expr> {
+    let Expr::Cast {
+        kind: CastKind::Cast,
+        expr,
+        data_type,
+        format: None,
+    } = e
+    else {
+        return None;
+    };
+    match data_type {
+        DataType::BigInt(None) => Some(expr),
+        DataType::Custom(name, modifiers) if modifiers.is_empty() => {
+            let [schema, ty] = &name.0[..] else {
+                return None;
+            };
+            (identifier(schema.as_ident()?).ok()? == "pg_catalog"
+                && identifier(ty.as_ident()?).ok()? == "int8")
+                .then_some(expr)
+        }
+        _ => None,
+    }
+}
+
+fn ordinal(e: &Expr, width: usize) -> Option<usize> {
+    let Expr::Value(v) = e else { return None };
+    let Value::Number(n, false) = &v.value else {
+        return None;
+    };
+    let pos = n.parse::<usize>().ok()?.checked_sub(1)?;
+    (pos < width).then_some(pos)
+}
+
+fn block(
+    statement: &Query,
+    sources: &[Source],
+    database: &str,
+    columns: &[TableAliasColumnDef],
+) -> Result<Block, &'static str> {
     let select = select_only(statement)?;
+    if !columns.is_empty() && columns.len() != select.projection.len() {
+        return Err("sql_unsupported");
+    }
     let mut text = String::new();
     let mut scope = Scope {
         sources,
@@ -814,7 +877,7 @@ fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block,
     };
     scope.from(select, database, &mut text)?;
     if let Some(expr) = &select.selection {
-        let condition = filter::render(expr, &|e| {
+        let condition = filter::render(expr, "postgres", &|e| {
             let c = scope.resolve(e)?;
             Ok((scope.read(c), scope.field(c).is_integer("postgres")))
         })?;
@@ -828,7 +891,17 @@ fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block,
     }
     let keys = group
         .iter()
-        .map(|expr| scope.resolve(expr))
+        .map(|expr| {
+            let Some(index) = ordinal(expr, select.projection.len()) else {
+                return scope.resolve(expr);
+            };
+            match &select.projection[index] {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    scope.resolve(e)
+                }
+                _ => Err("sql_unsupported"),
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if !keys.is_empty() {
         let names = keys
@@ -842,7 +915,7 @@ fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block,
     let mut fields = Vec::new();
     let mut origins = Vec::new();
     let mut labels = BTreeSet::new();
-    for item in &select.projection {
+    for (index, item) in select.projection.iter().enumerate() {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(e) => (e, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(identifier(alias)?)),
@@ -851,7 +924,14 @@ fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block,
         let (value, label, storage, nullable) = match expr {
             Expr::Function(f) => {
                 origins.push(None);
-                scope.aggregate(f)?
+                scope.aggregate(f, false)?
+            }
+            Expr::Cast { .. } if alias.is_some() || !columns.is_empty() => {
+                let Some(Expr::Function(f)) = int8_operand(expr) else {
+                    return Err("sql_unsupported");
+                };
+                origins.push(None);
+                scope.aggregate(f, true)?
             }
             _ => {
                 let c = scope.resolve(expr)?;
@@ -865,7 +945,13 @@ fn block(statement: &Query, sources: &[Source], database: &str) -> Result<Block,
                 )
             }
         };
-        let label = alias.unwrap_or(label);
+        // A complete CTE column list overrides inner labels by position.
+        // Keep the original expressions, input scopes and field facts.
+        let label = match columns.get(index) {
+            Some(col) if col.data_type.is_none() => first_identifier(&col.name)?,
+            Some(_) => return Err("sql_unsupported"),
+            None => alias.unwrap_or(label),
+        };
         if !labels.insert(pietto_name(&label)?.to_owned()) {
             return Err("sql_output");
         }
@@ -909,7 +995,7 @@ fn candidate(
     if statement.with.is_some() {
         return cte::translate(statement, sources, query, database);
     }
-    let body = block(statement, sources, database)?;
+    let body = block(statement, sources, database, &[])?;
     debug_assert!(!body.fields.is_empty());
     let mut text = declarations(sources, query)?;
     writeln!(text, "query {query}:").unwrap();
@@ -1049,7 +1135,7 @@ mod tests {
             "SELECT count(*) FILTER (WHERE qty > 1) FROM app.lines",
             "SELECT count(*) OVER () FROM app.lines",
             "SELECT count(*) FROM app.lines GROUP BY qty HAVING count(*) > 0",
-            "SELECT qty FROM app.lines GROUP BY 1",
+            "SELECT qty FROM app.lines GROUP BY 2",
             "SELECT qty FROM app.lines GROUP BY ROLLUP (qty)",
         ] {
             assert!(matches!(reject(q), "sql_unsupported" | "sql_column"), "{q}");

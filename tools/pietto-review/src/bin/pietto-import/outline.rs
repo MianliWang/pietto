@@ -16,7 +16,17 @@ pub(super) fn review(sql: &str, dialect: &str) -> R<Value> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let name = frontend::identifier(&cte.alias.name)?;
-                blocks.push(block(&cte.query, dialect, Some(&name))?);
+                let mut part = block(&cte.query, dialect, Some(&name))?;
+                if !cte.alias.columns.is_empty() {
+                    let labels = cte
+                        .alias
+                        .columns
+                        .iter()
+                        .map(|col| frontend::identifier(&col.name))
+                        .collect::<R<Vec<_>>>()?;
+                    part["cte_columns"] = json!(labels);
+                }
+                blocks.push(part);
             }
         }
         blocks.push(block(query, dialect, None)?);

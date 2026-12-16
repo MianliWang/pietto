@@ -501,3 +501,142 @@ fn finite_replays_reject_duplicate_keys_and_leave_the_input_alone() {
     }
     w.no_candidate();
 }
+
+#[test]
+fn typed_cte_with_positional_aggregates_round_trips_through_the_public_compiler() {
+    let w = Workspace::new("typed-cte");
+    let sql = "WITH r(item,amount) AS (SELECT order_id,qty FROM app.lines WHERE qty >= CAST(0 AS pg_catalog.int8)) SELECT item, COUNT(1) AS n, CAST(SUM(CAST(amount AS pg_catalog.int8)) AS pg_catalog.int8) AS total FROM r GROUP BY 1 ORDER BY 2 DESC NULLS LAST";
+    w.write("legacy/report.sql", sql);
+    w.ok(PLAIN);
+    let report = w.review(&["item", "n", "total"]);
+    assert_eq!(
+        report["outline"]["blocks"][0]["cte_columns"],
+        json!(["item", "amount"])
+    );
+    assert_eq!(w.read("reviews/first/original.sql"), sql);
+    let code = w.read("reviews/first/main.pietto");
+    for line in [
+        "item = order_id",
+        "amount = qty",
+        "group by item",
+        "n = count()",
+        "total = sum(amount)",
+        "order by n desc",
+    ] {
+        assert!(code.contains(line), "{line} in {code}");
+    }
+}
+
+#[test]
+fn comparison_preserves_case_distinct_arrow_columns() {
+    let w = Workspace::new("arrow-case");
+    let mut doc: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/projects/duckdb/contract.json"
+    )))
+    .unwrap();
+    let mut second = doc["sources"][0]["fields"][0].clone();
+    second["ordinal"] = json!(1);
+    second["name"] = json!("previous");
+    second["column"] = json!("WAIT_MINUTES");
+    doc["sources"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    w.write("arrow.json", &doc.to_string());
+    assert_eq!(
+        w.ok(&["compare-contracts", "arrow.json", "arrow.json"])["changed"],
+        false
+    );
+}
+
+#[test]
+fn snapshot_comparison_distinguishes_missing_evidence_from_unaffected_keys() {
+    let w = Workspace::new("compare");
+    const DIFF: &[&str] = &["compare-contracts", "contract.json", "later.json"];
+    const WITH_KEYS: &[&str] = &[
+        "compare-contracts",
+        "contract.json",
+        "later.json",
+        "keys.json",
+    ];
+    let mut next: Value = serde_json::from_str(CONTRACT).unwrap();
+    let selector = next["sources"][0]["selector"].clone();
+    let key = json!({"selector":selector, "fields":["order_id","qty"]});
+    let other = json!({"selector":selector, "fields":["order_id"]});
+    w.write("keys.json", &json!([other, key]).to_string());
+    w.write("later.json", &next.to_string());
+    let same = w.ok(DIFF);
+    assert_eq!(same["changed"], false);
+    assert_eq!(same["key_evidence"], "unknown");
+    assert_eq!(w.ok(WITH_KEYS)["affected_keys"], json!([]));
+    let mut bounds = next.clone();
+    let max = &mut bounds["sources"][0]["fields"][1]["representation"]["domain"]["max"];
+    *max = json!("1234");
+    w.write("later.json", &bounds.to_string());
+    let changed = w.ok(WITH_KEYS);
+    assert_eq!(changed["affected_keys"], json!([key]));
+    assert_eq!(
+        changed["sources"][0]["fields"][0]["representation_changes"],
+        json!(["domain"])
+    );
+    assert!(!changed.to_string().contains("1234"));
+    w.write(
+        "later.json",
+        &bounds
+            .to_string()
+            .replace("\"1234\"", "18446744073709551616"),
+    );
+    w.refuses(WITH_KEYS, "contract_number");
+    let f = &mut next["sources"][0]["fields"][1];
+    f["column"] = json!("counted");
+    f["representation"]["storage"]["kind"] = json!("pg_int4");
+    f["representation"]["nullable"] = json!(true);
+    next["sources"][0]["fields"][2]["name"] = json!("cents");
+    w.write("later.json", &next.to_string());
+    let report = w.ok(WITH_KEYS);
+    assert_eq!(report["affected_keys"], json!([key]));
+    let fields = &report["sources"][0]["fields"];
+    assert_eq!(fields[0]["before"]["column"], "qty");
+    assert_eq!(fields[0]["after"]["storage"], "pg_int4");
+    assert_eq!(fields[0]["after"]["nullable"], true);
+    assert_eq!(
+        fields[0]["representation_changes"],
+        json!(["nullable", "storage"])
+    );
+    assert_eq!(fields[1]["status"], "removed");
+    assert_eq!(fields[2]["status"], "added");
+    assert_eq!(report["equivalence"], "unknown");
+    let new = next.clone();
+    next["sources"] = json!([]);
+    w.write("later.json", &next.to_string());
+    assert_eq!(w.ok(WITH_KEYS)["affected_keys"], json!([other, key]));
+    next = new;
+    next["target"]["release"] = json!("18.7");
+    w.write("later.json", &next.to_string());
+    assert_eq!(w.ok(WITH_KEYS)["affected_keys"], json!([other, key]));
+    w.write("keys.json", &json!([key, key]).to_string());
+    w.refuses(WITH_KEYS, "contract_keys");
+    w.write(
+        "keys.json",
+        &json!([{"selector":selector,"fields":["unknown"]}]).to_string(),
+    );
+    w.refuses(WITH_KEYS, "contract_keys");
+    let original = next.clone();
+    next["sources"][0]["fields"][0]["column"] = json!("COUNTED");
+    w.write("later.json", &next.to_string());
+    assert_eq!(w.ok(DIFF)["changed"], true);
+    for family in ["mysql", "sqlite"] {
+        next["target"]["family"] = json!(family);
+        w.write("later.json", &next.to_string());
+        w.refuses(DIFF, "contract_fields");
+    }
+    next = original;
+    next["sources"][0]["fields"][0]["name"] = json!("qty");
+    w.write("later.json", &next.to_string());
+    w.refuses(DIFF, "contract_fields");
+    w.write("later.json", r#"{"format":1,"format":2}"#);
+    w.refuses(DIFF, "invalid_or_duplicate_json");
+    assert_eq!(w.read("contract.json"), CONTRACT);
+    w.no_candidate();
+}
