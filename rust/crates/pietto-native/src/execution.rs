@@ -450,29 +450,29 @@ impl CallerTable for PyTable {
                 .collect()
         })
     }
+}
 
-    /// Check 12 runs the Python package's own `_extras.pyarrow()` in this interpreter (its
-    /// distribution and module-owner checks); its refusal maps back to the refusing word.
-    fn pyarrow(&self) -> Option<String> {
-        Python::attach(|py| {
-            let checked = py
-                .import("pietto._extras")
-                .and_then(|extras| extras.call_method0("pyarrow"))
-                .and_then(|pair| pair.get_item(1));
-            match checked {
-                Ok(refused) if refused.is_none() => None,
-                Ok(refused) => {
-                    let detail: Option<String> = refused.get_item(1).and_then(|d| d.extract()).ok();
-                    let word = match detail.as_deref() {
-                        Some("ARROW_DEPENDENCY_MISSING") => "EXECUTION_DEPENDENCY_MISSING",
-                        _ => "ARROW_DEPENDENCY_VERSION",
-                    };
-                    Some(word.to_owned())
-                }
-                Err(_) => Some(String::new()),
+/// Check 12 runs the Python package's own `_extras.pyarrow()` in this interpreter (its
+/// distribution and module-owner checks); its refusal maps back to the refusing word.
+pub(crate) fn pyarrow() -> Option<String> {
+    Python::attach(|py| {
+        let checked = py
+            .import("pietto._extras")
+            .and_then(|extras| extras.call_method0("pyarrow"))
+            .and_then(|pair| pair.get_item(1));
+        match checked {
+            Ok(refused) if refused.is_none() => None,
+            Ok(refused) => {
+                let detail: Option<String> = refused.get_item(1).and_then(|d| d.extract()).ok();
+                let word = match detail.as_deref() {
+                    Some("ARROW_DEPENDENCY_MISSING") => "EXECUTION_DEPENDENCY_MISSING",
+                    _ => "ARROW_DEPENDENCY_VERSION",
+                };
+                Some(word.to_owned())
             }
-        })
-    }
+            Err(_) => Some(String::new()),
+        }
+    })
 }
 
 /// The shell's answer to `pinned_modules` (lead ruling R-W9-36), installed at module init: the

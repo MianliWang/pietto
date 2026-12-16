@@ -523,16 +523,36 @@ pub fn bind_duckdb_result(
     if names(&batch.schema()) != names(&schema) {
         return fail("DUCKDB_RESULT_CHECK");
     }
-    for ((column, field), (_, tag, _, _)) in batch
-        .columns()
-        .iter()
-        .zip(schema.fields())
-        .zip(&facts.result)
+    let mut columns = batch.columns().to_vec();
+    for ((column, field), (_, tag, _, _)) in
+        columns.iter_mut().zip(schema.fields()).zip(&facts.result)
     {
-        if column.data_type() != field.data_type()
-            || (!field.is_nullable() && column.null_count() != 0)
+        if (!field.is_nullable() && column.null_count() != 0)
             || column.to_data().validate_full().is_err()
         {
+            return fail("DUCKDB_RESULT_CHECK");
+        }
+        // DuckDB returns the fixed-width input and the binary parameter as BLOB.
+        // Only an output verified as UUID can regain its logical Arrow type.
+        if tag == "UUID" {
+            let Some(blobs) = column.as_binary_opt::<i32>() else {
+                return fail("DUCKDB_RESULT_CHECK");
+            };
+            let mut ids =
+                arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(blobs.len(), 16);
+            for blob in blobs {
+                match blob {
+                    Some(bytes) => {
+                        if ids.append_value(bytes).is_err() {
+                            return fail("DUCKDB_RESULT_CHECK");
+                        }
+                    }
+                    None => ids.append_null(),
+                }
+            }
+            *column = Arc::new(ids.finish());
+        }
+        if column.data_type() != field.data_type() {
             return fail("DUCKDB_RESULT_CHECK");
         }
         if tag == "Json"
@@ -553,7 +573,7 @@ pub fn bind_duckdb_result(
             }
         }
     }
-    arrow_array::RecordBatch::try_new(schema, batch.columns().to_vec())
+    arrow_array::RecordBatch::try_new(schema, columns)
         .map_err(|error| Raise::Other(Raised::new("ArrowInvalid", &error.to_string())))
 }
 

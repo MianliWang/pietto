@@ -197,6 +197,7 @@ fn parameter(placeholder: i64, tag: &str) -> Operand {
         placeholder,
         tag: tag.into(),
         decimal: None,
+        nullable: false,
     }))
 }
 
@@ -369,6 +370,29 @@ fn scalar_names_arity_and_operands_are_closed() {
     ] {
         assert!(!holds(broken, 2, &names));
     }
+}
+
+#[test]
+fn uuid_parameters_keep_blob_operations_out_of_the_sql_tree() {
+    let uuid = || parameter(1, "UUID");
+    let names = labels(&["id", "t"]);
+    let mut direct = computed(vec![uuid()], "parameter", "UUID", None, None);
+    assert!(holds(direct.clone(), 2, &names));
+    direct.distinct = true;
+    assert!(!holds(direct, 2, &names));
+    for op in ["is_null", "is_not_null"] {
+        let null_test = |arg| computed(vec![arg], op, "Bool", None, None);
+        assert!(holds(null_test(uuid()), 2, &names));
+        assert!(!holds(null_test(parameter(1, "Text")), 2, &names));
+    }
+    let column = |op, kind| computed(vec![read(1), uuid()], op, kind, None, None);
+    assert!(holds(column("!=", "Bool"), 2, &names));
+    assert!(!holds(column("<", "Bool"), 2, &names));
+    assert!(!holds(column("coalesce", "UUID"), 2, &names));
+    assert!(!holds(column("concat", "Text"), 2, &names));
+    let predicate = |op| where_(comparison(uuid(), op, read(1)));
+    assert!(holds(predicate("="), 2, &labels(&["id"])));
+    assert!(!holds(predicate(">"), 2, &labels(&["id"])));
 }
 
 /// tests/test_sql_duckdb_emission.py::test_the_sql_rules_refuse_a_broken_predicate

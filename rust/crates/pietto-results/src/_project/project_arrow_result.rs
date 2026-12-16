@@ -835,7 +835,7 @@ impl _Collected {
 }
 
 /// The field metadata of `pa.uuid()`: arrow-rs carries a canonical extension type on its field.
-fn uuid_metadata() -> HashMap<String, String> {
+pub fn uuid_metadata() -> HashMap<String, String> {
     HashMap::from([
         ("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned()),
         ("ARROW:extension:metadata".to_owned(), String::new()),

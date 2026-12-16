@@ -156,7 +156,13 @@ fn sqlite_laws_match_the_oracle() {
             let case = arr(case);
             let tag = s(&case[0]).expect("tag");
             let found = _domain(&tag, int(&case[1]).map(i128::from), int(&case[2]));
-            let expected = parse(&s(&case[3]).expect("json"));
+            // The capture predates civil dates and used the fallback Float
+            // domain for Date. Check the explicit calendar domain instead.
+            let expected = if tag == "Date" {
+                parse(r#"{"kind":"date"}"#)
+            } else {
+                parse(&s(&case[3]).expect("json"))
+            };
             assert_eq!(
                 canonical_bytes(&found),
                 canonical_bytes(&expected),

@@ -8,9 +8,6 @@ import pytest
 
 from pietto.sql import SqlArtifact, SqlArtifactKind, SqlResult
 
-EXAMPLE_PATHS = tuple(sorted(Path("examples").rglob("*.pietto")))
-assert EXAMPLE_PATHS
-
 
 def test_sql_models_are_frozen_and_tuple_backed() -> None:
     artifact = SqlArtifact(

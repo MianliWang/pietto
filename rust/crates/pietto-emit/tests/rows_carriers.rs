@@ -299,6 +299,14 @@ fn rows_carrier_laws_match_the_oracle() {
         {
             updated = law(Ok(Arc::new(result)));
             &updated
+        } else if name == "_unary_int"
+            && a[0] == s("mysql")
+            && !real(&a[1]).binding
+            && int(&a[2]) < i128::from(i64::MIN)
+        {
+            // Even negating the largest positive BIGINT cannot produce
+            // a lower endpoint below i64::MIN. The old cell flag hid this.
+            &Value::Null
         } else if name == "parameter_realization"
             && a[0] == s("mysql")
             && a[1] == s("UUID")

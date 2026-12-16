@@ -910,7 +910,7 @@ pub fn result_realization(
                 && is_true
                 && (family == "postgres"
                     || family == "mysql"
-                        && (rows::mysql_s03_operand(a) || window && mysql_window_int(a)))
+                        && (rows::mysql_s03_operand(a) || window && mysql_signed_int(a)))
         });
         if !admitted {
             return refuse(
@@ -1404,10 +1404,9 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
     None
 }
 
-/// Frame SUM and AVG read an established signed field. Even an unbounded
-/// frame has at most a 64-bit count of signed 64-bit terms; AVG's binary64
-/// accumulator therefore cannot overflow. SUM narrows only after a check.
-pub(super) fn mysql_window_int(value: &Realization) -> bool {
+/// An established MySQL signed operand. Only the proved physical range
+/// participates, never a narrower assertion in a source contract.
+pub(super) fn mysql_signed_int(value: &Realization) -> bool {
     value.tag == "Int"
         && !value.binding
         && mysql_distinct_member(value)
@@ -1564,6 +1563,7 @@ pub fn resolved_argument_problem(
     }
     if function == "sum" && tag == "Int" {
         if family == "postgres"
+            || family == "mysql" && !direct_reference && mysql_signed_int(realization)
             || mysql_sum && direct_reference && rows::mysql_sum_operand(realization)
             || mysql_s03 && direct_reference && rows::mysql_s03_operand(realization)
         {
@@ -1621,7 +1621,8 @@ pub fn resolved_argument_problem(
 
 /// py: `_project/project_sql_emission_aggregation.py:1613`
 pub fn mysql_float_argument_problem(function: &str, realization: &Realization) -> Problem {
-    if function != "count_distinct" && rows::float_carrier(realization, Some("mysql"), false) {
+    // Tuple DISTINCT has already checked each member and excludes DOUBLE.
+    if rows::float_carrier(realization, Some("mysql"), false) {
         return None;
     }
     problem(

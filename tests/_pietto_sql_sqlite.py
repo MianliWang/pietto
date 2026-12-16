@@ -193,7 +193,16 @@ REPRESENTATIONS = {
         },
     },
     "Bool": {"storage": {"kind": "sqlite_bool01"}, "domain": {"kind": "bool01"}},
+    "Date": {"storage": {"kind": "sqlite_date_text"}, "domain": {"kind": "date"}},
+    "Timestamp": {
+        "storage": {"kind": "sqlite_timestamp_text_us"},
+        "domain": {"kind": "timestamp"},
+    },
     "Bytes": {"storage": {"kind": "sqlite_blob"}, "domain": {"kind": "bytes"}},
+    "UUID": {
+        "storage": {"kind": "sqlite_uuid_blob"},
+        "domain": {"kind": "uuid", "encoding": "standard_bytes"},
+    },
     "Float": {
         "storage": {"kind": "sqlite_real"},
         "domain": {"kind": "finite_float", "format": "binary64"},
@@ -230,6 +239,25 @@ BLOB_EXPECTED = (
     (None, None, None, True, False),
     (b"A", False, True, False, True),
 )
+UUID_FIELDS = (("id", "Int", False), ("u", "UUID", True))
+UUID_HEADER = """shape Entry:
+    id: Int
+    u: UUID | None
+
+source orders: Entry = sqlite.table("orders")
+"""
+UUID_QUERY = """query result(p: UUID | None):
+    from orders
+    where id > 0
+    select:
+        u
+        bound = p
+        equal = u == p
+        different = p != u
+        missing = u is None
+        absent = p is None
+    order by id
+"""
 FIELDS = (
     ("id", "Int", False),
     ("amount", "Int", False),

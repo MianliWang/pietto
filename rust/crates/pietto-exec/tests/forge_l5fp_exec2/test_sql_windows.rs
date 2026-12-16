@@ -15,7 +15,6 @@ use pietto_emit::_project::forge_hooks::{original, patch};
 use pietto_emit::_project::project_sql_emission::{
     EmissionArtifact, EmissionArtifactBase, EmissionOutcome,
 };
-use pietto_emit::_project::project_sql_emission_aggregation::Problem;
 use pietto_emit::_project::project_sql_emission_ast::{
     Realized, build_row_requirements, query_units, realize_rows, row_parameter_leaves,
 };
@@ -55,7 +54,6 @@ type Casts = fn(&str, &str, &[Arc<WindowArgument>]) -> (Option<String>, Option<S
 type RowQuery = fn(&Ast, &Arc<PreparedEmission>, &Query, Option<&dyn GuardPort>) -> bool;
 type Verify = fn(&Arc<dyn EmissionArtifact>, &Arc<PreparedEmission>) -> EmissionVerification;
 type InspectionVerify = fn(&EmissionArtifactBase, &Arc<PreparedEmission>) -> EmissionVerification;
-type ArgumentProblem = fn(&str, &str, &[Arc<WindowArgument>]) -> Problem;
 
 thread_local! {
     /// The family whose result cast `forced` flips (the Python closure's `family`).
@@ -243,8 +241,8 @@ fn hand_built(ast: &Arc<Ast>, request: &Arc<PreparedEmission>) -> Arc<dyn Emissi
     })
 }
 
-fn no_argument_problem(_: &str, _: &str, _: &[Arc<WindowArgument>]) -> Problem {
-    None
+fn no_casts(_: &str, _: &str, _: &[Arc<WindowArgument>]) -> (Option<String>, Option<String>) {
+    (None, None)
 }
 
 fn legacy_casts(_: &str, _: &str, _: &[Arc<WindowArgument>]) -> (Option<String>, Option<String>) {
@@ -253,39 +251,32 @@ fn legacy_casts(_: &str, _: &str, _: &[Arc<WindowArgument>]) -> (Option<String>,
 
 /// tests/test_sql_windows.py::test_independent_readers_reject_decimal_sum_window_artifacts
 ///
-/// `sum(money)` over a window is refused PIE-B1004 `decimal_aggregate_range_proof_missing`; the
-/// artifact hand-built with `windowing.aggregate_argument_problem` answering None (and, for
-/// `legacy_cast`, `windowing.aggregate_casts` answering the old Int result cast) fails plain
-/// verification with `plan_ast_correspondence`.
+/// The result of summing Decimal(9, 2) must be cast to numeric(28, 2). Both a
+/// missing cast and the historical Int cast must fail independent verification.
 #[test]
 fn test_independent_readers_reject_decimal_sum_window_artifacts() {
-    for legacy_cast in [false, true] {
-        let (ast, request, refused) = prepared("sum(money)");
-        assert!(refused.artifact.is_none());
-        let blockers: Vec<_> = (refused.blockers.iter())
-            .map(|b| (b.code.as_str(), b.detail.as_str()))
-            .collect();
-        assert_eq!(
-            blockers,
-            [("PIE-B1004", "decimal_aggregate_range_proof_missing")]
-        );
+    let (ast, request, valid) = prepared("sum(money)");
+    let live = valid.artifact.as_ref().expect("decimal window SUM");
+    let base = live.base().expect("a base");
+    let sql = std::str::from_utf8(&base.rendered.sql).expect("UTF-8 SQL");
+    assert!(sql.contains(" AS pg_catalog.numeric(28, 2))"));
+    assert!(verify_project_sql_emission(live, &base.request).verified());
+    for (name, casts) in [
+        ("absent", no_casts as Casts),
+        ("int8", legacy_casts as Casts),
+    ] {
         let artifact = {
-            let _problem = patch(
-                "windowing.aggregate_argument_problem",
-                no_argument_problem as ArgumentProblem,
-            );
-            let _casts =
-                legacy_cast.then(|| patch("windowing.aggregate_casts", legacy_casts as Casts));
+            let _casts = patch("windowing.aggregate_casts", casts);
             hand_built(&ast, &request)
         };
         let verdict = verify_project_sql_emission(&artifact, &request);
-        assert!(!verdict.verified(), "legacy_cast={legacy_cast}");
+        assert!(!verdict.verified(), "cast={name}");
         assert!(
             verdict
                 .issues
                 .iter()
                 .any(|i| i == "plan_ast_correspondence"),
-            "legacy_cast={legacy_cast}: {:?}",
+            "cast={name}: {:?}",
             verdict.issues
         );
     }

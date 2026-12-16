@@ -183,26 +183,24 @@ fn test_a_refused_mysql_cell_query_reports_main_blockers_from_any_check() {
     );
     let calls = &all[0].1;
     assert_eq!((all.len(), calls.len()), (1, 2));
-    {
+    let checked = {
         let _spy = patch::<Blockers>("emission.emission_blockers", seen_blockers);
-        build_case(&calls[0]);
-    }
-    let first: Vec<(String, i64)> = SEEN.with(|seen| {
-        (seen.borrow()[0].iter())
-            .map(|b| {
-                let line = b.location.as_ref().expect("a location").line;
-                (b.code.clone(), i64::from(line))
-            })
-            .collect()
-    });
+        build_case(&calls[0])
+    };
+    // Both a+b and a+1 use the target's signed overflow checks. A late
+    // verification failure has no independent physical-range blocker.
+    assert_eq!(checked.outcome.status, "VERIFIED");
+    assert!(live_issues(&checked).is_empty());
+    SEEN.with(|seen| assert!(seen.borrow()[0].is_empty()));
+    let failed = refused_late(&calls[1]);
+    assert_eq!(failed.outcome.status, "BLOCKED");
+    assert_eq!(failed.outcome.blockers.len(), 1);
+    let only = &failed.outcome.blockers[0];
     assert_eq!(
-        first,
-        [("PIE-B1002".to_owned(), 12), ("PIE-B1002".to_owned(), 13)]
+        (only.code.as_str(), only.detail.as_str()),
+        ("PIE-B1008", PLAN)
     );
-    assert_eq!(
-        numeric_blockers(&refused_late(&calls[1])),
-        numeric(&[("PIE-B1002", "arithmetic_outside_physical_range", 12, 9)])
-    );
+    assert!(only.location.is_none());
 }
 
 /// tests/test_sql_rows.py::test_a_refused_mysql_remainder_query_reports_main_blockers_from_a_later_check
@@ -216,15 +214,12 @@ fn test_a_refused_mysql_remainder_query_reports_main_blockers_from_a_later_check
     assert_eq!(all.len(), 1);
     assert_eq!(
         numeric_blockers(&refused_late(&all[0].1[0])),
-        numeric(&[
-            ("PIE-B1003", "binary_operator_not_admitted", 18, 9),
-            (
-                "PIE-B1003",
-                "float_remainder_exact_binary64_not_realized",
-                19,
-                9
-            ),
-        ])
+        numeric(&[(
+            "PIE-B1003",
+            "float_remainder_exact_binary64_not_realized",
+            19,
+            9
+        )])
     );
 }
 

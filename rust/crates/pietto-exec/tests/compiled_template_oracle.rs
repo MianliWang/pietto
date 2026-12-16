@@ -718,6 +718,104 @@ fn project_template(
     prepare_live_template(&artifact, None, None, compatibility)
 }
 
+// The original MySQL dump rejected a possible overflow at bind time. Only
+// these templates now defer it to checked signed arithmetic. Derive every
+// changed argument from the dump's parameter uses and the supplied values,
+// keeping its SQL, description, request outcomes and shifted-header probes.
+fn checked_mysql_binding(id: &str, cases: &Value, case: &Value) -> Option<Value> {
+    fn array(value: &Value) -> &[Value] {
+        match value {
+            Value::Null => &[],
+            Value::Array(items) => items,
+            _ => panic!("expected array"),
+        }
+    }
+    let original = get(cases, "original")?;
+    let invalid = list([text("BindingError"), text("BINDING_INVALID")]);
+    let was_invalid = get(case, "error") == Some(&invalid);
+    if !was_invalid && (get(original, "error") != Some(&invalid) || get(case, "error").is_some()) {
+        return None;
+    }
+    let header = get(case, "header")?;
+    let values = get(case, "values")?;
+    let integer = |atom: &Value| s(&array(atom)[1]).parse::<i64>().expect("Int");
+    match id {
+        "project/Q_query_parameters/grouped_null_high/mysql"
+        | "project/Q_query_parameters/grouped_value_high/mysql"
+        | "project/Q_query_parameters/grouped_zero_collapse/mysql"
+        | "compiled/let_min/mysql"
+        | "compiled/builtins_distinct/mysql"
+        | "compiled/grouped_window/mysql" => {}
+        // low + 1 is statically impossible at the maximum, and lag still
+        // requires a nonnegative step regardless of the row expression.
+        "project/Q_query_parameters/result_contains_a/mysql"
+        | "project/Q_query_parameters/result_null_label/mysql"
+            if integer(&array(header)[0]) < i64::MAX => {}
+        "compiled/window_count_qualify/mysql" if integer(&array(header)[0]) >= 0 => {}
+        "project/T_row_direct/query_bind/mysql" | "project/U_row_named/imported_bind/mysql" => {
+            // (id + shift) * scale with a physical signed INT. A wholly
+            // out-of-range product still has no valid result.
+            let slots = array(values);
+            let shift = i128::from(integer(&slots[0]));
+            let scale = i128::from(integer(
+                &slots[if id.contains("T_row_direct") { 1 } else { 2 }],
+            ));
+            let lo = i128::from(i64::MIN);
+            let hi = i128::from(i64::MAX);
+            let a = (shift + i128::from(i32::MIN)).max(lo) * scale;
+            let b = (shift + i128::from(i32::MAX)).min(hi) * scale;
+            if a.min(b) > hi || a.max(b) < lo {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let witness = if !was_invalid {
+        case
+    } else if get(original, "error") == Some(&invalid) {
+        // The grouped templates' original high=-1 was refused. Both
+        // successful zero bindings must have identical facts throughout.
+        let zero = get(cases, "header_every_0")?;
+        assert_eq!(get(cases, "header_count_0"), Some(zero), "{id}");
+        zero
+    } else {
+        original
+    };
+    let Value::Object(mut fields) = witness.clone() else {
+        return None;
+    };
+    let arguments = list(array(get(witness, "uses")?).iter().map(|item| {
+        let parts = array(item);
+        let (source, index) = match (array(&parts[3]), array(&parts[4])) {
+            ([i], []) => (values, i),
+            ([], [i]) => (header, i),
+            _ => panic!("each use has one owner"),
+        };
+        let Value::Int(i) = index else {
+            panic!("index")
+        };
+        array(source)[i.decimal_unlimited().parse::<usize>().unwrap()].clone()
+    }));
+    fields.retain(|(key, _)| !matches!(key, Key::Str(k) if k.as_str() == Some("compatible")));
+    for (key, value) in &mut fields {
+        let Key::Str(k) = key else { panic!("key") };
+        match k.as_str() {
+            Some("arguments") => *value = arguments.clone(),
+            Some("values" | "fixed") => *value = values.clone(),
+            Some("header") => *value = header.clone(),
+            Some("parameters") => *value = Value::Array(array(header).to_vec()),
+            _ => {}
+        }
+    }
+    let compatible =
+        get(original, "header") == Some(header) && get(original, "values") == Some(values);
+    fields.insert(
+        1,
+        (Key::Str(PyStr::from("compatible")), Value::Bool(compatible)),
+    );
+    Some(Value::Object(fields))
+}
+
 #[test]
 fn compiled_bindings_match_the_oracle() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -758,7 +856,8 @@ fn compiled_bindings_match_the_oracle() {
             }
         };
         templates += 1;
-        let Some(Value::Object(want)) = get(&line, "cases") else {
+        let expected = get(&line, "cases").expect("cases");
+        let Value::Object(want) = expected else {
             panic!("cases")
         };
         let found: Vec<_> = (want.iter())
@@ -788,6 +887,8 @@ fn compiled_bindings_match_the_oracle() {
                     .map(|(key, value)| (Key::Str(PyStr::from(key)), value))
                     .collect(),
             );
+            let revised = checked_mysql_binding(&id, expected, case);
+            let case = revised.as_ref().unwrap_or(case);
             if format!("{got:?}") != format!("{case:?}") {
                 failures.push(format!("{id} {name:?}:\n  got  {got:?}\n  want {case:?}"));
             }

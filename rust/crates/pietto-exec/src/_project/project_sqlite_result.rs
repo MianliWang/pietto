@@ -13,12 +13,15 @@
 
 use std::sync::Arc;
 
+use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
+    StringArray, TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use pietto_plan::_project::project_sql_emission_parameters::{PyValue, parameter_value};
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_results::_project::project_arrow_result::Value;
+use pietto_results::_project::project_arrow_result::{Value, uuid_metadata};
 use pietto_results::_project::project_result_contract::ResultError;
 
 /// py: `_project/project_sqlite_result.py:22`
@@ -28,7 +31,19 @@ pub const ARROW: &[(&str, &str)] = &[
     ("sqlite_text", "string"),
     ("sqlite_real", "float64"),
     ("sqlite_blob", "binary"),
+    ("sqlite_date_text", "date32"),
+    ("sqlite_timestamp_text_us", "timestamp[us]"),
+    ("sqlite_uuid_blob", "uuid"),
 ];
+
+/// Source scans and result reads use the same canonical, timezone-free
+/// parameter spelling and the same civil interval (years 1000..=9999).
+pub fn civil(tag: &str, text: &str) -> Option<PyValue> {
+    match (tag, text.len()) {
+        ("Date", 10) | ("Timestamp", 26) => parameter_value(tag, &PyValue::Str(text.into())).ok(),
+        _ => None,
+    }
+}
 
 /// py: `_project/project_sqlite_result.py:30`
 /// The value a non-null cell of `kind` carries into Arrow.
@@ -46,6 +61,19 @@ pub fn _value(kind: &str, value: &Value) -> Result<Value, ResultError> {
             _ => Err(ResultError::new("SQLITE_RESULT_CHECK")),
         },
         ("sqlite_text", Value::Str(_)) | ("sqlite_blob", Value::Bytes(_)) => Ok(value.clone()),
+        ("sqlite_uuid_blob", Value::Bytes(bytes)) if bytes.len() == 16 => Ok(value.clone()),
+        ("sqlite_date_text" | "sqlite_timestamp_text_us", Value::Str(s)) => {
+            let tag = if kind == "sqlite_date_text" {
+                "Date"
+            } else {
+                "Timestamp"
+            };
+            match s.as_str().and_then(|text| civil(tag, text)) {
+                Some(PyValue::Date(d)) => Ok(Value::Date(d)),
+                Some(PyValue::Datetime(value)) => Ok(Value::Datetime { value, fold: 0 }),
+                _ => Err(ResultError::new("SQLITE_RESULT_CHECK")),
+            }
+        }
         ("sqlite_real", Value::Float(x)) if x.is_finite() => Ok(value.clone()),
         _ => Err(ResultError::new("SQLITE_RESULT_CHECK")),
     }
@@ -59,6 +87,9 @@ fn arrow_kind(kind: &str) -> Result<DataType, Raised> {
         "sqlite_text" => Ok(DataType::Utf8),
         "sqlite_real" => Ok(DataType::Float64),
         "sqlite_blob" => Ok(DataType::Binary),
+        "sqlite_uuid_blob" => Ok(DataType::FixedSizeBinary(16)),
+        "sqlite_date_text" => Ok(DataType::Date32),
+        "sqlite_timestamp_text_us" => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
         _ => Err(Raised::new("KeyError", &format!("'{kind}'"))),
     }
 }
@@ -71,7 +102,14 @@ fn arrow_kind(kind: &str) -> Result<DataType, Raised> {
 /// `KeyError` for a kind without an Arrow type.
 pub fn result_schema(columns: &[(String, String, bool)]) -> Result<SchemaRef, Raised> {
     let fields = (columns.iter())
-        .map(|(label, kind, nullable)| Ok(Field::new(label, arrow_kind(kind)?, *nullable)))
+        .map(|(label, kind, nullable)| {
+            let field = Field::new(label, arrow_kind(kind)?, *nullable);
+            Ok(if kind == "sqlite_uuid_blob" {
+                field.with_metadata(uuid_metadata())
+            } else {
+                field
+            })
+        })
         .collect::<Result<Vec<_>, Raised>>()?;
     Ok(Arc::new(Schema::new(fields)))
 }
@@ -88,6 +126,7 @@ pub fn bind_result(
     columns: &[(String, String, bool)],
 ) -> Result<RecordBatch, Raised> {
     use pietto_drivers::Value as Sql;
+    const EPOCH_DAYS: i64 = 719_162;
     let check = || Raised::new("ResultError", "SQLITE_RESULT_CHECK");
     if rows.iter().any(|row| row.len() != columns.len()) {
         return Err(check());
@@ -134,6 +173,51 @@ pub fn bind_result(
                     .collect::<Option<StringArray>>()
                     .ok_or_else(check)?,
             ),
+            "sqlite_date_text" => Arc::new(
+                cells()
+                    .map(|cell| match cell {
+                        Sql::None => Some(None),
+                        Sql::Str(text) => {
+                            let PyValue::Date(d) = civil("Date", text.as_str()?)? else {
+                                return None;
+                            };
+                            i32::try_from(d.ordinal() - EPOCH_DAYS).ok().map(Some)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Date32Array>>()
+                    .ok_or_else(check)?,
+            ),
+            "sqlite_timestamp_text_us" => Arc::new(
+                cells()
+                    .map(|cell| match cell {
+                        Sql::None => Some(None),
+                        Sql::Str(text) => {
+                            let PyValue::Datetime(d) = civil("Timestamp", text.as_str()?)? else {
+                                return None;
+                            };
+                            i64::try_from(
+                                d.naive_micros() - i128::from(EPOCH_DAYS) * 86_400_000_000,
+                            )
+                            .ok()
+                            .map(Some)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<TimestampMicrosecondArray>>()
+                    .ok_or_else(check)?,
+            ),
+            "sqlite_uuid_blob" => {
+                let mut builder = FixedSizeBinaryBuilder::with_capacity(rows.len(), 16);
+                for cell in cells() {
+                    match cell {
+                        Sql::None => builder.append_null(),
+                        Sql::Bytes(raw) => builder.append_value(raw).map_err(|_| check())?,
+                        _ => return Err(check()),
+                    }
+                }
+                Arc::new(builder.finish())
+            }
             "sqlite_blob" => Arc::new(
                 cells()
                     .map(|cell| match cell {
@@ -214,6 +298,20 @@ mod tests {
             bind_result(&[vec![text("x")]], &blobs).unwrap_err().message,
             "SQLITE_RESULT_CHECK"
         );
+        let ids = vec![("id".to_owned(), "sqlite_uuid_blob".to_owned(), true)];
+        for wrong in [
+            text("0123456789abcdef"),
+            Sql::Bytes(vec![0; 15]),
+            Sql::Bytes(vec![0; 17]),
+        ] {
+            assert_eq!(
+                bind_result(&[vec![wrong]], &ids).unwrap_err().message,
+                "SQLITE_RESULT_CHECK"
+            );
+        }
+        let batch = bind_result(&[vec![Sql::None]], &ids).unwrap();
+        assert_eq!(batch.column(0).data_type(), &DataType::FixedSizeBinary(16));
+        assert_eq!(batch.schema().field(0).metadata(), &uuid_metadata());
         let unknown = vec![("d".to_owned(), "sqlite_unknown".to_owned(), true)];
         assert_eq!(
             bind_result(&[vec![Sql::None]], &unknown).unwrap_err().class,

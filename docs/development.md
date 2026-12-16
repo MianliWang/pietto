@@ -1,5 +1,25 @@
 # Development
 
+## Install from a checkout
+
+Install `uv`, the Rust toolchain pinned in `rust-toolchain.toml` and a
+C/C++ compiler. From the repository root, build Pietto in the locked
+environment and prefix Pietto commands with `uv run --no-sync`.
+
+```bash
+uv sync --locked --no-editable
+uv run --no-sync pietto --help
+```
+
+Repeat the sync after editing the source. To try the Arrow extra in a
+separate environment on Linux or macOS, use a fresh directory.
+
+```bash
+arrow_env=$(mktemp -d)
+UV_PROJECT_ENVIRONMENT="$arrow_env" uv sync --locked --no-editable --extra arrow
+"$arrow_env/bin/pietto" --version
+```
+
 ## Working rules
 
 Use the smallest change that preserves current compiler behavior. Reuse an
@@ -941,6 +961,16 @@ change their suggestion about supported relations. Derive both new document
 digests from the prior bytes by changing that sentence alone. Check the
 additional windows, set operations, relations and aggregates separately on
 the installed wheel.
+
+Preregistration v16 retains the 633 cases and matcher. C22 A3 reaches the
+input check, where an unexpected NULL prevents execution. In C23 the
+unsupported decimal field still fails and the hint also lists UUID. In C24,
+`range forward` reaches the engine and fails on overflow, while
+`int param forward` returns its ten sums. Derive each new document from
+a baseline run on a bounded input and independently check the restored
+domains and SQL spans. Retain the other expectations and both recorded
+divergences. Check table-free VALUES and the arithmetic combinations
+outside the matrix in the route and emission tests.
 
 On every runner, `tests/test_harness_execution_api.py` regenerates the
 oracle in a fresh interpreter with no DuckDB and requires the checker to

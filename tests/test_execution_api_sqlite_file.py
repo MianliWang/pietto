@@ -23,8 +23,10 @@ import sys
 import threading
 from collections.abc import Sequence
 from contextlib import closing
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -243,6 +245,109 @@ def test_the_input_is_a_frozen_value_that_refuses_pickle_and_copy(
     assert value != execution.SQLiteFileInput(missing)
 
 
+_CIVIL_HEADER = """shape Order:
+    d: Date | None
+    ts: Timestamp | None
+source orders: Order = sqlite.table("orders")
+"""
+_CIVIL_QUERY = """query result(start: Date, end_at: Timestamp):
+    from orders
+    where (d >= start and ts <= end_at) or ts is None
+    select:
+        d
+        ts
+        cutoff = end_at
+        day_value = date_of(ts)
+        y = year(d)
+        m = month(d)
+        n = day(ts)
+        h = hour(ts)
+        mi = minute(ts)
+    order by ts
+"""
+
+
+def _civil(root: Path) -> execution.CompiledQuery:
+    fields = (("d", "Date", True), ("ts", "Timestamp", True))
+    files.write(
+        root,
+        _CIVIL_QUERY,
+        files.contract(files.source_entry(fields=fields)),
+        _CIVIL_HEADER,
+    )
+    return execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="sqlite",
+        emission_contract="contract.json",
+    )
+
+
+def test_sqlite_rejects_zoned_and_out_of_domain_timestamps_before_open(
+    tmp_path: Path,
+) -> None:
+    query = _civil(tmp_path / "civil")
+    for invalid in (
+        datetime(2024, 3, 1, tzinfo=UTC),
+        datetime.max.replace(microsecond=500000),
+    ):
+        assert _refusal(
+            query,
+            access=execution.SQLiteFileInput(tmp_path / "missing"),
+            parameters={"start": date(2024, 2, 29), "end_at": invalid},
+        ) == ("PIE-R1006", "BINDING_PARAMETER:1:Timestamp")
+
+
+@NATIVE
+def test_civil_readback_checks_every_row_even_outside_the_filter(
+    tmp_path: Path,
+) -> None:
+    pa = _pyarrow()
+    query = _civil(tmp_path / "civil")
+    high = datetime.max.replace(microsecond=499999)
+    start = date(1000, 1, 1)
+    leap = datetime(2024, 2, 29, 23, 59, 59, 999999)
+    early = datetime(1969, 12, 31, 23, 59, 59, 999999)
+    times = [datetime(1000, 1, 1), early, leap, high]
+    path = _database(
+        tmp_path / "clock",
+        tuple((v.date().isoformat(), v.isoformat(" ", "microseconds")) for v in times)
+        + ((None, None),),
+        "CREATE TABLE orders(d TEXT, ts TEXT) STRICT",
+    )
+    params = {"start": start, "end_at": high}
+    result = _table(pa, _handle(query, path, parameters=params))
+    assert result.schema.types == [
+        pa.date32(),
+        pa.timestamp("us"),
+        pa.timestamp("us"),
+        pa.date32(),
+        *([pa.int64()] * 5),
+    ]
+    assert [tuple(r.values()) for r in result.to_pylist()] == [
+        (v.date(), v, high, v.date(), v.year, v.month, v.day, v.hour, v.minute)
+        for v in times
+    ] + [(None, None, high, None, None, None, None, None, None)]
+    for wrong in (
+        ("9999-12-31", "9999-12-31 23:59:59.500000"),
+        ("0999-12-31", "1900-01-01 00:00:00.000000"),
+        ("1900-02-29", "1900-01-01 00:00:00.000000"),
+        ("1900-01-01", "1900-01-01 00:00:00.000"),
+        ("1900-01-01", "1900-01-01 24:00:00.000000"),
+        ("1900-01-01", "1900-01-01 00:00:00.000000Z"),
+        ("1900-01-01", "1900-01-01 00:00:00.00000\0"),
+    ):
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("UPDATE orders SET d = ?, ts = ? WHERE rowid = 1", wrong)
+            connection.commit()
+        failure = _failed(
+            _handle(query, path, parameters={"start": leap.date(), "end_at": high})
+        ).failure
+        assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_VALUES")
+
+
 def test_compile_query_compiles_a_sqlite_query(
     filtered_query: execution.CompiledQuery, tmp_path: Path
 ) -> None:
@@ -392,6 +497,21 @@ def test_a_result_wider_than_a_database_route_batch_is_delivered_whole(
         [(row[0],) * 65 for row in ROWS],
         tuple((f"v{i}", "int64", False) for i in range(65)),
         ordered=False,
+    )
+
+
+@NATIVE
+def test_window_order_uses_the_output_position_after_a_join(tmp_path: Path) -> None:
+    body = (
+        JOINED
+        + "        pos = row_number() window(order by orders.id desc)\n    order by pos\n"
+    )
+    query = _joined(tmp_path / "p", body)
+    path = _joined_database(tmp_path / "joined.db")
+    _judged(
+        _handle(query, path, parameters={}),
+        [(3, "b", 1), (2, None, 2), (1, "a", 3)],
+        (*JOINED_COLUMNS, ("pos", "int64", False)),
     )
 
 
@@ -1086,6 +1206,71 @@ def test_nulls_and_text_calls_keep_their_storage_and_binary_collation(
     )
 
 
+@pytest.fixture(scope="module")
+def uuid_query(tmp_path_factory: pytest.TempPathFactory) -> execution.CompiledQuery:
+    root = files.write(
+        tmp_path_factory.mktemp("uuid") / "p",
+        files.UUID_QUERY,
+        files.contract(files.source_entry(fields=files.UUID_FIELDS)),
+        files.UUID_HEADER,
+    )
+    return execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="sqlite",
+        emission_contract="contract.json",
+    )
+
+
+def test_uuid_bindings_require_a_uuid_before_open(
+    tmp_path: Path, uuid_query: execution.CompiledQuery
+) -> None:
+    value = UUID(int=1)
+    for wrong in (value.bytes, str(value), value.int):
+        assert _refusal(
+            uuid_query,
+            access=execution.SQLiteFileInput(tmp_path / "missing"),
+            parameters={"p": wrong},
+        ) == ("PIE-R1006", "BINDING_PARAMETER:0:UUID")
+
+
+@NATIVE
+def test_uuid_blobs_keep_network_order_and_check_unselected_rows(
+    tmp_path: Path, uuid_query: execution.CompiledQuery
+) -> None:
+    pa = _pyarrow()
+    a = UUID("00112233-4455-6677-8899-aabbccddeeff")
+    b = UUID(bytes=a.bytes_le)
+    schema = "CREATE TABLE orders(id INTEGER NOT NULL, u BLOB) STRICT"
+    path = _database(tmp_path / "ids", ((1, a.bytes), (2, b.bytes), (3, None)), schema)
+    table = _table(pa, _handle(uuid_query, path, parameters={"p": a}))
+    assert table.schema.types == [pa.uuid(), pa.uuid(), *([pa.bool_()] * 4)]
+    assert [tuple(row.values()) for row in table.to_pylist()] == [
+        (a, a, True, False, False, False),
+        (b, a, False, True, False, False),
+        (None, a, None, None, True, False),
+    ]
+    empty = _table(pa, _handle(uuid_query, path, parameters={"p": None}))
+    assert empty.schema == table.schema
+    assert [tuple(row.values()) for row in empty.to_pylist()] == [
+        (u, None, None, None, u is None, True) for u in (a, b, None)
+    ]
+    text = _database(
+        tmp_path / "text", ((1, str(a)),), schema.replace("u BLOB", "u TEXT")
+    )
+    failure = _failed(_handle(uuid_query, text, parameters={"p": a})).failure
+    assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_COLUMNS")
+    for length in (15, 17):
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("DELETE FROM orders WHERE id = 0")
+            connection.execute("INSERT INTO orders VALUES (0, ?)", (bytes(length),))
+            connection.commit()
+        failure = _failed(_handle(uuid_query, path, parameters={"p": a})).failure
+        assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_VALUES")
+
+
 @NATIVE
 def test_blob_values_reach_arrow_as_binary(tmp_path: Path) -> None:
     document = files.contract(files.source_entry("orders", files.BLOB_FIELDS))
@@ -1259,6 +1444,274 @@ def test_range_proved_arithmetic_runs_on_a_file_that_holds_its_ranges(
     past = _database(tmp_path / "past.db", _row(amount=101))
     failure = _failed(_handle(query, past, parameters=None)).failure
     assert (failure.code, failure.detail) == (R2007, "SQLITE_SOURCE_VALUES")
+
+
+@NATIVE
+def test_qualify_filters_window_rows_after_where_and_before_order(
+    tmp_path: Path,
+) -> None:
+    query = _compiled(
+        tmp_path / "p",
+        """query result(cap: Int, floor_value: Int):
+    from orders
+    where amount >= floor_value
+    select:
+        id
+        c0 = row_number() window(order by id)
+    qualify c0 <= cap
+    order by id desc
+    limit 1
+""",
+    )
+    path = _database(tmp_path / "db")
+    for cap, expected in ((0, []), (1, [(2, 1)]), (2, [(3, 2)])):
+        _judged(
+            _handle(query, path, parameters={"cap": cap, "floor_value": 7}),
+            expected,
+            (("id", "int64", False), ("c0", "int64", False)),
+        )
+
+
+@NATIVE
+def test_ordered_extremes_take_a_row_including_null_and_require_its_key(
+    tmp_path: Path,
+) -> None:
+    header = files.HEADER.replace(
+        "    price: Float", "    price: Float\n    k = unique(id)"
+    )
+    body = """query result:
+    from orders
+    where amount > 0
+    group by ok
+    select:
+        ok
+        earliest = first(note, order by amount desc, id)
+        latest = last(note, order by amount desc, id)
+    order by ok
+"""
+    contract = _contract()
+    contract["sources"][0]["fields"][2]["column"] = "__PIETTO_RANK_1"
+    root = files.write(tmp_path / "p", body, contract, header)
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="sqlite",
+        emission_contract="contract.json",
+    )
+    rows = (
+        (1, 3, None, 1, 0.0),
+        (2, 3, "a", 1, 0.0),
+        (3, 2, "b", 1, 0.0),
+        (4, 2, "c", 0, 0.0),
+        (5, 0, "z", 0, 0.0),
+    )
+    schema = SCHEMA.replace("note", "__PIETTO_RANK_1")
+    path = _database(tmp_path / "db", rows[::-1], schema)
+    _judged(
+        _handle(query, path, parameters=None),
+        [(False, "c", "c"), (True, None, "b")],
+        (
+            ("ok", "bool", False),
+            ("earliest", "string", True),
+            ("latest", "string", True),
+        ),
+    )
+    duplicate = _database(tmp_path / "bad", rows + rows[-1:], schema)
+    failure = _failed(_handle(query, duplicate, parameters=None)).failure
+    assert failure.detail == "SQLITE_SOURCE_UNIQUE"
+
+
+@NATIVE
+def test_projection_path_preserves_each_filter_and_parameter(tmp_path: Path) -> None:
+    query = _compiled(
+        tmp_path / "p",
+        """query result(ceiling: Int, floor_value: Int):
+    let lower_bounded:
+        from orders
+        where amount >= floor_value
+        select x = id, n = amount
+    let subset:
+        from lower_bounded
+        where n < ceiling
+        select y = x
+    from subset
+    where y == 2 or y == 3
+    select z = y
+    order by y
+""",
+    )
+    path = _database(tmp_path / "db", ROWS + ROWS[1:2])
+    for ceiling, floor, expected in ((9, 7, [(2,), (2,)]), (12, 8, [(3,)]), (7, 0, [])):
+        _judged(
+            _handle(query, path, parameters={"ceiling": ceiling, "floor_value": floor}),
+            expected,
+            (("z", "int64", False),),
+        )
+
+
+@NATIVE
+def test_literal_relation_keeps_types_and_requires_a_real_file(tmp_path: Path) -> None:
+    query = _compiled(
+        tmp_path / "p",
+        """query result:
+    values(k: Int, label: Text | None, amount: Float | None, paid: Bool | None):
+        -9223372036854775808, "é's", -0.0, False
+        9223372036854775807, None, 1.5, True
+        1, "", None, None
+        1, "", None, None
+""",
+        _contract() | {"sources": []},
+    )
+    path = tmp_path / "db"
+    failure = _failed(_handle(query, path, parameters=None)).failure
+    assert failure.code == "PIE-R2004"
+    assert not path.exists()
+    _database(path, (), "CREATE TABLE unrelated(id INTEGER)")
+    _judged(
+        _handle(query, path, parameters=None),
+        [(-(2**63), "é's", -0.0, False), (MAX, None, 1.5, True)]
+        + [(1, "", None, None)] * 2,
+        (
+            ("k", "int64", False),
+            ("label", "string", True),
+            ("amount", "double", True),
+            ("paid", "bool", True),
+        ),
+        ordered=False,
+    )
+
+
+@NATIVE
+def test_local_values_join_preserves_duplicates_and_padding(tmp_path: Path) -> None:
+    query = _compiled(
+        tmp_path / "p",
+        """query result:
+    let seed:
+        values(k: Int, label: Text):
+            1, "one"
+            1, "one"
+            2, "two"
+    from orders
+    left join seed on orders.id == seed.k
+    select orders.id, seed.label
+    order by orders.id
+""",
+    )
+    path = _database(tmp_path / "db")
+    _judged(
+        _handle(query, path, parameters=None),
+        [(1, "one"), (1, "one"), (2, "two"), (3, None)],
+        (("id", "int64", False), ("label", "string", True)),
+    )
+
+
+@NATIVE
+def test_int_percentiles_cast_before_interpolation(tmp_path: Path) -> None:
+    query = _compiled(
+        tmp_path / "p",
+        """query result:
+    from orders
+    select:
+        lo = quantile(amount, 0.0)
+        a = quantile(amount, 0.49999999999999994)
+        m = median(amount)
+        b = quantile(amount, 0.5000000000000001)
+        hi = quantile(amount, 1.0)
+""",
+    )
+    rows = ((1, -(2**63), None, 1, 1.0), (2, 9223372036854774783, None, 1, 1.0))
+    for i, sample in enumerate((rows, rows[::-1], ())):
+        path = _database(tmp_path / f"source{i}.db", sample)
+        expected = (float(rows[0][1]), -1024.0, 0.0, 2048.0, float(rows[1][1]))
+        _judged(
+            _handle(query, path, parameters=None),
+            [expected if sample else (None,) * 5],
+            tuple((name, "double", True) for name in ("lo", "a", "m", "b", "hi")),
+        )
+
+
+@NATIVE
+def test_count_distinct_tuple_skips_any_null_and_uses_binary_text(
+    tmp_path: Path,
+) -> None:
+    query = _compiled(
+        tmp_path / "p",
+        """query result:
+    from orders
+    where id == 1 or amount > 0
+    select n = count_distinct(note, ok, amount)
+""",
+    )
+    rows = (
+        (1, 1, None, 0, 1.0),
+        (2, 1, "a", 1, 1.0),
+        (3, 1, "A", 1, 1.0),
+        (4, 1, "a", 1, 2.0),
+        (5, 1, "a", 0, 2.0),
+        (6, 0, "x", 0, 2.0),
+    )
+    for i, sample in enumerate((rows, rows[::-1], ())):
+        path = _database(
+            tmp_path / f"source{i}.db",
+            sample,
+            SCHEMA.replace("note TEXT", "note TEXT COLLATE NOCASE"),
+        )
+        _judged(
+            _handle(query, path, parameters=None),
+            [(3 if sample else 0,)],
+            (("n", "int64", False),),
+        )
+
+
+@NATIVE
+def test_division_and_remainder_follow_signed_integer_rules(tmp_path: Path) -> None:
+    _pyarrow()
+    query = _compiled(
+        tmp_path / "p",
+        """query result:
+    from orders
+    select q = amount / id, r = amount % id, z = amount % -1
+    order by id
+""",
+        _contract(id=(1, 3)),
+    )
+    data = ((1, -(2**63), None, 0, 1.0), (2, -7, None, 1, 0.0), (3, 8, None, 1, 0.0))
+    path = _database(tmp_path / "source.db", data)
+    _judged(
+        _handle(query, path, parameters=None),
+        [(-(2**63), 0, 0), (-3, -1, 0), (2, 2, 0)],
+        tuple((name, "int64", True) for name in ("q", "r", "z")),
+    )
+
+
+@NATIVE
+def test_window_arithmetic_keys_and_bounded_moving_sum(tmp_path: Path) -> None:
+    _pyarrow()
+    query = _compiled(
+        tmp_path / "p",
+        """query result:
+    from orders
+    let w = window(order by id)
+    select:
+        id
+        pos = row_number() window w
+        rev = row_number() window(order by amount + 1 desc)
+        total = sum(amount) window(order by id rows between 1 preceding and current row)
+    order by id
+""",
+        _contract(amount=(-100, 100)),
+    )
+    data = ((1, -7, None, 0, 1.0), (2, 3, None, 1, 0.0), (3, -2, None, 1, 0.0))
+    path = _database(tmp_path / "source.db", data[::-1])
+    _judged(
+        _handle(query, path, parameters=None),
+        [(1, 1, 3, -7), (2, 2, 1, -4), (3, 3, 2, 1)],
+        tuple(
+            (name, "int64", name == "total") for name in ("id", "pos", "rev", "total")
+        ),
+    )
 
 
 @NATIVE

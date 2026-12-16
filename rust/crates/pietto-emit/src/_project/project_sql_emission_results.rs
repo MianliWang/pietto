@@ -182,6 +182,26 @@ pub fn distinct_problem(
     }
 }
 
+/// MySQL can split signed zeros when a wide sibling forces a temporary
+/// table hash. Compare a finite DOUBLE only as the entire DISTINCT key.
+pub(super) fn distinct_key_problem(
+    family: &str,
+    realization: &crate::_project::project_sql_emission_rows::Realization,
+    width: usize,
+) -> Option<&'static str> {
+    if width == 1
+        && family == "mysql"
+        && crate::_project::project_sql_emission_rows::float_carrier(
+            realization,
+            Some(family),
+            false,
+        )
+    {
+        return None;
+    }
+    distinct_problem(family, realization)
+}
+
 /// A plan port a result column or a carried group names (`export`, `projection_port`,
 /// `output`): Python reads its `.ref`, and an export's `.identity`. On the compiled path the
 /// ports are the compiled plan's and the result units' own, and a body's `terminals` keep
@@ -1172,7 +1192,8 @@ pub fn build_result_body(
                     // A nested DISTINCT field (D73.05): PostgreSQL compares its count and
                     // arrays by their decoded elements.
                     if group_of(read).is_none()
-                        && let Some(detail) = distinct_problem(&request.family, read.realization())
+                        && let Some(detail) =
+                            distinct_key_problem(&request.family, read.realization(), fields.len())
                     {
                         return problem("PIE-B1003", detail, &field.r#ref, location);
                     }
@@ -1916,7 +1937,9 @@ pub fn build_compiled_result_body(
             // whole (`nested_result`).
             let refused = match &column.column().realization {
                 None => request.family != "postgres",
-                Some(realization) => distinct_problem(&request.family, realization).is_some(),
+                Some(realization) => {
+                    distinct_key_problem(&request.family, realization, columns.len()).is_some()
+                }
             };
             if refused {
                 return fail("COMPILED_DISTINCT_DOMAIN");

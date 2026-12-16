@@ -1,6 +1,6 @@
 """A package-root project compiled as one module set (PC.02 in
 docs/decisions.md; docs/project-package.md, "Compiling a package-root
-project"): the README quick start split into a model package and a root
+project"): the shop example split into a model package and a root
 package checks and emits through the CLI and the Python compile API on
 every dialect; M1, a package tree equals its schema-2 twin after the
 normalizer; M3, a dependency checks as its own island; M4, two runs and any
@@ -30,7 +30,7 @@ from pietto.compiler import compile_all_sql, compile_sql
 
 
 @pytest.mark.parametrize("dialect", packages.DIALECTS)
-def test_the_readme_split_checks_and_emits_through_the_cli_and_compile_sql(
+def test_the_shop_packages_checks_and_emits_through_the_cli_and_compile_sql(
     tmp_path: Path, dialect: str
 ) -> None:
     root = packages.write(tmp_path, packages.tree(dialect), packages.contract(dialect))
@@ -145,11 +145,23 @@ def test_m1_a_package_tree_equals_its_schema_2_twin(tmp_path: Path, case: str) -
                 sql = documents["customers_to_invite"]["sql"]
                 assert '"c2" IS NOT NULL' in sql
                 assert "NOT EXISTS" in sql and '"u0"."c4" = "r"."c0"' in sql
-            if dialect == "duckdb" and "big_ids" in documents:
+            if dialect in ("duckdb", "sqlite") and "big_ids" in documents:
                 query = documents["big_ids"]
-                assert '"c2" >= CAST(100 AS BIGINT)' in query["sql"]
                 (column,) = query["columns"]
                 assert (column["label"], column["correspondence"]["field"]) == ("id", 0)
+                if dialect == "duckdb":
+                    assert '"c2" >= CAST(100 AS BIGINT)' in query["sql"]
+                else:
+                    expected = (
+                        "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0`"
+                        " WHERE `s0`.`amount` >= 100"
+                    )
+                    assert query["sql"] == documents["big"]["sql"] == expected
+                    assert column["correspondence"]["source"] == {
+                        "kind": "source",
+                        "module": "model/shop.pietto",
+                        "name": "orders",
+                    }
 
 
 def test_a_hint_spells_the_dependencys_module_as_the_root_writes_it(
@@ -203,8 +215,7 @@ query big_customers:
 """
 
 
-# SQLite still blocks these reads of a table or query.
-@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb"))
+@pytest.mark.parametrize("dialect", packages.DIALECTS)
 def test_m1_each_root_owner_reading_a_dependencys_table_and_query_equals_its_twins(
     tmp_path: Path, dialect: str
 ) -> None:
@@ -224,7 +235,16 @@ def test_m1_each_root_owner_reading_a_dependencys_table_and_query_equals_its_twi
         selectors = ("--module", module, "--kind", "query", "--name", name)
         code, out, err = packages.emit(package_root, dialect, *selectors)
         twin_code, twin_out, twin_err = packages.emit(twin_root, dialect, *selectors)
-        assert (code, err, json.loads(out)["status"]) == (0, "", "VERIFIED"), name
+        result = json.loads(out)
+        if dialect == "sqlite" and name == "big_customers":
+            # SQLite can inline a chain of projections, but not a JOIN of it.
+            assert (code, err, result["status"]) == (1, "", "BLOCKED")
+            assert [b["subject"]["detail"] for b in result["blockers"]] == [
+                "sqlite_relation_shape_not_admitted",
+                "sqlite_join_not_admitted",
+            ]
+        else:
+            assert (code, err, result["status"]) == (0, "", "VERIFIED"), name
         assert (twin_code, twin_err) == (code, err), name
         assert packages.normalized(out, tree) == packages.canonical(twin_out), name
 

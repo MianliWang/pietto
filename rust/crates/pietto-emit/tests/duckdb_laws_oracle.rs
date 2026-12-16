@@ -53,7 +53,7 @@ fn duckdb_table_laws_match_the_oracle() {
                         got == "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by"
                     }
                     (Value::Str(want), Ok(got)) if detail == "duckdb_field_type_not_admitted" => {
-                        want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, Bytes and Json fields") == got
+                        want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields") == got
                     }
                     (Value::Str(want), Ok(got)) if detail == "duckdb_projection_not_admitted" => {
                         want.as_str().unwrap().replace(

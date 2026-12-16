@@ -339,12 +339,65 @@ MYSQL_SUMS = {
 }
 
 
+def numeric_windows(target: str, variant: str) -> tuple[str, dict]:
+    import _pietto_sql_emission as emission
+
+    fixture = emission.aggregate_fixture(target, "X_aggregate_grouped", "hidden")
+    contract = json.loads(fixture["contract"])
+    fields = contract["sources"][0]["fields"][-3:]
+    for field in fields:
+        del field["ordinal"]
+        field["column"] = field["name"]
+        field["representation"]["nullable"] = field["name"] != "rid"
+    contract["sources"] = [
+        emission._declared_source(target, "rows", "numeric_windows", fields)
+    ]
+    source = f"""shape Row:
+    amount: Decimal(9, 2) | None
+    ratio: Float | None
+    rid: Int
+source rows: Row = {target}.table("numeric_windows")
+query result:
+    from rows
+"""
+    if variant == "left":
+        source += """    let peer = rows
+    left join peer on rows.rid == peer.rid and rows.rid > 1
+    let current = window(partition by rows.rid)
+    select:
+        rid = rows.rid
+        n = count(peer.rid) window current
+        low = min(peer.ratio) window current
+        high = max(peer.amount) window current
+"""
+        if target == "postgres":
+            source += """        total = sum(peer.amount) window current
+        floating = sum(peer.ratio) window current
+        mean = avg(peer.ratio) window current
+"""
+        return source + "    order by rows.rid\n", contract
+    source += """    let prior = window(order by rid rows between 2 preceding and 1 preceding)
+    select:
+        rid
+        n = count(amount) window prior
+        low = min(ratio) window prior
+        high = max(amount) window prior
+"""
+    if target == "postgres":
+        source += """        total = sum(amount) window prior
+        floating = sum(ratio) window prior
+        mean = avg(ratio) window prior
+"""
+    return source + "    order by rid\n", contract
+
+
 def case_names(target: str) -> tuple[tuple[str, str], ...]:
     from _pietto_execution_source_assurance_cases import CASES
 
     if target == "mysql":
         return (
             CASES
+            + (("numeric_windows", "prior"), ("numeric_windows", "left"))
             + tuple(
                 ("uuid_window", variant)
                 for variant in ("mixed", "forwarded", "varbinary", "parameter")
@@ -366,6 +419,16 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                     "wide_low",
                     "spread_grouped",
                     "spread_overflow",
+                    "numeric_distinct",
+                    "numeric_count",
+                    "numeric_frame_bound",
+                    "numeric_signed",
+                    "numeric_signed_bound",
+                    "numeric_sums_bound",
+                    "numeric_abs_overflow",
+                    "numeric_key_overflow",
+                    "numeric_sum_overflow",
+                    "narrow_remainder",
                 )
             )
             + (("calendar", "preserve_literals"), ("calendar", "bind_safe_literals"))
@@ -385,6 +448,8 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             )
         )
     return CASES + (
+        ("numeric_windows", "prior"),
+        ("numeric_windows", "left"),
         ("documents", "json"),
         ("documents", "jsonb"),
         ("fractions", "wide"),
@@ -401,7 +466,11 @@ def write_cases(
     for index, (case, variant) in enumerate(names):
         root = work / f"c{index:02d}"
         root.mkdir()
-        if case == "fractions":
+        if case == "numeric_windows":
+            source, declaration = numeric_windows(target, variant)
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "fractions":
             source, declaration = emission.fractional_decimal(target, 65, 65)
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
@@ -687,7 +756,20 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                 from _pietto_execution_source_assurance_probe import manager
 
                 pg = target == "postgres"
+                table = ("public." if pg else "phase66.") + "numeric_windows"
+                manager(
+                    resource,
+                    f"CREATE TABLE {table} (amount DECIMAL(9,2), "
+                    "ratio DOUBLE PRECISION, rid BIGINT PRIMARY KEY)",
+                )
+                manager(
+                    resource,
+                    f"INSERT INTO {table} VALUES "
+                    "(9999999.99,-1.5,1),(0.01,2.5,2),(NULL,NULL,3),"
+                    "(NULL,NULL,4),(-2.00,0,5)",
+                )
                 if pg:
+                    manager(resource, f"GRANT SELECT ON {table} TO pietto_query")
                     manager(
                         resource,
                         "CREATE TABLE public.fractions (amount NUMERIC(65,65))",
@@ -791,7 +873,10 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                         "(1,0,-9223372036854775808,1),(2,0,9223372036854775807,3),"
                         "(3,1,4,2),(4,2,NULL,NULL),"
                         "(5,3,9223372036854775807,1e200),(6,3,1,-1e200),"
-                        "(7,4,-9223372036854775808,1),(8,4,-1,1)",
+                        "(7,4,-9223372036854775808,1),(8,4,-1,1),"
+                        "(9,5,NULL,-0e0),(10,5,NULL,0e0),(11,5,NULL,1e0),"
+                        "(12,5,NULL,1.0000000000000002e0),(13,5,NULL,1e0),"
+                        "(14,5,NULL,NULL),(15,5,NULL,NULL)",
                     )
                     for variant, (precision, scale, values, _) in MYSQL_SUMS.items():
                         table = "phase66.amount_" + variant
@@ -863,6 +948,27 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     """Expected Python rows and whether their order is declared."""
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
+    if case == "numeric_windows":
+        top = Decimal("9999999.99")
+        penny = Decimal("0.01")
+        rows = [
+            (1, 0, None, None, None, None, None),
+            (2, 1, -1.5, top, top, -1.5, -1.5),
+            (3, 2, -1.5, top, Decimal("10000000.00"), 1.0, 0.5),
+            (4, 1, 2.5, penny, penny, 2.5, 2.5),
+            (5, 0, None, None, None, None, None),
+        ]
+        if variant == "left":
+            # Only the first key has no right row. Keys 3 and 4 match a
+            # real row whose two measures are both NULL.
+            rows = [
+                (1, 0, None, None, None, None, None),
+                (2, 1, 2.5, penny, penny, 2.5, 2.5),
+                (3, 1, None, None, None, None, None),
+                (4, 1, None, None, None, None, None),
+                (5, 1, 0.0, Decimal("-2.00"), Decimal("-2.00"), 0.0, 0.0),
+            ]
+        return (rows if target == "postgres" else [row[:4] for row in rows]), True
     if case == "fractions":
         maximum = Decimal("0." + "9" * 65)
         return [(Decimal("-1e-65"), maximum, None), (None, maximum, None)], False
@@ -1017,6 +1123,31 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
                 (1, None, 0.0, None, 0.0),
                 (2, None, None, None, None),
             ], True
+        if variant == "numeric_distinct":
+            return [(0.0,), (1.0,), (1.0000000000000002,), (None,)], False
+        if variant == "numeric_count":
+            return [(3,)], False
+        if variant == "narrow_remainder":
+            return [
+                (0, -32768, None),
+                (None, None, None),
+                (0, 32767, None),
+                (0, 4, None),
+            ], False
+        if variant in {"numeric_signed", "numeric_signed_bound"}:
+            return [
+                (3, 5, 3, 8, 1, 4, -4, 1),
+                (4, None, None, None, None, None, None, 1),
+            ], True
+        if variant == "numeric_sums_bound":
+            return [(1, 3, 4), (2, None, 6)], True
+        if variant == "numeric_frame_bound":
+            return [
+                (1, 2, 1.0, 3.0),
+                (2, 2, 1.0, 3.0),
+                (3, 1, 2.0, 2.0),
+                (4, 0, None, None),
+            ], True
         if variant in ("strings", "strings_bound"):
             return [
                 (i, text + "雪é" + text, text.rjust(2, "雪"), None, ordered, True)
@@ -1095,6 +1226,22 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+    if case == "numeric_windows":
+        schema = [
+            ["rid", "int64", False],
+            ["n", "int64", False],
+            ["low", "double", True],
+            ["high", "decimal128(9, 2)", True],
+        ]
+        if len(columns) == 7:
+            schema.extend(
+                [
+                    ["total", "decimal128(28, 2)", True],
+                    ["floating", "double", True],
+                    ["mean", "double", True],
+                ]
+            )
+        return schema
     if case == "values_only":
         if variant == "derived":
             return [["id", "int64", False], ["label", "string", False]]
@@ -1173,6 +1320,38 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             return [["g", "int32", False]] + [
                 [label, "double", True]
                 for label in ("sample", "population", "deviation", "pop_deviation")
+            ]
+        if variant == "numeric_distinct":
+            return [["ratio", "double", True]]
+        if variant == "numeric_count":
+            return [["n", "int64", False]]
+        if variant == "narrow_remainder":
+            return [[name, "int64", True] for name in ("direct", "nested", "missing")]
+        if variant in {"numeric_signed", "numeric_signed_bound"}:
+            return [
+                ["id", "int32", False],
+                ["plus", "int64", True],
+                ["minus", "int64", True],
+                ["product", "int64", True],
+                ["residue", "int64", True],
+                ["magnitude", "int64", True],
+                ["negative", "int64", True],
+                ["position", "int64", False],
+            ]
+        if variant == "numeric_sums_bound":
+            return [
+                ["g", "int32", False],
+                ["shifted", "int64", True],
+                ["combined", "int64", True],
+            ]
+        if variant.startswith("numeric_") and variant.endswith("_overflow"):
+            return [["bad", "int64", variant != "numeric_key_overflow"]]
+        if variant == "numeric_frame_bound":
+            return [
+                ["id", "int32", False],
+                ["n", "int64", False],
+                ["least", "double", True],
+                ["greatest", "double", True],
             ]
         if variant in ("strings", "strings_bound"):
             return [
@@ -1289,6 +1468,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 "uuid_window",
                 "decimal_sum",
                 "fractions",
+                "numeric_windows",
                 "analytics",
                 "calendar",
                 "arithmetic",
@@ -1310,6 +1490,9 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             "wide_high",
             "wide_low",
             "spread_overflow",
+            "numeric_abs_overflow",
+            "numeric_key_overflow",
+            "numeric_sum_overflow",
         ):
             read = fact["routes"]["mysql_rows"]
             outcome = read.get("outcome", {})
@@ -1359,6 +1542,11 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             precision, state = variant.split("_")
             if compiled["sql"] != seven_sql(int(precision), state, target):
                 fails.append("seven SQL")
+        if case == "analytics" and variant == "numeric_distinct":
+            # Either signed zero can represent the one equality class. Keep
+            # the exact bag check, including its multiplicity and nearby doubles.
+            if [encode(-0.0)] in fact["routes"]["mysql_rows"]["rows"]:
+                rows[0] = (-0.0,)
         for route in ROUTES[target]:
             fails += [
                 route + ": " + f

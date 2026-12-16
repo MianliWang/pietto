@@ -339,6 +339,11 @@ FLOAT_ON_BOTH_TARGETS = frozenset(
         "fo_ascending",
         "fo_descending",
         "fo_limit",
+        # Single-column DISTINCT has no wider key beside the DOUBLE.
+        "fd_rows",
+        "fd_negative",
+        "fd_positive",
+        "fv_distinct",
         # Phase77 S07: the GROUP BY of one Float field is a cell.
         "fg_ratio",
     }
@@ -497,8 +502,9 @@ MYSQL_GLOBAL_CELL_ROLES = (
     "reference",
     "aggregate",
 )
-# The eleven admitted Slice9 identities, keyed by the exact emitted call token.
+WINDOW_NUMERIC_AGGREGATES = frozenset({"sum", "avg", "min", "max", "count"})
 WINDOW_SPELLINGS = {
+    **{name.upper() + "(": name for name in WINDOW_NUMERIC_AGGREGATES},
     "ROW_NUMBER(": "row_number",
     "RANK(": "rank",
     "DENSE_RANK(": "dense_rank",
@@ -2657,7 +2663,7 @@ query result:
         running = sum(id) window(order by id)
     order by id
 """
-    elif variant.startswith(("wide_", "spread_")):
+    elif variant.startswith(("wide_", "spread_", "numeric_")):
         ratio = json.loads(fixture("mysql")["contract"])["sources"][0]["fields"][4]
         ratio.update(ordinal=3, column="ratio")
         ratio["representation"]["nullable"] = True
@@ -2698,9 +2704,53 @@ query result:
             "wide_low": "g == 4",
             "spread_grouped": "g < 3",
             "spread_overflow": "g == 3",
+            "numeric_distinct": "g == 5",
+            "numeric_count": "g == 5",
+            "numeric_frame_bound": "g < 3",
+            "numeric_signed": "g == 1 or g == 2",
+            "numeric_signed_bound": "g == 1 or g == 2",
+            "numeric_sums_bound": "g == 1 or g == 2",
+            "numeric_abs_overflow": "id == 1",
+            "numeric_key_overflow": "id == 2",
+            "numeric_sum_overflow": "g == 3",
         }[variant]
         body = f"    where {condition}\n"
-        if variant.startswith("wide_"):
+        if variant == "numeric_distinct":
+            body += "    select distinct ratio\n"
+        elif variant == "numeric_count":
+            body += "    select n = count_distinct(ratio)\n"
+        elif variant == "numeric_frame_bound":
+            body += """    select:
+        id
+        n = count(ratio) window(partition by g)
+        least = min(ratio) window(partition by g)
+        greatest = max(ratio) window(partition by g)
+    order by id
+"""
+        elif variant in {"numeric_signed", "numeric_signed_bound"}:
+            body += """    select:
+        id
+        plus = amount + 1
+        minus = amount - 1
+        product = amount * 2
+        residue = amount % 3
+        magnitude = abs(amount)
+        negative = -amount
+        position = row_number() window(partition by id order by amount + 1)
+    order by id
+"""
+        elif variant == "numeric_sums_bound":
+            body += """    group by g
+    select g, shifted = sum(amount - g), combined = sum(id + g)
+    order by g
+"""
+        elif variant == "numeric_abs_overflow":
+            body += "    select bad = abs(amount)\n"
+        elif variant == "numeric_key_overflow":
+            body += "    select bad = row_number() window(order by amount + 1)\n"
+        elif variant == "numeric_sum_overflow":
+            body += "    select bad = sum(amount + id)\n"
+        elif variant.startswith("wide_"):
             body += """    select:
         id
         total = sum(amount) window(partition by g)
@@ -2735,6 +2785,12 @@ query result:
         prev = lag(text, 1, "{fallback}") window(order by id)
         following = lead(text, 1, "a'b") window(order by id)
     order by id
+"""
+    elif variant == "narrow_remainder":
+        body = """    select distinct:
+        direct = qty % qty
+        nested = (qty + qty - qty) % (qty + qty)
+        missing = qty % (qty - qty)
 """
     elif variant == "window":
         body = """    let prior = window(order by id rows between 1 preceding and 1 preceding)
@@ -5529,6 +5585,7 @@ def source_files(source):
 MIGRATED_TO_SUCCESS = (
     # Phase77 S07: the GROUP BY of one Float field is a cell.
     ("V_aggregate_blocked", "float_key"),
+    ("V_result_blocked", "float_distinct"),
     ("L_emission_blocked", "where_later"),
     # Q1 admits the exact qualified Timestamp and UUID source carriers.
     ("L_emission_blocked", "timestamp_meaning"),
@@ -5551,6 +5608,10 @@ MIGRATED_TO_SUCCESS = (
     ("O_named_later", "two_facades"),
     # Q2/Q3 admit checked Int BETWEEN and AVG(Int)'s target Float result.
     ("V_row_blocked", "between"),
+    ("V_row_blocked", "int_overflow"),
+    ("V_row_blocked", "unary_overflow"),
+    ("V_row_blocked", "modulo"),
+    ("V_aggregate_blocked", "inline_arguments"),
     ("V_aggregate_blocked", "stddev_float"),
     ("V_aggregate_blocked", "spread_float"),
     ("V_aggregate_blocked", "avg_direct"),
@@ -5566,12 +5627,6 @@ PER_TARGET_STATUS = {
     # R15 admits GROUPS and its exclusion on PostgreSQL only; MySQL keeps a
     # typed blocker and is never given an emulation.
     ("A_window_groups", "exclude"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    # Q1/Q2: PostgreSQL's checked bigint operators and SUM narrowing bound a
-    # result that may leave signed 64 bits (SQLSTATE 22003, never a wrapped
-    # value); MySQL keeps PIE-B1002 and PIE-B1004 for the same programs.
-    ("V_row_blocked", "int_overflow"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    ("V_row_blocked", "unary_overflow"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    ("V_row_blocked", "modulo"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
     # S02: a direct sum of a nullable BIGINT field is a MySQL cell.
     ("V_aggregate_blocked", "sum_direct"): {
         "postgres": "VERIFIED",
@@ -5590,17 +5645,14 @@ PER_TARGET_STATUS = {
         "postgres": "VERIFIED",
         "mysql": "BLOCKED",
     },
-    # S16: PostgreSQL sums and averages a finite float8 and lowers a row
-    # expression argument as a LET would; MySQL keeps a Float sum or average
-    # unproved and this Int expression outside BIGINT's proven range.
+    # MySQL's SUM/AVG of DOUBLE lack a finite-result proof.
     **dict.fromkeys(
         (
             ("V_aggregate_blocked", variant)
             for variant in (
                 "sum_float",
                 "avg_float",
-                "inline_arguments",
-                # A Float member has no MySQL DISTINCT comparison proof.
+                # A Float in a composite key lacks a comparison proof.
                 "count_distinct_tuple",
             )
         ),
@@ -5634,16 +5686,15 @@ PER_TARGET_STATUS = {
         ("L_relation_collect", variant): {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for variant in COLLECT_VARIANTS
     },
-    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY, DISTINCT, UNION
+    # Phase72 Lane E (Branch B): MySQL keeps Float GROUP BY, UNION
     # DISTINCT and `==` between two row reads refused (it kept -0.0 and 0.0
     # apart beside a wide key) outside the Phase77 S06 and S07 cells, and
-    # refuses Float INTERSECT/EXCEPT and DISTINCT over VALUES. PostgreSQL emits each of
+    # refuses Float INTERSECT/EXCEPT. PostgreSQL emits each of
     # these programs (relation ORDER is open on both, FLOAT_ON_BOTH_TARGETS).
     **{
         key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
         for key in (
             ("V_row_blocked", "float_comparison"),
-            ("V_result_blocked", "float_distinct"),
             ("V_set_blocked", "float_intersect_all"),
             *(
                 (FLOAT_CASE, variant)
@@ -8315,6 +8366,18 @@ def _decode_fixed_public(document, limits):
         )
         return value["proven_int_range"]
 
+    def mysql_signed_operand(value):
+        kind = value["storage"].get("kind")
+        if kind not in {"my_smallint", "my_int", "my_bigint", "my_signed_int"}:
+            return False
+        lo, hi = row_interval(value)
+        half = 1 << (INT_BITS[kind] - 1)
+        return (
+            value["storage"] == {"kind": kind}
+            and value["domain"].get("kind") == "int_range"
+            and -half <= lo <= hi < half
+        )
+
     def row_int(operands, low, high, nullable, widened=False, operation=False):
         if family == "mysql":
             _need(not widened, "MySQL computes no bigint widening")
@@ -8341,19 +8404,14 @@ def _decode_fixed_public(document, limits):
             operation
             and (
                 storage == {"kind": "pg_int8"}
-                # S01: a MySQL cell over nullable BIGINT fields; the readers
-                # under test derive the rest of the cell.
                 or storage == {"kind": "my_signed_int"}
-                and all(
-                    o["storage"] == {"kind": "my_bigint"} and o["nullable"] is True
-                    for o in operands
-                )
+                and all(mysql_signed_operand(o) for o in operands)
             )
             and not (I64_MIN <= low <= high <= I64_MAX)
             and low <= I64_MAX
             and high >= I64_MIN
         ):
-            # Q2: PostgreSQL's checked bigint operation refuses a value outside
+            # Both servers' signed arithmetic refuses a value outside
             # signed 64 bits, so the result keeps the part of its exact range
             # inside them and publishes the target-checked evidence.
             low, high, checked = max(low, I64_MIN), min(high, I64_MAX), True
@@ -8373,14 +8431,19 @@ def _decode_fixed_public(document, limits):
         return result
 
     def widened_operand(block, port_kind, original):
-        """One first operand, CAST to pg_catalog.int8 when its narrow
-        PostgreSQL operation is computed in bigint."""
-        if peek() != "int8_widen_open":
+        """One first operand, widened to the target's signed integer type."""
+        if family == "mysql":
+            if peek() != "cast_open" or lexical[cursor][0]["subject"] != original:
+                return row_parse(block, port_kind), False
+            role, suffix = "cast", " AS SIGNED)"
+        elif peek() == "int8_widen_open":
+            role, suffix = "int8_widen", " AS pg_catalog.int8)"
+        else:
             return row_parse(block, port_kind), False
-        opened, _ = take("syntax", "int8_widen_open", "CAST(", original)
+        opened, _ = take("syntax", role + "_open", "CAST(", original)
         operand = row_parse(block, port_kind)
-        closed, _ = take("syntax", "int8_widen_close", " AS pg_catalog.int8)", original)
-        expected_ranges.append(("int8_widen", original, opened["start"], closed["end"]))
+        closed, _ = take("syntax", role + "_close", suffix, original)
+        expected_ranges.append((role, original, opened["start"], closed["end"]))
         return operand, True
 
     def null_cast_operand(block, port_kind, original):
@@ -9707,6 +9770,7 @@ def _decode_fixed_public(document, limits):
                 _need(token in COMPARISON_TOKENS, "operator")
             kind, enclosure = "comparison", "comparison"
         _need(not widened or kind == "arithmetic", "int8 widening")
+        _need(not widened or family != "mysql" or token == " % ", "remainder cast")
         _need(kind == "arithmetic" or not (left_cast or right_cast), "typed NULL cast")
         if role == "decimal_arithmetic_open":
             _need(
@@ -10931,12 +10995,11 @@ def _decode_fixed_public(document, limits):
                         "finite Float result",
                     )
             elif family == "mysql" and node["operator"] == " % ":
-                # S15: a cell over two BIGINT fields, inside signed 64 bits;
-                # the readers under test derive the rest of the cell.
                 _need(
-                    all(
-                        item["tag"] == "Int"
-                        and item["storage"] == {"kind": "my_bigint"}
+                    all(mysql_signed_operand(item) for item in operands)
+                    and node["widened"]
+                    == all(
+                        item["storage"]["kind"] in ("my_smallint", "my_signed_int")
                         for item in operands
                     ),
                     "MySQL Int remainder operands",
@@ -11385,15 +11448,7 @@ def _decode_fixed_public(document, limits):
             take("syntax", "window_result_cast_open", "CAST(", subject)
         _, spelling = take("syntax", "window_open", subject=subject)
         _need(spelling in WINDOW_SPELLINGS, "window spelling")
-        # MySQL sends a rank or bucket as BIGINT UNSIGNED, so it is cast to SIGNED.
-        _need(
-            cast
-            is (
-                family == "mysql"
-                and WINDOW_SPELLINGS[spelling] in WINDOW_RANK_FUNCTIONS
-            ),
-            "window result cast",
-        )
+        function = WINDOW_SPELLINGS[spelling]
         arguments = []
         while peek() not in {"window_close", None}:
             if peek() == "window_argument_separator":
@@ -11419,13 +11474,22 @@ def _decode_fixed_public(document, limits):
             expected_ranges.append(
                 ("window_specification", subject, inner, closed["end"])
             )
+        result_cast = None
         if cast:
-            take("syntax", "window_result_cast_close", " AS SIGNED)", subject)
+            _, token = take("syntax", "window_result_cast_close", subject=subject)
+            _need(
+                token.startswith(" AS ") and token.endswith(")"), "window result cast"
+            )
+            result_cast = token[4:-1]
+        if function not in WINDOW_NUMERIC_AGGREGATES:
+            signed = family == "mysql" and function in WINDOW_RANK_FUNCTIONS
+            _need(result_cast == ("SIGNED" if signed else None), "window result cast")
         end = lexical[cursor - 1][0]["end"]
         expected_ranges.append(("window", subject, start, end))
         return {
             "window": subject,
             "spelling": spelling,
+            "result_cast": result_cast,
             "arguments": arguments,
             "specification": specification,
         }
@@ -11458,6 +11522,19 @@ def _decode_fixed_public(document, limits):
         )
         return definitions
 
+    def repeated_tokens(tokens, ranges, *, right_join=None):
+        """Check one repeated SQL fragment and all nested byte ranges."""
+        bounds = {}
+        for old, token in tokens:
+            if old["role"] == "join_kind" and old["subject"] == right_join:
+                token = " RIGHT JOIN "
+            new, _ = take(old["kind"], old["role"], token, old["subject"])
+            _need(new["origins"] == old["origins"])
+            bounds[old["start"]] = new["start"]
+            bounds[old["end"]] = new["end"]
+        for role, subject, start, end in ranges:
+            expected_ranges.append((role, subject, bounds[start], bounds[end]))
+
     def aggregate_parse(block):
         """One aggregate occurrence: exact spelling, DISTINCT role and argument."""
         start = lexical[cursor][0]["start"]
@@ -11467,21 +11544,21 @@ def _decode_fixed_public(document, limits):
             # S02: a MySQL SUM of an Int under its overflow guard, which reads
             # the argument three times.
             _need(family == "mysql", "guarded SUM family")
-            arguments = []
-            for role, text in MYSQL_SUM_GUARD[:-1]:
+            take("syntax", *MYSQL_SUM_GUARD[0], subject)
+            arg_start, range_start = cursor, len(expected_ranges)
+            argument = row_parse(block)
+            tokens = lexical[arg_start:cursor]
+            ranges = expected_ranges[range_start:]
+            for role, text in MYSQL_SUM_GUARD[1:-1]:
                 take("syntax", role, text, subject)
-                arguments.append(row_parse(block, repeated=bool(arguments)))
+                repeated_tokens(tokens, ranges)
             closed, _ = take("syntax", *MYSQL_SUM_GUARD[-1], subject)
-            _need(
-                len({encoded(dict(item, duplicate=None)) for item in arguments}) == 1,
-                "guarded SUM argument",
-            )
             expected_ranges.append(("aggregate", subject, start, closed["end"]))
             return {
                 "aggregate": subject,
                 "spelling": "SUM(",
                 "distinct": False,
-                "argument": arguments[0],
+                "argument": argument,
                 "delimiter": None,
                 "order_by": [],
                 "result_cast": None,
@@ -13497,8 +13574,8 @@ def _decode_fixed_public(document, limits):
                                 and argument["tag"] == "Decimal"
                             )
                             or (
-                                # MySQL deduplicates no Float: -0.0 and 0.0
-                                # stayed apart beside a wide key.
+                                # MySQL deduplicates a finite DOUBLE alone.
+                                # Signed zeros can split beside a wide key.
                                 node["function"]
                                 in {
                                     "count",
@@ -13510,8 +13587,9 @@ def _decode_fixed_public(document, limits):
                                 and argument["tag"] == "Float"
                                 and (
                                     family == "postgres"
-                                    or node["function"]
-                                    not in {"count_distinct", "count_distinct_tuple"}
+                                    or node["function"] != "count_distinct_tuple"
+                                    and argument["storage"] == {"kind": "my_double"}
+                                    and argument["domain"] == FINITE_FLOAT
                                 )
                             )
                             or (
@@ -13658,6 +13736,7 @@ def _decode_fixed_public(document, limits):
                 ]
                 # R14 owns the computation and its comparison domains, R15 owns the
                 # realized specification, so each structure keeps its own cause.
+                window_requirement = len(row_generated)
                 row_generated.append(
                     ("window_computation", None, "R14", operators, None)
                 )
@@ -13742,7 +13821,40 @@ def _decode_fixed_public(document, limits):
                         # A NULL default is itself returned for a missing row.
                         literal = third["value"]
                         default = literal == "NULL"
-                realization = window_realization(function, value, default, literal)
+                if function in WINDOW_NUMERIC_AGGREGATES:
+                    _need(
+                        value is not None and len(node["arguments"]) == 1,
+                        "one window aggregate field",
+                    )
+                    assert value is not None
+                    field_value = value["realization"]
+                    tag = field_value["tag"]
+                    _need(
+                        tag == "Int"
+                        and function == "count"
+                        or tag in {"Decimal", "Float"}
+                        and (
+                            function in {"count", "min", "max"}
+                            or family == "postgres"
+                            and (function == "sum" or tag == "Float")
+                        ),
+                        "window numeric carrier",
+                    )
+                    realization = aggregate_realization(
+                        function, field_value, None, result_cast=node["result_cast"]
+                    )
+                    if function in {"sum", "avg"}:
+                        overflow = (
+                            TARGET_CHECKED_BINARY64
+                            if tag == "Float"
+                            else "target_checked_decimal_overflow"
+                        )
+                        row_generated[window_requirement] = (
+                            *row_generated[window_requirement][:4],
+                            [{"overflow": overflow}],
+                        )
+                else:
+                    realization = window_realization(function, value, default, literal)
                 read, field, literal, root = None, None, None, None
                 origin = {
                     "role": "window_result",
@@ -14270,7 +14382,12 @@ def _decode_fixed_public(document, limits):
                     column["realization"]["tag"] in GROUPING_TAGS
                     and (
                         column["realization"]["tag"] != "Float"
-                        or _pg_float_key(column["realization"])
+                        or family == "postgres"
+                        and _pg_float_key(column["realization"])
+                        or family == "mysql"
+                        and len(visible) == 1
+                        and column["realization"]["storage"] == {"kind": "my_double"}
+                        and column["realization"]["domain"] == FINITE_FLOAT
                     )
                     for column in visible
                 ),
@@ -15947,16 +16064,7 @@ def _decode_fixed_public(document, limits):
         # Match endpoints again because RIGHT and LEFT have different widths.
         arm = lexical[arm_start:cursor]
         take("syntax", "full_union", " UNION ALL ", join_ref)
-        bounds = {}
-        for old, token in arm:
-            if old["role"] == "join_kind" and old["subject"] == join_ref:
-                token = " RIGHT JOIN "
-            new, _ = take(old["kind"], old["role"], token, old["subject"])
-            _need(new["origins"] == old["origins"])
-            bounds[old["start"]] = new["start"]
-            bounds[old["end"]] = new["end"]
-        for role, subject, start, end in expected_ranges[range_start:]:
-            expected_ranges.append((role, subject, bounds[start], bounds[end]))
+        repeated_tokens(arm, expected_ranges[range_start:], right_join=join_ref)
         take("syntax", "full_orphan", " WHERE ", join_ref)
         take("identifier", "full_key_scope", left["alias"], join_ref)
         take("syntax", "full_key_qualifier", ".", join_ref)

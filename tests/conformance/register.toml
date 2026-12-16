@@ -4810,6 +4810,97 @@ authority = "Owner decision in docs/decisions.md, Dialect coverage before Phase9
 reason = "The typed MySQL VALUES request compiles without reading either declared table. The stored session expects CompileRejected and looks up its exception witness after success. That missing witness ends the historical driver at step 1. The compiled query exports and reloads with no physical input."
 
 [[row]]
+id = "RG-R-34"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/F_float_values/fd_negative/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fd_positive/mysql::E0",
+    "api.compiler::compile-all-sql::project/F_float_values/fd_rows/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_result_blocked/float_distinct/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fd_negative/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fd_positive/mysql::E0",
+    "api.compiler::compile-sql::project/F_float_values/fd_rows/mysql::E0",
+    "api.compiler::compile-sql::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::all-json::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::all-json::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::all-output::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::all-output::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::json::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::json::project/V_result_blocked/float_distinct/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fd_negative/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fd_positive/mysql::E0",
+    "project.emit.mysql::text::project/F_float_values/fd_rows/mysql::E0",
+    "project.emit.mysql::text::project/V_result_blocked/float_distinct/mysql::E0",
+]
+match = { count = 28, ids_sha256 = "b22186dd5a76ab792ee54eed26c766e9538f749f0cc11f5259b620613ede7511" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decisions in docs/decisions.md on dialect coverage and checked integers before Phase91."
+reason = "MySQL DISTINCT on one finite DOUBLE field now emits for a verified source or typed input. A repeated field value contributes one row."
+
+[[row]]
+id = "RG-R-35"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_row_blocked/int_overflow/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_row_blocked/modulo/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_row_blocked/unary_overflow/mysql::E0",
+    "api.compiler::compile-sql::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "api.compiler::compile-sql::project/V_row_blocked/int_overflow/mysql::E0",
+    "api.compiler::compile-sql::project/V_row_blocked/modulo/mysql::E0",
+    "api.compiler::compile-sql::project/V_row_blocked/unary_overflow/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_row_blocked/int_overflow/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_row_blocked/modulo/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_row_blocked/unary_overflow/mysql::E0",
+    "project.emit.mysql::all-json::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "project.emit.mysql::all-json::project/V_row_blocked/int_overflow/mysql::E0",
+    "project.emit.mysql::all-json::project/V_row_blocked/modulo/mysql::E0",
+    "project.emit.mysql::all-json::project/V_row_blocked/unary_overflow/mysql::E0",
+    "project.emit.mysql::all-output::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "project.emit.mysql::all-output::project/V_row_blocked/int_overflow/mysql::E0",
+    "project.emit.mysql::all-output::project/V_row_blocked/modulo/mysql::E0",
+    "project.emit.mysql::all-output::project/V_row_blocked/unary_overflow/mysql::E0",
+    "project.emit.mysql::json::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "project.emit.mysql::json::project/V_row_blocked/int_overflow/mysql::E0",
+    "project.emit.mysql::json::project/V_row_blocked/modulo/mysql::E0",
+    "project.emit.mysql::json::project/V_row_blocked/unary_overflow/mysql::E0",
+    "project.emit.mysql::text::project/V_aggregate_blocked/inline_arguments/mysql::E0",
+    "project.emit.mysql::text::project/V_row_blocked/int_overflow/mysql::E0",
+    "project.emit.mysql::text::project/V_row_blocked/modulo/mysql::E0",
+    "project.emit.mysql::text::project/V_row_blocked/unary_overflow/mysql::E0",
+]
+match = { count = 28, ids_sha256 = "a6218c15bbaeb124bf44d934b32f0b4c65c1d00c1847f2234fbb1113d4f1e4a2" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decisions in docs/decisions.md on dialect coverage and checked integers before Phase91."
+reason = "MySQL can evaluate signed arithmetic in projections and aggregate inputs. Overflow fails at execution, including in intermediate results. Division by zero and unproved divisors remain outside this extension."
+
+[[row]]
+id = "RG-R-36"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "exec.session::qualification::qualification/C24/int-param-forward::E0",
+    "exec.session::qualification::qualification/C24/range-forward::E0",
+]
+match = { count = 2, ids_sha256 = "a8c9dc48cfcf335be7e4a2cbee415f888db991632b38bebdb0e969de25dccf9c" }
+approved = { by = "lead", record = "PL.150 (2), dialect review 2026-12-15" }
+authority = "Owner decisions in docs/decisions.md on dialect coverage and checked integers before Phase91."
+reason = "DuckDB now emits the signed additions in these C24 inputs. The bound argument yields ten rows and an overflowing addition fails on evaluation with PIE-R3003. See the independent expectations in DuckDB preregistration v16."
+
+[[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

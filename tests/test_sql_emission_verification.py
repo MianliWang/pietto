@@ -25,6 +25,22 @@ import _pietto_target_conformance_cases as cases
 TARGETS = ("postgres", "mysql")
 
 
+def test_mysql_materialized_narrow_remainders_keep_a_bigint_result(tmp_path):
+    source, contract = probe.mysql_analytics("narrow_remainder")
+    _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    result = probe.decode_public(data)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count(" AS SIGNED) % ") == 3
+    assert all(
+        c["representation"]["storage"] == {"kind": "my_bigint"}
+        for c in result["columns"]
+    )
+    # Equal-length substitution changes only the first physical cast.
+    result["sql"] = result["sql"].replace(" AS SIGNED)", " AS DOUBLE)", 1)
+    with pytest.raises(ValueError):
+        probe.decode_public(probe.encoded(result))
+
+
 @pytest.mark.parametrize("default", ["雪" * 22, "😺" * 128, "a" * 513])
 def test_mysql_text_navigation_checks_physical_and_logical_widths(tmp_path, default):
     source, contract = probe.mysql_analytics("navigation")
@@ -798,15 +814,11 @@ ORIGIN_BLOCKED = (
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_an_arithmetic_window_value_meets_its_carrier_rules(target):
-    # The window is accepted; MySQL keeps `rid + 1`'s own physical-range
-    # refusal, PostgreSQL's checked bigint `+` bounds it (Q2) and the window
-    # carries its signed 64-bit result, and a narrower sum reaches the
-    # window, which MySQL refuses by origin.
+    # Checked addition reaches the window on both targets. MySQL still
+    # refuses a computed FIRST_VALUE input by origin at either source width.
     computed = _build(_widths_item(target, COMPUTED))
     if target == "mysql":
-        assert _refusal(computed) == [
-            ("PIE-B1002", "arithmetic_outside_physical_range")
-        ]
+        assert _refusal(computed) == [ORIGIN_BLOCKED]
     else:
         assert '("s0"."rid" + CAST(1 AS pg_catalog.int8)) AS "c1"' in _sql(
             computed

@@ -18,6 +18,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -53,6 +54,11 @@ from _pietto_sql_duckdb import (
     TWIN_JOINED,
     TYPED_FIELDS,
     TYPED_HEADER,
+    UUID_BODY,
+    UUID_FIELDS,
+    UUID_FILTER,
+    UUID_HEADER,
+    UUID_OPTIONAL,
     contract,
     filtered,
     joined_contract,
@@ -89,6 +95,95 @@ def _pyarrow() -> Any:
 
 def _engine() -> Any:
     return _pyarrow()
+
+
+def test_verified_values_require_empty_access_and_check_pyarrow_on_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pa = _engine()
+    document = contract()
+    document["sources"] = []
+    root = write(
+        tmp_path / "simple",
+        """query q:
+    let seed:
+        values(id: Int):
+            1
+            2
+            1
+    from seed
+    select id
+    order by id
+""",
+        document,
+        header="",
+    )
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="q",
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    assert _refusal(query, access=None) == ("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")
+    extra = execution.DuckDBArrowInput("orders", orders(pa))
+    assert _refusal(query, access=extra) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    with execution.execute(
+        query, route="duckdb_arrow", access=(), premise=None
+    ) as handle:
+        rows = [row for batch in handle for row in pa.record_batch(batch).to_pylist()]
+    assert rows == [{"id": 1}, {"id": 1}, {"id": 2}]
+    # Even with no input table the route delivers PyArrow batches.
+    missing = ("PIE-R2001", "ARROW_DEPENDENCY_MISSING")
+    monkeypatch.setattr("pietto._extras.pyarrow", lambda: (None, missing))
+    assert _refusal(query, access=()) == missing
+    assert _refusal(query, access=extra) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+
+
+def test_typed_values_result_keeps_field_names_and_bag(tmp_path: Path) -> None:
+    pa = _engine()
+    document = contract()
+    document["sources"] = []
+    root = write(
+        tmp_path / "p",
+        """query result:
+    values(k: Int, K: Text | None, amount: Float | None, paid: Bool | None):
+        -9223372036854775808, "é's", -0.0, False
+        9223372036854775807, None, 1.5, True
+        1, "", None, None
+        1, "", None, None
+""",
+        document,
+        header="",
+    )
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    with execution.execute(
+        query, route="duckdb_arrow", access=(), premise=None
+    ) as handle:
+        assert list(pa.schema(handle)) == [
+            pa.field("k", pa.int64(), nullable=False),
+            pa.field("K", pa.string()),
+            pa.field("amount", pa.float64()),
+            pa.field("paid", pa.bool_()),
+        ]
+        rows = [row for batch in handle for row in pa.record_batch(batch).to_pylist()]
+    assert bag(rows) == bag(
+        [
+            dict(k=-(2**63), K="é's", amount=-0.0, paid=False),
+            dict(k=2**63 - 1, K=None, amount=1.5, paid=True),
+            dict(k=1, K="", amount=None, paid=None),
+            dict(k=1, K="", amount=None, paid=None),
+        ]
+    )
+    assert math.copysign(1, next(r["amount"] for r in rows if r["k"] < 0)) < 0
 
 
 def test_duckdb_like_preserves_case_escapes_and_nulls(tmp_path: Path) -> None:
@@ -194,6 +289,163 @@ def test_duckdb_month_shifts_and_decimal_rounding(tmp_path: Path) -> None:
         (date(2024, 3, 29), date(2024, 4, 29), Decimal("0.1"), 0, 0),
         (None, None, None, None, 1),
     ]
+
+
+@pytest.mark.parametrize(
+    ("expr", "input_value", "result"),
+    (
+        ("amount + 1", 2**63 - 1, 4),
+        ("amount - 1", -(2**63), 2),
+        ("amount * 2", 2**62, 6),
+        ("-amount", -(2**63), -3),
+        ("abs(amount)", -(2**63), 3),
+        ("amount / -1", -(2**63), -3),
+        ("(amount + 1) - 1", 2**63 - 1, 3),
+        ("sum(-amount)", -(2**63), -3),
+        ("abs(amount + 1)", 2**63 - 1, 4),
+        ("-amount + id", -(2**63), -2),
+        ("(amount / -1) + 1", -(2**63), -2),
+    ),
+)
+def test_signed_integer_operations_fail_on_overflow(
+    tmp_path: Path, expr: str, input_value: int, result: int
+) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "q", f"table result:\n    from orders\n    select n = {expr}\n"
+    )
+
+    def table(x: int) -> Any:
+        return orders(pa, ((1, x, None, True, 0.0),))
+
+    assert run(pa, query, table(3))[0] == [{"n": result}]
+    error = _failed(_handle(pa, query, table(input_value)))
+    assert (error.code, error.failure.phase) == ("PIE-R3003", "query")
+
+
+@pytest.mark.parametrize(
+    "expr",
+    (
+        "sum(amount + 1)",
+        "avg(amount + 1)",
+        "count(amount + 1)",
+        "row_number() window(order by amount + 1)",
+    ),
+)
+def test_integer_inputs_are_checked_before_aggregation_or_ordering(
+    tmp_path: Path, expr: str
+) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "q", f"table result:\n    from orders\n    select n = {expr}\n"
+    )
+    # DuckDB may otherwise turn sum(x+1) into sum(x)+count(x). The final
+    # sum fits, but the first row must fail before cancellation.
+    data = orders(pa, ((1, 2**63 - 1, None, True, 0.0), (2, -(2**63), None, True, 0.0)))
+    error = _failed(_handle(pa, query, data))
+    assert (error.code, error.failure.phase) == ("PIE-R3003", "query")
+
+
+def test_composed_calendar_values_preserve_nulls_and_month_ends(tmp_path: Path) -> None:
+    pa = _engine()
+    query = compiled(
+        tmp_path / "dates",
+        """table result:
+    from orders
+    select:
+        period = year(day) * 100 + month(day)
+        next_day = add_months(date_of(at), 1)
+        hour_start = date_of(date_trunc("hour", at))
+    order by id
+""",
+        typed=True,
+    )
+    table = events(
+        pa,
+        (
+            (1, date(2024, 2, 29), datetime(2024, 1, 31, 23, 59), None, Decimal("1")),
+            (2, None, datetime(2023, 1, 31), None, Decimal("2")),
+        ),
+    )
+    rows, handle = run(pa, query, table)
+    assert [tuple(row.values()) for row in rows] == [
+        (202402, date(2024, 2, 29), date(2024, 1, 31)),
+        (None, date(2023, 2, 28), date(2023, 1, 31)),
+    ]
+    assert pa.schema(handle).types == [pa.int64(), pa.date32(), pa.date32()]
+
+
+def test_row_min_max_keep_the_first_zero_and_either_null(tmp_path: Path) -> None:
+    pa = _engine()
+    query = joined(
+        tmp_path / "extrema",
+        """table result:
+    from orders
+    select hi = max(a, b), lo = min(a, b)
+    order by id
+""",
+        """shape Row:
+    id: Int
+    a: Float | None
+    b: Float | None
+source orders: Row = duckdb.arrow("orders")
+""",
+        contract(
+            source_entry(
+                fields=(
+                    ("id", "Int", False),
+                    ("a", "Float", True),
+                    ("b", "Float", True),
+                )
+            )
+        ),
+    )
+    table = pa.table(
+        {
+            "id": [1, 2, 3, 4, 5],
+            "a": [-0.0, 0.0, 3.0, None, 3.0],
+            "b": [0.0, -0.0, None, 5.0, 5.0],
+        }
+    )
+    rows, handle = run(pa, query, table)
+    assert all(f.nullable for f in pa.schema(handle))
+    for row, sign in zip(rows[:2], (-1.0, 1.0), strict=True):
+        assert all(v == 0.0 and math.copysign(1.0, v) == sign for v in row.values())
+    assert rows[2:] == [
+        dict(hi=None, lo=None),
+        dict(hi=None, lo=None),
+        dict(hi=5.0, lo=3.0),
+    ]
+
+
+def test_integer_median_interpolates_after_cast_and_ignores_nulls(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = joined(
+        tmp_path / "median",
+        """table result:
+    from orders
+    select mid = median(amount), half = quantile(amount, 0.5)
+""",
+        """shape Row:
+    amount: Int | None
+source orders: Row = duckdb.arrow("orders")
+""",
+        contract(source_entry(fields=(("amount", "Int", True),))),
+    )
+    for values, expected in (
+        ([], None),
+        ([None], None),
+        ([4, 1, None, 1, 5], 2.5),
+        ([4, 1, None, 9], 4.0),
+        # A weighted sum or the native quantile_cont gives -512.0 here.
+        ([-(2**63), 2**63 - 1025], 0.0),
+    ):
+        data = pa.table({"amount": pa.array(values, pa.int64())})
+        rows, handle = run(pa, query, data)
+        assert rows == [dict(mid=expected, half=expected)]
+        assert pa.schema(handle).types == [pa.float64(), pa.float64()]
 
 
 def test_duckdb_statement_clock_is_utc_and_float_ties_round_away(
@@ -2326,6 +2578,71 @@ def test_decimal_sums_keep_scale_and_return_null_for_no_values(
         )
 
 
+def test_projected_nullable_parameters_keep_all_carriers_and_sql_null(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    body = """query result(n: Int | None, s: Text | None, b: Bool | None, f: Float | None, d: Date | None, ts: Timestamp | None, k: Decimal(38, 38) | None):
+    from orders
+    select:
+        exact = k
+        given = n
+        label = s
+        flag = b
+        ratio = f
+        day = d
+        stamp = ts
+        equal = amount == n
+        adjusted = price + f
+"""
+    query = compiled(tmp_path / "p", body)
+    params = dict(
+        n=5,
+        s="été",
+        b=False,
+        f=0.0,
+        d=date(2000, 2, 29),
+        ts=datetime(2024, 2, 29, 23, 59, 59, 999999),
+        k=Decimal("0." + "9" * 38),
+    )
+    one = orders(pa, ROWS[:1])
+    rows, handle = run(pa, query, one, parameters=params)
+    assert rows == [
+        dict(
+            exact=params["k"],
+            given=5,
+            label="été",
+            flag=False,
+            ratio=0.0,
+            day=params["d"],
+            stamp=params["ts"],
+            equal=True,
+            adjusted=1.5,
+        )
+    ]
+    schema = pa.schema(handle)
+    assert all(field.nullable for field in schema)
+    assert schema.field("exact").type == pa.decimal128(38, 38)
+    missing = dict.fromkeys(params)
+    rows, handle = run(pa, query, one, parameters=missing)
+    assert rows == [dict.fromkeys(schema.names)]
+    assert pa.schema(handle) == schema
+    filtered_query = compiled(
+        tmp_path / "filter",
+        body.replace("    select:", "    where amount == n\n    select:"),
+    )
+    assert run(pa, filtered_query, one, parameters=missing)[0] == []
+    access = execution.DuckDBArrowInput("orders", one)
+    assert _refusal(query, access=access, parameters={}) == (
+        "PIE-R1006",
+        "BINDING_PARAMETERS",
+    )
+    assert _refusal(query, access=access, parameters={**missing, "n": True}) == (
+        "PIE-R1006",
+        "BINDING_PARAMETER:0:Int",
+    )
+
+
 def test_duckdb_decimal_parameter_matches_the_last_fractional_digit(
     tmp_path: Path,
 ) -> None:
@@ -2682,6 +2999,106 @@ def test_the_existing_routes_keep_their_premises_and_refusals(tmp_path: Path) ->
         assert (
             _refusal(query, route=selected, access=access, premise=premise) == expected
         )
+
+
+def test_uuid_network_bytes_and_nullable_parameter_round_trip(tmp_path: Path) -> None:
+    pa = _engine()
+    document = contract(source_entry(fields=UUID_FIELDS))
+    query = joined(tmp_path / "p", UUID_BODY, UUID_HEADER, document)
+    target = UUID("804321ab-cdef-1278-abcd-12345678ffff")
+    values = [None, UUID(int=0), target, UUID(int=2**128 - 1), target]
+    raw = [None if v is None else v.bytes for v in values]
+    table = pa.table(
+        {
+            "id": pa.array(range(len(raw)), type=pa.int64()),
+            "uid": pa.chunked_array([raw[:2], raw[2:]], type=pa.binary(16)),
+            "other": pa.array([target.bytes] * len(raw), type=pa.binary(16)),
+        }
+    )
+    for parameter in (target, None):
+        handle = _handle(
+            pa,
+            query,
+            table,
+            parameters={"chosen": parameter},
+            limits=execution.ExecutionLimits(batch_rows=2),
+        )
+        with handle as result:
+            batches = [pa.record_batch(batch) for batch in result]
+        assert len(batches) >= 3
+        assert handle.outcome.bytes == sum(batch.nbytes for batch in batches)
+        rows = [row for batch in batches for row in batch.to_pylist()]
+        schema = pa.schema(handle)
+        for name, nullable in (("uid", True), ("other", False), ("given", True)):
+            assert schema.field(name) == pa.field(name, pa.uuid(), nullable=nullable)
+        assert rows == [
+            dict(
+                id=i,
+                uid=v,
+                other=target,
+                given=parameter,
+                equal=None if v is None or parameter is None else v == parameter,
+                different=None if v is None else target != v,
+                missing=v is None,
+            )
+            for i, v in enumerate(values)
+        ]
+    for index, (predicate, expected) in enumerate(
+        (
+            ("uid == chosen", [2, 4]),
+            ("chosen != uid and uid is not None", [1, 3]),
+            ("uid is None", [0]),
+        )
+    ):
+        body = UUID_BODY.replace("    select:", f"    where {predicate}\n    select:")
+        selected = joined(tmp_path / f"filter{index}", body, UUID_HEADER, document)
+        rows, _ = run(pa, selected, table, parameters={"chosen": target})
+        assert [row["id"] for row in rows] == expected
+        if index == 0:
+            assert run(pa, selected, table, parameters={"chosen": None})[0] == []
+    optional = joined(tmp_path / "optional", UUID_OPTIONAL, UUID_HEADER, document)
+    grouped = joined(
+        tmp_path / "counts",
+        UUID_FILTER + "    group by id\n    select id, n = count()\n    order by id\n",
+        UUID_HEADER,
+        document,
+    )
+    for chosen, minimum, ids in (
+        (None, 0, [0, 1, 2, 3, 4]),
+        (target, 2, [2, 4]),
+        (target, 3, [4]),
+        (UUID(int=1), 0, []),
+    ):
+        params = {"chosen": chosen, "min_id": minimum}
+        rows, _ = run(pa, optional, table, parameters=params)
+        assert rows == [
+            dict(
+                id=i,
+                minimum=minimum,
+                missing=chosen is None,
+                supplied=chosen is not None,
+            )
+            for i in ids
+        ]
+        rows, _ = run(pa, grouped, table, parameters=params)
+        assert rows == [dict(id=i, n=1) for i in ids]
+    for value in (target.bytes, str(target)):
+        assert _refusal(
+            query,
+            access=execution.DuckDBArrowInput("orders", table),
+            parameters={"chosen": value},
+        ) == ("PIE-R1006", "BINDING_PARAMETER:0:UUID")
+    for wrong in (
+        pa.array(raw, type=pa.binary()),
+        pa.array(raw, type=pa.uuid()),
+        pa.array([b"x" * 15] * len(raw), type=pa.binary(15)),
+    ):
+        bad = table.set_column(1, "uid", wrong)
+        assert _refusal(
+            query,
+            access=execution.DuckDBArrowInput("orders", bad),
+            parameters={"chosen": target},
+        ) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
 
 
 def test_binary_and_json_survive_capture_read_and_null_checks(tmp_path: Path) -> None:
@@ -3111,6 +3528,37 @@ def test_staged_group_by_having_order_and_signed_sum(tmp_path: Path) -> None:
         narrowed(contract()),
     )
     assert run(pa, aggregate, orders(pa, data))[0] == [{"total": 26}]
+
+
+def test_integer_range_offsets_follow_the_order_direction_and_keep_peers(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = joined(
+        tmp_path / "frame",
+        """table result:
+    from orders
+    select:
+        id
+        past = sum(id) window(order by amount range 2 preceding)
+        future = sum(id) window(order by amount desc range 2 preceding)
+        nearby = count() window(order by amount range between 2 preceding and 1 following exclude current row)
+    order by id
+""",
+        HEADER,
+        narrowed(contract()),
+    )
+    data = orders(
+        pa, tuple((i, n, None, False, 0.0) for i, n in enumerate((1, 3, 3, 4, 7), 1))
+    )
+    rows, _ = run(pa, query, data)
+    assert [tuple(row.values()) for row in rows] == [
+        (1, 1, 6, 0),
+        (2, 6, 9, 3),
+        (3, 6, 9, 3),
+        (4, 9, 4, 2),
+        (5, 5, 5, 0),
+    ]
 
 
 def test_staged_navigation_and_peer_exclusions(tmp_path: Path) -> None:

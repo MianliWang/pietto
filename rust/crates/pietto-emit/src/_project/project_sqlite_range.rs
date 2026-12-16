@@ -42,6 +42,21 @@ fn exact(operator: &str, operands: &[Bounds]) -> Option<Bounds> {
     match operator {
         "+" => Some((a.checked_add(c)?, b.checked_add(d)?)),
         "-" => Some((a.checked_sub(d)?, b.checked_sub(c)?)),
+        "/" | "%" if c <= 0 && 0 <= d => None,
+        "/" => {
+            // For a divisor of one sign, truncation keeps both extrema at corners.
+            let quotients = [
+                a.checked_div(c)?,
+                a.checked_div(d)?,
+                b.checked_div(c)?,
+                b.checked_div(d)?,
+            ];
+            Some((*quotients.iter().min()?, *quotients.iter().max()?))
+        }
+        "%" => {
+            let bound = c.checked_abs()?.max(d.checked_abs()?) - 1;
+            Some((a.min(0).max(-bound), b.max(0).min(bound)))
+        }
         _ => {
             assert!(operator == "*", "AssertionError");
             let products = [

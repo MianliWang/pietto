@@ -640,10 +640,10 @@ first column give every rule.
 | `add_months(d, n)` ([Expressions](#expressions)) | `CAST((d + make_interval(months => CAST(n AS integer))) AS date)` | `DATE_ADD(d, INTERVAL n MONTH)` | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
 | Always-null numbers, D-12 ([Expressions](#expressions)) | typed NULL casts | typed NULL casts | `Int` arithmetic with `None`; `Float` and `Decimal` refused | as PostgreSQL |
-| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
+| `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and UNION ALL; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
-| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL, except `count_distinct` of a `Float` (PIE-B1003), `sum`/`avg` of a `Float`, `sum` of a `Decimal` outside the single whole-source sum with a non-null unique `Int` key and `p <= 43`, and `sum` of an `Int` such as `sum(qty * 2)` (PIE-B1004) outside the sum cell of [Aggregates](#aggregates-and-grouping); an `Int` expression not proved to fit BIGINT is PIE-B1002 first |
+| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` lack a finite-result proof. Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | `COUNT(DISTINCT a, b)` on direct signed `Int`, `Bool` and binary-collated NO PAD `Text` fields |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted_on_target`) |
 | `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | `MIN(x)` and `MAX(x)` keep `DATETIME(6)` or `DATE` in groups and windows. An empty input or frame gives NULL |
@@ -776,17 +776,22 @@ library later runs it.
 
 `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`,
 and `compile_sql` and `compile_all_sql` with `dialect="sqlite"` write SQLite
-SQL for a table or query of an explicit-module project that reads one
-`sqlite.table` source or joins such sources
+SQL for a table or query of an explicit-module project. Use one or more
+`sqlite.table` sources, or a typed [VALUES relation](spec/sqlite-project-v1.md#literal-relations-and-projected-inputs)
 ([SQLite project mode](spec/sqlite-project-v1.md)).
 The forms are those of single files, `where`, `select`, `group by`,
 `having`, `order by`, `limit`, `count`, `count_distinct`, `min`, `max` and
 `avg` over `Int`, `Text`, `Bool` and `Float` fields, with query header
 parameters of those four types too, read in `select`, `where` and `having`.
+Project fields and parameters can also use [civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps).
+Compare like types, order by a field or extract calendar components.
+`date_of(occurred_at)` keeps the stored day, even in the last microsecond.
+Read `UUID` fields and parameters, test them for NULL or use `==` and
+`!=` between UUIDs. Each stored UUID takes exactly 16 bytes in network order.
 A `Bytes` field reads a `BLOB` column. It supports direct reads, NULL tests
 and `==` or `!=` between two such fields. A project cannot use `Bytes` as
 a parameter, an aggregate or window input, or a JOIN, group, order or
-DISTINCT key. Direct fields of the four other types from a supported
+DISTINCT key. Direct fields of the four original types from a supported
 JOIN can also appear in `select distinct`.
 The project route checks that text has no NUL. It can use `len`, `substr`
 and `replace` on text fields, with the usual literal indices of `substr`.
@@ -819,34 +824,22 @@ outside them into a `REAL` without an error. So `x + 1` needs an
 `min` is above -9223372036854775808; otherwise the statement is BLOCKED with
 PIE-B1004 `int_arithmetic_range_proof_missing`. When both operands
 are the same field, `x - x` is zero for non-null `x`, and `x * x` cannot
-be negative. The square must still fit. Binary arithmetic on parameters or on `Float`, `/` and `%` stay
+be negative. The square must still fit. Integer `/` and `%` require a divisor proved nonzero and safe operands.
+Binary arithmetic on parameters or on `Float` stays
 refused, and so does arithmetic that reads an aggregate, which passes
 `check`; `check` refuses arithmetic in `having` (PIE-S2327) and arithmetic
 over `group by` keys in the `select` of an aggregated relation that selects
 no aggregate (PIE-S2319); beside an aggregate, such arithmetic is BLOCKED
 with PIE-B1003 `sqlite_expression_not_admitted` and
 `sqlite_projection_not_admitted`.
-Over one source read without `group by` or an aggregate, a project also
-selects `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`,
-`ntile(n)`, `count()`, window `count` of an `Int`, `Text`, `Bool` or `Float`
-field, and `min` and `max` of a numeric field. The value functions `lag`, `lead`, `first_value`,
-`last_value` and `nth_value` take a direct field. Use positive Int literals
-for the bucket count and `nth_value` position. The optional `lag` or `lead`
-offset is a nonnegative Int literal and can precede a literal default.
-A window `avg` of an `Int` field and a window `sum` of an `Int` field
-whose `int_range` lies on one side of zero use a frame from
-`unbounded preceding` to `current row` or `unbounded following`, the
-omitted frame included, since SQLite can fail a sliding sum whose every
-frame fits. Their partition and order keys are fields of the source;
-`count()` with neither takes only the default frame, where every row is a
-peer, since another frame counts rows in the order SQLite scans them; and a
-frame has no `range` offset and no `exclude`, which SQLite computes again
-for every row, other than `exclude no others`, which excludes nothing and
-is left out; any other window is BLOCKED with PIE-B1003
-`sqlite_window_not_admitted` or, for such a `sum`,
-`sqlite_window_sum_frame_not_admitted`, and a window `sum` of an `Int`
-field whose `int_range` holds both signs with PIE-B1004
-`sum_int_aggregate_range_proof_missing`.
+A project can also calculate ranking, value and aggregate windows over
+a source or a supported join. The compiler checks ordering and partition
+keys and bounds every intermediate sum, including when a moving frame
+drops a row. For an example of the order requirement, `first(x, order by id)`
+can return NULL even if a later value is present. Its ordering keys together
+with the grouping keys must cover a verified non-null unique key.
+See the [aggregate and window rules](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums)
+for compound distinct counts, integer percentiles and supported frames.
 A table or query may also join `sqlite.table` sources, including a self-join.
 Bind the new source with `let x = source`. An `inner`, `left`, `right` or
 `full join x on ...` compares a field of `x` with one of an earlier input
@@ -854,7 +847,7 @@ of the same type, including `Float`. Use `a == b` to leave NULLs unmatched
 or `same_value(a, b)` to match two NULLs. Combine matches with `and`.
 A `cross join x` has no `on` and returns every pair. A LEFT JOIN preserves
 the earlier inputs, a RIGHT JOIN the new source, and a FULL JOIN both.
-Missing rows supply NULLs. Windows require a single source. An aggregate
+Missing rows supply NULLs. An aggregate
 over rows a JOIN may repeat still fails with PIE-S2333. An asof JOIN,
 a JOIN to a table, query or relation `let`, a relationship match or any
 other `on` is BLOCKED with PIE-B1003 `sqlite_join_not_admitted`.
@@ -1092,10 +1085,10 @@ fields ([E4B's cells](#mysql-float-wider-cells)). Every other Float key
 keeps PIE-B1003
 `group_key_type_outside_reviewed_comparison_domain`: a wider, narrower or
 nullable `Text` key, other keys or key orders, another select item or
-clause, and a window `percent_rank` or `cume_dist` result. A MySQL
-Float DISTINCT (`distinct_field_comparison_domain_unsupported`), UNION
-DISTINCT (`set_row_equivalence_domain_unsupported`), `count_distinct` of a
-Float and a Float window key stay refused as well. A statement of these
+clause, and a window `percent_rank` or `cume_dist` result. MySQL emits
+DISTINCT over a single finite DOUBLE and `count_distinct(x)` over such a
+field. A composite key containing a Float, UNION DISTINCT over a Float
+and a Float window key stay refused. A statement of these
 forms that emission refuses for another reason reports the blockers it has
 without the forms, this PIE-B1003 included.
 
@@ -1135,7 +1128,7 @@ a literal under `+` or two signs, `/`, `%`, `abs` of the operation, a header
 parameter, the same operation in a `let`, a WHERE, an ORDER BY key or an
 aggregate argument, and a cell's operation in a query that holds any of the
 clauses above or beside any other SELECT item, such as an `lpad`, `now()` or
-`date_of(now())` call, an S01 `Int` operation, a comparison, a literal or
+`date_of(now())` call, an `Int` operation, a comparison, a literal or
 another expression; a statement still refused reports exactly the blockers
 it has without this cell.
 
@@ -1938,12 +1931,12 @@ missing or unpropagated Decimal parameters fail closed. Any, Bytes and Json are
 unsupported. Float, resolved Float aliases, finite Float literals and computed,
 aggregate and window Float results compare by Float equality: each DISTINCT
 class merges `-0.0` with `0.0` and shows one member's value
-([Float values](#float-values)). Project emission emits Float DISTINCT on
-PostgreSQL. MySQL refuses it at emission (MySQL kept `-0.0` and `0.0` apart
-beside a wide key), and a window `percent_rank`/`cume_dist` result too.
-Project emission also takes Float
-`min`/`max` by the same law on both targets, and counts distinct Float values
-on PostgreSQL; MySQL refuses a Float `count_distinct` (PIE-B1003). Other Float
+([Float values](#float-values)). PostgreSQL emits Float DISTINCT. MySQL admits it
+for one column with a finite DOUBLE representation. A second column can
+change the result, as MySQL has kept signed zeros apart beside a wide key.
+A distribution window result has a different representation and stays
+refused. Both targets also support Float `min`, `max` and single-field
+`count_distinct` under the same equality law. Other Float
 operations retain existing behavior.
 
 DISTINCT preserves canonical output fields and gives non-global results a new
@@ -3677,8 +3670,14 @@ Float-to-Decimal conversion. `Int % Int` is the remainder of the truncating
 `Int` division, so its sign follows the dividend (`7 % 2` is `1`, `-7 % 2` is
 `-1`, `7 % -2` is `1`). A zero divisor raises 22012 on PostgreSQL.
 
-A MySQL project emits `Int % Int` over two `BIGINT` fields and
-`Float % Float` over two `DOUBLE` fields in one `0.1.12` (Phase77 S15)
+A MySQL project emits `Int % Int` for signed integers with established
+physical bounds, including expressions such as `id % 2`. A zero divisor
+returns NULL. When both operands are `SMALLINT` or computed signed values
+that may have a narrow display width, Pietto casts the first operand to
+`SIGNED`. This preserves a signed 64-bit result through a derived table
+or DISTINCT. Two `BIGINT` fields still emit the plain `(a % b)`.
+
+MySQL admits `Float % Float` over two `DOUBLE` fields in one `0.1.12` (Phase77 S15)
 cell only: the `%` is the whole value of a SELECT item of the `query` or
 `table` that `emit-sql --project` emits, its operands are fields of a source
 declared in the query's own module, read by name (`a` or `nums.a`, also in
@@ -3690,7 +3689,7 @@ GROUP BY or aggregate, HAVING, DISTINCT, ORDER BY, LIMIT, header parameter
 no operand or item is a `def` argument. The SQL is the bare `(a % b)`, which
 MySQL computes as `fmod` for `DOUBLE`; a zero divisor returns NULL there,
 so the result's nullability is unknown. Single-file PostgreSQL and MySQL
-Float `%`, every other MySQL `%` (a literal operand, `(a % b) + n`, a `%`
+Float `%`, every other MySQL Float `%` (a literal operand, `(a % b) + n`, a `%`
 beside `s = a + b`, beside a comparison or beside a `DECIMAL`, text or `INT`
 field, or under a WHERE), mixed Int/Float and Decimal `%` stay refused, and a
 statement still refused reports exactly the blockers it has without this
@@ -5026,8 +5025,7 @@ keep PIE-S2102 (see below).
 field values. `count` of a `Bool` field counts its False values too; to count
 the True ones write `sum(1 for o in group if o.paid)` (PIE-S2388 warns). The selected project numeric boundary admits Int unary `+`/`-`,
 `abs` and binary `+`, `-`, `*` only when the compiler can propagate a signed
-range that fits a signed 64-bit integer, or, on PostgreSQL and in the MySQL
-cells below, a `bigint` range that leaves signed 64 bits but meets them. The
+range that intersects the signed 64-bit range on PostgreSQL and MySQL. The
 result keeps its operands' own
 integer type where the range fits it; on PostgreSQL an operation on `int2` or
 `int4` operands whose range leaves that type is computed in `bigint`, its first
@@ -5045,35 +5043,18 @@ operands to constants, as in `(9223372036854775807 if True else 0) + 1` or
 value: the statement then fails even over no rows, or with the operation in a
 branch no row takes. A range wholly outside signed 64 bits, as that of a
 constant such as `9223372036854775807 + 1`, stays PIE-B1002, as such an
-operation could only fail, and MySQL keeps PIE-B1002 for any result not
-proved to fit signed 64 bits outside one `0.1.12` (Phase77 S01) cell: `+`,
-`-`, `*`, unary `-` or `abs` whose operands are nullable `BIGINT` fields of
-a source declared in the query's own module, read by its own name (`a` or
-`rows.a`), as the whole value of a SELECT item (parentheses and any `def`
-whose inlined body is that operation, such as `add(a, b)`, `idf(a + b)` or
-the identity `def` in `idf(a) + b`, count as it) of the `query` or `table`
-that `emit-sql --project` emits. Its
-other SELECT items may be any form the query emits otherwise. The query
-reads its source through one WHERE at most, of any predicate it emits
-otherwise, and as written holds no `let` (a value, a carried field or a
-relation alias such as `let x = rows`, read by `from x` or not read at all),
-window, JOIN, GROUP BY or aggregate, HAVING, DISTINCT, ORDER BY, LIMIT,
-header parameter (read or not), bind-safe `?`, set operand or read of
-another relation. MySQL's `BIGINT` operators raise error 1690 (SQLSTATE
-22003) outside signed 64 bits there, as PostgreSQL raises 22003, and the
-result is a `my_signed_int` whose range is the part of the exact range
-inside signed 64 bits, as on PostgreSQL;
-every other shape, such as `a + 1`, `n + a` or `abs(n)` over a non-null
-`n`, `-(a + b)`, the same operation in a `let` or WHERE, a query that
-declares a relation alias or a window, read or not, or one that reads an
-imported source, aliased or not, keeps its refusal. `abs` of an
-`Int` is proved as
-unary `-` is and fits exactly where `-` fits: where `-id` is PIE-B1002
-(`unary_result_outside_physical_range`), as over a MySQL `BIGINT` field
-outside that cell,
-`abs(id)` is PIE-B1002 (`abs_result_outside_physical_range`), though unlike
-`-` it reads no query header parameter (PIE-S2355); `abs` of a `Float` or
-`Decimal` keeps its argument's carrier. It also admits `avg(Int)` for a direct
+operation could only fail.
+
+In MySQL projects, a signed `SMALLINT`, `INT` or `BIGINT` field and a
+computed signed value with proven bounds can take part in checked integer
+arithmetic. The same rule applies to nullable and non-null inputs, including
+`abs(n)`, `n + 1`, `-(a + b)`, an ORDER BY or window key, and an aggregate
+argument such as `min(qty + 1)`. MySQL raises error 1690 (SQLSTATE 22003)
+if the operation overflows when evaluated. The `my_signed_int` result
+retains the part of its computed range inside signed 64 bits. Query
+parameters still require their binding checks. `abs` on an `Int` has the
+same overflow boundary as unary minus and takes no query header parameter
+(PIE-S2355). `abs` of a `Float` or `Decimal` keeps its argument's carrier. It also admits `avg(Int)` for a direct
 Int input with `int_range` evidence, casting that input to the target Float
 carrier before aggregation. Empty and all-NULL inputs remain NULL. A project
 `min` or `max` keeps its argument's carrier, except that on MySQL a grouped
@@ -5092,11 +5073,15 @@ single-file and project SQL emission emit `sum(Int)` as
 `CAST(SUM(CAST(x AS pg_catalog.int8)) AS pg_catalog.int8)`: the
 sum accumulates exactly and its result is a nullable `Int` over the whole
 signed 64-bit range, and a sum outside that range is the run-time error
-SQLSTATE 22003, never a wrong value, by the same rule. Project SQL on MySQL reports
-`sum(Int)` BLOCKED with `PIE-B1004` (`sum_int_aggregate_range_proof_missing`),
-as `CAST(DECIMAL AS SIGNED)` would clamp an out-of-range sum, although
-`check --project` accepts it and single-file MySQL `emit-sql` emits `SUM`,
-except in one `0.1.12` (Phase77 S02) cell: a direct `sum` of a nullable
+SQLSTATE 22003, never a wrong value, by the same rule. Project MySQL SQL uses a guarded sum because
+`CAST(DECIMAL AS SIGNED)` alone clamps out-of-range totals. An admitted
+signed integer row expression such as `sum(qty * 2)` checks each operation
+and guards the exact sum before converting it to `SIGNED`. The three uses
+of the argument in the guard are identical. A direct field sum still
+requires one of the forms below. Otherwise emission reports PIE-B1004
+(`sum_int_aggregate_range_proof_missing`). A single file emits `SUM`.
+
+The original S02 form is a direct `sum` of a nullable
 `BIGINT` field of a source declared in the query's own module, read by its
 own name (`a` or `rows.a`), as the whole value of a SELECT item of the
 emitted `query` or `table` (parentheses and any `def` whose inlined body is
@@ -5114,9 +5099,7 @@ CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN SUM(x) <
 SIGNED) ELSE CAST(SUM(x) AS SIGNED) END`: the exact `DECIMAL` sum is
 narrowed in range, and outside it the `BIGINT` arithmetic of its branch
 raises error 1690 (SQLSTATE 22003), never a clamped value; the result is a
-nullable `Int`, NULL for no or only NULL values. A statement still refused
-reports exactly the blockers it has without either cell, a cell's own
-included, so `s = a + b` beside `t = a + 1` keeps both PIE-B1002.
+nullable `Int`, NULL for no or only NULL values.
 
 Since `0.2.2` (MC G1), the S02 cell also takes a `sum` of a non-null
 `BIGINT` field or of a nullable or non-null `INT` field, and a `sum` whose
@@ -5133,10 +5116,10 @@ reads, a relation alias or window, a `sum` of a `SMALLINT` field, S02's own
 `count` or `min` of a `SMALLINT` field, which no G1 form reads, so that only
 the cell above takes them, beside sums of nullable `BIGINT` fields alone)
 and everything else the paragraph above excludes keep the blockers they
-have without G1, object for object: PIE-B1004
-`sum_int_aggregate_range_proof_missing` where that is their blocker, as for
-`let t = c + 1`, while `let t = a + b` keeps only the PIE-B1002
-`arithmetic_outside_physical_range` of `a + b`. The `sum` is the cell's
+have without G1. For example, `let t = a + b` followed by `sum(t)` reads a
+computed column and still gives PIE-B1004
+`sum_int_aggregate_range_proof_missing`. Writing `sum(a + b)` directly
+uses the checked row expression above. The `sum` in G1 is the cell's
 guarded `SUM` over the field, read through the `let`'s stage where there is
 one, as the PostgreSQL SQL of the same query reads it, and its result is
 the same nullable `Int` whatever the field's width.
@@ -5857,14 +5840,10 @@ its running sum of squares overflows, about |x| > 1e154). Project SQL on both
 targets also emits `count` and `count_distinct` of a `Text`, `Bool`, `Float`
 or `Decimal` value and `min` and `max` of a `Float` or `Decimal` value, under
 the GROUP BY key law (`-0.0` and `0.0` are one distinct value; an extreme of
-equal values may be either member), except `count_distinct` of a `Float` on
-MySQL, which stays BLOCKED (PIE-B1003
-`count_distinct_argument_outside_reviewed_int_domain`): MySQL kept `-0.0` and
-`0.0` apart in deduplication beside a wide key. These
-wider argument types are for grouped and whole-relation aggregates; an
-aggregate over a window keeps the `Int` domain (PIE-B1003 or PIE-B1004). A
-source range, free JSON declaration, renderer
-spelling, or database default rounding rule is not such proof.
+equal values may be either member). MySQL requires a single finite DOUBLE
+for a Float distinct count. A Float in a composite DISTINCT key remains
+unsupported. The [window rules](#windows) specify which direct fields
+also support `count`, `min` and `max` in a frame.
 
 Over a single input of known shape, grouped and whole-relation projections
 can take the `min` or `max` of the same numeric row arithmetic as `sum` and
@@ -5981,8 +5960,8 @@ so does `let t = x` with `count(-t)`, whose `let` a project keeps as a
 column of its row stage. PostgreSQL and MySQL both allow a scalar call in
 an aggregate argument over JOIN rows. For example, `count(lower(r.label))`
 counts the non-null results of the call. A joined `let t = lower(r.label)`
-with `count(t)` still fails the site check. On MySQL an `Int` expression must first be proved to fit BIGINT
-(`arithmetic_outside_physical_range` otherwise).
+with `count(t)` still fails the site check. MySQL checks signed integer
+operations inside the aggregate by the same rules as row arithmetic.
 
 Single-file `emit-sql` renders `sum` without a cast except for PostgreSQL
 `sum(Int)`, which emits the checked `int8` input and result casts above. Its
@@ -6920,8 +6899,11 @@ project aggregate laws over the window: `sum` of an Int is
 fails with SQLSTATE 22003 rather than returning a wrong total, `avg` of an Int
 is `AVG(CAST(x AS pg_catalog.float8)) OVER (...)`, `count()` is
 `COUNT(*) OVER (...)`, and `min`, `max` and `count(x)` are the plain aggregate
-with `OVER`; a `Decimal` or `Float` `sum` or `avg` is PIE-B1004 and another
-argument outside the reviewed domain PIE-B1003, as for the grouped aggregate.
+with `OVER`. For a finite `Float` input PostgreSQL emits window `sum` and
+`avg` with its checked binary64 operations. A `Decimal(p, s)` window sum
+casts the result to `pg_catalog.numeric(p + 19, s)` when `p + 19 <= 65`.
+A wider sum or a Decimal average stays PIE-B1004. These sums and averages
+are NULL for empty and all-NULL frames.
 A `count()` window with no partition or order key, and with no frame, a ROWS
 frame or a RANGE frame without an offset, gives its result column no read to
 stand on, so project PostgreSQL SQL refuses it with PIE-B1004
@@ -6933,8 +6915,10 @@ offset first, for `count(x)` and `sum(x)` too, with PIE-B1003
 PIE-S2104 at `check`. A SQLite project writes a keyless `count()` window in
 the default frame only ([SQLite projects](#sqlite-projects)).
 MySQL project SQL emits `count()` with a partition or order key, and
-`count(x)` for a direct `Int`, `Date`, `Timestamp` or `UUID` field.
-`min(x)` and `max(x)` accept a direct `Int`, `Date` or `Timestamp` field.
+`count(x)` for a direct `Int`, `Float`, `Decimal`, `Date`, `Timestamp` or `UUID`
+field. `min(x)` and `max(x)` accept the same fields except `UUID`. Both
+PostgreSQL and MySQL retain the input precision and scale for a Decimal
+window extremum and the finite binary64 representation for a Float extremum.
 An empty frame gives zero for counts and NULL for extrema. MySQL may
 widen a narrow integer extremum through a derived table, so Pietto
 casts window extrema of `SMALLINT` and `INT` to `SIGNED`. A keyless

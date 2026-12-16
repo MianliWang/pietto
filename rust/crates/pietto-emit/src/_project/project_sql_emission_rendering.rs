@@ -818,9 +818,8 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
-    /// py: line 472: one operation operand; a bigint-computed narrow operation CASTs its first
-    /// operand to pg_catalog.int8, and Int arithmetic its typed NULL operand to the target's
-    /// Int carrier.
+    /// Cast a typed NULL or the first operand of a widened operation to the
+    /// target's signed integer type.
     pub fn operand(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
         if rows::null_cast(value, position) {
             let start = self.offset;
@@ -837,10 +836,20 @@ impl<'a> _Writer<'a> {
         }
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
-        self.syntax(rows::INT8_WIDEN[0], "int8_widen_open", &reference)?;
+        let (open, close, role, suffix) = if self.family() == "mysql" {
+            ("cast_open", "cast_close", "cast", " AS SIGNED)")
+        } else {
+            (
+                "int8_widen_open",
+                "int8_widen_close",
+                "int8_widen",
+                rows::INT8_WIDEN[1],
+            )
+        };
+        self.syntax(rows::INT8_WIDEN[0], open, &reference)?;
         self.scalar(&value.operands[0], alias)?;
-        self.syntax(rows::INT8_WIDEN[1], "int8_widen_close", &reference)?;
-        self.enclose("int8_widen", &reference, start);
+        self.syntax(suffix, close, &reference)?;
+        self.enclose(role, &reference, start);
         Ok(())
     }
 

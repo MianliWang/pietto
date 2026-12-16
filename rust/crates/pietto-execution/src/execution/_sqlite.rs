@@ -76,7 +76,10 @@ pub const DECLARED: &[(&str, &[&str])] = &[
     ("Bool", &["INT", "INTEGER"]),
     ("Float", &["REAL"]),
     ("Text", &["TEXT"]),
+    ("Date", &["TEXT"]),
+    ("Timestamp", &["TEXT"]),
     ("Bytes", &["BLOB"]),
+    ("UUID", &["BLOB"]),
 ];
 
 /// py: `execution/_sqlite.py:61`: the functions the compiled statement and the value check call;
@@ -1205,6 +1208,7 @@ impl SQLiteAttempt {
                     format!("typeof({column}) = 'real' AND abs({column}) <= ?")
                 }
                 "Bytes" => format!("typeof({column}) = 'blob'"),
+                "UUID" => format!("typeof({column}) = 'blob' AND length({column}) = 16"),
                 _ => format!("typeof({column}) = 'text'"),
             };
             if field.nullable {
@@ -1228,7 +1232,7 @@ impl SQLiteAttempt {
         let texts: Vec<&SQLiteSourceField> = fields
             .iter()
             .map(|f| &**f)
-            .filter(|f| f.tag == "Text")
+            .filter(|f| matches!(f.tag.as_str(), "Text" | "Date" | "Timestamp"))
             .collect();
         if texts.is_empty() {
             return Ok(());
@@ -1259,7 +1263,13 @@ impl SQLiteAttempt {
                         for (field, raw) in texts.iter().zip(row) {
                             let holds = match raw {
                                 Sql::None => true,
-                                Sql::Bytes(raw) => _text_holds(raw, field.max_characters),
+                                Sql::Bytes(raw) if field.tag == "Text" => {
+                                    _text_holds(raw, field.max_characters)
+                                }
+                                Sql::Bytes(raw) => std::str::from_utf8(raw)
+                                    .ok()
+                                    .and_then(|s| sqlite_result::civil(&field.tag, s))
+                                    .is_some(),
                                 _ => false,
                             };
                             if !holds {
@@ -1593,7 +1603,7 @@ enum Read {
     Table(Table),
 }
 
-/// An argument as `sqlite3` binds it; `_bound` leaves only `None`, `int`, `float` and `str`.
+/// Bind UUIDs in network byte order and civil values as canonical text.
 fn argument(value: &PyValue) -> Result<pietto_drivers::Value, Box<Raised>> {
     use pietto_drivers::Value as Sql;
     Ok(match value {
@@ -1602,6 +1612,11 @@ fn argument(value: &PyValue) -> Result<pietto_drivers::Value, Box<Raised>> {
         PyValue::Int(int) => Sql::Int(int.clone()),
         PyValue::Float(float) => Sql::Float(*float),
         PyValue::Str(text) => Sql::Str(text.clone()),
+        PyValue::Uuid(value) => Sql::Bytes(value.to_be_bytes().to_vec()),
+        PyValue::Date(d) => Sql::Str(PyStr::from(d.isoformat().as_str())),
+        PyValue::Datetime(d) if d.utcoffset.is_none() => {
+            Sql::Str(PyStr::from(d.isoformat_micro().as_str()))
+        }
         _ => {
             return Err(Box::new(Raised::new(
                 ("builtins", "TypeError"),

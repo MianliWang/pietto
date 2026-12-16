@@ -1716,8 +1716,8 @@ _WINDOW_BASE: tuple[_Cell, ...] = (
         False,
         arguments=(),
     ),
-    # PostgreSQL project emission writes neither a window over a `Float`
-    # argument nor `count()` over an empty window (D78.15).
+    # PostgreSQL project emission accepts these Float arguments. The keyless
+    # count() still has no read to anchor its result.
     _Cell(
         "project-window-float-arguments-and-an-empty-window",
         _q(
@@ -3881,14 +3881,23 @@ def test_each_r2_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
     """R2's saved PostgreSQL result counts for an S14 or S15 cell only under
     R1's rule: the bytes that ran, over the fixture rows and the PostgreSQL
     contract the run loaded, meeting the cell's prewritten oracle under the
-    replay judge, with no declared divergence (no `AVG_ORDER`); a cell that
-    PostgreSQL refuses stays listed with the blockers it had (D78.15 (2), its
-    native cells only, D78.16). No database opens."""
+    replay judge, with no declared divergence (no `AVG_ORDER`). Check the
+    historical refusal and the remaining blocker separately for the window
+    cell, which has no saved PostgreSQL result. No database opens."""
 
     replay = json.loads(POSTGRES_REPLAY_R2.read_text(encoding="utf-8"))
     assert replay["format"] == "pietto.phase78.b2-r2.postgres-replay.v1"
     cells = (*_PROJECT_T4_CELLS, *_WINDOW_CELLS)
-    assert replay["postgres_refused"] == _pg_bind(replay, [], cells, tmp_path)
+    literal, window = replay["postgres_refused"]
+    name = "project-window-float-arguments-and-an-empty-window"
+    assert window == [
+        name,
+        [["PIE-B1003", "count_argument_outside_reviewed_int_domain"]],
+    ]
+    assert _pg_bind(replay, [], cells, tmp_path) == [
+        literal,
+        [name, [["PIE-B1004", "window_result_anchor_missing"]]],
+    ]
 
 
 def test_each_r2_row_number_entry_has_no_peers(

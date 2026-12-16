@@ -114,6 +114,7 @@ fn aggregate(
         function: function.into(),
         argument,
         second_argument: None,
+        remaining_arguments: vec![],
         order_by: vec![],
         collate,
         subject: 0,
@@ -234,6 +235,8 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
         .map(|(value, label)| result(value, label))
         .collect();
     let select = SQLiteSelect {
+        qualify: None,
+        values: Default::default(),
         distinct: None,
         table: "t".into(),
         columns: vec!["x".into()],
@@ -266,14 +269,26 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
             "{function}"
         );
     }
-    let refused = [
-        minimum,
+    let quotient = |right| {
         SQLiteExpression::SQLiteArithmetic(Arc::new(SQLiteArithmetic {
             operator: "/".into(),
             left: column.clone(),
-            right: five,
+            right,
             subject: 0,
-        })),
+        }))
+    };
+    let mut division = select.clone();
+    division.results = vec![result(quotient(five), "a")];
+    assert!(ast_rules_hold(&division, &a, &none, &BTreeSet::new()));
+    assert!(!ast_rules_hold(
+        &division,
+        &a,
+        &texts(&[(0, 0)]),
+        &BTreeSet::new()
+    ));
+    let refused = [
+        minimum,
+        quotient(int("0")),
         negative(int("9223372036854775809")),
         aggregate("count_distinct", Some(minus), false),
     ];
@@ -341,6 +356,11 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
     assert!(holds("k", win(changed), same));
     let mut changed = total.clone();
     changed.frame = Some(sliding.clone());
+    assert!(holds("s", win(changed.clone()), same));
+    changed.frame = Some(Arc::new(SQLiteFrame {
+        unit: "groups".into(),
+        ..(*sliding).clone()
+    }));
     assert!(!holds("s", win(changed), same));
     // `count()` with no key keeps the default frame (D78.16).
     let mut whole = window("c");
@@ -390,7 +410,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
         subject: 0,
     });
     assert!(!holds("r", win(rank.clone()), &|s| s.group_by = vec![key.clone()]));
-    // A window reads one source, never JOINed rows.
+    // A window reads ungrouped rows, including rows of an admitted JOIN.
     let on = comparison("=", column(0, 1), column(0, 0), false);
     let join = Arc::new(SQLiteJoin {
         kind: "INNER".into(),
@@ -401,7 +421,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
         source: 0,
     });
     assert!(holds("r", win(rank.clone()), &|s| s.joins = vec![]));
-    assert!(!holds("r", win(rank), &|s| s.joins = vec![join.clone()]));
+    assert!(holds("r", win(rank), &|s| s.joins = vec![join.clone()]));
     // An aggregate rendered after every window.
     assert!(!holds("t", aggregate("count", None, false), same));
 }

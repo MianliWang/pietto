@@ -321,11 +321,6 @@ pub trait CallerTable: Send + Sync {
     fn nbytes(&self, index: usize) -> i64;
     /// `table.column(index).chunks`, imported as they are: no validation beyond the import's own.
     fn chunks(&self, index: usize) -> Vec<arrow_array::ArrayRef>;
-    /// Check 12 (`_duckdb._pyarrow`) in the caller's interpreter: `None` when its PyArrow is the
-    /// pinned distribution (`pyarrow`, `pyarrow.lib`, `pyarrow.compute`, `pyarrow._compute`, the
-    /// last two imported when they are not loaded yet), else the refusing `ExecutionError`'s word
-    /// (`""` for any other exception).
-    fn pyarrow(&self) -> Option<String>;
 }
 
 /// A `CallerTable` as a `Value`: equal only to itself (Python identity).

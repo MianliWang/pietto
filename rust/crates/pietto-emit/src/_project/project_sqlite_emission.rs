@@ -84,11 +84,16 @@ use crate::_project::project_sqlite_sql::{
     ARITHMETIC, Bound, FUNCTIONS, LOGICAL, MAX_INT, OPERATORS, SQLiteAbs, SQLiteAggregate,
     SQLiteArithmetic, SQLiteBetween, SQLiteColumn, SQLiteComparison, SQLiteExpression, SQLiteFrame,
     SQLiteIsNull, SQLiteJoin, SQLiteKey, SQLiteLimit, SQLiteLiteral, SQLiteLogical,
-    SQLiteMembership, SQLiteNegative, SQLiteNot, SQLiteParameter, SQLiteResult, SQLiteScalar,
-    SQLiteSelect, SQLiteWindow, Subject, Token, UNITS, WHOLE, WINDOWS, ast_rules_hold,
-    glob_pattern, literal_text, padding, render, scalar_arity, size, unframed, window_signature,
+    SQLiteMembership, SQLiteNegative, SQLiteNot, SQLiteParameter, SQLiteQualify, SQLiteResult,
+    SQLiteScalar, SQLiteSelect, SQLiteWindow, Subject, Token, UNITS, WHOLE, WINDOWS,
+    ast_rules_hold, glob_pattern, literal_text, padding, render, scalar_arity, size, unframed,
+    window_signature,
 };
 use crate::py::SQLiteContractOrList;
+
+#[path = "project_sqlite_inputs.rs"]
+mod inputs;
+use inputs::Input;
 
 /// py: `_project/project_sqlite_emission.py:93`
 pub const FORMAT: &str = "pietto.sql-emission.v1";
@@ -115,6 +120,9 @@ pub const STORAGES: &[(&str, &str)] = &[
     ("Text", "sqlite_text"),
     ("Float", "sqlite_real"),
     ("Bytes", "sqlite_blob"),
+    ("Date", "sqlite_date_text"),
+    ("Timestamp", "sqlite_timestamp_text_us"),
+    ("UUID", "sqlite_uuid_blob"),
 ];
 
 /// py: `_project/project_sqlite_emission.py:107`
@@ -179,6 +187,12 @@ pub const _SHAPES: &[&[&[&str]]] = &[
 pub const _JOINED_SHAPES: &[&[&[&str]]] = &[
     &[&["final_projection"]],
     &[&["row_filter"], &["final_projection"]],
+    &[&["window_evaluation"], &["final_projection"]],
+    &[
+        &["row_filter"],
+        &["window_evaluation"],
+        &["final_projection"],
+    ],
     &[&["group_aggregate"], &["final_projection"]],
     &[&["row_filter"], &["group_aggregate"], &["final_projection"]],
     &[
@@ -257,11 +271,11 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_relation_shape_not_admitted",
-        "use one SQLite source or joins of SQLite sources. Use DISTINCT only on direct fields. The emitter supports windows on one ungrouped source and does not support qualify, set operations, local relations or reads of other queries",
+        "use direct fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
     ),
     (
         "sqlite_window_not_admitted",
-        "use an inline window over fields of one source without RANGE offsets or exclude. Use literals for offsets, positions, bucket counts and defaults. Use a cumulative or whole-partition frame for avg or sum of an Int field",
+        "use a window over ungrouped rows without RANGE offsets or exclusions. Use literals for offsets, positions, bucket counts and defaults",
     ),
     (
         "sqlite_window_sum_frame_not_admitted",
@@ -269,7 +283,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_join_not_admitted",
-        "use cross join without on, or compare fields of the same type from the new source and an earlier input with ==, !=, <, <=, >, >= or same_value. Combine comparisons with AND or OR",
+        "use cross join without on, or compare fields of the same type (Int, Text, Bool or Float) from the new source and an earlier input",
     ),
     (
         "sqlite_source_count_not_admitted",
@@ -277,19 +291,19 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_field_type_not_admitted",
-        "SQLite emission reads Int, Text, Bool, Float and Bytes fields",
+        "use Int, Text, Bool, Float, Bytes, Date, Timestamp or UUID fields",
     ),
     (
         "sqlite_parameter_not_admitted",
-        "declare Int, Text, Bool or Float parameters, with or without None",
+        "declare Int, Text, Bool, Float, Date, Timestamp or UUID parameters, with or without None",
     ),
     (
         "sqlite_expression_not_admitted",
-        "use same-type comparisons, inclusive ranges, in lists, logical and NULL tests, conditionals, supported Text calls, sign, Int conversions to Text or Float, numeric signs and abs, or range-proved Int addition, subtraction or multiplication",
+        "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic. For UUID or Bytes comparisons use == or !=",
     ),
     (
         "int_arithmetic_range_proof_missing",
-        "declare int_range bounds that keep every operand and result inside signed 64 bits, or keep this expression in check/plan: SQLite turns an Int overflow into a REAL without an error",
+        "declare int_range bounds that keep each operand and result inside signed 64 bits and exclude zero from divisors",
     ),
     (
         "sqlite_aggregate_not_admitted",
@@ -301,11 +315,11 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_group_key_not_admitted",
-        "group by fields of the source",
+        "group by direct Int, Text, Bool or Float fields",
     ),
     (
         "sqlite_order_not_admitted",
-        "order by fields of the source, or, with group by or an aggregate, by selected keys and aggregates",
+        "order by an eligible field or selected window. After grouping, use selected keys or aggregates. After qualify, use visible outputs",
     ),
     ("sqlite_limit_not_admitted", "write limit as an Int literal"),
     (
@@ -518,6 +532,11 @@ pub fn _tag(expression: &ProjectSQLExpression) -> Option<String> {
         .then(|| value_type.resolved_type.name.clone())
 }
 
+// Chronological order is byte order only under the canonical civil formats.
+fn binary_collation(tag: Option<&str>) -> bool {
+    matches!(tag, Some("Text" | "Date" | "Timestamp"))
+}
+
 fn member<'v>(value: &'v Value, key: &str) -> &'v Value {
     match value {
         Value::Object(items) => {
@@ -568,6 +587,11 @@ pub fn _fits(name: Option<&str>, representation: &Value) -> bool {
         }
         Some("Bool") => (storage, kind) == (Some("sqlite_bool01"), Some("bool01")),
         Some("Bytes") => (storage, kind) == (Some("sqlite_blob"), Some("bytes")),
+        Some("UUID") => (storage, kind) == (Some("sqlite_uuid_blob"), Some("uuid")),
+        Some("Date") => (storage, kind) == (Some("sqlite_date_text"), Some("date")),
+        Some("Timestamp") => {
+            (storage, kind) == (Some("sqlite_timestamp_text_us"), Some("timestamp"))
+        }
         Some("Float") => (storage, kind) == (Some("sqlite_real"), Some("finite_float")),
         _ => false,
     }
@@ -660,28 +684,32 @@ fn call_span(ast: &Ast, aggregate: &ProjectSQLAggregate) -> Span {
     ast.get(aggregate_call(ast, &aggregate.source)).span.clone()
 }
 
-/// py: `_project/project_sqlite_emission.py:403`: one admitted window (rule 5b): each use with
-/// the source field it reads, each order use with `descending`, and the frame as (unit,
-/// start, end), each bound as (kind, offset).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum WindowKey {
+    Field(usize),
+    Expression(Arc<Ref>),
+}
+
+struct Qualification<'a> {
+    position: usize,
+    reference: &'a Arc<Ref>,
+    operator: &'static str,
+    bound: &'a ProjectSQLExpression,
+}
+
+/// An admitted window. Keep computed keys distinct from fields, including
+/// when a partition key is used to prove a one-sided sum.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct _Window {
     pub function: String,
     pub argument: Option<(Arc<Ref>, usize)>,
     pub count: Option<(i64, Arc<Ref>)>,
     pub default: Option<(Id<LiteralExpr>, Arc<Ref>)>,
-    pub partitions: Vec<(Arc<Ref>, usize)>,
-    pub orders: Vec<(Arc<Ref>, usize, bool)>,
+    pub partitions: Vec<(Arc<Ref>, WindowKey)>,
+    pub orders: Vec<(Arc<Ref>, WindowKey, bool)>,
     pub frame: Option<(String, Bound, Bound)>,
 }
 impl _Window {
-    /// py: line 414: the argument's use, then each partition and order use: the columns the
-    /// window renders, in order.
-    pub fn uses(&self) -> Vec<Arc<Ref>> {
-        let argument = self.argument.iter().map(|(r#use, _)| r#use.clone());
-        let partitions = self.partitions.iter().map(|(r#use, _)| r#use.clone());
-        let orders = self.orders.iter().map(|(r#use, _, _)| r#use.clone());
-        argument.chain(partitions).chain(orders).collect()
-    }
     /// py: line 421: the frame starts at UNBOUNDED PRECEDING and ends at CURRENT ROW or
     /// UNBOUNDED FOLLOWING, so it only grows.
     pub fn monotone(&self) -> bool {
@@ -689,6 +717,28 @@ impl _Window {
             start.0 == "unbounded_preceding"
                 && matches!(end.0.as_str(), "current_row" | "unbounded_following")
         })
+    }
+
+    /// A ROWS frame cannot accumulate more than its width plus the next row
+    /// before evicting the previous one. A GROUPS or RANGE peer set has no
+    /// such bound. Prove both signs even for a one-sided input.
+    fn bounded_sum(&self, bounds: Bounds) -> bool {
+        let Some((unit, start, end)) = &self.frame else {
+            return false;
+        };
+        let offset = |b: &Bound| match b.0.as_str() {
+            "current_row" => Some(0),
+            "offset_preceding" => b.1.map(|n| -i128::from(n)),
+            "offset_following" => b.1.map(i128::from),
+            _ => None,
+        };
+        let (Some(first), Some(last)) = (offset(start), offset(end)) else {
+            return false;
+        };
+        let rows = last - first + 2;
+        unit == "rows"
+            && first <= last
+            && ranges::inside(&ranges::combine("*", &[bounds, (rows, rows)]))
     }
 }
 
@@ -781,8 +831,8 @@ pub struct _View<'a> {
     pub carried: HashMap<Arc<Ref>, Arc<Ref>>,
     pub joins: Vec<Arc<ProjectSQLJoin>>,
     pub join_inputs: HashMap<Arc<Ref>, Arc<ProjectSQLJoinInput>>,
-    pub leading: Vec<Arc<ProjectSQLSourceBinding>>,
-    pub inputs: Vec<Arc<ProjectSQLSourceBinding>>,
+    pub leading: Vec<Input>,
+    pub inputs: Vec<Input>,
     pub ports: Vec<Arc<ProjectSQLPort>>,
     pub places: Vec<(i64, i64)>,
     pub ends: Vec<Arc<Ref>>,
@@ -818,6 +868,7 @@ impl<'a> _View<'a> {
         for projection in &plan.projections {
             if let Some(port) = &projection.source_port {
                 carried.insert(projection.r#ref.clone(), port.clone());
+                carried.insert(projection.export.clone(), port.clone());
             } else if !plan.distincts.is_empty()
                 && let E::ProjectSQLJoinedReference(field) =
                     &plan.expressions[projection.expression.position as usize]
@@ -851,7 +902,7 @@ impl<'a> _View<'a> {
         };
         let (mut ports, mut places, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for (alias, (source, source_ends)) in found.iter().enumerate() {
-            let source_ports = _ports(plan, source);
+            let source_ports = source.ports(plan);
             assert_eq!(source_ends.len(), source_ports.len(), "zip(strict=True)");
             for (field, (end, port)) in source_ends.iter().zip(source_ports).enumerate() {
                 ports.push(port);
@@ -939,21 +990,30 @@ impl<'a> _View<'a> {
         plan: &ProjectSQLPlan,
         joins: &[Arc<ProjectSQLJoin>],
         join_inputs: &HashMap<Arc<Ref>, Arc<ProjectSQLJoinInput>>,
-    ) -> Vec<(Arc<ProjectSQLSourceBinding>, Vec<Arc<Ref>>)> {
-        let refs = |source: &ProjectSQLSourceBinding| -> Vec<Arc<Ref>> {
-            _ports(plan, source)
+    ) -> Vec<(Input, Vec<Arc<Ref>>)> {
+        let refs = |source: &Input| -> Vec<Arc<Ref>> {
+            source
+                .ports(plan)
                 .iter()
                 .map(|port| port.r#ref.clone())
                 .collect()
         };
+        let inputs: Vec<_> = plan
+            .sources
+            .iter()
+            .cloned()
+            .map(Input::Table)
+            .chain(plan.values_bodies.iter().cloned().map(Input::Values))
+            .collect();
         if joins.is_empty() {
-            return match plan.sources.as_slice() {
+            return match inputs.as_slice() {
                 [source] => vec![(source.clone(), refs(source))],
                 _ => Vec::new(),
             };
         }
-        let sources: HashMap<_, _> = (plan.sources.iter())
-            .map(|source| (source.r#ref.clone(), source.clone()))
+        let sources: HashMap<_, _> = inputs
+            .into_iter()
+            .map(|source| (source.id().clone(), source))
             .collect();
         let matches: HashMap<_, _> = (plan.join_ports.iter())
             .map(|port| (port.r#ref.clone(), port.clone()))
@@ -1089,7 +1149,7 @@ impl<'a> _View<'a> {
     }
 
     /// py: line 611: the source port, group key or aggregate that `ref` carries, else None.
-    pub fn end(&self, r#ref: &Arc<Ref>) -> Option<End> {
+    fn origin<'v>(&'v self, r#ref: &'v Arc<Ref>) -> &'v Arc<Ref> {
         let mut r#ref = r#ref;
         let mut seen: HashSet<usize> = HashSet::new();
         while let Some(next) = self.carried.get(r#ref) {
@@ -1098,6 +1158,11 @@ impl<'a> _View<'a> {
             }
             r#ref = next;
         }
+        r#ref
+    }
+
+    pub fn end(&self, r#ref: &Arc<Ref>) -> Option<End> {
+        let r#ref = self.origin(r#ref);
         if self.index.contains_key(r#ref) {
             return Some(End::Field(r#ref.clone()));
         }
@@ -1122,10 +1187,18 @@ impl<'a> _View<'a> {
         match expression {
             E::ProjectSQLJoinedReference(e) => self.field(&e.port),
             E::ProjectSQLMatchReference(e) => self.field(&e.port),
-            E::ProjectSQLReference(e) => {
-                let (_, port) = self.refs.get(&e.r#ref)?;
-                self.index.get(&port.r#ref).copied()
-            }
+            E::ProjectSQLReference(e) => self
+                .refs
+                .get(&e.r#ref)
+                .and_then(|(_, port)| self.index.get(&port.r#ref).copied())
+                .or_else(|| {
+                    self.field(&e.port).filter(|&i| {
+                        matches!(
+                            self.inputs.get(self.places[i].0 as usize),
+                            Some(Input::Values(_))
+                        )
+                    })
+                }),
             _ => None,
         }
     }
@@ -1164,7 +1237,7 @@ impl<'a> _View<'a> {
         }
     }
 
-    /// py: line 652: the operator of `+`, `-`, `*`, unary `-` or `abs`, else None.
+    /// The integer operation that needs a range proof.
     pub fn arithmetic(&self, node: &ProjectSQLExpression) -> Option<String> {
         if _tag(node).as_deref() != Some("Int") {
             return None;
@@ -1243,6 +1316,17 @@ impl<'a> _View<'a> {
             _ => return None,
         };
         let args = self.children(node);
+        if let [arg] = args.as_slice() {
+            let input = _tag(arg);
+            let timestamp = input.as_deref() == Some("Timestamp");
+            let calendar = timestamp || input.as_deref() == Some("Date");
+            match (function, output) {
+                ("date_of", "Date") if timestamp => return Some((function, true)),
+                ("year" | "month" | "day", "Int") if calendar => return Some((function, false)),
+                ("hour" | "minute", "Int") if timestamp => return Some((function, false)),
+                _ => {}
+            }
+        }
         if !TYPES.contains(&output) || !scalar_arity(function, args.len()) {
             return None;
         }
@@ -1300,6 +1384,10 @@ impl<'a> _View<'a> {
 
     /// py: line 676: rule 9 at one node of a `select`, `where` or aggregate argument.
     pub fn admitted(&self, node: &ProjectSQLExpression) -> bool {
+        if _tag(node).as_deref() == Some("UUID") {
+            return matches!(node.site().role().value(), "select" | "where")
+                && (self.direct(node).is_some() || matches!(node, E::ProjectSQLParameterRead(_)));
+        }
         match node {
             E::ProjectSQLReference(_) | E::ProjectSQLJoinedReference(_) => {
                 return self.direct(node).is_some();
@@ -1333,9 +1421,14 @@ impl<'a> _View<'a> {
                 has(OPERATORS, operator)
                     && tag.is_some()
                     && tag == _tag(children[1])
-                    && (tag.as_deref() != Some("Bytes")
-                        || (matches!(operator, "==" | "!=")
-                            && children.iter().all(|child| self.direct(child).is_some())))
+                    && match tag.as_deref() {
+                        Some("Bytes") => {
+                            matches!(operator, "==" | "!=")
+                                && children.iter().all(|child| self.direct(child).is_some())
+                        }
+                        Some("UUID") => matches!(operator, "==" | "!="),
+                        _ => true,
+                    }
             }
             E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => {
                 let children = self.children(node);
@@ -1393,6 +1486,105 @@ impl<'a> _View<'a> {
     }
 
     /// py: line 712: the source port, group key or aggregate one `order by` item reads.
+    fn window_position(&self, item: &ProjectSQLOrderItem) -> Option<usize> {
+        let [read] = item.uses.as_slice() else {
+            return None;
+        };
+        let [port] = self.order_uses.get(read)?.ports.as_slice() else {
+            return None;
+        };
+        let expression = self
+            .plan
+            .order_expressions
+            .get(item.expression.position as usize)?;
+        if !expression.operands.is_empty()
+            || self
+                .plan
+                .hidden_order_requirements
+                .iter()
+                .any(|h| h.item == item.r#ref)
+        {
+            return None;
+        }
+        self.selected_window(port)
+    }
+
+    fn selected_window(&self, port: &Arc<Ref>) -> Option<usize> {
+        let origin = self.origin(port);
+        let mut positions = self
+            .plan
+            .exports
+            .iter()
+            .enumerate()
+            .filter_map(|(i, export)| {
+                let w = self.windowed.get(&export.r#ref)?;
+                (*origin == w.r#ref || *origin == w.window || *origin == w.export).then_some(i)
+            });
+        let position = positions.next()?;
+        positions.next().is_none().then_some(position)
+    }
+
+    fn qualification(&self) -> Option<Qualification<'_>> {
+        let E::ProjectSQLComparison(c) = self.filter("qualify")? else {
+            return None;
+        };
+        let left = self.expression(&c.left);
+        let right = self.expression(&c.right);
+        if _tag(left).as_deref() != Some("Int") || _tag(right).as_deref() != Some("Int") {
+            return None;
+        }
+        let op = lookup(OPERATORS, &self.ast.get(c.expression).operator)?;
+        let (window, operator, bound) = match (left, right) {
+            (E::ProjectSQLWindowReference(w), value) => (w, op, value),
+            (value, E::ProjectSQLWindowReference(w)) => (
+                w,
+                match op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    _ => op,
+                },
+                value,
+            ),
+            _ => return None,
+        };
+        if !matches!(bound, E::ProjectSQLParameterRead(_))
+            && !matches!(literal_of(self.ast, bound), Some(LiteralValue::Int(_)))
+        {
+            return None;
+        }
+        Some(Qualification {
+            position: self.selected_window(&window.port)?,
+            reference: &window.r#ref,
+            operator,
+            bound,
+        })
+    }
+
+    // QUALIFY runs outside the projection. No hidden column or alias can
+    // stand in for an input field that has several output occurrences.
+    fn ordered_position(&self, item: &ProjectSQLOrderItem) -> Option<usize> {
+        self.window_position(item).or_else(|| {
+            self.filter("qualify")?;
+            let End::Field(port) = self.key(item).ok()?? else {
+                return None;
+            };
+            let wanted = self.field(&port)?;
+            let mut hits = self
+                .plan
+                .exports
+                .iter()
+                .enumerate()
+                .filter_map(|(i, export)| {
+                    let p = self.projections.get(&export.r#ref)?;
+                    (self.direct(self.expression(&p.expression)) == Some(wanted)).then_some(i)
+                });
+            let position = hits.next()?;
+            hits.next().is_none().then_some(position)
+        })
+    }
+
     pub fn key(&self, item: &ProjectSQLOrderItem) -> Got<Option<End>> {
         let order = (self.plan.order_expressions)
             .get(usize::try_from(item.expression.position).map_err(|_| Missing)?)
@@ -1423,7 +1615,7 @@ impl<'a> _View<'a> {
         }
         if !self.aggregated {
             return Ok(found.filter(|end| matches!(end, End::Field(port)
-                if self.field(port).is_some_and(|field| _type_name(&self.ports[field]).as_deref() != Some("Bytes")))));
+                if self.field(port).is_some_and(|field| !matches!(_type_name(&self.ports[field]).as_deref(), Some("Bytes" | "UUID"))))));
         }
         Ok(found.filter(|end| self.selected.contains(&end.id())))
     }
@@ -1441,11 +1633,9 @@ impl<'a> _View<'a> {
             return Ok(None);
         };
         if self.aggregated
-            || !plan.joins.is_empty()
             || !window.function.namespace.is_empty()
             || !has(WINDOWS, function)
             || window.selected.is_none()
-            || policy.named_use.is_some()
             || crate::_project::project_sql_emission_windows::unsupported_modifier(
                 policy.modifiers.as_deref(),
             )
@@ -1457,21 +1647,29 @@ impl<'a> _View<'a> {
             .filter(|u| Arc::ptr_eq(&u.window, &window.r#ref))
             .map(|u| (u.r#ref.clone(), u.clone()))
             .collect();
-        let read: Vec<(Arc<Ref>, Option<usize>)> = (uses.iter())
-            .filter_map(|(r#ref, u)| {
-                u.input
-                    .as_ref()
-                    .map(|input| (r#ref.clone(), self.field(input)))
-            })
-            .collect();
-        if read.iter().any(|(_, field)| {
-            field.is_none_or(|f| _type_name(&self.ports[f]).as_deref() == Some("Bytes"))
-        }) {
-            return Ok(None);
+        let mut fields = HashMap::new();
+        for (key, usage) in &uses {
+            let Some(input) = &usage.input else { continue };
+            let value = if let Some(field) = self.field(input) {
+                if matches!(
+                    _type_name(&self.ports[field]).as_deref(),
+                    Some("Bytes" | "UUID" | "Date" | "Timestamp")
+                ) {
+                    return Ok(None);
+                }
+                WindowKey::Field(field)
+            } else {
+                let origin = self.origin(input);
+                if !matches!(usage.role.value(), "window_order" | "window_partition")
+                    || !plan.let_values.iter().any(|l| l.expression == *origin)
+                    || self.arithmetic(self.expression(origin)).is_none()
+                {
+                    return Ok(None);
+                }
+                WindowKey::Expression(origin.clone())
+            };
+            fields.insert(key.clone(), value);
         }
-        let fields: HashMap<Arc<Ref>, usize> = (read.into_iter())
-            .filter_map(|(r#ref, field)| field.map(|field| (r#ref, field)))
-            .collect();
         let mut sorted: Vec<_> = uses.values().collect();
         sorted.sort_by_key(|u| u.role_position);
         let mut roles: IndexMap<&str, Vec<_>> = IndexMap::new();
@@ -1551,7 +1749,9 @@ impl<'a> _View<'a> {
         }
         let mut argument = None;
         if let Some(first) = used.first() {
-            let field = *fields.get(&first.r#ref).ok_or(Missing)?;
+            let Some(WindowKey::Field(field)) = fields.get(&first.r#ref).cloned() else {
+                return Ok(None);
+            };
             let admitted = types_of(_WINDOW_ARGUMENTS, function).ok_or(Missing)?;
             if !_type_name(&self.ports[field]).is_some_and(|t| admitted.contains(&t.as_str())) {
                 return Ok(None);
@@ -1629,16 +1829,29 @@ impl<'a> _View<'a> {
                 return Ok(None);
             }
         }
+        if partitions
+            .iter()
+            .chain(&orders)
+            .any(|u| !fields.contains_key(&u.r#ref))
+        {
+            return Ok(None);
+        }
         Ok(Some(_Window {
             function: function.to_owned(),
             argument,
             count,
             default,
             partitions: (partitions.iter())
-                .map(|u| (u.r#ref.clone(), fields[&u.r#ref]))
+                .map(|u| (u.r#ref.clone(), fields[&u.r#ref].clone()))
                 .collect(),
             orders: (orders.iter().zip(&directions))
-                .map(|(u, direction)| (u.r#ref.clone(), fields[&u.r#ref], direction == "desc"))
+                .map(|(u, direction)| {
+                    (
+                        u.r#ref.clone(),
+                        fields[&u.r#ref].clone(),
+                        direction == "desc",
+                    )
+                })
                 .collect(),
             frame,
         }))
@@ -1650,7 +1863,9 @@ impl<'a> _View<'a> {
         let plan = self.plan;
         let mut found = Vec::new();
         for export in &plan.exports {
-            if let Some(grouped) = self.grouped.get(&export.r#ref) {
+            if inputs::root(plan).is_some() {
+                found.push(Counted::Leaf);
+            } else if let Some(grouped) = self.grouped.get(&export.r#ref) {
                 found.push(counted(self.end(&grouped.input)));
             } else if let Some(windowed) = self.windowed.get(&export.r#ref) {
                 let window = self.windows.get(&windowed.window).ok_or(Missing)?;
@@ -1666,7 +1881,11 @@ impl<'a> _View<'a> {
                 found.push(Counted::Expression(self.expression(on).clone()));
             }
         }
-        for filter in &plan.filters {
+        for filter in plan
+            .filters
+            .iter()
+            .filter(|f| filter_role(&f.site) != "where")
+        {
             found.push(Counted::Expression(
                 self.expression(&filter.predicate).clone(),
             ));
@@ -1682,12 +1901,33 @@ impl<'a> _View<'a> {
     pub fn planned(&self) -> Got<(i64, i64)> {
         let plan = self.plan;
         let mut nodes = 2 + self.joins.len() + plan.exports.len() + plan.group_keys.len();
+        if self.filter("qualify").is_some() {
+            nodes += plan.exports.len() + 1;
+        }
+        for input in &self.inputs {
+            if let Input::Values(body) = input {
+                nodes += body.rows.iter().map(|row| row.len() + 1).sum::<usize>();
+            }
+        }
         nodes += plan.order_items.len()
             + usize::from(!plan.result_limits.is_empty())
             + plan.distincts.len();
         let mut depth = 0;
         let mut pending: Vec<(Counted, usize)> =
             self.roots()?.into_iter().map(|root| (root, 1)).collect();
+        let predicates: Vec<_> = plan
+            .filters
+            .iter()
+            .filter(|f| filter_role(&f.site) == "where")
+            .collect();
+        nodes += predicates.len().saturating_sub(1);
+        // A left fold of n predicates places the first two at depth n.
+        for (i, predicate) in predicates.iter().enumerate() {
+            pending.push((
+                Counted::Expression(self.expression(&predicate.predicate).clone()),
+                predicates.len() - i.saturating_sub(1),
+            ));
+        }
         while let Some((mut node, level)) = pending.pop() {
             nodes += 1;
             depth = depth.max(level);
@@ -1701,10 +1941,26 @@ impl<'a> _View<'a> {
                     .chain(&aggregate.order_by)
                     .map(|a| Counted::Expression(self.expression(a).clone()))
                     .collect(),
-                // Each key and argument is a column.
                 Counted::Window(window) => match self.window(window)? {
                     None => Vec::new(),
-                    Some(found) => found.uses().iter().map(|_| Counted::Leaf).collect(),
+                    Some(found) => found
+                        .argument
+                        .iter()
+                        .map(|_| Counted::Leaf)
+                        .chain(
+                            found
+                                .partitions
+                                .iter()
+                                .map(|(_, k)| k)
+                                .chain(found.orders.iter().map(|(_, k, _)| k))
+                                .map(|key| match key {
+                                    WindowKey::Field(_) => Counted::Leaf,
+                                    WindowKey::Expression(r) => {
+                                        Counted::Expression(self.expression(r).clone())
+                                    }
+                                }),
+                        )
+                        .collect(),
                 },
                 Counted::Expression(e) => (self.children(e).into_iter())
                     .map(|child| Counted::Expression(child.clone()))
@@ -1962,18 +2218,7 @@ impl _Rules {
                 _ => None,
             })
             .collect();
-        let entries = (view.inputs.iter())
-            .map(|source| {
-                let owner = source.source.owner();
-                let found: Vec<_> = (contract.sources.iter())
-                    .filter(|s| Arc::ptr_eq(&s.owner, &owner))
-                    .collect();
-                match found.as_slice() {
-                    [entry] => Some((*entry).clone()),
-                    _ => None,
-                }
-            })
-            .collect();
+        let entries = _entries(contract, &view);
         let checker = Checker {
             ast,
             checked,
@@ -2048,7 +2293,7 @@ impl Checker<'_> {
             }
             self.values();
             self.overflows();
-            self.aggregates();
+            self.aggregates(&mut sum_keys);
             self.projections();
             self.keys();
             self.sums(&mut sum_keys);
@@ -2079,9 +2324,43 @@ impl Checker<'_> {
                 )
             })
             .count();
-        let operators: Vec<Vec<&str>> = (plan.blocks.iter())
+        let path = inputs::projection_path(plan);
+        let (prefix, predicates) = path.unwrap_or_default();
+        let blocks = &plan.blocks[prefix..];
+        let mut operators: Vec<Vec<&str>> = (blocks.iter())
             .map(|block| block.operators.iter().map(operator_kind).collect())
             .collect();
+        // Inline only row arithmetic consumed as a window key. A LET stage
+        // contributes no operation other than the initial relation input.
+        if !plan.let_values.is_empty()
+            && plan.let_values.iter().all(|value| {
+                plan.window_uses.iter().any(|u| {
+                    matches!(u.role.value(), "window_order" | "window_partition")
+                        && u.input
+                            .as_ref()
+                            .is_some_and(|p| *self.view.origin(p) == value.expression)
+                })
+            })
+        {
+            for (i, block) in blocks.iter().enumerate().rev() {
+                if block.kind.value() == "let" && i + 1 < operators.len() {
+                    let mut preceding = operators.remove(i);
+                    preceding.append(&mut operators[i]);
+                    operators[i] = preceding;
+                }
+            }
+        }
+        let qualify = self.view.qualification().is_some()
+            && operators.len() >= 3
+            && operators[operators.len() - 2] == ["qualify"]
+            && operators[operators.len() - 3].last() == Some(&"window_evaluation")
+            && plan
+                .order_items
+                .iter()
+                .all(|item| self.view.ordered_position(item).is_some());
+        if qualify {
+            operators.remove(operators.len() - 2);
+        }
         let flat: Vec<&str> = operators.iter().flatten().copied().collect();
         let results: Vec<&str> = plan
             .result_boundaries
@@ -2104,22 +2383,29 @@ impl Checker<'_> {
             None => plan.distincts.is_empty(),
             Some(_) => self.view.distinct_fields(),
         };
-        if !(named == 1
-            && (joined || plan.sources.len() == 1)
-            && plan.input_uses.len() == plan.joins.len() + 1
-            && shaped
-            && plan.filters.len() == holds("row_filter") + holds("result_filter")
+        let direct = inputs::root(plan).is_some();
+        if !((named == plan.values_bodies.len() + usize::from(!direct) || path.is_some())
+            && (joined || (plan.sources.len() + plan.values_bodies.len() == 1))
+            && (plan.input_uses.len() == plan.joins.len() + usize::from(!direct) || path.is_some())
+            && (shaped || direct)
+            && plan.filters.len()
+                == predicates + holds("row_filter") + holds("result_filter") + usize::from(qualify)
             && plan.aggregations.len() == holds("group_aggregate")
             && !plan.windows.is_empty() == flat.contains(&"window_evaluation")
             && _RESULTS.contains(&tail.unwrap_or(&results))
             && plan.orders.len() == usize::from(ordering)
             && plan.result_limits.len() == usize::from(results.contains(&"limit"))
-            && plan.let_values.is_empty()
             && plan.relationship_matches.is_empty()
             && plan.single_matches.is_empty()
             && distinct
             && plan.set_bodies.is_empty()
-            && plan.values_bodies.is_empty()
+            && plan.values_bodies.iter().all(|body| {
+                self.view
+                    .inputs
+                    .iter()
+                    .any(|input| input.id() == &body.definition)
+                    && inputs::literal_rows(plan, body, &mut Subjects::new()).is_some()
+            })
             && plan.collects.is_empty()
             && plan.unnests.is_empty()
             && plan.expression_block_uses.is_empty()
@@ -2159,7 +2445,9 @@ impl Checker<'_> {
         let mut ordered = plan.sources.clone();
         ordered.sort_by_key(|s| _key(&ast.get(s.declaration).span));
         match ordered.as_slice() {
-            [] => self.fail_at(6.0, "PIE-B1003", "sqlite_source_count_not_admitted"),
+            [] if plan.values_bodies.is_empty() => {
+                self.fail_at(6.0, "PIE-B1003", "sqlite_source_count_not_admitted")
+            }
             [_, second, ..] if !joined => self.fail(
                 6.0,
                 "PIE-B1003",
@@ -2184,7 +2472,16 @@ impl Checker<'_> {
             );
             match self.view.window(window).expect("Python raises here") {
                 None => refused.push(site),
-                Some(found) if found.function == "sum" && !found.monotone() => frames.push(site),
+                Some(found)
+                    if found.function == "sum"
+                        && !found.monotone()
+                        && !found.argument.as_ref().is_some_and(|(_, field)| {
+                            self.field_bounds(*field)
+                                .is_some_and(|b| found.bounded_sum(b))
+                        }) =>
+                {
+                    frames.push(site)
+                }
                 Some(found) if found.function == "avg" && !found.monotone() => refused.push(site),
                 Some(_) => {}
             }
@@ -2259,7 +2556,9 @@ impl Checker<'_> {
             }
         }
         for parameter in &plan.parameters {
-            if !TYPES.contains(&parameter.tag.as_str()) {
+            if !TYPES.contains(&parameter.tag.as_str())
+                && !matches!(parameter.tag.as_str(), "UUID" | "Date" | "Timestamp")
+            {
                 let at = Some(ast.get(parameter.declaration).span.clone());
                 let detail = "sqlite_parameter_not_admitted";
                 self.fail(8.0, "PIE-B1003", detail, BlockerSubject::Other, at, vec![]);
@@ -2381,7 +2680,15 @@ impl Checker<'_> {
     /// 33, or None.
     fn field_bounds(&self, position: usize) -> Option<Bounds> {
         let (alias, field) = self.view.places[position];
-        let entry = self.entries[usize::try_from(alias).expect("an alias")].as_ref()?;
+        if let Some(Input::Values(body)) = self.view.inputs.get(alias as usize) {
+            return body
+                .rows
+                .iter()
+                .filter_map(|row| row.get(field as usize)?.as_i64())
+                .map(|n| (i128::from(n), i128::from(n)))
+                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
+        }
+        let entry = self.entries.get(usize::try_from(alias).ok()?)?.as_ref()?;
         let found = entry.fields.iter().rev().find(|f| f.ordinal == field)?;
         if _type_name(&self.view.ports[position]).as_deref() != Some("Int")
             || !_fits(Some("Int"), &found.representation)
@@ -2443,7 +2750,7 @@ impl Checker<'_> {
     }
 
     /// py: line 1201
-    fn aggregates(&self) {
+    fn aggregates(&self, proof_keys: &mut BTreeSet<usize>) {
         let (view, mut sites) = (&self.view, Vec::new());
         let mut whole = view.selected.clone();
         for item in &self.plan.order_items {
@@ -2460,12 +2767,17 @@ impl Checker<'_> {
                 .collect();
             // Rows are checked independently by rules 9 and 9b. Never
             // admit an aggregate as an argument to another aggregate.
-            let admitted = aggregate.order_by.is_empty() != (function == "string_agg")
+            let admitted = aggregate.order_by.is_empty() != matches!(function.as_str(), "string_agg" | "first" | "last")
                 && whole.contains(&id_of(aggregate))
                 && arguments.iter().all(|arg| {
                     view.admitted(arg) && !matches!(arg, E::ProjectSQLResultReference(_))
                 })
                 && match (function.as_str(), arguments.as_slice()) {
+                    ("first" | "last", [value]) => {
+                        view.direct(value).is_some()
+                            && _tag(value).is_some_and(|tag| TYPES.contains(&tag.as_str()))
+                            && self.total_order(aggregate, proof_keys)
+                    }
                     ("string_agg", [value, delimiter]) => {
                         view.direct(value).is_some()
                             && _tag(value).as_deref() == Some("Text")
@@ -2478,15 +2790,30 @@ impl Checker<'_> {
                     }
                     ("count", []) => true,
                     ("count", [arg]) if view.direct(arg).is_some() => {
-                        _tag(arg).as_deref() != Some("Bytes")
+                        _tag(arg).is_some_and(|tag| TYPES.contains(&tag.as_str()))
                     }
                     ("filtered_sum", [value, test]) => {
                         view.operand(value) && _tag(test).as_deref() == Some("Bool")
                     }
                     ("sum", [value]) => view.operand(value),
-                    ("count_distinct", [value]) => {
-                        view.direct(value).is_some()
-                            && _tag(value).is_some_and(|tag| TYPES.contains(&tag.as_str()))
+                    ("median", [value]) | ("quantile", [value, _]) => {
+                        _tag(value).as_deref() == Some("Int")
+                            && view.direct(value).is_some()
+                            && arguments.get(1).is_none_or(|q| {
+                                matches!(literal_of(self.ast, q), Some(LiteralValue::Float(f)) if (0.0..=1.0).contains(f))
+                            })
+                    }
+                    ("count_distinct", [_, ..]) => {
+                        (arguments.len() == 1
+                            || (self.plan.exports.len() == 1
+                                && self.plan.aggregates.len() == 1
+                                && self.plan.group_keys.is_empty()
+                                && self.plan.orders.is_empty()
+                                && view.filter("satisfying").is_none()))
+                            && arguments.iter().all(|value| {
+                                view.direct(value).is_some()
+                                    && _tag(value).is_some_and(|tag| TYPES.contains(&tag.as_str()))
+                            })
                     }
                     (name, [arg]) => types_of(_ARGUMENTS, name).is_some_and(|allowed| {
                         _tag(arg).is_some_and(|tag| allowed.contains(&tag.as_str()))
@@ -2498,6 +2825,70 @@ impl Checker<'_> {
             }
         }
         self.first(10.0, "PIE-B1003", "sqlite_aggregate_not_admitted", sites);
+    }
+
+    /// The semantic check establishes a total order. Recover the exact
+    /// source key positions for the file reader's existing uniqueness check.
+    fn total_order(
+        &self,
+        aggregate: &Arc<ProjectSQLAggregate>,
+        proofs: &mut BTreeSet<usize>,
+    ) -> bool {
+        let [Input::Table(source)] = self.view.inputs.as_slice() else {
+            return false;
+        };
+        if !self.view.selected.contains(&id_of(aggregate))
+            || self
+                .plan
+                .filters
+                .iter()
+                .any(|f| filter_role(&f.site) != "where")
+            || self
+                .plan
+                .order_items
+                .iter()
+                .any(|item| !matches!(self.view.key(item), Ok(Some(End::Key(_)))))
+        {
+            return false;
+        }
+        let mut fields = BTreeSet::new();
+        for item in &aggregate.order_by {
+            let arg = self.view.expression(item);
+            let Some(field) = self.view.direct(arg) else {
+                return false;
+            };
+            if !_tag(arg).is_some_and(|tag| TYPES.contains(&tag.as_str())) {
+                return false;
+            }
+            fields.insert(field);
+        }
+        fields.extend(
+            self.plan
+                .group_keys
+                .iter()
+                .filter_map(|k| self.view.field(&k.input)),
+        );
+        let relational = &source.source.active_properties.relational;
+        let mut found = false;
+        for (position, key) in relational.keys.iter().enumerate() {
+            if !key.determinants.is_empty()
+                && key.determinants.iter().all(|value| {
+                    value.members.first().is_some_and(|member| {
+                        fields.iter().any(|&i| {
+                            self.view.ports[i].field.effective_nullability.value() == "non_null"
+                                && relational
+                                    .fields
+                                    .get(i)
+                                    .is_some_and(|f| Arc::ptr_eq(f, member))
+                        })
+                    })
+                })
+            {
+                proofs.insert(position);
+                found = true;
+            }
+        }
+        found
     }
 
     /// py: line 1234
@@ -2537,9 +2928,12 @@ impl Checker<'_> {
                 !matches!(
                     key.source,
                     GroupKey::ProjectGroupKeyFact(_) | GroupKey::ProjectJoinedGroupKeyOccurrence(_)
-                ) || view
-                    .field(&key.input)
-                    .is_none_or(|f| _type_name(&view.ports[f]).as_deref() == Some("Bytes"))
+                ) || view.field(&key.input).is_none_or(|f| {
+                    matches!(
+                        _type_name(&view.ports[f]).as_deref(),
+                        Some("Bytes" | "UUID" | "Date" | "Timestamp")
+                    )
+                })
             })
             .map(|key| {
                 (
@@ -2551,7 +2945,9 @@ impl Checker<'_> {
         self.first(12.0, "PIE-B1003", "sqlite_group_key_not_admitted", keys);
         let mut orders = Vec::new();
         for item in &plan.order_items {
-            if view.key(item).expect("Python raises here").is_none() {
+            if view.key(item).expect("Python raises here").is_none()
+                && view.window_position(item).is_none()
+            {
                 let order = &plan.order_expressions
                     [usize::try_from(item.expression.position).expect("a position")];
                 orders.push((&*item.r#ref, span_of(ast, order.expression.raw())));
@@ -2587,7 +2983,8 @@ impl Checker<'_> {
         let statement: Vec<_> = (self.contract.premises.iter())
             .filter(|p| matches!(p.scope, PremiseScope::Statement))
             .collect();
-        let operators = !plan.joins.is_empty()
+        let operators = !plan.values_bodies.is_empty()
+            || !plan.joins.is_empty()
             || !plan.filters.is_empty()
             || !plan.aggregations.is_empty()
             || !plan.windows.is_empty()
@@ -2609,16 +3006,53 @@ impl Checker<'_> {
         if self.reads.len() as i64 > limits["parameters"] {
             self.fail_at(19.0, "PIE-B1007", "parameter_occurrence_limit");
         }
+        if plan.sources.is_empty() && !plan.values_bodies.is_empty() {
+            let encoding = lookup(PREMISES, "client_encoding").expect("a premise");
+            let clients: Vec<_> = statement
+                .iter()
+                .filter(|p| p.key == "client_encoding")
+                .collect();
+            if clients.is_empty() {
+                self.fail_at(30.0, "PIE-B1004", "client_encoding_declaration_missing");
+            } else if clients.iter().any(|p| !json_is(&p.value, encoding)) {
+                self.fail_at(30.0, "PIE-B1005", "client_encoding_mismatch");
+            }
+        }
         // an unadmitted plan, which rules 5-14 refuse
         let (nodes, depth) = view.planned().unwrap_or((0, 0));
+        // Every tuple member adds an IS NOT NULL test to the WHERE
+        // conjunction, even when the original predicate is already deep.
+        let tuple_width = plan
+            .aggregates
+            .iter()
+            .filter(|a| {
+                a.arguments.len() > 1 && _function(self.ast, a).as_deref() == Some("count_distinct")
+            })
+            .map(|a| a.arguments.len() as i64)
+            .max()
+            .unwrap_or(0);
+        let ranks = plan
+            .aggregate_projections
+            .iter()
+            .filter(|p| {
+                matches!(view.end(&p.input), Some(End::Aggregate(a))
+                if matches!(_function(self.ast, &a).as_deref(), Some("first" | "last")))
+            })
+            .count();
         if plan
             .sources
             .iter()
             .any(|s| _ports(plan, s).len() as i64 > limits["columns"])
+            || plan
+                .values_bodies
+                .iter()
+                .any(|b| b.columns.len() as i64 > limits["columns"])
+            || tuple_width > limits["columns"]
             || plan.exports.len() as i64 > limits["columns"]
+            || (ranks > 0 && (view.ports.len() + ranks) as i64 > limits["columns"])
             || plan.joins.len() as i64 >= _INPUTS
             || nodes > limits["nodes"]
-            || depth > DEPTH
+            || depth + tuple_width > DEPTH
         {
             self.fail_at(20.0, "PIE-B1007", "generated_structure_limit");
         }
@@ -2853,7 +3287,7 @@ impl Checker<'_> {
     /// the product of its column domains. Never use a file reader's row
     /// limit: the SQL may also run outside that reader. JOINs can multiply rows.
     fn source_row_bounds(&self) -> Vec<(usize, i128)> {
-        let [source] = self.view.inputs.as_slice() else {
+        let [Input::Table(source)] = self.view.inputs.as_slice() else {
             return vec![];
         };
         let relational = &source.source.active_properties.relational;
@@ -2972,11 +3406,15 @@ impl Checker<'_> {
             if found.function != "sum" {
                 continue;
             }
-            let (_, field) = found.argument.expect("rule 5b: one field");
+            let field = found.argument.as_ref().expect("rule 5b: one field").1;
             if let Some((low, high)) = self.field_bounds(field)
                 && low < 0
                 && 0 < high
-                && !found.partitions.iter().any(|(_, key)| *key == field)
+                && !found.bounded_sum((low, high))
+                && !found
+                    .partitions
+                    .iter()
+                    .any(|(_, key)| *key == WindowKey::Field(field))
                 && !self
                     .view
                     .filter("where")
@@ -3097,19 +3535,11 @@ fn py_eq(left: &Value, right: &Value) -> bool {
 
 /// py: `_project/project_sqlite_emission.py:1507`: the contract entry of each input, in alias
 /// order.
-pub fn _entries(contract: &SQLiteContract, view: &_View<'_>) -> Got<Vec<Arc<SQLiteSource>>> {
-    let mut found = Vec::new();
-    for source in &view.inputs {
-        let owner = source.source.owner();
-        let entries: Vec<_> = (contract.sources.iter())
-            .filter(|s| Arc::ptr_eq(&s.owner, &owner))
-            .collect();
-        let [entry] = entries.as_slice() else {
-            return Err(Missing);
-        };
-        found.push((*entry).clone());
-    }
-    Ok(found)
+fn _entries(contract: &SQLiteContract, view: &_View<'_>) -> Vec<Option<Arc<SQLiteSource>>> {
+    view.inputs
+        .iter()
+        .map(|input| input.entry(contract))
+        .collect()
 }
 
 /// py: `_project/project_sqlite_emission.py:1516`
@@ -3165,6 +3595,7 @@ impl Builder<'_, '_> {
             .map(|argument| self.value(Built::Expression(self.view.expression(argument))));
         let argument = arguments.next().transpose()?;
         let second_argument = arguments.next().transpose()?;
+        let remaining_arguments = arguments.collect::<Got<Vec<_>>>()?;
         let authored = &self
             .view
             .ast
@@ -3189,6 +3620,7 @@ impl Builder<'_, '_> {
                 function,
                 argument,
                 second_argument,
+                remaining_arguments,
                 order_by,
                 collate,
                 subject,
@@ -3292,7 +3724,7 @@ impl Builder<'_, '_> {
                 let operator = lookup(OPERATORS, &view.ast.get(e.expression).operator)
                     .ok_or(Missing)?
                     .to_owned();
-                let collate = _tag(left).as_deref() == Some("Text");
+                let collate = binary_collation(_tag(left).as_deref());
                 let left = self.value(Built::Expression(left))?;
                 let right = self.value(Built::Expression(right))?;
                 let subject = self.number(subject);
@@ -3383,7 +3815,9 @@ impl Builder<'_, '_> {
             .positions
             .get(&(column.input, column.field))
             .ok_or(Missing)?;
-        Ok(_type_name(&self.view.ports[position]).as_deref() == Some("Text"))
+        Ok(binary_collation(
+            _type_name(&self.view.ports[position]).as_deref(),
+        ))
     }
 
     fn key(
@@ -3401,19 +3835,27 @@ impl Builder<'_, '_> {
         }))
     }
 
+    fn window_key(&mut self, key: &WindowKey, subject: Subject) -> Got<SQLiteExpression> {
+        match key {
+            WindowKey::Field(field) => Ok(SQLiteExpression::SQLiteColumn(
+                self.view.column(*field, subject),
+            )),
+            WindowKey::Expression(r) => self.value(Built::Expression(self.view.expression(r))),
+        }
+    }
     fn window(&mut self, found: &ProjectSQLWindow) -> Got<SQLiteExpression> {
         let view = self.view;
         let admitted = view.window(found)?.ok_or(Missing)?;
         let mut partition_by = Vec::new();
         for (r#use, field) in &admitted.partitions {
             let subject = self.number(r#use);
-            let column = SQLiteExpression::SQLiteColumn(view.column(*field, subject));
+            let column = self.window_key(field, subject)?;
             partition_by.push(self.key(column, None, subject)?);
         }
         let mut order_by = Vec::new();
         for (r#use, field, descending) in &admitted.orders {
             let subject = self.number(r#use);
-            let column = SQLiteExpression::SQLiteColumn(view.column(*field, subject));
+            let column = self.window_key(field, subject)?;
             order_by.push(self.key(column, Some(*descending), subject)?);
         }
         let argument = (admitted.argument.as_ref())
@@ -3453,7 +3895,16 @@ pub fn _expected_ast(
     subjects: &mut Subjects,
 ) -> Got<SQLiteSelect> {
     let view = _View::new(ast, plan);
-    let entries = _entries(contract, &view)?;
+    let entries = _entries(contract, &view);
+    let mut values = BTreeMap::new();
+    for (alias, input) in view.inputs.iter().enumerate() {
+        if let Input::Values(body) = input {
+            values.insert(
+                alias,
+                inputs::literal_rows(plan, body, subjects).ok_or(Missing)?,
+            );
+        }
+    }
     let mut builder = Builder {
         view: &view,
         subjects,
@@ -3466,7 +3917,14 @@ pub fn _expected_ast(
     };
     let mut results = Vec::new();
     for export in &plan.exports {
-        let (subject, value) = if let Some(grouped) = view.grouped.get(&export.r#ref) {
+        let (subject, value) = if let Some(body) = inputs::root(plan) {
+            let field = *view.index.get(&export.r#ref).ok_or(Missing)?;
+            let key = body.columns.get(field).ok_or(Missing)?;
+            (
+                key,
+                SQLiteExpression::SQLiteColumn(view.column(field, builder.number(key))),
+            )
+        } else if let Some(grouped) = view.grouped.get(&export.r#ref) {
             (
                 &grouped.r#ref,
                 builder.value(built(view.end(&grouped.input)))?,
@@ -3490,10 +3948,23 @@ pub fn _expected_ast(
             export: builder.number(&export.r#ref),
         }));
     }
-    let r#where = match view.filter("where") {
-        None => None,
-        Some(node) => Some(builder.value(Built::Expression(node))?),
-    };
+    let mut r#where = None;
+    for filter in plan
+        .filters
+        .iter()
+        .filter(|f| filter_role(&f.site) == "where")
+    {
+        let right = builder.value(Built::Expression(view.expression(&filter.predicate)))?;
+        r#where = Some(match r#where {
+            None => right,
+            Some(left) => SQLiteExpression::SQLiteLogical(Arc::new(SQLiteLogical {
+                operator: "AND".to_owned(),
+                left,
+                right,
+                subject: builder.number(&filter.predicate),
+            })),
+        });
+    }
     let mut group_by = Vec::new();
     for key in &plan.group_keys {
         let column = builder.value(Built::Key(key.clone()))?;
@@ -3504,8 +3975,34 @@ pub fn _expected_ast(
         None => None,
         Some(node) => Some(builder.value(Built::Expression(node))?),
     };
+    let qualify = if let Some(predicate) = view.filter("qualify") {
+        let q = view.qualification().ok_or(Missing)?;
+        Some(SQLiteQualify {
+            position: q.position,
+            reference: builder.number(q.reference),
+            operator: q.operator.to_owned(),
+            bound: builder.value(Built::Expression(q.bound))?,
+            subject: builder.number(predicate.r#ref()),
+        })
+    } else {
+        None
+    };
     let mut order_by = Vec::new();
     for item in &plan.order_items {
+        let descending = item.source.direction.value() == "desc";
+        if let Some(index) = view.ordered_position(item) {
+            let subject = builder.number(&item.r#ref);
+            order_by.push(Arc::new(SQLiteKey {
+                value: SQLiteExpression::SQLiteLiteral(Arc::new(SQLiteLiteral {
+                    value: LiteralValue::Int(PyInt::from(index as i64 + 1)),
+                    subject,
+                })),
+                collate: _type_name(&plan.exports[index]).as_deref() == Some("Text"),
+                descending: Some(descending),
+                subject,
+            }));
+            continue;
+        }
         let found = view.key(item)?;
         let column = match found {
             Some(End::Field(r#ref)) => {
@@ -3514,7 +4011,6 @@ pub fn _expected_ast(
             }
             found => builder.value(built(found))?,
         };
-        let descending = item.source.direction.value() == "desc";
         let subject = builder.number(&item.r#ref);
         order_by.push(builder.key(column, Some(descending), subject)?);
     }
@@ -3531,26 +4027,30 @@ pub fn _expected_ast(
             .as_ref()
             .map(|on| builder.value(Built::Expression(view.expression(on))))
             .transpose()?;
-        let joined = entries.get(alias).ok_or(Missing)?;
+        let joined = view.inputs.get(alias).ok_or(Missing)?;
+        let (table, columns) = joined.table(entries.get(alias).ok_or(Missing)?.as_ref())?;
         let (kind, _) = _join(join.kind).ok_or(Missing)?;
-        let source = &view.inputs.get(alias).ok_or(Missing)?.r#ref;
+        let source = joined.id();
         joins.push(Arc::new(SQLiteJoin {
             kind: kind.to_owned(),
-            table: joined.name.clone(),
-            columns: _columns_of(joined),
+            table,
+            columns,
             on,
             subject: builder.number(&join.r#ref),
             source: builder.number(source),
         }));
     }
-    let first = entries.first().ok_or(Missing)?;
+    let first = view.inputs.first().ok_or(Missing)?;
+    let (table, columns) = first.table(entries.first().ok_or(Missing)?.as_ref())?;
     let scope = (builder.subjects)
         .insert_full(SubjectObject::ProjectSQLPlanScope(plan.scope.clone()))
         .0;
     Ok(SQLiteSelect {
+        qualify,
+        values,
         distinct,
-        table: first.name.clone(),
-        columns: _columns_of(first),
+        table,
+        columns,
         results,
         r#where,
         group_by,
@@ -3558,7 +4058,7 @@ pub fn _expected_ast(
         order_by,
         limit,
         subject: scope,
-        source: builder.number(&view.inputs[0].r#ref),
+        source: builder.number(first.id()),
         joins,
     })
 }
@@ -3607,7 +4107,7 @@ pub fn _holds(
 ) -> Got<bool> {
     let view = _View::new(ast, plan);
     let fields = (view.ports.iter().enumerate())
-        .filter(|(_, port)| _type_name(port).as_deref() == Some("Text"))
+        .filter(|(_, port)| binary_collation(_type_name(port).as_deref()))
         .map(|(k, _)| view.places[k])
         .collect();
     let mut texts = BTreeSet::new();
@@ -3619,7 +4119,7 @@ pub fn _holds(
             .expressions
             .iter()
             .any(|e| Arc::ptr_eq(e.r#ref(), r#ref))
-            && parameter_of(plan, subjects, node.subject)?.tag == "Text"
+            && binary_collation(Some(&parameter_of(plan, subjects, node.subject)?.tag))
         {
             texts.insert(node.number);
         }
@@ -3637,6 +4137,7 @@ pub fn _parameters(ast: &SQLiteSelect) -> Vec<Arc<SQLiteParameter>> {
         .map(|r| r.value.clone())
         .chain(ast.r#where.clone())
         .chain(ast.having.clone())
+        .chain(ast.qualify.iter().map(|q| q.bound.clone()))
         .collect();
     pending.reverse();
     while let Some(node) = pending.pop() {
@@ -3712,6 +4213,12 @@ pub fn _domain(tag: &str, value: Option<i128>, width: Option<i64>) -> Value {
             object(items)
         }
         "Bool" => object(vec![("kind", string("bool01"))]),
+        "Date" => object(vec![("kind", string("date"))]),
+        "Timestamp" => object(vec![("kind", string("timestamp"))]),
+        "UUID" => object(vec![
+            ("kind", string("uuid")),
+            ("encoding", string("standard_bytes")),
+        ]),
         _ => object(vec![
             ("kind", string("finite_float")),
             ("format", string("binary64")),
@@ -3733,10 +4240,38 @@ fn with(value: &Value, key: &str, item: Value) -> Value {
 }
 
 /// The representation of the contract field one column reads.
-fn field_representation(entries: &[Arc<SQLiteSource>], column: &SQLiteColumn) -> Got<Value> {
-    let entry = entries
-        .get(usize::try_from(column.input).map_err(|_| Missing)?)
-        .ok_or(Missing)?;
+fn field_representation(
+    view: &_View<'_>,
+    entries: &[Option<Arc<SQLiteSource>>],
+    column: &SQLiteColumn,
+) -> Got<Value> {
+    let alias = usize::try_from(column.input).map_err(|_| Missing)?;
+    if let Some(Input::Values(body)) = view.inputs.get(alias) {
+        let r = body
+            .columns
+            .get(usize::try_from(column.field).map_err(|_| Missing)?)
+            .ok_or(Missing)?;
+        let field = &view
+            .plan
+            .values_columns
+            .iter()
+            .find(|c| c.r#ref == *r)
+            .ok_or(Missing)?
+            .source;
+        let tag = &field.logical_type;
+        return Ok(object(vec![
+            (
+                "storage",
+                object(vec![(
+                    "kind",
+                    string(lookup(STORAGES, tag).ok_or(Missing)?),
+                )]),
+            ),
+            ("nullable", Value::Bool(field.nullable)),
+            ("domain", _domain(tag, None, None)),
+        ]));
+    }
+    let entry = entries.get(alias).and_then(Option::as_ref).ok_or(Missing)?;
     let field = entry
         .fields
         .iter()
@@ -3757,7 +4292,7 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
     let plan = artifact.plan().ok_or(Missing)?;
     let subjects = &artifact.subjects;
     let view = _View::new(ast, plan);
-    let entries = _entries(&artifact.contract, &view)?;
+    let entries = _entries(&artifact.contract, &view);
     let joined = !view.joins.is_empty();
     let int_range = |low: i128| _int_range(low, i128::from(MAX_INT));
     let mut columns = Vec::new();
@@ -3779,7 +4314,7 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
             let Some(SQLiteExpression::SQLiteColumn(argument)) = argument else {
                 return Err(Missing);
             };
-            let read = field_representation(&entries, argument)?;
+            let read = field_representation(&view, &entries, argument)?;
             let storage = member_get(&read, "storage").and_then(|s| member_get(s, "kind"));
             let Some(Value::Str(storage)) = storage else {
                 return Err(Missing);
@@ -3796,16 +4331,28 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
                 let entry = entries
                     .get(usize::try_from(column.input).map_err(|_| Missing)?)
                     .ok_or(Missing)?;
-                let mut representation = field_representation(&entries, column)?;
+                let mut representation = field_representation(&view, &entries, column)?;
                 let place = *view
                     .positions
                     .get(&(column.input, column.field))
                     .ok_or(Missing)?;
-                correspondence = vec![
-                    ("source", entry.selector.clone()),
-                    ("field", Value::Int(PyInt::from(column.field))),
-                    ("source_port", _ref(Some(&view.ports[place].r#ref))),
-                ];
+                correspondence = if let Some(entry) = entry {
+                    vec![
+                        ("source", entry.selector.clone()),
+                        ("field", Value::Int(PyInt::from(column.field))),
+                        ("source_port", _ref(Some(&view.ports[place].r#ref))),
+                    ]
+                } else {
+                    let Some(Input::Values(body)) = view.inputs.get(column.input as usize) else {
+                        return Err(Missing);
+                    };
+                    vec![(
+                        "values_column",
+                        _ref(Some(
+                            body.columns.get(column.field as usize).ok_or(Missing)?,
+                        )),
+                    )]
+                };
                 if joined {
                     // The plan carries nullability for the unmatched side of an outer join.
                     representation = with(&representation, "nullable", Value::Bool(nullable));
@@ -3813,7 +4360,7 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
                 }
                 if view.aggregated {
                     correspondence.push(("group_key", subject_value(subjects, column.subject)));
-                } else if !joined {
+                } else if !joined && inputs::root(plan).is_none() {
                     let projection = view.projections.get(&export.r#ref).ok_or(Missing)?;
                     correspondence.push(("input_port", _ref(projection.input_port.as_deref())));
                 }
@@ -3825,7 +4372,7 @@ pub fn _columns(artifact: &SQLiteArtifact) -> Got<Vec<Value>> {
                     "count" | "count_distinct" | "filtered_count" => {
                         ("sqlite_integer".to_owned(), int_range(0))
                     }
-                    "min" | "max"
+                    "min" | "max" | "first" | "last"
                         if matches!(
                             aggregate.argument,
                             Some(SQLiteExpression::SQLiteColumn(_))
@@ -4148,7 +4695,7 @@ pub fn sum_proof_keys(artifact: &SQLiteArtifact) -> Option<BTreeSet<usize>> {
         || (!plan.aggregates.iter().any(|a| {
             matches!(
                 _function(&artifact.arena, a).as_deref(),
-                Some("sum" | "filtered_sum")
+                Some("sum" | "filtered_sum" | "first" | "last")
             )
         }) && !plan.windows.iter().any(|w| w.function.name == "sum"))
     {

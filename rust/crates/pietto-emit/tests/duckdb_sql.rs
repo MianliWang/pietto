@@ -125,6 +125,7 @@ fn term(v: &Value) -> Term {
         })),
         _ => Term::DuckDBParameter(Arc::new(d::DuckDBParameter {
             placeholder: i(get(v, "placeholder")),
+            nullable: false,
             tag: s(get(v, "tag")),
             decimal: match get(v, "decimal") {
                 Value::Null => None,

@@ -49,7 +49,7 @@ cell marked "not in `0.2.2`" is new in `0.2.3`.
 
 | Feature | Single file, PostgreSQL | Single file, MySQL | Project, PostgreSQL | Project, MySQL | Stated in |
 | --- | --- | --- | --- | --- | --- |
-| `where`, `let` values, `select`, `order by`, `limit` | yes | yes | yes | yes; `Int` arithmetic that may leave 64 bits, such as `amount * 2` over a `bigint` column, BLOCKED PIE-B1002 `arithmetic_outside_physical_range`, except `+`, `-`, `*`, unary `-` and `abs` over nullable `BIGINT` fields as a whole SELECT item in the cell that [language](language.md) states | [0.1.7](release-notes-archive.md#nested-results-and-project-emission-public-alpha-release-notes--017), [0.1.12](release-notes-archive.md#mysql-project-checked-int-arithmetic-and-sumint) |
+| `where`, `let` values, `select`, `order by`, `limit` | yes | yes | yes | yes. Signed `Int` arithmetic, unary minus and `abs` may fail with SQLSTATE 22003 on overflow. An entirely out-of-range expression stays BLOCKED PIE-B1002 | [0.1.7](release-notes-archive.md#nested-results-and-project-emission-public-alpha-release-notes--017), [0.1.12](release-notes-archive.md#mysql-project-checked-int-arithmetic-and-sumint) |
 | `matches(text, pattern)` | yes, `~` | yes, `REGEXP_LIKE` | yes, `~` | yes, `REGEXP_LIKE` | [Expressions](language.md#expressions) |
 | Read a `Bytes` field, test for NULL, compare two byte fields with `==` or `!=` | yes | yes | yes, `pg_bytea` | yes, `my_blob` or bounded `my_varbinary` | [Storage](project-package.md#emission-contract-values) |
 | Read a `Json` field or test for SQL NULL | yes | yes | yes, `pg_json` or `pg_jsonb` | yes, `my_json` | [Storage](project-package.md#emission-contract-values) |
@@ -63,16 +63,16 @@ cell marked "not in `0.2.2`" is new in `0.2.3`.
 | `Decimal` arithmetic and sign with an `Int` or a `Decimal` of another scale (`money + id`, `money * 2`, `-money`) | yes | yes | yes, with a derived `numeric(p, s)` carrier | yes for direct fields, Int literals and eligible parameters. MySQL uses native widths up to 65 digits and 30 fractional digits (PIE-B1002 beyond them) | [Emission rules](project-package.md#emission-rules) |
 | `Float % Float` | refused PIE-B1000 | refused PIE-B1000 | yes | BLOCKED PIE-B1003 `float_remainder_exact_binary64_not_realized`, except over two `DOUBLE` fields as a whole SELECT item in the cell that [language](language.md) states | [0.1.11](release-notes-archive.md#project-expression-emission), [0.1.12](release-notes-archive.md#mysql-project-int--and-float-) |
 | `Float /` (`ratio / 2.0`) | yes | yes | yes | BLOCKED PIE-B1003 `float_division_not_realized` | [0.1.11](release-notes-archive.md#project-expression-emission), [0.1.12](release-notes-archive.md#mysql-project-int--and-float-) |
-| `Int % Int` | yes | yes | yes | BLOCKED PIE-B1003 `binary_operator_not_admitted`, except over two `BIGINT` fields as a whole SELECT item in the cell that [language](language.md) states | [0.1.12](release-notes-archive.md#mysql-project-int--and-float-) |
+| `Int % Int` | yes | yes | yes | yes for signed values with established physical bounds. A zero divisor gives NULL | [0.1.12](release-notes-archive.md#mysql-project-int--and-float-) |
 | `Int / Int` | yes | yes | yes | BLOCKED PIE-B1003 `binary_operator_not_admitted`, except an `Int` literal over a `SMALLINT`, `INT` or `BIGINT` field, or such a field over a literal of 2 or more, as a whole SELECT item in the cell that [language](language.md) states | [0.1.12](release-notes-archive.md#mysql-project-int--proved-by-its-literal) |
-| `sum` of an `Int` | yes | yes | yes | BLOCKED PIE-B1004 `sum_int_aggregate_range_proof_missing`, except a guarded `SUM` for a `sum` of a `BIGINT` or `INT` field, or of a `let` name that is one, in the cell that [language](language.md#aggregates-and-grouping) states (also beside `count`, `min`, any `count_distinct` of a `BIGINT`, `INT` or `VARCHAR` field and any `max` or `avg` of a `BIGINT` or `INT` field, each one direct field read, and by `BIGINT`, `INT` or `VARCHAR` keys, nullable or not, and with HAVING, ORDER BY, LIMIT and DISTINCT in a query with a GROUP BY key, as language states them, and through relation aliases, unread windows, qualified reads, imported sources and one plain or aggregating upstream, and with `Bool`, `Int`, `Float` or `Text` header parameters and bind-safe WHERE literals, and over INNER, LEFT and RIGHT JOINs of sources whose `on` links an `Int` field of each side, as language states them), in each level of a chain of three levels or more over a source, or two or more over the style page's per-order level, in the cell as G1 and G2 widen it, that the same section states (MC G8), in the JOIN and two-level forms J1 to T2 of the [MySQL `sum(Int)` forms](language.md#mysql-project-sumint-forms), and in their neighbours that the same section states (MC s03n: C1's conditional sum, or one of three of G7's tests, with one of ORDER BY of its key, a HAVING line, a relation alias, an imported source or a plain upstream, each over the tests the same section names, and T1 or T2 with one of T1's `where lines > 0` in its second level under `preserve`, a per-order key unselected, T2's unread `count()`, T1's one more `orders` field that no level reads or a scalar third level) | [0.1.7](release-notes-archive.md#nested-results-and-project-emission-public-alpha-release-notes--017), [0.1.12 S02](release-notes-archive.md#mysql-project-checked-int-arithmetic-and-sumint), [0.1.12 S03](release-notes-archive.md#mysql-project-conditional-join-and-two-level-sumint) |
+| `sum` of an `Int` | yes | yes | yes | yes for signed row arithmetic such as `sum(qty * 2)`. A direct field sum is BLOCKED PIE-B1004 `sum_int_aggregate_range_proof_missing`, except a guarded `SUM` for a `sum` of a `BIGINT` or `INT` field, or of a `let` name that is one, in the cell that [language](language.md#aggregates-and-grouping) states (also beside `count`, `min`, any `count_distinct` of a `BIGINT`, `INT` or `VARCHAR` field and any `max` or `avg` of a `BIGINT` or `INT` field, each one direct field read, and by `BIGINT`, `INT` or `VARCHAR` keys, nullable or not, and with HAVING, ORDER BY, LIMIT and DISTINCT in a query with a GROUP BY key, as language states them, and through relation aliases, unread windows, qualified reads, imported sources and one plain or aggregating upstream, and with `Bool`, `Int`, `Float` or `Text` header parameters and bind-safe WHERE literals, and over INNER, LEFT and RIGHT JOINs of sources whose `on` links an `Int` field of each side, as language states them), in each level of a chain of three levels or more over a source, or two or more over the style page's per-order level, in the cell as G1 and G2 widen it, that the same section states (MC G8), in the JOIN and two-level forms J1 to T2 of the [MySQL `sum(Int)` forms](language.md#mysql-project-sumint-forms), and in their neighbours that the same section states (MC s03n: C1's conditional sum, or one of three of G7's tests, with one of ORDER BY of its key, a HAVING line, a relation alias, an imported source or a plain upstream, each over the tests the same section names, and T1 or T2 with one of T1's `where lines > 0` in its second level under `preserve`, a per-order key unselected, T2's unread `count()`, T1's one more `orders` field that no level reads or a scalar third level) | [0.1.7](release-notes-archive.md#nested-results-and-project-emission-public-alpha-release-notes--017), [0.1.12 S02](release-notes-archive.md#mysql-project-checked-int-arithmetic-and-sumint), [0.1.12 S03](release-notes-archive.md#mysql-project-conditional-join-and-two-level-sumint) |
 | `sum(1 for o in group if t)` | yes | yes | yes | yes for a `Bool` predicate that reads a field | [0.1.10](release-notes-archive.md#aggregates-cross-module-reuse-and-editor-tools-public-alpha-release-notes--0110), [projects](release-notes-archive.md#conditional-count-and-sum-in-projects), [0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms) |
 | `sum(o.f for o in group if t)` | yes | refused PIE-B1000 | yes | BLOCKED PIE-B1004 `sum_int_aggregate_range_proof_missing` for an `Int` `o.f`, except the guarded `SUM` of the conditional forms C1 to C4 of the [MySQL `sum(Int)` forms](language.md#mysql-project-sumint-forms), and of a `BIGINT` or `INT` `o.f` in the cell of the `sum` of an `Int` above whose `t` is `not`, `and` and `or` over a `Bool` read, its `is None` and a `BIGINT` or `INT` read `>` an `Int` literal, as [language](language.md#aggregates-and-grouping) states, and (MC s03n) of C1's and three such tests' sum with one of ORDER BY of its key, a HAVING line, a relation alias, an imported source or a plain upstream, each over the tests it names, as it states | [0.1.10](release-notes-archive.md#aggregates-cross-module-reuse-and-editor-tools-public-alpha-release-notes--0110), [projects](release-notes-archive.md#conditional-count-and-sum-in-projects), [0.1.12](release-notes-archive.md#mysql-project-conditional-join-and-two-level-sumint) |
 | `stddev`, `variance`, `pvariance`, `pstdev` of a `Float` | yes | yes | yes | yes for direct finite DOUBLE fields, including filtered and grouped queries | [Aggregates](language.md#aggregates-and-grouping) |
 | `variance`, `pvariance`, `pstdev` of an `Int` | yes | refused PIE-B1000 | yes | BLOCKED PIE-B1003 `variance_int_not_admitted_on_target` (`pvariance_`, `pstdev_` alike) | [0.1.10](release-notes-archive.md#variance-pvariance-and-pstdev-aggregates) |
 | `stddev` of an `Int` | yes | refused PIE-B1000 | yes | BLOCKED PIE-B1003 `stddev_int_not_admitted_on_target` | [0.1.11](release-notes-archive.md#known-limitations-of-0111) |
 | `sum`, `avg` of a `Float` | yes | yes | yes | BLOCKED PIE-B1004 `float_aggregate_finite_result_proof_missing` | [0.1.11](release-notes-archive.md#known-limitations-of-0111), [0.1.12](release-notes-archive.md#mysql-float-statistics-of-one-nullable-field) |
-| `count_distinct` of a `Float` | yes | yes | yes | BLOCKED PIE-B1003 `count_distinct_argument_outside_reviewed_int_domain` | [0.1.11](release-notes-archive.md#known-limitations-of-0111), [0.1.12](release-notes-archive.md#float-group-by-keys-in-mysql-projects) |
+| `count_distinct` of a `Float` | yes | yes | yes | yes for one finite DOUBLE field | [0.1.11](release-notes-archive.md#known-limitations-of-0111), [0.1.12](release-notes-archive.md#float-group-by-keys-in-mysql-projects) |
 | `count_distinct(a, b, ...)` | yes | yes | yes | yes for direct signed `Int`, `Bool` and binary-collated NO PAD `Text` fields | [0.1.10](release-notes-archive.md#distinct-count-of-several-columns-count_distincta-b-), [0.1.12](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms) |
 | `any(t for o in group)`, `all(t for o in group)` | yes | yes | yes | yes for a `Bool` predicate that reads a field | [0.1.10](release-notes-archive.md#the-test-of-a-group-any-and-all-over-group), [0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms) |
 | `first(x, order by k, id)`, `last(...)` | yes | refused PIE-B1000 | yes | yes for a nullable `Int` (BIGINT), `Float` (DOUBLE), `Text` (VARCHAR(32) or VARCHAR(64)) or `Decimal` (DECIMAL(65,30)) value in the forms that [Aggregates](language.md#aggregates-and-grouping) lists; otherwise BLOCKED PIE-B1003 `first_last_not_admitted_on_target` | [0.1.10](release-notes-archive.md#first-and-last-aggregates-arg_max-and-arg_min), [0.1.12](release-notes-archive.md#mysql-project-first-and-last) |
@@ -83,7 +83,7 @@ cell marked "not in `0.2.2`" is new in `0.2.3`.
 | `string_agg(..., order by` a `Float` `)` | yes | refused PIE-B1000 | yes | BLOCKED PIE-B1003 `aggregate_function_not_promised_in_slice8` | [0.1.11](release-notes-archive.md#float-arithmetic-and-float-keys-in-postgresql-projects) |
 | A `Float` key of `group by` (`group by: price`) | yes | yes | yes | yes in the qualified one-source forms of [Float values](language.md#float-values), of one to three keys, and as a computed `let` key in [E4B's cells](language.md#mysql-float-wider-cells); every other form BLOCKED PIE-B1003 `group_key_type_outside_reviewed_comparison_domain` | [0.1.12](release-notes-archive.md#float-group-by-keys-in-mysql-projects) |
 | `group by` a `percent_rank` or `cume_dist` result of another table | yes | yes | yes | BLOCKED PIE-B1003 `group_key_type_outside_reviewed_comparison_domain` | [0.1.11](release-notes-archive.md#float-arithmetic-and-float-keys-in-postgresql-projects) |
-| Aggregate windows (`sum`, `count`, `avg`, `min`, `max` with `window`) | yes | yes | yes, but a `count()` with no partition or order key, and with no frame, a ROWS frame or a RANGE frame without an offset, BLOCKED PIE-B1004 `window_result_anchor_missing` | yes for `count()` with a partition or order key, `count` of a direct `Int`, `Date`, `Timestamp` or `UUID` field, and `min` or `max` of a direct `Int`, `Date` or `Timestamp` field. `sum` and `avg` accept signed integer fields with proven bounds | [Windows](language.md#windows) |
+| Aggregate windows (`sum`, `count`, `avg`, `min`, `max` with `window`) | yes | yes | yes for numeric extrema and counts, `Int` and `Float` sums and averages, and a `Decimal(p, s)` sum if `p + 19 <= 65`. A keyless `count()` without a result anchor stays BLOCKED PIE-B1004 | yes for `count()` with a partition or order key. Counts and extrema take direct `Int`, `Float`, `Decimal`, `Date` or `Timestamp` fields, and counts also take `UUID`. Sums and averages require signed integer fields with proven bounds | [Windows](language.md#windows) |
 | `qualify` | yes | yes | yes | yes | [0.1.6](release-notes-archive.md#corrections-and-mysql-parity-public-alpha-release-notes--016) |
 | INNER, LEFT, RIGHT and CROSS JOIN | yes | yes | yes | yes | [0.1.5](release-notes-archive.md#modern-syntax-public-alpha-release-notes--015), [0.1.6](release-notes-archive.md#corrections-and-mysql-parity-public-alpha-release-notes--016) |
 | FULL JOIN on `Int` keys | yes | yes, as a derived table | yes | yes for direct cross-input equalities combined with `and` | [MySQL project FULL JOIN](language.md#mysql-project-full-join) |
@@ -105,7 +105,7 @@ cell marked "not in `0.2.2`" is new in `0.2.3`.
 | `def` functions | yes | yes | yes | yes | [Inline functions](language.md#inline-functions-def) |
 | A relationship parameter that takes the rows of a table or query | yes | yes | yes | yes | [0.1.10](release-notes-archive.md#relationships-take-table-and-query-rows) |
 | `from` another table or query of the file or project | yes | yes | yes | yes | [Single files and projects](language.md#single-files-and-projects) |
-| `select distinct` | yes for direct `Int`, `Bool`, `Text`, `Float`, `Date`, `Timestamp`, `Decimal` or `UUID` fields of one typed source, visible ORDER keys only | as PostgreSQL except `Float` (check PIE-S2334) | yes | yes; of a `Float` field BLOCKED PIE-B1003 `distinct_field_comparison_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
+| `select distinct` | yes for direct `Int`, `Bool`, `Text`, `Float`, `Date`, `Timestamp`, `Decimal` or `UUID` fields of one typed source, visible ORDER keys only | as PostgreSQL except `Float` (check PIE-S2334) | yes | yes. A `Float` requires a single finite DOUBLE column, otherwise BLOCKED PIE-B1003 `distinct_field_comparison_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
 | `union all` and the other set operations | check PIE-S2334 | check PIE-S2334 | yes | yes; over `Float` rows, `union distinct`, `intersect` and `except` BLOCKED PIE-B1003 `set_row_equivalence_domain_unsupported` | [Single files and projects](language.md#single-files-and-projects) |
 | Relation blocks (`let name:`) | yes for a closed FROM or VALUES body | check PIE-S2345 with a MySQL source, refused PIE-S2345 with no source | yes | yes | [Relation blocks](language.md#typed-values-and-local-relations-in-a-single-file) |
 | Query header parameters of type `Bool`, `Int`, `Float` or `Text` (`query q(cutoff: Int):`) | check PIE-S2346 | check PIE-S2346 | yes | yes | [0.1.3](release-notes-archive.md#phase70-public-alpha-release-notes--013) |
@@ -181,9 +181,10 @@ refused alike for every target.
 | Every table and query of a file that declares a top-level constant | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 
 - **Projects.** `emit-sql --project ... --dialect sqlite`, `compile_sql` and
-  `compile_all_sql` write SQLite SQL for a statement that reads one
-  `sqlite.table` source or joins such sources, in the forms that the table
-  above admits. DISTINCT compares the selected fields, including direct
+  `compile_all_sql` write SQLite SQL for typed VALUES, a single
+  `sqlite.table` source or joins of such sources. Project fields and parameters
+  support canonical dates and timestamps. A UUID may be read, compared for
+  equality or inequality, or tested for NULL. DISTINCT compares the selected fields, including direct
   fields of a supported JOIN. Text fields can also supply the first argument
   to `len` and `substr` and the search string for `replace` under the
   project's NUL-free text rule. Project SQL also admits `ends_with`,
@@ -198,20 +199,11 @@ refused alike for every target.
   `where`, and all but `abs` in the argument of `count`, `min`, `max`, `avg` and `sum` (`check`
   refuses `abs` there, PIE-S2315), when the contract's `int_range` bounds
   keep every result inside signed 64 bits, else PIE-B1004
-  `int_arithmetic_range_proof_missing`. Over one source read without
-  `group by` or an aggregate, they also write the windows `row_number`,
-  `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`,
-  `first_value`, `last_value`, `nth_value` (direct field values with literal
-  offsets, positions, defaults and bucket counts), `count()`,
-  `count` of an `Int`, `Text`, `Bool` or `Float` field,
-  `min` and `max` of a numeric field, and `avg` and range-proved `sum` of
-  an `Int` field in a frame
-  from `unbounded preceding` to `current row` or `unbounded following`,
-  keyed by fields of the source, with no `range` offset and no `exclude`
-  other than `exclude no others`; other windows are PIE-B1003
-  `sqlite_window_not_admitted` or `sqlite_window_sum_frame_not_admitted`,
-  and a window `sum` without a proof is PIE-B1004
-  `sum_int_aggregate_range_proof_missing`. They also write CROSS
+  `int_arithmetic_range_proof_missing`. Integer division and remainder
+  require a nonzero divisor and a safe range. See the [SQLite project
+  rules](spec/sqlite-project-v1.md#admission) for allowed literal relations,
+  projected inputs, ordered aggregates, compound distinct counts, integer
+  percentiles, window keys and frame bounds. They also write CROSS
   JOINs and INNER, LEFT, RIGHT and FULL JOINs of `sqlite.table` sources.
   Match two fields of one type (`Int`, `Text`, `Bool` or `Float`) using
   `==`, `!=`, `<`, `<=`, `>`, `>=` or `same_value`, and combine comparisons
@@ -220,9 +212,11 @@ refused alike for every target.
   ([SQLite projects](language.md#sqlite-projects), alpha). PostgreSQL, MySQL
   and DuckDB emission refuse such a source with PIE-B1001
   `source_family_mismatch`. A source's shape holds only `Int`, `Text`,
-  `Bool`, `Float` and `Bytes` fields. A `Bytes` field only supports direct
+  `Bool`, `Float`, `Bytes`, `Date` and `Timestamp` fields. Dates and timestamps
+  require [canonical civil text](spec/sqlite-project-v1.md#civil-dates-and-timestamps).
+  A `Bytes` field only supports direct
   reads, NULL tests, and equality or inequality between two such fields.
-  A `Decimal`, `Date`, `Timestamp` or `UUID` field, read or not, blocks every statement that reads the source with
+  A `Decimal`, `Json` or `UUID` field blocks every statement that reads the source with
   PIE-B1003 `sqlite_field_type_not_admitted`. Give the SQLite source a shape
   that leaves such a column out; the table may still have it, since a
   contract names only the columns of its shape
@@ -260,6 +254,10 @@ The DuckDB SQL serves only that route: it reads the tables
 `temp.main."pietto_arrow_<i>"` that the route builds from the inputs, so it
 does not run against a DuckDB database of your own.
 
+For a verified query over typed VALUES with no physical inputs, pass
+`access=()`. The same PyArrow checks run even with no caller tables.
+Read UUIDs from `pa.binary(16)` columns or parameters, compare them with
+`==` and `!=` or test for NULL. UUID results have type `pa.uuid()`.
 The alpha route runs one read-only query. On main it supports derived
 queries, local relations, set operations and windows alongside projections,
 filters, joins and grouping. A query can use `where not any(...)` to keep
@@ -397,7 +395,7 @@ claims, and this page stays a hand-kept snapshot.
 | Capability | Linux x86-64 | Windows x86-64 | macOS | Stated in |
 | --- | --- | --- | --- | --- |
 | Compiler and CLI: `check`, `emit-sql`, `fmt` and `explain` of single files and projects, with PostgreSQL and MySQL SQL | qualified: CPython 3.13 and 3.14, 3.14 not in `0.2.2` | supported; not in `0.2.2` | not claimed | [Install](../README.md#install), [Installing a release](project-package.md#installing-a-release) |
-| `emit-sql --project ROOT --all --output DIR` | qualified on supported Linux filesystems | supported: written by path into owner-only directories (with no access list on a volume that keeps none, such as FAT32 or exFAT), with DIR's ancestors resolved by path; not in `0.2.2` | not claimed: not supported; batch stdout, one `--output FILE` or `compile_all_sql(...)` instead | [Project SQL emission](project-package.md#project-sql-emission), [What works now](../README.md#what-works-now), [project CLI JSON v2](spec/project-cli-json-v2.md) |
+| `emit-sql --project ROOT --all --output DIR` | qualified on supported Linux filesystems | supported: written by path into owner-only directories (with no access list on a volume that keeps none, such as FAT32 or exFAT), with DIR's ancestors resolved by path; not in `0.2.2` | not claimed: not supported; batch stdout, one `--output FILE` or `compile_all_sql(...)` instead | [Project SQL emission](project-package.md#project-sql-emission), [project CLI JSON v2](spec/project-cli-json-v2.md) |
 | `pietto fetch` (alpha), local or HTTPS | supported on the reviewed Linux filesystems | refused before transport | command unverified | [Fetching dependencies](project-package.md#fetching-dependencies). All commands validate manifest `source` entries. Only fetch uses their locations. |
 | `pietto export-cube` (alpha), PostgreSQL only | Cube Core 1.8.40 schema compiler on Node 22 | unverified | unverified | [Cube export](spec/cube-export-v1.md) |
 | `execute()` with `verify_keys=True` | opt-in on the PostgreSQL and MySQL deployment premises for a statement that joins and aggregates | unverified | unverified | [Execution](execution.md) |

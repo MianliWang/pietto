@@ -706,10 +706,7 @@ def verify_emission_generation(value, target, expected, members):
                     # against an overflowing checked physical result.
                     "float_arithmetic": "PIE-B1003",
                     "float_comparison": "PIE-B1003",
-                    "modulo": "PIE-B1003",
                     "between": "PIE-B1003",
-                    "int_overflow": "PIE-B1002",
-                    "unary_overflow": "PIE-B1002",
                     # The numeric realization keeps SUM blocked without a range
                     # proof.  AVG(Int) is a verified result-cast path and does
                     # not reach this blocked-outcome branch.
@@ -719,12 +716,9 @@ def verify_emission_generation(value, target, expected, members):
                     # DOUBLE).
                     "stddev_direct": "PIE-B1003",
                     "spread_direct": "PIE-B1003",
-                    # S16: MySQL keeps a Float sum/avg unproved and an Int
-                    # expression outside BIGINT's range (its catch-up opened
-                    # the Text, Bool, Float and Decimal carriers).
+                    # MySQL keeps an unbounded Float sum or average unproved.
                     "sum_float": "PIE-B1004",
                     "avg_float": "PIE-B1004",
-                    "inline_arguments": "PIE-B1002",
                     "count_distinct_tuple": "PIE-B1003",
                     "bool_domain_key": "PIE-B1002",
                     "decimal_parameter_key": "PIE-B1002",
@@ -736,10 +730,8 @@ def verify_emission_generation(value, target, expected, members):
                     "offset_range_keys": "PIE-B1003",
                     "exclude": "PIE-B1003",
                     # Slice10: R20 keeps the hidden STRICT-FD ORDER pending and
-                    # a computed ORDER key needs an established port. Phase72:
-                    # MySQL keeps Float DISTINCT refused (Branch B).
+                    # a computed ORDER key needs an established port.
                     "hidden_strict_fd": "PIE-B1003",
-                    "float_distinct": "PIE-B1003",
                     "order_expression": "PIE-B1003",
                     # Slice11: R22 refuses a physical representation mismatch
                     # at emission (arity and logical type mismatches stay
@@ -750,8 +742,7 @@ def verify_emission_generation(value, target, expected, members):
                     # Phase70 S15: MySQL refuses generate_series, joined or not.
                     "ascending": "PIE-B1003",
                     "joined": "PIE-B1003",
-                    # Phase72 Lane E (Branch B): each MySQL Float refusal is
-                    # PIE-B1003 even for DISTINCT over a pure VALUES body.
+                    # Each remaining MySQL Float refusal is PIE-B1003.
                     # PostgreSQL emits every F_float_values cell.
                     **dict.fromkeys(
                         emission.VARIANTS[emission.FLOAT_CASE], "PIE-B1003"

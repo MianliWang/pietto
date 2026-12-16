@@ -36,6 +36,10 @@ from _pietto_sql_duckdb import (
     SELF_JOINED_SQL,
     TYPED_FIELDS,
     TYPED_HEADER,
+    UUID_BODY,
+    UUID_FIELDS,
+    UUID_HEADER,
+    UUID_OPTIONAL,
     contract,
     filtered,
     joined_contract,
@@ -547,7 +551,7 @@ def test_int_boundaries_and_zero_divisors(tmp_path: Path) -> None:
         "min": "0",
         "max": "0",
     }
-    for k, value in enumerate(("-amount", "amount / -1", "amount % id", "amount / id")):
+    for k, value in enumerate(("amount % id", "amount / id")):
         body = _selected("x = " + value)
         status, doc = emit(write(tmp_path / str(k), body, contract()), body)
         assert status == "BLOCKED"
@@ -593,8 +597,25 @@ def test_abs_reuses_the_source_integer_range_proof(tmp_path: Path) -> None:
         "max": "5",
     }
     status, doc = emit(write(tmp_path / "q", body, contract()), body)
-    assert status == "BLOCKED"
-    assert blockers(doc) == [("PIE-B1003", "duckdb_arithmetic_range_not_proved")]
+    assert status == "VERIFIED"
+    assert doc["columns"][1]["representation"]["domain"] == INT["domain"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        _selected("t = amount * 10000000000000000"),
+        _selected("t = amount + k", "k: Int"),
+        _selected("t = -amount"),
+        _selected("t = amount / -1"),
+    ),
+)
+def test_unproved_integer_result_has_the_full_signed_domain(
+    tmp_path: Path, body: str
+) -> None:
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", doc
+    assert doc["columns"][1]["representation"]["domain"] == INT["domain"]
 
 
 def test_scalar_parameters_and_tokens_follow_sql_order(tmp_path: Path) -> None:
@@ -630,6 +651,26 @@ def test_group_key_scalars_and_distinct_calls(tmp_path: Path) -> None:
         assert doc["sql"].startswith("SELECT DISTINCT ") == bool(i)
 
 
+def test_parameter_projection_keeps_read_order_type_and_nullability(
+    tmp_path: Path,
+) -> None:
+    body = """query result(n: Int | None, k: Decimal(38, 38) | None, fallback: Int):
+    from orders
+    where amount >= n
+    select echo = k, given = n, other = fallback, eq = amount == n
+"""
+    status, doc = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", doc
+    assert 'CAST($1 AS DECIMAL(38,38)) AS "echo"' in doc["sql"]
+    assert [u["server_index"] for u in doc["parameter_uses"]] == [1, 2, 3, 2, 2]
+    assert [u["owner"]["parameter"] for u in doc["parameter_uses"]] == [1, 0, 2, 0, 0]
+    assert [c["nullable"] for c in doc["columns"]] == [True, True, False, True]
+    assert doc["columns"][0]["representation"]["storage"] == dict(
+        kind="arrow_decimal128", precision=38, scale=38
+    )
+    assert all(c["correspondence"]["computed"] for c in doc["columns"])
+
+
 @pytest.mark.parametrize(
     "expr", ("coalesce(cost, big)", "len(trim(note))", 'lpad(note, amount, "0")')
 )
@@ -649,38 +690,66 @@ def test_scalar_projection_requires_direct_exact_inputs(
 
 # Each refused value is on line 14, after `id`, but the aggregate's on 13.
 ARITHMETIC_REFUSALS = {
-    "beyond_signed_64": (_selected("t = amount * 10000000000000000"), "range"),
-    "int_parameter": (_selected("t = amount + k", "k: Int"), "range"),
-    "mixed_types": (_selected("t = amount + 1.5"), "projection"),
-    "nested": (_selected("t = amount + id + 1"), "projection"),
-    "unsafe_division": (_selected("t = id / amount"), "projection"),
-    # A value that reads no field is a constant, as `t = 1.5` is.
-    "signed_literal": (_selected("t = -1.5"), "projection"),
-    "literals": (_selected("t = 1 + 2"), "projection"),
-    "aggregate_operand": (
-        "table result:\n    from orders\n    select:\n        t = count() + 1\n",
-        "projection",
-    ),
-}
-_DETAILS = {
-    "range": "duckdb_arithmetic_range_not_proved",
-    "projection": "duckdb_projection_not_admitted",
+    "mixed_types": _selected("t = amount + 1.5"),
+    "nested_mixed": _selected("t = amount + id + 1.5"),
+    "unsafe_division": _selected("t = id / amount"),
+    "signed_literal": _selected("t = -1.5"),
+    "literals": _selected("t = 1 + 2"),
+    "nested_literals": _selected("t = 1 + 2 + 3"),
+    "nested_possible_zero": _selected("t = (id + 1) % amount"),
+    "aggregate_operand": "table result:\n    from orders\n    select:\n        t = count() + 1\n",
 }
 
 
 @pytest.mark.parametrize("case", ARITHMETIC_REFUSALS)
 def test_unadmitted_arithmetic_is_blocked(tmp_path: Path, case: str) -> None:
-    """Rule 7c where an Int result may leave signed 64 bits, an Int parameter
-    ranging over all of it; rule 7 for other computed values; each at the
-    result field."""
-    body, kind = ARITHMETIC_REFUSALS[case]
+    body = ARITHMETIC_REFUSALS[case]
     status, document = emit(write(tmp_path / "p", body, _bounded()), body)
-    assert (status, blockers(document)) == ("BLOCKED", [("PIE-B1003", _DETAILS[kind])])
+    detail = "duckdb_projection_not_admitted"
+    assert (status, blockers(document)) == ("BLOCKED", [("PIE-B1003", detail)])
     (blocker,) = document["blockers"]
-    assert blocker["suggestion"] == B2_SUGGESTIONS[_DETAILS[kind]]
+    assert blocker["suggestion"] == B2_SUGGESTIONS[detail]
     location = blocker["location"]
     line = 13 if case == "aggregate_operand" else 14
     assert (location["line"], location["column"]) == (line, 9)
+
+
+def test_composed_integer_projection_keeps_every_intermediate_bound(
+    tmp_path: Path,
+) -> None:
+    body = _selected("t = amount + id + 1")
+    status, doc = emit(write(tmp_path / "bounded", body, _bounded()), body)
+    assert status == "VERIFIED", doc
+    assert doc["columns"][1]["representation"]["domain"] == {
+        "kind": "int_range",
+        "min": "-4",
+        "max": "1006",
+    }
+    assert '(("c1" + "c0") + CAST(1 AS BIGINT))' in doc["sql"]
+
+
+def test_median_uses_integer_images_and_rejects_other_interpolation(
+    tmp_path: Path,
+) -> None:
+    body = """table result:
+    from orders
+    select middle = median(amount), half = quantile(amount, 0.5)
+"""
+    status, doc = emit(write(tmp_path / "ok", body, contract()), body)
+    assert status == "VERIFIED", doc
+    assert "quantile_cont" not in doc["sql"]
+    assert [c["correspondence"]["function"] for c in doc["columns"]] == [
+        "median",
+        "quantile",
+    ]
+    for column in doc["columns"]:
+        assert column["nullable"] and column["logical_type"]["name"] == "Float"
+        assert column["correspondence"]["field"] == 1
+    for i, expr in enumerate(("median(price)", "quantile(amount, 0.9)")):
+        body = f"table result:\n    from orders\n    select v = {expr}\n"
+        status, doc = emit(write(tmp_path / f"q{i}", body, contract()), body)
+        assert status == "BLOCKED"
+        assert blockers(doc) == [("PIE-B1003", "duckdb_aggregate_not_admitted")]
 
 
 @pytest.mark.parametrize(
@@ -1101,10 +1170,8 @@ def test_arithmetic_over_left_join_rows_is_null_on_the_joined_side(
         "    select:\n        id = orders.id\n        p = orders.amount * customers.id\n"
     )
     status, emitted = _joined(tmp_path / "w", wide)
-    assert (status, blockers(emitted)) == (
-        "BLOCKED",
-        [("PIE-B1003", "duckdb_arithmetic_range_not_proved")],
-    )
+    assert status == "VERIFIED", emitted
+    assert emitted["columns"][1]["representation"]["domain"] == INT["domain"]
 
 
 CHAINED = """table result:
@@ -1292,14 +1359,11 @@ def test_a_field_of_another_type_is_refused_at_the_field(
     status, emitted = emit(
         write(tmp_path / "p", PROJECTION, document, header), PROJECTION
     )
-    assert (status, blockers(emitted)) == (
-        "BLOCKED",
-        [
-            ("PIE-B1003", "duckdb_field_type_not_admitted"),
-            ("PIE-B1002", "physical_storage_or_domain_mismatch"),
-        ],
-    )
-    assert [b["location"]["line"] for b in emitted["blockers"]] == [7, 7]
+    expected = [("PIE-B1002", "physical_storage_or_domain_mismatch")]
+    if logical != "UUID":
+        expected.insert(0, ("PIE-B1003", "duckdb_field_type_not_admitted"))
+    assert (status, blockers(emitted)) == ("BLOCKED", expected)
+    assert [b["location"]["line"] for b in emitted["blockers"]] == [7] * len(expected)
 
 
 @pytest.mark.parametrize(
@@ -1361,12 +1425,6 @@ B2_SUGGESTIONS = {
         " field or key, such as net = price - discount; for a scalar projection use a"
         " supported call such as year(day) or len(note)"
     ),
-    "duckdb_arithmetic_range_not_proved": (
-        "narrow the int_range of each Int field this value reads so that"
-        " every result fits a signed 64-bit integer; DuckDB emission proves"
-        " Int arithmetic from those ranges and literals, and an Int parameter"
-        " may hold any signed 64-bit value"
-    ),
     "duckdb_aggregate_not_admitted": (
         "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int,"
         " Float, Decimal, Date or Timestamp field. With one source read and no"
@@ -1396,7 +1454,7 @@ B2_SUGGESTIONS = {
         " comparison or in selected arithmetic"
     ),
     "duckdb_field_type_not_admitted": (
-        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, Bytes and Json fields"
+        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields"
         " and Decimal(p, s) fields with p at most 38"
     ),
 }
@@ -1459,7 +1517,7 @@ def test_bind_safe_and_other_families_are_blocked(tmp_path: Path) -> None:
             {"kind": "pg_int8"},
             "Storage kind must be one of: arrow_int64, arrow_bool, arrow_string,"
             " arrow_float64, arrow_date32, arrow_timestamp_us, arrow_decimal128,"
-            " arrow_binary, arrow_json_utf8.",
+            " arrow_binary, arrow_json_utf8, arrow_uuid_fixed_size_binary_16.",
         ),
     ),
 )
@@ -1529,7 +1587,7 @@ def test_compile_query_reads_only_the_contract_sources_the_query_reads(
 
 
 def test_compile_query_raises_the_blocked_document(tmp_path: Path) -> None:
-    body = PROJECTION.replace("        note\n", "        more = amount + 1\n")
+    body = PROJECTION.replace("        note\n", "        more = amount + 1.5\n")
     root = write(tmp_path / "p", body, contract())
     with pytest.raises(execution.CompileRejected) as rejected:
         execution.compile_query(
@@ -1618,7 +1676,7 @@ def test_filter_and_parameter_refusals_report_their_sites(tmp_path: Path) -> Non
             (10, 14),
         ),
         (
-            filtered(">=") + "        echo = min_amount\n",
+            filtered(">=") + "        unsupported = amount * (id + min_amount)\n",
             ("PIE-B1003", "duckdb_parameter_not_admitted"),
             (10, 1),
         ),
@@ -1766,7 +1824,9 @@ source orders: Line = duckdb.arrow("orders")
     (use,) = accepted["parameter_uses"]
     assert (use["physical_type"], use["server_index"]) == ("duckdb_decimal", 1)
     parameter = ("PIE-B1003", "duckdb_parameter_not_admitted")
-    assert blockers(compare("Decimal(38, 38) | None")) == [parameter]
+    optional = compare("Decimal(38, 38) | None")
+    assert optional["status"] == "VERIFIED"
+    assert optional["parameters"][0]["nullable"]
     for kind in ("Decimal(39, 30)", "Decimal(39, 38)", "Decimal(65, 65)"):
         for used in (True, False):
             result = compare(kind, used)
@@ -2099,10 +2159,101 @@ def test_compile_query_is_built_from_the_verified_document(tmp_path: Path) -> No
     assert refused.value.code == "PIE-R1003"
 
 
-# Predicates that break a rule of the route's SQL, each in a `where`.
+def test_optional_uuid_filter_numbers_reads_in_sql_order(tmp_path: Path) -> None:
+    document = contract(source_entry(fields=UUID_FIELDS))
+    status, emitted = emit(
+        write(tmp_path / "p", UUID_OPTIONAL, document, UUID_HEADER), UUID_OPTIONAL
+    )
+    assert status == "VERIFIED", emitted
+    sql = emitted["sql"].encode()
+    assert b"CAST($2 AS BLOB) IS NULL" in sql
+    assert b"CAST($2 AS BLOB) IS NOT NULL" in sql
+    assert [c["nullable"] for c in emitted["columns"]] == [False] * 4
+    uses = emitted["parameter_uses"]
+    positions = [1, 0, 0, 0, 0, 1]
+    assert [u["owner"]["parameter"] for u in uses] == positions
+    for n, use in enumerate(uses):
+        server = 2 - positions[n]
+        assert (use["use"], use["server_index"]) == (n, server)
+        span = use["range"]
+        assert sql[span["start"] : span["end"]] == f"${server}".encode()
+    assert [len(p["reads"]) for p in emitted["parameters"]] == [4, 2]
+    for key, source in (
+        ("filter", "    where chosen is None\n    select id"),
+        ("projection", "    select missing = chosen is None"),
+    ):
+        other = f"query result(chosen: Int | None):\n    from orders\n{source}\n"
+        status, emitted = emit(
+            write(tmp_path / key, other, document, UUID_HEADER), other
+        )
+        assert status == "BLOCKED"
+        assert blockers(emitted) == [
+            ("PIE-B1003", f"duckdb_{key}_not_admitted"),
+            ("PIE-B1003", "duckdb_parameter_not_admitted"),
+        ]
 
 
-# Arithmetic columns that break a rule of the route's SQL.
+def test_uuid_reads_and_parameters_keep_their_physical_contract(tmp_path: Path) -> None:
+    document = contract(source_entry(fields=UUID_FIELDS))
+    status, emitted = emit(
+        write(tmp_path / "p", UUID_BODY, document, UUID_HEADER), UUID_BODY
+    )
+    assert status == "VERIFIED", emitted
+    columns = emitted["columns"]
+    for col, nullable in zip(columns[1:4], (True, False, True), strict=True):
+        assert col["logical_type"]["name"] == "UUID"
+        assert col["nullable"] is nullable
+        assert col["representation"] == {
+            "storage": {"kind": "arrow_uuid_fixed_size_binary_16"},
+            "domain": {"kind": "uuid", "encoding": "standard_bytes"},
+            "nullable": nullable,
+        }
+    assert [c["nullable"] for c in columns[4:]] == [True, True, False]
+    assert emitted["sql"].count("CAST($1 AS BLOB)") == 2
+    assert [
+        (u["server_index"], u["physical_type"]) for u in emitted["parameter_uses"]
+    ] == [
+        (1, "duckdb_blob"),
+        (1, "duckdb_blob"),
+    ]
+    rep = document["sources"][0]["fields"][1]["representation"]
+    for key in ("storage", "domain"):
+        original = rep[key]
+        rep[key] = representation("Bytes")[key]
+        status, emitted = emit(
+            write(tmp_path / key, UUID_BODY, document, UUID_HEADER), UUID_BODY
+        )
+        assert (status, blockers(emitted)) == (
+            "BLOCKED",
+            [("PIE-B1002", "physical_storage_or_domain_mismatch")],
+        )
+        rep[key] = original
+
+
+@pytest.mark.parametrize(
+    "tail,details",
+    (
+        ("select uid\n    order by uid", ["order"]),
+        ("select distinct uid", ["projection"]),
+        ("group by uid\n    select uid, n = count()", ["projection", "grouping"]),
+        ("select n = count_distinct(uid)", ["aggregate"]),
+        ("select x = coalesce(uid, other)", ["projection"]),
+        (
+            "let r = orders\n    inner join r on r.other == orders.other\n    select orders.id",
+            ["relation_shape"],
+        ),
+    ),
+)
+def test_uuid_does_not_enable_blob_operations(
+    tmp_path: Path, tail: str, details: list[str]
+) -> None:
+    body = f"query result:\n    from orders\n    {tail}\n"
+    document = contract(source_entry(fields=UUID_FIELDS))
+    status, emitted = emit(write(tmp_path / "p", body, document, UUID_HEADER), body)
+    assert status == "BLOCKED"
+    assert blockers(emitted) == [
+        ("PIE-B1003", f"duckdb_{detail}_not_admitted") for detail in details
+    ]
 
 
 def test_data_columns_retain_distinct_domains_through_projection(
@@ -2215,6 +2366,81 @@ def test_regex_is_an_explicit_duckdb_call_with_real_bound_parameters(
     assert [p["server_index"] for p in emitted["parameter_uses"]] == [1, 1]
 
 
+@pytest.mark.parametrize(
+    ("direction", "side", "minimum", "maximum"),
+    (
+        ("asc", "preceding", -(2**63) + 2, 2**63 - 1),
+        ("desc", "following", -(2**63) + 2, 2**63 - 1),
+        ("desc", "preceding", -(2**63), 2**63 - 3),
+        ("asc", "following", -(2**63), 2**63 - 3),
+    ),
+)
+def test_range_boundary_requires_exact_signed_threshold(
+    tmp_path: Path, direction: str, side: str, minimum: int, maximum: int
+) -> None:
+    frame = (
+        "2 preceding" if side == "preceding" else "between current row and 2 following"
+    )
+    body = _selected(f"v = sum(amount) window(order by id {direction} range {frame})")
+    bounded = contract()
+    field = bounded["sources"][0]["fields"][0]
+    field["representation"]["domain"].update(min=str(minimum), max=str(maximum))
+    status, doc = emit(write(tmp_path / "ok", body, bounded), body)
+    assert status == "VERIFIED", doc
+    assert f"2 {side.upper()}" in doc["sql"]
+    status, doc = emit(write(tmp_path / "unsafe", body, contract()), body)
+    assert status == "BLOCKED" and SHAPE_REFUSED in blockers(doc)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_typed_values_need_no_physical_source(tmp_path: Path, direct: bool) -> None:
+    body = (
+        """query result:
+    values(id: Int, ok: Bool, note: Text | None, cost: Float):
+        1, True, "O'Reilly", -0.0
+        2, False, None, 2.0
+"""
+        if direct
+        else """query result:
+    let seed:
+        values(id: Int, ok: Bool, note: Text | None, cost: Float):
+            1, True, "O'Reilly", -0.0
+            2, False, None, 2.0
+    from seed
+    select id, ok, note, cost
+"""
+    )
+    document = contract()
+    document["sources"] = []
+    root = write(tmp_path / "values", body, document, header="")
+    status, doc = emit(root, body)
+    assert status == "VERIFIED", doc
+    assert "temp.main" not in doc["sql"]
+    assert "'O''Reilly'" in doc["sql"]
+    assert "CAST(NULL AS VARCHAR)" in doc["sql"]
+    assert doc["request"]["contract"]["sources"] == []
+    assert [(c["logical_type"]["name"], c["nullable"]) for c in doc["columns"]] == [
+        ("Int", False),
+        ("Bool", False),
+        ("Text", True),
+        ("Float", False),
+    ]
+    assert all(c["correspondence"]["source"] is None for c in doc["columns"])
+    if direct:
+        for i, column in enumerate(doc["columns"]):
+            refs = column["correspondence"]
+            field = {"kind": "values_column", "position": i}
+            assert refs["projection"] == refs["values_column"] == field
+            assert refs["field"] is refs["source_port"] is None
+            assert refs["input_port"] == {"kind": "selected_plan", "position": 0}
+            assert refs["sql_symbol"] == i
+    document["environment"].append(statement("resource_limits", {"columns": 3}))
+    root = write(tmp_path / "width", body, document, header="")
+    status, doc = emit(root, body)
+    assert status == "BLOCKED"
+    assert blockers(doc) == [("PIE-B1007", "generated_structure_limit")]
+
+
 def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
     body = """table result:
     from orders
@@ -2243,8 +2469,9 @@ def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
         assert status == expected
         if expected == "BLOCKED":
             assert blockers(emitted) == [("PIE-B1007", "generated_structure_limit")]
-    status, emitted = emit(write(tmp_path / "unsafe", body, contract()), body)
-    assert status == "BLOCKED" and SHAPE_REFUSED in blockers(emitted)
+    status, emitted = emit(write(tmp_path / "wide", body, contract()), body)
+    assert status == "VERIFIED", emitted
+    assert 'CAST(CAST("c1" AS HUGEINT) + CAST(1 AS BIGINT) AS BIGINT)' in emitted["sql"]
     missing = narrowed(contract())
     missing["environment"] = [
         item for item in missing["environment"] if item["key"] != "operator_environment"

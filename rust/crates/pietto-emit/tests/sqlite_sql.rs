@@ -153,6 +153,7 @@ fn expr(value: &Value) -> SQLiteExpression {
             function: s(&p[1]),
             argument: opt(&p[2]),
             second_argument: None,
+            remaining_arguments: vec![],
             order_by: vec![],
             collate: b(&p[3]),
             subject: sub(&p[4]),
@@ -182,6 +183,8 @@ fn expr(value: &Value) -> SQLiteExpression {
 fn select(value: &Value) -> SQLiteSelect {
     let strings = |v: &Value| arr(v).iter().map(s).collect::<Vec<_>>();
     SQLiteSelect {
+        qualify: None,
+        values: Default::default(),
         distinct: None,
         table: s(get(value, "table")),
         columns: strings(get(value, "columns")),
@@ -228,8 +231,8 @@ fn select(value: &Value) -> SQLiteSelect {
     }
 }
 
-/// The literals in the oracle's order (a stack walk from the last root).
-fn literals(ast: &SQLiteSelect) -> Vec<(Option<String>, Option<String>)> {
+/// Nodes in the oracle's order (a stack walk from the last root).
+fn nodes(ast: &SQLiteSelect) -> Vec<SQLiteExpression> {
     let mut pending: Vec<SQLiteExpression> = ast
         .results
         .iter()
@@ -246,12 +249,69 @@ fn literals(ast: &SQLiteSelect) -> Vec<(Option<String>, Option<String>)> {
         .collect();
     let mut found = Vec::new();
     while let Some(node) = pending.pop() {
-        if let SQLiteExpression::SQLiteLiteral(n) = &node {
-            found.push((literal_text(&n.value, false), literal_text(&n.value, true)));
-        }
         pending.extend(_children(&node));
+        found.push(node);
     }
     found
+}
+
+/// The old oracle had no median. For a direct column it has the structural
+/// rules of avg, including its argument's visibility and collate flag.
+fn median_control(value: &mut Value) {
+    match value {
+        Value::Array(parts) => {
+            if matches!(&parts[..], [Value::Str(tag), Value::Str(name), ..]
+                if tag.as_str() == Some("agg") && name.as_str() == Some("median"))
+            {
+                parts[1] = Value::Str("avg".into());
+            }
+            parts.iter_mut().for_each(median_control);
+        }
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| median_control(v)),
+        _ => {}
+    }
+}
+
+/// A joined window obeys the window rules independently of the underlying
+/// join. Check each window, then test the join with the windows projected out.
+fn joined_windows(
+    ast: &SQLiteSelect,
+    nodes: &[SQLiteExpression],
+    fields: &BTreeSet<(i64, i64)>,
+    holds: impl Fn(&SQLiteSelect) -> bool,
+) -> bool {
+    use SQLiteExpression as E;
+    if !ast.group_by.is_empty()
+        || ast.having.is_some()
+        || nodes.iter().any(|n| matches!(n, E::SQLiteAggregate(_)))
+    {
+        return false;
+    }
+    let inputs = ast.inputs();
+    let text = |e: &E| matches!(e, E::SQLiteColumn(c) if fields.contains(&(c.input, c.field)));
+    let mut join = ast.clone();
+    for result in &mut join.results {
+        if let E::SQLiteWindow(w) = &result.value {
+            if !_window_holds(w, &text) {
+                return false;
+            }
+            Arc::make_mut(result).value = E::SQLiteLiteral(Arc::new(SQLiteLiteral {
+                value: LiteralValue::Bool(true),
+                subject: result.subject,
+            }));
+        }
+    }
+    // An out-of-range argument or key must not disappear with its window.
+    nodes.iter().all(|n| match n {
+        E::SQLiteColumn(c) => inputs
+            .get(c.input as usize)
+            .is_some_and(|columns| (c.field as usize) < columns.len()),
+        E::SQLiteWindow(w) => ast
+            .results
+            .iter()
+            .any(|r| matches!(&r.value, E::SQLiteWindow(top) if Arc::ptr_eq(top, w))),
+        _ => true,
+    }) && holds(&join)
 }
 
 #[test]
@@ -284,12 +344,45 @@ fn sqlite_sql_matches_oracle() {
             (int(&size_expected[0]), int(&size_expected[1])),
             "size, case {number}"
         );
-        let rules = ast_rules_hold(&ast, &labels, &fields, &parameters);
-        assert_eq!(
-            rules,
-            b(get(&record, "rules")),
-            "rules, case {number}: {line}"
-        );
+        use SQLiteExpression as E;
+        let nodes = nodes(&ast);
+        let holds = |a: &SQLiteSelect| ast_rules_hold(a, &labels, &fields, &parameters);
+        let recorded = b(get(&record, "rules"));
+        let medians: Vec<_> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                E::SQLiteAggregate(a) if a.function == "median" => Some(a),
+                _ => None,
+            })
+            .collect();
+        let expected = if !medians.is_empty() {
+            assert!(!recorded);
+            let mut control = get(&record, "ast").clone();
+            median_control(&mut control);
+            medians
+                .iter()
+                .all(|a| !a.collate && matches!(a.argument, Some(E::SQLiteColumn(_))))
+                && holds(&select(&control))
+        } else if !ast.joins.is_empty()
+            && ast
+                .results
+                .iter()
+                .any(|r| matches!(r.value, E::SQLiteWindow(_)))
+        {
+            assert!(!recorded);
+            joined_windows(&ast, &nodes, &fields, holds)
+        } else {
+            // A positional key is one-based. The old dump allowed ORDER BY 0.
+            recorded && !ast.order_by.iter().any(|k| matches!(&k.value,
+                E::SQLiteLiteral(l) if matches!(&l.value, LiteralValue::Int(i) if i.decimal_unlimited() == "0")))
+        };
+        let rules = holds(&ast);
+        assert_eq!(rules, expected, "rules, case {number}: {line}");
+        if rules && !medians.is_empty() {
+            let sql = String::from_utf8(render(&ast).0).unwrap();
+            assert_eq!(sql.matches("PERCENTILE_CONT(CAST(").count(), medians.len());
+            assert_eq!(sql.matches(" AS REAL), 0.5)").count(), medians.len());
+        }
         held += usize::from(rules);
         let expected: Vec<(Option<String>, Option<String>)> = arr(get(&record, "literals"))
             .iter()
@@ -298,7 +391,16 @@ fn sqlite_sql_matches_oracle() {
                 (o(&arr(p)[0]), o(&arr(p)[1]))
             })
             .collect();
-        assert_eq!(literals(&ast), expected, "literals, case {number}");
+        let literals: Vec<_> = nodes
+            .iter()
+            .filter_map(|node| match node {
+                E::SQLiteLiteral(n) => {
+                    Some((literal_text(&n.value, false), literal_text(&n.value, true)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(literals, expected, "literals, case {number}");
         if let Value::Array(render_expected) = get(&record, "render") {
             let (sql, tokens) = render(&ast);
             let sql_expected: Vec<u8> = arr(&render_expected[0])

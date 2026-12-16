@@ -121,6 +121,7 @@ fn engine_param(param: &Param) -> Engine {
         Param::Int(i) => i32::try_from(*i).map_or(Engine::BigInt(*i), Engine::Int),
         Param::Float(f) => Engine::Double(*f),
         Param::Text(s) => Engine::Text(s.clone()),
+        Param::Uuid(bytes) => Engine::Blob(bytes.to_vec()),
         Param::Date(days) => Engine::Date32(*days),
         Param::Timestamp(us) => Engine::Timestamp(TimeUnit::Microsecond, *us),
     }

@@ -33,6 +33,10 @@ REPRESENTATIONS = {
     },
     "Bytes": {"storage": {"kind": "arrow_binary"}, "domain": {"kind": "bytes"}},
     "Json": {"storage": {"kind": "arrow_json_utf8"}, "domain": {"kind": "json"}},
+    "UUID": {
+        "storage": {"kind": "arrow_uuid_fixed_size_binary_16"},
+        "domain": {"kind": "uuid", "encoding": "standard_bytes"},
+    },
     "Date": {"storage": {"kind": "arrow_date32"}, "domain": {"kind": "date"}},
     "Timestamp": {
         "storage": {"kind": "arrow_timestamp_us"},
@@ -170,6 +174,37 @@ DATA_BODY = """table result:
         no_doc = doc is None
     order by id
 """
+
+UUID_FIELDS = (("id", "Int", False), ("uid", "UUID", True), ("other", "UUID", False))
+UUID_HEADER = """shape Entry:
+    id: Int
+    uid: UUID | None
+    other: UUID
+
+source orders: Entry = duckdb.arrow("orders")
+"""
+UUID_BODY = """query result(chosen: UUID | None):
+    from orders
+    select:
+        id
+        uid
+        other
+        given = chosen
+        equal = uid == chosen
+        different = other != uid
+        missing = uid is None
+    order by id
+"""
+UUID_FILTER = """query result(chosen: UUID | None, min_id: Int):
+    from orders
+    where (chosen is None or uid == chosen) and id >= min_id
+"""
+UUID_OPTIONAL = (
+    UUID_FILTER
+    + """    select id, minimum = min_id, missing = chosen is None, supplied = chosen is not None
+    order by id
+"""
+)
 
 
 # Two more sources: `customers`, whose shape declares a unique key, and

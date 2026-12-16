@@ -129,6 +129,8 @@ pub enum Param {
     Float(f64),
     /// `str`.
     Text(String),
+    /// UUID in network byte order.
+    Uuid([u8; 16]),
     /// `datetime.date`, days from 1970-01-01.
     Date(i32),
     /// A naive `datetime.datetime`, microseconds from 1970-01-01.

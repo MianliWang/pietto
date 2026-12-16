@@ -2769,7 +2769,8 @@ pub fn _mysql_division_operands(operands: &[&Realization]) -> bool {
 /// Existing independent physical-law checker over closed resolved inputs.
 ///
 /// A comparison requires `rows_both_sides` and takes `float_cell` (see the shared comparison
-/// law). `mysql_checked` marks an S01 cell, `mysql_remainder` an S15 one, `mysql_division` an
+/// law). The former S01 flag is ignored: the operands supply the signed check.
+/// `mysql_remainder` marks an S15 cell, `mysql_division` an
 /// R08 one and `mysql_float` an MC E4 one, which its caller derives. `Err` is the
 /// raised exception: a `ValueError`'s message (a comparison's problem detail), or the name of
 /// another one.
@@ -2785,7 +2786,7 @@ pub fn resolved_row_realization(
     float_values: Option<(f64, f64)>,
     rows_both_sides: Option<bool>,
     float_cell: Option<&rows::Cell>,
-    mysql_checked: bool,
+    _mysql_checked: bool,
     mysql_remainder: bool,
     mysql_division: bool,
     mysql_float: bool,
@@ -2800,12 +2801,13 @@ pub fn resolved_row_realization(
     let nullable_false = matches!(nullable, BoolOrStr::Bool(false));
     let binary = kind == "binary";
     // S15: a MySQL `%` over two fields of one BIGINT or DOUBLE carrier, NULL for a zero divisor.
-    let remainder = mysql_remainder
-        && family == "mysql"
+    let signed = || !operands.is_empty() && operands.iter().all(|v| grouping::mysql_signed_int(v));
+    let remainder = family == "mysql"
         && binary
         && operator == Some("%")
         && !nullable_false
-        && _mysql_remainder_operands(tag, operands);
+        && (mysql_remainder && _mysql_remainder_operands(tag, operands)
+            || tag == "Int" && operands.len() == 2 && signed());
     // R08: a MySQL Int `/` that its literal operand proves, NULL for a zero divisor.
     let division = mysql_division
         && family == "mysql"
@@ -3244,12 +3246,8 @@ pub fn resolved_row_realization(
         (min, max) = (i64::MIN.into(), i64::MAX.into());
     }
     let checked = family == "postgres" && dict_eq(&storage, &dict(&[("kind", "pg_int8")]))
-        // S01: MySQL's BIGINT operators raise 1690 (SQLSTATE 22003) alike, over the nullable
-        // BIGINT fields of a cell.
-        || mysql_checked
-            && operands.iter().all(|item| {
-                dict_eq(&item.storage, &dict(&[("kind", "my_bigint")])) && item.nullable_true()
-            });
+        // MySQL signed arithmetic raises 1690 (SQLSTATE 22003) on overflow.
+        || family == "mysql" && signed();
     if (low < min || high > max) && !binding && checked && low <= max && high >= min {
         // Q2: PostgreSQL's checked bigint operators refuse a value outside signed 64 bits
         // (SQLSTATE 22003), so the result keeps the part of its exact range that meets them. A
@@ -3457,12 +3455,21 @@ pub fn _null_cast(value: &RowValue, position: usize) -> bool {
 }
 
 /// py: `_project/project_sql_emission_verification.py:2253`
-/// A checked Int sign/arithmetic/abs result in bigint over operands that are all PostgreSQL
-/// int2/int4: only the static bigint rule yields it.
+/// Check that the first operand requires the target's signed bigint cast.
 pub fn _int8_widened(ast: &Ast, family: &str, value: &RowValue) -> bool {
     let RowValue::SQLOperation(value) = value else {
         return false;
     };
+    if family == "mysql" {
+        return value.kind == "arithmetic"
+            && value.original.operator(ast) == Some("%")
+            && value.realization.tag == "Int"
+            && value.operands.len() == 2
+            && value.operands.iter().all(|operand| {
+                matches!(rows::realization_of(ast, operand, family).storage.get("kind"),
+                    Some(Value::Str(kind)) if matches!(kind.as_str(), Some("my_smallint" | "my_signed_int")))
+            });
+    }
     if family != "postgres" {
         return false;
     }
@@ -5054,13 +5061,13 @@ pub fn _verify_window_column(
         && ["row_number", "rank", "dense_rank", "ntile"].contains(&function)
         || grouping::mysql_widened_extremum(family, function, control_realization)
     {
-        Some("SIGNED")
+        Some("SIGNED".to_owned())
     } else if function == "sum" && family == "postgres" {
-        Some("pg_catalog.int8")
+        grouping::result_cast(family, function, control_realization, true)
     } else {
         None
     };
-    if column.argument_cast != argument_cast || column.result_cast.as_deref() != result_cast {
+    if column.argument_cast != argument_cast || column.result_cast != result_cast {
         return Ok(false);
     }
     for ((item, realized), control) in items.iter().zip(&column.arguments).zip(&expected) {
@@ -7926,7 +7933,8 @@ pub fn _verify_result_body(
                         _ => {
                             let read = &reads.get(&by(&inputs[i].r#ref)).ok_or("KeyError")?.1;
                             let realization = read.realization.as_ref().ok_or("AttributeError")?;
-                            resulting::distinct_problem(family, realization).is_some()
+                            resulting::distinct_key_problem(family, realization, fields.len())
+                                .is_some()
                         }
                     };
                     if refused {
@@ -11846,6 +11854,13 @@ mod row_bytes {
                 return self.scalar(operand, alias);
             }
             let reference = sub(value.original.original_ref());
+            if self.family == "mysql" {
+                self.syn("cast_open", &reference, "CAST(")?;
+                self.scalar(operand, alias)?;
+                self.syn("cast_close", &reference, " AS SIGNED)")?;
+                self.span("cast", &reference, start);
+                return Ok(());
+            }
             self.syn("int8_widen_open", &reference, "CAST(")?;
             self.scalar(operand, alias)?;
             self.syn("int8_widen_close", &reference, " AS pg_catalog.int8)")?;
@@ -14741,13 +14756,20 @@ impl<'a> Expectations<'a> {
                     );
                 }
                 RowColumn::Window(column) => {
-                    // A checked signed-64 sum, including a guarded MySQL frame sum.
-                    let evidence: &[&str] =
-                        if column.function == "sum" && matches!(family, "postgres" | "mysql") {
-                            &[TARGET_CHECKED]
-                        } else {
-                            &[]
-                        };
+                    let operand = column
+                        .arguments
+                        .first()
+                        .and_then(|arg| arg.read.as_ref())
+                        .and_then(|read| read.realization.as_ref())
+                        .map(|r| r.tag.as_str());
+                    let evidence: &[&str] = match (family, column.function.as_str(), operand) {
+                        ("postgres" | "mysql", "sum", Some("Int")) => &[TARGET_CHECKED],
+                        ("postgres", "sum", Some("Decimal")) => &[rows::TARGET_CHECKED_DECIMAL],
+                        ("postgres", "sum" | "avg", Some("Float")) => {
+                            &[grouping::TARGET_CHECKED_BINARY64]
+                        }
+                        _ => &[],
+                    };
                     let policy = || Subject::from(&column.window.policy);
                     self.operated(
                         "window_computation",

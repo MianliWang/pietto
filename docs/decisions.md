@@ -2708,3 +2708,31 @@ when the operation observes that difference.
   above, DuckDB requires `p <= 38` and MySQL requires `s <= 30`.
   A common scale ceiling loses valid fractions. Rounding to a smaller
   scale changes the value. Reject a target that cannot carry the type.
+
+## Checked integers, table-free queries and SQLite dates before Phase91
+
+The owner chose to admit signed integer operations on DuckDB and MySQL
+where the selected SQL checks overflow at evaluation. A failed intermediate
+operation must fail the query even if a wider aggregate would fit. DuckDB
+can factor addition out of a sum, so preserve the signed check at each
+unproved step. SQLite still requires a range proof before emission because
+an overflowing operation can return a floating value.
+
+For DuckDB and SQLite the owner extended table-free execution to verified
+typed VALUES. Require a closed input graph with no table reads. DuckDB
+requires an empty input tuple and checks PyArrow on every request. SQLite
+retains the file and environment checks. An empty source list alone
+does not authorize a query.
+
+For SQLite the owner selected canonical civil text over an integer epoch.
+A Date has ten characters and a Timestamp has exactly six fractional
+digits without a zone. Read and bind the existing parameter spelling.
+Validate every stored value and use its fixed positions to extract the
+calendar fields without rounding through the engine clock.
+
+For UUIDs the owner chose 16 bytes in network order on both local
+engines. An Arrow input must have fixed width 16. SQLite uses BLOB and
+checks the size of every non-NULL value. The result is an Arrow UUID.
+Read fields and parameters directly, compare for equality or inequality,
+and test for NULL. A text spelling would require a separate normalization
+rule and a variable-width binary input would lose the Arrow width check.

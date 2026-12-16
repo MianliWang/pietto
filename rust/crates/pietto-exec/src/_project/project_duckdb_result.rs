@@ -31,6 +31,7 @@ pub const ARROW: &[(&str, &[&str])] = &[
     ("arrow_int64", &["int64"]),
     ("arrow_string", &["string"]),
     ("arrow_binary", &["binary"]),
+    ("arrow_uuid_fixed_size_binary_16", &["binary", "16"]),
     ("arrow_json_utf8", &["string"]),
     ("arrow_bool", &["bool_"]),
     ("arrow_float64", &["float64"]),
@@ -60,6 +61,7 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
         ("arrow_int64", None) => DataType::Int64,
         ("arrow_string" | "arrow_json_utf8", None) => DataType::Utf8,
         ("arrow_binary", None) => DataType::Binary,
+        ("arrow_uuid_fixed_size_binary_16", None) => DataType::FixedSizeBinary(16),
         ("arrow_bool", None) => DataType::Boolean,
         ("arrow_float64", None) => DataType::Float64,
         ("arrow_date32", None) => DataType::Date32,
@@ -93,7 +95,12 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
 pub fn result_schema(facts: &DuckDBExecutionFacts) -> Result<SchemaRef, Raised> {
     let fields = (facts.result.iter())
         .map(|(label, tag, nullable, decimal)| {
-            Ok(Field::new(label, arrow_type(tag, *decimal)?, *nullable))
+            let field = Field::new(label, arrow_type(tag, *decimal)?, *nullable);
+            Ok(if tag == "UUID" {
+                field.with_metadata(pietto_results::_project::project_arrow_result::uuid_metadata())
+            } else {
+                field
+            })
         })
         .collect::<Result<Vec<_>, Raised>>()?;
     Ok(Arc::new(Schema::new(fields)))
@@ -176,6 +183,7 @@ fn referenced(array: &ArrayRef) -> usize {
     let values = match data.data_type() {
         DataType::Null => 0,
         DataType::Boolean => covering(data.offset(), length),
+        DataType::FixedSizeBinary(16) => 16 * length,
         DataType::Utf8 | DataType::Binary => {
             let offsets = data.buffer::<i32>(0);
             4 * length + (offsets[length] - offsets[0]) as usize

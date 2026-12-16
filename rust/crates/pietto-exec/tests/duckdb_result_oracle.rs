@@ -105,6 +105,7 @@ fn pa_str(data_type: &DataType) -> String {
         DataType::Int64 => "int64".to_owned(),
         DataType::Int32 => "int32".to_owned(),
         DataType::Utf8 => "string".to_owned(),
+        DataType::FixedSizeBinary(16) => "fixed_size_binary[16]".to_owned(),
         DataType::LargeUtf8 => "large_string".to_owned(),
         DataType::Boolean => "bool".to_owned(),
         DataType::Float64 => "double".to_owned(),
@@ -266,7 +267,8 @@ fn duckdb_result_matches_the_oracle() {
                 let decimal = opt(get(&record, "decimal"), |d| {
                     (int(&arr(d)[0]) as i64, int(&arr(d)[1]) as i64)
                 });
-                let found = match arrow_type(&s(get(&record, "tag")), decimal) {
+                let tag = s(get(&record, "tag"));
+                let found = match arrow_type(&tag, decimal) {
                     Ok(t) => pa_str(&t),
                     Err(r) => r.class.to_owned(),
                 };
@@ -275,7 +277,18 @@ fn duckdb_result_matches_the_oracle() {
                     Value::Str(_) => s(got),
                     _ => s(&arr(got)[0]),
                 };
-                assert_eq!(found, expected, "{line}");
+                if tag == "UUID" {
+                    // The historical oracle predates fixed-width UUID inputs.
+                    assert_eq!(expected, "KeyError");
+                    let current = if decimal.is_none() {
+                        "fixed_size_binary[16]"
+                    } else {
+                        "TypeError"
+                    };
+                    assert_eq!(found, current, "{line}");
+                } else {
+                    assert_eq!(found, expected, "{line}");
+                }
             }
             "schema" => {
                 let schema = result_schema(&facts(result(get(&record, "result")))).expect("schema");
@@ -642,4 +655,38 @@ fn byte_and_json_results_verify_distinct_domains() {
     .expect("binary batch");
     assert!(bind_duckdb_result(&binary, &bytes).is_ok());
     assert!(bind_duckdb_result(&binary, &json).is_err());
+}
+
+#[test]
+fn uuid_output_checks_every_blob_before_restoring_the_extension() {
+    let binary = facts(vec![("id".into(), "Bytes".into(), true, None)]);
+    let uuid = facts(vec![("id".into(), "UUID".into(), true, None)]);
+    let value = 0x00112233_4455_6677_8899_aabbccddeeffu128.to_be_bytes();
+    let batch = |tail: &[u8]| {
+        RecordBatch::try_new(
+            result_schema(&binary).unwrap(),
+            vec![Arc::new(arrow_array::BinaryArray::from(vec![
+                Some(value.as_slice()),
+                None,
+                Some(tail),
+            ]))],
+        )
+        .unwrap()
+    };
+    for wrong in [&value[..15], &[0; 17], &[]] {
+        let input = batch(wrong);
+        assert!(bind_duckdb_result(&input, &uuid).is_err());
+        assert!(bind_duckdb_result(&input, &binary).is_ok());
+    }
+    let result = bind_duckdb_result(&batch(&value), &uuid).unwrap();
+    assert_eq!(nbytes(&result), 3 * 16 + 1);
+    assert_eq!(
+        result.schema().field(0).metadata()["ARROW:extension:name"],
+        "arrow.uuid"
+    );
+    let ids = result.column(0).as_fixed_size_binary();
+    assert_eq!(ids.value(0), value);
+    assert!(ids.is_null(1));
+    assert_eq!(ids.value(2), value);
+    assert!(bind_duckdb_result(&result, &uuid).is_err());
 }

@@ -274,10 +274,6 @@ def test_numeric_extrema_read_the_same_row_values(tmp_path, grouping, target):
         single = cli.emit_sql(tmp_path, header + body, target, "--format", "json")
         assert single.code == 0, single.out
         project = emit_source(tmp_path, target, body)
-        if target == "mysql":
-            assert document(project)["status"] == "BLOCKED", project
-            assert {b["code"] for b in document(project)["blockers"]} == {"PIE-B1002"}
-            return single.json["artifacts"][0]["sql"], []
         assert document(project)["status"] == "VERIFIED", project
         decoded = public(project)
         assert "MIN(" in decoded["sql"] and "MAX(" in decoded["sql"]
@@ -289,8 +285,6 @@ def test_numeric_extrema_read_the_same_row_values(tmp_path, grouping, target):
     )
     assert inline == through
     assert "MIN(" in inline and "MAX(" in inline
-    if target == "mysql":
-        return
     assert [c["label"] for c in columns] == ["low", "high"]
     for left, right in zip(columns, named, strict=True):
         for key in ("logical_type", "representation", "nullable"):
@@ -693,6 +687,86 @@ def test_mysql_float_window_overflow_needs_independent_proof(tmp_path, function)
     assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
         ("PIE-B1004", "float_aggregate_finite_result_proof_missing")
     ]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_numeric_window_extrema_and_counts_preserve_the_field(tmp_path, target):
+    body = """query result:
+    from agg
+    select:
+        n = count(ratio) window(order by rid)
+        m = count(amount) window(order by rid)
+        lo = min(ratio) window(order by rid)
+        hi = max(amount) window(order by rid)
+"""
+    result = public(emit_source(tmp_path, target, body))
+    assert result["status"] == "VERIFIED", result
+    assert [c["nullable"] for c in result["columns"]] == [False, False, True, True]
+    assert column(result, "lo")["representation"]["storage"] == {
+        "kind": "pg_float8" if target == "postgres" else "my_double"
+    }
+    assert column(result, "hi")["representation"]["storage"] == {
+        "kind": "pg_numeric" if target == "postgres" else "my_decimal",
+        "precision": 9,
+        "scale": 2,
+    }
+
+
+def test_postgres_numeric_window_sum_uses_the_grouped_result_type(tmp_path):
+    body = """query result:
+    from agg
+    select:
+        total = sum(amount) window(order by rid)
+        floating = sum(ratio) window(order by rid)
+        mean = avg(ratio) window(order by rid)
+"""
+    result = public(emit_source(tmp_path, "postgres", body))
+    assert result["status"] == "VERIFIED", result
+    assert " AS pg_catalog.numeric(28, 2))" in result["sql"]
+    assert "pg_catalog.int8" not in result["sql"]
+    assert column(result, "total")["representation"]["storage"] == {
+        "kind": "pg_numeric",
+        "precision": 28,
+        "scale": 2,
+    }
+    for name in ("floating", "mean"):
+        assert column(result, name)["representation"]["storage"] == {
+            "kind": "pg_float8"
+        }
+
+
+def test_mysql_double_distinct_requires_a_single_key(tmp_path):
+    for variant in ("numeric_count", "numeric_distinct"):
+        source, contract = probe.mysql_analytics(variant)
+        _, data = probe.compile_case(
+            tmp_path / variant, source, probe.encoded(contract)
+        )
+        result = public(data)
+        assert result["status"] == "VERIFIED", result
+        assert "DISTINCT " in result["sql"]
+    body = "query result:\n    from agg\n    select distinct ratio, label\n"
+    refused = document(emit_source(tmp_path / "wide", "mysql", body))
+    assert [b["subject"]["detail"] for b in refused["blockers"]] == [
+        "distinct_field_comparison_domain_unsupported"
+    ]
+
+
+def test_mysql_sum_checks_the_same_expression_as_the_result(tmp_path):
+    source, contract = probe.mysql_analytics("numeric_sums_bound")
+    _, data = probe.compile_case(
+        tmp_path, source, probe.encoded(contract), "bind_safe_literals"
+    )
+    result = public(data)
+    assert result["status"] == "VERIFIED"
+    assert [use["server_index"] for use in result["parameter_uses"]] == [1, 2]
+    sql = result["sql"]
+    assert sql.count("SUM(") == 6
+    # Keep the SQL offsets and operation width unchanged. Only the second
+    # check now adds instead of subtracting the same field.
+    op = sql.index(" - ", sql.index("SUM(", sql.index("SUM(") + 1))
+    result["sql"] = sql[:op] + " + " + sql[op + 3 :]
+    with pytest.raises(ValueError):
+        public(probe.encoded(result))
 
 
 @pytest.mark.parametrize("variant", ["frame_bound", "wide_limits", "spread_grouped"])

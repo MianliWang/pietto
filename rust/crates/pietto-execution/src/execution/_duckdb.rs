@@ -238,11 +238,15 @@ pub(crate) fn _placed(arguments: &[PyValue], places: &[i64]) -> Result<Vec<PyVal
         .collect()
 }
 
-/// py: `execution/_duckdb.py:155`: check 12, the (code, detail) of its refusal, or `None`. The
-/// caller's interpreter answers it (`CallerTable::pyarrow`, which runs `_owned` too): the capture
-/// reads the tables with arrow-rs, never with the caller's PyArrow.
-pub fn _pyarrow(table: &dyn CallerTable) -> Option<(&'static str, &'static str)> {
-    let word = table.pyarrow()?;
+/// The interpreter supplies a function, never a cached dependency verdict.
+/// The check is per request, including queries with no caller tables.
+pub static PYARROW_CHECK: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+fn _pyarrow() -> Option<(&'static str, &'static str)> {
+    let word = match PYARROW_CHECK.get() {
+        Some(check) => check()?,
+        None => "EXECUTION_DEPENDENCY_MISSING".to_owned(),
+    };
     let refusal = |word: &str| PYARROW_REFUSALS.iter().find(|(w, _)| *w == word);
     let (_, found) = refusal(&word).or_else(|| refusal("ARROW_DEPENDENCY_VERSION"))?;
     Some((found[0], found[1]))
@@ -274,7 +278,7 @@ fn _valid(array: &dyn Array) -> bool {
                             .is_ok()
                 })
         }
-        DataType::Binary => array.to_data().validate_full().is_ok(),
+        DataType::Binary | DataType::FixedSizeBinary(16) => array.to_data().validate_full().is_ok(),
         DataType::Decimal128(precision, _) => {
             let bound = 10_i128.pow(u32::from(*precision));
             array
@@ -442,6 +446,7 @@ pub fn _unique(columns: &[&ArrayRef]) -> bool {
                     key.extend(bytes.len().to_le_bytes());
                     key.extend(bytes);
                 }
+                DataType::FixedSizeBinary(16) => key.extend(any.as_fixed_size_binary().value(row)),
                 DataType::Boolean => key.push(u8::from(any.as_boolean().value(row))),
                 DataType::Date32 => {
                     key.extend(any.as_primitive::<Date32Type>().value(row).to_le_bytes())
@@ -653,11 +658,7 @@ pub fn prepare(
         return Err(refuse("EXECUTION_ISOLATION"));
     }
     let limits = limits.verified().map_err(|e| refused(&e))?;
-    // Every compiled query reads a relation, so the matched inputs are never empty.
-    if let Some((code, detail)) = tables
-        .first()
-        .and_then(|(_, table)| _pyarrow(table.as_ref()))
-    {
+    if let Some((code, detail)) = _pyarrow() {
         return Err(Box::new(failure(code, Some(detail), None, None, None)));
     }
     match capture(&tables, &facts.sources).map_err(|e| refused(&e))? {
@@ -722,7 +723,7 @@ fn finished(attribute: &str) -> Box<Raised> {
 
 /// An argument as the package binds it (a `Decimal` is already its text; the verified values are
 /// of the route's types: an int64 `int`, a finite `float`, a UTF-8 `str`, a civil `date`, a naive
-/// `datetime`).
+/// `datetime` or a UUID).
 #[cfg(feature = "duckdb")]
 fn param(value: &PyValue) -> Result<pietto_drivers::duckdb::Param, Box<Raised>> {
     use pietto_drivers::duckdb::Param;
@@ -740,6 +741,7 @@ fn param(value: &PyValue) -> Result<pietto_drivers::duckdb::Param, Box<Raised>> 
         PyValue::Int(int) => Param::Int(int.decimal_unlimited().parse().map_err(|_| unbound())?),
         PyValue::Float(float) => Param::Float(*float),
         PyValue::Str(text) => Param::Text(text.as_str().ok_or_else(unbound)?.to_owned()),
+        PyValue::Uuid(value) => Param::Uuid(value.to_be_bytes()),
         PyValue::Date(date) => {
             Param::Date(i32::try_from(date.ordinal() - EPOCH).map_err(|_| unbound())?)
         }

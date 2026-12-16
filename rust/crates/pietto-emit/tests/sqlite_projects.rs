@@ -279,6 +279,42 @@ type Projection = (&'static str, &'static [(&'static str, &'static str)]);
 
 fn admitted_projection(source: &str) -> Option<Projection> {
     match source.rsplit_once("query ")?.1 {
+        "result:\n    from orders\n    select:\n        id\n        r = row_number() window(order by id)\n    order by:\n        r\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, ROW_NUMBER() OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `r` FROM `main`.`orders` AS `s0` ORDER BY 2 ASC NULLS LAST",
+                &[("id", "Int"), ("r", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.id == c.id\n    select:\n        w = row_number() window(order by orders.id)\n" => {
+            Some((
+                "SELECT ROW_NUMBER() OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `w` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id`",
+                &[("w", "Int")],
+            ))
+        }
+        "result(p: Int):\n    from orders\n    select:\n        id\n        v = amount / 2\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, `s0`.`amount` / 2 AS `v` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("v", "Int")],
+            ))
+        }
+        "result(p: Int):\n    from orders\n    select:\n        id\n        v = amount % 2\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, `s0`.`amount` % 2 AS `v` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("v", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let w = window(order by id)\n    select:\n        id\n        r = row_number() window w\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id`, ROW_NUMBER() OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `r` FROM `main`.`orders` AS `s0`",
+                &[("id", "Int"), ("r", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    select:\n        id\n        r = row_number() window(order by id)\n    qualify r < 3\n" => {
+            Some((
+                "SELECT `c0` AS `id`, `c1` AS `r` FROM (SELECT `s0`.`id` AS `c0`, ROW_NUMBER() OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `c1` FROM `main`.`orders` AS `s0`) WHERE `c1` < 3",
+                &[("id", "Int"), ("r", "Int")],
+            ))
+        }
         "result:\n    from orders\n    select distinct:\n        note\n" => Some((
             "SELECT DISTINCT `s0`.`note` COLLATE BINARY AS `note` FROM `main`.`orders` AS `s0`",
             &[("note", "Text")],

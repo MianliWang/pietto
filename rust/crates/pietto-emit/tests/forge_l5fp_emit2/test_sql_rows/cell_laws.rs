@@ -370,17 +370,17 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
     assert!(
         rows::_target_checked_int("mysql", Some(&storage), full.0, full.1, &TRUE, &[]).is_none()
     );
-    // Plain and compiled verification's own law: only a cell's operation (its caller marks it)
-    // relies on MySQL's checked BIGINT operator.
+    // The proved signed operands establish the operation even outside the
+    // original whole SELECT item. A foreign carrier gives no such proof.
     let operands: Vec<&Realization> = carriers.iter().map(|carrier| &**carrier).collect();
-    let resolve = |mysql_checked: bool| {
+    let resolve = |operands: &[&Realization], mysql_checked: bool| {
         resolved_row_realization(
             "mysql",
             "binary",
             Some("+"),
             "Int",
             &unknown(),
-            &operands,
+            operands,
             false,
             None,
             None,
@@ -392,11 +392,22 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
             false,
         )
     };
-    let checked = resolve(true).expect("a checked cell");
-    assert_eq!(checked.storage, storage);
-    assert_eq!(checked.proven_int_range, Some(SIGNED64));
-    let refused = resolve(false).expect_err("outside its physical range");
-    assert!(refused.contains("outside its physical range"), "{refused}");
+    for legacy in [true, false] {
+        let checked = resolve(&operands, legacy).expect("checked signed operands");
+        assert_eq!(checked.storage, storage);
+        assert_eq!(checked.proven_int_range, Some(SIGNED64));
+    }
+    let mut foreign = (*carriers[0]).clone();
+    foreign.storage = kind("pg_int8");
+    let mut wrong_domain = (*carriers[0]).clone();
+    wrong_domain.domain = kind("other");
+    for invalid in [&foreign, &wrong_domain] {
+        for legacy in [false, true] {
+            let refused =
+                resolve(&[invalid, operands[1]], legacy).expect_err("outside its physical range");
+            assert!(refused.contains("outside its physical range"), "{refused}");
+        }
+    }
 }
 
 /// tests/test_sql_rows.py::test_the_mysql_sum_cell_law_refuses_each_edited_input

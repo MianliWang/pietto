@@ -1323,11 +1323,16 @@ one) and its `domain`:
 | `Text` | `pg_text` | `my_varchar`, with a `length` from `max_characters` to 16383 | `arrow_string` | `sqlite_text` | `text`, with `max_characters`, `encoding` `UTF8` (MySQL `utf8mb4`, SQLite `UTF-8`), `collation` `C` (MySQL `utf8mb4_0900_bin`, SQLite `BINARY`) and `padding` `NO PAD` |
 | `Decimal(p, s)` | `pg_numeric` | `my_decimal` | `arrow_decimal128`, `p` at most 38 | none | `decimal`; the storage and domain `precision` and `scale` are `p` and `s` |
 | `Float` | `pg_float8` | `my_double` | `arrow_float64` | `sqlite_real` | `finite_float`, with `format` `binary64` |
-| `Timestamp` | `pg_timestamp` | `my_datetime` | `arrow_timestamp_us` | none | `timestamp`; the PostgreSQL and MySQL storage has `fractional_seconds` 6 |
-| `Date` | `pg_date` | `my_date` | `arrow_date32` | none | `date` |
-| `UUID` | `pg_uuid` | `my_uuid_bytes` | none | none | `uuid`, with `encoding` `standard_bytes` |
+| `Timestamp` | `pg_timestamp` | `my_datetime` | `arrow_timestamp_us` | `sqlite_timestamp_text_us` | `timestamp`, with `fractional_seconds` 6 on the PostgreSQL and MySQL storage |
+| `Date` | `pg_date` | `my_date` | `arrow_date32` | `sqlite_date_text` | `date` |
+| `UUID` | `pg_uuid` | `my_uuid_bytes` | `arrow_uuid_fixed_size_binary_16` | `sqlite_uuid_blob` | `uuid`, with `encoding` `standard_bytes` |
 | `Bytes` | `pg_bytea` | `my_blob`, or `my_varbinary` with a `length` of 1 to 65535 bytes | `arrow_binary` | `sqlite_blob` | `bytes` |
 | `Json` | `pg_json`, `pg_jsonb` | `my_json` | `arrow_json_utf8` | none | `json` |
+
+DuckDB and SQLite store UUIDs as 16 bytes in network order. For instance,
+`00112233-4455-6677-8899-aabbccddeeff` starts with bytes `00 11 22 33`.
+In Python, supply `uuid.UUID` parameters. Use `u.bytes` for a stored
+value. For an Arrow input column choose `pa.binary(16)`.
 
 `Bytes` preserves the exact byte sequence, including zero bytes. Compare two
 byte fields with `==` or `!=`. An empty sequence is distinct from SQL NULL.
@@ -2005,7 +2010,7 @@ PyArrow's macOS wheel needs macOS 12.0 or later. Keep the version pinned,
 so that a target without a compatible wheel fails instead of getting `0.2.3`.
 There is no sdist, so pip never builds Pietto from source; a build from a
 checkout of the release tag
-([install from a checkout](../README.md#install-from-a-checkout)) is not a
+([install from a checkout](development.md#install-from-a-checkout)) is not a
 supported install path, and offline it needs the Rust crates fetched in
 advance.
 
@@ -2057,7 +2062,7 @@ distribution availability once the accepted files are available.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`
 was verified with PyArrow26.0.0, and the CI Arrow compatibility jobs check
 this checkout's PyArrow26.0.1.
-See [checkout and local-wheel installation](../README.md#install-from-a-checkout).
+See [how to install an extra from a checkout](development.md#install-from-a-checkout).
 This is not a broader platform/version support promise.
 
 Phase68 S18 adds three route selectors, each Arrow plus one route's exact pins:

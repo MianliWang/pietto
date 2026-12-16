@@ -1,5 +1,5 @@
-"""Package compilation's assurance (PC.02 in docs/decisions.md): the README
-quick start split into a model package and a root package with the queries,
+"""Package compilation's assurance (PC.02 in docs/decisions.md): the shop
+example split into a model package and a root package with the queries,
 its emission contract on each dialect, the corpus of package trees that M1,
 M3 and M4 run over, and those laws' normalizers.
 
@@ -39,10 +39,10 @@ CONTRACT = "contract.json"
 MODEL = "deps/model"
 _IMPORT = re.compile(r'^from "([^"]*)" import', re.MULTILINE)
 
-# The README quick start split in two packages: the model package at
+# The shop example split in two packages: the model package at
 # deps/model declares the shapes in one module and the sources and the
 # relationship in another; the root at "." imports them across its package
-# edge, keeps the README's two queries and adds a JOIN that every dialect
+# edge, runs two reporting queries and adds a JOIN that every dialect
 # emits.
 _SOURCE = {
     "postgres": 'postgres.table("shop.{}")',
@@ -137,8 +137,8 @@ query order_customers:
 WITNESS_KEYS = ("deps/model/shop.pietto", "deps/model/types.pietto", "queries.pietto")
 # The corpus queries each dialect blocks at its own limit, as the same query
 # is blocked in a schema-2 project (M1 compares the bytes): MySQL's project
-# sum(Int) forms, SQLite's relationship JOINs, any(...) and queries reading
-# another query; on every dialect a query of a source with an enum field, which has
+# sum(Int) forms, SQLite's relationship JOINs, any(...) and JOINs of
+# projected relations; on every dialect a query of a source with an enum field, which has
 # no project SQL representation (PIE-B1003); and beyond PostgreSQL the
 # nested case's Collect read and its Unnest (PIE-B1003). A tree that checks
 # emits every other root owner VERIFIED.
@@ -149,7 +149,6 @@ BLOCKED = {
     "sqlite": (
         "customer_totals",
         "customers_to_invite",
-        "big_ids",
         "big_owned",
         "gold_badges",
         "order_lists",

@@ -10643,8 +10643,10 @@ pub const TARGET_CHECKED_DECIMAL: &str = "target_checked_decimal_overflow";
 /// py: `_project/project_sql_emission_rows.py:7431`
 pub const TARGET_CHECKED_BINARY64: &str = "target_checked_binary64_overflow";
 
+use super::project_sql_emission_aggregation::mysql_signed_int;
+
 /// py: `_project/project_sql_emission_rows.py:7434`
-/// `low`/`high` are exact (i128); `mysql_operands` as `mysql_checked_operands` reads them.
+/// The exact interval and physical operands must support a checked operation.
 pub fn _target_checked_int(
     family: &str,
     storage: Option<&Dict>,
@@ -10655,8 +10657,10 @@ pub fn _target_checked_int(
 ) -> Option<std::sync::Arc<Realization>> {
     let _frame = crate::frames::enter("_target_checked_int");
     if family == "mysql" {
-        // Its storage is always my_signed_int (_arithmetic_storage).
-        if !mysql_checked_operands(mysql_operands) {
+        if !storage.is_some_and(|s| dict_eq(s, &dict(&[("kind", "my_signed_int")])))
+            || mysql_operands.is_empty()
+            || !mysql_operands.iter().all(|v| mysql_signed_int(v))
+        {
             return None;
         }
     } else if family != "postgres"
@@ -10793,10 +10797,21 @@ pub fn _widened_int(
 }
 
 /// py: `_project/project_sql_emission_rows.py:7525`
-/// Whether one realized Int operation is computed in bigint over narrow PostgreSQL operands:
-/// its rendering CASTs the first operand to int8.
+/// Widen the first operand of an Int operation to the target's signed bigint.
 pub fn int8_widened(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
     let result = &operation.realization;
+    if family == "mysql" {
+        // A materialized remainder of narrow inputs may arrive as LONG.
+        // Computed operands can themselves have a narrow display width.
+        return operation.kind == "arithmetic"
+            && operation.original.operator(ast) == Some("%")
+            && result.tag == "Int"
+            && operation.operands.len() == 2
+            && operation.operands.iter().all(|operand| {
+                let value = realization_of(ast, operand, family);
+                kind_is(&value.storage, "my_smallint") || kind_is(&value.storage, "my_signed_int")
+            });
+    }
     family == "postgres"
         && (matches!(operation.kind.as_str(), "sign" | "arithmetic")
             || operation.kind == "scalar_call"
@@ -10849,7 +10864,7 @@ pub fn _unary_int(
     low: i128,
     high: i128,
     nullable: &crate::py::BoolOrStr,
-    mysql_checked: bool,
+    _mysql_checked: bool,
 ) -> Option<std::sync::Arc<Realization>> {
     let _frame = crate::frames::enter("_unary_int");
     let storage = _arithmetic_storage(family, inner, inner);
@@ -10858,17 +10873,25 @@ pub fn _unary_int(
     match checked {
         Some(checked) => Some(with_binding(&checked, inner.binding)),
         None if inner.binding => deferred_int(storage.as_ref(), nullable),
+        // Negation and ABS can overflow only at the signed minimum.
+        // The claimed interval must come from one of those two operations.
+        None if family == "mysql"
+            && !proven_int_bounds(inner).is_some_and(|(min, max)| {
+                let negated_min = -i128::from(max);
+                min == i64::MIN
+                    && high == -i128::from(min)
+                    && (low == negated_min || low == negated_min.max(0))
+            }) =>
+        {
+            None
+        }
         None => _target_checked_int(
             family,
             storage.as_ref(),
             low,
             high,
             nullable,
-            if mysql_checked {
-                std::slice::from_ref(inner)
-            } else {
-                &[]
-            },
+            std::slice::from_ref(inner),
         ),
     }
 }
@@ -11192,11 +11215,11 @@ pub fn resolved_binary_realization(
         };
     let pair = [left.clone(), right.clone()];
     let not_false = !matches!(nullable, crate::py::BoolOrStr::Bool(false));
-    let remainder = mysql_remainder
-        && family == "mysql"
+    let remainder = family == "mysql"
         && operator == "%"
         && not_false
-        && mysql_remainder_operands(tag, &pair);
+        && (mysql_remainder && mysql_remainder_operands(tag, &pair)
+            || tag == "Int" && pair.iter().all(|v| mysql_signed_int(v)));
     let division = mysql_division
         && family == "mysql"
         && operator == "/"
@@ -11408,7 +11431,11 @@ pub fn resolved_binary_realization(
             low,
             high,
             nullable,
-            if mysql_checked { &pair[..] } else { &[] },
+            if mysql_checked || family == "mysql" {
+                &pair[..]
+            } else {
+                &[]
+            },
         ),
     };
     checked.ok_or(("PIE-B1002", "arithmetic_outside_physical_range"))

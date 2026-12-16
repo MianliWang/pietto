@@ -1092,7 +1092,7 @@ def valid_receipts(
                         rows, label = cases.checked_bigint_expectation(
                             target, case_id, record["variant"]
                         )
-                        names, types = [label], [20]
+                        names, types = [label], [20 if target == "postgres" else 8]
                     if case_id in {"T_row_direct", "U_row_named"}:
                         rows = cases.row_result_rows(
                             target, empty=record["variant"].startswith("empty")
@@ -2749,8 +2749,7 @@ BIG = cases.BIG
 def test_every_postgres_float_cell_has_one_merged_class_oracle():
     """Each F_float_values program and each Float witness that now emits on
     PostgreSQL has exactly one oracle, which accepts an observation built from
-    the seeds; MySQL runs only the Branch B cells and the Phase77 S07 cells
-    of one Float key, and MC E4B's two fields as a whole item."""
+    the seeds. MySQL also runs the qualified single-column DISTINCT cases."""
     emission = facility.emission
     float_keys = {
         (emission.FLOAT_CASE, v) for v in emission.VARIANTS[emission.FLOAT_CASE]

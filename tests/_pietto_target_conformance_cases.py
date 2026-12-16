@@ -970,8 +970,7 @@ CHECKED_BIGINT_ROWS = {
 
 
 def checked_bigint_expectation(target, case, variant):
-    """PostgreSQL only (Q2): the checked bigint operation over the emission
-    ids stays inside signed 64 bits, so every row has its exact value."""
+    """The checked bigint operation over these ids stays inside signed 64 bits."""
     label, image = CHECKED_BIGINT_ROWS[case, variant]
     rows = [[_int(str(image(int(row[1]["value"]))))] for row in emission_rows(target)]
     return rows, label
@@ -1617,7 +1616,7 @@ def aggregate_rows(target, case, variant):
         # (1, 10), (2, 20) and (3, 30); (label, amount, rid) has five rows.
         return [[_integer("2"), _integer("3"), _integer("3"), _integer("5")]]
     if (case, variant) == ("V_aggregate_blocked", "inline_arguments"):
-        # PostgreSQL only: (10 + 20 + 30) * 2, three non-NULL value + 1 and
+        # (10 + 20 + 30) * 2, three non-NULL value + 1 and
         # their mean (11 + 21 + 31) / 3.
         return [[_integer("120"), _integer("3"), _float(21.0)]]
     if (case, variant) == ("X_aggregate_grouped", "visible"):
@@ -2683,10 +2682,10 @@ def check_emission_variant(observation, document, target, case_id, variant_name)
     if (case_id, variant_name) in CHECKED_BIGINT_ROWS:
         expected_rows, label = checked_bigint_expectation(target, case_id, variant_name)
         if (
-            target != "postgres"
-            or Counter(json.dumps(row, sort_keys=True) for row in observation["rows"])
+            Counter(json.dumps(row, sort_keys=True) for row in observation["rows"])
             != Counter(json.dumps(row, sort_keys=True) for row in expected_rows)
-            or [m[:2] for m in observation["metadata"]] != [[label, 20]]
+            or [m[:2] for m in observation["metadata"]]
+            != [[label, 20 if target == "postgres" else 8]]
             or [(c["label"], c["logical_type"]["name"]) for c in document["columns"]]
             != [(label, "Int")]
         ):

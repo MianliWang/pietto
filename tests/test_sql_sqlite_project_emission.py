@@ -155,6 +155,44 @@ def details(document: dict[str, Any]) -> list[tuple[str, str]]:
     return [(b["code"], b["subject"]["detail"]) for b in document["blockers"]]
 
 
+def test_literal_only_input_has_no_physical_owner_and_keeps_statement_checks(
+    tmp_path: Path,
+) -> None:
+    body = """query result(floor_value: Int):
+    let seed:
+        values(id: Int, name: Text):
+            1, "x"
+            2, "y"
+    from seed
+    where id >= floor_value
+    select name
+"""
+    contract = sqlite.contract() | {"sources": []}
+    status, result = emit(tmp_path / "ok", body, contract, "")
+    assert status == "VERIFIED", result
+    column = result["columns"][0]["correspondence"]
+    assert column["values_column"] == {"kind": "values_column", "position": 1}
+    assert "source" not in column
+    assert result["sql"].endswith("WHERE `s0`.`column1` >= ?1")
+    for premise in contract["environment"]:
+        reduced = contract | {
+            "environment": [e for e in contract["environment"] if e != premise]
+        }
+        status, result = emit(tmp_path / premise["key"], body, reduced, "")
+        assert status == "BLOCKED"
+        assert details(result) == [
+            ("PIE-B1004", f"{premise['key']}_declaration_missing")
+        ]
+    for limit in ("columns", "nodes"):
+        limited = contract | {
+            "environment": contract["environment"]
+            + [sqlite.statement("resource_limits", {limit: 1})]
+        }
+        status, result = emit(tmp_path / limit, body, limited, "")
+        assert status == "BLOCKED"
+        assert details(result) == [("PIE-B1007", "generated_structure_limit")]
+
+
 @pytest.mark.parametrize("property_name", ("domain", "storage"))
 def test_bytes_need_a_blob_and_a_binary_domain(
     tmp_path: Path, property_name: str
@@ -170,6 +208,60 @@ def test_bytes_need_a_blob_and_a_binary_domain(
     )
     assert status == "BLOCKED"
     assert details(document) == [("PIE-B1002", "physical_storage_or_domain_mismatch")]
+
+
+def test_uuid_fields_and_parameters_share_only_the_uuid_representation(
+    tmp_path: Path,
+) -> None:
+    source = sqlite.source_entry(fields=sqlite.UUID_FIELDS)
+    status, document = emit(
+        tmp_path / "ok", sqlite.UUID_QUERY, sqlite.contract(source), sqlite.UUID_HEADER
+    )
+    assert status == "VERIFIED", document
+    assert [col["representation"] for col in document["columns"][:2]] == [
+        source["fields"][1]["representation"]
+    ] * 2
+    assert [
+        (use["server_index"], use["physical_type"])
+        for use in document["parameter_uses"]
+    ] == [(1, "sqlite_uuid_blob")] * 4
+    for key in ("domain", "storage"):
+        wrong = sqlite.source_entry(fields=sqlite.UUID_FIELDS)
+        wrong["fields"][1]["representation"][key] = sqlite.REPRESENTATIONS["Bytes"][key]
+        status, document = emit(
+            tmp_path / key,
+            sqlite.UUID_QUERY,
+            sqlite.contract(wrong),
+            sqlite.UUID_HEADER,
+        )
+        assert status == "BLOCKED"
+        assert details(document) == [
+            ("PIE-B1002", "physical_storage_or_domain_mismatch")
+        ]
+
+
+@pytest.mark.parametrize(
+    ("clause", "detail"),
+    [
+        ("select u\n    order by u", "sqlite_order_not_admitted"),
+        ("select distinct u", "sqlite_relation_shape_not_admitted"),
+        ("select b = u < u", "sqlite_expression_not_admitted"),
+        ("select c = count(u)", "sqlite_aggregate_not_admitted"),
+        ("select n = row_number() window(order by u)", "sqlite_window_not_admitted"),
+        ("group by u\n    select u, c = count()", "sqlite_group_key_not_admitted"),
+    ],
+)
+def test_uuid_does_not_enable_ordering_or_grouping(
+    tmp_path: Path, clause: str, detail: str
+) -> None:
+    status, document = emit(
+        tmp_path,
+        f"query result:\n    from orders\n    {clause}\n",
+        sqlite.contract(sqlite.source_entry(fields=sqlite.UUID_FIELDS)),
+        sqlite.UUID_HEADER,
+    )
+    assert status == "BLOCKED"
+    assert ("PIE-B1003", detail) in details(document)
 
 
 @pytest.mark.parametrize(
@@ -915,6 +1007,16 @@ def test_range_proved_int_arithmetic_emits_its_sql(
         ("amount + id", 0, INT_MAX - 1, False),
         ("amount - id", INT_MIN + 2, 0, True),
         ("amount - id", INT_MIN + 1, 0, False),
+        ("amount / 2", INT_MIN, INT_MAX, True),
+        ("amount % 2", INT_MIN, INT_MAX, True),
+        ("amount / -1", INT_MIN, INT_MAX, False),
+        ("amount / -1", INT_MIN + 1, INT_MAX, True),
+        ("amount % -1", INT_MIN, INT_MAX, True),
+        ("amount / id", INT_MIN, INT_MAX, False),
+        ("amount % id", INT_MIN, INT_MAX, False),
+        ("amount / (id + 1)", INT_MIN, INT_MAX, True),
+        ("(amount % 10) * 2", INT_MIN, INT_MAX, True),
+        ("(amount + 1) / 2", INT_MIN, INT_MAX, False),
         # Each intermediate result too: SQLite would go on with a REAL.
         ("(amount + 1) - 2", 0, INT_MAX - 1, True),
         ("(amount + 1) - 2", 0, INT_MAX, False),
@@ -940,9 +1042,8 @@ def test_int_arithmetic_needs_every_bound_inside_signed_64_bits(
     )
     assert blocker["location"]["line"] == 14
     assert blocker["suggestion"] == (
-        "declare int_range bounds that keep every operand and result inside"
-        " signed 64 bits, or keep this expression in check/plan: SQLite turns an"
-        " Int overflow into a REAL without an error"
+        "declare int_range bounds that keep each operand and result inside"
+        " signed 64 bits and exclude zero from divisors"
     )
 
 
@@ -1059,8 +1160,8 @@ def test_a_self_join_keeps_the_two_field_ranges_independent(tmp_path: Path) -> N
     [
         "amount + p",
         "price * 2.0",
-        "amount / 2",
-        "amount % 2",
+        "amount / p",
+        "price % 2.0",
         "9223372036854775808",
         "0 - 9223372036854775808",
         "-9223372036854775809",
@@ -1069,7 +1170,7 @@ def test_a_self_join_keeps_the_two_field_ranges_independent(tmp_path: Path) -> N
     ],
 )
 def test_arithmetic_outside_the_tier_is_rule_9(tmp_path: Path, value: str) -> None:
-    """Binary arithmetic on parameters or Float, `/` and `%` stay refused, and so
+    """Binary arithmetic on parameters or Float stays refused, and so
     does 9223372036854775808 anywhere but right after a unary minus, with no
     range rule over a literal that rule 9 refuses."""
     body = "query result(p: Int):\n    from orders\n    select:\n        id\n"
@@ -1165,12 +1266,8 @@ def test_windows_over_one_source_emit_their_sql(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("select", "expected"),
     [
-        # Named windows, Float averages, sliding averages, RANGE offsets
+        # Float averages, sliding averages, RANGE offsets
         # and exclusions are rule 5b.
-        (
-            "        r = row_number() window w\n",
-            [("PIE-B1003", "sqlite_window_not_admitted", 15)],
-        ),
         (
             "        r = avg(price) window()\n",
             [("PIE-B1003", "sqlite_window_not_admitted", 15)],
@@ -1247,21 +1344,43 @@ def test_window_refusals_at_their_first_site(
         ),
         (
             "    select:\n        id\n        r = row_number() window(order by id)\n"
-            "    qualify r < 3\n",
+            "    qualify r < 3 and r > 1\n",
             [("PIE-B1003", "sqlite_relation_shape_not_admitted")],
         ),
         (
             "    select:\n        id\n        r = row_number() window(order by id)\n"
-            "    order by:\n        r\n",
-            [("PIE-B1003", "sqlite_order_not_admitted")],
+            "    qualify r < 3\n    order by note\n",
+            [("PIE-B1003", "sqlite_relation_shape_not_admitted")],
         ),
     ],
 )
-def test_windows_stay_refused_over_groups_qualify_and_their_order(
+def test_windows_refuse_groups_compound_qualify_and_hidden_outer_keys(
     tmp_path: Path, body: str, expected: list[tuple[str, str]]
 ) -> None:
     status, document = emit(tmp_path, "query result:\n    from orders\n" + body)
     assert (status, details(document)) == ("BLOCKED", expected)
+
+
+@pytest.mark.parametrize("predicate", ["r <= 1", "1 >= r"])
+def test_qualify_compares_a_selected_window_before_order_and_limit(
+    tmp_path: Path, predicate: str
+) -> None:
+    status, document = emit(
+        tmp_path,
+        f"""query result:
+    from orders
+    select:
+        id
+        r = row_number() window(order by id)
+    qualify {predicate}
+    order by id desc
+    limit 1
+""",
+    )
+    assert status == "VERIFIED", document
+    assert document["sql"].endswith(
+        ") WHERE `c1` <= 1 ORDER BY 1 DESC NULLS FIRST LIMIT 1"
+    )
 
 
 def test_exclude_no_others_is_left_out(tmp_path: Path) -> None:
@@ -1656,15 +1775,6 @@ def test_nullable_unique_key_cannot_prove_one_null_safe_match(tmp_path: Path) ->
         (
             _join("orders.id == c.id", extra="    where orders.amount + 1 > 2\n"),
             [(9.2, 28)],
-        ),
-        # Rule 5 refuses a window over joined rows. Rule 5b also reports
-        # this ranking window, to which the plan gives modifiers over a
-        # JOIN; a `count()` window there has rule 5 alone.
-        (
-            _join("orders.id == c.id").replace(
-                "orders.id\n", "w = row_number() window(order by orders.id)\n"
-            ),
-            [(5, 24), (5.2, 24)],
         ),
         # PL.48 (1): a `let` read inside an aggregate's argument over JOIN
         # rows passes `check --project`, where it was PIE-S2315, and SQLite

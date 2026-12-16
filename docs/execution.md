@@ -175,7 +175,7 @@ Each extra also selects `pyarrow==26.0.1` (the published `0.1.10` selects
 `26.0.0`), because captured results are Arrow IPC; saved-result use without any database driver needs only `pietto[arrow]`.
 Extras combine, for example `pip install "pietto[execute-postgres,execute-mysql]"`,
 and a wheel built from the matching checkout takes the same extras (see
-[install from a checkout](../README.md#install-from-a-checkout)). Compiling,
+[install from a checkout](development.md#install-from-a-checkout)). Compiling,
 exporting and loading a bundle and an unopened `execute()` on the PostgreSQL
 and MySQL routes need none of these extras; on `duckdb_arrow`, `execute()`
 itself checks the loaded PyArrow. Without the selected route closure,
@@ -1727,9 +1727,10 @@ short:
   imported (`0.2.3` adds `duckdb==2.0.1` and refuses another installed one,
   `2.0.0` from `0.2.2` included, with `PIE-R2002`). An emission contract whose
   target names `2.0.0` rather than `2.0.1` is BLOCKED with `PIE-B1003`.
-- **Query.** Read one or more `duckdb.arrow("key")` sources. Fields can
+- **Query.** Read `duckdb.arrow("key")` sources or use typed VALUES. Fields can
   be `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp`, `Decimal(p, s)`
-  with at most 38 digits, `Bytes` or `Json`. Supply binary data as Arrow
+  with at most 38 digits, `UUID`, `Bytes` or `Json`. Supply UUIDs as
+  `pa.binary(16)` in network order. Results use `pa.uuid()`. Supply binary data as Arrow
   binary and JSON text as Arrow UTF-8. JSON preserves the supplied text,
   including the difference between a JSON `null` and SQL NULL.
   Join sources by equality with `inner`, `left`, `right` or `full join`,
@@ -1740,7 +1741,8 @@ short:
   `count_distinct` skips rows with any NULL argument.
   `sum` and `avg` take direct `Int` and `Float` fields. The
   [staged forms](spec/duckdb-arrow-route-v1.md#multiple-stages) also
-  accept bounded integer expressions such as `sum(amount + id)`. A `sum` of a
+  accept checked integer expressions such as `sum(amount + id)`. An
+  intermediate overflow fails execution. A `sum` of a
   `Decimal(p, s)` field requires one source read and no joins and returns
   nullable `decimal128(38, s)`. For the available computations see
   [scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)
@@ -1754,7 +1756,8 @@ short:
   source's key, or a tuple of them, one for each key that the query reads,
   matched by name (a repeated, missing or extra name is `PIE-R1002`
   `DUCKDB_ARROW_SCHEMA`), and `premise=None`. `DuckDBArrowInput` does no I/O
-  and cannot be copied or pickled. `isolation` is `"stable"`.
+  and cannot be copied or pickled. `isolation` is `"stable"`. For a
+  verified query without tables use `access=()`. PyArrow is still required.
 - **Capture.** `execute()` copies the selected columns before it returns, so
   a later change of your buffers does not reach the query. It refuses, in
   this order, a table of more than 1,048,576 rows
@@ -1804,13 +1807,16 @@ states every rule; in short:
   wheel carries the measured build: elsewhere, and with any other SQLite
   build, `execute()` refuses (`PIE-R2002` `SQLITE_BUILD`) before any file
   opens.
-- **Query.** One `sqlite.table("name")` source read or INNER, LEFT,
-  RIGHT, FULL or CROSS JOINs of such sources, in the forms of
+- **Query.** Use typed VALUES, one `sqlite.table("name")` source or INNER,
+  LEFT, RIGHT, FULL or CROSS JOINs of such sources, in the forms of
   [admission](spec/sqlite-project-v1.md#admission), compiled with
   `--dialect sqlite`. `compile_query(dialect="sqlite")` compiles it.
 - **Input.** `access=SQLiteFileInput(path)` and `premise=None`;
   `SQLiteFileInput` does no I/O and cannot be copied or pickled.
-  `isolation` is `"stable"`. A `Text` parameter cannot hold NUL.
+  `isolation` is `"stable"`. A `Text` parameter cannot hold NUL. A
+  table-free query still requires a checked file. Store dates and
+  timestamps as [canonical text](spec/sqlite-project-v1.md#civil-dates-and-timestamps)
+  and UUIDs as 16-byte BLOBs in network order. UUID results use `pa.uuid()`.
 - **The file.** A non-empty regular file of at most 128 MiB with its `-wal`
   file, whose `-wal`, `-journal` and `-shm` files, where present, are
   regular files, the `-shm` file with no other link, opened read-only

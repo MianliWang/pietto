@@ -71,8 +71,8 @@ use crate::_project::project_duckdb_contract::{
 use crate::_project::project_duckdb_sql::{
     DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLiteral, DuckDBLogic,
     DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect, OPERATORS,
-    Predicate, RELATION, SubjectPart, Test, Token, arithmetic_holds, ast_rules_hold, int_bounds,
-    literal_decimal, literal_holds, node_count, null, render, written,
+    Predicate, RELATION, SIGNED64, SubjectPart, Test, Token, arithmetic_holds, ast_rules_hold,
+    int_bounds, literal_decimal, literal_holds, node_count, nonzero_divisor, null, render, written,
 };
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
 use crate::_project::project_sql_emission_contract::{
@@ -143,6 +143,7 @@ pub const PHYSICAL: &[(&str, &str)] = &[
     ("Date", "duckdb_date"),
     ("Timestamp", "duckdb_timestamp"),
     ("Decimal", "duckdb_decimal"),
+    ("UUID", "duckdb_blob"),
 ];
 
 /// py: `_project/project_duckdb_emission.py:116`
@@ -377,7 +378,7 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "duckdb_field_type_not_admitted",
-        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, Bytes and Json fields and \
+        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields and \
          Decimal(p, s) fields with p at most 38",
     ),
     (
@@ -622,10 +623,13 @@ impl Read {
     }
 }
 
-/// Neither raw bytes nor JSON text on the Arrow boundary is a
-/// general scalar, parameter, order or grouping domain.
+/// Direct data columns have no general ordering, grouping or scalar domain.
 fn data_column(name: &str) -> bool {
-    matches!(name, "Bytes" | "Json")
+    matches!(name, "Bytes" | "Json" | "UUID")
+}
+
+fn parameter_type(name: &str) -> bool {
+    PHYSICAL.iter().any(|(tag, _)| *tag == name)
 }
 
 fn direct_data(port: &Port) -> bool {
@@ -713,6 +717,7 @@ pub fn _fits(name: Option<&str>, representation: &Value, decimal: Option<(i64, i
                 "Timestamp" => ("arrow_timestamp_us", "timestamp"),
                 "Bytes" => ("arrow_binary", "bytes"),
                 "Json" => ("arrow_json_utf8", "json"),
+                "UUID" => ("arrow_uuid_fixed_size_binary_16", "uuid"),
                 _ => return false,
             };
             (storage, domain_kind) == (Some(expected.0), Some(expected.1))
@@ -791,6 +796,7 @@ pub fn _arithmetic(ast: &Ast, expression: &ProjectSQLExpression) -> Vec<Arc<Ref>
 /// Direct operands in SQL order, shared by typing, parameter placement and token origins.
 fn projection_inputs(ast: &Ast, root: &ProjectSQLExpression) -> Vec<Arc<Ref>> {
     match root {
+        E::ProjectSQLParameterRead(p) => vec![p.r#ref.clone()],
         E::ProjectSQLScalarCall(_) | E::ProjectSQLIsNull(_) | E::ProjectSQLComparison(_) => {
             _operands(ast, root)
         }
@@ -1008,8 +1014,9 @@ fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
     let tags: Vec<_> = kinds.iter().map(|k| k.as_ref().map_or("", name)).collect();
     if tags.iter().any(|name| data_column(name)) {
         return match node.operator.as_str() {
+            "parameter" => tags == ["UUID"] && node.tag == "UUID",
             "is_null" | "is_not_null" => true,
-            "==" | "!=" => tags == ["Bytes", "Bytes"],
+            "==" | "!=" => tags == ["Bytes", "Bytes"] || tags == ["UUID", "UUID"],
             _ => false,
         };
     }
@@ -1036,6 +1043,7 @@ fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
     };
     match node.operator.as_str() {
         "now" => tags.is_empty(),
+        "parameter" => tags == [node.tag.as_str()],
         "add_months" => tags == ["Date", "Int"],
         "round" => tags == ["Float"] || node.rounded_decimal().is_some(),
         "like" | "not like" => tags == ["Text", "Text"],
@@ -1315,7 +1323,7 @@ impl<'a> _Values<'a> {
             let (a, b) = (read(&test.left)?, read(&test.right)?);
             let (left, right) = (self.number(&a), self.number(&b));
             let field_kind = self.kind(&a)?;
-            if matches!(&field_kind, FieldKind::Name(name) if name == "Json")
+            if matches!(&field_kind, FieldKind::Name(name) if matches!(name.as_str(), "Json" | "UUID"))
                 || field_kind != self.kind(&b)?
                 || (left >= start) == (right >= start)
                 || left.max(right) >= end
@@ -1646,6 +1654,7 @@ impl<'a> _Values<'a> {
         grouped: bool,
     ) -> Raises<Option<Arc<DuckDBComputed>>> {
         let operator = match expression {
+            E::ProjectSQLParameterRead(_) if !grouped => "parameter",
             E::ProjectSQLScalarCall(c) => c.callee_symbol.name.as_str(),
             E::ProjectSQLIsNull(n) if self.ast.get(n.expression).negated => "is_not_null",
             E::ProjectSQLIsNull(_) => "is_null",
@@ -1729,6 +1738,11 @@ impl<'a> _Values<'a> {
         Ok(self
             .constant(r#ref, numbers, None)?
             .map(|(node, kind)| (constant_term(node), kind)))
+    }
+    fn uuid_null_test(&self, expression: &ProjectSQLExpression) -> bool {
+        matches!(expression, E::ProjectSQLIsNull(test)
+            if matches!(self.expression(&test.value), E::ProjectSQLParameterRead(r)
+                if r.parameter.tag == "UUID"))
     }
     /// py: line 774
     /// (source port, aggregate function) of a group key or of an aggregate that rule 7a
@@ -1815,8 +1829,12 @@ impl<'a> _Values<'a> {
                 let [Some(left), Some(right)] = &sides[..] else {
                     return Ok(None);
                 };
-                if left.1 != right.1
-                    || matches!(&left.1,FieldKind::Name(name) if name=="Json" || name=="Bytes" && !matches!(operator.as_str(),"=="|"!="))
+                if left.1 != right.1 {
+                    return Ok(None);
+                }
+                if let FieldKind::Name(name) = &left.1
+                    && (name == "Json"
+                        || data_column(name) && !matches!(operator.as_str(), "==" | "!="))
                 {
                     return Ok(None);
                 }
@@ -1829,6 +1847,11 @@ impl<'a> _Values<'a> {
                 ))))
             }
             E::ProjectSQLIsNull(n) => {
+                if selected.is_none() && self.uuid_null_test(expression) {
+                    return Ok(self
+                        .scalar(expression, numbers, false)?
+                        .map(Predicate::Scalar));
+                }
                 let negated = self.ast.get(n.expression).negated;
                 Ok(self.read(&operands[0], selected).map(|(read, _)| {
                     Predicate::DuckDBNullTest(Arc::new(DuckDBNullTest { read, negated }))
@@ -1980,7 +2003,7 @@ impl<'a> _Values<'a> {
         if let E::ProjectSQLParameterRead(read) = expression {
             let parameter = &read.parameter;
             let (tag, decimal) = (&parameter.tag, _admitted_decimal(parameter));
-            if !TYPES.contains(&tag.as_str()) || (tag == "Decimal") == decimal.is_none() {
+            if !parameter_type(tag) || (tag == "Decimal") == decimal.is_none() {
                 return Ok(None);
             }
             let next = numbers.len() as i64 + 1;
@@ -1989,6 +2012,7 @@ impl<'a> _Values<'a> {
                 placeholder: number,
                 tag: tag.clone(),
                 decimal,
+                nullable: parameter.value_type.nullability == EffectiveNullability::Nullable,
             };
             let kind = match decimal {
                 None => FieldKind::Name(tag.clone()),
@@ -2667,37 +2691,28 @@ impl<'a> _Rules<'a> {
                     (&p.r#ref, Some(ast.get(p.semantic.item).span.clone()))
                 }
             };
-            if (!plan.distincts.is_empty() && port.as_ref().is_some_and(direct_data))
+            if (!plan.distincts.is_empty()
+                && (port.as_ref().is_some_and(direct_data)
+                    || node.as_ref().is_some_and(|v| data_column(&v.tag))))
                 || (port.is_none() && !matches!(owner, Some(Owner::Aggregate(_))) && node.is_none())
             {
                 let detail = "duckdb_projection_not_admitted";
                 failures.push((7.0, detail, rule_subject(subject), location));
             } else if let Some(node) = &node
-                && node.needs_int_bounds()
+                && matches!(node.operator.as_str(), "//" | "%")
                 // An unmapped field or another domain is rule 20's or 28's.
                 && node.operands.iter().all(|o| match o {
                     Term::DuckDBRead(read) => read.field.is_some_and(|f| bounds.contains_key(&f)),
                     _ => true,
                 })
-                && int_bounds(node, &bounds).is_none()
+                && !nonzero_divisor(node, &bounds)
             {
-                if matches!(node.operator.as_str(), "negate" | "//" | "%") {
-                    // No signed Int operator is available without this proof. Keep
-                    // the original refusal, including when the divisor can be zero.
-                    failures.push((
-                        7.0,
-                        "duckdb_projection_not_admitted",
-                        rule_subject(subject),
-                        location,
-                    ));
-                } else {
-                    failures.push((
-                        7.3,
-                        "duckdb_arithmetic_range_not_proved",
-                        rule_subject(subject),
-                        location,
-                    ));
-                }
+                failures.push((
+                    7.0,
+                    "duckdb_projection_not_admitted",
+                    rule_subject(subject),
+                    location,
+                ));
             }
         }
         let mut aggregates = plan.aggregates.clone();
@@ -2788,9 +2803,8 @@ impl<'a> _Rules<'a> {
         Some(self.ast.get(item).span.clone())
     }
     /// py: line 1193
-    /// Rule 9 at the declaration of the first parameter, in header order, that is optional, of
-    /// another type or read nowhere; else at the statement when a read is no side of a `where`
-    /// or `having` comparison and no operand of admitted arithmetic.
+    /// Rule 9 at the declaration of the first unsupported or unread parameter,
+    /// or at the statement when a read is outside an admitted expression.
     pub fn parameters(&mut self) -> Raises<()> {
         let (ast, plan) = (self.ast, self.plan().clone());
         let values = self.values();
@@ -2810,7 +2824,8 @@ impl<'a> _Rules<'a> {
                     | E::ProjectSQLBetween(_)
                     | E::ProjectSQLMembership(_)
                     | E::ProjectSQLScalarCall(_)
-            ) {
+            ) || values.uuid_null_test(expression)
+            {
                 placed.extend(operands);
             } else {
                 stack.extend(operands);
@@ -2837,9 +2852,9 @@ impl<'a> _Rules<'a> {
             .parameters
             .iter()
             .find(|p| {
-                !TYPES.contains(&p.tag.as_str())
+                !parameter_type(&p.tag)
                     || (p.tag == "Decimal" && _admitted_decimal(p).is_none())
-                    || p.value_type.nullability != EffectiveNullability::NonNull
+                    || p.value_type.nullability == EffectiveNullability::Unknown
                     || !ordinals.contains(&p.ordinal)
             })
             .map(|p| Some(ast.get(p.declaration).span.clone()));
@@ -3846,6 +3861,8 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                     }
                     truthy(get(&declared.representation, "nullable"))
                         || null_extended(&artifact.ast.joins, field)
+                } else if let Term::DuckDBParameter(p) = operand {
+                    p.nullable
                 } else {
                     null(operand)
                 };
@@ -3866,8 +3883,7 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
             let (storage, domain) = match node.tag.as_str() {
                 "Int" => {
                     let proved = if node.needs_int_bounds() {
-                        int_bounds(node, &bounds)
-                            .ok_or_else(|| Raised::value_error("arithmetic range"))?
+                        int_bounds(node, &bounds).unwrap_or(SIGNED64)
                     } else {
                         (i64::MIN, i64::MAX)
                     };
@@ -3899,11 +3915,12 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                         ("padding", string("NO PAD")),
                     ]),
                 ),
-                "Decimal" if !node.decimal_inputs.is_empty() => {
-                    let (p, s) = node
-                        .decimal_shape()
-                        .or_else(|| node.rounded_decimal())
-                        .ok_or_else(|| Raised::value_error("decimal arithmetic"))?;
+                "Decimal" if !node.decimal_inputs.is_empty() || node.operator == "parameter" => {
+                    let (p, s) = match node.operands.as_slice() {
+                        [Term::DuckDBParameter(p)] if node.operator == "parameter" => p.decimal,
+                        _ => node.decimal_shape().or_else(|| node.rounded_decimal()),
+                    }
+                    .ok_or_else(|| Raised::value_error("decimal shape"))?;
                     let exact = |kind: &str| {
                         object([
                             ("kind", string(kind)),
@@ -3927,6 +3944,13 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
                 "Timestamp" => (
                     object([("kind", string("arrow_timestamp_us"))]),
                     object([("kind", string("timestamp"))]),
+                ),
+                "UUID" => (
+                    object([("kind", string("arrow_uuid_fixed_size_binary_16"))]),
+                    object([
+                        ("kind", string("uuid")),
+                        ("encoding", string("standard_bytes")),
+                    ]),
                 ),
                 "Bool" => (
                     object([("kind", string("arrow_bool"))]),

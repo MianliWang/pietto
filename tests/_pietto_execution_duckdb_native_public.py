@@ -1046,24 +1046,45 @@ def decimal_cases(expected: dict) -> None:
 
 
 def current_cases(expected: dict) -> None:
-    """Apply bounded integer sign, RIGHT JOIN and current rules 5, 7 and 10."""
+    """Apply the current integer, RIGHT JOIN and field rules."""
     decimal_cases(expected)
     cells = expected["cells"]
     blocker = cells["C23"]["field beyond 38 digits forward"]["blockers"][0]
     blocker[-1] = blocker[-1].replace(
-        "Date and Timestamp fields", "Date, Timestamp, Bytes and Json fields"
+        "Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields"
     )
     # TA.a is nullable with symmetric bounds of ±2**62.
     rows = [
         [["Int", str(identifier)], None if a is None else ["Int", str(-a)]]
         for identifier, a, *_ in cases.T2_TABLES["TA"][1]
     ]
-    cells["C24"]["int sign forward"] = importlib.import_module(ORACLE).complete(
+    oracle = importlib.import_module(ORACLE)
+    # A3's nested integer expression compiles. Its frozen input TB has
+    # NULLs in amount, ok and price, all required by project P0.
+    cells["C22"]["A3"] = {"raised": oracle.rejected("PIE-R1002", "DUCKDB_ARROW_SCHEMA")}
+    cells["C24"]["int sign forward"] = oracle.complete(
         {"$bag": rows}, [["id", "int64", False], ["t", "int64", True]], 1
+    )
+    # TA.a starts at 2**62. The expression a + a exceeds BIGINT on row 1.
+    cells["C24"]["range forward"] = {
+        "raised": oracle.failed("PIE-R3003", None, "query", "OutOfRangeException"),
+        "O": oracle.outcome("FAILED", "UNKNOWN"),
+        "rows": [],
+        "schema": [["id", "int64", False], ["t", "int64", True]],
+    }
+    # TA.r is non-null and k = 1. Every sum fits despite k's declared range.
+    cells["C24"]["int param forward"] = oracle.complete(
+        {
+            "$bag": [
+                cases.encode_row((identifier, r + 1))
+                for identifier, _, _, r, *_ in cases.T2_TABLES["TA"][1]
+            ]
+        },
+        [["id", "int64", False], ["t", "int64", False]],
+        1,
     )
     # JO.amount matches JC.id at 5 (twice), 10 and 15. Customers 1
     # and 20 have no orders. Preserve every unmatched customer.
-    oracle = importlib.import_module(ORACLE)
     joined = [
         cases.encode_row((identifier, name))
         for identifier, name in (
@@ -1100,7 +1121,7 @@ def current_cases(expected: dict) -> None:
             )
         )
     for group, subs in (
-        ("C22", ("A1", "A2", "A3", "A4", "B1", "T1", "T2", "T3")),
+        ("C22", ("A1", "A2", "A4", "B1", "T1", "T2", "T3")),
         (
             "C24",
             (

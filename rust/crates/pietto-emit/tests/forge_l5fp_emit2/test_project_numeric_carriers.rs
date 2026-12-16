@@ -220,27 +220,16 @@ fn test_int_source_arithmetic_uses_physical_proof_not_declared_json_range() {
         assert_eq!(rows::proven_int_bounds(&source), Some(physical));
         let none = Options::default();
         let doubled = binary(family, "+", "Int", false, &source, &source, &none);
-        if family == "postgres" {
-            assert_eq!(rows::proven_int_bounds(&doubled.unwrap()), Some(physical));
-        } else {
-            assert_eq!(
-                refused(doubled),
-                ("PIE-B1002", "arithmetic_outside_physical_range")
-            );
-        }
+        assert_eq!(rows::proven_int_bounds(&doubled.unwrap()), Some(physical));
         let zero = literal_integer(family, 0);
         let plus_zero = binary(family, "+", "Int", false, &source, &zero, &none).unwrap();
         assert_eq!(rows::proven_int_bounds(&plus_zero), Some(physical));
         let negated = verified(family, "unary", Some("-"), "Int", false, &[&source], &none);
-        if family == "postgres" {
-            let negated = negated.expect("negation");
-            assert_eq!(
-                rows::proven_int_bounds(&negated),
-                Some((-physical.1, physical.1))
-            );
-        } else {
-            assert_refused(negated, "integer result outside its physical range");
-        }
+        let negated = negated.expect("negation");
+        assert_eq!(
+            rows::proven_int_bounds(&negated),
+            Some((-physical.1, physical.1))
+        );
     }
 }
 

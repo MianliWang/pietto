@@ -105,6 +105,7 @@ mod _native {
         // The execution routes' pinned drivers are this interpreter's question (R-W9-36).
         let _ = pietto_exec::_project::project_execution::PIN_CHECK
             .set(super::execution::pinned_modules);
+        let _ = pietto_execution::execution::_duckdb::PYARROW_CHECK.set(super::execution::pyarrow);
         // The ADBC route's driver library is found the same way (R-W9-40).
         let _ = pietto_exec::_project::project_execution_postgres_adbc_native::DRIVER_LIBRARY
             .set(super::execution::adbc_driver_library);

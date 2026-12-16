@@ -53,16 +53,20 @@ const CUSTOMERS: [(i64, &str, Option<f64>); 4] = [
     (15, "c", Some(-0.0)),
 ];
 
+thread_local! {
+    static REFUSAL: Cell<Option<String>> = const { Cell::new(None) };
+}
+
 fn pins() {
+    let _ = route::PYARROW_CHECK.set(|| REFUSAL.take());
     // The oracle had the pinned duckdb and PyArrow installed: the shell's answer is "met".
     let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
 }
 
-/// A caller's table: its batch, the shell's answer to check 12, and whether reading it
+/// A caller's table: its batch and whether reading it
 /// fails the test (Python's `monkeypatch.setattr(route, "capture", pytest.fail)`).
 struct Table {
     batch: RecordBatch,
-    pyarrow: Option<String>,
     forbid: bool,
 }
 
@@ -91,9 +95,6 @@ impl CallerTable for Table {
     fn chunks(&self, index: usize) -> Vec<ArrayRef> {
         vec![self.read().column(index).clone()]
     }
-    fn pyarrow(&self) -> Option<String> {
-        self.pyarrow.clone()
-    }
 }
 
 fn nbytes(column: &ArrayRef) -> i64 {
@@ -109,7 +110,6 @@ fn table(columns: Vec<(&str, ArrayRef)>) -> Table {
     let arrays = columns.into_iter().map(|(_, column)| column).collect();
     Table {
         batch: RecordBatch::try_new(Arc::new(schema), arrays).expect("table"),
-        pyarrow: None,
         forbid: false,
     }
 }
@@ -379,7 +379,7 @@ fn test_check_seven_refuses_a_forged_template_and_another_code_identity() {
 
 /// tests/test_execution_api_duckdb_arrow.py::test_check_twelve_refuses_a_pyarrow_that_is_not_the_pinned_distribution
 ///
-/// Check 12 is the shell's answer for the caller's PyArrow (`CallerTable::pyarrow`): the
+/// Check 12 is the shell's answer for the caller's PyArrow (`PYARROW_CHECK`): the
 /// distribution absent, another version, files it does not own, or a PyArrow that cannot be
 /// loaded (any other exception, `""`). The table is never read (`capture` forbidden).
 #[test]
@@ -394,7 +394,7 @@ fn test_check_twelve_refuses_a_pyarrow_that_is_not_the_pinned_distribution() {
         ("_owned unloadable", "", other),
     ] {
         let mut table = orders(&ROWS);
-        table.pyarrow = Some(word.to_owned());
+        REFUSAL.set(Some(word.to_owned()));
         table.forbid = true;
         let (code, detail) = refused(
             &query,

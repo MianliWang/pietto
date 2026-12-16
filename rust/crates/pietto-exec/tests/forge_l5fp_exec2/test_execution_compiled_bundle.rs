@@ -1867,41 +1867,11 @@ mod cells {
             .collect()
     }
 
-    /// `tag_only` as the emission law's operands.
-    fn tag_only(tag: &str, values: &[Arc<Realization>]) -> bool {
-        values.iter().all(|value| value.tag == tag)
-    }
-
-    /// `tag_only` as the live verifier's operands.
-    fn tag_only_operands(tag: &str, values: &[&Realization]) -> bool {
-        values.iter().all(|value| value.tag == tag)
-    }
-
-    /// `_remainder_cells_opened(patch, verifier=verifier)`.
-    fn remainders_opened(verifier: bool) -> Vec<Patch> {
-        type Operands = fn(&str, &[Arc<Realization>]) -> bool;
-        type Verified = fn(&str, &[&Realization]) -> bool;
-        let mut patches = vec![
-            patch("rows.mysql_remainder_cells", remainders as Cells),
-            patch("rows.mysql_remainder_operands", tag_only as Operands),
-        ];
-        if verifier {
-            patches.push(patch(
-                "verification._mysql_remainder_operands",
-                tag_only_operands as Verified,
-            ));
-        }
-        patches
-    }
-
     /// tests/test_execution_compiled_bundle.py::test_forged_mysql_remainder_cells_fail_every_reader
     ///
-    /// Each `_REMAINDER_FORGED` shape emitted under `_remainder_cells_opened` has an artifact
-    /// (`narrow_operand` only with the live verifier's carrier check relaxed too; without it,
-    /// PIE-B1008 `plan_ast_correspondence`); once the law is back, plain verification refuses it,
-    /// the live template raises `BINDING_ARTIFACT`, the compiled S15 set derived from its records
-    /// is empty, and compiled replay and its template refuse `COMPILED_PHYSICAL_DOMAIN`. The
-    /// pure-boundary half is a Python test-side reader (not ported).
+    /// Signed integer remainders, including narrow operands, now replay without
+    /// overrides. Opening the cell matcher alone still forges the three Float
+    /// neighbours. All readers must reject those artifacts once it is restored.
     #[test]
     fn test_forged_mysql_remainder_cells_fail_every_reader() {
         let doc = document();
@@ -1919,18 +1889,28 @@ mod cells {
         assert_eq!(shapes.len(), 10, "the dumped _REMAINDER_FORGED");
         for shape in &shapes {
             let key = format!("remainder/{shape}");
+            if !shape.starts_with("float_") {
+                let outcome = world(&key);
+                let live = outcome.artifact.as_ref().expect("integer remainder");
+                let base = live.base().expect("a base");
+                assert!(
+                    verify_project_sql_emission(live, &base.request).verified(),
+                    "{shape}"
+                );
+                prepare_live_template(&artifact(&outcome), None, None, &supported())
+                    .unwrap_or_else(|e| panic!("{shape}: prepare_live_template: {e:?}"));
+                let root = loaded(&outcome);
+                let replayed = emit_compiled(&root, &[], None, &ExecArtifactPortImpl)
+                    .unwrap_or_else(|e| panic!("{shape}: emit_compiled: {e:?}"));
+                assert_eq!(replayed.0.rendered.sql, base.rendered.sql, "{shape}");
+                prepare_compiled_template(&root, &supported())
+                    .unwrap_or_else(|e| panic!("{shape}: prepare_compiled_template: {e:?}"));
+                continue;
+            }
+            assert!(world(&key).artifact.is_none(), "{shape}");
             let (outcome, root, payload) = {
-                let mut _opened = remainders_opened(false);
-                let mut outcome = world(&key);
-                if shape == "narrow_operand" {
-                    assert!(outcome.artifact.is_none(), "{shape}");
-                    let blockers: Vec<_> = (outcome.blockers.iter())
-                        .map(|b| (b.code.as_str(), b.detail.as_str()))
-                        .collect();
-                    assert_eq!(blockers, [("PIE-B1008", "plan_ast_correspondence")]);
-                    _opened.extend(remainders_opened(true));
-                    outcome = world(&key);
-                }
+                let _opened = patch("rows.mysql_remainder_cells", remainders as Cells);
+                let outcome = world(&key);
                 assert!(
                     outcome.artifact.is_some(),
                     "{shape}: {:?}",
@@ -2320,7 +2300,15 @@ mod cells {
             if field(&key, "alias").is_some() {
                 continue;
             }
-            let unforgeable = field(&key, "unforgeable");
+            // A single finite Float can now be distinct. The let still needs both
+            // Float laws disabled, so exercise all downstream readers for it too.
+            if shape == "distinct" {
+                assert_eq!(
+                    blockers(&e4(&key)),
+                    [("PIE-B1003".into(), "float_literal_operands_required".into())]
+                );
+            }
+            let unforgeable = field(&key, "unforgeable").filter(|_| shape != "distinct");
             let (outcome, root) = {
                 let _patches = [
                     patch("rows.mysql_float_arithmetic_cell", any_cell as FloatCell),
@@ -2347,7 +2335,7 @@ mod cells {
         }
         assert_eq!(
             (all.len(), forged),
-            (39, 29),
+            (39, 30),
             "the dumped _E4B_FORGED and _E4B_UNFORGEABLE"
         );
     }

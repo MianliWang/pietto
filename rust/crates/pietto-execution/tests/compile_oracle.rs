@@ -137,7 +137,8 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
     let sha = match cell {
         "C22/A1" => "0419a866cfa6dac102d652ae55ada9ad28a74212c0f391ea7393c6e50ed0078b",
         "C22/A2" => "721ac4f42809cb8c9501a69b0f3e0f545fd1e32adda51fe78bb4a3e60cb6b2ce",
-        "C22/A3" => "9c8a802de8c0e3b4c14df00d0cc951ebaba00e9eebaed930623a035a5bd7c527",
+        // A3 gives both nested additions a BIGINT conversion before use.
+        "C22/A3" => "36773c3157610e57d87ee5b3807c7c8da37d1b0e7dcfa7a04ffad28108842020",
         "C22/A4" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
         "C22/B1" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
         "C22/T1" => "7537a4619b58d56c07523b6ab82d25a7b5ec79577058c4e4409e2236f7e2df13",
@@ -154,6 +155,13 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         }
         "C24/int-sign-forward" => {
             "4d275f312e8683acea1ff9ac415ba2cefc9b277ba08f13fbc5cc7ed768249d7f"
+        }
+        // Independently emit the same arithmetic on the old compiler with
+        // TA.a at most 2^62 - 1 and TA.r fixed at zero. Restore the original
+        // input ranges and the full signed result range in those bytes.
+        "C24/range-forward" => "aeee349b2d945779fda3adbd23797e2728b28a8c0257e9933ca609f514e0b7da",
+        "C24/int-param-forward" => {
+            "b6d6f032c66cd1479f86ca2a39f8c803ca09c2d161819be73a0631eca7df16bf"
         }
         "C24/mixed-forward" => "239a5667307ee4cbde57ed6d648bdea899138411c38caa2bca3d2c8ee783d5ee",
         "C23/sum-decimal-forward" => {
@@ -178,8 +186,11 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
     };
     if !matches!(
         cell,
-        "C23/sum-decimal-forward"
+        "C22/A3"
+            | "C23/sum-decimal-forward"
             | "C24/int-sign-forward"
+            | "C24/range-forward"
+            | "C24/int-param-forward"
             | "C26/decimal-key-forward"
             | "C26/right-join-forward"
     ) {
@@ -192,7 +203,7 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         let hint = if cell.starts_with("C23/") {
             text.replace(
                 "Date and Timestamp fields",
-                "Date, Timestamp, Bytes and Json fields",
+                "Date, Timestamp, UUID, Bytes and Json fields",
             )
         } else if cell.starts_with("C26/") {
             text.replace(
@@ -215,17 +226,23 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         out[3] = s(&hint);
         return;
     }
+    let has_k = cell == "C24/int-param-forward";
+    let parameters = if has_k {
+        vec![Json::Array(vec![s("k"), s("Int"), Json::Bool(false)])]
+    } else {
+        vec![]
+    };
     *out = vec![
         s("query"),
         s("live"),
         s("main.pietto"),
-        s("table"),
+        s(if has_k { "query" } else { "table" }),
         s("result"),
         s("duckdb"),
         s("2.0.1"),
         s("preserve"),
         Json::Array(vec![]),
-        Json::Array(vec![]),
+        Json::Array(parameters),
         Json::Null,
         s(sha),
         Json::Null,

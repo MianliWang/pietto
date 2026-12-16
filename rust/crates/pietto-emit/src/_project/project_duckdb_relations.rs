@@ -353,8 +353,33 @@ impl Builder<'_> {
         self.part(owner, "literal", "literal", format!("{start}{text}{end}"));
         Some(shape)
     }
+    fn int_unary(&mut self, id: &IdRef, arg: &IdRef, depth: usize, op: &str) -> Option<Shape> {
+        let prefix = match op {
+            "abs" => "abs(",
+            "negate" => "-(",
+            "positive" => "(",
+            _ => return None,
+        };
+        let start = self.statement.code.len();
+        self.syntax(id, prefix);
+        let input = self.expression(arg, depth + 1)?;
+        if input.tag != "Int" {
+            return None;
+        }
+        let (lo, hi) = input.bounds.unwrap_or(sql::SIGNED64);
+        let mut out = Shape::new("Int", input.nullable);
+        if let Some(bounds) = sql::checked_bounds(op, &[(i128::from(lo), i128::from(hi))]) {
+            self.syntax(id, ")");
+            out.bounds = Some(bounds);
+        } else {
+            self.statement.code.get_mut(start)?.text = format!("CAST({prefix}CAST(");
+            self.syntax(id, " AS HUGEINT)) AS BIGINT)");
+            out.bounds = Some(sql::SIGNED64);
+        }
+        Some(out)
+    }
     fn expression(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
-        if depth > 64 {
+        if depth > 64 || self.statement.nodes() > MAX_NODES {
             return None;
         }
         let values = self.values;
@@ -428,6 +453,90 @@ impl Builder<'_> {
                 }
                 Some(Shape::new("Bool", l.nullable || r.nullable))
             }
+            E::ProjectSQLConditional(c) => {
+                // Two-argument min/max are conditionals. Keep the first value
+                // on ties and preserve NULLs on either side.
+                self.syntax(id, "CASE WHEN ");
+                if self.expression(&c.condition, depth + 1)?.tag != "Bool" {
+                    return None;
+                }
+                self.syntax(id, " THEN ");
+                let yes = self.expression(&c.when_true, depth + 1)?;
+                self.syntax(id, " ELSE ");
+                let no = self.expression(&c.when_false, depth + 1)?;
+                self.syntax(id, " END");
+                if !yes.compatible(&no) || data_column(&yes.tag) {
+                    return None;
+                }
+                let mut out = Shape::new(&yes.tag, yes.nullable || no.nullable);
+                out.decimal = yes.decimal;
+                if let (Some((lo, hi)), Some((a, b))) = (yes.bounds, no.bounds) {
+                    out.bounds = Some((lo.min(a), hi.max(b)));
+                }
+                Some(out)
+            }
+            E::ProjectSQLScalarCall(c) => {
+                let name = c.callee_symbol.name.as_str();
+                let tag = c.value_type.resolved_type.name.as_str();
+                let args = &c.arguments;
+                if name == "abs"
+                    && tag == "Int"
+                    && let [arg] = args.as_slice()
+                {
+                    return self.int_unary(id, arg, depth, "abs");
+                }
+                let (open, separator, close) = sql::calendar_form(name, args.len(), tag)?;
+                self.syntax(id, open);
+                let first = self.expression(&args[0], depth + 1)?;
+                let mut out = Shape::new(tag, first.nullable);
+                match name {
+                    "add_months" if first.tag == "Date" => {
+                        self.syntax(id, separator);
+                        let offset = self.expression(&args[1], depth + 1)?;
+                        if offset.tag != "Int" {
+                            return None;
+                        }
+                        out.nullable |= offset.nullable;
+                    }
+                    "date_trunc" => {
+                        let Expr::LiteralExpr(unit) = values.expression(&args[0]).expression()
+                        else {
+                            return None;
+                        };
+                        let PyValue::Str(unit) = py_value(&ast.get(unit).value) else {
+                            return None;
+                        };
+                        match unit.as_str()? {
+                            "year" | "month" | "day" => {}
+                            "hour" | "minute" if tag == "Timestamp" => {}
+                            _ => return None,
+                        }
+                        self.syntax(id, separator);
+                        let value = self.expression(&args[1], depth + 1)?;
+                        if value.tag != tag {
+                            return None;
+                        }
+                        out.nullable = value.nullable;
+                    }
+                    "date_of" if first.tag == "Timestamp" => {}
+                    "hour" | "minute" if first.tag == "Timestamp" => {
+                        out.bounds = Some((0, if name == "hour" { 23 } else { 59 }));
+                    }
+                    "year" | "month" | "day"
+                        if matches!(first.tag.as_str(), "Date" | "Timestamp") =>
+                    {
+                        // A calendar shift can escape the narrower civil input range.
+                        out.bounds = Some(match name {
+                            "month" => (1, 12),
+                            "day" => (1, 31),
+                            _ => (i64::from(i32::MIN), i64::from(i32::MAX)),
+                        });
+                    }
+                    _ => return None,
+                }
+                self.syntax(id, close);
+                Some(out)
+            }
             E::ProjectSQLBinary(b) => {
                 let op = match ast.get(b.expression).operator.as_str() {
                     "and" => " AND ",
@@ -435,38 +544,45 @@ impl Builder<'_> {
                     "+" => " + ",
                     "-" => " - ",
                     "*" => " * ",
+                    "/" => " // ",
+                    "%" => " % ",
                     _ => return None,
                 };
+                let start = self.statement.code.len();
                 self.syntax(id, "(");
                 let l = self.expression(&b.left, depth + 1)?;
+                let middle = self.statement.code.len();
                 self.syntax(id, op);
                 let r = self.expression(&b.right, depth + 1)?;
-                self.syntax(id, ")");
                 if !l.compatible(&r) {
                     return None;
                 }
                 let mut out = Shape::new(&l.tag, l.nullable || r.nullable);
                 if matches!(op, " AND " | " OR ") {
+                    self.syntax(id, ")");
                     return (l.tag == "Bool").then_some(out);
                 }
                 if l.tag != "Int" {
                     return None;
                 }
-                let (lo, hi) = l.bounds?;
-                let (min, max) = r.bounds?;
-                out.bounds = Some(match op {
-                    " + " => (lo.checked_add(min)?, hi.checked_add(max)?),
-                    " - " => (lo.checked_sub(max)?, hi.checked_sub(min)?),
-                    _ => {
-                        let range = [
-                            lo.checked_mul(min)?,
-                            lo.checked_mul(max)?,
-                            hi.checked_mul(min)?,
-                            hi.checked_mul(max)?,
-                        ];
-                        (*range.iter().min()?, *range.iter().max()?)
-                    }
+                let ranges = [l, r].map(|s| {
+                    let (lo, hi) = s.bounds.unwrap_or(sql::SIGNED64);
+                    (i128::from(lo), i128::from(hi))
                 });
+                if matches!(op, " // " | " % ") && ranges[1].0 <= 0 && ranges[1].1 >= 0 {
+                    return None;
+                }
+                if let Some(bounds) = sql::checked_bounds(op.trim(), &ranges) {
+                    self.syntax(id, ")");
+                    out.bounds = Some(bounds);
+                } else {
+                    // DuckDB can rewrite sum(x+1) as sum(x)+count(x), losing
+                    // the row overflow. Check each intermediate before reuse.
+                    self.statement.code.get_mut(start)?.text = "CAST(CAST(".into();
+                    self.statement.code.get_mut(middle)?.text = format!(" AS HUGEINT){op}");
+                    self.syntax(id, " AS BIGINT)");
+                    out.bounds = Some(sql::SIGNED64);
+                }
                 Some(out)
             }
             E::ProjectSQLUnary(u) if ast.get(u.expression).operator == "not" => {
@@ -474,6 +590,14 @@ impl Builder<'_> {
                 let arg = self.expression(&u.operand, depth + 1)?;
                 self.syntax(id, ")");
                 (arg.tag == "Bool").then(|| Shape::new("Bool", arg.nullable))
+            }
+            E::ProjectSQLUnary(u) => {
+                let op = match ast.get(u.expression).operator.as_str() {
+                    "-" => "negate",
+                    "+" => "positive",
+                    _ => return None,
+                };
+                self.int_unary(id, &u.operand, depth, op)
             }
             E::ProjectSQLIsNull(n) => {
                 self.syntax(id, "(");
@@ -679,9 +803,6 @@ impl Builder<'_> {
                 if let Some((_, s)) = frames::BOUND_SPELLING.iter().find(|(k, _)| *k == kind) {
                     self.syntax(&policy.r#ref, s);
                 } else {
-                    if unit == "RANGE" {
-                        return None;
-                    }
                     let suffix = frames::OFFSET_BOUNDS.iter().find(|(k, _)| *k == kind)?.1;
                     let Expr::LiteralExpr(l) = b.offset? else {
                         return None;
@@ -692,6 +813,24 @@ impl Builder<'_> {
                     let n = n.decimal_unlimited().parse::<i64>().ok()?;
                     if n < 0 {
                         return None;
+                    }
+                    if unit == "RANGE" {
+                        // As on the other project targets, prove every offset
+                        // against a single non-null signed ordering domain.
+                        let [key] = order.as_slice() else {
+                            return None;
+                        };
+                        let input = self.slot(key.input.as_ref()?)?.shape;
+                        if input.tag != "Int" || input.nullable {
+                            return None;
+                        }
+                        let (low, high) = input.bounds?;
+                        let desc = policy.orders.first()?.effective_direction == "desc";
+                        if (kind == "offset_preceding") != desc {
+                            low.checked_sub(n)?;
+                        } else {
+                            high.checked_add(n)?;
+                        }
                     }
                     self.part(&policy.r#ref, "literal", "window_offset", n.to_string());
                     self.syntax(&policy.r#ref, &format!(" {suffix}"));
@@ -749,7 +888,18 @@ impl Builder<'_> {
         let v = self.values;
         let p = &v.plan;
         if let Some(row) = p.projections.iter().find(|row| row.export == *out) {
+            let start = self.statement.code.len();
             let shape = self.expression(&row.expression, 0)?;
+            // A nested constant is still a constant. The flat projection rule
+            // requires an input, even in the company of other expressions.
+            if !staged_inputs(p)
+                && p.expression_block_uses.is_empty()
+                && !self.statement.code[start..]
+                    .iter()
+                    .any(|part| part.role == "column")
+            {
+                return None;
+            }
             let input = row
                 .input_port
                 .clone()
@@ -789,7 +939,7 @@ impl Builder<'_> {
             producer: Some(producer),
         })
     }
-    fn values_body(&mut self, def: &ProjectSQLDefinition) -> Option<()> {
+    fn values_body(&mut self, def: &ProjectSQLDefinition, last: bool) -> Option<()> {
         use pietto_project_core::_project::project_values::ProjectValuesLiteral as V;
         let p = &self.values.plan;
         let body = p.values_bodies.iter().find(|v| v.definition == def.r#ref)?;
@@ -801,10 +951,28 @@ impl Builder<'_> {
         }
         let id = &body.r#ref;
         let table = format!("\"v{}\"", id.position);
-        self.cte(id, &table);
         self.statement.width = self.statement.width.max(body.columns.len() as i64);
         let mut types = Vec::new();
-        self.syntax(id, "SELECT * FROM (VALUES ");
+        if last {
+            // DuckDB folds case in subquery columns. Give each its own ordinal
+            // name, and introduce the original labels only in the final SELECT.
+            self.syntax(id, "SELECT ");
+            for (i, (key, out)) in body.columns.iter().zip(&def.exports).enumerate() {
+                self.comma(id, i);
+                self.part(
+                    key,
+                    "identifier",
+                    "column",
+                    format!("\"e{}\"", out.r#ref.position),
+                );
+                self.syntax(key, " AS ");
+                self.part(key, "identifier", "label", sql::_quoted(&out.identity.name));
+            }
+            self.syntax(id, " FROM (VALUES ");
+        } else {
+            self.cte(id, &table);
+            self.syntax(id, "SELECT * FROM (VALUES ");
+        }
         for key in &body.columns {
             let field = &p
                 .values_columns
@@ -862,10 +1030,22 @@ impl Builder<'_> {
             self.comma(id, i);
             let name = format!("\"e{}\"", out.r#ref.position);
             self.part(&out.r#ref, "identifier", "label", &name);
-            self.slots.insert(out.r#ref.clone(), Slot { name, shape });
+            if last {
+                let key = &body.columns[i];
+                self.statement.columns.push(OutputColumn {
+                    shape,
+                    projection: key.clone(),
+                    input: None,
+                    producer: Some(("values_column", key.clone(), String::new())),
+                });
+            } else {
+                self.slots.insert(out.r#ref.clone(), Slot { name, shape });
+            }
         }
-        self.syntax(id, "))");
-        self.tables.insert(def.r#ref.clone(), table);
+        self.syntax(id, if last { ")" } else { "))" });
+        if !last {
+            self.tables.insert(def.r#ref.clone(), table);
+        }
         Some(())
     }
     fn join(&mut self, j: &ProjectSQLJoin) -> Option<()> {
@@ -1312,6 +1492,40 @@ impl Builder<'_> {
             return None;
         }
         let call = match name {
+            "median" | "quantile" if tag == "Float" && nullable => {
+                let field = match (name, args.as_slice()) {
+                    ("median", [field]) => field,
+                    ("quantile", [field, q]) => {
+                        let Expr::LiteralExpr(l) = self.values.expression(q).expression() else {
+                            return None;
+                        };
+                        if !matches!(ast.get(l).value, LiteralValue::Float(0.5)) {
+                            return None;
+                        }
+                        field
+                    }
+                    _ => return None,
+                };
+                let port = self.values.expression(field).port()?;
+                // Native quantile_cont uses a weighted sum. Read the lower
+                // and upper central images instead, then interpolate in the
+                // specified order, even when the two extremes nearly cancel.
+                for prefix in [
+                    "(quantile_disc(CAST(",
+                    " + (-quantile_disc(-CAST(",
+                    " - quantile_disc(CAST(",
+                ] {
+                    self.syntax(id, prefix);
+                    let input = self.read(port, field)?;
+                    if input.tag != "Int" {
+                        return None;
+                    }
+                    result.source = input.source;
+                    self.syntax(id, " AS DOUBLE), 0.5)");
+                }
+                self.syntax(id, ") * CAST(0.5 AS DOUBLE))");
+                return Some(result);
+            }
             "filtered_count" | "filtered_sum" | "group_any" | "group_all" => {
                 let is_sum = name == "filtered_sum";
                 if args.len() != 1 + usize::from(is_sum) || nullable {
@@ -1537,11 +1751,41 @@ pub(super) fn staged_inputs(plan: &ProjectSQLPlan) -> bool {
             .nth(1)
             .is_some()
 }
+
+// Keep the flat emitter's SQL for single-operation projections. Nested
+// calls and expressions need the intermediate types and ranges of a stage.
+fn composed_projection(values: &_Values<'_>) -> bool {
+    values.plan.projections.iter().any(|p| {
+        let expr = values.expression(&p.expression);
+        matches!(
+            expr,
+            E::ProjectSQLConditional(_)
+                | E::ProjectSQLScalarCall(_)
+                | E::ProjectSQLBinary(_)
+                | E::ProjectSQLUnary(_)
+        ) && projection_inputs(values.ast, expr).iter().any(|child| {
+            !values.is_clock(child)
+                && match values.expression(child) {
+                    E::ProjectSQLConditional(_)
+                    | E::ProjectSQLScalarCall(_)
+                    | E::ProjectSQLBinary(_)
+                    | E::ProjectSQLComparison(_)
+                    | E::ProjectSQLIsNull(_) => true,
+                    E::ProjectSQLUnary(u) => !matches!(
+                        values.expression(&u.operand),
+                        E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)
+                    ),
+                    _ => false,
+                }
+        })
+    })
+}
+
 pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<Arc<DuckDBStages>> {
     let plan = &values.plan;
     if !plan.parameters.is_empty()
         || (!plan.joins.is_empty() && !staged_inputs(plan))
-        || plan.sources.is_empty()
+        || (plan.sources.is_empty() && plan.values_bodies.is_empty())
         || !plan.relationship_matches.is_empty()
         || !plan.single_matches.is_empty()
         || !plan.collects.is_empty()
@@ -1560,12 +1804,14 @@ pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<A
         .collect();
     if defs.len() <= 1
         && plan.expression_block_uses.is_empty()
+        && plan.values_bodies.is_empty()
         && plan.set_bodies.is_empty()
         && plan.windows.is_empty()
         && plan
             .aggregates
             .iter()
             .all(|a| values.aggregate(a).is_some())
+        && !composed_projection(values)
     {
         return None;
     }
@@ -1622,15 +1868,14 @@ pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<A
     for def in defs {
         let last = def.r#ref == *selected;
         if literals.next_if(|s| s.definition == def.r#ref).is_some() {
-            if last
-                || plan
-                    .result_boundaries
-                    .iter()
-                    .any(|b| b.definition == def.r#ref)
+            if plan
+                .result_boundaries
+                .iter()
+                .any(|b| b.definition == def.r#ref)
             {
                 return None;
             }
-            builder.values_body(def)?;
+            builder.values_body(def, last)?;
             continue;
         }
         if sets.next_if(|s| s.definition == def.r#ref).is_some() {

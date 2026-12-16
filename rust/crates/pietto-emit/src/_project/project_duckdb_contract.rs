@@ -39,6 +39,7 @@ pub const STORAGES: &[(&str, &[&str])] = &[
     ("arrow_decimal128", &["kind", "precision", "scale"]),
     ("arrow_binary", &["kind"]),
     ("arrow_json_utf8", &["kind"]),
+    ("arrow_uuid_fixed_size_binary_16", &["kind"]),
 ];
 
 /// py: `_project/project_duckdb_contract.py:60`

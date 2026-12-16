@@ -241,6 +241,41 @@ fn mysql_aggregate_expected(
     };
     match law {
         "window_aggregate_argument_problem"
+            if args[0] == s("postgres")
+                && matches!(
+                    text(&args[1]).as_str(),
+                    "min" | "max" | "count" | "sum" | "avg"
+                )
+                || args[0] == s("mysql")
+                    && matches!(text(&args[1]).as_str(), "min" | "max" | "count") =>
+        {
+            // The old window vectors include two new usable numeric carriers
+            // beside invalid domains and foreign storage. Leave every other
+            // expectation (including MySQL Decimal SUM) intact.
+            let index = &items(items(&args[2]).first()?)[1];
+            if *index == Value::Null {
+                return None;
+            }
+            let value = get(index)?;
+            let pg = args[0] == s("postgres")
+                && value.tag == "Float"
+                && value.storage.get("kind") == Some(&s("pg_float8"))
+                && value.domain.get("kind") == Some(&s("finite_float"))
+                && value.domain.get("format") == Some(&s("binary64"));
+            let decimal_digit = |key: &str| {
+                let n = value.storage.get(key)?;
+                (matches!(n, Value::Int(_)) && value.domain.get(key) == Some(n)).then(|| int(n))
+            };
+            let mysql = args[0] == s("mysql")
+                && value.tag == "Decimal"
+                && value.storage.get("kind") == Some(&s("my_decimal"))
+                && value.domain.get("kind") == Some(&s("decimal"))
+                && decimal_digit("precision")
+                    .zip(decimal_digit("scale"))
+                    .is_some_and(|(p, s)| (1..=65).contains(&p) && (0..=p.min(30)).contains(&s));
+            (!value.binding && (pg || mysql)).then_some(Value::Null)
+        }
+        "window_aggregate_argument_problem"
             if args[0] == s("mysql") && args[1] == s("avg") && *old == Value::Null =>
         {
             // The earlier oracle never emitted these windows. Its AVG

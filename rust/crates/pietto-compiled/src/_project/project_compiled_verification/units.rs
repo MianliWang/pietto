@@ -755,32 +755,51 @@ pub fn verify_compiled_window_stage(
             || (windowing::aggregate_target(family, function)
                 && windowing::aggregate_argument_problem(family, function, &column.arguments)
                     .is_none());
-        let argument_cast = match (family, function) {
-            ("postgres", "sum") => Some("pg_catalog.int8"),
-            ("postgres", "avg") => Some("pg_catalog.float8"),
-            ("mysql", "avg") => Some("DOUBLE"),
-            _ => None,
-        };
         let argument = column
             .arguments
             .first()
             .and_then(|arg| arg.read.as_ref())
             .and_then(|read| read.realization.as_deref());
+        let argument_cast = match (family, function, argument.map(|a| a.tag.as_str())) {
+            ("postgres", "sum", Some("Int")) => Some("pg_catalog.int8"),
+            ("postgres", "avg", Some("Int")) => Some("pg_catalog.float8"),
+            ("mysql", "avg", Some("Int")) => Some("DOUBLE"),
+            _ => None,
+        };
         let result_cast = if family == "mysql"
             && ["row_number", "rank", "dense_rank", "ntile"].contains(&function)
             || pietto_emit::_project::project_sql_emission_aggregation::mysql_widened_extremum(
                 family, function, argument,
             ) {
-            Some("SIGNED")
+            Some("SIGNED".to_owned())
         } else if function == "sum" && family == "postgres" {
-            Some("pg_catalog.int8")
+            // The independently reconstructed output fixes the Decimal
+            // precision and scale. Float sums do not have a result cast.
+            match expected.tag.as_str() {
+                "Int" => Some("pg_catalog.int8".to_owned()),
+                "Decimal" => {
+                    let number = |key: &str| {
+                        expected
+                            .storage
+                            .get(key)
+                            .and_then(pietto_emit::_project::project_sql_emission_rows::int_of)
+                            .ok_or(SchemaError::Python("ValueError"))
+                    };
+                    Some(format!(
+                        "pg_catalog.numeric({}, {})",
+                        number("precision")?,
+                        number("scale")?
+                    ))
+                }
+                _ => None,
+            }
         } else {
             None
         };
         need(
             aggregate_ok
                 && column.argument_cast.as_deref() == argument_cast
-                && column.result_cast.as_deref() == result_cast,
+                && column.result_cast == result_cast,
             "WINDOW_AGGREGATE_CASTS",
         )?;
         let ok = match &column.column.window {

@@ -1605,11 +1605,11 @@ pub fn argument_read_problem(
             "aggregate_argument_not_a_direct_established_field",
         );
     };
-    // The grouped PostgreSQL parity has no window witness; an aggregate over a window keeps
-    // the Int domain it was reviewed with.
+    // A window consumes an established field. Reuse the grouped numeric
+    // carrier laws, including PostgreSQL's checked SUM result cast.
     let tag = realization.map(|r| r.tag.as_str());
     if family == "mysql" && matches!(function, "sum" | "avg") && tag == Some("Int") {
-        if realization.is_some_and(grouping::mysql_window_int) {
+        if realization.is_some_and(grouping::mysql_signed_int) {
             return None;
         }
         return problem(
@@ -1621,15 +1621,34 @@ pub fn argument_read_problem(
             },
         );
     }
-    if matches!(function, "sum" | "avg") && tag == Some("Decimal") {
-        return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
+    if let Some(value) = realization.filter(|r| matches!(r.tag.as_str(), "Float" | "Decimal")) {
+        let decimal = value.tag == "Decimal";
+        let valid = matches!(family, "postgres" | "mysql")
+            && !value.binding
+            && if decimal {
+                rows::_decimal_parameters(family, value)
+                    .is_some_and(|(p, s)| rows::decimal_fits_target(family, p, s))
+            } else {
+                rows::float_carrier(value, Some(family), false)
+            };
+        if !valid && matches!(function, "sum" | "avg") {
+            return problem(
+                "PIE-B1004",
+                if decimal {
+                    "decimal_aggregate_range_proof_missing"
+                } else {
+                    "float_aggregate_finite_result_proof_missing"
+                },
+            );
+        }
+        if !valid && matches!(function, "count" | "min" | "max") {
+            return problem(
+                "PIE-B1003",
+                &format!("{function}_argument_outside_reviewed_int_domain"),
+            );
+        }
     }
-    if matches!(function, "sum" | "avg") && tag == Some("Float") {
-        return problem("PIE-B1004", "float_aggregate_finite_result_proof_missing");
-    }
-    if (function == "count" && matches!(tag, Some("Text" | "Bool" | "Float" | "Decimal")))
-        || (matches!(function, "min" | "max") && matches!(tag, Some("Float" | "Decimal")))
-    {
+    if function == "count" && matches!(tag, Some("Text" | "Bool")) {
         return problem(
             "PIE-B1003",
             &format!("{function}_argument_outside_reviewed_int_domain"),
@@ -1671,7 +1690,7 @@ pub fn aggregate_casts(
         .read
         .as_ref()
         .and_then(|read| read.realization.as_deref());
-    if family == "mysql" && function == "sum" && read.is_some_and(grouping::mysql_window_int) {
+    if family == "mysql" && function == "sum" && read.is_some_and(grouping::mysql_signed_int) {
         // A separate projection checks the exact frame sum before the cast.
         return (None, None);
     }

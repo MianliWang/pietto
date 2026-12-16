@@ -198,9 +198,6 @@ impl CallerTable for FileTable {
             .map(|b| b.column(index).clone())
             .collect()
     }
-    fn pyarrow(&self) -> Option<String> {
-        None
-    }
 }
 
 /// The table of an IPC file. Its batches fail arrow-rs's validation where PyArrow's full one
@@ -336,6 +333,7 @@ fn duckdb_big_tables_match_the_oracle() {
 fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     // The oracle venv had every pinned extra installed: the shell's answer is "met".
     let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
+    let _ = _duckdb::PYARROW_CHECK.set(|| None);
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let path = std::env::var("PIETTO_DUCKDB_VECTORS")
         .map_or_else(|_| fixtures.join("duckdb.vectors"), Into::into);

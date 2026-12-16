@@ -32,6 +32,9 @@ pub const STORAGES: &[&str] = &[
     "sqlite_text",
     "sqlite_real",
     "sqlite_blob",
+    "sqlite_date_text",
+    "sqlite_timestamp_text_us",
+    "sqlite_uuid_blob",
 ];
 /// py: `_project/project_sqlite_contract.py:51`
 #[derive(Debug)]

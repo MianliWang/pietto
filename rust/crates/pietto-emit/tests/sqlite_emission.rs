@@ -10,27 +10,43 @@ pub(super) fn current_suggestions(text: &str) -> String {
     text
         .replace(
             "Storage kind must be one of: sqlite_integer, sqlite_bool01, sqlite_text, sqlite_real.",
-            "Storage kind must be one of: sqlite_integer, sqlite_bool01, sqlite_text, sqlite_real, sqlite_blob.",
+            "Storage kind must be one of: sqlite_integer, sqlite_bool01, sqlite_text, sqlite_real, sqlite_blob, sqlite_date_text, sqlite_timestamp_text_us, sqlite_uuid_blob.",
         )
         .replace(
             "SQLite emission reads Int, Text, Bool and Float fields",
-            "SQLite emission reads Int, Text, Bool, Float and Bytes fields",
+            "use Int, Text, Bool, Float, Bytes, Date, Timestamp or UUID fields",
         )
         .replace(
             "join sqlite.table sources with inner join or left join on equalities of two fields of one type, Int, Text or Bool, one of the joined source and one of an earlier input, joined with and; right, full, cross and asof JOINs, any reads and relationship matches are not available on SQLite",
-            "use cross join without on, or compare fields of the same type from the new source and an earlier input with ==, !=, <, <=, >, >= or same_value. Combine comparisons with AND or OR",
+            "use cross join without on, or compare fields of the same type (Int, Text, Bool or Float) from the new source and an earlier input",
         )
         .replace(
             "SQLite emission admits one source read, or INNER and LEFT JOINs of sources, with where, group by, having, order by, limit and select, and windows over one source read without group by; qualify, distinct, set operations, relation lets and reads of another table or query are not available on SQLite",
-            "use one SQLite source or joins of SQLite sources. Use DISTINCT only on direct fields. The emitter supports windows on one ungrouped source and does not support qualify, set operations, local relations or reads of other queries",
+            "use direct fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
         )
         .replace(
             "use row_number, rank or dense_rank, count(), or count, min or max of an Int or Float field, or sum of an Int field, over fields of the source, with an inline window, no RANGE offset and no exclude",
-            "use an inline window over fields of one source without RANGE offsets or exclude. Use literals for offsets, positions, bucket counts and defaults. Use a cumulative or whole-partition frame for avg or sum of an Int field",
+            "use a window over ungrouped rows without RANGE offsets or exclusions. Use literals for offsets, positions, bucket counts and defaults",
         )
         .replace(
             "use fields, literals, parameters, comparisons of two values of one type, and, or, not, is None, and Int +, -, *, unary - and abs of fields and Int literals; Float arithmetic, /, %, arithmetic on parameters or aggregates, in, ranges, conditionals, casts and other function calls are not available on SQLite",
-            "use same-type comparisons, inclusive ranges, in lists, logical and NULL tests, conditionals, supported Text calls, sign, Int conversions to Text or Float, numeric signs and abs, or range-proved Int addition, subtraction or multiplication",
+            "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic. For UUID or Bytes comparisons use == or !=",
+        )
+        .replace(
+            "declare Int, Text, Bool or Float parameters, with or without None",
+            "declare Int, Text, Bool, Float, Date, Timestamp or UUID parameters, with or without None",
+        )
+        .replace(
+            "declare int_range bounds that keep every operand and result inside signed 64 bits, or keep this expression in check/plan: SQLite turns an Int overflow into a REAL without an error",
+            "declare int_range bounds that keep each operand and result inside signed 64 bits and exclude zero from divisors",
+        )
+        .replace(
+            "group by fields of the source",
+            "group by direct Int, Text, Bool or Float fields",
+        )
+        .replace(
+            "order by fields of the source, or, with group by or an aggregate, by selected keys and aggregates",
+            "order by an eligible field or selected window. After grouping, use selected keys or aggregates. After qualify, use visible outputs",
         )
         .replace(
             "use count, count_distinct of an Int, Text or Bool field, min or max of an Int or Float field, or avg or sum of an Int field or of Int arithmetic, each over the fields of the source",

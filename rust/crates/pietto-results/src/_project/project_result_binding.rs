@@ -1042,6 +1042,7 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Float", &["arrow_float64"]),
             ("Text", &["arrow_string"]),
             ("Bytes", &["arrow_binary"]),
+            ("UUID", &["arrow_uuid_fixed_size_binary_16"]),
             ("Json", &["arrow_json_utf8"]),
             ("Decimal", &["arrow_decimal128"]),
             ("Date", &["arrow_date32"]),

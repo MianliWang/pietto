@@ -37,6 +37,7 @@ pub const CASTS: &[(&str, &str)] = &[
     ("Date", "DATE"),
     ("Timestamp", "TIMESTAMP"),
     ("Decimal", "DECIMAL"),
+    ("UUID", "BLOB"),
 ];
 
 /// py: `_project/project_duckdb_sql.py:40`
@@ -151,6 +152,7 @@ pub struct DuckDBParameter {
     pub placeholder: i64,
     pub tag: String,
     pub decimal: Option<(i64, i64)>,
+    pub nullable: bool,
 }
 
 /// py: `_project/project_duckdb_sql.py:109`
@@ -167,13 +169,40 @@ pub fn null(term: &Term) -> bool {
     matches!(term, Term::DuckDBLiteral(l) if matches!(l.value, PyValue::None))
 }
 
+fn uuid_parameter(term: &Term) -> bool {
+    matches!(term, Term::DuckDBParameter(p) if p.tag == "UUID")
+}
+
 // The Arrow route runs one statement in its own auto-commit transaction.
 // Converting through epoch microseconds avoids the host's local time zone.
 const UTC_NOW: &str = "make_timestamp(epoch_us(now()))";
 
+/// The flat and staged paths use identical calendar conversions.
+pub(super) fn calendar_form(
+    operator: &str,
+    count: usize,
+    tag: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match (operator, count, tag) {
+        ("add_months", 2, "Date") => ("CAST((", " + to_months(CAST(", " AS INTEGER))) AS DATE)"),
+        ("year", 1, "Int") => ("year(", "", ")"),
+        ("month", 1, "Int") => ("month(", "", ")"),
+        ("day", 1, "Int") => ("day(", "", ")"),
+        ("hour", 1, "Int") => ("hour(", "", ")"),
+        ("minute", 1, "Int") => ("minute(", "", ")"),
+        ("date_of", 1, "Date") => ("CAST(", "", " AS DATE)"),
+        ("date_trunc", 2, "Date") => ("CAST(date_trunc(", ", ", ") AS DATE)"),
+        ("date_trunc", 2, "Timestamp") => ("date_trunc(", ", ", ")"),
+        _ => return None,
+    })
+}
+
 impl DuckDBComputed {
     pub(super) fn has_input(&self) -> bool {
         self.operator == "now"
+            || self.operator == "parameter"
+            || matches!(self.operator.as_str(), "is_null" | "is_not_null")
+                && matches!(self.operands.as_slice(), [arg] if uuid_parameter(arg))
             || self
                 .operands
                 .iter()
@@ -251,21 +280,24 @@ impl DuckDBComputed {
         if !self.decimal_inputs.is_empty() || lookup(CASTS, result).is_none() {
             return None;
         }
+        // The BLOB cast represents a UUID only in these parameter positions.
+        // The plan separately checks the domain of every field read.
+        if result == "UUID" && self.operator != "parameter"
+            || self.operands.iter().any(uuid_parameter)
+                && !matches!(
+                    self.operator.as_str(),
+                    "parameter" | "==" | "!=" | "is_null" | "is_not_null"
+                )
+        {
+            return None;
+        }
         Some(
             match (self.operator.as_str(), self.operands.len(), result) {
                 ("now", 0, "Timestamp") => (UTC_NOW, "", ""),
-                ("add_months", 2, "Date") => {
-                    ("CAST((", " + to_months(CAST(", " AS INTEGER))) AS DATE)")
+                ("parameter", 1, _) if matches!(&self.operands[0], Term::DuckDBParameter(p) if p.tag == result) => {
+                    ("", "", "")
                 }
                 ("round", 1, "Float") => ("round(", "", ")"),
-                ("year", 1, "Int") => ("year(", "", ")"),
-                ("month", 1, "Int") => ("month(", "", ")"),
-                ("day", 1, "Int") => ("day(", "", ")"),
-                ("hour", 1, "Int") => ("hour(", "", ")"),
-                ("minute", 1, "Int") => ("minute(", "", ")"),
-                ("date_of", 1, "Date") => ("CAST(", "", " AS DATE)"),
-                ("date_trunc", 2, "Date") => ("CAST(date_trunc(", ", ", ") AS DATE)"),
-                ("date_trunc", 2, "Timestamp") => ("date_trunc(", ", ", ")"),
                 ("len", 1, "Int") => ("length(", "", ")"),
                 ("lower", 1, "Text") => ("lower(", "", ")"),
                 ("upper", 1, "Text") => ("upper(", "", ")"),
@@ -300,7 +332,7 @@ impl DuckDBComputed {
                 ("positive", 1, "Int") => ("(", "", ")"),
                 ("abs", 1, "Int" | "Float" | "Decimal") => ("abs(", "", ")"),
                 ("sign", 1, "Int") => ("CAST(sign(", "", ") AS BIGINT)"),
-                _ => return None,
+                (operator, count, tag) => return calendar_form(operator, count, tag),
             },
         )
     }
@@ -786,7 +818,9 @@ impl Renderer<'_> {
             return;
         }
         if let Some((open, separator, close)) = node.scalar_form() {
-            self.emit(open, "syntax", "scalar_open", subject);
+            if !open.is_empty() {
+                self.emit(open, "syntax", "scalar_open", subject);
+            }
             for (position, term) in node.operands.iter().enumerate() {
                 let key = with(subject, I(position as i64));
                 if position > 0 {
@@ -1191,11 +1225,10 @@ pub fn arithmetic_holds(node: &DuckDBComputed) -> bool {
     unary && node.tag == "Float"
 }
 
-/// py: `_project/project_duckdb_sql.py:473`
-pub fn int_bounds(
-    node: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBComputed>,
+fn int_operands(
+    node: &DuckDBComputed,
     bounds: &indexmap::IndexMap<i64, (i64, i64)>,
-) -> Option<(i64, i64)> {
+) -> Option<Vec<(i128, i128)>> {
     // shortcut: an Int literal beyond i128 counts as out of range; ast_rules_hold admits only
     // signed-64 literals, the only ones the emitter builds.
     let full = (i128::from(SIGNED64.0), i128::from(SIGNED64.1));
@@ -1217,16 +1250,36 @@ pub fn int_bounds(
         };
         ranges.push(range);
     }
-    if let [(low, high)] = ranges[..] {
-        if node.operator == "positive" {
+    Some(ranges)
+}
+
+pub(super) fn nonzero_divisor(
+    node: &DuckDBComputed,
+    bounds: &indexmap::IndexMap<i64, (i64, i64)>,
+) -> bool {
+    int_operands(node, bounds)
+        .is_some_and(|ranges| matches!(ranges[..], [_,(lo,hi)] if lo > 0 || hi < 0))
+}
+
+pub fn int_bounds(
+    node: &DuckDBComputed,
+    bounds: &indexmap::IndexMap<i64, (i64, i64)>,
+) -> Option<(i64, i64)> {
+    checked_bounds(&node.operator, &int_operands(node, bounds)?)
+}
+
+pub(super) fn checked_bounds(operator: &str, ranges: &[(i128, i128)]) -> Option<(i64, i64)> {
+    let full = (i128::from(SIGNED64.0), i128::from(SIGNED64.1));
+    if let [(low, high)] = *ranges {
+        if operator == "positive" {
             return Some((low as i64, high as i64));
         }
-        if node.operator == "negate" {
+        if operator == "negate" {
             return (-low <= full.1).then_some((-high as i64, -low as i64));
         }
     }
-    if let [(low, high)] = ranges[..]
-        && node.operator == "abs"
+    if let [(low, high)] = *ranges
+        && operator == "abs"
     {
         let lower = if low <= 0 && high >= 0 {
             0
@@ -1236,10 +1289,10 @@ pub fn int_bounds(
         let upper = low.abs().max(high.abs());
         return (upper <= full.1).then_some((lower as i64, upper as i64));
     }
-    let [(a, b), (c, d)] = ranges[..] else {
+    let [(a, b), (c, d)] = *ranges else {
         panic!("ValueError: too many or not enough values to unpack")
     };
-    let (low, high) = match node.operator.as_str() {
+    let (low, high) = match operator {
         "+" => (a.checked_add(c)?, b.checked_add(d)?),
         "-" => (a.checked_sub(d)?, b.checked_sub(c)?),
         "//" | "%" if c <= 0 && 0 <= d => return None,
@@ -1374,6 +1427,7 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
     if ast.columns.iter().any(|c| {
         c.value.as_ref().is_some_and(|v| {
             !(arithmetic_holds(v) || (v.has_input() && v.scalar_form().is_some()))
+                || ast.distinct && v.tag == "UUID"
                 || c.field.is_some()
                 || c.function.is_some()
         })
@@ -1604,13 +1658,16 @@ impl Rules {
                     && options
                         .iter()
                         .flatten()
-                        .all(|term| self.term(term, having).is_some())
+                        .all(|term| !uuid_parameter(term) && self.term(term, having).is_some())
             }
             Predicate::DuckDBNullTest(test) => {
                 self.term(&Term::DuckDBRead(test.read.clone()), having) == Some("read")
             }
             Predicate::DuckDBComparison(comparison) => {
-                if !OPERATORS.iter().any(|(_, sql)| *sql == comparison.operator) {
+                if !OPERATORS.iter().any(|(_, sql)| *sql == comparison.operator)
+                    || (having || !matches!(comparison.operator.as_str(), "=" | "<>"))
+                        && (uuid_parameter(&comparison.left) || uuid_parameter(&comparison.right))
+                {
                     return false;
                 }
                 let left = self.term(&comparison.left, having);

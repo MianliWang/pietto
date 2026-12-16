@@ -6,7 +6,7 @@
 //! emitter's own table of those objects, so the AST and its tokens stay plain data.
 #![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::LiteralValue;
@@ -28,7 +28,7 @@ pub const OPERATORS: &[(&str, &str)] = &[
 pub const LOGICAL: &[(&str, &str)] = &[("and", "AND"), ("or", "OR")];
 
 /// py: `_project/project_sqlite_sql.py:21`
-pub const ARITHMETIC: &[&str] = &["+", "-", "*"];
+pub const ARITHMETIC: &[&str] = &["+", "-", "*", "/", "%"];
 
 /// py: `_project/project_sqlite_sql.py:23`
 pub const FUNCTIONS: &[(&str, &str)] = &[
@@ -43,6 +43,10 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
     ("max", "MAX"),
     ("avg", "AVG"),
     ("sum", "SUM"),
+    ("median", "PERCENTILE_CONT"),
+    ("quantile", "PERCENTILE_CONT"),
+    ("first", "MAX"),
+    ("last", "MAX"),
 ];
 
 /// Only fixed SQLite builtins. The file route uses the same names in its
@@ -65,7 +69,8 @@ pub const SCALARS: &[(&str, &str)] = &[
 pub(super) fn scalar_arity(function: &str, count: usize) -> bool {
     match function {
         "len" | "trim" | "lower" | "upper" | "sign" | "cast_text" | "cast_float" | "positive"
-        | "negative_float" | "abs_float" => count == 1,
+        | "negative_float" | "abs_float" | "year" | "month" | "day" | "hour" | "minute"
+        | "date_of" => count == 1,
         "nullif" | "same_value" | "contains" | "starts_with" | "ends_with" | "like"
         | "not like" => count == 2,
         "conditional" | "replace" | "substr" | "lpad" => count == 3,
@@ -281,9 +286,19 @@ pub struct SQLiteAggregate {
     pub function: String,
     pub argument: Option<SQLiteExpression>,
     pub second_argument: Option<SQLiteExpression>,
+    pub remaining_arguments: Vec<SQLiteExpression>,
     pub order_by: Vec<Arc<SQLiteKey>>,
     pub collate: bool,
     pub subject: Subject,
+}
+
+impl SQLiteAggregate {
+    fn arguments(&self) -> impl Iterator<Item = &SQLiteExpression> {
+        self.argument
+            .iter()
+            .chain(&self.second_argument)
+            .chain(&self.remaining_arguments)
+    }
 }
 
 /// py: `_project/project_sqlite_sql.py:151`
@@ -408,7 +423,19 @@ pub struct SQLiteJoin {
 
 /// py: `_project/project_sqlite_sql.py:243`
 #[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteQualify {
+    pub position: usize,
+    pub reference: Subject,
+    pub operator: String,
+    pub bound: SQLiteExpression,
+    pub subject: Subject,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SQLiteSelect {
+    pub qualify: Option<SQLiteQualify>,
+    /// Literal rows by input position. Only physical inputs have a table name.
+    pub values: BTreeMap<usize, Vec<Vec<SQLiteLiteral>>>,
     pub distinct: Option<Subject>,
     pub table: String,
     pub columns: Vec<String>,
@@ -445,6 +472,7 @@ impl SQLiteSelect {
             .chain(self.joins.iter().filter_map(|join| join.on.clone()))
             .chain(self.r#where.clone())
             .chain(self.having.clone())
+            .chain(self.qualify.iter().map(|q| q.bound.clone()))
             .chain(keys)
             .collect()
     }
@@ -467,9 +495,7 @@ pub fn _children(node: &SQLiteExpression) -> Vec<SQLiteExpression> {
         E::SQLiteNegative(n) => vec![n.operand.clone()],
         E::SQLiteAbs(n) => vec![n.operand.clone()],
         E::SQLiteAggregate(n) => n
-            .argument
-            .iter()
-            .chain(&n.second_argument)
+            .arguments()
             .cloned()
             .chain(n.order_by.iter().map(|k| k.value.clone()))
             .collect(),
@@ -493,10 +519,16 @@ pub fn _children(node: &SQLiteExpression) -> Vec<SQLiteExpression> {
 pub fn size(ast: &SQLiteSelect) -> (i64, i64) {
     let count = |n: usize| i64::try_from(n).expect("a node count");
     let mut nodes = 2 + count(ast.joins.len() + ast.results.len() + ast.group_by.len());
+    nodes += count(ast.values.values().flatten().map(|row| row.len() + 1).sum());
     nodes += count(ast.order_by.len())
         + i64::from(ast.limit.is_some())
         + i64::from(ast.distinct.is_some());
     let mut depth = 0;
+    if ast.qualify.is_some() {
+        // The comparison and its result reference, plus the outer projection.
+        nodes += 2 + count(ast.results.len()) + 1;
+        depth = 2;
+    }
     let mut pending: Vec<(SQLiteExpression, i64)> =
         ast.roots().into_iter().map(|root| (root, 1)).collect();
     while let Some((node, level)) = pending.pop() {
@@ -549,6 +581,15 @@ pub fn literal_text(value: &LiteralValue, negated: bool) -> Option<String> {
 
 fn is_null(node: &SQLiteExpression) -> bool {
     matches!(node, E::SQLiteLiteral(n) if matches!(n.value, LiteralValue::None))
+}
+
+fn cell(value: &LiteralValue) -> Option<String> {
+    match value {
+        LiteralValue::Int(n) => Some(n.decimal_unlimited().parse::<i64>().ok()?.to_string()),
+        LiteralValue::Float(f) if f.is_finite() => Some(pyvalue::float::repr(*f)),
+        LiteralValue::None => Some("NULL".into()),
+        _ => literal_text(value, false),
+    }
 }
 
 /// GLOB is case-sensitive. Escape its own metacharacters after consuming
@@ -671,6 +712,21 @@ impl Renderer<'_> {
         let args = &scalar.arguments;
         let name = scalar.function.as_str();
         match name {
+            // Read civil fields by position. SQLite calendar conversions can
+            // round 23:59:59.999999 into the next day.
+            "date_of" | "year" | "month" | "day" | "hour" | "minute" => {
+                let (prefix, suffix) = match name {
+                    "date_of" => ("SUBSTR(", ", 1, 10)"),
+                    "year" => ("CAST(SUBSTR(", ", 1, 4) AS INTEGER)"),
+                    "month" => ("CAST(SUBSTR(", ", 6, 2) AS INTEGER)"),
+                    "day" => ("CAST(SUBSTR(", ", 9, 2) AS INTEGER)"),
+                    "hour" => ("CAST(SUBSTR(", ", 12, 2) AS INTEGER)"),
+                    _ => ("CAST(SUBSTR(", ", 15, 2) AS INTEGER)"),
+                };
+                self.emit(prefix, "syntax", "function", subject);
+                self.value(&args[0], true);
+                self.emit(suffix, "syntax", "function", subject);
+            }
             "cast_text" | "cast_float" => {
                 self.emit("CAST(", "syntax", "cast", subject);
                 self.value(&args[0], true);
@@ -910,7 +966,7 @@ impl Renderer<'_> {
                     self.emit("CASE WHEN ", "syntax", "operator", n.subject);
                 } else if function == "count_distinct" {
                     self.emit("DISTINCT ", "syntax", "distinct", n.subject);
-                } else if function == "avg" {
+                } else if matches!(function, "avg" | "median" | "quantile") {
                     // The language casts an Int to the target's binary64 first.
                     self.emit("CAST(", "syntax", "cast", n.subject);
                 }
@@ -918,7 +974,7 @@ impl Renderer<'_> {
                 if n.collate {
                     self.emit(" COLLATE BINARY", "syntax", "collate", n.subject);
                 }
-                if function == "avg" {
+                if matches!(function, "avg" | "median" | "quantile") {
                     self.emit(" AS REAL)", "syntax", "cast", n.subject);
                 } else if test {
                     self.emit(
@@ -934,7 +990,12 @@ impl Renderer<'_> {
                 }
             }
         }
-        if function == "string_agg" {
+        if function == "median" {
+            self.emit(", 0.5", "syntax", "function", n.subject);
+        } else if function == "quantile" {
+            self.emit(", ", "syntax", "separator", n.subject);
+            self.value(n.second_argument.as_ref().expect("fraction"), false);
+        } else if function == "string_agg" {
             self.emit(", ", "syntax", "separator", n.subject);
             self.value(n.second_argument.as_ref().expect("delimiter"), false);
             self.keys("ORDER BY", &n.order_by, n.subject, " ");
@@ -1027,9 +1088,32 @@ impl Renderer<'_> {
         }
     }
 
-    fn table(&mut self, name: &str, alias: usize, source: Subject) {
-        self.emit(&(quoted("main") + "."), "identifier", "schema", source);
-        self.emit(&quoted(name), "identifier", "table", source);
+    fn table(&mut self, ast: &SQLiteSelect, name: &str, alias: usize, source: Subject) {
+        if let Some(rows) = ast.values.get(&alias) {
+            self.emit("(VALUES ", "syntax", "clause", source);
+            for (i, row) in rows.iter().enumerate() {
+                if i != 0 {
+                    self.emit(", ", "syntax", "separator", source);
+                }
+                self.emit("(", "syntax", "open", source);
+                for (j, literal) in row.iter().enumerate() {
+                    if j != 0 {
+                        self.emit(", ", "syntax", "separator", source);
+                    }
+                    self.emit(
+                        &cell(&literal.value).expect("verified VALUES literal"),
+                        "literal",
+                        "literal",
+                        literal.subject,
+                    );
+                }
+                self.emit(")", "syntax", "close", source);
+            }
+            self.emit(")", "syntax", "close", source);
+        } else {
+            self.emit(&(quoted("main") + "."), "identifier", "schema", source);
+            self.emit(&quoted(name), "identifier", "table", source);
+        }
         self.emit(" AS ", "syntax", "alias", source);
         self.emit(&quoted(&format!("s{alias}")), "identifier", "alias", source);
     }
@@ -1056,6 +1140,50 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
         tokens: Vec::new(),
     };
     r.emit("SELECT ", "syntax", "clause", ast.subject);
+    if let Some(q) = &ast.qualify {
+        for (i, result) in ast.results.iter().enumerate() {
+            if i > 0 {
+                r.emit(", ", "syntax", "separator", q.subject);
+            }
+            r.emit(
+                &quoted(&format!("c{i}")),
+                "identifier",
+                "column",
+                result.subject,
+            );
+            r.emit(" AS ", "syntax", "alias", result.subject);
+            r.emit(&quoted(&result.label), "identifier", "label", result.export);
+        }
+        r.emit(" FROM (SELECT ", "syntax", "clause", q.subject);
+    }
+    // SQLite has no COUNT(DISTINCT x, y). Compare the fields separately
+    // and exclude every tuple with a NULL before counting the distinct rows.
+    let tuple = ast.results.first().and_then(|result| match &result.value {
+        E::SQLiteAggregate(n) if n.function == "count_distinct" && n.second_argument.is_some() => {
+            Some(n)
+        }
+        _ => None,
+    });
+    // Keep the ranked row even when its value is NULL. The carrier names
+    // cannot shadow a physical column under SQLite's ASCII case folding.
+    let picks: BTreeMap<_, _> = ast
+        .results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, result)| {
+            let E::SQLiteAggregate(n) = &result.value else {
+                return None;
+            };
+            if !matches!(n.function.as_str(), "first" | "last") {
+                return None;
+            }
+            let mut name = format!("__pietto_rank_{i}");
+            while ast.columns.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                name.push('_');
+            }
+            Some((i, (n, quoted(&name))))
+        })
+        .collect();
     if let Some(subject) = ast.distinct {
         r.emit("DISTINCT ", "syntax", "distinct", subject);
     }
@@ -1063,15 +1191,71 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
         if position > 0 {
             r.emit(", ", "syntax", "separator", ast.subject);
         }
-        r.value(&result.value, false);
+        if let Some(n) = tuple {
+            r.emit("COUNT(*)", "syntax", "function", n.subject);
+        } else if let Some((n, name)) = picks.get(&position) {
+            r.emit("MAX(CASE WHEN ", "syntax", "function", n.subject);
+            r.emit(name, "identifier", "column", n.subject);
+            r.emit(" = 1 THEN ", "syntax", "operator", n.subject);
+            r.value(n.argument.as_ref().expect("ordered argument"), false);
+            r.emit(" END)", "syntax", "close", n.subject);
+        } else {
+            r.value(&result.value, false);
+        }
         if result.collate {
             r.emit(" COLLATE BINARY", "syntax", "collate", result.subject);
         }
         r.emit(" AS ", "syntax", "alias", result.subject);
-        r.emit(&quoted(&result.label), "identifier", "label", result.export);
+        if ast.qualify.is_some() {
+            r.emit(
+                &quoted(&format!("c{position}")),
+                "identifier",
+                "alias",
+                result.export,
+            );
+        } else {
+            r.emit(&quoted(&result.label), "identifier", "label", result.export);
+        }
+    }
+    if let Some(n) = tuple {
+        r.emit(" FROM (SELECT DISTINCT ", "syntax", "clause", n.subject);
+        for (i, v) in n.arguments().enumerate() {
+            if i != 0 {
+                r.emit(", ", "syntax", "separator", n.subject);
+            }
+            r.value(v, false);
+            r.emit(" COLLATE BINARY", "syntax", "collate", v.subject());
+        }
+    }
+    if !picks.is_empty() {
+        r.emit(" FROM (SELECT ", "syntax", "clause", ast.subject);
+        for (i, column) in ast.columns.iter().enumerate() {
+            if i > 0 {
+                r.emit(", ", "syntax", "separator", ast.subject);
+            }
+            r.emit(&quoted(column), "identifier", "column", ast.source);
+        }
+        for (n, name) in picks.values() {
+            r.emit(", ROW_NUMBER() OVER (", "syntax", "function", n.subject);
+            r.keys("PARTITION BY", &ast.group_by, n.subject, "");
+            let mut keys = n.order_by.clone();
+            if n.function == "last" {
+                for key in &mut keys {
+                    Arc::make_mut(key).descending = key.descending.map(|d| !d);
+                }
+            }
+            r.keys(
+                "ORDER BY",
+                &keys,
+                n.subject,
+                if ast.group_by.is_empty() { "" } else { " " },
+            );
+            r.emit(") AS ", "syntax", "alias", n.subject);
+            r.emit(name, "identifier", "alias", n.subject);
+        }
     }
     r.emit(" FROM ", "syntax", "clause", ast.subject);
-    r.table(&ast.table, 0, ast.source);
+    r.table(ast, &ast.table, 0, ast.source);
     for (alias, join) in ast.joins.iter().enumerate() {
         r.emit(
             &format!(" {} JOIN ", join.kind),
@@ -1079,7 +1263,7 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
             "join",
             join.subject,
         );
-        r.table(&join.table, alias + 1, join.source);
+        r.table(ast, &join.table, alias + 1, join.source);
         if let Some(on) = &join.on {
             r.emit(" ON ", "syntax", "clause", join.subject);
             r.value(on, false);
@@ -1087,12 +1271,45 @@ pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
     }
     if let Some(r#where) = &ast.r#where {
         r.emit(" WHERE ", "syntax", "clause", ast.subject);
-        r.value(r#where, false);
+        r.value(r#where, tuple.is_some());
+    }
+    if let Some(n) = tuple {
+        for (i, v) in n.arguments().enumerate() {
+            let intro = if i == 0 && ast.r#where.is_none() {
+                " WHERE "
+            } else {
+                " AND "
+            };
+            r.emit(intro, "syntax", "clause", n.subject);
+            r.value(v, false);
+            r.emit(" IS NOT NULL", "syntax", "operator", v.subject());
+        }
+        r.emit(")", "syntax", "close", n.subject);
+    }
+    if !picks.is_empty() {
+        r.emit(") AS ", "syntax", "alias", ast.subject);
+        r.emit(&quoted("s0"), "identifier", "alias", ast.source);
     }
     r.keys("GROUP BY", &ast.group_by, ast.subject, " ");
     if let Some(having) = &ast.having {
         r.emit(" HAVING ", "syntax", "clause", ast.subject);
         r.value(having, false);
+    }
+    if let Some(q) = &ast.qualify {
+        r.emit(") WHERE ", "syntax", "clause", q.subject);
+        r.emit(
+            &quoted(&format!("c{}", q.position)),
+            "identifier",
+            "column",
+            q.reference,
+        );
+        r.emit(
+            &format!(" {} ", q.operator),
+            "syntax",
+            "operator",
+            q.subject,
+        );
+        r.value(&q.bound, false);
     }
     r.keys("ORDER BY", &ast.order_by, ast.subject, " ");
     if let Some(limit) = &ast.limit {
@@ -1133,6 +1350,24 @@ pub fn ast_rules_hold(
     text_fields: &BTreeSet<(i64, i64)>,
     text_parameters: &BTreeSet<i64>,
 ) -> bool {
+    for (alias, rows) in &ast.values {
+        let inputs = ast.inputs();
+        let Some(columns) = inputs.get(*alias) else {
+            return false;
+        };
+        if rows.is_empty()
+            || columns.is_empty()
+            || columns
+                .iter()
+                .enumerate()
+                .any(|(i, c)| *c != format!("column{}", i + 1))
+            || rows.iter().any(|row| {
+                row.len() != columns.len() || row.iter().any(|lit| cell(&lit.value).is_none())
+            })
+        {
+            return false;
+        }
+    }
     if !ast
         .joins
         .iter()
@@ -1224,8 +1459,7 @@ pub fn ast_rules_hold(
             _ => having.extend(_children(&node)),
         }
     }
-    // A window is a whole result field of a statement with no GROUP BY,
-    // HAVING, aggregate or JOIN (S15: over one source read).
+    // A window is a whole result field of a statement without grouping.
     let windows: Vec<*const SQLiteWindow> = ast
         .results
         .iter()
@@ -1234,6 +1468,20 @@ pub fn ast_rules_hold(
             _ => None,
         })
         .collect();
+    if let Some(q) = &ast.qualify
+        && (!matches!(
+            ast.results.get(q.position).map(|r| &r.value),
+            Some(E::SQLiteWindow(_))
+        ) || !has_value(OPERATORS, &q.operator)
+            || !(matches!(&q.bound, E::SQLiteLiteral(l) if matches!(l.value, LiteralValue::Int(_)))
+                || matches!(q.bound, E::SQLiteParameter(_)))
+            || ast
+                .order_by
+                .iter()
+                .any(|k| !matches!(k.value, E::SQLiteLiteral(_))))
+    {
+        return false;
+    }
     let mut aggregated = !ast.group_by.is_empty() || ast.having.is_some();
     let inputs = ast.inputs();
     let mut numbers: Vec<i64> = Vec::new();
@@ -1287,7 +1535,7 @@ pub fn ast_rules_hold(
                     "conditional" => n.arguments[1..].iter().any(text),
                     "coalesce" | "nullif" | "same_value" => n.arguments.iter().any(text),
                     "concat" | "replace" | "trim" | "lower" | "upper" | "substr" | "cast_text"
-                    | "lpad" => true,
+                    | "lpad" | "date_of" => true,
                     _ => false,
                 };
                 if n.text != expected || (name == "same_value" && n.arguments.iter().any(is_null)) {
@@ -1307,6 +1555,27 @@ pub fn ast_rules_hold(
             E::SQLiteArithmetic(n) => {
                 if !ARITHMETIC.contains(&n.operator.as_str()) {
                     return false;
+                }
+                // A quotient or remainder requires integer operands. The
+                // plan proves their ranges, including a nonzero divisor.
+                if matches!(n.operator.as_str(), "/" | "%") {
+                    for (mut value, divisor) in [(&n.left, false), (&n.right, true)] {
+                        loop {
+                            match value {
+                                E::SQLiteNegative(x) => value = &x.operand,
+                                E::SQLiteAbs(x) => value = &x.operand,
+                                E::SQLiteArithmetic(_) => break,
+                                E::SQLiteColumn(_) | E::SQLiteScalar(_) if !text(value) => break,
+                                E::SQLiteLiteral(lit)
+                                    if matches!(&lit.value, LiteralValue::Int(i)
+                                    if !divisor || i.decimal_unlimited() != "0") =>
+                                {
+                                    break;
+                                }
+                                _ => return false,
+                            }
+                        }
+                    }
                 }
             }
             E::SQLiteNegative(n) if matches!(n.operand, E::SQLiteLiteral(_)) => {
@@ -1328,9 +1597,33 @@ pub fn ast_rules_hold(
                 let function = n.function.as_str();
                 if lookup(FUNCTIONS, function).is_none()
                     || (n.argument.is_none() && function != "count")
-                    || n.second_argument.is_some()
-                        != matches!(function, "filtered_sum" | "string_agg")
-                    || n.order_by.is_empty() == (function == "string_agg")
+                    || (function != "count_distinct"
+                        && (!n.remaining_arguments.is_empty()
+                            || n.second_argument.is_some()
+                            != matches!(function, "filtered_sum" | "string_agg" | "quantile")))
+                    || (matches!(function, "median" | "quantile")
+                        && (!matches!(&n.argument, Some(E::SQLiteColumn(_)))
+                            || n.second_argument.as_ref().is_some_and(|q| {
+                                !matches!(q, E::SQLiteLiteral(l) if matches!(l.value, LiteralValue::Float(x) if (0.0..=1.0).contains(&x)))
+                            })))
+                    || (function == "count_distinct"
+                        && n.second_argument.is_some()
+                        && (ast.results.len() != 1
+                            || !ast.group_by.is_empty()
+                            || !ast.order_by.is_empty()
+                            || ast.having.is_some()
+                            || !matches!(&ast.results[0].value, E::SQLiteAggregate(a) if Arc::ptr_eq(a,n))))
+                    || (!n.remaining_arguments.is_empty() && n.second_argument.is_none())
+                    || n.order_by.is_empty() == matches!(function, "string_agg" | "first" | "last")
+                    || (matches!(function, "first" | "last")
+                        && (!ast.joins.is_empty() || !ast.values.is_empty() || ast.having.is_some()
+                            || !ast.results.iter().any(|r| matches!(&r.value, E::SQLiteAggregate(a) if Arc::ptr_eq(a,n)))
+                            || !matches!(n.argument, Some(E::SQLiteColumn(_)))
+                            || n.order_by.iter().any(|k| {
+                                k.descending.is_none()
+                                    || !matches!(k.value, E::SQLiteColumn(_))
+                                    || k.collate != text(&k.value)
+                            })))
                     || (function == "string_agg"
                         && (!matches!(&n.argument,Some(arg @ E::SQLiteColumn(_)) if text(arg))
                             || !matches!(&n.second_argument,Some(E::SQLiteLiteral(arg)) if matches!(arg.value,LiteralValue::Str(_)))
@@ -1340,7 +1633,7 @@ pub fn ast_rules_hold(
                                     || k.collate != text(&k.value)
                             })))
                     || (function == "count_distinct"
-                        && !matches!(n.argument, Some(E::SQLiteColumn(_))))
+                        && n.arguments().any(|x| !matches!(x, E::SQLiteColumn(_))))
                     || n.argument
                         .iter()
                         .chain(&n.second_argument)
@@ -1372,14 +1665,40 @@ pub fn ast_rules_hold(
         .iter()
         .zip(1..)
         .any(|(number, expected)| *number != expected)
-        || (!windows.is_empty() && (aggregated || !ast.joins.is_empty()))
+        || (!windows.is_empty() && aggregated)
     {
         return false;
     }
-    ast.group_by
-        .iter()
-        .chain(&ast.order_by)
-        .all(|k| k.collate == text(&k.value))
+    ast.group_by.iter().chain(&ast.order_by).all(|k| {
+        if let E::SQLiteLiteral(literal) = &k.value
+            && let LiteralValue::Int(n) = &literal.value
+        {
+            let Some(result) = n
+                .decimal_unlimited()
+                .parse::<usize>()
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .and_then(|p| ast.results.get(p))
+            else {
+                return false;
+            };
+            let E::SQLiteWindow(w) = &result.value else {
+                return ast.qualify.is_some()
+                    && matches!(result.value, E::SQLiteColumn(_))
+                    && k.descending.is_some()
+                    && k.collate == text(&result.value);
+            };
+            let is_text = matches!(
+                w.function.as_str(),
+                "first_value" | "last_value" | "nth_value" | "lag" | "lead"
+            ) && w
+                .argument
+                .as_ref()
+                .is_some_and(|a| text_fields.contains(&(a.input, a.field)));
+            return k.descending.is_some() && k.collate == is_text;
+        }
+        k.collate == text(&k.value)
+    })
 }
 
 /// py: `_project/project_sqlite_sql.py:658`
@@ -1412,7 +1731,11 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
         }
     }
     for key in node.partition_by.iter().chain(&node.order_by) {
-        if !matches!(key.value, E::SQLiteColumn(_)) || key.collate != text(&key.value) {
+        if !matches!(
+            key.value,
+            E::SQLiteColumn(_) | E::SQLiteArithmetic(_) | E::SQLiteNegative(_) | E::SQLiteAbs(_)
+        ) || key.collate != text(&key.value)
+        {
             return false;
         }
     }
@@ -1442,7 +1765,11 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
             && frame.start == (start.to_owned(), start_offset)
             && frame.end == (end.to_owned(), end_offset);
     }
-    !matches!(function, "sum" | "avg")
+    (function == "sum"
+        && frame.unit == "rows"
+        && !frame.start.0.starts_with("unbounded")
+        && !frame.end.0.starts_with("unbounded"))
+        || !matches!(function, "sum" | "avg")
         || (frame.start.0 == "unbounded_preceding"
             && matches!(frame.end.0.as_str(), "current_row" | "unbounded_following"))
 }
