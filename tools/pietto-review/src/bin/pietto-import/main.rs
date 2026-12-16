@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod dbt;
+mod effects;
+mod evidence;
 mod files;
 mod frontend;
 mod graph;
+mod plan;
 mod stream;
 
 use frontend::{Field, Source};
@@ -442,8 +445,11 @@ fn read_json(path: &str) -> R<Value> {
 fn execute(args: &[String]) -> R<Value> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["review-plan", file, dialect] => plan::review(file, dialect, None),
+        ["review-plan", file, dialect, doc] => plan::review(file, dialect, Some(doc)),
         ["replay-graph", path] => graph::replay(&read_json(path)?),
         ["replay-events", path] => stream::replay(&read_json(path)?),
+        ["review-effects", file, dialect] => effects::review(Path::new(file), dialect),
         ["changes", path] => changes(Path::new(path)),
         ["scan", path] => inventory(Path::new(path), None),
         ["scan", path, dialect] => inventory(Path::new(path), Some(dialect)),

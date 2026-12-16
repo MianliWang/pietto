@@ -452,6 +452,34 @@ fn join_occurrences_use_query_order_and_keep_outer_nullability() {
 }
 
 #[test]
+fn plan_binds_the_sql_and_complete_ordered_occurrences() {
+    let w = Workspace::new("plan");
+    let sql = "SELECT a.id,b.units FROM app.ledger a LEFT JOIN app.ledger b ON a.id=b.id";
+    w.write(PLAIN[1], sql);
+    let generate = ["review-plan", PLAIN[1], "postgres"];
+    let inspect = ["review-plan", PLAIN[1], "postgres", "plan.json"];
+    let template = w.ok(&generate);
+    assert_eq!(template["inputs"][1]["references"], json!(["id", "units"]));
+    w.write("plan.json", &template.to_string());
+    let result = w.ok(&inspect);
+    assert_eq!(result["status"], "hold");
+    assert_eq!(result["authorization"], "unknown");
+    let mut bad = template.clone();
+    bad["inputs"].as_array_mut().unwrap().swap(0, 1);
+    w.write("plan.json", &bad.to_string());
+    w.refuses(&inspect, "plan_inputs");
+    w.write(
+        "plan.json",
+        r#"{"common_snapshot":null,"common_snapshot":"second"}"#,
+    );
+    w.refuses(&inspect, "invalid_or_duplicate_json");
+    w.write("plan.json", &template.to_string());
+    w.write(PLAIN[1], &format!("{sql}\n"));
+    w.refuses(&inspect, "plan_identity");
+    w.no_candidate();
+}
+
+#[test]
 fn finite_replays_reject_duplicate_keys_and_leave_the_input_alone() {
     let w = Workspace::new("replay");
     for (cmd, doc) in [
