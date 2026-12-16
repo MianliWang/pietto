@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    AnyExpr, Ast, AuthoredJoinKind, Definition, Expr, FieldValue, FromClause, Id, JoinClause,
-    LetClause, LimitClause, NamedWindowDeclaration, NodeId, NodeKind, Nullability, OrderByClause,
-    QualifyClause, RelationBody, SatisfyingClause, SelectItem, Span, WhereClause,
+    AnyExpr, Ast, AuthoredJoinKind, BlockRelationDef, Definition, Expr, FieldValue, FromClause, Id,
+    JoinClause, LetClause, LimitClause, NamedWindowDeclaration, NodeId, NodeKind, Nullability,
+    OrderByClause, QualifyClause, RelationBody, SatisfyingClause, SelectItem, Span, WhereClause,
 };
-use pietto_ast::syntax_admission::{Body, unnest_lets};
+use pietto_ast::syntax_admission::{Body, recursive_let_owner, unnest_lets};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_semantic::semantic::aggregates::contains_semantic_aggregate;
 use pietto_semantic::semantic::generators::{BEFORE_GROUPS_HINT, GROUP_SOURCE};
@@ -1920,6 +1920,33 @@ pub(super) fn let_depths(
     depths
 }
 
+/// The checked identity and depth still belong to the individual layer.
+/// Only a diagnostic uses the enclosing let's authored name and location.
+pub(super) fn let_issue_text<'a>(
+    ast: &'a Ast,
+    block: Option<&BlockRelationDef>,
+    span: &'a Span,
+    name: &str,
+    depth: i64,
+) -> (String, &'a Span) {
+    let (subject, at) = if span.occurrence == 0 {
+        (format!("Let relation {name}"), span)
+    } else if let Some(owner) = block.and_then(|b| recursive_let_owner(ast, b, span)) {
+        (
+            format!("An expanded layer of let relation {}", owner.name),
+            &owner.span,
+        )
+    } else {
+        ("An expanded recursive layer".to_owned(), span)
+    };
+    let message = if depth > LET_NESTING_LIMIT {
+        format!("{subject} is nested {depth} query blocks deep; the limit is {LET_NESTING_LIMIT}.")
+    } else {
+        format!("{subject} is never read.")
+    };
+    (message, at)
+}
+
 /// py: `_project/module_relation_resolution.py:1433`
 pub fn _collect_let_symbols(
     ast: &Ast,
@@ -2043,23 +2070,19 @@ pub fn _collect_let_symbols(
                 .let_position
                 .and_then(|position| depths.get(&position).copied())
                 .unwrap_or(0);
-            let (status, message) = if depth > LET_NESTING_LIMIT {
-                (
-                    Status::LetRelationNestingLimit,
-                    format!(
-                        "Let relation {name} is nested {depth} query blocks deep; \
-                         the limit is {LET_NESTING_LIMIT}."
-                    ),
-                )
+            let status = if depth > LET_NESTING_LIMIT {
+                Status::LetRelationNestingLimit
             } else if !reads.iter().any(|(_, read)| read == name) {
-                (
-                    Status::LetRelationUnread,
-                    format!("Let relation {name} is never read."),
-                )
+                Status::LetRelationUnread
             } else {
                 continue;
             };
-            let location = _location(&definition_span(ast, let_), &path);
+            let block = ast
+                .cast::<BlockRelationDef>(occurrence.authored())
+                .map(|id| ast.get(id));
+            let span = definition_span(ast, let_);
+            let (message, at) = let_issue_text(ast, block, &span, name, depth);
+            let location = _location(at, &path);
             let code = let_issue_code(status).expect("a let issue status");
             let diagnostic = _diagnostic(code, &message, &location, None);
             draft

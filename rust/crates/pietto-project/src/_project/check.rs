@@ -365,14 +365,17 @@ pub fn _check_pass(
     let mut ast = Ast::new();
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::PASSES.with_borrow_mut(|passes| passes.push(excluded.clone()));
-    let parse = _parse_only_admitted(
+    let mut changes = Vec::new();
+    let parse = read_project(
         &mut ast,
         root,
         overlays,
         excluded,
         _PASS_FRAMES,
         ProjectAdmission::PackageRoot,
+        Some(&mut changes),
     );
+    let parse = with_import_hints(&ast, parse);
     let mut related = module_related_locations(
         &ProjectParseCheckResultOrProjectSemanticResult::ProjectParseCheckResult(Arc::clone(
             &parse,
@@ -381,9 +384,14 @@ pub fn _check_pass(
     let explicit = parse.compilation_mode == ProjectCompilationMode::ExplicitModules;
     if parse.ok() {
         // `check --project` reaches it through `check_project_semantics`, 3 frames shallower.
-        let (diagnostics, _, semantic_related, stopped, facts) = with_caller_frames(3, || {
+        let (diagnostics, _, semantic_related, stopped, mut facts) = with_caller_frames(3, || {
             _check_project_semantics_with_facts(&mut ast, &parse, true)
         });
+        for (path, extra) in changes {
+            if let Some(kept) = facts.get_mut(&path) {
+                EditorFacts::add_changes(kept, extra);
+            }
+        }
         related.extend(semantic_related);
         let diagnostics = parse
             .diagnostics
@@ -745,6 +753,15 @@ pub fn _project_editor_facts(
             let from_clause = resolution.reference.from_clause.raw();
             let written = target.authored();
             if ast.kind(written) == NodeKind::LetRelationDef {
+                // A generated layer of a recursive let has no authored
+                // binding. Its source range belongs to the anchor or step.
+                if ast
+                    .node(written)
+                    .span()
+                    .is_some_and(|span| span.occurrence != 0)
+                {
+                    continue;
+                }
                 let name = ast.node(written).text_field("name").unwrap_or_default();
                 let binding =
                     editor_binding(ast, written, "let", Some(&target.identity.module_path));
@@ -1019,10 +1036,16 @@ pub fn _parse_only_admitted(
     admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
     let result = _check_project_parse_only(ast, root, overlays, exclude, frames, admission);
+    with_import_hints(ast, result)
+}
+
+fn with_import_hints(
+    ast: &Ast,
+    result: Arc<ProjectParseCheckResult>,
+) -> Arc<ProjectParseCheckResult> {
     if result.compilation_mode != ProjectCompilationMode::ExplicitModules {
         return result;
     }
-    let ast: &Ast = ast;
     let exports = || {
         // The catalogs add views to their arena, so they are built in a copy: a hint reads only
         // the surfaces' names and kinds.
@@ -1084,6 +1107,21 @@ pub fn _check_project_parse_only(
     exclude: &BTreeSet<PyStr>,
     frames: u32,
     admission: ProjectAdmission,
+) -> Arc<ProjectParseCheckResult> {
+    read_project(ast, root, overlays, exclude, frames, admission, None)
+}
+
+// Local to one pass. A retry gets its own facts from its own opened inputs.
+type EditorChanges = Vec<(PyStr, EditorFacts)>;
+
+fn read_project(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    overlays: &IndexMap<PyStr, String>,
+    exclude: &BTreeSet<PyStr>,
+    frames: u32,
+    admission: ProjectAdmission,
+    mut changes: Option<&mut EditorChanges>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1150,7 +1188,14 @@ pub fn _check_project_parse_only(
             (None, Some(text)) => _InputSource::Overlay(text),
             (None, None) => _InputSource::Disk,
         };
-        let outcome = _read_selected_input(ast, pinned_root, entry, source, explicit_modules);
+        let outcome = read_input(
+            ast,
+            pinned_root,
+            entry,
+            source,
+            explicit_modules,
+            changes.as_deref_mut(),
+        );
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
         read.push(outcome);
         if stop {
@@ -2286,6 +2331,24 @@ pub fn _read_selected_input(
     source: _InputSource,
     explicit_modules: bool,
 ) -> _Read {
+    read_input(
+        ast,
+        pinned_root,
+        selected_input,
+        source,
+        explicit_modules,
+        None,
+    )
+}
+
+fn read_input(
+    ast: &mut Ast,
+    pinned_root: &ProjectPinnedRoot,
+    selected_input: &Arc<ProjectSelectedInputEntry>,
+    source: _InputSource,
+    explicit_modules: bool,
+    changes: Option<&mut EditorChanges>,
+) -> _Read {
     let path = &selected_input.identity.path;
     let failed = || {
         Arc::new(ProjectInput {
@@ -2344,6 +2407,14 @@ pub fn _read_selected_input(
             diagnostics,
         ));
     };
+    if let Some(changes) = changes
+        && !parse_result.changes.is_empty()
+    {
+        changes.push((
+            path.clone(),
+            EditorFacts::changes(&parse_result.changes, Some(path)),
+        ));
+    }
     let parsed = parsed.rebased(ast.append(parse_result.nodes));
     // A SELECT item's `any(... for o in group)` is the test of a group.
     let mut script = group_any_calls(ast, parsed);

@@ -1,4 +1,4 @@
-//! Token type sets (bit sets over the 124 token types; EOF maps to bit 0).
+//! Token type sets (bit sets over the parser token types; EOF maps to bit 0).
 use crate::tokens::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

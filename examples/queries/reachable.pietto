@@ -1,0 +1,12 @@
+query reachable:
+    let walk:
+        recursive union distinct:
+            anchor 1
+            step 1, 2
+            step 1, 3
+            step 2, 4
+            step 3, 4
+            step 4, 1
+    from walk
+    select vertex
+    order by vertex

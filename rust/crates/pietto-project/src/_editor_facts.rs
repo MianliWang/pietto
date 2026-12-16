@@ -48,6 +48,65 @@ pub struct EditorFacts {
     pub links: Vec<Arc<EditorLink>>,
 }
 
+impl EditorFacts {
+    /// Detach changes while their source and verified shape references are in
+    /// hand. No statement SQL, database objects or literal values survive.
+    pub fn changes(
+        changes: &[pietto_syntax::change::Change],
+        path: Option<&pyvalue::PyStr>,
+    ) -> Self {
+        let mut facts = Self::default();
+        for change in changes {
+            facts.declarations.push(Arc::new(EditorDeclaration {
+                name: change.name().to_owned(),
+                kind: 5,
+                detail: format!("change {}", change.name()),
+                location: _span_location(change.span(), path),
+            }));
+            for reference in change
+                .statements()
+                .iter()
+                .filter_map(|step| step.shape.as_ref())
+            {
+                let detail = format!("shape {}", reference.name.text);
+                facts.uses.push(Arc::new(EditorUse {
+                    location: _span_location(&reference.name.span, path),
+                    detail: detail.clone(),
+                    target: Some(Arc::new(EditorDeclaration {
+                        location: _span_location(&reference.declaration, path),
+                        name: reference.name.text.clone(),
+                        kind: 5,
+                        detail,
+                    })),
+                }));
+            }
+        }
+        facts
+    }
+
+    /// Merge only into a module that the editor check already retained.
+    pub fn add_changes(facts: &mut Arc<Self>, changes: Self) {
+        if changes.declarations.is_empty() {
+            return;
+        }
+        let current = Arc::make_mut(facts);
+        if !changes.uses.is_empty() {
+            // Match the complete verified declaration, including its path and
+            // source range. A same-named shape elsewhere is never a substitute.
+            let kept: std::collections::HashSet<_> = current.declarations.iter().collect();
+            current.uses.extend(changes.uses.into_iter().filter(|item| {
+                item.target
+                    .as_ref()
+                    .is_some_and(|target| kept.contains(target))
+            }));
+        }
+        current.declarations.extend(changes.declarations);
+        current
+            .declarations
+            .sort_by_key(|d| (d.location.line, d.location.column));
+    }
+}
+
 fn relation_node(relation: &SourceDefOrTableDefOrQueryDef) -> NodeId {
     match relation {
         SourceDefOrTableDefOrQueryDef::SourceDef(id) => id.raw(),

@@ -2245,7 +2245,8 @@ pub fn _check_text_with_editor_facts(text: &str, path: Option<&PyStr>) -> (Vec<A
     if has_error(&diagnostics) {
         return (diagnostics, Arc::default());
     }
-    let facts = single_file_editor_facts(&nodes, script, &semantic.model, path);
+    let mut facts = single_file_editor_facts(&nodes, script, &semantic.model, path);
+    EditorFacts::add_changes(&mut facts, EditorFacts::changes(&parsed.changes, path));
     (diagnostics, facts)
 }
 

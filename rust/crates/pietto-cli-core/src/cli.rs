@@ -9,6 +9,8 @@
 //! `_run_explain`, `_run_emit_sql_json`, `_run_emit_sql`) return the bytes.
 #![allow(clippy::too_many_arguments)] // Python signatures kept (RS-6)
 
+mod change;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -397,6 +399,7 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             )
         }
         Some("explain") => _run_explain_command(&namespace),
+        Some("emit-change") => change::run(&namespace),
         Some("capabilities") => {
             let required = |name| ns_str(&namespace, name).expect("required argument");
             let (code, report) =
@@ -922,6 +925,44 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             .help("project-relative emission contract file"),
     );
     report.add_argument(once("--format").choices(&["json"]));
+    let change = parser
+        .add_parser(
+            "emit-change",
+            Some("report SQL for one named change as JSON without executing it"),
+        )
+        .expect("subparsers");
+    change.allow_abbrev = false;
+    let input = change.add_mutually_exclusive_group(true);
+    change.add_group_argument(
+        input,
+        Arg::positional("path")
+            .type_(PATH)
+            .nargs(Nargs::Optional)
+            .help("Pietto source file"),
+    );
+    change.add_group_argument(
+        input,
+        once("--project")
+            .type_(PROJECT_ROOT_ARGUMENT)
+            .help("explicit Pietto project root, requires --module"),
+    );
+    change.add_argument(
+        once("--module")
+            .type_(module)
+            .help("project-relative module path, only with --project"),
+    );
+    change.add_argument(
+        once("--name")
+            .type_(selector)
+            .required()
+            .help("change name"),
+    );
+    change.add_argument(
+        once("--dialect")
+            .choices(&["postgres", "mysql", "duckdb", "sqlite"])
+            .required(),
+    );
+    change.add_argument(once("--format").choices(&["json"]));
     parser
 }
 

@@ -128,6 +128,22 @@ pub const UNKNOWN: i32 = 120;
 pub const INDENT: i32 = 121;
 pub const DEDENT: i32 = 122;
 pub const CONSTANT_NAME: i32 = 123;
+pub const CHANGE: i32 = 124;
+pub const CREATE: i32 = 125;
+pub const ALTER: i32 = 126;
+pub const ADD: i32 = 127;
+pub const COLUMN: i32 = 128;
+pub const RENAME: i32 = 129;
+pub const TO: i32 = 130;
+pub const DROP: i32 = 131;
+pub const INSERT: i32 = 132;
+pub const INTO: i32 = 133;
+pub const UPDATE: i32 = 134;
+pub const SET: i32 = 135;
+pub const DELETE: i32 = 136;
+pub const RECURSIVE: i32 = 137;
+pub const ANCHOR: i32 = 138;
+pub const STEP: i32 = 139;
 pub const LITERAL_NAMES: [&str; 113] = [
     "<INVALID>",
     "'type'",
@@ -243,7 +259,7 @@ pub const LITERAL_NAMES: [&str; 113] = [
     "'{'",
     "'}'",
 ];
-pub const SYMBOLIC_NAMES: [&str; 124] = [
+pub const SYMBOLIC_NAMES: [&str; 140] = [
     "<INVALID>",
     "TYPE",
     "ENUM",
@@ -368,8 +384,24 @@ pub const SYMBOLIC_NAMES: [&str; 124] = [
     "INDENT",
     "DEDENT",
     "CONSTANT_NAME",
+    "CHANGE",
+    "CREATE",
+    "ALTER",
+    "ADD",
+    "COLUMN",
+    "RENAME",
+    "TO",
+    "DROP",
+    "INSERT",
+    "INTO",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "RECURSIVE",
+    "ANCHOR",
+    "STEP",
 ];
-pub const RULE_NAMES: [&str; 146] = [
+pub const RULE_NAMES: [&str; 157] = [
     "script",
     "definition",
     "constantDefinition",
@@ -516,6 +548,17 @@ pub const RULE_NAMES: [&str; 146] = [
     "identifier",
     "callSuffix",
     "literal",
+    "changeDefinition",
+    "changeStatement",
+    "changeRelation",
+    "changeColumn",
+    "changeAssignment",
+    "changePredicate",
+    "changeLiteral",
+    "recursiveBody",
+    "recursiveAnchor",
+    "recursiveStep",
+    "recursiveValue",
 ];
 pub const RULE_script: usize = 0;
 pub const RULE_definition: usize = 1;
@@ -663,9 +706,22 @@ pub const RULE_softKeyword: usize = 142;
 pub const RULE_identifier: usize = 143;
 pub const RULE_callSuffix: usize = 144;
 pub const RULE_literal: usize = 145;
+pub const RULE_changeDefinition: usize = 146;
+pub const RULE_changeStatement: usize = 147;
+pub const RULE_changeRelation: usize = 148;
+pub const RULE_changeColumn: usize = 149;
+pub const RULE_changeAssignment: usize = 150;
+pub const RULE_changePredicate: usize = 151;
+pub const RULE_changeLiteral: usize = 152;
+pub const RULE_recursiveBody: usize = 153;
+pub const RULE_recursiveAnchor: usize = 154;
+pub const RULE_recursiveStep: usize = 155;
+pub const RULE_recursiveValue: usize = 156;
 /// Each rule's FIRST set: `atn.nextTokens(atn.ruleToStartState[rule])`, sorted.
-pub const RULE_FIRST: [&[i32]; 146] = [
-    &[-1, 1, 2, 3, 4, 5, 11, 12, 13, 18, 27, 29, 30, 87, 117, 123],
+pub const RULE_FIRST: [&[i32]; 157] = [
+    &[
+        -1, 1, 2, 3, 4, 5, 11, 12, 13, 18, 27, 29, 30, 87, 117, 123, 124,
+    ],
     &[1, 2, 3, 4, 5, 11, 12, 18, 87],
     &[123],
     &[27],
@@ -1141,4 +1197,34 @@ pub const RULE_FIRST: [&[i32]; 146] = [
     ],
     &[106],
     &[72, 73, 89, 90, 113, 114],
+    &[124],
+    &[125, 126, 131, 132, 134, 136],
+    &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 116,
+    ],
+    &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 116,
+    ],
+    &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 116,
+    ],
+    &[15],
+    &[73, 89, 90, 100, 113, 114],
+    &[137],
+    &[138],
+    &[139],
+    &[
+        14, 16, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+        41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+        65, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 100, 113, 116,
+    ],
 ];

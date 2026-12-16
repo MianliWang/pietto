@@ -739,5 +739,60 @@ class PiettoVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
+    # Visit a parse tree produced by PiettoParser#changeDefinition.
+    def visitChangeDefinition(self, ctx:PiettoParser.ChangeDefinitionContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#changeStatement.
+    def visitChangeStatement(self, ctx:PiettoParser.ChangeStatementContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#changeRelation.
+    def visitChangeRelation(self, ctx:PiettoParser.ChangeRelationContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#changeColumn.
+    def visitChangeColumn(self, ctx:PiettoParser.ChangeColumnContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#changeAssignment.
+    def visitChangeAssignment(self, ctx:PiettoParser.ChangeAssignmentContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#changePredicate.
+    def visitChangePredicate(self, ctx:PiettoParser.ChangePredicateContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#changeLiteral.
+    def visitChangeLiteral(self, ctx:PiettoParser.ChangeLiteralContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#recursiveBody.
+    def visitRecursiveBody(self, ctx:PiettoParser.RecursiveBodyContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#recursiveAnchor.
+    def visitRecursiveAnchor(self, ctx:PiettoParser.RecursiveAnchorContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#recursiveStep.
+    def visitRecursiveStep(self, ctx:PiettoParser.RecursiveStepContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#recursiveValue.
+    def visitRecursiveValue(self, ctx:PiettoParser.RecursiveValueContext):
+        return self.visitChildren(ctx)
+
+
 
 del PiettoParser

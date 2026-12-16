@@ -583,6 +583,74 @@ query result:
         assert response(client.received, request_id)["result"] is None
 
 
+@pytest.mark.parametrize("physical", [False, True])
+def test_recursive_let_hover_only_names_the_authored_binding(
+    tmp_path: Path, physical: bool
+) -> None:
+    text = """query q:
+    let __walk:
+        recursive union distinct:
+            anchor
+            step
+    from __walk
+    select vertex
+"""
+    if physical:
+        text = """shape Edge:
+    src: Int
+    dst: Int
+source edges: Edge = postgres.table("app.edges")
+query q:
+    let __walk:
+        recursive union all limit 1:
+            anchor edges.src
+            step edges.src, edges.dst
+    from __walk
+    select vertex
+"""
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    path = tmp_path / "main.pietto"
+    path.write_text(text, encoding="utf-8")
+    uri = path.as_uri()
+    client = ProcessClient()
+    client.send(init(tmp_path), notify("initialized"), opened(uri, text))
+    while not publishes(client.received, uri):
+        assert client.receive() is not None
+    lines = text.splitlines()
+    requests = [
+        ("anchor", "hover"),
+        ("step", "hover"),
+        ("from __walk", "hover"),
+    ]
+    if physical:
+        requests.extend([("dst", "hover"), ("dst", "definition")])
+    for request_id, (word, method) in enumerate(requests, 3):
+        line = max(i for i, content in enumerate(lines) if word in content)
+        position = lines[line].index(word) + len(word) - 1
+        client.send(
+            {
+                "id": request_id,
+                **notify(
+                    f"textDocument/{method}",
+                    textDocument={"uri": uri},
+                    position={"line": line, "character": position},
+                ),
+            }
+        )
+        while not any(m.get("id") == request_id for m in client.received):
+            assert client.receive() is not None
+    assert client.finish() == 0
+    assert publishes(client.received, uri)[0]["diagnostics"] == []
+    assert response(client.received, 3)["result"] is None
+    assert response(client.received, 4)["result"] is None
+    assert response(client.received, 5)["result"]["contents"]["value"] == "let __walk"
+    if physical:
+        assert response(client.received, 6)["result"] is None
+        assert response(client.received, 7)["result"] is None
+
+
 def test_project_independent_order_error_tracks_the_edited_key(tmp_path: Path) -> None:
     text = """shape R:
     id: Int

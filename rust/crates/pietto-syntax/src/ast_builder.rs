@@ -8,6 +8,8 @@ use crate::frames_bases::{BASES, DEEPEST_BASE};
 use crate::json::{J, py_float_repr};
 use crate::tokens::*;
 
+mod recursive;
+
 pub struct BuildError {
     pub message: String,
     pub line: u32,
@@ -172,6 +174,8 @@ pub struct B<'c, 'a> {
     /// A shared shape name becomes one owned string per role. Bound the extra copies
     /// across the file before allocating them, independently of explicit annotations.
     shared_shape_bytes_left: usize,
+    // Recursive sugar may expand well beyond the number of authored tokens.
+    recursive_budget: recursive::Budget,
     /// The private 0.1.4 reader: a bare type is IMPLICIT and a `def` type states it.
     legacy: bool,
     /// The oracle's Python depth at the visit being built (0: no visit yet).
@@ -194,6 +198,7 @@ impl<'c, 'a> B<'c, 'a> {
             occurrence: 0,
             copies: 0,
             shared_shape_bytes_left: crate::parser_api::_MAX_SOURCE_UTF8_BYTES,
+            recursive_budget: recursive::Budget::default(),
         }
     }
 
@@ -978,7 +983,11 @@ impl<'c, 'a> B<'c, 'a> {
         let name = self.text(name_ctx);
         let mut lets = Vec::new();
         for l in self.rs(n, RULE_letRelationDefinition) {
-            lets.push(self.let_relation_definition(l)?);
+            if let Some(body) = self.r(l, RULE_recursiveBody) {
+                self.recursive_lets(l, body, &mut lets)?;
+            } else {
+                lets.push(self.let_relation_definition(l)?);
+            }
         }
         let body = self.relation_body_node(n)?;
         let kind_j = module_kind(kind);

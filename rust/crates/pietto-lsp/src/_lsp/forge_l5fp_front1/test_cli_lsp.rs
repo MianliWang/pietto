@@ -1,4 +1,5 @@
-//! `tests/test_cli_lsp.py` (base `c32efdd`): the 21 tests that monkeypatch `_lsp`.
+//! Scripted language server sessions, including the tests from
+//! `tests/test_cli_lsp.py` (base `c32efdd`) that monkeypatch `_lsp`.
 //!
 //! Python's `except Exception` traceback after "internal error; continuing" is the panic hook's
 //! message in Rust (on the process's standard error, not the server's), so these tests assert the
@@ -205,6 +206,106 @@ fn test_project_type_definition_and_capability_response_shapes() {
     let found = response(&messages, 3)["result"].clone();
     assert_eq!(names(&found), ["User", "users"]);
     assert!(found.as_array().expect("a list").iter().all(|symbol| symbol.get("selectionRange").is_some()));
+}
+
+const CHANGES: &str = r#"shape Item:
+    id: Int
+change prepare:
+    create table snapshot: Item
+source items: Item = postgres.table("app.items")
+query review:
+    from items
+    select id
+change finish:
+    drop table snapshot
+"#;
+
+#[test]
+fn change_symbols_and_exact_shape_reference_share_the_checked_buffer() {
+    let tmp = scratch();
+    let root = project(&tmp, "store", &[("catalog", "shape Disk:\n    id: Int\n")]);
+    for (init, file) in [
+        (init_with(&[], true, true), tmp.join("alone.pietto")),
+        (init_with(&[&root], true, true), root.join("catalog.pietto")),
+    ] {
+        let doc = uri(&file);
+        let messages = session(
+            init,
+            vec![vec![
+                m(opened(&doc, CHANGES, 1)),
+                m(request(1, "textDocument/documentSymbol", &doc, None)),
+                m(symbols(2, json!(""))),
+                m(request(3, "textDocument/definition", &doc, Some((3, 29)))),
+                m(request(4, "textDocument/hover", &doc, Some((3, 29)))),
+                m(request(5, "textDocument/definition", &doc, Some((3, 19)))),
+            ]],
+        );
+        assert!(publishes(&messages, Some(&doc)).iter().all(|p| codes(p).is_empty()), "{messages:?}");
+        let local = &response(&messages, 1)["result"];
+        let workspace = &response(&messages, 2)["result"];
+        assert_eq!(names(local), ["Item", "prepare", "items", "review", "finish"]);
+        assert_eq!(names(workspace), names(local));
+        let range = json!({"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 31}});
+        assert_eq!(
+            local[1],
+            json!({"name":"prepare", "kind":5, "detail":"change prepare", "range":range, "selectionRange":range})
+        );
+        assert_eq!(workspace[1]["location"], json!({"uri":doc, "range":range}));
+        assert_eq!(
+            response(&messages, 3)["result"],
+            json!({"uri": doc, "range": {"start":{"line":0, "character":0}, "end":{"line":1, "character":11}}})
+        );
+        assert_eq!(
+            response(&messages, 4)["result"],
+            json!({"contents":{"kind":"plaintext", "value":"shape Item"},
+                   "range":{"start":{"line":3, "character":27}, "end":{"line":3, "character":31}}})
+        );
+        assert_eq!(response(&messages, 5)["result"], J::Null);
+    }
+}
+
+#[test]
+fn change_only_module_has_one_flat_symbol_with_an_authored_utf16_range() {
+    let text = "change log_row:\r\n    insert into logs:\r\n        message = \"🧪\"\r\n";
+    let root = project(&scratch(), "store", &[("log", text)]);
+    let doc = uri(&root.join("log.pietto"));
+    let messages = session(
+        init(&[&root]),
+        vec![vec![m(request(1, "textDocument/documentSymbol", &doc, None)), m(symbols(2, json!("")))]],
+    );
+    let expected = json!([{"name":"log_row", "kind":5, "location":{
+        "uri":doc, "range":{"start":{"line":0, "character":0}, "end":{"line":2, "character":22}}
+    }}]);
+    assert_eq!(response(&messages, 1)["result"], expected);
+    assert_eq!(response(&messages, 2)["result"], expected);
+}
+
+#[test]
+fn change_partial_project_retains_only_successful_modules_and_discards_stale_overlays() {
+    let tmp = scratch();
+    let disk = CHANGES.replace("change prepare:", "change prepare_disk:");
+    let failed = "change prepare_failed:\n    drop table cart\nquery bad:\n    from missing\n    select id\n";
+    let root = project(&tmp, "store", &[("catalog", &disk), ("other", failed)]);
+    let doc = uri(&root.join("catalog.pietto"));
+    let other = uri(&root.join("other.pietto"));
+    let messages = session(
+        init(&[&root]),
+        vec![
+            vec![m(opened(&doc, CHANGES, 1)), m(symbols(1, json!("prep")))],
+            vec![
+                m(changed(&doc, &CHANGES.replace("snapshot: Item", "snapshot: Missing"), 2)),
+                m(symbols(2, json!("prep"))),
+                m(request(3, "textDocument/definition", &doc, Some((3, 29)))),
+            ],
+            vec![m(closed(&doc)), m(symbols(4, json!("prep")))],
+        ],
+    );
+    assert!(publishes(&messages, Some(&other)).iter().any(|p| !codes(p).is_empty()));
+    assert!(publishes(&messages, Some(&doc)).iter().any(|p| !codes(p).is_empty()));
+    assert_eq!(names(&response(&messages, 1)["result"]), ["prepare"]);
+    assert_eq!(response(&messages, 2)["result"], json!([]));
+    assert_eq!(response(&messages, 3)["result"], J::Null);
+    assert_eq!(names(&response(&messages, 4)["result"]), ["prepare_disk"]);
 }
 
 /// Records each guarded step entered while `inside` is not empty.

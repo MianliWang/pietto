@@ -20,3 +20,13 @@ from whether a row reached the bound. Reject the whole report if the input,
 row or derivation budget is exceeded. Check row multiplicity and stopping
 conditions against native recursive queries and verify the references
 against the supplied graph. The command itself executes no SQL.
+
+## Ordinary Pietto sources
+
+Use a [recursive let](../../language.md#recursive-relation-lets) for
+vertex reachability on a literal graph or a bounded walk. Preserve empty
+inputs, NULL behavior and every repeated path for `all`. Reuse the
+existing SQL verification rules. Compare labels and rows with independent
+walks and native database recursion. Check zero depth, malformed steps,
+name collisions, formatting and editor visibility. Reject unsupported
+table recursion without inferring a depth.

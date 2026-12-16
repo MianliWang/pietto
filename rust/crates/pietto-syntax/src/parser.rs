@@ -8,6 +8,8 @@
 //! speculative parsing of every alternative (`choose`): the alternative that gets
 //! furthest wins, a tie of failures is a no-viable-alternative error at that token.
 
+mod blocks;
+
 use crate::cst::{Ch, NO_PARENT, Node};
 use crate::follow::call_follow;
 use crate::lexer::Tok;
@@ -74,7 +76,7 @@ pub const SITE_LIST: u16 = 1;
 
 /// What may follow a declaration of `script` without a sync: a declaration, a NEWLINE or
 /// the end.
-const SCRIPT_NEXT: TS = DECLARATION.union(TS::of(&[CONSTANT_NAME, NEWLINE, EOF]));
+const SCRIPT_NEXT: TS = DECLARATION.union(TS::of(&[CONSTANT_NAME, CHANGE, NEWLINE, EOF]));
 
 pub struct P<'a> {
     pub t: &'a [Tok],
@@ -1308,6 +1310,7 @@ impl<'a> P<'a> {
                     .map(|_| ())
                 })?,
                 IMPORT | FROM | EXPORT => self.declaration(|p| p.module_statement())?,
+                CHANGE => self.declaration(|p| p.change_definition())?,
                 CONSTANT_NAME => self.declaration(|p| p.constant_definition())?,
                 _ => {
                     let expecting = SCRIPT_NEXT;
@@ -1689,7 +1692,8 @@ impl<'a> P<'a> {
             return true;
         }
         if !DECL_KINDS.has(next) {
-            return !(matches!(next, EOF | DEDENT | CONSTANT_NAME) || DECLARATION.has(next));
+            return !(matches!(next, EOF | DEDENT | CONSTANT_NAME | CHANGE)
+                || DECLARATION.has(next));
         }
         // `kind name` reads both as a block item and as a declaration.
         if !IDENT.has(self.la(3)) {
@@ -2332,6 +2336,12 @@ impl<'a> P<'a> {
         self.identifier()?;
         self.expect(COLON)?;
         self.block_open()?;
+        if self.is(RECURSIVE) {
+            self.recursive_body()?;
+            self.expect(DEDENT)?;
+            self.exit();
+            return Ok(());
+        }
         while self.is(CAPTURE) {
             self.framed(|p| {
                 p.enter(RULE_captureClause);

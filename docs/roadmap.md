@@ -816,10 +816,10 @@ depends on recursion, multiple providers, policies or side effects.
 | Tentative phase | Owner |
 | ---: | --- |
 | 91 | Keep [reuse](phases/phase-91/completion-audit.md) local to explicit project batches. Require complete manifest, lock and package evidence before caching package results. Incremental Project IR needs a separate invalidation argument. |
-| 92 | Extend [graph replay](phases/phase-92/completion-audit.md) only with explicit typed anchors, steps, equality and termination rules for actual recursive reports. |
+| 92 | Extend [recursive lets](phases/phase-92/completion-audit.md) to general table reachability only with target-specific evidence for recursive SQL verification, types, equality and termination. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. |
-| 95 | Extend [DML and DDL review](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |
+| 95 | Extend [change blocks](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |
 | 96 | Recheck [reader evidence](phases/phase-96/completion-audit.md) against actual policy versions, grants and revocations for permitted projects. |
 | 97 | Use [finite event traces](phases/phase-97/completion-audit.md) to specify recovery, retention and delivery before considering continuous operation. |
 | 98 | Recheck [MCP review](phases/phase-98/route.md) when the CLI, protocol or disclosure rules change. |

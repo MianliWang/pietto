@@ -30,6 +30,7 @@ pub(crate) fn located(
 /// `ParseResult(ast=None, diagnostics=(diagnostic,))`.
 pub(crate) fn no_ast(diagnostic: Arc<Diagnostic>) -> ParseResult {
     ParseResult {
+        changes: Vec::new(),
         ast: None,
         nodes: pietto_ast::ast_nodes::Ast::new(),
         diagnostics: vec![diagnostic],

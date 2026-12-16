@@ -89,6 +89,90 @@ def same(emission: SqlEmission, argv: list[str]) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
+def test_recursive_let_preserves_rows_and_source_checks(
+    tmp_path: Path, dialect: str
+) -> None:
+    if dialect in TARGETS:
+        fixture = probe.fixture(dialect, "Q_values_rows", "top")
+        header = fixture["source"].split("query result:", 1)[0]
+        contract = json.loads(fixture["contract"])
+        table = "rows"
+    else:
+        target = duckdb if dialect == "duckdb" else sqlite
+        header, contract, table = target.HEADER, target.contract(), "orders"
+
+    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
+    options = single(dialect, kind="query")
+
+    def compile_report(text: str, *, physical: bool = False) -> dict[str, Any]:
+        inputs = contract if physical else contract | {"sources": []}
+        (tmp_path / "contract.json").write_text(json.dumps(inputs))
+        (tmp_path / "main.pietto").write_text(text)
+        return same(
+            compile_sql(tmp_path, **options),
+            space_argv(tmp_path, options, batch=False),
+        )
+
+    # Two parallel edges reach 2. Both paths continue to NULL and back
+    # to 1, but neither can follow the edge starting at NULL.
+    for mode, types, suffix, rows in [
+        ("distinct", "", "", ["1", "2", "None"]),
+        (
+            "all limit 2",
+            ", depth: Int",
+            ", depth",
+            ["1, 0", "2, 1", "2, 1", "None, 2", "1, 2", "None, 2", "1, 2"],
+        ),
+    ]:
+        start = "query result:\n    let walk:\n        "
+        end = f"    from walk\n    select vertex{suffix}\n"
+        graph = compile_report(
+            start
+            + f"""recursive union {mode}:
+            anchor 1
+            step 1, 2
+            step 1, 2
+            step 2, None
+            step 2, 1
+            step None, 9
+"""
+            + end
+        )
+        explicit = compile_report(
+            start
+            + f"values(vertex: Int | None{types}):\n"
+            + "".join(f"            {row}\n" for row in rows)
+            + end
+        )
+        assert graph["status"] == explicit["status"] == "VERIFIED"
+        assert graph["sql"] == explicit["sql"]
+        assert graph["columns"][0]["nullable"] is True
+        assert graph["request"]["contract"]["sources"] == []
+
+    walk = (
+        header
+        + f"""query result:
+    let walk:
+        recursive union all limit 2:
+            anchor {table}.id
+            step {table}.id, {table}.id
+    from walk
+    select vertex, depth
+"""
+    )
+    assert compile_report(walk)["status"] != "VERIFIED"
+    result = compile_report(walk, physical=True)
+    if dialect == "sqlite":
+        assert result["status"] == "BLOCKED"
+        assert any(b["code"] == "PIE-B1003" for b in result["blockers"])
+    else:
+        assert result["status"] == "VERIFIED"
+        assert result["sql"].count("UNION ALL") == 2
+        assert result["sql"].count("INNER JOIN") == 2
+        assert [c["label"] for c in result["columns"]] == ["vertex", "depth"]
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
 def test_a_package_root_is_compiled_as_the_command_compiles_it(
     tmp_path: Path, dialect: str
 ) -> None:

@@ -11,7 +11,7 @@ only, and from the native semantic catalogs, the string lists of
 generated classes'
 ``symbolicNames`` and ``literalNames``, and ``parser`` its ``ruleNames``, as
 they are: a token's type is its index in ``symbolicNames``, the parser's adding
-``INDENT``, ``DEDENT`` and ``CONSTANT_NAME``, while the lexer's
+layout tokens and contextual names for declarations and blocks, while the lexer's
 ``literalNames`` lists only the tokens of one literal, so from ``TRUE`` on its
 index is not a token type. ``builtins`` holds, sorted, the scalar functions of
 the closed signature catalog and the special ones, the built-in type names,

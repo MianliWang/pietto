@@ -10,7 +10,8 @@ use pietto_ast::ast_nodes::{
     ValuesRelationDef,
 };
 use pietto_ast::syntax_admission::{
-    MAX_RELATION_LETS, source_order, unadmitted_syntax_diagnostics,
+    MAX_RELATION_LETS, excess_relation_lets, recursive_let_owner, source_order,
+    unadmitted_syntax_diagnostics,
 };
 use pietto_diag::errors::Diagnostic;
 use pietto_semantic::_generated_names::generated_name;
@@ -21,7 +22,7 @@ use pyvalue::PyStr;
 
 use super::module_catalog::_relation_block_view;
 use super::module_relation_resolution::{
-    LET_NESTING_CODE, LET_NESTING_LIMIT, LET_UNREAD_CODE, let_depths,
+    LET_NESTING_CODE, LET_NESTING_LIMIT, LET_UNREAD_CODE, let_depths, let_issue_text,
 };
 use super::project_values::{_diagnostic, ProjectValuesRelation};
 use crate::py::TableDefOrQueryDefOrSetRelationDefOrValuesRelationDef as View;
@@ -163,15 +164,7 @@ pub fn lower_file_relations(
         };
         let block = ast.get(id).clone();
         if block.let_relations.len() > MAX_RELATION_LETS {
-            for id in block.let_relations.iter().skip(MAX_RELATION_LETS) {
-                errors.push(_diagnostic(
-                    &ast.get(*id).span,
-                    "PIE-S2357",
-                    &format!(
-                        "A table or query declares at most {MAX_RELATION_LETS} relation lets."
-                    ),
-                ));
-            }
+            errors.extend(excess_relation_lets(ast, &block));
             continue;
         }
         let before = errors.len();
@@ -189,7 +182,9 @@ pub fn lower_file_relations(
         for local in &block.let_relations {
             let node = ast.get(*local).clone();
             let symbol = &scope[&node.name];
-            result.locals.insert(symbol.clone(), node.name);
+            let display = recursive_let_owner(ast, &block, &node.span)
+                .map_or(node.name, |owner| owner.name.clone());
+            result.locals.insert(symbol.clone(), display);
             let body = bind_locals(ast, node.body, &scope, &block.span);
             let view = _relation_block_view(
                 ast,
@@ -278,17 +273,13 @@ fn local_scope(
     for (i, &id) in (0_i64..).zip(&block.let_relations) {
         let local = ast.get(id);
         let name = &local.name;
-        if let Some(&depth) = depths.get(&i).filter(|depth| **depth > LET_NESTING_LIMIT) {
-            let message = format!(
-                "Let relation {name} is nested {depth} query blocks deep; the limit is {LET_NESTING_LIMIT}."
-            );
-            errors.push(_diagnostic(&local.span, LET_NESTING_CODE, &message));
+        let depth = depths.get(&i).copied().unwrap_or(0);
+        if depth > LET_NESTING_LIMIT {
+            let (message, at) = let_issue_text(ast, Some(block), &local.span, name, depth);
+            errors.push(_diagnostic(at, LET_NESTING_CODE, &message));
         } else if !edges.iter().any(|&(_, target)| target == i) {
-            unread.push(_diagnostic(
-                &local.span,
-                LET_UNREAD_CODE,
-                &format!("Let relation {name} is never read."),
-            ));
+            let (message, at) = let_issue_text(ast, Some(block), &local.span, name, depth);
+            unread.push(_diagnostic(at, LET_UNREAD_CODE, &message));
         }
     }
     scope

@@ -1977,9 +1977,9 @@ cells = [
     "api.cli::unknown-command::cli/none::E0",
 ]
 match = { count = 20, ids_sha256 = "edf78fe2e13cb5ae542ed016418523bc2ea4c036a7a54b6bb7e006650315c68e" }
-approved = { by = "lead", record = "Phase84 S2, X03 and C02, PL.161 (1) and (2), combined review 2026-12-13 and ED.06 query report review 2026-12-14" }
-authority = "Phase84 Gate 1 (Q1 = C), S2, EQ2 A and EQ6 A, and the ED.06 decision in docs/decisions.md. See docs/project-package.md, docs/spec/dbt-export-v1.md, docs/spec/cube-export-v1.md and docs/spec/capability-report-v1.md"
-reason = "The main parser adds fetch, export-dbt, export-cube and capabilities. Its usage and invalid choice messages list {check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities}. The top-level help includes all four commands. Exit codes are unchanged."
+approved = { by = "lead", record = "Phase84 S2, X03 and C02, PL.161 (1) and (2), combined review 2026-12-13, ED.06 query report review 2026-12-14 and Phase95 change SQL review 2026-12-16" }
+authority = "Phase84 Gate 1 (Q1 = C), S2, EQ2 A and EQ6 A, ED.06 and docs/decisions.md#changes-and-recursive-queries-december-16-2026. See docs/project-package.md, docs/spec/dbt-export-v1.md, docs/spec/cube-export-v1.md, docs/spec/capability-report-v1.md and docs/spec/cli-json-v1.md#emit-change"
+reason = "The main parser adds fetch, export-dbt, export-cube, capabilities and emit-change. Its usage and invalid choice messages list {check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities,emit-change}. The top-level help includes all five commands. Exit codes are unchanged."
 
 [[row]]
 id = "RG-P86-1"

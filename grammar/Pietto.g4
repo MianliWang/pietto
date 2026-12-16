@@ -3,13 +3,15 @@ grammar Pietto;
 tokens {
     INDENT,
     DEDENT,
-    CONSTANT_NAME
+    CONSTANT_NAME,
+    CHANGE, CREATE, ALTER, ADD, COLUMN, RENAME, TO, DROP, INSERT, INTO,
+    UPDATE, SET, DELETE, RECURSIVE, ANCHOR, STEP
 }
 
 // A run of blank lines belongs to exactly one NEWLINE loop, so no decision
 // reads ahead over the whole run again for each of its lines.
 script
-    : NEWLINE* ((definition | relationshipDefinition | relationshipTemplate | moduleStatement | constantDefinition) NEWLINE*)* EOF
+    : NEWLINE* ((definition | relationshipDefinition | relationshipTemplate | moduleStatement | constantDefinition | changeDefinition) NEWLINE*)* EOF
     ;
 
 definition
@@ -294,7 +296,7 @@ queryHeader
 
 // A relation let is one level deep; only its body may start with captures.
 letRelationDefinition
-    : LET identifier COLON NEWLINE NEWLINE* INDENT (captureClause NEWLINE*)* (tableBody | setOperationBody | valuesBody) DEDENT
+    : LET identifier COLON NEWLINE NEWLINE* INDENT ((captureClause NEWLINE*)* (tableBody | setOperationBody | valuesBody) | recursiveBody) DEDENT
     ;
 
 captureClause
@@ -832,6 +834,60 @@ literal
     | FALSE
     | NULL
     | NONE
+    ;
+
+// Contextual tokens preserve existing query identifiers. The parser API
+// marks statement words only inside a top-level change block. A change
+// never enters a table, query body, import or export.
+changeDefinition
+    : CHANGE identifier COLON NEWLINE NEWLINE* INDENT changeStatement (changeStatement | NEWLINE)* DEDENT
+    ;
+
+changeStatement
+    : CREATE TABLE changeRelation COLON (identifier NEWLINE | NEWLINE NEWLINE* INDENT changeColumn (changeColumn | NEWLINE)* DEDENT)
+    | ALTER TABLE changeRelation (ADD COLUMN changeColumn | RENAME COLUMN fieldName TO fieldName NEWLINE)
+    | DROP TABLE changeRelation NEWLINE
+    | INSERT INTO changeRelation COLON NEWLINE NEWLINE* INDENT changeAssignment (changeAssignment | NEWLINE)* DEDENT
+    | UPDATE changeRelation COLON NEWLINE NEWLINE* INDENT SET changeAssignment (SET changeAssignment | NEWLINE)* changePredicate NEWLINE* DEDENT
+    | DELETE FROM changeRelation COLON NEWLINE NEWLINE* INDENT changePredicate NEWLINE* DEDENT
+    ;
+
+changeRelation
+    : fieldName (DOT fieldName)?
+    ;
+
+changeColumn
+    : fieldName COLON typeExpression NEWLINE
+    ;
+
+changeAssignment
+    : fieldName ASSIGN changeLiteral NEWLINE
+    ;
+
+changePredicate
+    : WHERE fieldName (EQ changeLiteral | IS NOT? NONE) NEWLINE
+    ;
+
+changeLiteral
+    : MINUS? NUMBER | STRING | TRUE | FALSE | NONE
+    ;
+
+// Explicit recursive graph steps are local to a relation let. The empty
+// anchor or step marker must stand alone. Only ALL accepts a depth limit.
+recursiveBody
+    : RECURSIVE UNION setQuantifier (LIMIT NUMBER)? COLON NEWLINE NEWLINE* INDENT recursiveAnchor (NEWLINE* recursiveAnchor)* NEWLINE* recursiveStep (NEWLINE* recursiveStep)* NEWLINE* DEDENT
+    ;
+
+recursiveAnchor
+    : ANCHOR recursiveValue? NEWLINE
+    ;
+
+recursiveStep
+    : STEP (recursiveValue COMMA recursiveValue)? NEWLINE
+    ;
+
+recursiveValue
+    : MINUS? NUMBER | NONE | identifier DOT fieldName
     ;
 
 TYPE: 'type';

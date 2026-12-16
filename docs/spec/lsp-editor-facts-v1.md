@@ -99,6 +99,7 @@ The first definition-capable facts are only these exact resolution paths:
 
 | Context | Use | Exact target |
 | --- | --- | --- |
+| Single file or schema-v2 project | the shape name in `create table sales: Sale` inside a `change` | the same file's unique validated shape declaration, only if the snapshot also retains that exact declaration and range. Hover `shape Sale` |
 | Single file | `FromClause.span` | `SemanticModel.from_resolutions[from_clause]`, then that authored declaration's span. A block-local relation and the internal source of a typed VALUES body have no hover or definition target. |
 | Single file | `TypeExpr.span` at occurrence 0 | `SemanticModel.type_resolutions[type_expr].definition`; a builtin or unresolved type has no target |
 | Single file | a JOIN relation's field read: the span of a `NameExpr` or `DottedNameExpr` at occurrence 0 | `SemanticModel.relation_joins[relation].field_reads[expression]`, which names the input and its field; when that input is a `SourceDef`, the `RowField.definition` of that field in `source_row_schemas`, the shape field's span; another input has no target. Hover `field NAME` |
@@ -124,6 +125,12 @@ Document symbols list retained named top-level declarations in authored source o
 Until a separate source-range fact exists, both `range` and `selectionRange`
 are the declaration's full span. Symbols have no definition target merely
 because they are shown.
+
+A checked `change` appears in the same order as queries, sources and shapes.
+Its symbol has kind 5, detail `change NAME` in hierarchical results and the
+full authored block range. The statements inside it, physical table and
+column names, and literal values contribute no symbols or navigation targets.
+These facts neither describe a live database nor authorize execution.
 
 ## Workspace symbols and document links
 
@@ -367,9 +374,12 @@ included.
 
 ## Performance and verification
 
-Facts are projected at most once per existing analysis: from a single file's
-successful check, or from a project's final pass when it does not stop. The
-projection is bounded by the checked modules' declaration, exact-resolution
+Each successful single-file check or retained project module contributes
+one set of facts. Change declarations and shape references are detached
+during the existing parse of the selected text, including any valid overlay.
+Only the final pass can retain them. A retry discards the preceding pass's
+facts and no additional parse or file read is needed. The projection is
+bounded by the checked modules' declaration, exact-resolution
 and import statement occurrences. Each fact request performs only current-epoch
 lookups, and a workspace symbol request one pass over the current snapshots:
 zero parse, semantic-analysis, project-check, or IR calls. That pass looks up

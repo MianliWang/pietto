@@ -483,6 +483,7 @@ def test_cli_subcommands_and_compiler_wrappers_are_exact(
         "export-dbt",
         "export-cube",
         "capabilities",
+        "emit-change",
     ]
 
 

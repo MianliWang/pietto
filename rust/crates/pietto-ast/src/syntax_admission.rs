@@ -18,10 +18,10 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use crate::ast_nodes::{
     Ast, AuthoredJoinKind, BlockRelationDef, CallExpr, CollectRelationExpr, ConstantDef,
-    Definition, Expr, FieldValue, FromClause, Id, JoinClause, LetBinding, ModuleDeclarationKind,
-    NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind, QueryDef, QueryLetDeclaration,
-    QueryParameter, RelationBody, RelationshipMetadata, Script, SelectBody, SelectFrom, SelectItem,
-    Span, TableDef, TableFunctionFromClause, WindowExpr, category,
+    Definition, Expr, FieldValue, FromClause, Id, JoinClause, LetBinding, LetRelationDef,
+    ModuleDeclarationKind, NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind, QueryDef,
+    QueryLetDeclaration, QueryParameter, RelationBody, RelationshipMetadata, Script, SelectBody,
+    SelectFrom, SelectItem, Span, TableDef, TableFunctionFromClause, WindowExpr, category,
 };
 
 macro_rules! explicit_modules {
@@ -152,6 +152,61 @@ pub const BODY_ONLY: [NodeKind; 3] = [
 /// `_MAX_RELATION_LETS` (D70.07): one table or query declares at most this
 /// many relation lets.
 pub const MAX_RELATION_LETS: usize = 64;
+
+/// A generated layer has the span of a recursive clause inside exactly one
+/// written let of the same block. This is for display only, never resolution.
+#[must_use]
+pub fn recursive_let_owner<'a>(
+    ast: &'a Ast,
+    block: &BlockRelationDef,
+    span: &Span,
+) -> Option<&'a LetRelationDef> {
+    if span.occurrence == 0 {
+        return None;
+    }
+    let mut owners = block
+        .let_relations
+        .iter()
+        .map(|&id| ast.get(id))
+        .filter(|item| {
+            let outer = &item.span;
+            outer.occurrence == 0
+                && outer.path == span.path
+                && (outer.line, outer.column) <= (span.line, span.column)
+                && (span.end_line, span.end_column) <= (outer.end_line, outer.end_column)
+        });
+    let owner = owners.next()?;
+    owners.next().is_none().then_some(owner)
+}
+
+/// Keep the expansion budget and one diagnostic per excess relation.
+pub fn excess_relation_lets<'a>(
+    ast: &'a Ast,
+    block: &'a BlockRelationDef,
+) -> impl Iterator<Item = Arc<Diagnostic>> + 'a {
+    block
+        .let_relations
+        .iter()
+        .enumerate()
+        .skip(MAX_RELATION_LETS)
+        .map(|(index, &id)| {
+            let span = &ast.get(id).span;
+            let message =
+                format!("A table or query declares at most {MAX_RELATION_LETS} relation lets.");
+            if let Some(owner) = recursive_let_owner(ast, block, span) {
+                // Layers of one let share a location. Their distinct positions
+                // keep project diagnostic deduplication from erasing them.
+                let detail = format!(
+                    "{message} Expanding {} adds relation let {}.",
+                    owner.name,
+                    index + 1
+                );
+                diagnostic("PIE-S2357", &detail, &owner.span, None)
+            } else {
+                diagnostic("PIE-S2357", &message, span, None)
+            }
+        })
+}
 
 /// `explicit_modules_admits`: whether `EXPLICIT_MODULES` admits one gated
 /// family.
@@ -716,7 +771,11 @@ pub fn unadmitted_syntax_diagnostics(
                 && explicit_modules_admits(kind)
                 && (body || !BODY_ONLY.contains(&kind))
                 || single_file && kind == NodeKind::FunctionDef;
-            if !admitted {
+            // A recursive let lowers to auxiliary lets and/or VALUES. Only the
+            // outer let was written. Report its own admission error once.
+            let generated = span.occurrence != 0
+                && matches!(kind, NodeKind::LetRelationDef | NodeKind::ValuesBody);
+            if !admitted && !generated {
                 if single_file && kind == NodeKind::QueryParameter {
                     let (code, message, hint) = SINGLE_FILE_PARAMETER;
                     found.push(diagnostic(code, message, span, Some(hint)));
@@ -788,16 +847,7 @@ pub fn unadmitted_syntax_diagnostics(
             .cast::<BlockRelationDef>(raw)
             .filter(|_| explicit_modules)
         {
-            found.extend(
-                ast.get(id).let_relations.iter().skip(MAX_RELATION_LETS).map(|&let_id| {
-                    diagnostic(
-                        "PIE-S2357",
-                        &format!("A table or query declares at most {MAX_RELATION_LETS} relation lets."),
-                        &ast.get(let_id).span,
-                        None,
-                    )
-                }),
-            );
+            found.extend(excess_relation_lets(ast, ast.get(id)));
         }
         let body = (body || Body::admits(kind)) && kind != NodeKind::TypeExpr;
         let header = if explicit_modules && admitted_header(ast, raw) {

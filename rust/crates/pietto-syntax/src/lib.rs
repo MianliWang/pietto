@@ -16,6 +16,7 @@
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 
 pub mod ast_builder;
+pub mod change;
 pub mod cst;
 pub mod follow;
 pub mod frames;

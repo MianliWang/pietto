@@ -50,7 +50,9 @@ would change the answer. An empty anchor and an anchor containing one NULL
 also differ.
 
 Use [finite graph replay](../../tools/pietto-review/GRAPH.md) to inspect these cases.
-A future recursive relation needs an explicit anchor, a typed step,
+Use a [recursive let](../language.md#recursive-relation-lets) for a literal
+graph or a bounded walk over integer columns. A more general recursive
+relation needs an explicit anchor, a typed step,
 per-column type and nullability convergence, a row equality rule and a
 termination policy for each target. Preserve multiplicity in provenance.
 A recursion bound in a parser cannot establish termination of the query.
@@ -111,3 +113,24 @@ or distribute an export on the strength of column equality.
   for a new directory. Reconcile partial or unknown outcomes before a
   retry. This grants no authority to change the source project, execute
   queries, switch consumers, publish or deploy.
+
+## Who owns execution?
+
+For a migration, write down what must still be true after the process
+that compiled the query exits. Assign each guarantee to a named owner
+before replacing the existing report.
+
+| Example | What Pietto can check or generate | What still needs an execution owner |
+| --- | --- | --- |
+| Which orders can be reached in three links? | A [bounded walk](../language.md#recursive-relation-lets) using joins | The selected database evaluates it against its own snapshot. |
+| Which orders can be reached at any distance in a live table? | Preserve the legacy query pending verification of native recursive SQL. | The database needs defined cycle, type and resource behavior. An arbitrary depth could lose rows. |
+| Which customers have no orders across two stores? | [Compare snapshots and reader evidence](../../tools/pietto-review/PLAN.md) | An existing integration job must establish a common snapshot, transport the data and enforce access. |
+| Has a backfill already changed an order? | Show a [change](../spec/cli-json-v1.md#emit-change) with the predicate and target spelled out. | A migration system must resolve the object, own transactions and reconcile a lost acknowledgement before retrying. |
+| Is a five-minute total final after a late order? | [Replay a finite event trace](../../tools/pietto-review/STREAM.md) | A stream processor owns offsets, watermarks, state retention, restarts and output delivery. |
+
+Before proposing a new service, reproduce the missing guarantee on a
+real workload. Test the existing owner's recovery when a process stops
+between writing output and recording progress. If the owner can recover,
+keep that responsibility there. Otherwise document the smallest missing
+operation, the evidence for detecting success, who may retry it and how
+to recover an ambiguous outcome.

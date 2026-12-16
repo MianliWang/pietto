@@ -29,6 +29,16 @@ same customer. The single result row has `customer_id = 1` and `paid = 750` cent
 pietto emit-sql examples/queries/paid_customers.pietto --dialect postgres
 ```
 
+[Reachable vertices](queries/reachable.pietto) visits vertex 4 by two
+paths and returns it once. [Review changes](queries/review_changes.pietto)
+uses one shape in a change and in a separate query. The second command
+shows the statements in order. Neither command connects to a database.
+
+```bash
+pietto emit-sql examples/queries/reachable.pietto --dialect postgres
+pietto emit-change examples/queries/review_changes.pietto --name prepare_tickets --dialect postgres
+```
+
 For individual language features, see [types](basic/types.pietto),
 [checking a decimal amount](shapes/order.pietto), [unique keys](shapes/user_uniques.pietto) and
 [reusing grouped results](queries/aggregate_composition.pietto).

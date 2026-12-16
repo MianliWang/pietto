@@ -363,7 +363,23 @@
       "UNKNOWN",
       "INDENT",
       "DEDENT",
-      "CONSTANT_NAME"
+      "CONSTANT_NAME",
+      "CHANGE",
+      "CREATE",
+      "ALTER",
+      "ADD",
+      "COLUMN",
+      "RENAME",
+      "TO",
+      "DROP",
+      "INSERT",
+      "INTO",
+      "UPDATE",
+      "SET",
+      "DELETE",
+      "RECURSIVE",
+      "ANCHOR",
+      "STEP"
     ],
     "literalNames": [
       "<INVALID>",
@@ -626,7 +642,18 @@
       "softKeyword",
       "identifier",
       "callSuffix",
-      "literal"
+      "literal",
+      "changeDefinition",
+      "changeStatement",
+      "changeRelation",
+      "changeColumn",
+      "changeAssignment",
+      "changePredicate",
+      "changeLiteral",
+      "recursiveBody",
+      "recursiveAnchor",
+      "recursiveStep",
+      "recursiveValue"
     ]
   },
   "builtins": {

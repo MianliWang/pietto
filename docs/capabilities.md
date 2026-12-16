@@ -7,6 +7,13 @@ separately. For `BIGINT`, `NUMERIC` and `DECIMAL` columns, see
 [choosing numeric types](numeric-types.md) for the source type, storage
 and aggregate result on each target.
 
+[Recursive lets](language.md#recursive-relation-lets) accept literal graphs
+on single-file PostgreSQL and all four explicit-module project targets.
+Bounded walks over source columns also need project set operations and
+exclude SQLite. [Change blocks](language.md#change-blocks) are checked
+with the file. Only [`emit-change`](spec/cli-json-v1.md#emit-change)
+reports their SQL, with an explicit choice of any of the four dialects.
+
 This page shows, for each feature family, whether `check` accepts it and
 `emit-sql` emits it in a single file (`check FILE`, `emit-sql FILE --dialect
 ...`) and in an explicit-module project (`schema_version = 2`,

@@ -2803,3 +2803,24 @@ scope supersedes the earlier limits on these developer tools.
   on finite local inputs. Compare [provider](phases/phase-94/route.md)
   and [reader](phases/phase-96/route.md) evidence for one report. These
   experiments require no running service, transport or credentials.
+
+## Changes and recursive queries, December 16, 2026
+
+The owner chose ordinary Pietto files for both features. A separate
+migration language would duplicate shape definitions and complicate
+editor review. Keep a typed, file-local [change](language.md#change-blocks)
+alongside the query tree. Select exactly one block with
+[`emit-change`](spec/cli-json-v1.md#emit-change). No change is a query,
+an execution plan, an importable relation or a capability of the read-only
+MCP adapter. Accept the top-level command list and help differences in
+RG-P84-1 after reviewing its 20 invocations. No exit status changed.
+
+Use [explicit anchor and step](language.md#recursive-relation-lets).
+Vertex equality over a finite literal graph permits a fixed point.
+Keeping every walk requires a depth chosen by the author. Reuse checked
+VALUES and finite joins for the first forms. Generating native recursive
+CTEs for general sources would also require an extension of query
+verification and per-target evidence about type convergence, equality
+and stopping. Until then, refuse unbounded table walks. These choices
+leave execution, transaction management and durable event delivery with
+their existing owners.

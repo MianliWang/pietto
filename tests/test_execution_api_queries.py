@@ -189,6 +189,30 @@ def facts(query):
     )
 
 
+def test_change_cannot_be_compiled_as_an_executable_query(tmp_path):
+    project = api.write_example(tmp_path)
+    main = project / "main.pietto"
+    before = compiled(project)
+    with main.open("a", encoding="utf-8") as stream:
+        stream.write("\nchange retire:\n    drop table obsolete\n")
+    after = compiled(project)
+    assert facts(after) == facts(before)
+    assert json.loads(after.emission)["sql"] == json.loads(before.emission)["sql"]
+    assert refused(compiled, project, kind="change") == (
+        "PIE-R1002",
+        "PUBLIC_COMPILE_ARGUMENT",
+    )
+    with pytest.raises(execution.CompileRejected):
+        execution.compile_query(
+            project,
+            module="main.pietto",
+            kind="query",
+            name="retire",
+            dialect="postgres",
+            emission_contract="contract.json",
+        )
+
+
 @pytest.fixture(scope="module")
 def example(tmp_path_factory):
     return api.write_example(tmp_path_factory.mktemp("execution-queries"))

@@ -2389,6 +2389,126 @@ query order_prices:
 - `asof` stays an ordinary name everywhere else: `select asof = orders.id` is
   a valid output.
 
+## Change blocks
+
+A `change` names a sequence of SQL statements for review. A file can
+contain both a change and a query, as in
+[review changes](../examples/queries/review_changes.pietto). The query
+still needs an explicit source. A table created by a change does not
+become a source, and compiling or running a query never runs a change.
+
+```pietto
+shape Ticket:
+    id: Int
+    closed: Bool
+
+change prepare:
+    create table tickets: Ticket
+    alter table tickets add column note: Text | None
+    alter table tickets rename column note to memo
+    insert into tickets:
+        id = 1
+        closed = False
+    update tickets:
+        set memo = "Reviewed"
+        set closed = True
+        where id == 1
+    delete from tickets:
+        where memo is None
+```
+
+Each change has a unique name within its file and 1 to 256 statements.
+Check statements in order within that block. A second change cannot
+assume the first has run. A table may have one namespace, as in
+`app.tickets`. Use a consistent qualification for the same table name.
+Physical names start with a lowercase ASCII letter and contain up to 63
+lowercase ASCII letters, digits or underscores.
+
+- Use a plain shape declared in the same file or put indented column
+  declarations under `create table tickets:`. Use `Int`, `Bool` or
+  `Text` and add `| None` for a nullable column. A shape with derived
+  values, constraints, annotations, keys or indexes cannot define a
+  change table. A newly added column must allow NULL.
+- An insert supplies one row. Set each column once and supply all known
+  required columns. Values are signed 64-bit decimal integers without
+  separators or leading zeros, `True`, `False`, double-quoted text without
+  backslashes or control characters, or `None` for NULL.
+- An update has one or more `set` lines. An update or delete needs one
+  `where` comparing a column to a non-NULL literal with `==`, or testing
+  `is None` or `is not None`. Use a column declared earlier in this
+  block by `create table` or `add column`, following any rename.
+  `is not None` on a required column is refused. A valid predicate can
+  still match every row. Text equality follows the database collation.
+- `drop table tickets` removes the table and its data if executed.
+  A dropped table must be recreated before further use in this block.
+  A reference to a pre-existing table is an external requirement.
+  Its existing columns and constraints are unverified.
+
+`check` validates the file. Use [`emit-change`](spec/cli-json-v1.md#emit-change)
+to inspect one change for a selected dialect. SQL includes literal values.
+Review the actual schema, search path, temporary objects, triggers, permissions,
+affected rows and transaction behavior with the database owner. The compiler
+does not open the database or apply the SQL.
+
+## Recursive relation lets
+
+Use a recursive `let` for a graph walk inside a relation. Choose what
+constitutes one output row. In [reachable](../examples/queries/reachable.pietto),
+two paths reach vertex 4 and an edge returns to the start. With
+`recursive union distinct:`, each reached vertex appears once. The
+result is the single column `vertex`. Expansion stops when no new
+vertex appears. A depth limit would change this question and is refused.
+
+```pietto
+query paths:
+    let walk:
+        recursive union all limit 2:
+            anchor 1
+            step 1, 2
+            step 1, 3
+            step 2, 4
+            step 3, 4
+    from walk
+    select vertex, depth
+```
+
+This query returns five rows. The anchor has depth 0, the two intermediate
+vertices have depth 1 and both visits to vertex 4 have depth 2. `union all`
+requires an inclusive maximum depth. Every matching edge for every incoming
+row contributes a row. Duplicate anchors and parallel edges count. Cycles
+can grow the result quickly. Write `order by` to request a result order.
+
+Write all `anchor` lines before the `step` lines. A step lists the source
+and destination in that order. Literal vertices are signed 64-bit integers
+or `None`. An empty `anchor` or `step` line alone denotes no anchors or
+no edges, respectively. An anchor of `None` produces one NULL. NULLs
+deduplicate together, but a NULL never matches an edge by equality.
+The literal result has `vertex: Int | None` and, for `all`, `depth: Int`.
+The compiler builds typed VALUES. It accepts up to 4,096 anchors and 4,096
+edges per graph, depth 0 through 256, and at most 1,000 expanded rows per
+graph and 4,096 per file. Exceeding a limit fails the whole check.
+
+In an explicit-module project an alternative to literal input is one
+`anchor seeds.id` and one `step edges.src, edges.dst`. Declare both
+sources and their shapes in that file. Use direct `Int` or `Int | None`
+fields. Only `union all limit N` with N from 0 through 8 is available
+for this form. The compiler generates one layer per depth using joins and
+`UNION ALL`, including a checked, empty step at depth zero. A file allows
+up to 64 generated auxiliary relations. A table walk uses the larger
+of two or N + 1 layers. An empty literal result uses one helper relation.
+These layers count towards the existing 64 local relations per declaration
+and 16 nested reads. Diagnostics refer back to the written let.
+These limits bound compilation. The number of matching rows still
+depends on the data. Schema declarations
+cannot prove how far distinct reachability must traverse a table. Such a
+request fails without guessing a limit.
+
+Literal walks use the usual local relation rules for single-file PostgreSQL
+and explicit-module PostgreSQL, MySQL, DuckDB and SQLite projects. Table
+walks require the set operations available to the first three project
+targets. Ordinary cyclic bindings, arbitrary recursive functions and
+mixed table and literal graphs remain outside this syntax.
+
 ## Relation blocks and relation references
 
 ### Typed VALUES and local relations in a single file

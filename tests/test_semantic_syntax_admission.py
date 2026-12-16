@@ -543,3 +543,77 @@ def test_file_relation_lets_bound_the_longest_forward_path(tmp_path: Path) -> No
     assert not _diagnostics(tmp_path, chain(16))
     assert _located(_diagnostics(tmp_path, chain(17))) == [("PIE-S2360", 50, 5)]
     assert _located(_diagnostics(tmp_path, chain(65))) == [("PIE-S2357", 194, 5)]
+
+
+def test_unsupported_walk_reports_only_the_authored_let(tmp_path: Path) -> None:
+    source = """shape Edge:
+    src: Int
+    dst: Int
+source edges: Edge = postgres.table("app.edges")
+query result:
+    let walk:
+        recursive union all limit 3:
+            anchor edges.src
+            step edges.src, edges.dst
+    from walk
+    select vertex, depth
+"""
+    assert _located(_diagnostics(tmp_path, source)) == [("PIE-S2345", 6, 5)]
+    empty = source.replace(" edges.src, edges.dst", "").replace(" edges.src", "")
+    path = cli.source(tmp_path, empty)
+    run = cli.run("explain", path.name, "--format", "json", cwd=tmp_path)
+    assert _located(run.json["diagnostics"]) == [("PIE-S2345", 6, 5)]
+
+
+def test_recursive_layers_keep_the_depth_budget_and_name_the_authored_let(
+    tmp_path: Path,
+) -> None:
+    source = """shape Edge:
+    src: Int
+    dst: Int
+source edges: Edge = postgres.table("app.edges")
+query result:
+    let walk:
+        recursive union all limit 8:
+            anchor edges.src
+            step edges.src, edges.dst
+"""
+
+    def chain(prefix: str, count: int) -> str:
+        previous = "walk"
+        for i in range(count):
+            prefix += f"    let x{i}:\n        from {previous}\n        select vertex, depth\n"
+            previous = f"x{i}"
+        return f"{prefix}    from {previous}\n    select vertex, depth\n"
+
+    expected = [
+        (
+            "PIE-S2360",
+            "An expanded layer of let relation walk is nested 17 query blocks "
+            "deep; the limit is 16.",
+            6,
+            5,
+        )
+    ]
+    # Nine source layers and one authored let leave space for six readers.
+    assert not _project_diagnostics(tmp_path, chain(source, 6))
+    assert _described(_project_diagnostics(tmp_path, chain(source, 7))) == expected
+    # Empty literals expand to a filtered placeholder and the authored let.
+    empty = source.replace(" edges.src, edges.dst", "").replace(" edges.src", "")
+    assert not _diagnostics(tmp_path, chain(empty, 14))
+    for check in (_diagnostics, _project_diagnostics):
+        assert _described(check(tmp_path, chain(empty, 15))) == expected
+    emitted = cli.emit_sql(tmp_path, chain(empty, 15), "postgres", "--format", "json")
+    assert _described(emitted.json["diagnostics"]) == expected
+
+    # Both the placeholder and walk cross the cap, at one authored location.
+    lets = "".join(f"    let v{i}:\n        values(id: Int)\n" for i in range(64))
+    excess = empty.replace("    let walk:", lets + "    let walk:")
+    for check in (_diagnostics, _project_diagnostics):
+        unread = check(tmp_path, empty + "    from edges\n    select src, dst\n")
+        assert _described(unread) == [
+            ("PIE-S2359", "Let relation walk is never read.", 6, 5)
+        ]
+        diagnostics = check(tmp_path, chain(excess, 0))
+        assert _located(diagnostics) == [("PIE-S2357", 134, 5)] * 2
+        assert "Expanding walk adds relation let 65." in diagnostics[0]["message"]

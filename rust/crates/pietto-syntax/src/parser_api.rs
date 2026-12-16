@@ -38,6 +38,7 @@ pub const _MAX_NON_EOF_TOKENS: usize = 200_000;
 /// the result's identity.
 #[derive(Debug)]
 pub struct ParseResult {
+    pub changes: Vec<crate::change::Change>,
     pub ast: Option<Id<Script>>,
     pub nodes: Ast,
     pub diagnostics: Vec<Arc<Diagnostic>>,
@@ -328,6 +329,7 @@ fn result(outcome: Outcome, path: Option<pyvalue::PyStr>) -> ParseResult {
     };
     let ast = root.map(|raw| nodes.cast::<Script>(raw).expect("the root is a Script"));
     ParseResult {
+        changes: outcome.changes,
         ast,
         nodes,
         diagnostics,
@@ -376,6 +378,7 @@ impl Diag {
 /// One parse's stages: raw tokens, the parser's token list, the AST tree
 /// and the diagnostics.
 pub struct Outcome {
+    pub changes: Vec<crate::change::Change>,
     /// Raw lexer tokens (None when nothing was lexed) and the budget flag.
     pub lex: Option<Vec<Tok>>,
     pub budget_exceeded: bool,
@@ -398,6 +401,7 @@ impl Outcome {
             ptoks: None,
             headers: Vec::new(),
             src: String::new(),
+            changes: Vec::new(),
             ast: None,
             tree: None,
             diags,
@@ -449,6 +453,7 @@ pub fn _parse_source(
             budget_exceeded: true,
             ptoks: None,
             headers: Vec::new(),
+            changes: Vec::new(),
             ast: None,
             tree: None,
             diags: vec![Diag::at(
@@ -533,6 +538,7 @@ pub fn _parse_source(
             budget_exceeded: false,
             ptoks: None,
             headers: Vec::new(),
+            changes: Vec::new(),
             ast: None,
             tree: None,
             diags: source_ordered(all),
@@ -572,11 +578,13 @@ pub fn _parse_source(
             i += 1;
         }
     }
+    contextual_blocks(&mut out, &src);
     let mut outcome = Outcome {
         lex: Some(raw),
         budget_exceeded: false,
         ptoks: Some(out),
         headers,
+        changes: Vec::new(),
         ast: None,
         tree: None,
         diags: Vec::new(),
@@ -1074,6 +1082,15 @@ pub fn finish(
             return;
         }
     }
+    let changes = match crate::change::build(&c, root, path) {
+        Ok(changes) => changes,
+        Err(errors) => {
+            let mut all = ordered;
+            all.extend(errors);
+            out.diags = source_ordered(all);
+            return;
+        }
+    };
     let mut b = B::new(&c, path, !reading.modern);
     let built = b.script(root);
     if let Some(deepest) = b.deep {
@@ -1092,6 +1109,7 @@ pub fn finish(
             }
             out.diags = source_ordered(d);
             out.ast = Some(ast);
+            out.changes = changes;
             out.tree = Some(nodes);
         }
         Err(e) => {
@@ -1221,4 +1239,95 @@ pub fn source_declares_concat(source: &str) -> bool {
     let lexed = lex(source, _MAX_NON_EOF_TOKENS);
     lexed.over_budget.is_none()
         && pietto_diag::errors::declares_concat(&diag_tokens(&lexed.tokens, source))
+}
+
+// Mark only structural words in the new blocks. The lexer still emits
+// IDENTIFIER for the same spelling in fields, assignments and ordinary queries.
+fn contextual_blocks(tokens: &mut [Tok], src: &str) {
+    let mut change = false;
+    let mut recursive = false;
+    let mut depth = 0usize;
+    for mut line in tokens.split_mut(|token| token.ty == NEWLINE) {
+        while let Some(first) = line.first() {
+            match first.ty {
+                INDENT => depth += 1,
+                DEDENT => {
+                    depth = depth.saturating_sub(1);
+                    recursive &= depth >= 3;
+                }
+                _ => break,
+            }
+            line = &mut line[1..];
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if depth == 0 {
+            change = line[0].ty == IDENTIFIER
+                && line[0].text(src) == "change"
+                && line.get(1).is_some_and(|t| t.ty != COLON);
+            if change {
+                line[0].ty = CHANGE;
+            }
+            continue;
+        }
+        if line[0].ty != IDENTIFIER {
+            continue;
+        }
+        let mark = |line: &mut [Tok], index: usize, name: &str, token: u16| {
+            if let Some(t) = line.get_mut(index)
+                && t.ty == IDENTIFIER
+                && t.text(src) == name
+            {
+                t.ty = token;
+            }
+        };
+        let word = line[0].text(src);
+        if change && depth == 1 {
+            line[0].ty = match word {
+                "create" => CREATE,
+                "alter" => {
+                    let op = if line.get(3).is_some_and(|t| t.ty == DOT) {
+                        5
+                    } else {
+                        3
+                    };
+                    match line.get(op).map(|t| t.text(src)) {
+                        Some("add") => mark(line, op, "add", ADD),
+                        Some("rename") => {
+                            mark(line, op, "rename", RENAME);
+                            mark(line, op + 3, "to", TO);
+                        }
+                        _ => {}
+                    }
+                    mark(line, op + 1, "column", COLUMN);
+                    ALTER
+                }
+                "drop" => DROP,
+                "insert" => {
+                    mark(line, 1, "into", INTO);
+                    INSERT
+                }
+                "update" => UPDATE,
+                "delete" => DELETE,
+                _ => continue,
+            };
+        } else if change
+            && depth == 2
+            && word == "set"
+            && line.get(1).is_some_and(|t| !matches!(t.ty, ASSIGN | COLON))
+        {
+            line[0].ty = SET;
+        } else if !change
+            && depth == 2
+            && word == "recursive"
+            && line.get(1).is_some_and(|t| t.ty == UNION)
+        {
+            line[0].ty = RECURSIVE;
+            recursive = true;
+        } else if recursive && depth == 3 {
+            mark(line, 0, "anchor", ANCHOR);
+            mark(line, 0, "step", STEP);
+        }
+    }
 }

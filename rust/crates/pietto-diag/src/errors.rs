@@ -578,12 +578,20 @@ fn out_of_order(clause: &str) -> String {
 /// `_expected_display`: name an expected-token set briefly, categories first,
 /// then tokens.
 fn expected_display(expected: &TokenSet) -> String {
+    // TRUE and FALSE have no single literal in the generated vocabulary.
+    if expected.len() == 6
+        && [p::NONE, p::TRUE, p::FALSE, p::MINUS, p::NUMBER, p::STRING]
+            .iter()
+            .all(|token| expected.contains(token))
+    {
+        return "a change literal (an integer, a string, True, False or None)".to_owned();
+    }
     let sets = first_sets();
-    // A constant's name is expected only where a declaration may start.
+    // These contextual tokens only start declarations.
     let mut rest: TokenSet = expected
         .iter()
         .copied()
-        .filter(|item| *item != p::CONSTANT_NAME)
+        .filter(|item| !matches!(*item, p::CONSTANT_NAME | p::CHANGE))
         .collect();
     let mut parts: Vec<String> = Vec::new();
     if sets.operand.is_subset(&rest) {
@@ -1195,6 +1203,9 @@ impl<'a> SyntaxErrorReporter<'a> {
             return Some(GROUP_BY_HINT.to_owned());
         }
         if ty == p::ASSIGN && (expected.contains(&p::NEWLINE) || expected.contains(&p::EQ)) {
+            if rule == p::RULE_changePredicate {
+                return Some("Use `==` to compare a column with a value.".to_owned());
+            }
             return Some(
                 "Compare with `==`; `=` only names a select output, a let binding or a type \
                  argument."

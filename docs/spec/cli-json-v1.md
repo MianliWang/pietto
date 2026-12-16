@@ -604,3 +604,42 @@ The implemented outcomes are:
 - [Current development workflow](../development.md)
 - [Project CLI and JSON schema version 2 design](project-cli-json-v2.md)
 - [Diagnostic code specification](diagnostics.md)
+
+## emit-change
+
+`pietto emit-change FILE --name NAME --dialect DIALECT` checks the file
+and selects one [change block](../language.md#change-blocks). For a project,
+replace FILE with `--project ROOT --module PATH`. PATH is the exact
+project-relative path of one selected module. Selection uses the source
+snapshot checked with the project. Errors anywhere in that check prevent
+emission. Choose `postgres`, `mysql`, `duckdb` or `sqlite` explicitly.
+
+This command has its own JSON report, with optional `--format json`.
+It never produces a query artifact. It accepts no execution or output
+file option. SQL contains the authored literal values.
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `command` | `pietto.change-sql.v1` and `emit-change` |
+| `ok`, `path`, `name`, `dialect` | Success flag, file or module path (null if absent), selected name and target |
+| `diagnostics`, `errors` | Check diagnostics in the selected mode and input, project or selection errors |
+| `statements` | Ordered array of SQL statements for the selected block |
+| `external_tables` | Names required from outside the block, once each in first-use order |
+| `catalog`, `execution` | `not_read` and `not_run` |
+
+A statement carries `kind` (`create_table`, `add_column`, `rename_column`,
+`drop_table`, `insert`, `update` or `delete`), `sql` without a terminator and
+one-based `line` and `column`. `binding` is `unknown`. Both `namespace`
+and `temporary_objects` are `not_checked`. `columns` is `file_declarations`
+for tables created in this block and `external_unverified` otherwise.
+A shape reference includes `shape` with its `name`, `line` and `column`
+at the use site. Updates and deletes include `predicate_declaration_line`
+and `predicate_declaration_column`, `comparison` set to `native` and
+`review` set to `predicate_may_match_every_row`. A drop carries
+`review` set to `removes_table_and_data`.
+
+Success exits 0. Check errors exit 1. Input, project loading and selection
+errors exit 2. Failed reports contain no statements or external tables.
+An invalid argument list rejected by the command parser exits 2 with
+usage on stderr. After parsing, a missing project or module partner
+produces a JSON usage error.

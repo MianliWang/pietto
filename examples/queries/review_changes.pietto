@@ -1,0 +1,22 @@
+shape Ticket:
+    id: Int
+    label: Text | None
+    closed: Bool
+
+# Review separately with emit-change. No query runs this block.
+change prepare_tickets:
+    create table tickets: Ticket
+    insert into tickets:
+        id = 1
+        label = "Review"
+        closed = False
+    update tickets:
+        set closed = True
+        where id == 1
+
+source tickets: Ticket = postgres.table("public.tickets")
+
+query open_tickets:
+    from tickets
+    where closed == False
+    select id, label

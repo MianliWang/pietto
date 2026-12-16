@@ -6,8 +6,9 @@ Pietto is a gradual, semantic SQL authoring DSL and compiler. It turns Pietto
 source into a parsed AST, semantic facts, immutable IR, and explicitly selected
 PostgreSQL, MySQL, DuckDB or SQLite SQL, with CLI text or JSON output.
 
-Pietto may support authoring, checking and generating SQL for explicit DML
-and DDL. Keep these statements separate from read-only query execution. The
+Pietto supports explicit DML and DDL in file-local `change` blocks. Check
+them with the file and emit their SQL only through `emit-change`. Keep their
+typed statements separate from read-only query execution. The
 compiler and review tools never apply database changes, acquire credentials,
 manage transactions or infer permission to execute from a successful check.
 Pietto is not a database, runtime language, job scheduler, concurrency
