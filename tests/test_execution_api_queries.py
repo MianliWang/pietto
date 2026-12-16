@@ -197,6 +197,7 @@ def test_change_cannot_be_compiled_as_an_executable_query(tmp_path):
         stream.write("\nchange retire:\n    drop table obsolete\n")
     after = compiled(project)
     assert facts(after) == facts(before)
+    assert before.emission is not None and after.emission is not None
     assert json.loads(after.emission)["sql"] == json.loads(before.emission)["sql"]
     assert refused(compiled, project, kind="change") == (
         "PIE-R1002",
