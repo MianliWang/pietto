@@ -2842,3 +2842,18 @@ after stopping other Pietto work. The same-account exposure in PL.161 (8)
 still applies. Update the VS Code repository on its own main branch after
 testing the packaged vocabulary and language examples. No extension
 publication is included.
+
+## Publication of 0.2.7, 2026-12-16
+
+The owner approved the GitHub pre-release and PyPI wheels. Release
+[`0b11f5c31`](https://github.com/MianliWang/pietto/commit/0b11f5c31661cf941358ae4f88b17d8423a47664) passed release Gate 2,
+[natural CI](https://github.com/MianliWang/pietto/actions/runs/49871380520),
+[macOS fetch](https://github.com/MianliWang/pietto/actions/runs/49871380696),
+[Windows and macOS](https://github.com/MianliWang/pietto/actions/runs/49874295661) and
+[release wheels](https://github.com/MianliWang/pietto/actions/runs/49874300799).
+The Linux x86-64 wheel matched the validated wheel and two independent
+local rebuilds. Both channels returned the four files listed in the
+[checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.7/SHA256SUMS).
+The editor process exception was limited to this publication.
+The separate [extension sync](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7)
+did not publish a new Marketplace version.

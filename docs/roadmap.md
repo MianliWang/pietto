@@ -36,7 +36,7 @@ safety. Future work must preserve established identity, complete
 collection, provenance, ordering, trust, and diagnostic boundaries unless a
 new explicit product decision changes them.
 
-## Priorities before Phase91
+## Carrying forward the work through Phase90
 
 Use the [three work packages](decisions.md#work-before-phase91--december-14-2026)
 through Phase90 as the baseline. Reconsider 88B and Phase89 only
@@ -158,7 +158,8 @@ after the work of Phases 84–89. `0.2.5`, which carries the
 package-compilation work package PC and its package-root completion PC2
 (PL.156 (2)), was published on 2026-12-11 (PL.157), and `0.2.6`, which
 carries the repairs that the external review of `0.2.5` asked for
-(PL.161 (8)), on 2026-12-13 (PL.162). The extension follows
+(PL.161 (8)), on 2026-12-13 (PL.162). The [0.2.7 release](release-notes.md#reviewing-changes-and-migrating-reports--027)
+followed on 2026-12-16. The extension follows
 its own version line.
 
 `0.2.0` requires PostgreSQL and MySQL within the MySQL cadence below, one
@@ -837,7 +838,10 @@ depends on recursion, multiple providers, policies or side effects.
 1. Inventory old SQL, templates and dependencies separately. Record the
    source dialect, version, session settings and unresolved files. Keep a
    pinned parser and use other parsers as independent cross-checks.
-2. For each report, distinguish parsed structure, bound columns, verified
+2. Include generated SQL from existing tools in the test corpus. Check
+   explicit CTE column lists, integer casts, quoted column names and
+   positional grouping against their exact types and column order.
+   For each report, distinguish parsed structure, bound columns, verified
    assumptions and gaps needing human repair. Preserve the original.
    Report the fraction of whole reports recovered and the time to review
    them, including refusals.

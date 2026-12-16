@@ -24,9 +24,9 @@ python -m pip install "pietto==0.2.7"
 pietto --version
 ```
 
-Check [platform support](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/spec/support-matrix-v1.md)
+Check [platform support](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md)
 before installing. Upgrades can break compatibility. See the
-[release notes](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/release-notes.md)
+[release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
 before updating.
 
 ## Quick start
@@ -65,7 +65,7 @@ pietto emit-sql shop.pietto --dialect postgres
 
 The `left join` keeps customers without orders. Counting `orders.id` skips
 the missing order. Summing an empty set of amounts gives SQL `NULL`.
-[Try changing the join](https://github.com/MianliWang/pietto/blob/v0.2.7/examples/README.md#which-customers-should-stay)
+[Try changing the join](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
 to see which customers a filter removes.
 
 | Customer | Orders in cents | `order_count` | `total_amount` |
@@ -78,28 +78,28 @@ the selected dialect and prints SQL. Run it with your database tools.
 
 ## Next steps
 
-- [Runnable examples](https://github.com/MianliWang/pietto/tree/v0.2.7/examples) cover
+- [Runnable examples](https://github.com/MianliWang/pietto/tree/main/examples) cover
   PostgreSQL, MySQL, DuckDB and SQLite. The guide marks which commands
   work with the published wheel.
-- [Language guide](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/language.md)
-  and [dialect support](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/capabilities.md)
+- [Language guide](https://github.com/MianliWang/pietto/blob/main/docs/language.md)
+  and [dialect support](https://github.com/MianliWang/pietto/blob/main/docs/capabilities.md)
   explain which queries each target accepts.
-- [Project mode](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/project-package.md#project-sql-emission)
+- [Project mode](https://github.com/MianliWang/pietto/blob/main/docs/project-package.md#project-sql-emission)
   connects declarations to physical columns through a contract. DuckDB
   requires a project.
-- [Python execution](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/execution.md)
-  and [data exchange](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/interop.md)
+- [Python execution](https://github.com/MianliWang/pietto/blob/main/docs/execution.md)
+  and [data exchange](https://github.com/MianliWang/pietto/blob/main/docs/interop.md)
   use optional dependencies. For Arrow, pandas and NumPy together, install
   `pietto[arrow,interop-pandas,interop-numpy]==0.2.7`.
-- [Build from source](https://github.com/MianliWang/pietto/blob/v0.2.7/docs/development.md#install-from-a-checkout)
+- [Build from source](https://github.com/MianliWang/pietto/blob/main/docs/development.md#install-from-a-checkout)
   to try changes on this branch.
 
 ## License
 
-Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/v0.2.7/LICENSE).
+Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
 Third-party material in the wheels and the source archive is listed
-in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/v0.2.7/THIRD_PARTY_NOTICES.md),
+in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
 with the original license texts in
-[LICENSES/](https://github.com/MianliWang/pietto/tree/v0.2.7/LICENSES).
+[LICENSES/](https://github.com/MianliWang/pietto/tree/main/LICENSES).
 The Pietto logo artwork in `docs/assets/brand/` is © Mianli Wang, all rights
 reserved, and is not covered by the MIT License that applies to the code.

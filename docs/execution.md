@@ -1,8 +1,7 @@
 # Execution
 
-**Version:** This document describes the public API of the `0.2.7`
-candidate. Release availability is established only when the exact accepted
-files appear on the versioned GitHub pre-release and PyPI `0.2.7` channels.
+This document describes the public API of `0.2.7`. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.7)
+and [PyPI](https://pypi.org/project/pietto/0.2.7/) carry the same wheels.
 The published `0.1.2` distributions select `pyarrow==25.0.1`; the published
 `0.1.3`, `0.1.4`, `0.1.5`, `0.1.6`, `0.1.7`, `0.1.8`, `0.1.9`
 and `0.1.10` distributions select `pyarrow==26.0.0`, and the published

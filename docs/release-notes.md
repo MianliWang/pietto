@@ -25,8 +25,8 @@ pre-release and on PyPI.
   native decimal result widths. Project checking can now warn about a
   filter dropping unmatched left rows or locate a missing sort key
   alongside an independent projection error.
-- Verify package sources and regenerate dependency locks when changing
-  the dependency graph. Check declared keys before relying on them.
+- Verify package sources and update the [chain of dependency pins](project-package.md)
+  when changing the graph. Pietto has no separate lock file. Check declared keys before relying on them.
   On PostgreSQL and MySQL, `verify_keys` defaults to false.
 - Read the target-specific sections below before moving a query. A shared
   spelling can use different storage, precision, overflow and regular
