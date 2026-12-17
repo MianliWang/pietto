@@ -98,6 +98,11 @@ commands, diagnostics, and commit messages in English.
 
 - Prefer deletion, existing code, the standard library, and the smallest
   behavior-equivalent change. Fix causal roots rather than sibling symptoms.
+- New Rust production modules and each cleaned-up scope deny
+  `clippy::panic`, `clippy::unwrap_used` and `clippy::expect_used`.
+  Return typed failures for invalid input or missing evidence. Keep narrow
+  foreign-function boundaries and explain any unavoidable internal invariant.
+  Do not replace a failure with a default value to silence a lint.
 - Keep production behavior, parser/AST, semantics, IR, SQL, diagnostics, CLI,
   JSON, package behavior, and generated reproducibility covered by current
   behavior tests. Do not retain historical repository-shape snapshots.
@@ -119,6 +124,12 @@ commands, diagnostics, and commit messages in English.
   route-lock or completion-audit tests, changed-path or count locks, or
   per-slice version or prose pins. New shared helpers are flat
   `tests/_pietto_<area>_*.py`, and tests do not import test modules.
+- For every behavior change, trace it from its owner to all affected consumers.
+  Include an independent negative case, update the relevant examples and
+  support claims, and record evidence or explain why a surface is unaffected.
+  Run [`make precommit`](docs/development.md#before-committing) locally on
+  the final candidate before committing a slice or batch. Repeat after
+  repairs. This check complements Gate 2 and natural CI.
 - Use focused tests, Ruff, `cargo fmt` and `cargo clippy` while implementing.
   Before a normal Gate 2 seal, run the authoritative Python 3.13 validation
   exactly once on the candidate's wheel

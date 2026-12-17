@@ -2,7 +2,7 @@ ANTLR_JAR=tools/antlr-4.13.2-complete.jar
 GRAMMAR=grammar/Pietto.g4
 OUT=tools/parser_oracle
 
-.PHONY: help generate-parser format lint test check clean
+.PHONY: help generate-parser format lint test check precommit clean
 
 help:
 	@echo "Available commands:"
@@ -10,7 +10,8 @@ help:
 	@echo "  make format            Format Python code with Ruff"
 	@echo "  make lint              Lint Python code with Ruff"
 	@echo "  make test              Run pytest"
-	@echo "  make check             Run format, lint, and tests"
+	@echo "  make check             Check formatting, lint, and run tests"
+	@echo "  make precommit         Replay Rust checks and verify guides on a fresh wheel"
 	@echo "  make clean             Remove generated/cache files"
 
 generate-parser:
@@ -27,7 +28,12 @@ lint:
 test:
 	uv run pytest
 
-check: format lint test
+check: lint
+	uv run ruff format --check .
+	$(MAKE) test
+
+precommit:
+	uv run --no-project --isolated --python 3.13 python -m scripts.check_alignment
 
 clean:
 	rm -rf $(OUT)

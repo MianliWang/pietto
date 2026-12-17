@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import pietto.cli as cli
+from scripts import check_alignment
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OFFICIAL_SOURCE_SUFFIX = ".pietto"
@@ -21,6 +22,25 @@ TEXT_SUFFIXES = {
     ".txt",
 }
 CODE_SUFFIXES = {".g4", ".md", ".pietto", ".py", ".txt"}
+
+
+def test_alignment_requires_a_real_pass_in_each_family() -> None:
+    passing = [
+        f"test {name}case ... ok" if name.endswith("::") else f"test {name} ... ok"
+        for name in check_alignment.FAMILIES
+    ]
+    check_alignment.check_coverage("\n".join(passing))
+    for index in range(len(passing)):
+        rest = passing[:index] + passing[index + 1 :]
+        for skipped in (
+            "",
+            passing[index].removesuffix("ok") + "ignored",
+            passing[index].replace(
+                check_alignment.FAMILIES[index].rstrip(":"), "renamed"
+            ),
+        ):
+            with pytest.raises(ValueError, match="no passing Rust test"):
+                check_alignment.check_coverage("\n".join([*rest, skipped]))
 
 
 def test_pyright_gate_targets_handwritten_production_source() -> None:
