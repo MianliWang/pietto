@@ -5,18 +5,23 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn command(query: &str) -> Command {
+    selected("postgres", query)
+}
+
+fn selected(dialect: &str, query: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pietto-mcp"));
-    cmd.current_dir(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/projects/postgres"
-    ))
+    cmd.current_dir(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/projects")
+            .join(dialect),
+    )
     .args([
         "--project",
         ".",
         "--module",
         "main.pietto",
         "--dialect",
-        "postgres",
+        dialect,
         "--query",
         query,
         "--contract",
@@ -76,6 +81,7 @@ fn fixed_tools_keep_cli_disclosure_bound_to_the_launcher() {
 {"jsonrpc":"2.0","method":"tools/list","id":3}
 {"jsonrpc":"2.0","method":"tools/call","id":"4","params":{"name":"check","arguments":{},"_meta":{"progressToken":7}}}
 {"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"compile"}}
+{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"capabilities"}}
 "#
     );
     for details in [false, true] {
@@ -84,13 +90,13 @@ fn fixed_tools_keep_cli_disclosure_bound_to_the_launcher() {
             cmd.arg("--details");
         }
         let out = exchange(&mut cmd, wire.as_bytes());
-        assert_eq!(out.len(), 5);
+        assert_eq!(out.len(), 6);
         assert_eq!(out[0]["result"]["capabilities"], json!({"tools":{}}));
         assert_eq!(out[0]["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(out[1]["result"], json!({}));
         let tools = out[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
-        for (i, name) in ["check", "compile"].iter().enumerate() {
+        assert_eq!(tools.len(), 3);
+        for (i, name) in ["check", "compile", "capabilities"].iter().enumerate() {
             let tool = &tools[i];
             assert_eq!(tool["name"], *name);
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
@@ -101,10 +107,20 @@ fn fixed_tools_keep_cli_disclosure_bound_to_the_launcher() {
             let response = &out[3 + i];
             assert_eq!(response["result"]["isError"], false);
             let report = structured(response);
-            assert_eq!(report["status"], ["CHECKED", "VERIFIED"][i]);
+            assert_eq!(report["status"], ["CHECKED", "VERIFIED", "VERIFIED"][i]);
             assert_eq!(report["exit"], 0);
             if details && i == 0 {
                 assert_eq!(report["document"]["command"], "check");
+            }
+            if i == 2 {
+                assert_eq!(report["check"], json!({"ok":true}));
+                assert_eq!(
+                    report["sql_emission"],
+                    json!({"status":"VERIFIED","limitation":null})
+                );
+                if details {
+                    assert_eq!(report["document"]["format"], "pietto.capabilities.v1");
+                }
             }
             if details && i == 1 {
                 assert!(
@@ -130,6 +146,194 @@ fn fixed_tools_keep_cli_disclosure_bound_to_the_launcher() {
         assert_eq!(out[3]["id"], "4");
         assert_eq!(out[4]["id"], 4);
     }
+}
+
+fn modern(id: i64, method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+fn transcript(requests: &[Value]) -> String {
+    requests.iter().map(|r| format!("{r}\n")).collect()
+}
+
+#[test]
+fn discovery_is_optional_and_modern_results_are_independent_of_prior_calls() {
+    let mut discover = modern(1, "server/discover", json!({}));
+    discover["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] =
+        json!({"name":"private_client","version":"1"});
+    let list = modern(2, "tools/list", json!({}));
+    let check = modern(3, "tools/call", json!({"name":"check"}));
+    let wire = transcript(&[discover, list.clone(), check.clone(), list.clone()]);
+    let out = exchange(&mut command("order_totals"), wire.as_bytes());
+    assert_eq!(out.len(), 4);
+    let discovery = &out[0]["result"];
+    assert_eq!(
+        discovery["supportedVersions"],
+        json!(["2026-07-28", "2025-11-25"])
+    );
+    assert_eq!(discovery["capabilities"], json!({"tools":{}}));
+    for response in &out {
+        let result = &response["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"],
+            json!({
+                "name":"pietto-mcp","version":env!("CARGO_PKG_VERSION")
+            })
+        );
+        assert!(!response.to_string().contains("private_client"));
+    }
+    assert_eq!(out[1], out[3]);
+    assert_eq!(structured(&out[2])["status"], "CHECKED");
+    let fresh = exchange(
+        &mut command("order_totals"),
+        transcript(&[check, list]).as_bytes(),
+    );
+    assert_eq!(fresh[0], out[2]);
+    assert_eq!(fresh[1], out[1]);
+}
+
+#[test]
+fn modern_and_legacy_share_tools_and_disclosure_in_all_four_dialects() {
+    for (dialect, query) in [
+        ("postgres", "order_totals"),
+        ("mysql", "balances"),
+        ("duckdb", "wait_summary"),
+        ("sqlite", "event_calendar"),
+    ] {
+        let mut wire = READY.to_string();
+        for (index, name) in ["check", "compile", "capabilities"].iter().enumerate() {
+            let params = json!({"name":name,"arguments":{}});
+            wire.push_str(&transcript(&[
+                modern(100 + index as i64, "tools/call", params.clone()),
+                json!({"jsonrpc":"2.0","id":index+2,"method":"tools/call","params":params}),
+            ]));
+        }
+        let out = exchange(&mut selected(dialect, query), wire.as_bytes());
+        assert_eq!(out.len(), 7);
+        for (i, pair) in out[1..].as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(pair[0]["result"]["resultType"], "complete");
+            assert!(pair[1]["result"].get("resultType").is_none());
+            let report = structured(&pair[0]);
+            assert_eq!(report, structured(&pair[1]));
+            assert_eq!(
+                report["status"],
+                ["CHECKED", "VERIFIED", "VERIFIED"][i],
+                "{dialect}: {report}"
+            );
+            for private in [query, "SELECT ", "main.pietto", "contract.json"] {
+                assert!(!report.to_string().contains(private));
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_request_metadata_cannot_downgrade_or_change_disclosure() {
+    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+    let good = modern(12, "tools/call", json!({"name":"capabilities"}));
+    let mut missing_caps = good.clone();
+    missing_caps["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove(CAPS);
+    let mut missing_version = good.clone();
+    missing_version["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove(VERSION);
+    let mut malformed = good.clone();
+    malformed["params"]["_meta"][CAPS] = json!("private");
+    let mut unsupported = good.clone();
+    unsupported["params"]["_meta"][VERSION] = json!("2031-03-14");
+    let mut invalid_identity = good.clone();
+    invalid_identity["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] =
+        json!({"version":1});
+    let mut opaque = good.clone();
+    opaque["params"]["_meta"]["details"] = json!(true);
+    let wire = format!(
+        "{READY}{}",
+        transcript(&[
+            missing_caps,
+            missing_version,
+            malformed,
+            invalid_identity,
+            json!({"jsonrpc":"2.0","method":"server/discover","id":2}),
+            unsupported,
+            modern(8, "ping", json!({})),
+            modern(9, "tools/call", json!({"name":"execute"})),
+            modern(
+                10,
+                "tools/call",
+                json!({"name":"capabilities","arguments":{"query":"private"}})
+            ),
+            opaque,
+            good
+        ])
+    );
+    let out = exchange(&mut command("order_totals"), wire.as_bytes());
+    assert_eq!(out.len(), 12);
+    for response in &out[1..=5] {
+        assert_eq!(response["error"]["code"], -32602);
+    }
+    assert_eq!(
+        out[6]["error"],
+        json!({"code":-32022,"message":"Unsupported protocol version",
+        "data":{"supported":["2026-07-28","2025-11-25"],"requested":"2031-03-14"}})
+    );
+    assert_eq!(out[7]["error"]["code"], -32601);
+    assert_eq!(out[8]["error"]["code"], -32602);
+    assert_eq!(out[9]["result"]["isError"], true);
+    assert_eq!(out[9]["result"]["resultType"], "complete");
+    assert_eq!(structured(&out[9])["status"], "INVALID_ARGUMENTS");
+    assert_eq!(out[10], out[11]);
+    assert_eq!(structured(&out[11])["status"], "VERIFIED");
+    for hidden in ["private", "order_totals", "main.pietto"] {
+        assert!(!json!(out).to_string().contains(hidden));
+    }
+}
+
+#[test]
+fn modern_selection_failures_hide_the_query_and_only_details_adds_a_document() {
+    let wire = transcript(&[modern(1, "tools/call", json!({"name":"capabilities"}))]);
+    let query = "absent_private_query";
+    let plain = exchange(&mut command(query), wire.as_bytes());
+    let full = exchange(command(query).arg("--details"), wire.as_bytes());
+    let summary = structured(&plain[0]);
+    assert_eq!(summary["status"], "INPUT_REJECTED");
+    for private in [query, "main.pietto", "contract.json", "SELECT "] {
+        assert!(!plain[0].to_string().contains(private));
+    }
+    let mut details = structured(&full[0]).clone();
+    assert!(
+        details
+            .as_object_mut()
+            .unwrap()
+            .remove("document")
+            .is_some()
+    );
+    assert_eq!(&details, summary);
+}
+
+#[test]
+fn discovery_does_not_supply_metadata_for_later_calls() {
+    let wire = transcript(&[
+        modern(1, "server/discover", json!({})),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check","_meta":{}}}),
+        modern(3, "tools/call", json!({"name":"check"})),
+    ]);
+    let out = exchange(&mut command("order_totals"), wire.as_bytes());
+    assert_eq!(out.len(), 4);
+    for response in &out[1..3] {
+        assert_eq!(response["error"]["code"], -32602);
+    }
+    assert_eq!(structured(&out[3])["status"], "CHECKED");
 }
 
 #[test]

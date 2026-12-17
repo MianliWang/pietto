@@ -268,10 +268,10 @@ definition facts that the analysis retains, all alpha, and closed on
 hands off what the next editor steps take. Each remaining step needs its own
 Gate 1. Extend the [ED.06 query capability report](spec/capability-report-v1.md)
 only with evidence for the particular backend and layer. It currently
-separates the project check and SQL emission for one PostgreSQL or MySQL
-query. Execution and result reading remain unknown. Further work includes
-other targets, qualification evidence and consumption by editors and AI
-tools. Keep unsupported, unknown and unqualified cases distinct.
+separates the project check and SQL emission for one query on all four
+targets. Execution and result reading remain unknown. Further work includes
+qualification evidence and consumption by editors. Keep unsupported,
+unknown and unqualified cases distinct.
 
 The owner's VS Code extension (`MianliWang/pietto-vscode-extension`) takes
 its diagnostics from `pietto lsp` and versions apart from Pietto, with a
@@ -830,8 +830,8 @@ depends on recursion, multiple providers, policies or side effects.
 | 95 | Extend [change blocks](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |
 | 96 | Recheck [reader evidence](phases/phase-96/completion-audit.md) against actual policy versions, grants and revocations for permitted projects. |
 | 97 | Use [finite event traces](phases/phase-97/completion-audit.md) to specify recovery, retention and delivery before considering continuous operation. |
-| 98 | Recheck [MCP review](phases/phase-98/route.md) when the CLI, protocol or disclosure rules change. |
-| 99 | Recheck the [review skill](phases/phase-99/route.md) when the CLI workflow changes. |
+| 98 | Recheck [MCP review](../tools/pietto-review/MCP.md) when the CLI, protocol or disclosure rules change. |
+| 99 | Recheck the [review skill](../skills/pietto-review/SKILL.md) when the CLI workflow changes. |
 | 100 | Evaluate [manual proposals](phases/phase-100/completion-audit.md) with operators. Keep publication and deployment decisions separate. |
 | 101 | Identify repeated definitions of grain, measures and joins. Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
 | 102 | Assess nested results against reports needing more than one grain. Specify empty, NULL and ordering behavior before adding syntax. |

@@ -917,7 +917,11 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
     );
     report.add_argument(once("--kind").choices(&["query"]).required());
     report.add_argument(once("--name").type_(selector).required());
-    report.add_argument(once("--dialect").choices(&["postgres", "mysql"]).required());
+    report.add_argument(
+        once("--dialect")
+            .choices(&["postgres", "mysql", "duckdb", "sqlite"])
+            .required(),
+    );
     report.add_argument(
         once("--emission-contract")
             .metavar("FILE")

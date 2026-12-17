@@ -31,8 +31,16 @@ pietto emit-sql --project examples/projects/postgres --module main.pietto \
     --emission-contract contract.json --format json
 ```
 
-Use only check and compile. Keep the project, contract and original SQL
-unchanged. Never request credentials, install missing components or run SQL
+For an explicit-module project, use `pietto capabilities` with the same
+project arguments as `emit-sql` to distinguish checking from SQL generation.
+On the 0.2.7 wheel this report covers PostgreSQL and MySQL. With the local
+MCP tool, use the launcher’s fixed selection and the available read-only
+tools. Default summaries omit file names, messages and suggestions.
+Keep missing location details unspecified and respect the disclosure
+setting. Report unknown execution and readback as unknown.
+
+Limit review to these read-only checks and compilation. Keep the project,
+contract and original SQL unchanged. Never request credentials, install missing components or run SQL
 as part of this review. If a command, target, contract or selector is missing,
 identify it and say which result is unknown. Do not switch dialects as a fix.
 

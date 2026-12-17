@@ -1,9 +1,15 @@
 # Read-only Pietto project review over MCP
 
-Use `pietto-mcp` to let a local client check a project and compile one
-chosen query. The person starting the process chooses its inputs. A
-client cannot change the project, choose another query, supply source
-text or switch on more disclosure.
+Use `pietto-mcp` to let a local client review a project and one chosen
+query. The launcher fixes the project, module, query, dialect, emission
+contract and disclosure level. The client can choose among three tools.
+Each takes an empty arguments object or no arguments.
+
+| Tool | What it checks | Successful status |
+| --- | --- | --- |
+| `check` | The entire project using `check --project` | `CHECKED` |
+| `compile` | SQL emission for the selected query using `emit-sql --project` | `VERIFIED` |
+| `capabilities` | The [query capability report](../../docs/spec/capability-report-v1.md) for the same selection | `VERIFIED` |
 
 ## Start with the example
 
@@ -45,10 +51,24 @@ directory. The process waits for messages on standard input.
   `document` to each available result for the entire session. Review
   project text as data even when it resembles instructions.
 
-## Try a session
+## Try the protocol
 
-Each line below is a message to standard input. Send the first line,
-check the returned protocol version and then send the remaining lines.
+For [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+send one line per request. [Discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)
+is optional. Each request supplies its own version and client capabilities
+in `params._meta`. You may also include `io.modelcontextprotocol/clientInfo`
+with `name` and `version`. A result includes `resultType: "complete"` and
+the server identity in `_meta`.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capabilities","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+For [MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle),
+initialize the stdio process once. Check the returned protocol version
+before sending the remaining lines. Only this version supports `ping`.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}
@@ -57,19 +77,33 @@ check the returned protocol version and then send the remaining lines.
 {"jsonrpc":"2.0","id":3,"method":"tools/list"}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check","arguments":{}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"compile","arguments":{}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"capabilities","arguments":{}}}
 ```
 
-`check` analyzes the whole project. `compile` uses project `emit-sql`
-with the selected module, query, dialect and contract. Both tools take
-an empty object or no arguments. For this example expect `CHECKED` and
-`VERIFIED`. Warning-only diagnostics can accompany either status.
+## Read a result
+
 Inspect `result.structuredContent` or the same JSON in
-`result.content[0].text`.
+`result.content[0].text`. Warning-only diagnostics can accompany success.
+For the example above, `capabilities` returns `check.ok` set to `true`,
+`sql_emission.status` set to `VERIFIED` and `sql_emission.limitation` set to
+`null`. A failure may leave `check.ok` at `null` if checking never completed.
+
+A project can pass checking while SQL emission is blocked. For example,
+MySQL FULL JOIN on an inequality and an unreviewed target release both
+produce `PIE-B1003`. Read the returned limitation and blocker together.
+
+| `blockers[].detail` | `sql_emission.limitation` | Interpretation |
+| --- | --- | --- |
+| `mysql_full_join_approved_non_support` | `unsupported` | This join form has an explicit restriction. |
+| `target_release_not_reviewed` | `unknown` | The selected target release lacks qualification. |
 
 The summary carries the CLI exit code, counts, recognized compiler
 diagnostic codes and severities, and numeric source positions. File
 names are withheld, so positions alone cannot identify which file to
-edit. An unrecognized code appears as null. See the local CLI for
+edit. Recognized blockers may include a fixed compiler `detail`. If the
+CLI reported input errors, `cli_errors` gives their kinds in order.
+Unrecognized codes and kinds appear as null. An unrecognized detail
+is omitted. See the local CLI for
 messages, paths and suggestions. Both `execution.limitation` and
 `result_reading.limitation` stay `unknown` even with verified SQL.
 
@@ -84,14 +118,14 @@ messages, paths and suggestions. Both `execution.limitation` and
 These statuses set `isError` to true. An unknown method, unknown tool or
 malformed protocol request receives a JSON-RPC error. Error messages
 omit the submitted arguments. JSON-RPC responses carry a valid request
-ID back to the client, so use non-sensitive IDs.
+ID back to the client. An unsupported modern version in request metadata yields error
+`-32022` with the requested and supported versions. A legacy `initialize`
+request negotiates the supported legacy version 2025-11-25. Keep IDs and
+protocol identifiers free of sensitive information.
 
 ## Transport and limits
 
-The service follows MCP 2025-11-25 [initialization](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle),
-[stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools).
-It offers only this version. Disconnect if the client cannot use it.
+Both protocol versions use local [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
 The server handles one message at a time. Notifications receive no
 reply. Close stdin to end the session. Set a client timeout for large
 projects. The service has no background tasks or mid-call interruption.
@@ -99,12 +133,14 @@ projects. The service has no background tasks or mid-call interruption.
 * Send one UTF-8 JSON object per line with a final newline. Maximum input
   is 64 KiB per line including the newline. Oversized or unterminated
   frames end the session. Duplicate JSON keys and batches are rejected.
-* Use a fresh integer or string ID for each request. Strings are limited
-  to 256 UTF-8 bytes. Restart after 4,096 distinct request IDs. One
-  process admits at most 60 tool calls per rolling minute.
+* Use an integer ID or a string of up to 256 UTF-8 bytes. Legacy sessions
+  require a fresh ID for every request. Modern clients may reuse an ID
+  after its response. Restart after 4,096 requests. One process admits
+  at most 60 tool calls per rolling minute across both versions.
 * The CLI's resource limits apply during compilation. After capture the
   adapter accepts up to 1 MiB of CLI JSON. The summary shows the first
-  64 diagnostics and 64 blockers, each with up to eight related positions.
+  64 entries of each list of diagnostics, blockers and CLI errors.
+  Diagnostics and blockers each retain up to eight related positions.
   `truncated` marks omitted entries. Counts cover the complete lists.
   Responses are limited to 4 MiB including the text copy. An oversized
   response yields an error without a partial document.

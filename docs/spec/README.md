@@ -8,7 +8,7 @@
 Use the [support matrix](support-matrix-v1.md) for tested combinations of
 platform, interpreter, database version and execution route. For a quick
 comparison, consult the [feature overview](../capabilities.md). With a
-specific PostgreSQL or MySQL contract, run a
+specific project contract, run a
 [query capability report](capability-report-v1.md). A report can confirm
 emission while execution and reading remain unknown.
 

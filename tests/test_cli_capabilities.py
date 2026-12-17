@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
 import pytest
@@ -113,6 +114,31 @@ def test_verification_keeps_warnings(tmp_path: Path) -> None:
     result = _report(tmp_path, "postgres", "VERIFIED", True, None)
     (warning,) = result["diagnostics"]
     assert (warning["code"], warning["severity"]) == ("PIE-S2383", "warning")
+
+
+@pytest.mark.parametrize(
+    ("dialect", "name"), [("duckdb", "wait_summary"), ("sqlite", "event_calendar")]
+)
+def test_local_targets_report_the_actual_contract_and_limits(
+    tmp_path: Path, dialect: str, name: str
+) -> None:
+    examples = Path(__file__).resolve().parents[1] / "examples" / "projects"
+    root = shutil.copytree(examples / dialect, tmp_path / dialect)
+    _report(root, dialect, "VERIFIED", True, None, name=name)
+    _report(root, dialect, "INPUT_REJECTED", True, "unknown", name="absent")
+
+    path = root / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    contract["environment"].append(
+        {"key": "resource_limits", "scope": "statement", "value": {"nodes": 1}}
+    )
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    result = _report(root, dialect, "BLOCKED", True, "unknown", name=name)
+    (blocker,) = result["sql_emission"]["blockers"]
+    assert (blocker["code"], blocker["detail"]) == (
+        "PIE-B1007",
+        "generated_structure_limit",
+    )
 
 
 def test_parameterized_query_reports_only_capabilities(tmp_path: Path) -> None:
@@ -247,7 +273,7 @@ def test_usage_errors_have_no_report_or_file(tmp_path: Path) -> None:
         [*args[:3], "--name=main\\result", *args[4:]],
         [*args[:3], "--name=res\x00ult", *args[4:]],
         [*args[:2], "--kind=table", *args[3:]],
-        [*args[:4], "--dialect=sqlite", *args[5:]],
+        [*args[:4], "--dialect=unknown", *args[5:]],
     ):
         result = cli.run("capabilities", *invalid, cwd=tmp_path)
         assert (result.code, result.out) == (2, b""), invalid

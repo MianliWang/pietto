@@ -1,5 +1,7 @@
 //! Project review adapter. The caller owns the fixed target and permission
 //! to disclose it. Only the operation can vary between requests.
+use pietto_emit::_project::project_sql_emission_suggestions::{_ACTIONS, _GROUPS};
+use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use serde_json::{Value, json};
 
 const MAX_DOCUMENT: usize = 1024 * 1024;
@@ -53,16 +55,17 @@ pub fn report(
     contract: &str,
     detailed: bool,
 ) -> Value {
-    if !matches!(operation, "check" | "compile")
-        || !valid_target(project, module, query, dialect, contract)
-    {
+    if !valid_target(project, module, query, dialect, contract) {
         return json!({"status":"INVALID_REQUEST"});
     }
-    let captured = if operation == "check" {
-        crate::run(&["check", "--project", project, "--format", "json"])
-    } else {
-        crate::run(&[
-            "emit-sql",
+    let captured = match operation {
+        "check" => crate::run(&["check", "--project", project, "--format", "json"]),
+        "compile" | "capabilities" => crate::run(&[
+            if operation == "compile" {
+                "emit-sql"
+            } else {
+                "capabilities"
+            },
             "--project",
             project,
             "--module",
@@ -77,9 +80,12 @@ pub fn report(
             contract,
             "--format",
             "json",
-        ])
+        ]),
+        _ => return json!({"status":"INVALID_REQUEST"}),
     };
-    summarize(operation, captured, detailed).unwrap_or_else(|| json!({"status":"UNKNOWN"}))
+    let selection = (operation == "capabilities").then_some((module, query, dialect));
+    summarize(operation, captured, detailed, selection)
+        .unwrap_or_else(|| json!({"status":"UNKNOWN"}))
 }
 
 // Restrict codes to the reviewed check / emission families of docs/spec/diagnostics.md.
@@ -117,6 +123,45 @@ fn location(value: &Value) -> Value {
     result
 }
 
+// Forward only fixed compiler vocabulary. A plausible spelling is not
+// evidence that an arbitrary CLI string is safe to disclose.
+fn blocker_detail(row: &Value) -> Option<&str> {
+    let detail = row
+        .get("detail")
+        .unwrap_or(&row["subject"]["detail"])
+        .as_str()?;
+    (_GROUPS.iter().any(|(group, _)| group.contains(&detail))
+        || _ACTIONS.iter().any(|(key, _)| *key == detail)
+        || matches!(
+            detail,
+            "target_release_not_reviewed"
+                | "complete_ordered_source_schema_required"
+                | "read_only_object_declaration_required"
+                | "row_domain_matches_declaration_required"
+                | "arithmetic_outside_physical_range"
+                | "unary_result_outside_physical_range"
+                | "abs_result_outside_physical_range"
+                | "order"
+        ))
+    .then_some(detail)
+}
+
+fn cli_error_kind(row: &Value) -> Option<&str> {
+    let kind = row["kind"].as_str()?;
+    (ProjectDiscoveryErrorKind::ALL
+        .iter()
+        .any(|k| k.value() == kind)
+        || matches!(
+            kind,
+            "usage"
+                | "unsupported_dialect"
+                | "emission_contract_read"
+                | "emission_contract_schema"
+                | "emission_selector"
+        ))
+    .then_some(kind)
+}
+
 fn items(rows: &[Value], truncated: &mut bool) -> Vec<Value> {
     *truncated |= rows.len() > MAX_ITEMS;
     rows.iter()
@@ -124,6 +169,13 @@ fn items(rows: &[Value], truncated: &mut bool) -> Vec<Value> {
         .map(|item| {
             let mut out =
                 json!({"code":code(&item["code"]),"location":location(&item["location"])});
+            if out["code"]
+                .as_str()
+                .is_some_and(|value| value.starts_with("PIE-B"))
+                && let Some(detail) = blocker_detail(item)
+            {
+                out["detail"] = json!(detail);
+            }
             if let Some(s @ ("error" | "warning" | "info")) = item["severity"].as_str() {
                 out["severity"] = json!(s);
             }
@@ -151,6 +203,7 @@ fn summarize(
     operation: &str,
     (exit, stdout, stderr): (i64, Vec<u8>, Vec<u8>),
     detailed: bool,
+    selection: Option<(&str, &str, &str)>,
 ) -> Option<Value> {
     // Capture still uses the CLI's own project and presentation budgets.
     if !stderr.is_empty() || stdout.len() > MAX_DOCUMENT {
@@ -161,14 +214,14 @@ fn summarize(
     if exit == 0 && diagnostics.iter().any(|d| d["severity"] == "error") {
         return None;
     }
-    let (status, blockers, errors): (&str, &[Value], usize) = match operation {
+    let (status, blockers, errors): (&str, &[Value], &[Value]) = match operation {
         "check"
             if doc["schema_version"] == 2
                 && doc["mode"] == "project"
                 && doc["command"] == "check" =>
         {
-            let errors = doc["cli_errors"].as_array()?.len();
-            let status = match (exit, doc["ok"].as_bool()?, errors) {
+            let errors = doc["cli_errors"].as_array()?;
+            let status = match (exit, doc["ok"].as_bool()?, errors.len()) {
                 (0, true, 0) => "CHECKED",
                 (1, false, 0) => "BLOCKED",
                 (2, false, 1..) => "INPUT_REJECTED",
@@ -184,7 +237,7 @@ fn summarize(
                     && doc.get("blockers").is_none()
                     && doc.get("cli_errors").is_none() =>
             {
-                ("VERIFIED", &[], 0)
+                ("VERIFIED", &[], &[])
             }
             (1, "pietto.sql-emission.v1", "BLOCKED")
             | (2, "pietto.sql-emission.v1", "INPUT_REJECTED")
@@ -193,22 +246,65 @@ fn summarize(
                 (
                     doc["status"].as_str()?,
                     doc["blockers"].as_array()?,
-                    doc["cli_errors"].as_array()?.len(),
+                    doc["cli_errors"].as_array()?,
                 )
             }
             _ => return None,
         },
+        "capabilities" if doc["format"] == "pietto.capabilities.v1" => {
+            let (module, query, dialect) = selection?;
+            let request = &doc["selection"];
+            if request["kind"] != "query"
+                || request["module"] != module
+                || request["name"] != query
+                || request["dialect"] != dialect
+                || doc["execution"]["limitation"] != "unknown"
+                || doc["result_reading"]["limitation"] != "unknown"
+            {
+                return None;
+            }
+            let checked = doc["check"].get("ok")?;
+            let emission = &doc["sql_emission"];
+            let status = emission["status"].as_str()?;
+            let limitation = emission.get("limitation")?;
+            let blockers = emission["blockers"].as_array()?;
+            let errors = doc["cli_errors"].as_array()?;
+            // Pass through the compiler's limitation verdict. A blocker code
+            // alone cannot distinguish missing evidence from non-support.
+            match (exit, status, checked, limitation.as_str()) {
+                (0, "VERIFIED", Value::Bool(true), None)
+                    if limitation.is_null() && blockers.is_empty() && errors.is_empty() => {}
+                (1, "BLOCKED", Value::Bool(_), Some("unknown" | "unsupported"))
+                    if errors.is_empty() => {}
+                (2, "INPUT_REJECTED", Value::Bool(_) | Value::Null, Some("unknown"))
+                    if !errors.is_empty() => {}
+                _ => return None,
+            }
+            (status, blockers, errors)
+        }
         _ => return None,
     };
-    let mut truncated = false;
+    let mut truncated = errors.len() > MAX_ITEMS;
     let brief = items(diagnostics, &mut truncated);
     let blocked = items(blockers, &mut truncated);
     let mut out = json!({
         "status": status, "exit": exit,
         "diagnostic_count": diagnostics.len(), "diagnostics": brief,
         "blocker_count": blockers.len(), "blockers": blocked,
-        "cli_error_count": errors, "truncated": truncated,
+        "cli_error_count": errors.len(), "truncated": truncated,
     });
+    if !errors.is_empty() {
+        out["cli_errors"] = errors
+            .iter()
+            .take(MAX_ITEMS)
+            .map(|row| json!({"kind":cli_error_kind(row)}))
+            .collect();
+    }
+    if operation == "capabilities" {
+        out["check"] = json!({"ok":doc["check"]["ok"]});
+        out["sql_emission"] =
+            json!({"status":status,"limitation":doc["sql_emission"]["limitation"]});
+    }
     if detailed {
         out["document"] = doc;
     }
@@ -377,6 +473,7 @@ query order_totals:
             "check",
             (0, serde_json::to_vec(&doc).unwrap(), vec![]),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(out["truncated"], true);
@@ -406,6 +503,7 @@ query order_totals:
             "compile",
             (1, serde_json::to_vec(&doc).unwrap(), vec![]),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -417,6 +515,49 @@ query order_totals:
         );
         assert_eq!(brief["blocker_count"], 1);
         assert!(!brief.to_string().contains("private"));
+    }
+
+    #[test]
+    fn capabilities_require_the_fixed_selection_and_only_disclose_known_values() {
+        let mut doc = json!({
+            "format":"pietto.capabilities.v1",
+            "selection":{"kind":"query","module":"private.pietto","name":"private_query","dialect":"mysql"},
+            "check":{"ok":true,"message":"private"},
+            "sql_emission":{"status":"BLOCKED","limitation":"unknown","blockers":[{
+                "code":"PIE-B1003","detail":"private_identifier","location":{"path":"private.pietto","column":2}
+            }],"message":"private"},
+            "execution":{"limitation":"unknown"},"result_reading":{"limitation":"unknown"},
+            "diagnostics":[],"cli_errors":[]
+        });
+        let summary = |exit, doc: &Value| {
+            summarize(
+                "capabilities",
+                (exit, serde_json::to_vec(doc).unwrap(), vec![]),
+                false,
+                Some(("private.pietto", "private_query", "mysql")),
+            )
+        };
+        let brief = summary(1, &doc).unwrap();
+        assert_eq!(
+            brief["blockers"],
+            json!([{"code":"PIE-B1003","location":{"column":2}}])
+        );
+        assert!(!brief.to_string().contains("private"));
+        assert!(summary(0, &doc).is_none());
+        doc["sql_emission"]["limitation"] = json!("private");
+        assert!(summary(1, &doc).is_none());
+        doc["sql_emission"] =
+            json!({"status":"INPUT_REJECTED","limitation":"unknown","blockers":[]});
+        doc["cli_errors"] =
+            json!([{"kind":"private"},{"kind":"emission_selector","message":"private"}]);
+        let brief = summary(2, &doc).unwrap();
+        assert_eq!(
+            brief["cli_errors"],
+            json!([{"kind":null},{"kind":"emission_selector"}])
+        );
+        assert!(!brief.to_string().contains("private"));
+        doc["selection"]["dialect"] = json!("postgres");
+        assert!(summary(2, &doc).is_none());
     }
 
     #[test]
@@ -434,7 +575,7 @@ query order_totals:
             (0, vec![b' '; MAX_DOCUMENT + 1], vec![]),
             (0, br#"{"status":"new","diagnostics":[]}"#.to_vec(), vec![]),
         ] {
-            assert!(summarize("check", capture, true).is_none());
+            assert!(summarize("check", capture, true, None).is_none());
         }
         for doc in [
             json!({"format":"pietto.sql-emission.v1","status":"VERIFIED","diagnostics":[]}),
@@ -445,7 +586,8 @@ query order_totals:
                 summarize(
                     "compile",
                     (0, serde_json::to_vec(&doc).unwrap(), vec![]),
-                    false
+                    false,
+                    None,
                 )
                 .is_none()
             );

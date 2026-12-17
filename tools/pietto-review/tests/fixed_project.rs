@@ -1,6 +1,6 @@
 //! Offline review transcripts. There is no protocol listener in this test.
 use pietto_review::{context, run};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
 struct Space(PathBuf);
@@ -23,13 +23,17 @@ fn fixed_project_reads_current_bytes_and_keeps_failures_separate() {
     }
     let mut rows = Vec::new();
     let mut observe = |module: &str, name: &str, contract: &str| {
-        let mut pair = Vec::new();
-        for op in ["check", "compile"] {
+        let mut pair: Vec<(String, Vec<u8>)> = Vec::new();
+        for op in ["check", "compile", "capabilities"] {
             let (exit, out, err) = if op == "check" {
                 run(&["check", "--project", p, "--format", "json"])
             } else {
                 run(&[
-                    "emit-sql",
+                    if op == "compile" {
+                        "emit-sql"
+                    } else {
+                        "capabilities"
+                    },
                     "--project",
                     p,
                     "--module",
@@ -56,6 +60,21 @@ fn fixed_project_reads_current_bytes_and_keeps_failures_separate() {
             );
             let summary = context::report(op, p, module, name, "postgres", contract, false);
             assert_eq!(report, summary);
+            if op == "capabilities" {
+                assert_eq!(summary["check"]["ok"], d["check"]["ok"]);
+                assert_eq!(
+                    summary["sql_emission"]["status"],
+                    d["sql_emission"]["status"]
+                );
+                assert_eq!(
+                    summary["sql_emission"]["limitation"],
+                    d["sql_emission"]["limitation"]
+                );
+                assert_eq!(summary["status"], pair[1].0);
+                if !d["cli_errors"].as_array().unwrap().is_empty() {
+                    assert_eq!(summary["cli_errors"], d["cli_errors"]);
+                }
+            }
             for private in [
                 p,
                 "order_totals",
@@ -116,5 +135,85 @@ fn fixed_project_reads_current_bytes_and_keeps_failures_separate() {
     for i in [3, 9] {
         assert_eq!(rows[i][0].0, "BLOCKED");
         assert_eq!(rows[i][1].0, "BLOCKED");
+    }
+}
+
+#[test]
+fn the_same_blocker_code_can_mean_unsupported_or_unknown() {
+    let root = std::env::temp_dir().join(format!("review-reasons-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let project = Space(root);
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/projects/mysql");
+    fs::copy(example.join("pietto.toml"), project.0.join("pietto.toml")).unwrap();
+    let source = fs::read_to_string(example.join("main.pietto")).unwrap();
+    let schema = source.split_once("query balances:").unwrap().0;
+    let contract: Value =
+        serde_json::from_slice(&fs::read(example.join("contract.json")).unwrap()).unwrap();
+    let mut older = contract.clone();
+    older["target"]["release"] = json!("8.4.1");
+    let mut no_mapping = contract.clone();
+    no_mapping["sources"] = json!([]);
+    let full = format!(
+        "{schema}query balances:\n    from entries\n    let hidden_rows = entries\n    full join hidden_rows on entries.seq < hidden_rows.seq\n    select entries.seq\n"
+    );
+    for (program, input, code, detail, limitation) in [
+        (
+            &full,
+            &contract,
+            "PIE-B1003",
+            "mysql_full_join_approved_non_support",
+            "unsupported",
+        ),
+        (
+            &source,
+            &older,
+            "PIE-B1003",
+            "target_release_not_reviewed",
+            "unknown",
+        ),
+        (
+            &source,
+            &no_mapping,
+            "PIE-B1001",
+            "source_mapping_missing",
+            "unknown",
+        ),
+    ] {
+        fs::write(project.0.join("main.pietto"), program).unwrap();
+        fs::write(project.0.join("contract.json"), input.to_string()).unwrap();
+        let run = |op| {
+            context::report(
+                op,
+                project.0.to_str().unwrap(),
+                "main.pietto",
+                "balances",
+                "mysql",
+                "contract.json",
+                false,
+            )
+        };
+        let report = run("capabilities");
+        assert_eq!(report["check"]["ok"], true, "{report}");
+        assert_eq!(
+            report["sql_emission"],
+            json!({"status":"BLOCKED","limitation":limitation})
+        );
+        assert_eq!(report["blockers"], run("compile")["blockers"]);
+        let blockers = report["blockers"].as_array().unwrap();
+        assert!(!blockers.is_empty());
+        for reason in blockers {
+            assert_eq!(reason["code"], code);
+            assert_eq!(reason["detail"], detail);
+        }
+        for secret in [
+            "entries",
+            "main.pietto",
+            "hidden_rows",
+            "8.4.1",
+            "balances",
+            "SELECT ",
+        ] {
+            assert!(!report.to_string().contains(secret));
+        }
     }
 }

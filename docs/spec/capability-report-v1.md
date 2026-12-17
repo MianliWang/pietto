@@ -22,7 +22,7 @@ selection for the SQL.
 
 ```text
 pietto capabilities --project ROOT --module MODULE --kind query --name NAME \
-    --dialect {postgres,mysql} --emission-contract FILE [--format json]
+    --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--format json]
 ```
 
 The project must use explicit modules (`schema_version = 2`). Specify a
@@ -38,8 +38,8 @@ options, unsupported choices, positional arguments and
 other options such as `--all` or `--output` are usage errors. They give exit 2,
 usage information on stderr and empty stdout.
 
-A DuckDB or SQLite dialect is a usage error for this command. Both targets
-remain available to project `emit-sql`. A legacy-flat project (schema 1)
+The development version adds DuckDB and SQLite. The released 0.2.7 command
+accepts PostgreSQL and MySQL. A legacy-flat project (schema 1)
 or package root (schema 4) reaches project loading and gives a JSON report
 with `INPUT_REJECTED`, `check.ok` set to `null` and `config_schema` in
 `cli_errors`.

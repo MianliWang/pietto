@@ -15,7 +15,7 @@ Other project commands identify their JSON by `format`.
 | Need | Command and result |
 | --- | --- |
 | Inspect relation columns | [`explain --project`](project-relation-columns-v1.md) |
-| Check whether one query can emit SQL | [`capabilities --project`](capability-report-v1.md) for explicit modules on PostgreSQL or MySQL |
+| Check whether one query can emit SQL | [`capabilities --project`](capability-report-v1.md) for explicit modules on all four targets |
 | Obtain SQL for tables and queries | [`emit-sql --project`](#emit-sql-result) or [`--all`](#project-invocation) |
 | Review DML and DDL for one block | [`emit-change --project`](cli-json-v1.md#emit-change) |
 
