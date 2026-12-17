@@ -2492,6 +2492,31 @@ def test_any_without_a_join_reads_the_bound_inner_and_outer_columns(
     assert '"u0"."c5" = "r"."c1"' in emitted["sql"]
 
 
+def test_joined_string_agg_preserves_order_keys_on_the_staged_route(
+    tmp_path: Path,
+) -> None:
+    body = """table result:
+    from orders
+    left join customers on orders.amount == customers.id
+    select words = string_agg(orders.note, "|", order by customers.name desc, orders.id)
+"""
+    status, doc = _joined(tmp_path / "flat", body)
+    assert status == "BLOCKED" and "sql" not in doc
+    assert blockers(doc) == [("PIE-B1003", "duckdb_aggregate_not_admitted")]
+
+    staged = body.replace("table result:", "table labels:")
+    staged += """
+table result:
+    from labels
+    select words
+"""
+    status, doc = _joined(tmp_path / "staged", staged)
+    assert status == "VERIFIED", doc
+    assert (
+        """string_agg("j10", '|' ORDER BY "j14" DESC NULLS FIRST, "j8" ASC NULLS LAST)"""
+    ) in doc["sql"]
+
+
 def test_staged_origins_are_independent_of_the_result_domain(tmp_path: Path) -> None:
     body = """table projected:
     from orders

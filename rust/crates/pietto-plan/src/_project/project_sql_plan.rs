@@ -2002,29 +2002,39 @@ pub fn _normalized_scalar_expression(
 
 /// py: `_project/project_sql_plan.py:1151`
 ///
-/// One authored child of an aggregate, as its evidence reads it: a `quantile` fraction is a
-/// Float literal that reads no row and stays as written, as the evidence of its argument
-/// describes that argument only; so is each field of a distinct-tuple count, which its
-/// evidence types.
+/// Joined argument evidence normalizes the first value. Preserve the authored
+/// identities of the delimiter and order keys of `string_agg`, the fraction of
+/// `quantile` and the individual fields of a distinct-tuple count.
 pub fn _aggregate_child(
     ast: &pietto_ast::ast_nodes::Ast,
     call: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CallExpr>,
     child: pietto_ast::ast_nodes::Expr,
     evidence: &crate::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence,
 ) -> Result<pietto_ast::ast_nodes::Expr, Raised> {
+    use crate::_project::project_sql_plan_aggregation::Evidence;
+    use crate::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence as E;
     use pietto_ast::ast_nodes::Expr;
     let name = pietto_semantic::semantic::aggregates::semantic_aggregate_call_name(
         ast,
         Expr::CallExpr(call),
     );
     let arguments = &ast.get(call).arguments;
-    if (name.as_deref() == Some("quantile")
-        && arguments.len() == 2
-        && child.raw() == arguments[1].raw())
-        || (name.as_deref() == Some("count_distinct")
-            && arguments.len() > 1
-            && matches!(child, Expr::NameExpr(_) | Expr::DottedNameExpr(_)))
-    {
+    let as_written = match (name.as_deref(), arguments.as_slice()) {
+        (Some("string_agg"), [first, _]) => {
+            child.raw() != first.raw()
+                && matches!(
+                    evidence,
+                    E::ProjectConcreteJoinedNamespaceExpression(_)
+                        | E::Evidence(Evidence::ProjectConcreteJoinedNamespaceExpression(_))
+                )
+        }
+        (Some("quantile"), [_, fraction]) => child.raw() == fraction.raw(),
+        (Some("count_distinct"), [_, _, ..]) => {
+            matches!(child, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+        }
+        _ => false,
+    };
+    if as_written {
         return Ok(child);
     }
     _normalized_scalar_expression(ast, child, evidence)

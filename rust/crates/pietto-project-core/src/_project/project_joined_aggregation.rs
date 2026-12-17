@@ -28,8 +28,8 @@ use pietto_project_base::_project::project_compiled_schema::{
 use pietto_project_base::moved::_project::project_compiled_verification::need;
 use pietto_semantic::semantic::aggregates as semantic_aggregates;
 use pietto_semantic::semantic::expressions::{
-    _check_inlined_argument, comparison_literals, infer_row_expression, query_parameter_value_type,
-    resolved_comparison_value_type,
+    _call_diagnostic, _check_inlined_argument, _reads_only_null, comparison_literals,
+    infer_row_expression, query_parameter_value_type, resolved_comparison_value_type,
 };
 use pietto_semantic::semantic::group_by as semantic_group_by;
 use pietto_semantic::semantic::model::{RowSchema, TypeKind, ValueType, ValueTypeKind};
@@ -704,8 +704,9 @@ pub struct ProjectJoinedAggregateOccurrence {
     pub function_name: String,
     pub argument_analysis: Option<Arc<ProjectConcreteJoinedNamespaceExpression>>,
     pub field_dependencies: Vec<Arc<ProjectJoinedAggregateFieldDependency>>,
-    /// The analyses of a distinct-tuple count's second and later fields.
-    pub extra_argument_analyses: Vec<Arc<ProjectConcreteJoinedNamespaceExpression>>,
+    /// Remaining tuple fields or the string delimiter and every order key.
+    /// A key like None has no concrete type but still owns a position.
+    pub extra_argument_analyses: Vec<ProjectJoinedNamespaceExpressionResult>,
     pub result_value_type: Arc<ValueType>,
 }
 impl PartialEq for ProjectJoinedAggregateOccurrence {
@@ -720,9 +721,28 @@ impl std::hash::Hash for ProjectJoinedAggregateOccurrence {
         std::ptr::hash(self, state)
     }
 }
+fn value_error(message: &str) -> pyvalue::PyError {
+    pyvalue::PyError {
+        kind: pyvalue::PyErrorKind::ValueError,
+        message: message.to_owned(),
+    }
+}
+
+fn extra_types(
+    analysis: &ProjectJoinedNamespaceExpressionResult,
+) -> &IndexMap<Expr, Arc<ValueType>> {
+    use ProjectJoinedNamespaceExpressionResult as Analysis;
+    match analysis {
+        Analysis::ProjectConcreteJoinedNamespaceExpression(value) => &value.value_types,
+        Analysis::ProjectNonConcreteJoinedNamespaceExpression(value) => &value.value_types,
+    }
+}
+
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 impl ProjectJoinedAggregateOccurrence {
-    /// py: line 526
-    pub fn __post_init__(&self, ast: &Ast) {
+    /// # Errors
+    /// Reject a call detached from its selected item or its typed arguments.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         let item = ast.get(self.item);
         let call = ast.get(self.call);
         if !_is_select_item(
@@ -731,18 +751,28 @@ impl ProjectJoinedAggregateOccurrence {
             self.selected_output_ordinal,
             self.item,
         ) || !semantic_aggregates::aggregate_composition_leaves(ast, item.expression)
-            .unwrap_or_default()
-            .contains(&Expr::CallExpr(self.call))
+            .is_some_and(|parts| parts.contains(&Expr::CallExpr(self.call)))
             || item.alias.is_none()
             || semantic_aggregates::semantic_aggregate_call_name(ast, Expr::CallExpr(self.call))
                 .as_deref()
                 != Some(self.function_name.as_str())
         {
-            panic!("ValueError: Aggregate occurrence requires one exact selected call.");
+            return Err(value_error(
+                "Aggregate occurrence requires one exact selected call.",
+            ));
         }
+        let string = self.function_name == semantic_aggregates::STRING_AGGREGATE_NAME;
+        let valid_type = |value: &ValueType| {
+            !string
+                || semantic_aggregates::is_supported_semantic_aggregate_argument(
+                    &self.function_name,
+                    value,
+                )
+        };
         if let Some(&first) = call.arguments.first() {
             let exact = self.argument_analysis.as_ref().is_some_and(|analysis| {
                 analysis.expression == first
+                    && valid_type(&analysis.value_type)
                     && Arc::ptr_eq(&analysis.namespace, &self.input_filter.namespace)
             });
             if !exact
@@ -754,35 +784,68 @@ impl ProjectJoinedAggregateOccurrence {
                         &_let_expansions(ast, &self.input_filter),
                     ))
             {
-                panic!("ValueError: Aggregate argument requires exact namespace typing.");
+                return Err(value_error(
+                    "Aggregate argument requires exact namespace typing.",
+                ));
             }
         } else if self.argument_analysis.is_some() || !self.field_dependencies.is_empty() {
-            panic!("ValueError: Zero-argument aggregate has no argument dependency.");
+            return Err(value_error(
+                "Zero-argument aggregate has no argument dependency.",
+            ));
         }
-        let extra_arguments: &[Expr] =
-            if semantic_aggregates::is_count_distinct_tuple(ast, Expr::CallExpr(self.call)) {
-                &call.arguments[1..]
-            } else {
-                &[]
+        use ProjectJoinedNamespaceExpressionResult as Analysis;
+        let tuple = semantic_aggregates::is_count_distinct_tuple(ast, Expr::CallExpr(self.call));
+        let extra = call
+            .arguments
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|_| tuple || string);
+        let keys = string.then(|| semantic_aggregates::aggregate_order_expressions(ast, self.call));
+        let mut expected = extra.chain(keys.into_iter().flatten());
+        for (index, analysis) in self.extra_argument_analyses.iter().enumerate() {
+            let expression = match analysis {
+                Analysis::ProjectConcreteJoinedNamespaceExpression(value)
+                    if index > 0 || valid_type(&value.value_type) =>
+                {
+                    value.expression
+                }
+                Analysis::ProjectNonConcreteJoinedNamespaceExpression(value)
+                    if string
+                        && index > 0
+                        && _reference_blocker_diagnostics(ast, value).is_empty() =>
+                {
+                    value.expression
+                }
+                _ => return Err(value_error("Aggregate input requires a typed argument.")),
             };
-        if self.extra_argument_analyses.len() != extra_arguments.len()
-            || self
-                .extra_argument_analyses
-                .iter()
-                .zip(extra_arguments)
-                .any(|(analysis, argument)| {
-                    analysis.expression != *argument
-                        || !Arc::ptr_eq(&analysis.namespace, &self.input_filter.namespace)
+            if expected.next() != Some(expression)
+                || !Arc::ptr_eq(analysis.namespace(), &self.input_filter.namespace)
+                || self.argument_analysis.as_ref().is_none_or(|first| {
+                    extra_types(analysis).iter().any(|(node, ty)| {
+                        first
+                            .value_types
+                            .get(node)
+                            .is_none_or(|actual| !Arc::ptr_eq(actual, ty))
+                    })
                 })
-        {
-            panic!("ValueError: Distinct-tuple fields require exact namespace typing.");
+            {
+                return Err(value_error(
+                    "Aggregate inputs require exact namespace typing.",
+                ));
+            }
+        }
+        if expected.next().is_some() {
+            return Err(value_error("Aggregate input is incomplete."));
         }
         if self.field_dependencies.iter().any(|dependency| {
             !Arc::ptr_eq(&dependency.input_filter, &self.input_filter)
                 || dependency.selected_output_ordinal != self.selected_output_ordinal
                 || dependency.item != self.item
         }) {
-            panic!("ValueError: Aggregate dependencies must retain source order.");
+            return Err(value_error(
+                "Aggregate dependencies must retain source order.",
+            ));
         }
         let expected = semantic_aggregates::semantic_projection_aggregate_result_value_type(
             &self.function_name,
@@ -791,8 +854,29 @@ impl ProjectJoinedAggregateOccurrence {
                 .map(|analysis| analysis.value_type.as_ref()),
         );
         if expected.is_none_or(|expected| *self.result_value_type != *expected) {
-            panic!("ValueError: Aggregate result type must come from the existing kernel.");
+            return Err(value_error(
+                "Aggregate result type must come from the existing kernel.",
+            ));
         }
+        Ok(())
+    }
+
+    fn checked(self, ast: &Ast) -> ProjectJoinedAggregateResult {
+        if self.__post_init__(ast).is_err() {
+            return _aggregate_issue(
+                ast,
+                &self.input_filter,
+                self.selected_output_ordinal,
+                self.item,
+                ProjectJoinedAggregateIssueKind::Composed,
+                None,
+                vec![semantic_aggregates::deferred_composition_diagnostic(
+                    ast,
+                    Expr::CallExpr(self.call),
+                )],
+            );
+        }
+        ProjectJoinedAggregateResult::ProjectJoinedAggregateOccurrence(Arc::new(self))
     }
 }
 
@@ -802,15 +886,8 @@ pub fn _aggregate_argument_value_types(
 ) -> IndexMap<Expr, Arc<ValueType>> {
     aggregate
         .argument_analysis
-        .iter()
-        .chain(&aggregate.extra_argument_analyses)
-        .flat_map(|analysis| {
-            analysis
-                .value_types
-                .iter()
-                .map(|(expression, value)| (*expression, value.clone()))
-        })
-        .collect()
+        .as_ref()
+        .map_or_else(IndexMap::new, |analysis| analysis.value_types.clone())
 }
 
 /// py: `_project/project_joined_aggregation.py:615` (`eq=False`: identity)
@@ -1354,7 +1431,87 @@ fn _is_extremum_name(function_name: &str) -> bool {
         || function_name == semantic_aggregates::MAX_AGGREGATE_NAME
 }
 
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn string_input_issue(
+    ast: &Ast,
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+    ordinal: i64,
+    item: Id<SelectItem>,
+    call: Id<CallExpr>,
+    first: &ProjectJoinedNamespaceExpressionResult,
+    rest: &[ProjectJoinedNamespaceExpressionResult],
+) -> Option<ProjectJoinedAggregateResult> {
+    use ProjectJoinedAggregateIssueKind as Kind;
+    use ProjectJoinedNamespaceExpressionResult as Analysis;
+    // Diagnose both Text arguments once without hiding any independent
+    // lookup errors in the value, delimiter or internal ORDER BY.
+    let mut diagnostics = Vec::new();
+    let mut bad_type = false;
+    let mut blocker = None;
+    for (index, analysis) in std::iter::once(first).chain(rest).enumerate() {
+        let text = index < ast.get(call).arguments.len();
+        match analysis {
+            Analysis::ProjectConcreteJoinedNamespaceExpression(value) => {
+                if text
+                    && !semantic_aggregates::is_supported_semantic_aggregate_argument(
+                        semantic_aggregates::STRING_AGGREGATE_NAME,
+                        &value.value_type,
+                    )
+                {
+                    bad_type = true;
+                    blocker.get_or_insert(analysis);
+                }
+            }
+            Analysis::ProjectNonConcreteJoinedNamespaceExpression(value) => {
+                let errors = _reference_blocker_diagnostics(ast, value);
+                if text
+                    && errors.is_empty()
+                    && (!_reads_refused(ast, Some(analysis))
+                        || _reads_only_null(
+                            ast,
+                            value.expression,
+                            &value.namespace.written_let_expressions(ast),
+                        ))
+                {
+                    bad_type = true;
+                }
+                if text || !errors.is_empty() {
+                    blocker.get_or_insert(analysis);
+                }
+                diagnostics.extend(errors);
+            }
+        }
+    }
+    if let Some(blocker) = blocker {
+        if bad_type {
+            diagnostics.push(_call_diagnostic(
+                ast,
+                call,
+                "PIE-S2104",
+                "Invalid arguments for aggregate string_agg: expected two Text arguments",
+            ));
+        }
+        diagnostics.sort_by_key(pietto_semantic::semantic::analyzer::_diagnostic_order);
+        let kind = if bad_type {
+            Kind::WrongArgumentType
+        } else {
+            Kind::ArgumentNonConcrete
+        };
+        return Some(_aggregate_issue(
+            ast,
+            input_filter,
+            ordinal,
+            item,
+            kind,
+            Some(blocker.clone()),
+            diagnostics,
+        ));
+    }
+    None
+}
+
 /// py: `_project/project_joined_aggregation.py:962`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _aggregate_attempt(
     ast: &mut Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
@@ -1380,16 +1537,12 @@ pub fn _aggregate_attempt(
         let diagnostic = semantic_aggregates::nested_aggregate_diagnostic(ast, nested);
         return issue(ast, Kind::Nested, None, vec![diagnostic]);
     }
-    if !semantic_aggregates::is_semantic_aggregate_call(ast, expression) {
+    let (Expr::CallExpr(call), Some(function_name)) = (
+        expression,
+        semantic_aggregates::semantic_aggregate_call_name(ast, expression),
+    ) else {
         let diagnostic = semantic_aggregates::deferred_composition_diagnostic(ast, expression);
         return issue(ast, Kind::Composed, None, vec![diagnostic]);
-    }
-    let Expr::CallExpr(call) = expression else {
-        panic!("AssertionError: semantic aggregate call lost its CallExpr root");
-    };
-    let Some(function_name) = semantic_aggregates::semantic_aggregate_call_name(ast, expression)
-    else {
-        panic!("AssertionError: semantic aggregate call lost its canonical name");
     };
     if ast.get(item).alias.is_none() {
         let diagnostic = semantic_aggregates::aggregate_alias_required_diagnostic(ast, call);
@@ -1410,27 +1563,45 @@ pub fn _aggregate_attempt(
     }
 
     if semantic_aggregates::is_count_distinct_tuple(ast, expression) {
-        return match _tuple_aggregate_attempt(ast, input_filter, selected_output_ordinal, item, call)
-        {
-            crate::py::ProjectJoinedAggregateOccurrenceOrProjectJoinedAggregateIssue::ProjectJoinedAggregateOccurrence(found) => {
-                ProjectJoinedAggregateResult::ProjectJoinedAggregateOccurrence(found)
-            }
-            crate::py::ProjectJoinedAggregateOccurrenceOrProjectJoinedAggregateIssue::ProjectJoinedAggregateIssue(found) => {
-                ProjectJoinedAggregateResult::ProjectJoinedAggregateIssue(found)
-            }
-        };
+        return _tuple_aggregate_attempt(ast, input_filter, selected_output_ordinal, item, call);
     }
 
+    let mut extra_argument_analyses = Vec::new();
     let mut argument_analysis: Option<Arc<ProjectConcreteJoinedNamespaceExpression>> = None;
     let mut dependencies = Vec::new();
     let mut argument_type: Option<Arc<ValueType>> = None;
+    let mut order_keys = semantic_aggregates::aggregate_order_expressions(ast, call).into_iter();
     if let Some(&argument) = arguments.first() {
-        let mut analysis = match analyze_project_joined_namespace_expression(
+        let first = analyze_project_joined_namespace_expression(
             ast,
             &input_filter.namespace,
             argument,
             None,
-        ) {
+        );
+        if function_name == semantic_aggregates::STRING_AGGREGATE_NAME {
+            // The delimiter and keys keep their own resolutions, in source order.
+            // Only the value argument supplies JOIN fan-out dependencies.
+            for part in arguments.iter().skip(1).copied().chain(&mut order_keys) {
+                extra_argument_analyses.push(analyze_project_joined_namespace_expression(
+                    ast,
+                    &input_filter.namespace,
+                    part,
+                    None,
+                ));
+            }
+            if let Some(blocker) = string_input_issue(
+                ast,
+                input_filter,
+                selected_output_ordinal,
+                item,
+                call,
+                &first,
+                &extra_argument_analyses,
+            ) {
+                return blocker;
+            }
+        }
+        let mut analysis = match first {
             Analysis::ProjectNonConcreteJoinedNamespaceExpression(analysis) => {
                 let mut diagnostics = _reference_blocker_diagnostics(ast, &analysis);
                 let let_expansions = _let_expansions(ast, input_filter);
@@ -1471,12 +1642,13 @@ pub fn _aggregate_attempt(
             }
             Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => analysis,
         };
-        if function_name == "quantile"
+        if function_name == semantic_aggregates::QUANTILE_AGGREGATE_NAME
+            && let [_, fraction] = arguments.as_slice()
             && let Analysis::ProjectConcreteJoinedNamespaceExpression(fraction) =
                 analyze_project_joined_namespace_expression(
                     ast,
                     &input_filter.namespace,
-                    arguments[1],
+                    *fraction,
                     None,
                 )
         {
@@ -1567,31 +1739,47 @@ pub fn _aggregate_attempt(
             &analysis.existence_values,
         );
     }
-    for key in semantic_aggregates::aggregate_order_expressions(ast, call) {
+    for key in order_keys {
         // An internal order key reads the joined row as the argument does, and
         // a key that names no field reports it, as in a single file.
-        if let Analysis::ProjectNonConcreteJoinedNamespaceExpression(key_analysis) =
-            analyze_project_joined_namespace_expression(ast, &input_filter.namespace, key, None)
-        {
-            let key_diagnostics = _reference_blocker_diagnostics(ast, &key_analysis);
+        let analysis =
+            analyze_project_joined_namespace_expression(ast, &input_filter.namespace, key, None);
+        if let Analysis::ProjectNonConcreteJoinedNamespaceExpression(key_analysis) = &analysis {
+            let key_diagnostics = _reference_blocker_diagnostics(ast, key_analysis);
             if !key_diagnostics.is_empty() {
                 return issue(
                     ast,
                     Kind::ArgumentNonConcrete,
-                    Some(Analysis::ProjectNonConcreteJoinedNamespaceExpression(
-                        key_analysis,
-                    )),
+                    Some(analysis),
                     key_diagnostics,
                 );
             }
         }
+    }
+    if !extra_argument_analyses.is_empty()
+        && let Some(first) = &argument_analysis
+    {
+        let mut types = first.value_types.clone();
+        for analysis in &extra_argument_analyses {
+            types.extend(
+                extra_types(analysis)
+                    .iter()
+                    .map(|(node, value)| (*node, value.clone())),
+            );
+        }
+        argument_analysis = Some(_with_value_types(ast, first, types));
     }
 
     let Some(result_type) = semantic_aggregates::semantic_projection_aggregate_result_value_type(
         &function_name,
         argument_type.as_deref(),
     ) else {
-        panic!("AssertionError: valid aggregate inputs lost an existing result type");
+        return issue(
+            ast,
+            Kind::ArgumentExpressionUnsupported,
+            argument_analysis.map(Analysis::ProjectConcreteJoinedNamespaceExpression),
+            vec![semantic_aggregates::deferred_argument_expression_diagnostic(ast, call, true)],
+        );
     };
     // An aggregate passed to a def is its result, which must fit the parameter
     // (PIE-S2395) as in a single file.
@@ -1635,11 +1823,10 @@ pub fn _aggregate_attempt(
         function_name,
         argument_analysis,
         field_dependencies: dependencies,
-        extra_argument_analyses: Vec::new(),
+        extra_argument_analyses,
         result_value_type: result_type,
     };
-    occurrence.__post_init__(ast);
-    ProjectJoinedAggregateResult::ProjectJoinedAggregateOccurrence(Arc::new(occurrence))
+    occurrence.checked(ast)
 }
 
 /// py: `_project/project_joined_aggregation.py:1211`
@@ -1648,17 +1835,17 @@ pub fn _aggregate_attempt(
 /// field of one input, typed in the joined namespace; its evidence is the
 /// first field's, typing every field, and the other fields keep their own
 /// analyses.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _tuple_aggregate_attempt(
     ast: &mut Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     selected_output_ordinal: i64,
     item: Id<SelectItem>,
     expression: Id<CallExpr>,
-) -> crate::py::ProjectJoinedAggregateOccurrenceOrProjectJoinedAggregateIssue {
-    use crate::py::ProjectJoinedAggregateOccurrenceOrProjectJoinedAggregateIssue as Found;
+) -> ProjectJoinedAggregateResult {
     use ProjectJoinedNamespaceExpressionResult as Analysis;
     let issue = |ast: &Ast, kind, analysis, diagnostics| {
-        let ProjectJoinedAggregateResult::ProjectJoinedAggregateIssue(issue) = _aggregate_issue(
+        _aggregate_issue(
             ast,
             input_filter,
             selected_output_ordinal,
@@ -1666,10 +1853,7 @@ pub fn _tuple_aggregate_attempt(
             kind,
             analysis,
             diagnostics,
-        ) else {
-            unreachable!()
-        };
-        Found::ProjectJoinedAggregateIssue(issue)
+        )
     };
     let arguments = ast.get(expression).arguments.clone();
     let analyses: Vec<Analysis> = arguments
@@ -1684,7 +1868,7 @@ pub fn _tuple_aggregate_attempt(
         })
         .collect();
     let mut argument_types: Vec<Option<Arc<ValueType>>> = Vec::new();
-    let mut unknown = false;
+    let mut concrete = Vec::with_capacity(analyses.len());
     for (argument, analysis) in arguments.iter().zip(&analyses) {
         match analysis {
             Analysis::ProjectNonConcreteJoinedNamespaceExpression(non_concrete) => {
@@ -1705,10 +1889,10 @@ pub fn _tuple_aggregate_attempt(
                         .get(argument)
                         .cloned(),
                 );
-                unknown = true;
             }
             Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => {
-                argument_types.push(Some(analysis.value_type.clone()))
+                concrete.push(analysis.clone());
+                argument_types.push(Some(analysis.value_type.clone()));
             }
         }
     }
@@ -1722,7 +1906,7 @@ pub fn _tuple_aggregate_attempt(
         Some(&let_expansions),
     )
     .or_else(|| {
-        unknown.then(|| {
+        (concrete.len() != analyses.len()).then(|| {
             semantic_aggregates::deferred_argument_expression_diagnostic(ast, expression, true)
         })
     }) {
@@ -1731,15 +1915,16 @@ pub fn _tuple_aggregate_attempt(
         } else {
             ProjectJoinedAggregateIssueKind::ArgumentExpressionUnsupported
         };
-        return issue(ast, kind, Some(analyses[0].clone()), vec![refusal]);
+        return issue(ast, kind, analyses.first().cloned(), vec![refusal]);
     }
-    let concrete: Vec<_> = analyses
-        .into_iter()
-        .map(|analysis| match analysis {
-            Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => analysis,
-            Analysis::ProjectNonConcreteJoinedNamespaceExpression(_) => unreachable!(),
-        })
-        .collect();
+    let Some((first, rest)) = concrete.split_first() else {
+        return issue(
+            ast,
+            ProjectJoinedAggregateIssueKind::WrongArity,
+            None,
+            vec![semantic_aggregates::wrong_arity_diagnostic(ast, expression)],
+        );
+    };
     let value_types: IndexMap<Expr, Arc<ValueType>> = concrete
         .iter()
         .flat_map(|analysis| {
@@ -1768,13 +1953,16 @@ pub fn _tuple_aggregate_attempt(
         item,
         call: expression,
         function_name: semantic_aggregates::COUNT_DISTINCT_AGGREGATE_NAME.to_string(),
-        argument_analysis: Some(_with_value_types(ast, &concrete[0], value_types)),
+        argument_analysis: Some(_with_value_types(ast, first, value_types)),
         field_dependencies,
-        extra_argument_analyses: concrete[1..].to_vec(),
+        extra_argument_analyses: rest
+            .iter()
+            .cloned()
+            .map(Analysis::ProjectConcreteJoinedNamespaceExpression)
+            .collect(),
         result_value_type: semantic_aggregates::COUNT_VALUE_TYPE.clone(),
     };
-    occurrence.__post_init__(ast);
-    Found::ProjectJoinedAggregateOccurrence(Arc::new(occurrence))
+    occurrence.checked(ast)
 }
 
 /// py: `_project/project_joined_aggregation.py:1287`
@@ -1936,9 +2124,11 @@ impl std::hash::Hash for ProjectJoinedStageOutputOccurrence {
         std::ptr::hash(self, state)
     }
 }
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 impl ProjectJoinedStageOutputOccurrence {
-    /// py: line 1426
-    pub fn __post_init__(&self, ast: &Ast) {
+    /// # Errors
+    /// Reject an output whose selected item, leaves or types do not match.
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         let definition = _definition(&self.input_filter);
         if !_is_select_item(
             ast,
@@ -1948,10 +2138,21 @@ impl ProjectJoinedStageOutputOccurrence {
         ) || self.output_name.is_empty()
             || Some(&self.output_name) != _projection_output_name(ast, self.item).as_ref()
         {
-            panic!("ValueError: Stage output requires exact selected occurrence evidence.");
+            return Err(value_error(
+                "Stage output requires exact selected occurrence evidence.",
+            ));
         }
         let expression = ast.get(self.item).expression;
+        let belongs = |aggregate: &ProjectJoinedAggregateOccurrence| {
+            Arc::ptr_eq(&aggregate.input_filter, &self.input_filter)
+                && aggregate.item == self.item
+                && aggregate.selected_output_ordinal == self.selected_output_ordinal
+        };
         if let Some(composition) = &self.composition {
+            composition.__post_init__(ast)?;
+            for leaf in &composition.leaves {
+                leaf.__post_init__(ast)?;
+            }
             let parts = semantic_aggregates::aggregate_composition_leaves(ast, expression);
             let leaves_exact = composition.leaves.len() == self.composition_aggregates.len()
                 && composition
@@ -1968,8 +2169,7 @@ impl ProjectJoinedStageOutputOccurrence {
                                     .is_some_and(|found| Arc::ptr_eq(found, value))
                             })
                             && Arc::ptr_eq(&leaf.result_value_type, &occurrence.result_value_type)
-                            && Arc::ptr_eq(&occurrence.input_filter, &self.input_filter)
-                            && occurrence.item == self.item
+                            && belongs(occurrence)
                     });
             let keys_exact = parts.as_ref().is_some_and(|parts| {
                 self.composition_group_keys.keys().eq(parts
@@ -2004,9 +2204,9 @@ impl ProjectJoinedStageOutputOccurrence {
                 || !leaves_exact
                 || !keys_exact
             {
-                panic!(
-                    "ValueError: Composition output requires complete exact leaf and group-key evidence."
-                );
+                return Err(value_error(
+                    "Composition output requires complete exact leaf and group-key evidence.",
+                ));
             }
             let mut values: IndexMap<Expr, Arc<ValueType>> = self
                 .composition_aggregates
@@ -2035,31 +2235,43 @@ impl ProjectJoinedStageOutputOccurrence {
                         .is_none_or(|found| **found != **value)
                 })
             {
-                panic!(
-                    "ValueError: Composition output requires independently inferred complete scalar types."
-                );
+                return Err(value_error(
+                    "Composition output requires independently inferred complete scalar types.",
+                ));
             }
-            return;
+            return Ok(());
         }
         if !self.composition_aggregates.is_empty() || !self.composition_group_keys.is_empty() {
-            panic!("ValueError: Direct stage outputs cannot retain composition evidence.");
+            return Err(value_error(
+                "Direct stage outputs cannot retain composition evidence.",
+            ));
         }
         if self.role == ProjectJoinedStageOutputRole::GroupKey {
-            if !self
-                .group_key
-                .as_ref()
-                .is_some_and(|key| Arc::ptr_eq(_any_key_parts(key).1, &self.value_type))
-                || self.aggregate.is_some()
+            if !self.group_key.as_ref().is_some_and(|key| {
+                let (input, ty) = _any_key_parts(key);
+                Arc::ptr_eq(input, &self.input_filter)
+                    && Arc::ptr_eq(ty, &self.value_type)
+                    && _group_key_expression(ast, input, expression, std::slice::from_ref(key))
+                        .as_ref()
+                        == Some(key)
+            }) || self.aggregate.is_some()
             {
-                panic!("ValueError: Group output requires one exact group-key occurrence.");
+                return Err(value_error(
+                    "Group output requires one exact group-key occurrence.",
+                ));
             }
         } else if self.group_key.is_some()
             || !self.aggregate.as_ref().is_some_and(|aggregate| {
-                Arc::ptr_eq(&aggregate.result_value_type, &self.value_type)
+                belongs(aggregate)
+                    && Expr::CallExpr(aggregate.call) == expression
+                    && Arc::ptr_eq(&aggregate.result_value_type, &self.value_type)
             })
         {
-            panic!("ValueError: Aggregate output requires one exact aggregate occurrence.");
+            return Err(value_error(
+                "Aggregate output requires one exact aggregate occurrence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -2243,22 +2455,21 @@ pub fn _group_key_expression(
         _direct_field_resolution(ast, input_filter, &reference, false);
     if field_semantics.is_none() {
         // Only the exact LET value of a computed determinant selects that key.
-        if let ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
-            resolution,
-        ) = &resolutions[0]
+        if let Some(
+            ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
+                resolution,
+            ),
+        ) = resolutions.first()
         {
-            let computed: Vec<&ProjectJoinedAnyGroupKey> = group_keys
-                .iter()
-                .filter(|key| {
-                    matches!(
-                        key,
-                        ProjectJoinedAnyGroupKey::ProjectJoinedComputedGroupKeyOccurrence(key)
-                            if Arc::ptr_eq(&key.let_value(), &resolution.target)
-                    )
-                })
-                .collect();
-            if !computed.is_empty() {
-                return (computed.len() == 1).then(|| computed[0].clone());
+            let mut computed = group_keys.iter().filter(|key| {
+                matches!(
+                    key,
+                    ProjectJoinedAnyGroupKey::ProjectJoinedComputedGroupKeyOccurrence(key)
+                        if Arc::ptr_eq(&key.let_value(), &resolution.target)
+                )
+            });
+            if let Some(first) = computed.next() {
+                return computed.next().is_none().then(|| first.clone());
             }
         }
         // A `let:` name that only renames a field selects that field's key, as
@@ -2266,23 +2477,19 @@ pub fn _group_key_expression(
         field_semantics = _direct_field_resolution(ast, input_filter, &reference, true).1;
     }
     let field_semantics = field_semantics?;
-    let matches: Vec<&ProjectJoinedAnyGroupKey> = group_keys
-        .iter()
-        .filter(|key| {
-            matches!(
-                key,
-                ProjectJoinedAnyGroupKey::ProjectJoinedGroupKeyOccurrence(key)
-                    if Arc::ptr_eq(&key.field_semantics, &field_semantics)
-            )
-        })
-        .collect();
-    if matches.len() > 1 {
-        panic!("ValueError: Concrete group keys cannot repeat one field occurrence.");
-    }
-    matches.first().map(|key| (*key).clone())
+    let mut matches = group_keys.iter().filter(|key| {
+        matches!(
+            key,
+            ProjectJoinedAnyGroupKey::ProjectJoinedGroupKeyOccurrence(key)
+                if Arc::ptr_eq(&key.field_semantics, &field_semantics)
+        )
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.clone())
 }
 
 /// py: `_project/project_joined_aggregation.py:1671`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _composition_output(
     ast: &Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
@@ -2293,8 +2500,17 @@ pub fn _composition_output(
 ) -> crate::py::ProjectJoinedStageOutputOccurrenceOrList {
     use crate::py::ProjectJoinedStageOutputOccurrenceOrList as Composed;
     let expression = ast.get(item).expression;
-    let parts = semantic_aggregates::aggregate_composition_leaves(ast, expression)
-        .expect("a composition has its leaves");
+    let invalid = || {
+        Composed::List(vec![semantic_aggregates::deferred_composition_diagnostic(
+            ast, expression,
+        )])
+    };
+    let (Some(parts), Some(alias)) = (
+        semantic_aggregates::aggregate_composition_leaves(ast, expression),
+        ast.get(item).alias.as_ref(),
+    ) else {
+        return invalid();
+    };
     let calls: Vec<Expr> = parts
         .iter()
         .copied()
@@ -2329,7 +2545,9 @@ pub fn _composition_output(
             Expr::NameExpr(_) | Expr::DottedNameExpr(_) => {
                 match _group_key_expression(ast, input_filter, part, group_keys) {
                     None => {
-                        let reference = _name_of(part).expect("a name read");
+                        let Some(reference) = _name_of(part) else {
+                            return invalid();
+                        };
                         let (resolutions, input_field, reads_let) =
                             _direct_field_resolution(ast, input_filter, &reference, false);
                         diagnostics.push(if input_field.is_none() && !reads_let {
@@ -2349,9 +2567,7 @@ pub fn _composition_output(
             }
             // SELECT parameters remain owned by the existing PIE-S2355 gate.
             Expr::ParameterRefExpr(_) => {
-                return Composed::List(vec![semantic_aggregates::deferred_composition_diagnostic(
-                    ast, expression,
-                )]);
+                return invalid();
             }
             _ => {}
         }
@@ -2366,28 +2582,17 @@ pub fn _composition_output(
     if result_type.kind != ValueTypeKind::Known
         || result_type.resolved_type.kind != TypeKind::Builtin
     {
-        return Composed::List(vec![semantic_aggregates::deferred_composition_diagnostic(
-            ast, expression,
-        )]);
+        return invalid();
     }
-    let alias = ast
-        .get(item)
-        .alias
-        .clone()
-        .expect("an aggregate composition has its alias");
     let leaves = aggregates
         .iter()
         .map(|aggregate| {
-            let leaf = ProjectAggregateLeafFact {
+            Arc::new(ProjectAggregateLeafFact {
                 call: aggregate.call,
                 function: aggregate.function_name.clone(),
                 argument_value_types: _aggregate_argument_value_types(aggregate),
                 result_value_type: aggregate.result_value_type.clone(),
-            };
-            if let Err(error) = leaf.__post_init__(ast) {
-                panic!("{error}");
-            }
-            Arc::new(leaf)
+            })
         })
         .collect();
     let fact = ProjectAggregateCompositionResultFact {
@@ -2402,14 +2607,11 @@ pub fn _composition_output(
         leaves,
         expression_value_types: values,
     };
-    if let Err(error) = fact.__post_init__(ast) {
-        panic!("{error}");
-    }
     let occurrence = ProjectJoinedStageOutputOccurrence {
         input_filter: input_filter.clone(),
         selected_output_ordinal: ordinal,
         item,
-        output_name: alias,
+        output_name: alias.clone(),
         role: ProjectJoinedStageOutputRole::AggregateResult,
         value_type: result_type,
         group_key: None,
@@ -2418,7 +2620,9 @@ pub fn _composition_output(
         composition_aggregates: aggregates.to_vec(),
         composition_group_keys: keys,
     };
-    occurrence.__post_init__(ast);
+    if occurrence.__post_init__(ast).is_err() {
+        return invalid();
+    }
     Composed::ProjectJoinedStageOutputOccurrence(Arc::new(occurrence))
 }
 
@@ -2451,9 +2655,8 @@ pub fn _build_stage_outputs(
         .plan
         .semantic_facts
         .find_owner(&input_filter.entry.owner);
-    for index in scalar {
+    for (index, item) in scalar {
         let found = &issues[index];
-        let item = found.item.expect("a selected issue has its item");
         let expression = ast.get(item).expression;
         let read_types = (facts.len() == 1).then(|| facts[0].scalar_read_types(ast));
         let analysis = analyze_project_joined_namespace_expression(
@@ -2487,7 +2690,7 @@ fn _stage_outputs(
     group_keys: &[ProjectJoinedAnyGroupKey],
     aggregate_results: &[ProjectJoinedAggregateResult],
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
-    scalar: &mut Vec<usize>,
+    scalar: &mut Vec<(usize, Id<SelectItem>)>,
 ) -> (
     Vec<Arc<ProjectJoinedStageOutputOccurrence>>,
     Vec<Arc<ProjectJoinedSelectedOutputIssue>>,
@@ -2530,8 +2733,20 @@ fn _stage_outputs(
             composition_aggregates: Vec::new(),
             composition_group_keys: IndexMap::new(),
         };
-        output.__post_init__(ast);
-        Arc::new(output)
+        output
+            .__post_init__(ast)
+            .map(|()| Arc::new(output))
+            .map_err(|_| {
+                issue(
+                    Some(ordinal),
+                    Some(item),
+                    Kind::GroupedScalarProjection,
+                    vec![semantic_aggregates::deferred_composition_diagnostic(
+                        ast,
+                        ast.get(item).expression,
+                    )],
+                )
+            })
     };
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut non_aggregate_items: Vec<(i64, Id<SelectItem>)> = Vec::new();
@@ -2569,7 +2784,7 @@ fn _stage_outputs(
             .collect();
         if semantic_aggregates::is_semantic_aggregate_call(ast, expression) {
             if let ([aggregate], Some(output_name)) = (item_aggregates.as_slice(), &output_name) {
-                outputs.push(output(
+                match output(
                     ordinal,
                     item,
                     output_name.clone(),
@@ -2577,15 +2792,17 @@ fn _stage_outputs(
                     aggregate.result_value_type.clone(),
                     None,
                     Some(aggregate.clone()),
-                ));
+                ) {
+                    Ok(value) => outputs.push(value),
+                    Err(blocker) => issues.push(blocker),
+                }
             }
             continue;
         }
-        let parts = semantic_aggregates::aggregate_composition_leaves(ast, expression);
-        if parts.is_some()
-            && output_name.is_some()
-            && !(matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
-                && _group_key_projection(ast, input_filter, item, group_keys).is_some())
+        let key = _group_key_projection(ast, input_filter, item, group_keys);
+        if output_name.is_some()
+            && key.is_none()
+            && semantic_aggregates::aggregate_composition_leaves(ast, expression).is_some()
         {
             match _composition_output(ast, input_filter, ordinal, item, group_keys, &item_aggregates)
             {
@@ -2634,8 +2851,6 @@ fn _stage_outputs(
         if mode == ProjectJoinedAggregationMode::Global {
             continue;
         }
-        let output_name = _projection_output_name(ast, item);
-        let key = _group_key_projection(ast, input_filter, item, group_keys);
         if let (Some(key), Some(output_name)) = (key, output_name) {
             // A key passed to a def must fit the parameter (PIE-S2395).
             let value_type = _any_key_parts(&key).1.clone();
@@ -2650,7 +2865,7 @@ fn _stage_outputs(
                 ));
                 continue;
             }
-            outputs.push(output(
+            match output(
                 ordinal,
                 item,
                 output_name,
@@ -2658,7 +2873,10 @@ fn _stage_outputs(
                 value_type,
                 Some(key),
                 None,
-            ));
+            ) {
+                Ok(value) => outputs.push(value),
+                Err(blocker) => issues.push(blocker),
+            }
             continue;
         }
         let (issue_kind, diagnostic) = match _name_of(expression) {
@@ -2704,7 +2922,7 @@ fn _stage_outputs(
                 }
             }
             None => {
-                scalar.push(issues.len());
+                scalar.push((issues.len(), item));
                 (
                     Kind::GroupedScalarProjection,
                     Some(semantic_group_by::_scalar_grouped_projection_diagnostic(

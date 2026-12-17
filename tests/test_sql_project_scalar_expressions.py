@@ -125,6 +125,54 @@ def _verify_execution_replay(tmp_path, target, kind, policy="preserve_literals")
     return loaded
 
 
+@pytest.mark.parametrize(
+    ("target", "policy"),
+    [
+        ("postgres", "preserve_literals"),
+        ("postgres", "bind_safe_literals"),
+        ("mysql", "preserve_literals"),
+    ],
+)
+def test_joined_string_agg_preserves_delimiters_and_order_keys(
+    tmp_path, target, policy
+):
+    body = """query result:
+    from rows
+    let c = rows
+    inner join c on rows.id == c.id
+    where rows.id >= 1
+    select:
+        labels = string_agg(rows.text, c.text, order by c.id desc, rows.id, c.id)
+        other = string_agg(c.text, ",", order by rows.id)
+"""
+    item = probe.parameterized_fixture(target, body, policy)
+    source = item["source"].replace(
+        "    id: Int\n", "    id: Int\n    row_key = unique(id)\n"
+    )
+    _, data = probe.compile_case(tmp_path, source, item["contract"], policy)
+    doc = json.loads(data)
+    if target == "mysql":
+        assert doc["status"] == "BLOCKED" and "sql" not in doc
+        assert [(b["code"], b["subject"]["detail"]) for b in doc["blockers"]] == [
+            ("PIE-B1003", "aggregate_function_not_promised_in_slice8")
+        ] * 2
+        return
+    assert doc["status"] == "VERIFIED"
+    # Rows and c each contribute five fields. The first value comes from
+    # the left and its delimiter from the right. Keep the repeated key.
+    assert (
+        'string_agg("t1"."c2", "t1"."c7" ORDER BY "t1"."c5" DESC, '
+        '"t1"."c0" ASC, "t1"."c5" ASC)'
+    ) in doc["sql"]
+    # Only the WHERE literal binds. The delimiter stays in the aggregate.
+    assert (
+        """string_agg("t1"."c7", CAST(E'\\054' AS pg_catalog.text) """
+        'COLLATE "C" ORDER BY "t1"."c0" ASC)'
+    ) in doc["sql"]
+    expected = ("Int",) if policy == "bind_safe_literals" else ()
+    assert _verify_execution_replay(tmp_path, target, "query", policy).slots == expected
+
+
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
 @pytest.mark.parametrize(
     ("storage", "width", "digits"),

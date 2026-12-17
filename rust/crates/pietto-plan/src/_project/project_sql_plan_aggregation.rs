@@ -183,12 +183,13 @@ fn joined_authority(
             .iter()
             .map(|a| match &a.argument_analysis {
                 None => Vec::new(),
-                // A distinct-tuple count's other fields, in order.
+                // Remaining tuple fields or the delimiter and ordering keys
+                // of string_agg, in authored order and with repeats intact.
                 Some(analysis) => resolutions(&analysis.resolutions)
                     .chain(
                         a.extra_argument_analyses
                             .iter()
-                            .flat_map(|extra| resolutions(&extra.resolutions)),
+                            .flat_map(|extra| resolutions(extra.resolutions())),
                     )
                     .collect(),
             })

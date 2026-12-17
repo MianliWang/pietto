@@ -17,6 +17,11 @@ source customers: Customer = postgres.table("shop.customers")
 source orders: Order = postgres.table("shop.orders")
 """
 _UNORDERED = "Invalid arguments for aggregate string_agg: expected ORDER BY key"
+_TWO_TEXT = "Invalid arguments for aggregate string_agg: expected two Text arguments"
+_JOINED_NOTES = (
+    "query q:\n    from orders\n    let c = customers\n"
+    "    inner join c on c.id == orders.customer_id\n    select notes = "
+)
 
 
 @pytest.mark.parametrize(
@@ -37,6 +42,37 @@ _UNORDERED = "Invalid arguments for aggregate string_agg: expected ORDER BY key"
             '    select name = c.name, notes = string_agg(orders.status, ", ")\n',
             [("PIE-S2104", _UNORDERED, 16, 35)],
         ),
+        (_JOINED_NOTES + "string_agg(orders.status, c.name, order by orders.id)\n", []),
+        (
+            _JOINED_NOTES
+            + "lower(string_agg(orders.status, c.name, order by orders.id, c.id desc))\n",
+            [],
+        ),
+        (
+            _JOINED_NOTES + "string_agg(orders.id, c.name, order by orders.id)\n",
+            [("PIE-S2104", _TWO_TEXT, 15, 20)],
+        ),
+        (
+            _JOINED_NOTES
+            + "lower(string_agg(orders.status, c.id, order by orders.id))\n",
+            [("PIE-S2104", _TWO_TEXT, 15, 26)],
+        ),
+        (
+            _JOINED_NOTES + "string_agg(orders.status, None, order by orders.id)\n",
+            [("PIE-S2104", _TWO_TEXT, 15, 20)],
+        ),
+        (
+            _JOINED_NOTES + "string_agg(orders.status, missing, order by orders.id)\n",
+            [("PIE-S2102", "Unknown field: missing", 15, 46)],
+        ),
+        (
+            _JOINED_NOTES + "string_agg(orders.status, missing, order by no_key)\n",
+            [
+                ("PIE-S2102", "Unknown field: missing", 15, 46),
+                ("PIE-S2102", "Unknown field: no_key", 15, 64),
+            ],
+        ),
+        (_JOINED_NOTES + "string_agg(orders.status, c.name, order by None)\n", []),
         (
             "query q:\n    from orders\n    group by customer_id\n"
             "    select customer_id, n = count(status, order by id)\n",
@@ -74,6 +110,14 @@ _UNORDERED = "Invalid arguments for aggregate string_agg: expected ORDER BY key"
         "grouped",
         "ungrouped",
         "joined",
+        "column_delimiter",
+        "composed_ordered",
+        "integer_value",
+        "composed_integer_delimiter",
+        "null_delimiter",
+        "missing_delimiter",
+        "missing_delimiter_and_key",
+        "null_order_key",
         "other_aggregate",
         "ordered",
         "joined_quantile_fraction",

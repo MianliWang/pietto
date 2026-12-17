@@ -454,6 +454,33 @@ def test_string_agg_keeps_both_directions_without_an_extra_tie_breaker(
     )
 
 
+def test_joined_string_agg_keeps_both_inputs_and_requires_a_literal_separator(
+    tmp_path: Path,
+) -> None:
+    body = """query result:
+    from orders
+    let c = customers
+    left join c on orders.id == c.id
+    select words = string_agg(orders.note, "|", order by c.name desc, orders.id)
+"""
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert status == "VERIFIED", document
+    assert (
+        "STRING_AGG(`s0`.`note`, '|' ORDER BY `s1`.`name` COLLATE BINARY DESC NULLS FIRST,"
+        " `s0`.`id` ASC NULLS LAST)"
+    ) in document["sql"]
+    status, document = emit(
+        tmp_path / "field",
+        body.replace('"|"', "c.name"),
+        sqlite.joined_contract(),
+        sqlite.JOINED_HEADER,
+    )
+    assert status == "BLOCKED" and "sql" not in document
+    assert details(document) == [("PIE-B1003", "sqlite_aggregate_not_admitted")]
+
+
 def test_the_document_numbers_and_describes_each_value(tmp_path: Path) -> None:
     status, document = emit(tmp_path, FILTERED)
     assert status == "VERIFIED"

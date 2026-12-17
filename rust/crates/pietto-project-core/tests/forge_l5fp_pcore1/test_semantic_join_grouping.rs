@@ -452,11 +452,7 @@ fn test_evidence_carriers_reject_forged_protection_grain_pair_and_output() {
         composition_aggregates: output.composition_aggregates.clone(),
         composition_group_keys: output.composition_group_keys.clone(),
     };
-    assert_py_err!(
-        py_panic(|| output.__post_init__(ast)),
-        ValueError,
-        "selected occurrence"
-    );
+    assert_py_err!(output.__post_init__(ast), ValueError, "selected occurrence");
 }
 
 /// `_PRODUCED_KEY` of the Python file.
@@ -589,13 +585,90 @@ fn test_joined_composition_preserves_every_real_leaf_and_outer_type() {
                 composition_aggregates: repeated.composition_aggregates[..1].to_vec(),
                 composition_group_keys: repeated.composition_group_keys.clone(),
             };
+            assert_py_err!(forged.__post_init__(&one.ast), ValueError, "complete exact");
+
+            // The same COUNT type does not make a different occurrence interchangeable.
+            let direct = &result.stage_outputs[5];
+            let count = &result.stage_outputs[3].composition_aggregates[1];
+            assert!(Arc::ptr_eq(&count.result_value_type, &direct.value_type));
+            let swapped = ProjectJoinedStageOutputOccurrence {
+                input_filter: direct.input_filter.clone(),
+                selected_output_ordinal: direct.selected_output_ordinal,
+                item: direct.item,
+                output_name: direct.output_name.clone(),
+                role: direct.role,
+                value_type: direct.value_type.clone(),
+                group_key: None,
+                aggregate: Some(count.clone()),
+                composition: None,
+                composition_aggregates: Vec::new(),
+                composition_group_keys: Default::default(),
+            };
             assert_py_err!(
-                py_panic(|| forged.__post_init__(&one.ast)),
+                swapped.__post_init__(&one.ast),
                 ValueError,
-                "complete exact"
+                "exact aggregate occurrence"
             );
         }
     }
+}
+
+#[test]
+fn joined_string_aggregate_keeps_delimiter_and_repeated_keys_out_of_grain() {
+    use pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregateOccurrence;
+    let (prefix, _) = PROJECT_SOURCE
+        .split_once("query absent_stage:")
+        .expect("a prefix");
+    let source = format!(
+        "{prefix}query names:\n    from accounts\n    let event = events\n    inner join event on account_events(accounts, event)\n    select labels = lower(string_agg(event.label, accounts.label, order by event.id, event.id desc))\n"
+    );
+    let one = sm::completed("joined_ordered_string", &source);
+    assert!(one.completed.ok, "{:?}", one.completed.diagnostics);
+    let result = one
+        .completed
+        .effective_outputs
+        .current_tails
+        .iter()
+        .flat_map(|tail| &tail.window_set.aggregation_set.results)
+        .next();
+    let Some(ProjectJoinedAggregationResult::ProjectConcreteJoinedAggregation(result)) = result
+    else {
+        panic!("a concrete joined aggregation")
+    };
+    let output = &result.stage_outputs[0];
+    let aggregate = &output.composition_aggregates[0];
+    assert_eq!(aggregate.field_dependencies.len(), 1);
+    assert_eq!(aggregate.extra_argument_analyses.len(), 3);
+    let leaf = &output.composition.as_ref().expect("a composition").leaves[0];
+    let call = one.ast.get(aggregate.call);
+    assert!(
+        call.arguments
+            .iter()
+            .all(|part| leaf.argument_value_types.contains_key(part))
+    );
+    for key in &call.aggregate_order_by {
+        assert!(
+            leaf.argument_value_types
+                .contains_key(&one.ast.get(*key).expression)
+        );
+    }
+    let mut swapped = ProjectJoinedAggregateOccurrence {
+        input_filter: aggregate.input_filter.clone(),
+        selected_output_ordinal: aggregate.selected_output_ordinal,
+        item: aggregate.item,
+        call: aggregate.call,
+        function_name: aggregate.function_name.clone(),
+        argument_analysis: aggregate.argument_analysis.clone(),
+        field_dependencies: aggregate.field_dependencies.clone(),
+        extra_argument_analyses: aggregate.extra_argument_analyses.clone(),
+        result_value_type: aggregate.result_value_type.clone(),
+    };
+    swapped.extra_argument_analyses.swap(1, 2);
+    assert_py_err!(
+        swapped.__post_init__(&one.ast),
+        ValueError,
+        "exact namespace typing"
+    );
 }
 
 /// tests/test_semantic_join_grouping.py::test_modern_predicate_reverse_proof_uses_whole_accumulated_left_key
