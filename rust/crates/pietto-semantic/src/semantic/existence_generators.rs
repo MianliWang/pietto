@@ -1,12 +1,15 @@
 //! Mirror of `pietto.semantic.existence_generators` (`src/pietto/semantic/existence_generators.py`, 512 lines; Pietto 191f0eed).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredJoinKind, Definition, Expr, Id, JoinClause, JoinFilterClause,
-    JoinOnClause, LiteralExpr, LiteralValue, NameOrDotted, NodeId, NodeKind, QualifyClause, Script,
+    JoinOnClause, LiteralExpr, LiteralValue, NameOrDotted, Node, NodeId, NodeKind, QualifyClause,
+    Script,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 
@@ -341,19 +344,10 @@ fn without_join_filters(ast: &mut Ast, raw: NodeId) -> Option<NodeId> {
 }
 
 fn has_join_filters(ast: &Ast, raw: NodeId) -> bool {
-    match ast.kind(raw) {
-        NodeKind::TableDef => !ast
-            .get(ast.cast::<pietto_ast::ast_nodes::TableDef>(raw).unwrap())
-            .join_filters
-            .is_empty(),
-        NodeKind::QueryDef => !ast
-            .get(ast.cast::<pietto_ast::ast_nodes::QueryDef>(raw).unwrap())
-            .join_filters
-            .is_empty(),
-        NodeKind::SelectBody => !ast
-            .get(ast.cast::<pietto_ast::ast_nodes::SelectBody>(raw).unwrap())
-            .join_filters
-            .is_empty(),
+    match ast.node(raw) {
+        Node::TableDef(table) => !table.join_filters.is_empty(),
+        Node::QueryDef(query) => !query.join_filters.is_empty(),
+        Node::SelectBody(body) => !body.join_filters.is_empty(),
         _ => false,
     }
 }
@@ -381,11 +375,10 @@ pub fn without_any(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
 /// The `str` values of a node's `name`, `binding_name`, `source_name` and
 /// `target_binding_name` attributes (`getattr(node, attribute, None)`).
 fn used_names(ast: &Ast, raw: NodeId) -> Vec<&str> {
-    use pietto_ast::ast_nodes as a;
     macro_rules! name {
         ($($kind:ident),*) => {
-            match ast.kind(raw) {
-                $( NodeKind::$kind => return vec![ast.get(ast.cast::<a::$kind>(raw).unwrap()).name.as_str()], )*
+            match ast.node(raw) {
+                $( Node::$kind(node) => return vec![node.name.as_str()], )*
                 _ => {}
             }
         };
@@ -427,43 +420,18 @@ fn used_names(ast: &Ast, raw: NodeId) -> Vec<&str> {
         BlockRelationDef,
         ConstantDef
     );
-    match ast.kind(raw) {
-        NodeKind::AnyExpr => vec![
-            ast.get(ast.cast::<a::AnyExpr>(raw).unwrap())
-                .binding_name
-                .as_str(),
-        ],
-        NodeKind::GeneratorExpr => vec![
-            ast.get(ast.cast::<a::GeneratorExpr>(raw).unwrap())
-                .binding_name
-                .as_str(),
-        ],
-        NodeKind::TableFunctionFromClause => {
-            vec![
-                ast.get(ast.cast::<a::TableFunctionFromClause>(raw).unwrap())
-                    .binding_name
-                    .as_str(),
-            ]
-        }
-        NodeKind::TypeArgument => ast
-            .get(ast.cast::<a::TypeArgument>(raw).unwrap())
-            .name
+    match ast.node(raw) {
+        Node::AnyExpr(node) => vec![node.binding_name.as_str()],
+        Node::GeneratorExpr(node) => vec![node.binding_name.as_str()],
+        Node::TableFunctionFromClause(node) => vec![node.binding_name.as_str()],
+        Node::TypeArgument(node) => node.name.as_deref().into_iter().collect(),
+        Node::FromClause(node) => node
+            .binding_name
             .as_deref()
             .into_iter()
+            .chain([node.source_name.as_str()])
             .collect(),
-        NodeKind::FromClause => {
-            let node = ast.get(ast.cast::<a::FromClause>(raw).unwrap());
-            node.binding_name
-                .as_deref()
-                .into_iter()
-                .chain([node.source_name.as_str()])
-                .collect()
-        }
-        NodeKind::JoinClause => vec![
-            ast.get(ast.cast::<a::JoinClause>(raw).unwrap())
-                .target_binding_name
-                .as_str(),
-        ],
+        Node::JoinClause(node) => vec![node.target_binding_name.as_str()],
         _ => vec![],
     }
 }
