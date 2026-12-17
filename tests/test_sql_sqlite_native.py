@@ -3819,8 +3819,8 @@ def _pg_bind(
         }
         sql = document["sql"]
         if cell.name in admitted:
-            # R1 and R3 captured refusals for Bool comparisons. Validate the
-            # newly emitted shape but never assign an old run to these bytes.
+            # A historical refusal has no PostgreSQL execution to replay.
+            # Check the newly emitted shape without crediting it with an old run.
             assert sql and tuple(columns) == cell.columns, cell.name
             uncaptured.append(cell.name)
             continue
@@ -3882,20 +3882,21 @@ def test_each_r2_postgres_replay_binds_the_bytes_it_ran(tmp_path: Path) -> None:
     R1's rule: the bytes that ran, over the fixture rows and the PostgreSQL
     contract the run loaded, meeting the cell's prewritten oracle under the
     replay judge, with no declared divergence (no `AVG_ORDER`). Check the
-    historical refusal and the remaining blocker separately for the window
-    cell, which has no saved PostgreSQL result. No database opens."""
+    two historical refusals separately. The minimum now emits, and the
+    window still has a blocker. Neither has a saved run. No database opens."""
 
     replay = json.loads(POSTGRES_REPLAY_R2.read_text(encoding="utf-8"))
     assert replay["format"] == "pietto.phase78.b2-r2.postgres-replay.v1"
     cells = (*_PROJECT_T4_CELLS, *_WINDOW_CELLS)
     literal, window = replay["postgres_refused"]
+    minimum = "project-t4-the-minimum-literal"
+    assert literal == [minimum, [["PIE-B1002", "literal_leaf_representation"]] * 2]
     name = "project-window-float-arguments-and-an-empty-window"
     assert window == [
         name,
         [["PIE-B1003", "count_argument_outside_reviewed_int_domain"]],
     ]
-    assert _pg_bind(replay, [], cells, tmp_path) == [
-        literal,
+    assert _pg_bind(replay, [], cells, tmp_path, admitted=(minimum,)) == [
         [name, [["PIE-B1004", "window_result_anchor_missing"]]],
     ]
 
