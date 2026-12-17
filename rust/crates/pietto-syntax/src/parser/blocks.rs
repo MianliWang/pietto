@@ -18,7 +18,7 @@ impl P<'_> {
                 }
             }
             p.expect(DEDENT)?;
-            p.exit();
+            p.exit()?;
             Ok(())
         })
     }
@@ -52,7 +52,7 @@ impl P<'_> {
                 p.tok();
                 p.field_name()?;
             }
-            p.exit();
+            p.exit()?;
             match verb {
                 DROP => p.expect(NEWLINE)?,
                 ALTER => {
@@ -95,7 +95,7 @@ impl P<'_> {
                                 p.expect(ASSIGN)?;
                                 p.change_literal()?;
                                 p.expect(NEWLINE)?;
-                                p.exit();
+                                p.exit()?;
                                 p.newlines();
                                 if !p.is_in(if verb == UPDATE { TS::of(&[SET]) } else { NAME }) {
                                     break;
@@ -117,14 +117,14 @@ impl P<'_> {
                                 p.expect(NONE)?;
                             }
                             p.expect(NEWLINE)?;
-                            p.exit();
+                            p.exit()?;
                             p.newlines();
                         }
                         p.expect(DEDENT)?;
                     }
                 }
             }
-            p.exit();
+            p.exit()?;
             Ok(())
         })
     }
@@ -135,7 +135,7 @@ impl P<'_> {
         self.expect(COLON)?;
         self.type_expression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -147,7 +147,7 @@ impl P<'_> {
         } else {
             self.expect_in(TS::of(&[NUMBER, STRING, TRUE, FALSE, NONE]))?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -158,7 +158,7 @@ impl P<'_> {
             p.expect(UNION)?;
             p.enter(RULE_setQuantifier);
             p.expect_in(TS::of(&[ALL, DISTINCT]))?;
-            p.exit();
+            p.exit()?;
             if p.is(LIMIT) {
                 p.tok();
                 p.expect(NUMBER)?;
@@ -177,7 +177,7 @@ impl P<'_> {
                         }
                     }
                     p.expect(NEWLINE)?;
-                    p.exit();
+                    p.exit()?;
                     p.newlines();
                     if !p.is(word) {
                         break;
@@ -185,7 +185,7 @@ impl P<'_> {
                 }
             }
             p.expect(DEDENT)?;
-            p.exit();
+            p.exit()?;
             Ok(())
         })
     }
@@ -204,7 +204,7 @@ impl P<'_> {
             }
             self.expect(NUMBER)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 }

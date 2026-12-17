@@ -34,6 +34,35 @@ fn concat_declarations() {
 }
 
 #[test]
+fn parsed_numbers_keep_their_values_across_the_tree_boundary() {
+    use pietto_ast::ast_nodes::{LiteralExpr, LiteralValue};
+
+    // This binary fraction is halfway between two shortest decimal spellings.
+    let digits = "9".repeat(4096);
+    let source = format!("x: Float = 0.0000000298023223876953125\ny: Int = {digits}\n");
+    let result = parse_source(&source, None);
+    assert!(
+        result.diagnostics.is_empty(),
+        "{:?}",
+        reprs(&result.diagnostics)
+    );
+    let values: Vec<_> = result
+        .nodes
+        .ids()
+        .filter_map(|raw| {
+            result
+                .nodes
+                .cast::<LiteralExpr>(raw)
+                .map(|id| &result.nodes.get(id).value)
+        })
+        .collect();
+    assert!(
+        matches!(values.as_slice(), [LiteralValue::Float(x), LiteralValue::Int(n)]
+        if x.to_bits() == 2f64.powi(-25).to_bits() && n.decimal_unlimited() == digits)
+    );
+}
+
+#[test]
 fn budgets() {
     assert_eq!(
         reprs(&parse_source(&"a ".repeat(200_001), None).diagnostics),

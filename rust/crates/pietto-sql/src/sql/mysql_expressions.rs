@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 //! Mirror of `pietto.sql.mysql_expressions` (`src/pietto/sql/mysql_expressions.py`, 1407 lines; Pietto 191f0eed).
 #![allow(
     clippy::too_many_arguments,
@@ -655,7 +659,7 @@ pub fn _render_mysql_window_frame_bound(bound: &WindowFrameBoundIR) -> SqlResult
     let offset = bound
         .offset
         .as_ref()
-        .expect("an offset bound has an offset");
+        .ok_or_else(|| mysql_error("MySQL window offset bound requires an offset"))?;
     Ok(format!(
         "{} {suffix}",
         _render_mysql_expression(offset, true)?
@@ -1138,12 +1142,17 @@ pub const _SPREAD_AGGREGATES: &[(&str, &str)] = &[
 /// py: `sql/mysql_expressions.py:1023`
 pub fn _render_spread_aggregate(expression: &AggregateCallIR) -> SqlResultOf<String> {
     let function = expression.function.as_str();
-    if !contract(expression) {
-        return Err(mysql_error(format!(
+    let invalid = || {
+        mysql_error(format!(
             "MySQL aggregate {function} violates its IR contract"
-        )));
+        ))
+    };
+    let [argument] = expression.arguments.as_slice() else {
+        return Err(invalid());
+    };
+    if !contract(expression) {
+        return Err(invalid());
     }
-    let argument = &expression.arguments[0];
     if argument.value_type().canonical_name != "Float" {
         // MySQL computes BIGINT input in DOUBLE, which loses Int accuracy. `stddev` keeps its
         // earlier text.
@@ -1158,7 +1167,7 @@ pub fn _render_spread_aggregate(expression: &AggregateCallIR) -> SqlResultOf<Str
     }
     Ok(format!(
         "{}({})",
-        lookup(_SPREAD_AGGREGATES, function).expect("a spread aggregate"),
+        lookup(_SPREAD_AGGREGATES, function).ok_or_else(invalid)?,
         _render_mysql_expression(argument, true)?
     ))
 }
@@ -1228,11 +1237,8 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         }
         _ => {}
     }
-    let Some(expected_arity) = lookup(_FUNCTION_ARITIES, callee) else {
-        return Err(mysql_error(format!(
-            "Unsupported MySQL function call: {callee}"
-        )));
-    };
+    let unsupported = || mysql_error(format!("Unsupported MySQL function call: {callee}"));
+    let expected_arity = lookup(_FUNCTION_ARITIES, callee).ok_or_else(unsupported)?;
     if expression.arguments.len() as i64 != expected_arity {
         return Err(mysql_error(format!(
             "MySQL function {callee} expects {expected_arity} argument(s)"
@@ -1241,16 +1247,17 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
     let arguments = expression
         .arguments
         .iter()
-        .map(|argument| _render_mysql_expression(argument, true))
+        .map(|argument| {
+            let sql = _render_mysql_expression(argument, true)?;
+            Ok(if callee == "nullif" {
+                _number_operand(&whole, argument, sql)
+            } else {
+                sql
+            })
+        })
         .collect::<SqlResultOf<Vec<_>>>()?;
-    Ok(match callee {
-        "nullif" => {
-            let mut operands = expression
-                .arguments
-                .iter()
-                .zip(arguments)
-                .map(|(argument, sql)| _number_operand(&whole, argument, sql));
-            let (first, second) = (operands.next().unwrap(), operands.next().unwrap());
+    Ok(match (callee, arguments.as_slice()) {
+        ("nullif", [first, second]) => {
             // MySQL types a temporal NULLIF as VARCHAR, and reads it as a number,
             // losing digits, where a temporal is needed; cast its text instead.
             match _builtin_type_name(&whole) {
@@ -1261,54 +1268,44 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 _ => format!("NULLIF({first}, {second})"),
             }
         }
-        "substr" => format!(
-            "SUBSTRING({}, {}, {})",
-            arguments[0], arguments[1], arguments[2]
-        ),
-        "replace" => format!(
-            "REPLACE({}, {}, {})",
-            arguments[0], arguments[1], arguments[2]
-        ),
-        "matches" => format!("REGEXP_LIKE({}, {}, 'c')", arguments[0], arguments[1]),
-        "contains" => format!("INSTR({}, {}) > 0", arguments[0], arguments[1]),
-        "starts_with" => format!(
-            "LEFT({}, CHAR_LENGTH({})) = {}",
-            arguments[0], arguments[1], arguments[1]
-        ),
-        "ends_with" => format!(
-            "RIGHT({}, CHAR_LENGTH({})) = {}",
-            arguments[0], arguments[1], arguments[1]
-        ),
-        "date_of" => format!("DATE({})", arguments[0]),
-        "lpad" => {
-            if !one_character_text_literal(&expression.arguments[2]) {
+        ("substr", [text, start, count]) => format!("SUBSTRING({text}, {start}, {count})"),
+        ("replace", [text, from, to]) => format!("REPLACE({text}, {from}, {to})"),
+        ("matches", [text, pattern]) => format!("REGEXP_LIKE({text}, {pattern}, 'c')"),
+        ("contains", [text, needle]) => format!("INSTR({text}, {needle}) > 0"),
+        ("starts_with", [text, prefix]) => {
+            format!("LEFT({text}, CHAR_LENGTH({prefix})) = {prefix}")
+        }
+        ("ends_with", [text, suffix]) => format!("RIGHT({text}, CHAR_LENGTH({suffix})) = {suffix}"),
+        ("date_of", [value]) => format!("DATE({value})"),
+        ("lpad", [text, width, fill]) => {
+            if !expression
+                .arguments
+                .last()
+                .is_some_and(one_character_text_literal)
+            {
                 return Err(mysql_error(
                     "MySQL function lpad needs a one-character Text literal fill",
                 ));
             }
             // MySQL LPAD truncates a longer text and is NULL for a negative width; Pietto's
             // lpad keeps the text.
-            let (text, width, fill) = (&arguments[0], &arguments[1], &arguments[2]);
             format!(
                 "CASE WHEN CHAR_LENGTH({text}) >= {width} THEN {text} ELSE LPAD({text}, {width}, {fill}) END"
             )
         }
         // MySQL clamps the day to the end of a shorter month.
-        "add_months" => format!(
-            "DATE_ADD({}, INTERVAL {} MONTH)",
-            arguments[0], arguments[1]
-        ),
+        ("add_months", [date, months]) => format!("DATE_ADD({date}, INTERVAL {months} MONTH)"),
         // MySQL types YEAR(x) as its unsigned YEAR (1901-2155), which a table
         // cannot store for other years; project SQL casts it the same way.
-        "year" => format!("CAST(YEAR({}) AS SIGNED)", arguments[0]),
-        _ if _DATE_PARTS.contains(&callee) => {
-            format!("{}({})", callee.to_ascii_uppercase(), arguments[0])
+        ("year", [value]) => format!("CAST(YEAR({value}) AS SIGNED)"),
+        (_, [value]) if _DATE_PARTS.contains(&callee) => {
+            format!("{}({value})", callee.to_ascii_uppercase())
         }
-        _ => format!(
-            "{}({})",
-            lookup(_FUNCTION_NAMES, callee).expect("every other arity entry has a name"),
-            arguments[0]
+        (_, [value]) => format!(
+            "{}({value})",
+            lookup(_FUNCTION_NAMES, callee).ok_or_else(unsupported)?
         ),
+        _ => return Err(unsupported()),
     })
 }
 

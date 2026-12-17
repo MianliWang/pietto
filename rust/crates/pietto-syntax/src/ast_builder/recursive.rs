@@ -42,7 +42,11 @@ impl B<'_, '_> {
             }
             (Some(_), Some(k)) => {
                 let limit = match self.decode_number(k)? {
-                    J::Int(n) => n.parse::<usize>().ok().filter(|&n| n <= 256),
+                    J::Int(n) => n
+                        .decimal_unlimited()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n <= 256),
                     _ => None,
                 };
                 Some(
@@ -123,9 +127,10 @@ impl B<'_, '_> {
             )
         };
         let k = self.t(at, NUMBER).ok_or_else(err)?;
-        let J::Int(mut digits) = self.decode_number(k)? else {
+        let J::Int(number) = self.decode_number(k)? else {
             return Err(err());
         };
+        let mut digits = number.decimal_unlimited();
         if self.t(at, MINUS).is_some() {
             digits.insert(0, '-');
         }
@@ -260,7 +265,7 @@ impl B<'_, '_> {
             .iter()
             .map(|&name| {
                 let nullability = if name == "vertex" {
-                    en("Nullability", "NULLABLE", "nullable")
+                    J::s("nullable")
                 } else {
                     self.nullability(None)
                 };
@@ -465,7 +470,7 @@ impl B<'_, '_> {
             "JoinClause",
             vec![
                 ("span", self.graph_span(at)),
-                ("kind", en("AuthoredJoinKind", "INNER", "inner")),
+                ("kind", J::s("inner")),
                 ("target_relation_name", J::s(&from.source)),
                 ("target_binding_name", J::s(&from.source)),
                 ("source_binding_name", J::Null),
@@ -522,9 +527,9 @@ impl B<'_, '_> {
             "SetOperationBody",
             vec![
                 ("span", self.span(body)),
-                ("kind", en("SetOperationKind", "UNION", "union")),
+                ("kind", J::s("union")),
                 ("operator_span", operator_span),
-                ("quantifier", en("SetOperationQuantifier", "ALL", "all")),
+                ("quantifier", J::s("all")),
                 ("quantifier_span", self.span(quantifier)),
                 ("operands", J::Arr(operands)),
             ],

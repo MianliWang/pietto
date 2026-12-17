@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used)]
 //! Mirror of `pietto._project.project_current_joins` (`src/pietto/_project/project_current_joins.py`, 1123 lines; Pietto 191f0eed).
 //!
 //! Current direct-binary rows from exact authored facts, outside combined IR.
@@ -923,9 +924,7 @@ impl JoinDependencies {
         for (properties, images, weaken) in &self.inputs {
             let facts = match &properties.dependencies {
                 OutputDependencies::Ready(value) => &value.fds,
-                OutputDependencies::Join(parent) => {
-                    parent.facts.get().expect("JOIN inputs resolved")
-                }
+                OutputDependencies::Join(parent) => parent.facts(),
             };
             for fact in facts {
                 if fact.determinants.is_empty() && *weaken {
@@ -955,11 +954,9 @@ impl JoinDependencies {
         _key_fds(&self.output, &self.classes, &self.keys, inherited)
     }
 
-    // Resolve the DAG in postorder. No lock is held across a parent read.
-    fn facts(&self) -> &Vec<Arc<ProjectIROutputValueFD>> {
-        if let Some(facts) = self.facts.get() {
-            return facts;
-        }
+    // Resolve only the parents in postorder. An eager output consumes its
+    // own expansion directly. A lazy output keeps that expansion for reuse.
+    fn resolve_inputs(&self) {
         let mut pending = vec![self];
         while let Some(&node) = pending.last() {
             if let Some(parent) = node
@@ -975,12 +972,19 @@ impl JoinDependencies {
                 pending.push(parent);
             } else {
                 pending.pop();
-                node.facts.get_or_init(|| node.expand());
+                if !pending.is_empty() {
+                    node.facts.get_or_init(|| node.expand());
+                }
             }
         }
-        self.facts
-            .get()
-            .expect("JOIN dependencies built in postorder")
+    }
+
+    fn facts(&self) -> &Vec<Arc<ProjectIROutputValueFD>> {
+        if let Some(facts) = self.facts.get() {
+            return facts;
+        }
+        self.resolve_inputs();
+        self.facts.get_or_init(|| self.expand())
     }
 
     pub(crate) fn indexed(&self) -> &ProjectOutputFDs {
@@ -1026,13 +1030,13 @@ fn _relational(
     // Replay checks all dependencies immediately. A current JOIN with no
     // keys must not retain an otherwise unused witness back to its owner.
     if matches!(first_use, JoinUseRef::Compiled(_)) || keys.is_empty() {
-        join.facts();
+        join.resolve_inputs();
         return ProjectIROutputRelationalProperties::make(
             output,
             fields,
             classes,
             keys,
-            join.facts.into_inner().unwrap(),
+            join.expand(),
             grain,
         );
     }

@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![allow(
     clippy::result_unit_err,
     clippy::too_many_arguments,
@@ -82,6 +86,7 @@ pub struct P<'a> {
     pub t: &'a [Tok],
     pub pos: usize,
     pub nodes: Vec<Node>,
+    // Only open rules. Node zero, the virtual root, never enters or leaves the stack.
     stack: Vec<u32>,
     spec: u32,
     spec_fail: usize,
@@ -92,7 +97,7 @@ pub struct P<'a> {
     /// the token there could not follow it.
     spec_ended: Option<(usize, usize)>,
     cand: TS,
-    first: Vec<(usize, TS)>,
+    first: (Option<usize>, TS),
     pub fail: Option<Fail>,
     /// Fast pass: ordered choice, no error records; a failing source is parsed again slowly.
     pub fast: bool,
@@ -235,13 +240,13 @@ impl<'a> P<'a> {
             t,
             pos: 0,
             nodes,
-            stack: vec![0],
+            stack: Vec::new(),
             spec: 0,
             spec_fail: 0,
             spec_far: 0,
             spec_ended: None,
             cand: TS::EMPTY,
-            first: Vec::new(),
+            first: (None, TS::EMPTY),
             fail: None,
             fast: true,
             order_item_start: usize::MAX,
@@ -314,13 +319,12 @@ impl<'a> P<'a> {
         }
         false
     }
-    /// getErrorRecoverySet: what follows each rule invocation on the stack.  stack[0] is
-    /// the virtual root and stack[1] is `script`, whose invokingState is -1.
+    /// Each nested rule contributes a follow set. The script has no calling rule.
     fn recovery_set(&self) -> TS {
         let mut s = TS::EMPTY;
-        for i in 2..self.stack.len() {
-            let parent = &self.nodes[self.stack[i - 1] as usize];
-            let child = self.nodes[self.stack[i] as usize].rule;
+        for (&caller, &called) in self.stack.iter().zip(self.stack.iter().skip(1)) {
+            let parent = &self.nodes[caller as usize];
+            let child = self.nodes[called as usize].rule;
             s.add_set(match (parent.rule, child) {
                 // The one-line and parenthesized lists call the item with different
                 // follows (ANTLR's set is per call site).
@@ -407,7 +411,7 @@ impl<'a> P<'a> {
             self.stats[ST_INLINE_FRAMES] += 1;
         }
         while self.stack.len() > d {
-            self.exit();
+            self.exit()?;
         }
         Ok(())
     }
@@ -515,7 +519,7 @@ impl<'a> P<'a> {
         stats.copy_from_slice(&self.stats[..4]);
         Resume {
             mark: self.mark(),
-            top: *self.stack.last().unwrap(),
+            top: Self::top(&self.stack),
             ins: self.ins.len(),
             del: self.del.len(),
             errors: self.errors.len(),
@@ -544,7 +548,7 @@ impl<'a> P<'a> {
             && self.spec == 0
             && self.budget > 0
             && self.stack.len() >= r.mark.stack
-            && self.stack[r.mark.stack - 1] == r.top
+            && Self::top(&self.stack[..r.mark.stack]) == r.top
             && self.ins[r.ins..].iter().all(|e| e.0 > r.mark.pos || e.2)
             && self.del[r.del..].iter().all(|e| e.0 > r.mark.pos)
     }
@@ -601,12 +605,10 @@ impl<'a> P<'a> {
             predicting: self.predicting > 0,
             word_tail: self.word_tail,
         };
-        if let Some(d) = self.decided.get(&key) {
-            let value = d
-                .value
-                .downcast_ref::<T>()
-                .expect("one value type per site")
-                .clone();
+        if let Some(d) = self.decided.get(&key)
+            && let Some(value) = d.value.downcast_ref::<T>()
+        {
+            let value = value.clone();
             self.spec_far = self.spec_far.max(d.far);
             if let Some(ended) = d.ended {
                 self.spec_ended = ended;
@@ -622,9 +624,9 @@ impl<'a> P<'a> {
         // `spec_far` to, sets `spec_ended` to and notes at its start.
         let far = std::mem::take(&mut self.spec_far);
         let ended = self.spec_ended.replace(UNSET);
-        self.first.push((start, TS::EMPTY));
+        let outer_first = std::mem::replace(&mut self.first, (Some(start), TS::EMPTY));
         let value = run(self);
-        let (_, first) = self.first.pop().unwrap();
+        let (_, first) = std::mem::replace(&mut self.first, outer_first);
         debug_assert_eq!(
             self.pos, start,
             "a decision's reading ends where it started"
@@ -656,17 +658,15 @@ impl<'a> P<'a> {
     }
     /// Notes made at token `at` that land in the innermost prediction's first set.
     fn note_first(&mut self, at: usize, s: TS) {
-        if let Some(f) = self.first.last_mut()
-            && f.0 == at
-        {
-            f.1.add_set(s);
+        if self.first.0 == Some(at) {
+            self.first.1.add_set(s);
         }
     }
     /// The failure sits right after a NEWLINE that a `NEWLINE*` loop of `rule` matched:
     /// the sync there is at a loop back, which reports and resyncs without needing a
     /// deletion.
     fn at_loop_back(&self, rule: u16) -> bool {
-        let top = &self.nodes[*self.stack.last().unwrap() as usize];
+        let top = &self.nodes[Self::top(&self.stack) as usize];
         let token = |ch: &Ch, ty: u16| matches!(ch, Ch::T(k) if self.t[*k as usize].ty == ty);
         let after_newline = top.kids.last().is_some_and(|ch| token(ch, NEWLINE));
         let looped = match rule {
@@ -691,7 +691,7 @@ impl<'a> P<'a> {
     }
     fn learn_deletion(&mut self, rule: u16, expected: TS) -> bool {
         let pos = self.pos;
-        let kids = self.nodes[*self.stack.last().unwrap() as usize].kids.len();
+        let kids = self.nodes[Self::top(&self.stack) as usize].kids.len();
         if self.del_at.contains_key(&(pos, rule, kids)) {
             return false;
         }
@@ -721,7 +721,7 @@ impl<'a> P<'a> {
             return;
         }
         loop {
-            let node = &self.nodes[*self.stack.last().unwrap() as usize];
+            let node = &self.nodes[Self::top(&self.stack) as usize];
             let (top, kids) = (node.rule, node.kids.len());
             let pos = self.pos;
             let i = match self.del_at.get(&(pos, top, kids)).copied() {
@@ -773,11 +773,7 @@ impl<'a> P<'a> {
     #[inline]
     fn note(&mut self, s: TS) {
         self.cand.add_set(s);
-        if let Some(f) = self.first.last_mut()
-            && f.0 == self.pos
-        {
-            f.1.add_set(s);
-        }
+        self.note_first(self.pos, s);
     }
     #[inline]
     fn is(&mut self, ty: u16) -> bool {
@@ -792,7 +788,7 @@ impl<'a> P<'a> {
     #[inline]
     fn tok(&mut self) {
         self.stats[ST_STEPS] = self.stats[ST_STEPS].saturating_add(1);
-        let top = *self.stack.last().unwrap();
+        let top = Self::top(&self.stack);
         self.nodes[top as usize].kids.push(Ch::T(self.pos as u32));
         if self.live() {
             // reportMatch; a token matched where an insertion was taken proves it viable.
@@ -936,7 +932,7 @@ impl<'a> P<'a> {
                         return Ok(());
                     }
                 }
-                let (depth, top) = (p.stack.len(), *p.stack.last().unwrap());
+                let (depth, top) = (p.stack.len(), Self::top(&p.stack));
                 let Err(()) = next(p).map(|v| out.set(Some(v))) else {
                     return Ok(());
                 };
@@ -956,7 +952,7 @@ impl<'a> P<'a> {
         if self.live()
             && !self.abort
             && self.stack.len() == depth
-            && self.stack[depth - 1] == top
+            && Self::top(&self.stack) == top
             && self.nodes[top as usize].start as usize != self.pos
             && let Some(f) = &self.fail
             && self.deletes(f)
@@ -984,7 +980,7 @@ impl<'a> P<'a> {
         loop {
             self.resuming(|p| {
                 more.set(false);
-                let (depth, top) = (p.stack.len(), *p.stack.last().unwrap());
+                let (depth, top) = (p.stack.len(), Self::top(&p.stack));
                 p.tok();
                 let r = item(p).and_then(|()| {
                     if next(p)? {
@@ -1005,11 +1001,15 @@ impl<'a> P<'a> {
     }
 
     // ---- tree building ------------------------------------------------
+    fn top(stack: &[u32]) -> u32 {
+        stack.last().copied().unwrap_or(0)
+    }
+
     fn enter(&mut self, rule: u16) {
-        if self.stack.len() > MAX_RULE_DEPTH && self.deep.is_none() {
+        if self.stack.len() >= MAX_RULE_DEPTH && self.deep.is_none() {
             self.deep = Some(self.pos);
         }
-        let parent = self.stack.last().copied().unwrap_or(NO_PARENT);
+        let parent = Self::top(&self.stack);
         self.nodes.push(Node {
             rule,
             start: self.pos as u32,
@@ -1021,17 +1021,17 @@ impl<'a> P<'a> {
         // A deletion learnt at the start of a rule its caller entered inline.
         self.reach();
     }
-    fn exit(&mut self) {
-        let me = self.stack.pop().unwrap();
+    fn exit(&mut self) -> R {
+        let me = self.stack.pop().ok_or(())?;
         self.nodes[me as usize].end = self.pos as u32;
-        if let Some(&p) = self.stack.last() {
-            self.nodes[p as usize].kids.push(Ch::N(me));
-        }
+        let parent = Self::top(&self.stack);
+        self.nodes[parent as usize].kids.push(Ch::N(me));
         self.cand = TS::EMPTY;
         self.reach();
+        Ok(())
     }
     fn mark(&self) -> Mark {
-        let top = *self.stack.last().unwrap();
+        let top = Self::top(&self.stack);
         Mark {
             pos: self.pos,
             nodes: self.nodes.len(),
@@ -1043,7 +1043,7 @@ impl<'a> P<'a> {
         self.pos = m.pos;
         self.nodes.truncate(m.nodes);
         self.stack.truncate(m.stack);
-        let top = *self.stack.last().unwrap();
+        let top = Self::top(&self.stack);
         self.nodes[top as usize].kids.truncate(m.kids);
         self.cand = TS::EMPTY;
     }
@@ -1062,9 +1062,15 @@ impl<'a> P<'a> {
         }
     }
     fn ctx_rules(&self) -> (u16, u16) {
-        let n = self.stack.len();
-        let r = |i: usize| self.nodes[self.stack[i] as usize].rule;
-        (r(n - 1), if n >= 2 { r(n - 2) } else { u16::MAX })
+        let mut rules = self
+            .stack
+            .iter()
+            .rev()
+            .map(|&i| self.nodes[i as usize].rule);
+        (
+            rules.next().unwrap_or(u16::MAX),
+            rules.next().unwrap_or(u16::MAX),
+        )
     }
     fn mismatch(&mut self) -> R {
         if self.spec > 0 {
@@ -1139,7 +1145,7 @@ impl<'a> P<'a> {
     /// that may follow it (a closing parenthesis, a unary operand), are left out: the
     /// configurations leave them at once.
     fn consumed_paths(&self, m: &Mark, tail: usize) -> Paths {
-        let top = self.stack[m.stack - 1];
+        let top = Self::top(&self.stack[..m.stack]);
         let open = &self.stack[m.stack..];
         let mut out = Vec::new();
         for (i, node) in self.nodes.iter().enumerate().skip(m.nodes) {
@@ -1198,7 +1204,7 @@ impl<'a> P<'a> {
         let mut paths = Vec::new();
         self.spec += 1;
         self.predicting += 1;
-        self.first.push((start, TS::EMPTY));
+        let outer_first = std::mem::replace(&mut self.first, (Some(start), TS::EMPTY));
         let outer_far = self.spec_far;
         let depth = self.stack.len();
         let mut ended = Vec::with_capacity(n);
@@ -1218,7 +1224,7 @@ impl<'a> P<'a> {
             }
             self.reset(&m);
         }
-        let (_, first) = self.first.pop().unwrap();
+        let (_, first) = std::mem::replace(&mut self.first, outer_first);
         self.predicting -= 1;
         self.spec -= 1;
         self.spec_far = outer_far;
@@ -1260,19 +1266,26 @@ impl<'a> P<'a> {
             first,
             word_tail,
         } = self.decide(args, |p| p.predict(n, &f));
-        let best = *reach.iter().max().unwrap();
-        let winners: Vec<usize> = (0..n).filter(|&k| reach[k] == best).collect();
-        if best == usize::MAX || winners.len() == 1 {
-            return f(self, winners[0]).map(|_| winners[0]);
+        let best = *reach.iter().max().ok_or(())?;
+        let mut winners = reach
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &r)| (r == best).then_some(k));
+        let winner = winners.next().ok_or(())?;
+        if best == usize::MAX || winners.clone().next().is_none() {
+            return f(self, winner).map(|_| winner);
         }
         // SLL and then full LL find every configuration of both alternatives in one ATN
         // state and stack after some token: an ambiguity, resolved to the first.
-        if word_tail && paths[0].iter().any(|p| paths[1].contains(p)) {
+        if word_tail
+            && let [left, right] = paths.as_slice()
+            && left.iter().any(|p| right.contains(p))
+        {
             return f(self, 0).map(|_| 0);
         }
         // All die on one token: getAltThatFinishedDecisionEntryRule takes the first
         // alternative that had already ended the rule, and the caller meets the token.
-        if let Some(&k) = winners.iter().find(|&&k| ended[k]) {
+        if let Some(k) = std::iter::once(winner).chain(winners).find(|&k| ended[k]) {
             return f(self, k).map(|_| k);
         }
         let expected = first;
@@ -1349,7 +1362,7 @@ impl<'a> P<'a> {
             back = self.newlines_n() > 0;
         }
         self.expect(EOF)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// A declaration of `script`, as a place the H1 pass resumes at.  An insertion taken on
@@ -1386,7 +1399,7 @@ impl<'a> P<'a> {
             TABLE | QUERY => self.relation_definition()?,
             _ => self.function_definition()?,
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -1401,7 +1414,7 @@ impl<'a> P<'a> {
         self.expect(ASSIGN)?;
         self.expression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -1470,7 +1483,7 @@ impl<'a> P<'a> {
                 p.expect(NEWLINE)
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn relationship_body(&mut self) -> R {
@@ -1492,10 +1505,10 @@ impl<'a> P<'a> {
             self.tok();
             self.expression()?;
             self.expect(NEWLINE)?;
-            self.exit();
+            self.exit()?;
             self.newlines();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn relationship_endpoint(&mut self) -> R {
@@ -1508,7 +1521,7 @@ impl<'a> P<'a> {
         self.expect(COLON)?;
         self.identifier()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn relationship_template(&mut self) -> R {
@@ -1537,7 +1550,7 @@ impl<'a> P<'a> {
             self.expression()?;
             self.expect(NEWLINE)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn relationship_parameter(&mut self) -> R {
@@ -1552,7 +1565,7 @@ impl<'a> P<'a> {
         }
         self.expect(COLON)?;
         self.identifier()?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -1567,7 +1580,7 @@ impl<'a> P<'a> {
         } else {
             self.import_statement()?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn import_statement(&mut self) -> R {
@@ -1598,7 +1611,7 @@ impl<'a> P<'a> {
                 )
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn import_body(&mut self) -> R {
@@ -1650,7 +1663,7 @@ impl<'a> P<'a> {
                 break;
             }
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn import_target(&mut self) -> R {
@@ -1659,7 +1672,7 @@ impl<'a> P<'a> {
     fn import_target_hb(&mut self) -> R {
         self.enter(RULE_importTarget);
         self.expect(STRING)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn import_item(&mut self, body: bool) -> R {
@@ -1676,7 +1689,7 @@ impl<'a> P<'a> {
         if self.item_newline(body, true) {
             self.tok();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// The `NEWLINE?` ending an import or export item. ANTLR's SLL prediction chases
@@ -1722,7 +1735,7 @@ impl<'a> P<'a> {
     fn module_declaration_kind_hb(&mut self) -> R {
         self.enter(RULE_moduleDeclarationKind);
         self.expect_in(DECL_KINDS)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn export_statement(&mut self) -> R {
@@ -1749,7 +1762,7 @@ impl<'a> P<'a> {
                 )
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn export_item(&mut self, body: bool) -> R {
@@ -1762,7 +1775,7 @@ impl<'a> P<'a> {
         if self.item_newline(body, false) {
             self.tok();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -1792,7 +1805,7 @@ impl<'a> P<'a> {
                 }
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn type_body_hb(&mut self) -> R {
@@ -1805,7 +1818,7 @@ impl<'a> P<'a> {
                     p.tok();
                     p.expression()?;
                     p.expect(NEWLINE)?;
-                    p.exit();
+                    p.exit()?;
                     Ok(())
                 })?;
             } else if self.is(NEWLINE) {
@@ -1817,7 +1830,7 @@ impl<'a> P<'a> {
             }
             n += 1;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn type_expression(&mut self) -> R {
@@ -1830,7 +1843,7 @@ impl<'a> P<'a> {
         if self.is(LPAREN) {
             self.type_arguments()?;
         }
-        self.exit();
+        self.exit()?;
         if self.is_in(TS::of(&[NULLABLE, PIPE, NOT])) {
             self.enter(RULE_nullabilityModifier);
             match self.la(1) {
@@ -1844,9 +1857,9 @@ impl<'a> P<'a> {
                     self.expect(NULL)?;
                 }
             }
-            self.exit();
+            self.exit()?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn type_arguments(&mut self) -> R {
@@ -1865,7 +1878,7 @@ impl<'a> P<'a> {
                 |p| p.comma_end(RPAREN),
             )?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn type_argument(&mut self) -> R {
@@ -1876,13 +1889,13 @@ impl<'a> P<'a> {
         if IDENT.has(self.la(1)) && self.la(2) == ASSIGN {
             self.enter(RULE_typeArgumentName);
             self.identifier()?;
-            self.exit();
+            self.exit()?;
             self.tok();
             self.expression()?;
         } else {
             self.expression()?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -1910,7 +1923,7 @@ impl<'a> P<'a> {
                 Ok(())
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn enum_body(&mut self) -> R {
@@ -1931,7 +1944,7 @@ impl<'a> P<'a> {
             }
             n += 1;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn enum_line(&mut self) -> R {
@@ -1957,7 +1970,7 @@ impl<'a> P<'a> {
             |p| p.identifier(),
             |p| p.comma_end(NEWLINE),
         )?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -1974,7 +1987,7 @@ impl<'a> P<'a> {
             self.parameter()?;
         }
         self.opt(COMMA);
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn parameter(&mut self) -> R {
@@ -1985,7 +1998,7 @@ impl<'a> P<'a> {
         self.field_name()?;
         self.expect(COLON)?;
         self.type_expression()?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn signature(&mut self) -> R {
@@ -2020,7 +2033,7 @@ impl<'a> P<'a> {
             self.expression()?;
             self.expect(NEWLINE)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// constraintBody / deriveBody (`NEWLINE* RETURN? expression NEWLINE NEWLINE*`) and
@@ -2054,7 +2067,7 @@ impl<'a> P<'a> {
             self.expect(NEWLINE)?;
         }
         self.newlines();
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn function_definition(&mut self) -> R {
@@ -2075,7 +2088,7 @@ impl<'a> P<'a> {
                 p.expect(NEWLINE)
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -2102,11 +2115,11 @@ impl<'a> P<'a> {
                     break;
                 }
             }
-            p.exit();
+            p.exit()?;
             Ok(())
         })?;
         self.expect(DEDENT)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn shape_item(&mut self) -> R {
@@ -2133,7 +2146,7 @@ impl<'a> P<'a> {
                 self.fail = saved;
                 self.pos = start;
                 self.field_definition()?;
-                self.exit();
+                self.exit()?;
                 return Ok(());
             }
         }
@@ -2141,7 +2154,7 @@ impl<'a> P<'a> {
             self.fail = saved;
         }
         r?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn field_definition(&mut self) -> R {
@@ -2156,7 +2169,7 @@ impl<'a> P<'a> {
             self.enter(RULE_fieldDeriveClause);
             self.tok();
             self.expression()?;
-            self.exit();
+            self.exit()?;
         }
         loop {
             if self.is(AT) {
@@ -2164,21 +2177,21 @@ impl<'a> P<'a> {
                 self.enter(RULE_annotation);
                 self.tok();
                 self.identifier()?;
-                self.exit();
-                self.exit();
+                self.exit()?;
+                self.exit()?;
             } else if self.is(ENSURE) {
                 self.enter(RULE_fieldModifier);
                 self.enter(RULE_fieldEnsureClause);
                 self.tok();
                 self.expression()?;
-                self.exit();
-                self.exit();
+                self.exit()?;
+                self.exit()?;
             } else {
                 break;
             }
         }
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn check_definition(&mut self) -> R {
@@ -2200,7 +2213,7 @@ impl<'a> P<'a> {
             self.expect(RPAREN)?;
             self.expect(NEWLINE)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn unique_definition(&mut self, rule: u16, word: u16) -> R {
@@ -2236,7 +2249,7 @@ impl<'a> P<'a> {
                 p.expect(NEWLINE)
             },
         )?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn source_definition(&mut self) -> R {
@@ -2253,7 +2266,7 @@ impl<'a> P<'a> {
         self.expect_in(TS::of(&[IS, ASSIGN]))?;
         self.expression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -2295,7 +2308,7 @@ impl<'a> P<'a> {
                 break;
             }
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn query_header(&mut self) -> R {
@@ -2309,7 +2322,7 @@ impl<'a> P<'a> {
             self.parameter_list()?;
             self.expect(RPAREN)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn relation_body(&mut self) -> R {
@@ -2339,7 +2352,7 @@ impl<'a> P<'a> {
         if self.is(RECURSIVE) {
             self.recursive_body()?;
             self.expect(DEDENT)?;
-            self.exit();
+            self.exit()?;
             return Ok(());
         }
         while self.is(CAPTURE) {
@@ -2348,14 +2361,14 @@ impl<'a> P<'a> {
                 p.expect(CAPTURE)?;
                 p.identifier()?;
                 p.expect(NEWLINE)?;
-                p.exit();
+                p.exit()?;
                 Ok(())
             })?;
             self.newlines();
         }
         self.relation_body()?;
         self.expect(DEDENT)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn values_body(&mut self) -> R {
@@ -2385,7 +2398,7 @@ impl<'a> P<'a> {
             self.expect(NEWLINE)?;
             self.newlines();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn values_row(&mut self) -> R {
@@ -2399,7 +2412,7 @@ impl<'a> P<'a> {
             self.expression()?;
         }
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn set_operation_body(&mut self) -> R {
@@ -2410,12 +2423,12 @@ impl<'a> P<'a> {
         self.choose(2, |p, k| {
             p.enter(RULE_setOperationKind);
             p.expect_in(TS::of(&[UNION, INTERSECT, EXCEPT]))?;
-            p.exit();
+            p.exit()?;
             if p.is_in(TS::of(&[ALL, DISTINCT])) {
                 if p.la(2) == COLON || IDENT.has(p.la(2)) {
                     p.enter(RULE_setQuantifier);
                     p.tok();
-                    p.exit();
+                    p.exit()?;
                 } else {
                     // The quantifier reading lives one token longer.
                     p.path_dies_at(p.pos + 1);
@@ -2453,7 +2466,7 @@ impl<'a> P<'a> {
                 )
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn set_operand(&mut self) -> R {
@@ -2464,7 +2477,7 @@ impl<'a> P<'a> {
         self.expect(FROM)?;
         self.identifier()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -2509,7 +2522,7 @@ impl<'a> P<'a> {
             }
             p.table_body_rest().map(|()| false)
         })? {}
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// tableBody after its relation steps: `(letClause ...)? (groupByClause ...)? selectClause ...`.
@@ -2567,7 +2580,7 @@ impl<'a> P<'a> {
             self.tok();
             self.expression()?;
             self.expect(NEWLINE)?;
-            self.exit();
+            self.exit()?;
             return Ok(Some(9));
         }
         Ok(None)
@@ -2583,7 +2596,7 @@ impl<'a> P<'a> {
             2 => p.where_clause(),
             _ => p.join_clause(),
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn query_let_declaration(&mut self) -> R {
@@ -2596,7 +2609,7 @@ impl<'a> P<'a> {
         self.expect(ASSIGN)?;
         self.expression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn from_clause(&mut self) -> R {
@@ -2616,7 +2629,7 @@ impl<'a> P<'a> {
         } else {
             return self.mismatch();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn join_kind(&mut self) -> R {
@@ -2625,7 +2638,7 @@ impl<'a> P<'a> {
     fn join_kind_hb(&mut self) -> R {
         self.enter(RULE_joinKind);
         self.expect_in(JOIN_KINDS)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn join_clause(&mut self) -> R {
@@ -2665,7 +2678,7 @@ impl<'a> P<'a> {
                 }
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn join_inline_step(&mut self) -> R {
@@ -2684,7 +2697,7 @@ impl<'a> P<'a> {
         } else {
             return self.no_viable_here(TS::of(&[FROM, VIA, ON]));
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn join_body(&mut self) -> R {
@@ -2707,7 +2720,7 @@ impl<'a> P<'a> {
             self.join_on_clause()?;
             self.newlines();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn join_traversal_step(&mut self) -> R {
@@ -2724,7 +2737,7 @@ impl<'a> P<'a> {
             self.identifier()?;
         }
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn join_on_clause(&mut self) -> R {
@@ -2735,7 +2748,7 @@ impl<'a> P<'a> {
         self.tok();
         self.expression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -2871,7 +2884,7 @@ impl<'a> P<'a> {
                 break;
             }
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// `line` of a list body, as a place the H1 pass resumes at.  An insertion taken on trust
@@ -2902,7 +2915,7 @@ impl<'a> P<'a> {
         self.choose(2, |p, k| {
             p.list_alt(k, &[LET], false, true, RULE_letBody, P::let_line, NAME)
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn let_line(&mut self) -> R {
@@ -2916,7 +2929,7 @@ impl<'a> P<'a> {
             |p| p.let_binding(),
             |p| p.comma_end(NEWLINE),
         )?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn let_binding(&mut self) -> R {
@@ -2927,7 +2940,7 @@ impl<'a> P<'a> {
         self.field_name()?;
         self.expect(ASSIGN)?;
         self.expression()?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn where_clause(&mut self) -> R {
@@ -2951,7 +2964,7 @@ impl<'a> P<'a> {
                 p.predicate_suite()
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn predicate_suite(&mut self) -> R {
@@ -2974,7 +2987,7 @@ impl<'a> P<'a> {
                 self.expect(DEDENT)?;
             }
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn predicate_body(&mut self) -> R {
@@ -2997,7 +3010,7 @@ impl<'a> P<'a> {
         }
         self.expression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn group_by_clause(&mut self) -> R {
@@ -3016,7 +3029,7 @@ impl<'a> P<'a> {
                 NAME.union(TS::of(&[NUMBER])),
             )
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn group_by_line(&mut self) -> R {
@@ -3030,7 +3043,7 @@ impl<'a> P<'a> {
             |p| p.group_by_item(),
             |p| p.comma_end(NEWLINE),
         )?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn group_by_item(&mut self) -> R {
@@ -3045,7 +3058,7 @@ impl<'a> P<'a> {
         } else {
             return self.no_viable_here(NAME.union(TS::of(&[NUMBER])));
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn select_clause(&mut self) -> R {
@@ -3064,7 +3077,7 @@ impl<'a> P<'a> {
                 EXPR,
             )
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// After `name =` at `at`: a dotted call whose `)` a window part follows.
@@ -3108,7 +3121,7 @@ impl<'a> P<'a> {
                 p.field_name()?;
                 p.expect(ASSIGN)?;
                 p.window_expression()?;
-                p.exit();
+                p.exit()?;
                 Ok(())
             } else {
                 p.select_item()?;
@@ -3119,7 +3132,7 @@ impl<'a> P<'a> {
                 )
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn select_item(&mut self) -> R {
@@ -3142,7 +3155,7 @@ impl<'a> P<'a> {
             } else {
                 self.expression()?;
             }
-            self.exit();
+            self.exit()?;
             return Ok(());
         }
         self.choose(3, |p, k| match k {
@@ -3164,7 +3177,7 @@ impl<'a> P<'a> {
                 p.follow(TS::of(&[COMMA, NEWLINE]))
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_expression(&mut self) -> R {
@@ -3176,7 +3189,7 @@ impl<'a> P<'a> {
         self.call_suffix()?;
         self.window_modifiers()?;
         self.window_spec()?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_modifiers(&mut self) -> R {
@@ -3189,14 +3202,14 @@ impl<'a> P<'a> {
             self.enter(RULE_nthValueDirection);
             self.tok();
             self.expect_in(TS::of(&[FIRST, LAST]))?;
-            self.exit();
+            self.exit()?;
         }
         self.sync_block(TS::of(&[RESPECT, IGNORE, WINDOW]))?;
         if self.is_in(TS::of(&[RESPECT, IGNORE])) {
             self.enter(RULE_nullTreatment);
             self.tok();
             self.expect(NULLS)?;
-            self.exit();
+            self.exit()?;
         }
         Ok(())
     }
@@ -3241,7 +3254,7 @@ impl<'a> P<'a> {
                 }
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn compact_parens(&mut self) -> R {
@@ -3273,7 +3286,7 @@ impl<'a> P<'a> {
         } else {
             self.compact_parens()?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn named_window_declaration(&mut self) -> R {
@@ -3318,7 +3331,7 @@ impl<'a> P<'a> {
                 p.expect(NEWLINE)
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn order_items(&mut self) -> R {
@@ -3363,7 +3376,7 @@ impl<'a> P<'a> {
         } else {
             self.window_frame(RULE_compactWindowFrame, false)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_frame(&mut self, rule: u16, newline: bool) -> R {
@@ -3398,7 +3411,7 @@ impl<'a> P<'a> {
         if newline {
             self.expect(NEWLINE)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn frame_bound(&mut self) -> R {
@@ -3425,7 +3438,7 @@ impl<'a> P<'a> {
             self.expression()?;
             self.expect_in(TS::of(&[PRECEDING, FOLLOWING]))?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_inline_clause(&mut self) -> R {
@@ -3442,7 +3455,7 @@ impl<'a> P<'a> {
         } else {
             return self.no_viable_here(TS::of(&[PARTITION, ORDER, ROWS, RANGE, GROUPS]));
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_spec_body(&mut self) -> R {
@@ -3477,7 +3490,7 @@ impl<'a> P<'a> {
             }
             Ok(())
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn partition_by_clause(&mut self) -> R {
@@ -3496,7 +3509,7 @@ impl<'a> P<'a> {
                 EXPR,
             )
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_partition_line(&mut self) -> R {
@@ -3510,7 +3523,7 @@ impl<'a> P<'a> {
             |p| p.window_partition_item(),
             |p| p.comma_end(NEWLINE),
         )?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn window_partition_item(&mut self) -> R {
@@ -3519,7 +3532,7 @@ impl<'a> P<'a> {
     fn window_partition_item_hb(&mut self) -> R {
         self.enter(RULE_windowPartitionItem);
         self.expression()?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn satisfying_clause(&mut self) -> R {
@@ -3538,7 +3551,7 @@ impl<'a> P<'a> {
                 p.expect(NEWLINE)
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn qualify_clause(&mut self) -> R {
@@ -3562,7 +3575,7 @@ impl<'a> P<'a> {
                 p.expect(NEWLINE)
             }
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn qualify_line(&mut self) -> R {
@@ -3575,7 +3588,7 @@ impl<'a> P<'a> {
         }
         self.qexpression()?;
         self.expect(NEWLINE)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn order_by_clause(&mut self) -> R {
@@ -3594,7 +3607,7 @@ impl<'a> P<'a> {
                 EXPR,
             )
         })?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn order_by_line(&mut self) -> R {
@@ -3608,7 +3621,7 @@ impl<'a> P<'a> {
             |p| p.order_item(),
             |p| p.comma_end(NEWLINE),
         )?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn order_item(&mut self) -> R {
@@ -3621,7 +3634,7 @@ impl<'a> P<'a> {
         if self.is_in(TS::of(&[ASC, DESC])) {
             self.tok();
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 
@@ -3632,7 +3645,7 @@ impl<'a> P<'a> {
     fn expression_hb(&mut self) -> R {
         self.enter(RULE_expression);
         self.conditional(false)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn qexpression(&mut self) -> R {
@@ -3641,7 +3654,7 @@ impl<'a> P<'a> {
     fn qexpression_hb(&mut self) -> R {
         self.enter(RULE_qualifyExpression);
         self.conditional(true)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn conditional(&mut self, q: bool) -> R {
@@ -3660,7 +3673,7 @@ impl<'a> P<'a> {
             self.expect(ELSE)?;
             self.conditional(q)?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn or_expr(&mut self, q: bool) -> R {
@@ -3679,7 +3692,7 @@ impl<'a> P<'a> {
                 p.and_expr(q)
             })?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn and_expr(&mut self, q: bool) -> R {
@@ -3698,7 +3711,7 @@ impl<'a> P<'a> {
                 p.not_expr(q)
             })?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn not_expr(&mut self, q: bool) -> R {
@@ -3718,7 +3731,7 @@ impl<'a> P<'a> {
         } else {
             return self.no_viable_here(EXPR);
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn comparison(&mut self, q: bool) -> R {
@@ -3745,7 +3758,7 @@ impl<'a> P<'a> {
                         } else {
                             p.tok();
                         }
-                        p.exit();
+                        p.exit()?;
                         Ok(())
                     })?;
                     p.additive(q)
@@ -3786,7 +3799,7 @@ impl<'a> P<'a> {
             let start = self.pos;
             return self.no_viable(start, start + 1, TS::of(&[LIKE, IN]));
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn expr_q(&mut self, q: bool) -> R {
@@ -3815,7 +3828,7 @@ impl<'a> P<'a> {
                 p.multiplicative(q)
             })?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn multiplicative(&mut self, q: bool) -> R {
@@ -3834,7 +3847,7 @@ impl<'a> P<'a> {
                 p.unary(q)
             })?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn unary(&mut self, q: bool) -> R {
@@ -3854,7 +3867,7 @@ impl<'a> P<'a> {
         } else {
             return self.no_viable_here(OPERAND);
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn primary(&mut self, q: bool) -> R {
@@ -3882,7 +3895,7 @@ impl<'a> P<'a> {
         if LITERALS.has(a) {
             self.enter(RULE_literal);
             self.tok();
-            self.exit();
+            self.exit()?;
         } else if a == LPAREN {
             self.tok();
             self.expr_q(q)?;
@@ -3928,7 +3941,7 @@ impl<'a> P<'a> {
                     p.call_suffix()?;
                     p.window_modifiers()?;
                     p.qualify_inline_window_spec()?;
-                    p.exit();
+                    p.exit()?;
                 } else {
                     p.dotted_name()?;
                     if p.is(LPAREN) {
@@ -3947,7 +3960,7 @@ impl<'a> P<'a> {
             self.call_suffix()?;
             self.window_modifiers()?;
             self.qualify_inline_window_spec()?;
-            self.exit();
+            self.exit()?;
         } else if NAME.has(a) {
             if a == SCALAR && IDENT.has(b) {
                 // `SCALAR identifier DOT fieldName` reads on to the missing DOT.
@@ -3964,7 +3977,7 @@ impl<'a> P<'a> {
         } else {
             return self.no_viable_here(PRIMARY);
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     /// How far `any(...)` and the call `any(...)` read (`usize::MAX`: it parses).
@@ -4042,7 +4055,7 @@ impl<'a> P<'a> {
         self.expect(IN)?;
         self.identifier()?;
         self.expect(RPAREN)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn call_arguments(&mut self) -> R {
@@ -4063,7 +4076,7 @@ impl<'a> P<'a> {
                     self.tok();
                     self.or_expr(false)?;
                 }
-                self.exit();
+                self.exit()?;
             } else if self.is(COMMA) {
                 if self.la(2) == RPAREN {
                     self.tok();
@@ -4073,13 +4086,13 @@ impl<'a> P<'a> {
                         |p| p.call_argument_tail(),
                         |p| p.comma_end(RPAREN),
                     )?;
-                    self.exit();
+                    self.exit()?;
                     return Ok(());
                 }
             }
         }
         self.expect(RPAREN)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn call_argument_tail(&mut self) -> R {
@@ -4133,7 +4146,7 @@ impl<'a> P<'a> {
                 |p| p.comma_end(RPAREN),
             )?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn qualify_call_suffix(&mut self) -> R {
@@ -4152,7 +4165,7 @@ impl<'a> P<'a> {
                 |p| p.comma_end(RPAREN),
             )?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn dotted_name(&mut self) -> R {
@@ -4165,7 +4178,7 @@ impl<'a> P<'a> {
             self.tok();
             self.name_part()?;
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn name_part(&mut self) -> R {
@@ -4178,11 +4191,11 @@ impl<'a> P<'a> {
         } else if self.is_in(SOFT) {
             self.enter(RULE_softKeyword);
             self.tok();
-            self.exit();
+            self.exit()?;
         } else {
             return self.no_viable_here(NAME);
         }
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn field_name(&mut self) -> R {
@@ -4191,7 +4204,7 @@ impl<'a> P<'a> {
     fn field_name_hb(&mut self) -> R {
         self.enter(RULE_fieldName);
         self.name_part()?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
     fn identifier(&mut self) -> R {
@@ -4200,7 +4213,7 @@ impl<'a> P<'a> {
     fn identifier_hb(&mut self) -> R {
         self.enter(RULE_identifier);
         self.expect_in(IDENT)?;
-        self.exit();
+        self.exit()?;
         Ok(())
     }
 }
@@ -4267,4 +4280,21 @@ pub fn parse_h1(t: &[Tok]) -> (Vec<Node>, Vec<Fail>, [u32; 6]) {
         p.stats[ST_RESTARTS] = restarts;
         return (p.nodes, p.errors, p.stats);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn speculative_rules_restore_the_virtual_root() {
+    let mut parser = P::new(&[]);
+    let start = parser.mark();
+    assert!(parser.exit().is_err());
+    assert!(parser.nodes[0].kids.is_empty());
+    parser.enter(RULE_script);
+    parser.enter(RULE_expression);
+    parser.reset(&start);
+    parser.enter(RULE_script);
+    assert!(parser.exit().is_ok());
+    assert!(matches!(parser.nodes[0].kids.as_slice(), [Ch::N(1)]));
+    parser.fast = false;
+    assert!(parser.choose(0, |_, _| Ok(())).is_err());
 }

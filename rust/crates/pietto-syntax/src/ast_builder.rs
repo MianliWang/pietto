@@ -5,12 +5,13 @@
 )]
 //! Mirror of `pietto.ast_builder` (`src/pietto/ast_builder.py`, Pietto 191f0eed):
 //! `AstBuilder` over the CST. It writes the dataclass tree as a generic [`J`]
-//! (`$type`, `$enum`, `$float`), which `json::ast_value` turns into pietto-ast-1.
+//! with enum values and typed numbers ready for `json::ast_value`.
 
 use crate::cst::{Ch, Cst, NO_PARENT};
 use crate::frames_bases::{BASES, DEEPEST_BASE};
-use crate::json::{J, py_float_repr};
+use crate::json::J;
 use crate::tokens::*;
+use pyvalue::PyInt;
 
 mod recursive;
 
@@ -115,19 +116,6 @@ fn obj(ty: &'static str, mut fields: Vec<(&'static str, J)>) -> J {
     fields.insert(0, ("$type", J::s(ty)));
     J::Obj(fields)
 }
-fn en(class: &'static str, name: &str, value: &str) -> J {
-    J::Obj(vec![
-        ("$enum", J::s(class)),
-        ("name", J::s(name)),
-        ("value", J::s(value)),
-    ])
-}
-fn upper(v: &str) -> String {
-    v.to_ascii_uppercase()
-}
-fn module_kind(v: &str) -> J {
-    en("ModuleDeclarationKind", &upper(v), v)
-}
 fn opt(v: Option<J>) -> J {
     v.unwrap_or(J::Null)
 }
@@ -141,17 +129,6 @@ fn type_of(j: &J) -> &str {
     match get(j, "$type") {
         Some(J::Str(s)) => s,
         _ => "",
-    }
-}
-fn clone_j(j: &J) -> J {
-    match j {
-        J::Null => J::Null,
-        J::Bool(b) => J::Bool(*b),
-        J::Int(s) => J::Int(s.clone()),
-        J::Str(s) => J::Str(s.clone()),
-        J::Path(s) => J::Path(s.clone()),
-        J::Arr(a) => J::Arr(a.iter().map(clone_j).collect()),
-        J::Obj(f) => J::Obj(f.iter().map(|(k, v)| (*k, clone_j(v))).collect()),
     }
 }
 struct Param {
@@ -275,7 +252,10 @@ impl<'c, 'a> B<'c, 'a> {
     }
     fn span_start(&self, n: u32, span: &J) -> BR<(u32, u32)> {
         let coordinate = |key| match get(span, key) {
-            Some(J::Int(s)) => s.parse().map_err(|_| self.incomplete(n)),
+            Some(J::Int(s)) => s
+                .decimal_unlimited()
+                .parse()
+                .map_err(|_| self.incomplete(n)),
             _ => Err(self.incomplete(n)),
         };
         Ok((coordinate("line")?, coordinate("column")?))
@@ -394,7 +374,7 @@ impl<'c, 'a> B<'c, 'a> {
             "ImportItem",
             vec![
                 ("span", self.span(n)),
-                ("declaration_kind", module_kind(&self.text(kind))),
+                ("declaration_kind", J::s(self.text(kind))),
                 ("exported_name", J::s(self.text(exported))),
                 ("local_name", opt(local.map(|id| J::s(self.text(id))))),
                 ("declaration_kind_span", self.span(kind)),
@@ -418,7 +398,7 @@ impl<'c, 'a> B<'c, 'a> {
                     "ExportItem",
                     vec![
                         ("span", self.span(i)),
-                        ("declaration_kind", module_kind(&self.text(kind))),
+                        ("declaration_kind", J::s(self.text(kind))),
                         ("local_name", J::s(self.text(id))),
                         ("declaration_kind_span", self.span(kind)),
                         ("local_name_span", self.span(id)),
@@ -484,18 +464,18 @@ impl<'c, 'a> B<'c, 'a> {
     fn nullability(&self, m: Option<u32>) -> J {
         match m {
             Some(m) if self.t(m, NULLABLE).is_some() || self.t(m, PIPE).is_some() => {
-                en("Nullability", "NULLABLE", "nullable")
+                J::s("nullable")
             }
-            Some(_) => en("Nullability", "NOT_NULL", "not_null"),
-            None if self.legacy => en("Nullability", "IMPLICIT", "implicit"),
-            None => en("Nullability", "NOT_NULL", "not_null"),
+            Some(_) => J::s("not_null"),
+            None if self.legacy => J::s("implicit"),
+            None => J::s("not_null"),
         }
     }
     /// py: `AstBuilder._require_nullability` (only the legacy reader builds IMPLICIT).
     fn require_nullability(&self, n: u32, type_expr: &J, role: &str) -> BR<()> {
         let implicit = matches!(
-            get(type_expr, "nullability").and_then(|n| get(n, "name")),
-            Some(J::Str(name)) if name == "IMPLICIT"
+            get(type_expr, "nullability"),
+            Some(J::Str(name)) if name == "implicit"
         );
         if !implicit {
             return Ok(());
@@ -905,7 +885,7 @@ impl<'c, 'a> B<'c, 'a> {
                 return Err(shape_error(item_span));
             }
         }
-        let expression_span = clone_j(self.field(n, &expression, "span")?);
+        let expression_span = self.field(n, &expression, "span")?.clone();
         if first_seen.len() != 2 {
             return Err(shape_error(&expression_span));
         }
@@ -955,7 +935,7 @@ impl<'c, 'a> B<'c, 'a> {
             }
             let t = self.field(header, p, "type")?;
             let type_name = self.field_text(header, t, "name")?;
-            let nullability = clone_j(self.field(header, t, "nullability")?);
+            let nullability = self.field(header, t, "nullability")?.clone();
             self.header.push((
                 name,
                 Param {
@@ -987,7 +967,7 @@ impl<'c, 'a> B<'c, 'a> {
             }
         }
         let body = self.relation_body_node(n)?;
-        let kind_j = module_kind(kind);
+        let kind_j = J::s(kind);
         if lets.is_empty() {
             if type_of(&body) == "SetOperationBody" && parameters.is_empty() {
                 return Ok(obj(
@@ -1020,7 +1000,7 @@ impl<'c, 'a> B<'c, 'a> {
                     "naming_declarations",
                     "join_filters",
                 ] {
-                    out.push((key, clone_j(self.field(n, &body, key)?)));
+                    out.push((key, self.field(n, &body, key)?.clone()));
                 }
                 if kind == "table" {
                     return Ok(obj("TableDef", out));
@@ -1267,10 +1247,7 @@ impl<'c, 'a> B<'c, 'a> {
                 "JoinClause",
                 vec![
                     ("span", span),
-                    (
-                        "kind",
-                        en("AuthoredJoinKind", &upper(&kind_text), &kind_text),
-                    ),
+                    ("kind", J::s(kind_text)),
                     ("target_relation_name", J::s(self.text(target))),
                     ("target_binding_name", J::s(self.text(target))),
                     ("source_binding_name", J::Null),
@@ -1320,10 +1297,7 @@ impl<'c, 'a> B<'c, 'a> {
             "JoinClause",
             vec![
                 ("span", span),
-                (
-                    "kind",
-                    en("AuthoredJoinKind", &upper(&kind_text), &kind_text),
-                ),
+                ("kind", J::s(kind_text)),
                 ("target_relation_name", J::s(self.text(target))),
                 ("target_binding_name", J::s(self.text(binding))),
                 (
@@ -1370,14 +1344,14 @@ impl<'c, 'a> B<'c, 'a> {
             "SetOperationBody",
             vec![
                 ("span", span),
-                ("kind", en("SetOperationKind", &upper(&op), &op)),
+                ("kind", J::s(op)),
                 ("operator_span", self.span(operator)),
                 (
                     "quantifier",
                     quantifier
                         .map(|q| {
                             let t = self.text(q);
-                            en("SetOperationQuantifier", &upper(&t), &t)
+                            J::s(t)
                         })
                         .unwrap_or(J::Null),
                 ),
@@ -1509,11 +1483,11 @@ impl<'c, 'a> B<'c, 'a> {
             )
         });
         let use_kind = if base.is_none() {
-            ("INLINE", "inline")
+            "inline"
         } else if self.r(use_, RULE_windowSpecBody).is_none() && self.t(use_, LPAREN).is_none() {
-            ("NAMED_DIRECT", "named_direct")
+            "named_direct"
         } else {
-            ("NAMED_EXTENDED", "named_extended")
+            "named_extended"
         };
         self.window_expr_common(n, use_, use_kind, base)
     }
@@ -1521,7 +1495,7 @@ impl<'c, 'a> B<'c, 'a> {
         &mut self,
         n: u32,
         spec_ctx: u32,
-        use_kind: (&str, &str),
+        use_kind: &str,
         base: Option<J>,
     ) -> BR<J> {
         // py: its tail's token lookups climb 13 frames above its visit.
@@ -1536,14 +1510,7 @@ impl<'c, 'a> B<'c, 'a> {
                 "AuthoredWindowNthDirection",
                 vec![
                     ("span", self.span(d)),
-                    (
-                        "kind",
-                        if first {
-                            en("WindowNthDirectionKind", "FIRST", "first")
-                        } else {
-                            en("WindowNthDirectionKind", "LAST", "last")
-                        },
-                    ),
+                    ("kind", if first { J::s("first") } else { J::s("last") }),
                 ],
             )
         });
@@ -1556,9 +1523,9 @@ impl<'c, 'a> B<'c, 'a> {
                     (
                         "kind",
                         if respect {
-                            en("WindowNullTreatmentKind", "RESPECT", "respect")
+                            J::s("respect")
                         } else {
-                            en("WindowNullTreatmentKind", "IGNORE", "ignore")
+                            J::s("ignore")
                         },
                     ),
                 ],
@@ -1584,10 +1551,7 @@ impl<'c, 'a> B<'c, 'a> {
                     J::Arr(namespace.iter().map(|&p| J::s(self.text(p))).collect()),
                 ),
                 ("name", J::s(self.text(*name))),
-                (
-                    "role",
-                    en("WindowFunctionRole", "WINDOW_FUNCTION", "window_function"),
-                ),
+                ("role", J::s("window_function")),
             ],
         );
         Ok(obj(
@@ -1597,7 +1561,7 @@ impl<'c, 'a> B<'c, 'a> {
                 ("call", call),
                 ("spec", spec),
                 ("identity", identity),
-                ("use_kind", en("WindowUseKind", use_kind.0, use_kind.1)),
+                ("use_kind", J::s(use_kind)),
                 ("base", opt(base)),
                 ("nth_direction", opt(nth)),
                 ("null_treatment", opt(nulls)),
@@ -1814,37 +1778,34 @@ impl<'c, 'a> B<'c, 'a> {
             bounds.push(self.frame_bound(b)?);
         }
         let unit = if self.t(n, ROWS).is_some() {
-            ("ROWS", "rows")
+            "rows"
         } else if self.t(n, RANGE).is_some() {
-            ("RANGE", "range")
+            "range"
         } else {
-            ("GROUPS", "groups")
+            "groups"
         };
         let exclusion = if self.t(n, EXCLUDE).is_none() {
-            ("OMITTED", "omitted")
+            "omitted"
         } else if self.t(n, NO).is_some() {
-            ("NO_OTHERS", "no_others")
+            "no_others"
         } else if self.t(n, CURRENT).is_some() {
-            ("CURRENT_ROW", "current_row")
+            "current_row"
         } else if self.t(n, GROUP).is_some() {
-            ("GROUP", "group")
+            "group"
         } else {
-            ("TIES", "ties")
+            "ties"
         };
-        let unit_j = en("WindowFrameUnit", unit.0, unit.1);
-        let excl = en("AuthoredWindowFrameExclusion", exclusion.0, exclusion.1);
+        let unit_j = J::s(unit);
+        let excl = J::s(exclusion);
         let mut bounds = bounds.into_iter();
         let start = bounds.next().ok_or_else(|| self.incomplete(n))?;
         let (kind, end) = if self.t(n, BETWEEN).is_some() {
             (
-                en("AuthoredWindowFrameKind", "BETWEEN", "between"),
+                J::s("between"),
                 bounds.next().ok_or_else(|| self.incomplete(n))?,
             )
         } else {
-            (
-                en("AuthoredWindowFrameKind", "SHORTHAND", "shorthand"),
-                J::Null,
-            )
+            (J::s("shorthand"), J::Null)
         };
         if bounds.next().is_some() {
             return Err(self.incomplete(n));
@@ -1860,29 +1821,26 @@ impl<'c, 'a> B<'c, 'a> {
     fn frame_bound(&mut self, n: u32) -> BR<J> {
         // py: a visit of its own.
         self.touch(n, self.peak_above(n))?;
-        let bound = |kind: (&str, &str), offset: J| {
-            let mut f = vec![
-                ("kind", en("WindowFrameBoundKind", kind.0, kind.1)),
-                ("offset", offset),
-            ];
+        let bound = |kind: &str, offset: J| {
+            let mut f = vec![("kind", J::s(kind)), ("offset", offset)];
             f.insert(0, ("$type", J::s("WindowFrameBound")));
             J::Obj(f)
         };
         if self.t(n, UNBOUNDED).is_some() {
             let k = if self.t(n, PRECEDING).is_some() {
-                ("UNBOUNDED_PRECEDING", "unbounded_preceding")
+                "unbounded_preceding"
             } else {
-                ("UNBOUNDED_FOLLOWING", "unbounded_following")
+                "unbounded_following"
             };
             return Ok(bound(k, J::Null));
         }
         if self.t(n, CURRENT).is_some() {
-            return Ok(bound(("CURRENT_ROW", "current_row"), J::Null));
+            return Ok(bound("current_row", J::Null));
         }
         let k = if self.t(n, PRECEDING).is_some() {
-            ("OFFSET_PRECEDING", "offset_preceding")
+            "offset_preceding"
         } else {
-            ("OFFSET_FOLLOWING", "offset_following")
+            "offset_following"
         };
         // py: the bound is a visit of its own, 3 frames above its offset's.
         let offset = self.deeper(3, |b| b.visit(b.required(n, RULE_expression)?))?;
@@ -2113,8 +2071,8 @@ impl<'c, 'a> B<'c, 'a> {
                 ));
             }
         }
-        let span = clone_j(self.field(w, &clause, "span")?);
-        let expression = clone_j(expression);
+        let span = self.field(w, &clause, "span")?.clone();
+        let expression = expression.clone();
         Ok(obj(
             "JoinFilterClause",
             vec![
@@ -2261,7 +2219,7 @@ impl<'c, 'a> B<'c, 'a> {
             RULE_windowExpression => self.window_expression(n),
             RULE_qualifyWindowExpression => {
                 let spec = self.required(n, RULE_qualifyInlineWindowSpec)?;
-                self.window_expr_common(n, spec, ("INLINE", "inline"), None)
+                self.window_expr_common(n, spec, "inline", None)
             }
             RULE_expression | RULE_qualifyExpression => {
                 let k = self.kid_node(n, 0)?;
@@ -2285,7 +2243,7 @@ impl<'c, 'a> B<'c, 'a> {
             result = obj(
                 "BinaryExpr",
                 vec![
-                    ("span", clone_j(&span)),
+                    ("span", span.clone()),
                     ("left", result),
                     ("operator", J::s(op)),
                     ("right", right),
@@ -2580,7 +2538,7 @@ impl<'c, 'a> B<'c, 'a> {
                     Param {
                         ordinal: p.ordinal,
                         type_name: p.type_name.clone(),
-                        nullability: clone_j(&p.nullability),
+                        nullability: p.nullability.clone(),
                     },
                 )
             })
@@ -2668,7 +2626,7 @@ impl<'c, 'a> B<'c, 'a> {
             return Ok(obj(
                 "CapturedFieldExpr",
                 vec![
-                    ("span", clone_j(self.field(dotted, &name, "span")?)),
+                    ("span", self.field(dotted, &name, "span")?.clone()),
                     ("capture", J::s(a.clone())),
                     ("field", J::s(b.clone())),
                     ("ordinal", J::int(*ordinal)),
@@ -2684,11 +2642,11 @@ impl<'c, 'a> B<'c, 'a> {
             Some((_, p)) => obj(
                 "ParameterRefExpr",
                 vec![
-                    ("span", clone_j(self.field(dotted, &name, "span")?)),
+                    ("span", self.field(dotted, &name, "span")?.clone()),
                     ("name", J::s(n.clone())),
                     ("ordinal", J::int(p.ordinal)),
                     ("type_name", J::s(p.type_name.clone())),
-                    ("nullability", clone_j(&p.nullability)),
+                    ("nullability", p.nullability.clone()),
                 ],
             ),
         })
@@ -2799,14 +2757,11 @@ impl<'c, 'a> B<'c, 'a> {
             if !v.is_finite() {
                 return Err(e("Numeric literal must be finite."));
             }
-            return Ok(J::Obj(vec![("$float", J::s(py_float_repr(v)))]));
+            return Ok(J::Float(v));
         }
-        let trimmed = clean.trim_start_matches('0');
-        Ok(J::Int(if trimmed.is_empty() {
-            "0".to_string()
-        } else {
-            trimmed.to_string()
-        }))
+        PyInt::from_decimal(false, &clean)
+            .map(J::Int)
+            .ok_or_else(|| e("Numeric literal cannot be represented safely."))
     }
 }
 
@@ -2857,14 +2812,11 @@ query q:
 
 fn omitted_frame() -> J {
     obj_plain(vec![
-        ("kind", en("AuthoredWindowFrameKind", "OMITTED", "omitted")),
+        ("kind", J::s("omitted")),
         ("unit", J::Null),
         ("start", J::Null),
         ("end", J::Null),
-        (
-            "exclusion",
-            en("AuthoredWindowFrameExclusion", "OMITTED", "omitted"),
-        ),
+        ("exclusion", J::s("omitted")),
     ])
 }
 fn obj_plain(mut fields: Vec<(&'static str, J)>) -> J {
