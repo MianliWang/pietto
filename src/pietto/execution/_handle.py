@@ -348,6 +348,8 @@ def execute(
     # Imported here, not at the top, so that the lines above keep their numbers (the
     # UnclosedHandleWarning of the Python path names its line).
 
+    from typing import cast
+
     from pietto.execution._query import _native_result
 
     (handle,) = _native_result(
@@ -363,4 +365,5 @@ def execute(
         )
     )
     _native_classes(ResultHandle, ResultBatch)
-    return handle
+    # _native_result raises on refusals and leaves only the success payload.
+    return cast(ResultHandle, handle)

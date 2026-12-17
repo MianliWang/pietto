@@ -57,10 +57,22 @@ def parse_source(source: str, *, path: str | Path | None = None) -> ParseResult:
     return ParseResult(
         tuple(
             Diagnostic(
-                code, Severity(severity), message, SourceLocation(*location), suggestion
+                code,
+                Severity(severity),
+                message,
+                SourceLocation(filename, line, column, end_line, end_column),
+                suggestion,
             )
-            for code, severity, message, *location, suggestion in _native.parse_source(
-                source, None if path is None else str(path)
-            )
+            for (
+                code,
+                severity,
+                message,
+                filename,
+                line,
+                column,
+                end_line,
+                end_column,
+                suggestion,
+            ) in _native.parse_source(source, None if path is None else str(path))
         )
     )

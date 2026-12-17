@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import csv
 from importlib.metadata import distribution
+import inspect
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,43 @@ def test_the_installed_artifact_names_its_extension():
     assert native == sorted(
         ("pietto/_native.marker", "pietto/_native.pyi", "pietto/" + Path(file).name)
     )
+
+
+def test_native_stub_matches_extension_exports_and_call_signatures():
+    from pietto import interop
+
+    declarations = ast.parse((PACKAGE / "_native.pyi").read_bytes()).body
+    # The extension builds its job store and saved-result readers only on Unix.
+    for node in tuple(declarations):
+        if isinstance(node, ast.If) and sys.platform != "win32":
+            declarations.extend(node.body)
+    functions = {n.name: n.args for n in declarations if isinstance(n, ast.FunctionDef)}
+    classes = {n.name for n in declarations if isinstance(n, ast.ClassDef)}
+    reused = {
+        a.name
+        for n in declarations
+        if isinstance(n, ast.ImportFrom)
+        for a in n.names
+        if a.name == a.asname
+    }
+    assert set(vars(_native)["__all__"]) == functions.keys() | classes | reused
+    for name, function in inspect.getmembers(_native, inspect.isbuiltin):
+        actual = tuple(inspect.signature(function).parameters.values())
+        if name in reused:
+            params = inspect.signature(getattr(interop, name)).parameters
+            expected = tuple((p.name, p.kind, p.default) for p in params.values())
+        else:
+            args = functions[name]
+            assert not (
+                args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
+            )
+            defaults = [inspect.Parameter.empty] * (len(args.args) - len(args.defaults))
+            defaults.extend(ast.literal_eval(value) for value in args.defaults)
+            expected = tuple(
+                (arg.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD, default)
+                for arg, default in zip(args.args, defaults, strict=True)
+            )
+        assert tuple((p.name, p.kind, p.default) for p in actual) == expected, name
 
 
 PANIC = """import threading
