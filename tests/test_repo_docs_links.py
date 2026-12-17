@@ -61,6 +61,13 @@ def _broken_links(root: Path) -> list[str]:
 
     problems = []
     for source in _documents(root):
+        try:
+            for _ in release_notes.markdown_lines(
+                source.read_text(encoding="utf-8"), require_closed=True
+            ):
+                pass
+        except ValueError as error:
+            problems.append(f"{source.relative_to(root)}: {error}")
         for target, path, fragment in _local_links(root, source):
             ref = f"{source.relative_to(root)} -> {target}"
             if not path.is_relative_to(root) or not path.exists():
@@ -126,3 +133,18 @@ def test_archive_links_distinguish_current_sources_from_code_and_pinned_history(
         f"README.md -> {github}/blob/main/guide/README.md#lost: missing anchor",
         f"README.md -> {github}/tree/main/other: missing local target",
     ]
+
+
+def test_release_links_and_anchors_respect_the_rendered_fence(tmp_path: Path) -> None:
+    page = tmp_path / "guide.md"
+    text = (
+        "````sh\n```\n```` still code\n# Hidden\n[x](absent.md)\n  `````\n## Visible\n"
+    )
+    page.write_text(text, encoding="utf-8")
+    assert _broken_links(tmp_path) == []
+    assert release_prep.headings(text) == [(7, 2, "Visible")]
+    assert release_prep.anchors(text) == {"visible": (7, "Visible")}
+    assert release_notes._rewrite_links_outside_code(text, lambda _: "bad") == text
+    page.write_text("~~~sh\n~~~ prose\n# Hidden\n", encoding="utf-8")
+    assert release_prep.headings(page.read_text(encoding="utf-8")) == []
+    assert _broken_links(tmp_path) == ["guide.md: line 1: unclosed ~~~ fence"]

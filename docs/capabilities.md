@@ -25,6 +25,30 @@ family. A contract for the wrong dialect gives `emission_contract_schema`.
 For signed BIGINT, NUMERIC, precision, scale and overflow, see
 [choosing numeric types](numeric-types.md).
 
+### Compare the same file in two modes
+
+The [example projects](../examples/README.md) each have a `main.pietto`.
+The first two commands below take that module as a standalone file.
+Use `--format json` to see the error codes and pass the listed
+`--dialect` to each `emit-sql` command.
+The project columns use the example's query and contract, first with
+preserved literals, then with `--literal-policy bind-safe`. Each cell
+starts with the exit code. These results apply to the named queries.
+
+| Query | Dialect | `check FILE` | `emit-sql FILE` | `emit-sql --project` | Project with `bind-safe` |
+| --- | --- | --- | --- | --- | --- |
+| `order_totals` | `postgres` | 0 OK | 0 OK | 0 VERIFIED | 0 VERIFIED |
+| `balances` | `mysql` | 0 OK | 0 OK | 0 VERIFIED | 0 VERIFIED |
+| `wait_summary` | `duckdb` | 1 PIE-S2306 | 2 `unsupported_dialect` | 0 VERIFIED | 1 PIE-B1003 |
+| `event_calendar` | `sqlite` | 0 OK | 1 PIE-B1000 | 0 VERIFIED | 1 PIE-B1003 |
+
+The SQLite calendar query uses `date_of`, which needs project mode on
+SQLite. DuckDB requires project mode for any query SQL. Both local targets
+refuse `bind-safe` with `literal_policy_not_admitted_on_target`.
+Use [declared query parameters](execution.md#parameters) for values
+that change between runs. The PostgreSQL and MySQL examples have no
+replaceable literals, so even with `bind-safe` their slot lists are empty.
+
 ### Check a query against its target
 
 From the repository root, try the [MySQL example](../examples/projects/mysql/main.pietto).
@@ -35,13 +59,26 @@ pietto capabilities --project examples/projects/mysql --module main.pietto \
 ```
 
 The [JSON report](spec/capability-report-v1.md) gives `check.ok` and
-`sql_emission.status` separately. The example reports a VERIFIED running balance. For a
-separate test with the same source, a FULL JOIN of `entries` to itself on
-`entries.seq == r.seq` can pass both checks. Replacing `==` with `<`
-can still pass checking but block MySQL emission with PIE-B1003
-`mysql_full_join_approved_non_support`. The command uses preserved literals
-and no rewrites. Execution and result reading remain `unknown` even for
-a VERIFIED result. The report does not connect to the database.
+`sql_emission.status` separately. The running balance checks and emits
+VERIFIED SQL. To try a self-join, copy the example project and append this
+query to its `main.pietto`. Point `--project` to the copy and use
+`--name pairs`.
+
+```text
+query pairs:
+    from entries
+    let r = entries
+    full join r on entries.seq == r.seq
+    select:
+        first_seq = entries.seq
+        second_seq = r.seq
+```
+
+The equality join also emits VERIFIED SQL. Replace `==` with `<` and
+`check.ok` stays true, but MySQL emission is BLOCKED with PIE-B1003
+`mysql_full_join_approved_non_support` (exit 1). The command uses preserved
+literals and no rewrites. Execution and result reading remain `unknown`
+even for a VERIFIED result. The report does not connect to the database.
 
 ### Changes and recursive relations
 
@@ -131,6 +168,24 @@ Target-specific spelling and result differences are listed in
 | `first(x, order by k, id)`, `last(...)` | yes | refused PIE-B1000 | yes | yes for a nullable `Int` (BIGINT), `Float` (DOUBLE), `Text` (VARCHAR(32) or VARCHAR(64)) or `Decimal` (DECIMAL(65,30)) value in the forms that [Aggregates](language.md#aggregates-and-grouping) lists; otherwise BLOCKED PIE-B1003 `first_last_not_admitted_on_target` | [0.1.10](release-notes-archive.md#first-and-last-aggregates-arg_max-and-arg_min), [0.1.12](release-notes-archive.md#mysql-project-first-and-last) |
 | `string_agg(name, ",", order by name)` | yes | refused PIE-B1000 | yes | BLOCKED PIE-B1003 `aggregate_function_not_promised_in_slice8` | [Aggregates](language.md#aggregates-and-grouping), [0.1.10](release-notes-archive.md#mysql-catch-up-in-projects) |
 | `min`, `max` of a `Timestamp` or `Date` | yes | yes | yes | yes | [0.1.10](release-notes-archive.md#mysql-catch-up-in-projects) |
+
+#### Ordered strings after a JOIN
+
+In a project, `names = string_agg(o.name, ",", order by o.id)` needs a
+Text value, a Text separator and an ordering key. A non-Text separator
+or a bare `None` gives PIE-S2104. An unknown separator and an unknown
+key each have their own location. SQL generation depends on the target.
+
+| Project target | What the compiler can emit for an otherwise supported JOIN |
+| --- | --- |
+| PostgreSQL | Literal or Text expression as separator. Repeated ordering keys retain their directions. |
+| MySQL | PIE-B1003. Pietto does not substitute a length-limited concatenation. |
+| [SQLite](spec/sqlite-project-v1.md#admission) | A direct Text field, literal separator and supported direct ordering fields. |
+| [DuckDB](spec/duckdb-arrow-route-v1.md#multiple-stages) | A literal separator on the multi-stage route. A direct one-stage JOIN aggregate gets PIE-B1003. |
+
+Wrapping the aggregate in a scalar call has separate target checks. For
+example, PostgreSQL can emit the aggregate but refuse `lower` around it
+with PIE-B1004 if the compiler cannot establish a text result bound.
 
 ### Windows, joins and scalar calls
 

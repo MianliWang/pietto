@@ -62,6 +62,19 @@ def _names(root: Path) -> list[str]:
     return sorted(path.name for path in (root / "docs/release-notes.d").iterdir())
 
 
+def test_guide_and_fragment_examples_obey_the_same_fences() -> None:
+    text = (
+        "````text\n```pietto\nnot a query\n```\n````\n"
+        "  ~~~pietto PIE-S2102\n  select x\n   ~~~~  \n"
+        "````pietto\n```\n````\n"
+        "```~pietto\nnot a language match\n```\n"
+    )
+    assert list(release_notes.examples(text)) == [
+        (6, ["PIE-S2102"], "select x\n"),
+        (9, [], "```\n"),
+    ]
+
+
 def test_the_repository_fragments_pass_the_check() -> None:
     assert release_notes.check(REPO_ROOT) == []
 
@@ -99,7 +112,7 @@ def test_check_reports_every_malformed_fragment(
         f"76-s04-code.md: bare diagnostic code {BARE}",
         "76-s05-format.md: line 3: the pietto block is not formatted",
         "76-s06-newline.md: does not end with exactly one newline",
-        "76-s07-fence.md: a ```pietto fence is not closed",
+        "76-s07-fence.md: line 3: unclosed ``` fence",
         "notes.md: not named <phase>-<slice>-<topic>.md",
         "native/90-l02-start.md: does not start with a ### heading",
         "native/notes.md: not named <phase>-<slice>-<topic>.md",
@@ -278,8 +291,8 @@ KEYS = " ".join(f"`k{index}`" for index in range(40))
             f"`a\n{FENCE}\n[x](../language.md)\n{FENCE}\n[y](language.md) `b`",
         ),
         (
-            "~~~\n`a\n~~~\n[x](../language.md) `b`",
-            "~~~\n`a\n~~~\n[x](language.md) `b`",
+            "\n~~~\n`a\n~~~\n[x](../language.md) `b`",
+            "\n~~~\n`a\n~~~\n[x](language.md) `b`",
         ),
         (
             f"1. `a\n   {FENCE}\n   b\n   {FENCE}\n   [x](../language.md) `c`",

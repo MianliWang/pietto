@@ -1,4 +1,4 @@
-"""Every Pietto example of the user documentation checks as the page shows it.
+"""Current guides check their Pietto examples as each page shows them.
 
 A ```pietto block is one complete file, checked as `pietto check --check-mode
 strict` checks it. With nothing after `pietto` on its opening fence line it
@@ -7,7 +7,8 @@ reports, in report order (an example that shows a diagnostic, or a form that a
 single file refuses, such as a project-only one). See docs/style.md,
 Documentation examples. Every block of README.md, examples/README.md, docs/*.md and the
 release-note fragments docs/release-notes.d/*.md is also already formatted:
-`pietto fmt --check` accepts it. The commands of
+`pietto fmt --check` accepts it. The capability guide compares the same
+modules in both modes and runs a MySQL query with two join predicates. The commands of
 docs/worked-example.md also run as the page shows them, over the files it
 names, and its two modules compile to the SQL of the same declarations in one
 module.
@@ -19,43 +20,48 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 
 import pytest
 
 from _pietto_repo_examples import PROJECTS, SOURCES, guide_commands
 
 from pietto.cli import main
+from scripts import release_notes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = (
+CAPABILITIES = REPO_ROOT / "docs/capabilities.md"
+GUIDES = (
     "README.md",
     "examples/README.md",
-    "docs/language.md",
-    "docs/style.md",
-    "docs/worked-example.md",
+    *sorted(
+        path.relative_to(REPO_ROOT).as_posix() for path in REPO_ROOT.glob("docs/*.md")
+    ),
+)
+DOCUMENTS = tuple(
+    name
+    for name in GUIDES
+    if name
+    not in {
+        "docs/release-notes.md",
+        "docs/release-notes-archive.md",
+    }
 )
 FORMATTED = (
-    "README.md",
-    "examples/README.md",
-    *sorted(f"docs/{path.name}" for path in REPO_ROOT.glob("docs/*.md")),
+    *GUIDES,
     *sorted(
         f"docs/release-notes.d/{path.name}"
         for path in REPO_ROOT.glob("docs/release-notes.d/*.md")
     ),
 )
-BLOCK = re.compile(r"^```pietto([^\n]*)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 
 
 def _examples(names: tuple[str, ...]) -> list[object]:
     examples: list[object] = []
     for name in names:
         text = (REPO_ROOT / name).read_text(encoding="utf-8")
-        blocks = list(BLOCK.finditer(text))
-        assert len(blocks) == text.count("```pietto"), f"{name}: unchecked fence"
-        for block in blocks:
-            where = f"{name}:{text.count(chr(10), 0, block.start()) + 1}"
-            codes = block.group(1).split()
-            examples.append(pytest.param(block.group(2), codes, id=where))
+        for line, codes, source in release_notes.examples(text):
+            examples.append(pytest.param(source, codes, id=f"{name}:{line}"))
     return examples
 
 
@@ -93,6 +99,29 @@ def test_example_is_formatted(path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert main(["fmt", "--check", str(path)]) == 0, capsys.readouterr()
 
 
+def _mode_result(args: list[str], capsys: pytest.CaptureFixture[str]) -> str:
+    code = main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    if report.get("blockers"):
+        (blocker,) = report["blockers"]
+        assert report["status"] == "BLOCKED"
+        assert blocker["subject"]["detail"] == "literal_policy_not_admitted_on_target"
+        result = blocker["code"]
+    elif report.get("cli_errors"):
+        (error,) = report["cli_errors"]
+        result = error["kind"]
+    elif report.get("diagnostics"):
+        (diagnostic,) = report["diagnostics"]
+        result = diagnostic["code"]
+    elif "status" in report:
+        assert report["fixed_values"] == []
+        result = report["status"]
+    else:
+        assert report["ok"]
+        result = "OK"
+    return f"{code} {result}"
+
+
 def test_examples_guide_emits_each_project_on_its_own_target(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -106,6 +135,11 @@ def test_examples_guide_emits_each_project_on_its_own_target(
             ("event_hour", "Int"),
         ],
     }
+    mode_rows = [
+        [cell.strip().replace("`", "") for cell in line.strip().strip("|").split("|")]
+        for line in CAPABILITIES.read_text(encoding="utf-8").splitlines()
+        if line.startswith("|")
+    ]
     emitted = set()
     for _, command, *args in guide_commands():
         assert main([command, *args]) == 0, capsys.readouterr()
@@ -114,14 +148,79 @@ def test_examples_guide_emits_each_project_on_its_own_target(
             project = Path(args[args.index("--project") + 1])
             doc = json.loads(out)
             assert doc["status"] == "VERIFIED" and doc["sql"].strip()
-            assert doc["target"]["family"] == args[args.index("--dialect") + 1]
+            dialect = args[args.index("--dialect") + 1]
+            assert doc["target"]["family"] == dialect
             query = args[args.index("--name") + 1]
             assert [
                 (column["label"], column["logical_type"]["name"])
                 for column in doc["columns"]
             ] == expected[query]
+            module = str(project / args[args.index("--module") + 1])
+            row = [
+                query,
+                dialect,
+                _mode_result(["check", module], capsys),
+                _mode_result([command, module, "--dialect", dialect], capsys),
+                f"0 {doc['status']}",
+                _mode_result([command, *args, "--literal-policy", "bind-safe"], capsys),
+            ]
+            assert row in mode_rows, row
             emitted.add(project)
     assert emitted == set(PROJECTS)
+
+
+def test_capability_guide_distinguishes_checking_from_emission(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = next(
+        argv for _, *argv in guide_commands(CAPABILITIES) if argv[0] == "capabilities"
+    )
+
+    def report(code: int, status: str):
+        assert main(args) == code, capsys.readouterr()
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["check"]["ok"] is True
+        assert doc["sql_emission"]["status"] == status
+        assert (
+            doc["execution"]["limitation"]
+            == doc["result_reading"]["limitation"]
+            == "unknown"
+        )
+        return doc
+
+    report(0, "VERIFIED")
+    dialect = args.index("--dialect") + 1
+    args[dialect] = "postgres"
+    assert report(2, "INPUT_REJECTED")["cli_errors"] == [
+        {"kind": "emission_contract_schema"}
+    ]
+    args[dialect] = "mysql"
+    project = args.index("--project") + 1
+    args[project] = str(shutil.copytree(args[project], tmp_path / "project"))
+    module = Path(args[project]) / args[args.index("--module") + 1]
+    source = module.read_text(encoding="utf-8")
+    module.write_text(source.replace("mysql.table", "postgres.table"), encoding="utf-8")
+    blockers = report(1, "BLOCKED")["sql_emission"]["blockers"]
+    assert ("PIE-B1001", "source_family_mismatch") in {
+        (b["code"], b["detail"]) for b in blockers
+    }
+    snippet = re.search(
+        r"^```text\n(query (\w+):\n.*?)^```$",
+        CAPABILITIES.read_text(encoding="utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert snippet
+    args[args.index("--name") + 1] = snippet[2]
+    module.write_text(source + "\n" + snippet[1], encoding="utf-8")
+    report(0, "VERIFIED")
+    module.write_text(source + "\n" + snippet[1].replace("==", "<"), encoding="utf-8")
+    blocked = report(1, "BLOCKED")["sql_emission"]
+    (reason,) = blocked["blockers"]
+    assert (blocked["limitation"], reason["code"], reason["detail"]) == (
+        "unsupported",
+        "PIE-B1003",
+        "mysql_full_join_approved_non_support",
+    )
 
 
 def _example_contract(name: str) -> str:
@@ -165,13 +264,34 @@ def _project(root: Path, toml: str, modules: dict[str, str], contract: str) -> P
     return root
 
 
+def test_interop_guide_compiles_the_documented_duckdb_project(tmp_path: Path) -> None:
+    from pietto.execution import compile_query
+
+    text = (REPO_ROOT / "docs/interop.md").read_text(encoding="utf-8")
+    (source,) = (block for _, _, block in release_notes.examples(text))
+    (toml,) = [block for _, _, block in release_notes.examples(text, "toml")]
+    (contract,) = [block for _, _, block in release_notes.examples(text, "json")]
+    root = _project(tmp_path / "readings", toml, {"main.pietto": source}, contract)
+    query = compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="high",
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    assert query.parameters == (("floor", "Int", False),)
+
+
 def test_worked_example_commands_run_as_the_page_shows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     text = (REPO_ROOT / "docs/worked-example.md").read_text(encoding="utf-8")
-    rides, bikes, models, report = (block.group(2) for block in BLOCK.finditer(text))
-    (toml,) = re.findall(r"^```toml\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
-    commands = re.findall(r"^```bash\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+    rides, bikes, models, report = (
+        block for _, _, block in release_notes.examples(text)
+    )
+    (toml,) = [block for _, _, block in release_notes.examples(text, "toml")]
+    commands = [block for _, _, block in release_notes.examples(text, "bash")]
     (tmp_path / "rides.pietto").write_text(rides, encoding="utf-8")
 
     _project(
@@ -207,8 +327,8 @@ def test_the_two_module_example_has_the_sql_of_one_module(
     from pietto import execution
 
     text = (REPO_ROOT / "docs/worked-example.md").read_text(encoding="utf-8")
-    *_, models, report = (block.group(2) for block in BLOCK.finditer(text))
-    (toml,) = re.findall(r"^```toml\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+    *_, models, report = (block for _, _, block in release_notes.examples(text))
+    (toml,) = [block for _, _, block in release_notes.examples(text, "toml")]
     models = models.replace("postgres.table", f"{family}.table")
     one = models.partition(")\n\n")[2] + "\n" + report.partition(")\n\n")[2]
     projects = {

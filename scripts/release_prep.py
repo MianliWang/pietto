@@ -68,6 +68,11 @@ def load_release_notes(root: Path):
     return module
 
 
+# Use this checkout's fence rules for both old and new documents. The
+# comparison can also run with -I and an archived release_notes module.
+markdown_lines = load_release_notes(Path(__file__).resolve().parents[1]).markdown_lines
+
+
 def slug(text: str) -> str:
     """GitHub heading slug (validated in the 2026-11-12 rehearsal on 43 links)."""
     text = (
@@ -81,11 +86,8 @@ def slug(text: str) -> str:
 def headings(text: str) -> list[tuple[int, int, str]]:
     """(line, level, title) of every heading outside fenced code."""
     found = []
-    fenced = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.startswith("```"):
-            fenced = not fenced
-        elif not fenced and (match := re.match(r"(#{1,6}) (.*)", line)):
+    for number, line, code in markdown_lines(text):
+        if not code and (match := re.match(r"(#{1,6}) (.*)", line)):
             found.append((number, len(match[1]), match[2]))
     return found
 
@@ -95,12 +97,8 @@ def anchors(text: str) -> dict[str, tuple[int, str]]:
     seen: Counter[str] = Counter()
     found: dict[str, tuple[int, str]] = {}
     section = ""
-    fenced = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.startswith("```"):
-            fenced = not fenced
-            continue
-        if fenced:
+    for number, line, code in markdown_lines(text):
+        if code:
             continue
         for explicit in ANCHOR_ID.findall(line):
             found[explicit] = (number, section)
@@ -117,7 +115,6 @@ def anchors(text: str) -> dict[str, tuple[int, str]]:
 
 def rewrite_links(text: str, rewrite) -> str:
     """Rewrite Markdown links outside fenced and inline code, code in link text included."""
-    fenced = False
     out: list[str] = []
     prose: list[str] = []
 
@@ -129,13 +126,10 @@ def rewrite_links(text: str, rewrite) -> str:
         )
         prose.clear()
 
-    for line in text.splitlines(keepends=True):
-        if line.startswith("```"):
-            if not fenced:
+    for _, line, code in markdown_lines(text):
+        if code:
+            if prose:
                 flush()
-            fenced = not fenced
-            out.append(line)
-        elif fenced:
             out.append(line)
         else:
             prose.append(line)

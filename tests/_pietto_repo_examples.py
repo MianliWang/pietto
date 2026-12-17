@@ -12,8 +12,8 @@ SINGLE_FILES = tuple(
 )
 
 
-def guide_commands() -> list[list[str]]:
-    markdown = (ROOT / "README.md").read_text(encoding="utf-8")
+def guide_commands(guide: Path = ROOT / "README.md") -> list[list[str]]:
+    markdown = guide.read_text(encoding="utf-8")
     blocks = re.findall(r"^```bash\n(.*?)^```$", markdown, re.MULTILINE | re.DOTALL)
     return [
         shlex.split(line)

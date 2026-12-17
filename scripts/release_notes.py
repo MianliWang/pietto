@@ -37,7 +37,6 @@ NAME = re.compile(r"(\d+)-([a-z]\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.md")
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?")
 HEADING = re.compile(r"(#+) ")
 BARE_CODE = re.compile(r"(?<!PIE-)\b[PSIB][0-9]{4}\b")
-BLOCK = re.compile(r"^```pietto([^\n]*)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 # Code spans and links are found one paragraph at a time, as in CommonMark. A
 # quote or list item starts a new paragraph (an item numbered other than 1 only
 # inside a list), and a blank line, table row, heading, thematic break, setext
@@ -58,6 +57,61 @@ DESTINATION = re.compile(
 LINE_LINK = re.compile(
     r"(?<!!)\[[^\]\n]+\]\((?P<target><[^>\n]+>|[^\s)\n]+)(?P<tail>\s+[^)\n]+)?\)"
 )
+
+
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
+def _chunks(text: str, require_closed: bool) -> Iterator[tuple[int, list[str], bool]]:
+    """Yield one prose line or one complete fenced block, including delimiters."""
+    lines = enumerate(text.splitlines(keepends=True), 1)
+    for start, line in lines:
+        opening = FENCE.match(line)
+        if not opening or (opening[1][0] == "`" and "`" in opening[2]):
+            yield start, [line], False
+            continue
+        marker = opening[1]
+        block = [line]
+        for _, body in lines:
+            block.append(body)
+            closing = FENCE.match(body)
+            if (
+                closing
+                and closing[1].startswith(marker)
+                and not closing[2].strip(" \t\r")
+            ):
+                break
+        else:
+            if require_closed:
+                raise ValueError(f"line {start}: unclosed {marker} fence")
+        yield start, block, True
+
+
+def markdown_lines(
+    text: str, *, require_closed: bool = False
+) -> Iterator[tuple[int, str, bool]]:
+    """Yield numbered lines with endings and whether they belong to fenced code."""
+    for start, chunk, code in _chunks(text, require_closed):
+        for number, line in enumerate(chunk, start):
+            yield number, line, code
+
+
+def examples(
+    text: str, language: str = "pietto"
+) -> Iterator[tuple[int, list[str], str]]:
+    """Extract fenced examples and optional diagnostic codes as the reader sees them."""
+    for start, block, code in _chunks(text, True):
+        if not code:
+            continue
+        header = block[0].lstrip(" ")
+        words = header.lstrip(header[0]).split()
+        if words and words[0] == language:
+            indent = len(block[0]) - len(header)
+            source = "".join(
+                line[min(indent, len(line) - len(line.lstrip(" "))) :]
+                for line in block[1:-1]
+            )
+            yield start, words[1:], source
 
 
 def fragments(root: Path) -> list[Path]:
@@ -97,20 +151,16 @@ def _problems(text: str) -> list[str]:
         problems.append("does not start with a ### heading")
     if not text.endswith("\n") or text.endswith("\n\n"):
         problems.append("does not end with exactly one newline")
-    fenced = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.startswith("```"):
-            fenced = not fenced
-        elif not fenced and (heading := HEADING.match(line)) and len(heading[1]) < 3:
+    for number, line, code in markdown_lines(text):
+        if not code and (heading := HEADING.match(line)) and len(heading[1]) < 3:
             problems.append(f"line {number}: a {heading[1]} heading")
     problems.extend(f"bare diagnostic code {m[0]}" for m in BARE_CODE.finditer(text))
-    blocks = list(BLOCK.finditer(text))
-    if len(blocks) != text.count("```pietto"):
-        problems.append("a ```pietto fence is not closed")
-    for block in blocks:
-        if not _formatted(block[2]):
-            line = text.count("\n", 0, block.start()) + 1
-            problems.append(f"line {line}: the pietto block is not formatted")
+    try:
+        for line, _, source in examples(text):
+            if not _formatted(source):
+                problems.append(f"line {line}: the pietto block is not formatted")
+    except ValueError as error:
+        problems.append(str(error))
     return problems
 
 
@@ -136,7 +186,7 @@ def _rewrite_links_outside_code(
     ``rewrite`` gets the ``(target title)`` part of each link and returns its
     replacement.
     """
-    fenced = in_list = False
+    in_list = False
     out: list[str] = []
     paragraph: list[str] = []
 
@@ -144,13 +194,10 @@ def _rewrite_links_outside_code(
         out.append(_rewrite_paragraph("".join(paragraph), rewrite))
         paragraph.clear()
 
-    for line in text.splitlines(keepends=True):
-        if line.startswith("```"):
-            if not fenced:
+    for _, line, code in markdown_lines(text):
+        if code:
+            if paragraph:
                 flush()
-            fenced = not fenced
-            out.append(line)
-        elif fenced:
             out.append(line)
         else:
             if (
@@ -204,11 +251,8 @@ def _rewrite_paragraph(text: str, rewrite: Callable[[re.Match[str]], str]) -> st
 
 def _line_links(text: str) -> Iterator[re.Match[str]]:
     """The links of the 0.2.0 grammar: one line at a time, split at backticks."""
-    fenced = False
-    for line in text.splitlines():
-        if line.startswith("```"):
-            fenced = not fenced
-        elif not fenced:
+    for _, line, code in markdown_lines(text):
+        if not code:
             for piece in line.split("`")[::2]:
                 yield from LINE_LINK.finditer(piece)
 

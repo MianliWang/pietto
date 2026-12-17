@@ -12,7 +12,9 @@ has no `pietto.__version__` attribute.
 
 ```sh
 python -c "from importlib.metadata import version; print(version('pietto'))"
-``` The [release notes](release-notes.md) and
+```
+
+The [release notes](release-notes.md) and
 [archive](release-notes-archive.md) give the full history.
 
 ## Moving from 0.2.6 to 0.2.7

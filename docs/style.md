@@ -27,8 +27,11 @@ list.
 ## Documentation examples
 
 `tests/test_repo_docs_examples.py` checks every fenced `pietto` block of
-`README.md`, `docs/language.md`, `docs/style.md` and `docs/worked-example.md`
-as one complete file, as `pietto check --check-mode strict` checks it. A
+the two entry guides (`README.md` and `examples/README.md`) and top-level
+`docs/*.md` guides as one complete file using `pietto check --check-mode strict`.
+Historical release notes retain the behavior of their release. For a
+project-only example, also check it as a project with the printed contract,
+as in [the DuckDB guide](interop.md#an-arrow-table-through-duckdb). A
 block whose opening fence line is only the language word must report no
 diagnostic. When an example shows
 diagnostics, or uses a form that a single file refuses, such as a project-only

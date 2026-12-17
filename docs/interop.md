@@ -99,7 +99,7 @@ include = ["*.pietto"]
 
 `main.pietto` declares the table's shape, its source and one query:
 
-```pietto
+```pietto PIE-S2346
 shape Reading:
     station: Int
     level: Float

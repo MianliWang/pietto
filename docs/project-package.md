@@ -488,7 +488,7 @@ imports from a direct dependency with a `package:` target: `package:`, the
 dependency's namespace and name, and the path of the module in that package,
 each separated by `/`:
 
-```pietto
+```pietto PIE-S2708
 from "package:example/model/shop.pietto" import (
     source customers,
     source orders,
@@ -961,7 +961,7 @@ Module source uses Python-style lists with an explicit kind on every item.
 For example, a module may import and re-export all eight admitted kinds,
 `def` and `relationship` among them since `0.1.10`:
 
-```pietto
+```pietto PIE-S2708 PIE-S2708
 from "models.pietto" import (
     type UserId,
     enum Status,
