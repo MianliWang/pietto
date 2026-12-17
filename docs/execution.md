@@ -300,10 +300,17 @@ INSERT INTO fixture.items VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (2, 'two')
 
 `run_query.py` compiles the table, runs it and prints the rows and the
 terminal state. Run it from the directory that holds both, as
-`python -I run_query.py HOST PORT DATABASE USER [SSLMODE]`, with the password
-on standard input; Pietto itself reads no environment variable for it. Without
-`SSLMODE` it connects with TLS, which the server must have enabled (see
-[Setting up the server](#setting-up-the-server)).
+`python -I run_query.py HOST PORT DATABASE USER [SSLMODE [CA_FILE]]`.
+Supply the password on standard input. Pietto reads no environment variable
+for it. See [Setting up the server](#setting-up-the-server).
+
+**For a remote server, pass the CA file explicitly.** For example, run
+`python -I run_query.py db.example.org 5432 app reader require /etc/app/ca.pem`
+with your server's host name and your trusted CA bundle. The default
+`require` alone encrypts the connection without verifying the certificate.
+Adding `ca_file` checks both the chain and the host name. Pietto selects
+the equivalent of PostgreSQL's [`verify-full`](https://www.postgresql.org/docs/18/libpq-ssl.html)
+through these two arguments. See [PostgreSQL rows](#postgresql-rows).
 
 ```python
 import sys
@@ -334,6 +341,7 @@ access = PostgresAccess(
     user=sys.argv[4],
     password=sys.stdin.readline().rstrip("\n"),
     sslmode=sys.argv[5] if len(sys.argv) > 5 else "require",
+    ca_file=sys.argv[6] if len(sys.argv) > 6 else None,
 )
 premise = PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
 with execute(query, route="postgres_rows", access=access, premise=premise) as result:
@@ -1319,6 +1327,7 @@ access = PostgresAccess(
     user=sys.argv[4],
     password=sys.stdin.readline().rstrip("\n"),
     sslmode=sys.argv[5] if len(sys.argv) > 5 else "require",
+    ca_file=sys.argv[6] if len(sys.argv) > 6 else None,
 )
 premise = PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
 for value in (1, 3):
@@ -1723,6 +1732,7 @@ access = PostgresAccess(
     user=sys.argv[4],
     password=sys.stdin.readline().rstrip("\n"),
     sslmode=sys.argv[5] if len(sys.argv) > 5 else "require",
+    ca_file=sys.argv[6] if len(sys.argv) > 6 else None,
 )
 premise = PostgresDeploymentPremise(schemas=("fixture", "pg_catalog"))
 
