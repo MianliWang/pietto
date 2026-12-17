@@ -67,6 +67,14 @@ impl Workspace {
         fs::read_to_string(self.0.join(path)).unwrap()
     }
 
+    fn use_example_contract(&self, dialect: &str) {
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/projects")
+            .join(dialect)
+            .join("contract.json");
+        self.write("contract.json", &fs::read_to_string(example).unwrap());
+    }
+
     fn dbt(&self) {
         let m = sample();
         fs::create_dir_all(self.0.join("legacy/models")).unwrap();
@@ -349,6 +357,60 @@ fn dbt_file_drift_and_consistently_stale_builds_are_distinct() {
 }
 
 #[test]
+fn dbt_ctes_preserve_one_exact_source_expansion_without_hidden_joins() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let w = Workspace::new("dbt-cte");
+    w.dbt();
+    let call = "{{ source('shop', 'lines') }}";
+    let write = |raw: &str, compiled: &str| {
+        let mut manifest = sample();
+        let node = &mut manifest["nodes"][ID];
+        let mut checksum = String::new();
+        for byte in Sha256::digest(raw.as_bytes()) {
+            write!(&mut checksum, "{byte:02x}").unwrap();
+        }
+        node["checksum"]["checksum"] = json!(checksum);
+        node["raw_code"] = json!(raw);
+        node["compiled_code"] = json!(compiled);
+        w.write(MANIFEST, &manifest.to_string());
+        w.write(RAW, raw);
+        w.write(BUILT, compiled);
+    };
+    let first = format!("r AS (SELECT order_id, qty FROM {call})");
+    let self_join = "SELECT a.order_id FROM r a JOIN r b ON a.order_id = b.order_id";
+    for raw in [
+        format!("WITH RECURSIVE {first} SELECT order_id FROM r"),
+        format!("WITH {first} {self_join}"),
+        format!("WITH {first}, paired AS ({self_join}) SELECT order_id FROM paired"),
+    ] {
+        write(&raw, &raw.replace(call, fixture::REL));
+        w.refuses(DBT, "dbt_dependency");
+        w.no_candidate();
+    }
+    let raw = format!(
+        "WITH {first}, kept(item) AS (SELECT order_id FROM r WHERE qty > 1) SELECT item FROM kept"
+    );
+    let compiled = raw.replace(call, fixture::REL);
+    write(&raw, &compiled.replace("qty > 1", "qty > 2"));
+    w.refuses(DBT, "dbt_expansion");
+    w.no_candidate();
+    write(&raw, &compiled);
+    w.ok(DBT);
+    let report = w.review(&["item"]);
+    assert_eq!(report["source"]["model"], ID);
+    assert_eq!(
+        report["outline"]["blocks"][1]["cte_columns"],
+        json!(["item"])
+    );
+    assert_eq!(w.read("reviews/first/model.sql"), raw);
+    assert_eq!(w.read("reviews/first/original.sql"), compiled);
+    let code = w.read("reviews/first/main.pietto");
+    assert!(code.contains("let kept:") && code.contains("where qty > 1"));
+}
+
+#[test]
 fn verified_projections_are_bound_to_target_and_namespace() {
     for (dialect, ns, sql, labels) in [
         (
@@ -371,17 +433,12 @@ fn verified_projections_are_bound_to_target_and_namespace() {
         ),
     ] {
         let w = Workspace::new(dialect);
-        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/projects")
-            .join(dialect)
-            .join("contract.json");
-        let contract = fs::read_to_string(example).unwrap();
         let mut cmd = PLAIN.to_vec();
         cmd[0] = dialect;
         cmd[2] = ns;
         w.write(cmd[1], sql);
         w.refuses(&cmd, "contract_target");
-        w.write("contract.json", &contract);
+        w.use_example_contract(dialect);
         cmd[2] = "wrong";
         w.refuses(&cmd, "sql_source");
         cmd[2] = ns;
@@ -528,6 +585,133 @@ fn typed_cte_with_positional_aggregates_round_trips_through_the_public_compiler(
 }
 
 #[test]
+fn decimal_columns_keep_width_scale_and_nullability_including_unread_inputs() {
+    for (dialect, ns, table, kind, p, s) in [
+        ("postgres", "warehouse", "app.lines", "pg_numeric", 65, 65),
+        ("mysql", "app", "app.entries", "my_decimal", 65, 30),
+        ("duckdb", "arrow", "visits", "arrow_decimal128", 38, 38),
+    ] {
+        let w = Workspace::new(&format!("decimal-{dialect}"));
+        w.use_example_contract(dialect);
+        let mut cmd = PLAIN.to_vec();
+        cmd[0] = dialect;
+        cmd[2] = ns;
+        let mut contract: Value = serde_json::from_str(&w.read("contract.json")).unwrap();
+        let fields = contract["sources"][0]["fields"].as_array_mut().unwrap();
+        for (name, precision, scale, nullable) in [
+            ("price", 12, 2, true),
+            ("gross_fee", p, s, false),
+            ("unused_fee", 1, 0, false),
+        ] {
+            fields.push(json!({
+                "ordinal": fields.len(), "column":name, "name":name,
+                "representation":{
+                    "storage":{"kind":kind,"precision":precision,"scale":scale},
+                    "domain":{"kind":"decimal","precision":precision,"scale":scale},
+                    "nullable":nullable
+                }
+            }));
+        }
+        let sql = format!("SELECT price AS amount, gross_fee FROM {table} WHERE price IS NULL");
+        w.write(cmd[1], &sql);
+        // A malformed representation must fail even without a reference in SQL.
+        let last = fields.len() - 1;
+        for (precision, scale) in [(0, 0), (1, 2), (p + 1, 0), (p, s + 1)] {
+            let mut invalid = contract.clone();
+            let repr = &mut invalid["sources"][0]["fields"][last]["representation"];
+            for key in ["storage", "domain"] {
+                repr[key]["precision"] = json!(precision);
+                repr[key]["scale"] = json!(scale);
+            }
+            w.write("contract.json", &invalid.to_string());
+            w.refuses(&cmd, "sql_storage");
+        }
+        for (key, value) in [
+            ("domain", json!(1)),
+            ("storage", json!(null)),
+            ("storage", json!("0")),
+        ] {
+            let mut invalid = contract.clone();
+            invalid["sources"][0]["fields"][last]["representation"][key]["scale"] = value;
+            w.write("contract.json", &invalid.to_string());
+            w.refuses(&cmd, "sql_storage");
+        }
+        w.no_candidate();
+        w.write("contract.json", &contract.to_string());
+        w.ok(&cmd);
+        let report = w.review_for(dialect, &["amount", "gross_fee"]);
+        for (i, precision, scale, nullable) in [(0, 12, 2, true), (1, p, s, false)] {
+            let col = &report["columns"][i];
+            assert_eq!(col["type"]["name"], "Decimal");
+            assert_eq!(
+                col["type"]["parameters"],
+                json!({"precision":precision,"scale":scale})
+            );
+            assert_eq!(col["nullable"], nullable);
+        }
+        let code = w.read("reviews/first/main.pietto");
+        assert!(code.contains("unused_fee: Decimal(1, 0)\n"));
+        assert!(code.contains("where price is None"));
+    }
+}
+
+#[test]
+fn direct_filters_round_trip_the_signed_minimum_and_reject_overflow() {
+    for (dialect, ns, table, column, expected) in [
+        (
+            "postgres",
+            "warehouse",
+            "app.lines",
+            "order_id",
+            "CAST(-9223372036854775808 AS pg_catalog.int8)",
+        ),
+        (
+            "mysql",
+            "app",
+            "app.entries",
+            "seq",
+            "CAST(-9223372036854775808 AS SIGNED)",
+        ),
+        (
+            "duckdb",
+            "arrow",
+            "visits",
+            "wait_minutes",
+            "CAST(-9223372036854775808 AS BIGINT)",
+        ),
+        (
+            "sqlite",
+            "main",
+            "main.events",
+            "id",
+            "(-9223372036854775808)",
+        ),
+    ] {
+        let w = Workspace::new(&format!("signed-min-{dialect}"));
+        w.use_example_contract(dialect);
+        let mut cmd = PLAIN.to_vec();
+        cmd[0] = dialect;
+        cmd[2] = ns;
+        let write = |value: &str| {
+            w.write(
+                cmd[1],
+                &format!("SELECT {column} FROM {table} WHERE {column} >= {value}"),
+            )
+        };
+        for value in ["-9223372036854775809", "9223372036854775808"] {
+            write(value);
+            w.refuses(&cmd, "sql_unsupported");
+            w.no_candidate();
+        }
+        write("-9223372036854775808");
+        w.ok(&cmd);
+        w.review_for(dialect, &[column]);
+        let sql = w.read("reviews/first/generated.sql");
+        assert!(sql.contains(&format!(">= {expected}")), "{dialect}: {sql}");
+    }
+}
+
+#[test]
 fn postgres_filter_keeps_the_signed_minimum_and_rejects_out_of_range_casts() {
     let w = Workspace::new("signed-min");
     let write = |value: &str| {
@@ -662,4 +846,170 @@ fn snapshot_comparison_distinguishes_missing_evidence_from_unaffected_keys() {
     w.refuses(DIFF, "invalid_or_duplicate_json");
     assert_eq!(w.read("contract.json"), CONTRACT);
     w.no_candidate();
+}
+
+const MYSQL: [&str; 6] = [
+    "mysql",
+    "legacy/report.sql",
+    "app",
+    "contract.json",
+    "report",
+    "reviews/first",
+];
+
+fn mysql_report(name: &str, precision: u8, joined: bool) -> Workspace {
+    let w = Workspace::new(name);
+    w.use_example_contract("mysql");
+    let mut contract: Value = serde_json::from_str(&w.read("contract.json")).unwrap();
+    let sources = contract["sources"].as_array_mut().unwrap();
+    let fields = sources[0]["fields"].as_array_mut().unwrap();
+    fields.push(
+        json!({"ordinal":fields.len(),"name":"price","column":"price","representation":{
+            "storage":{"kind":"my_decimal","precision":precision,"scale":2},
+            "domain":{"kind":"decimal","precision":precision,"scale":2},"nullable":true
+        }}),
+    );
+    if joined {
+        let mut other = sources[0].clone();
+        other["selector"]["name"] = json!("items");
+        other["relation"]["name"] = json!("items");
+        sources.push(other);
+    }
+    w.write("contract.json", &contract.to_string());
+    w
+}
+
+#[test]
+fn mysql_counts_keep_the_input_grain_and_do_not_turn_nullable_counts_into_rows() {
+    let w = mysql_report("counts", 12, false);
+    w.write(MYSQL[1],"SELECT delta_cents, COUNT(price) AS n, COUNT(1) AS qty FROM app.entries GROUP BY delta_cents");
+    w.ok(&MYSQL);
+    w.review_for("mysql", &["delta_cents", "n", "qty"]);
+    let program = w.read("reviews/first/main.pietto");
+    assert!(program.contains("n = count(price)") && program.contains("qty = count()"));
+    for kind in ["left", "inner"] {
+        let w = mysql_report(kind, 12, true);
+        let relation =
+            format!("FROM app.entries AS a {kind} JOIN app.`items` AS b ON a.seq = b.seq");
+        let sql = format!("SELECT a.seq AS k, COUNT(*) AS n {relation} GROUP BY a.seq");
+        for (bad, code) in [
+            (sql.replace("COUNT(*)", "COUNT(b.seq)"), "candidate_check"),
+            (
+                sql.replace("COUNT(*)", "COUNT(DISTINCT b.seq)"),
+                "sql_unsupported",
+            ),
+            (sql.replace("COUNT(*)", "COUNT (*)"), "sql_unsupported"),
+            (sql.replace("COUNT(*)", "SUM(b.price)"), "sql_unsupported"),
+            (sql.replace("= b.seq", "= a.seq"), "sql_unsupported"),
+            (
+                sql.replace("GROUP BY a.seq", "GROUP BY b.seq"),
+                "sql_unsupported",
+            ),
+        ] {
+            w.write(MYSQL[1], &bad);
+            w.refuses(&MYSQL, code);
+            w.no_candidate();
+        }
+        w.write(MYSQL[1], &sql);
+        w.ok(&MYSQL);
+        let r = w.review_for("mysql", &["k", "n"]);
+        let inputs = &r["source"]["occurrences"];
+        assert_eq!(inputs[0]["binding"], "a");
+        assert_eq!(inputs[1]["project_source"], "items");
+        assert_eq!(inputs[1]["join"], kind);
+        assert!(
+            w.read("reviews/first/main.pietto")
+                .contains(&format!("{kind} join b on a.seq == b.seq"))
+        );
+    }
+}
+
+#[test]
+fn mysql_amount_sum_needs_a_specific_non_null_integer_key_and_native_result_width() {
+    let sql = "SELECT SUM(price) AS total FROM app.entries";
+    let mut cmd = MYSQL.to_vec();
+    cmd.extend(["--assume-unique", "entries.seq"]);
+    let w = mysql_report("no-assumptions", 12, false);
+    w.write(MYSQL[1], sql);
+    w.refuses(&MYSQL, "sql_unique");
+    for key in [
+        "seq",
+        "other.seq",
+        "entries.price",
+        "entries.absent",
+        "entries.seq.more",
+    ] {
+        let mut invalid = cmd.clone();
+        invalid[7] = key;
+        w.refuses(&invalid, "sql_unique");
+    }
+    for unrelated in [
+        "SELECT seq FROM app.entries",
+        "SELECT COUNT(*) AS n FROM app.entries",
+        "SELECT SUM(price) AS total FROM app.entries WHERE seq > 0",
+        "SELECT SUM(price) AS total FROM app.entries GROUP BY seq",
+        "SELECT a.seq, COUNT(b.seq) AS qty FROM app.entries a LEFT JOIN app.entries b ON a.seq = b.seq GROUP BY a.seq",
+    ] {
+        w.write(MYSQL[1], unrelated);
+        w.refuses(&cmd, "sql_unique");
+    }
+    w.write(MYSQL[1], sql);
+    let mut c: Value = serde_json::from_str(&w.read("contract.json")).unwrap();
+    c["sources"][0]["fields"][0]["representation"]["nullable"] = json!(true);
+    w.write("contract.json", &c.to_string());
+    w.refuses(&cmd, "sql_unique");
+    w.no_candidate();
+    let w = mysql_report("too-wide", 44, false);
+    w.write(MYSQL[1], sql);
+    w.refuses(&cmd, "sql_unsupported");
+    w.no_candidate();
+    for precision in [12, 43] {
+        let w = mysql_report("sum", precision, false);
+        w.write(MYSQL[1], sql);
+        w.ok(&cmd);
+        let r = w.review_for("mysql", &["total"]);
+        assert_eq!(r["columns"][0]["nullable"], true);
+        assert_eq!(
+            r["columns"][0]["type"]["parameters"],
+            json!({"precision":precision+22,"scale":2})
+        );
+        assert!(
+            w.read("reviews/first/main.pietto")
+                .contains("imported_key = unique(seq)")
+        );
+    }
+}
+
+#[test]
+fn mysql_proposal_names_both_key_identities_and_binds_approval_to_the_assumption() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = mysql_report("proposed-sum", 12, false);
+    fs::set_permissions(w.0.join("reviews"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c: Value = serde_json::from_str(&w.read("contract.json")).unwrap();
+    c["sources"][0]["fields"][0]["column"] = json!("actual_id");
+    c["sources"][0]["fields"][1]["column"] = json!("seq");
+    w.write("contract.json", &c.to_string());
+    w.write(MYSQL[1], "SELECT SUM(price) AS total FROM app.entries");
+    let mut cmd = MYSQL.to_vec();
+    cmd[0] = "propose-mysql";
+    cmd.extend(["--assume-unique", "entries.seq"]);
+    let proposal = w.ok(&cmd);
+    let sha = proposal["sha256"].as_str().unwrap();
+    let receipt: Value =
+        serde_json::from_str(proposal["files"]["approval.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        receipt["assumed_unique"],
+        json!({"field":"entries.seq","namespace":"app","relation":"entries","physical_column":"actual_id","verification":"not_checked"})
+    );
+    cmd[0] = "apply-mysql";
+    cmd.insert(6, sha);
+    w.refuses(&cmd[..7], "sql_unique");
+    cmd[8] = "entries.delta_cents";
+    w.refuses(&cmd, "action_stale");
+    w.no_candidate();
+    cmd[8] = "entries.seq";
+    w.ok(&cmd);
+    let r = w.review_for("mysql", &["total"]);
+    assert_eq!(r["source"]["assumed_unique"], receipt["assumed_unique"]);
+    w.ok(&["verify-mysql", MYSQL[5], sha]);
 }

@@ -29,6 +29,15 @@ namespace. These values match the [example projects](../../examples/projects).
 | DuckDB | `propose-duckdb` | `apply-duckdb` | `verify-duckdb` | `arrow` |
 | SQLite | `propose-sqlite` | `apply-sqlite` | `verify-sqlite` | `main` |
 
+For a [MySQL amount total](IMPORT.md#mysql-joins-and-totals), append
+`--assume-unique entries.seq` after the output directory for
+`propose-mysql` and after the digest for `apply-mysql`. Substitute the
+actual logical source and field. Check the mapped physical column in
+both `review.json` and `approval.json` against independent evidence of
+uniqueness. The digest covers the assumption. Changing it requires a
+fresh proposal. `verify-mysql` takes the directory and digest as usual
+and cannot establish that the rows satisfy the assumption.
+
 The example below uses PostgreSQL. Each target has its own supported
 query forms. Changing the target requires a new proposal.
 

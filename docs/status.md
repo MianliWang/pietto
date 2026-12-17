@@ -29,10 +29,10 @@ the conditions for further work.
 | Phases 92 and 97 | [Recursive lets](language.md#recursive-relation-lets) for integer walks, plus local [graph](phases/phase-92/completion-audit.md) and [event-time](phases/phase-97/completion-audit.md) replays over finite inputs. No continuous service. |
 | Phases 94 and 96 | Compare [transport](phases/phase-94/completion-audit.md) and [reader](phases/phase-96/completion-audit.md) evidence offline. No shipment or policy enforcement. |
 | Phase95 | [Change blocks](language.md#change-blocks) and `emit-change` for SQL review. [Legacy script inspection](phases/phase-95/completion-audit.md) in the separate tool workspace. No database writes. |
-| Phases 98–99 | [Local read-only MCP](phases/phase-98/route.md) and the [review skill](phases/phase-99/route.md) use existing compiler operations. The skill also works with the CLI alone. |
+| Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities and SQL compilation. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
 | Phase104 | [Contract comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) in the current checkout. Compares supplied snapshots and optional key dependencies offline. Live drift and reader compatibility remain unverified. |
-| Phase105 | [Offline migration trial](phases/phase-105/route.md) in a separate Linux [tool workspace](../tools/pietto-review/README.md). PostgreSQL joins, aggregates and closed CTEs, direct projections for MySQL, DuckDB and SQLite, and limited integer and NULL filters on all four targets. The checkout adds complete PostgreSQL CTE labels, selected integer casts, row counts and positional grouping and ordering. The dbt candidate path remains PostgreSQL only. No importer in the wheel. |
+| Phase105 | [Offline migration trial](../tools/pietto-review/IMPORT.md) in a separate Linux workspace. All four targets support selected projections and filters. PostgreSQL adds joins, aggregates and closed CTEs, with a separate path for compiled dbt models. MySQL adds integer joins, grouped counts and single decimal totals with an explicit key assumption. The importer stays outside the wheel. |
 
 ## Publication history
 

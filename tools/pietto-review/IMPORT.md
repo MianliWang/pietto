@@ -175,8 +175,24 @@ The example expects a project-owned SQL view whose query uses
 `FROM {{ source('shop', 'lines') }} AS l`. That source must resolve to
 `"warehouse"."app"."lines"` in the compiled SQL. The model must use
 one literal source call, one table occurrence and a one-source contract.
-The rest of the SQL must match exactly. The dbt command rejects `WITH`
-and joins, including a second occurrence of the same source.
+The rest of the SQL must match exactly.
+
+You can use up to eight local, nonrecursive CTEs in a single chain.
+For example, this model filters lines, then counts them per order.
+
+```sql
+WITH input_lines AS (
+    SELECT order_id, qty FROM {{ source('shop', 'lines') }}
+), kept AS (
+    SELECT order_id FROM input_lines WHERE qty > 1
+)
+SELECT order_id, COUNT(*) AS n FROM kept GROUP BY order_id
+```
+
+Each block must read one input. Use every CTE and follow the PostgreSQL
+rules [below](#check-the-limits). The dbt command rejects joins, including
+two aliases of the same CTE, additional source calls, `ref()` dependencies
+and CTEs injected by dbt.
 
 `snapshot_matches_files` records agreement between the manifest, the model
 and the compiled file. The model comparison normalizes line endings and
@@ -207,8 +223,24 @@ with module `main.pietto`. Use
 field order, physical names, storage, nullability and premises. Unused
 sources and ambiguous bindings fail. Mappings include selected integer,
 boolean, text, float, date, timestamp, UUID and byte storages, plus
-JSON outside SQLite. Unmapped storage such as `pg_numeric` blocks the
-whole contract, even on an unselected field.
+JSON outside SQLite. Unmapped storage blocks the whole contract, even on
+an unselected field.
+
+For a fixed-point amount, supply matching integer `precision` and `scale`
+in both `storage` and `domain`. Use `domain.kind` of `decimal`. A column
+with precision 12, scale 2 and `nullable: true` becomes
+`Decimal(12, 2) | None`. Precision starts at 1. Scale starts at 0 and
+cannot exceed the precision.
+
+| Target | Storage kind | Maximum precision | Maximum scale |
+| --- | --- | ---: | ---: |
+| PostgreSQL | `pg_numeric` | 65 | 65 |
+| MySQL | `my_decimal` | 65 | 30 |
+| DuckDB | `arrow_decimal128` | 38 | 38 |
+
+Direct projections and NULL tests preserve the declared type. A PostgreSQL
+`numeric` column with no declared precision or scale lacks the required
+evidence. SQLite has no fixed-point mapping. See [numeric types](../../docs/numeric-types.md).
 
 Use one SELECT with unique output labels. Identifiers must fit 63 ASCII
 characters, starting with a letter or underscore and continuing with
@@ -223,14 +255,21 @@ Combine predicates with `AND`, `OR` and parentheses. For example,
 `(x >= -3 OR x IS NULL) AND x <> 0` drops a NULL row because the final
 comparison is unknown. Removing the parentheses keeps it. Comparisons
 with a NULL literal, implicit text conversions, fractions and out-of-range
-integers are refused. Emission still checks the target. The minimum
-signed 64-bit integer literal fails emission on PostgreSQL and MySQL.
+integers are refused.
 
-For **MySQL, DuckDB and SQLite**, select only direct columns from one
+Keep signed integers in the inclusive range `-9223372036854775808` to
+`9223372036854775807`. With the compiler in this checkout, a filter such as
+`id >= -9223372036854775808` preserves the lower bound in generated SQL on
+all four targets. The project compiler in the published 0.2.7 wheel
+still refuses this form on PostgreSQL and
+MySQL. Recheck a candidate with the compiler that will consume it.
+
+For **MySQL, DuckDB and SQLite**, start with direct columns from one
 input. Match physical names and qualifiers exactly. Use backticks for
 quoted MySQL identifiers and double quotes for DuckDB and SQLite. Labels
-must remain distinct ignoring ASCII case. Omit comments, joins,
-grouping, functions, ordering and CTEs. Prefer ordinary spaces, tabs or
+must remain distinct ignoring ASCII case. Omit comments, ordering and
+CTEs. Only MySQL has the additional joins and aggregates described
+below. Prefer ordinary spaces, tabs or
 line breaks. A Unicode line separator can become part of a DuckDB label.
 SQLite rejects a vertical tab at the start of a whitespace sequence.
 
@@ -253,6 +292,45 @@ whether the server accepts an unquoted keyword.
 DuckDB 2.0.1 also accepts an unquoted `region` column in these projections
 and filters. Match the contract spelling, including the case. This exception
 does not authorize `region` as an unquoted relation name or alias.
+
+### MySQL joins and totals
+
+For a MySQL join, use up to nine input occurrences, including repeated
+reads of a table. Qualify every column. Use distinct bindings and join a
+new input to an earlier one with `INNER JOIN` or `LEFT JOIN` on integer
+equality. Keep right-side filters in their original place. A `WHERE`
+on the right can remove unmatched rows.
+
+```sql
+SELECT e.delta_cents, COUNT(*) AS n
+FROM app.entries AS e
+GROUP BY e.delta_cents
+```
+
+Use integer columns as grouping keys. Give every aggregate a label.
+Keep the opening parenthesis next to the function name. `COUNT(1)` and
+`COUNT(*)` include every row. `COUNT(price)` skips NULL prices. The
+compiler can still reject an aggregate over a join when it cannot prove
+the required grain. Do not substitute a row count for a count of matches.
+
+For a single total such as `SELECT SUM(price) AS total FROM app.entries`,
+supply a contract with the amount and a non-null integer key. The amount
+must have precision at most 43. MySQL widens it by 22 digits and keeps the
+scale, so `Decimal(12, 2)` yields a nullable `Decimal(34, 2)`. Empty input
+and all-NULL input both return NULL. Omit filters, grouping, other outputs
+and joins.
+
+Append `--assume-unique entries.seq` to the `mysql` command only after
+checking uniqueness independently. Use the **logical** project source
+and field names. This adds `imported_key = unique(seq)` to the shape.
+Inspect `source.assumed_unique` in `review.json` for the physical database,
+table and column. The importer records `verification` as `not_checked`.
+It neither reads rows nor infers uniqueness from nullability, key
+dependencies or a familiar column name. Missing or inapplicable key
+assumptions fail with `sql_unique`. See [approval](ACTIONS.md) for the
+two-step workflow.
+
+### PostgreSQL reports
 
 For **plain PostgreSQL**, supply one to nine sources. Unquoted SQL
 names fold to lowercase. Double quotes preserve case.

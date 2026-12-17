@@ -33,6 +33,7 @@ pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) column: String,
     pub(crate) storage: String,
+    pub(crate) decimal: Option<(u8, u8)>,
     pub(crate) nullable: bool,
 }
 
@@ -83,8 +84,20 @@ pub(super) fn translate_pg(
         let [Statement::Query(statement)] = statements else {
             return Err("sql_multiple");
         };
-        if dbt && statement.with.is_some() {
-            return Err("dbt_dependency");
+        if dbt && let Some(with) = &statement.with {
+            // A CTE self-join can leave just one physical binding. Require
+            // one input per block as well as one physical source overall.
+            let single_input = |q: &Query| {
+                q.body
+                    .as_select()
+                    .is_some_and(|s| matches!(s.from.as_slice(), [input] if input.joins.is_empty()))
+            };
+            if with.recursive
+                || !single_input(statement)
+                || with.cte_tables.iter().any(|cte| !single_input(&cte.query))
+            {
+                return Err("dbt_dependency");
+            }
         }
         let candidate = candidate(statement, sources, query, database)?;
         check_tokens(sql, statement, "postgres", true)?;
@@ -322,9 +335,34 @@ fn relation_alias(ident: &Ident) -> Result<String, &'static str> {
 }
 
 fn declarations(sources: &[Source], query: &str) -> Result<String, &'static str> {
-    declare(sources, query, "postgres")
+    declare(sources, query, "postgres", None)
 }
-fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'static str> {
+pub(super) fn unique_field<'a>(
+    sources: &'a [Source],
+    dialect: &str,
+    key: &str,
+) -> crate::R<&'a Field> {
+    let [source] = sources else {
+        return Err("sql_unique");
+    };
+    let (owner, column) = key.split_once('.').ok_or("sql_unique")?;
+    if dialect != "mysql" || owner != source.name {
+        return Err("sql_unique");
+    }
+    // declare also rejects duplicate logical and physical field names.
+    source
+        .fields
+        .iter()
+        .find(|f| f.name == column && !f.nullable && f.is_integer(dialect))
+        .ok_or("sql_unique")
+}
+
+fn declare(
+    sources: &[Source],
+    query: &str,
+    dialect: &str,
+    unique: Option<&Field>,
+) -> Result<String, &'static str> {
     let mut text = String::new();
     let mut names = BTreeSet::from([pietto_name(query)?.to_owned()]);
     for (i, source) in sources.iter().enumerate() {
@@ -342,7 +380,12 @@ fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'s
             {
                 return Err("sql_column");
             }
+            let decimal;
             let ty = match (dialect, field.storage.as_str()) {
+                _ if let Some((p, s)) = field.decimal => {
+                    decimal = format!("Decimal({p}, {s})");
+                    &decimal
+                }
                 _ if field.is_integer(dialect) => "Int",
                 ("postgres", "pg_bool")
                 | ("mysql", "my_bool01")
@@ -379,6 +422,12 @@ fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'s
             };
             let optional = if field.nullable { " | None" } else { "" };
             text.extend(["    ", &field.name, ": ", ty, optional, "\n"]);
+        }
+        if let Some(field) = unique {
+            if logical.contains("imported_key") {
+                return Err("sql_unique");
+            }
+            text.extend(["    imported_key = unique(", &field.name, ")\n"]);
         }
         let relation = name(&source.relation)?;
         let target = match dialect {
@@ -563,7 +612,36 @@ pub(super) fn value_function(id: &Ident) -> bool {
         )
 }
 
+fn aggregate_argument(function: &Function) -> Result<&FunctionArgExpr, &'static str> {
+    let FunctionArguments::List(args) = &function.args else {
+        return Err("sql_unsupported");
+    };
+    if function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || args.duplicate_treatment.is_some()
+        || !args.clauses.is_empty()
+        || !function.within_group.is_empty()
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || function.over.is_some()
+    {
+        return Err("sql_unsupported");
+    }
+    let [FunctionArg::Unnamed(arg)] = &args.args[..] else {
+        return Err("sql_unsupported");
+    };
+    Ok(arg)
+}
+
 impl Scope<'_> {
+    fn resolve_in(&self, expr: &Expr, dialect: &str) -> Result<Column, &'static str> {
+        if dialect == "postgres" {
+            self.resolve(expr)
+        } else {
+            direct::resolve(self, expr, dialect)
+        }
+    }
+
     fn resolve(&self, expr: &Expr) -> Result<Column, &'static str> {
         let (input, column) = match expr {
             Expr::Identifier(id) if self.bindings.len() == 1 => {
@@ -612,29 +690,29 @@ impl Scope<'_> {
         }
     }
 
-    fn join_condition(&self, expr: &Expr) -> Result<String, &'static str> {
+    fn join_condition(&self, expr: &Expr, dialect: &str) -> Result<String, &'static str> {
         match expr {
-            Expr::Nested(e) => self.join_condition(e),
+            Expr::Nested(e) => self.join_condition(e, dialect),
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::And,
                 right,
             } => Ok(format!(
                 "{} and {}",
-                self.join_condition(left)?,
-                self.join_condition(right)?
+                self.join_condition(left, dialect)?,
+                self.join_condition(right, dialect)?
             )),
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::Eq,
                 right,
             } => {
-                let a = self.resolve(left)?;
-                let b = self.resolve(right)?;
+                let a = self.resolve_in(left, dialect)?;
+                let b = self.resolve_in(right, dialect)?;
                 let last = self.bindings.len() - 1;
                 if (a.input == last) == (b.input == last)
-                    || !self.field(a).is_integer("postgres")
-                    || !self.field(b).is_integer("postgres")
+                    || !self.field(a).is_integer(dialect)
+                    || !self.field(b).is_integer(dialect)
                 {
                     return Err("sql_unsupported");
                 }
@@ -648,13 +726,22 @@ impl Scope<'_> {
         &mut self,
         select: &Select,
         database: &str,
+        dialect: &str,
         text: &mut String,
     ) -> Result<(), &'static str> {
         let [from] = &select.from[..] else {
             return Err("sql_unsupported");
         };
         let joined = !from.joins.is_empty();
-        let first = bind(&from.relation, self.sources, database, joined, None)?;
+        let sources = self.sources;
+        let bind_input = |relation: &TableFactor, join| {
+            if dialect == "postgres" {
+                bind(relation, sources, database, joined, join)
+            } else {
+                direct::bind_input(relation, sources, database, dialect, joined, join)
+            }
+        };
+        let first = bind_input(&from.relation, None)?;
         self.add(first, text)?;
         for join in &from.joins {
             if join.global {
@@ -667,9 +754,9 @@ impl Scope<'_> {
             }) else {
                 return Err("sql_unsupported");
             };
-            let next = bind(&join.relation, self.sources, database, true, Some(kind))?;
+            let next = bind_input(&join.relation, Some(kind))?;
             self.add(next, text)?;
-            let condition = self.join_condition(expr)?;
+            let condition = self.join_condition(expr, dialect)?;
             text.extend([" on ", &condition, "\n"]);
         }
         Ok(())
@@ -704,23 +791,7 @@ impl Scope<'_> {
             return Err("sql_unsupported");
         };
         let name = identifier(name.as_ident().ok_or("sql_unsupported")?)?;
-        let FunctionArguments::List(args) = &function.args else {
-            return Err("sql_unsupported");
-        };
-        if function.uses_odbc_syntax
-            || !matches!(function.parameters, FunctionArguments::None)
-            || args.duplicate_treatment.is_some()
-            || !args.clauses.is_empty()
-            || !function.within_group.is_empty()
-            || function.filter.is_some()
-            || function.null_treatment.is_some()
-            || function.over.is_some()
-        {
-            return Err("sql_unsupported");
-        }
-        let [FunctionArg::Unnamed(arg)] = &args.args[..] else {
-            return Err("sql_unsupported");
-        };
+        let arg = aggregate_argument(function)?;
         if cast_sum && name != "sum" {
             return Err("sql_unsupported");
         }
@@ -881,7 +952,7 @@ fn block(
         sources,
         bindings: Vec::new(),
     };
-    scope.from(select, database, &mut text)?;
+    scope.from(select, database, "postgres", &mut text)?;
     if let Some(expr) = &select.selection {
         let condition = filter::render(expr, "postgres", &|e| {
             let c = scope.resolve(e)?;
@@ -970,6 +1041,7 @@ fn block(
             name: label.clone(),
             column: label,
             storage: storage.into(),
+            decimal: origins[index].and_then(|c| scope.field(c).decimal),
             nullable,
         });
     }
@@ -1030,6 +1102,7 @@ mod tests {
                 name: name.into(),
                 column: column.into(),
                 storage: storage.into(),
+                decimal: None,
                 nullable,
             })
             .collect(),

@@ -1,9 +1,10 @@
-//! A single table with direct projections and optional checked filters.
+//! Explicitly qualified inputs, direct projections and MySQL grouped reports.
 use super::{
-    Binding, Candidate, Source, declare, name, parsed, pietto_name, plain_table, select_only,
+    Binding, Candidate, Column, Field, Scope, Source, declare, name, parsed, pietto_name,
+    plain_table, select_only,
 };
 use crate::R;
-use sqlparser::ast::{Expr, GroupByExpr, Ident, SelectItem, Statement};
+use sqlparser::ast::{Expr, Function, FunctionArgExpr, GroupByExpr, Ident, SelectItem, Statement};
 use std::collections::BTreeSet;
 
 // Additional collisions outside sqlparser 0.64's common keyword table.
@@ -47,6 +48,20 @@ pub(super) fn requires_as(dialect: &str, word: &str) -> bool {
 pub(super) fn mysql_words(tokens: &[sqlparser::tokenizer::Token]) -> R<()> {
     use sqlparser::tokenizer::Token;
     for (i, token) in tokens.iter().enumerate() {
+        // Native built-ins require a touching '(' without IGNORE_SPACE.
+        if let Token::Word(w) = token
+            && w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("count") || w.value.eq_ignore_ascii_case("sum"))
+            && matches!(tokens.get(i + 1), Some(Token::Whitespace(_)))
+            && matches!(
+                tokens[i + 1..]
+                    .iter()
+                    .find(|t| !matches!(t, Token::Whitespace(_))),
+                Some(Token::LParen)
+            )
+        {
+            return Err("sql_unsupported");
+        }
         if let Token::Word(w) = token
             && w.quote_style.is_none()
             && MYSQL_RESERVED
@@ -134,17 +149,147 @@ pub(super) fn ambiguous_space(sql: &str, dialect: &str) -> bool {
     false
 }
 
+pub(super) fn bind_input(
+    table: &sqlparser::ast::TableFactor,
+    sources: &[Source],
+    database: &str,
+    dialect: &str,
+    joined: bool,
+    join: Option<&'static str>,
+) -> R<Binding> {
+    let (table, alias) = plain_table(table)?;
+    let relation = match table.0.as_slice() {
+        [one] if dialect == "duckdb" => head(one.as_ident().ok_or("sql_source")?, dialect)?,
+        [ns, relation]
+            if dialect != "duckdb"
+                && head(ns.as_ident().ok_or("sql_source")?, dialect)? == database =>
+        {
+            exact(relation.as_ident().ok_or("sql_source")?, dialect)?
+        }
+        _ => return Err("sql_source"),
+    };
+    let mut matches = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.relation == relation && s.namespace == database);
+    let (source_index, source) = matches.next().ok_or("sql_source")?;
+    if matches.next().is_some() {
+        return Err("sql_source");
+    }
+    let qualifier = match alias {
+        Some(a) if a.at.is_none() && a.columns.is_empty() => head(&a.name, dialect)?,
+        None => &source.relation,
+        _ => return Err("sql_unsupported"),
+    };
+    let name = if joined && alias.is_some() {
+        pietto_name(qualifier)?
+    } else {
+        &source.name
+    };
+    if sources
+        .iter()
+        .enumerate()
+        .any(|(i, s)| i != source_index && s.name == name)
+    {
+        return Err("sql_source");
+    }
+    Ok(Binding {
+        source_index,
+        qualifier: qualifier.into(),
+        name: name.into(),
+        join,
+    })
+}
+
+pub(super) fn resolve(scope: &Scope<'_>, expr: &Expr, dialect: &str) -> R<Column> {
+    let (input, column) = match expr {
+        Expr::Identifier(col) if scope.bindings.len() == 1 && !super::value_function(col) => {
+            (0, column_name(col, dialect, true)?)
+        }
+        Expr::CompoundIdentifier(path) => {
+            let [q, col] = path.as_slice() else {
+                return Err("sql_column");
+            };
+            let prefix = head(q, dialect)?;
+            let input = scope
+                .bindings
+                .iter()
+                .position(|b| b.qualifier == prefix)
+                .ok_or("sql_column")?;
+            (input, column_name(col, dialect, false)?)
+        }
+        _ => return Err("sql_unsupported"),
+    };
+    let source = &scope.sources[scope.bindings[input].source_index];
+    let mut matched = source
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.column.eq_ignore_ascii_case(column));
+    let (index, f) = matched.next().ok_or("sql_column")?;
+    if f.column != column || matched.next().is_some() {
+        return Err("sql_column");
+    }
+    Ok(Column { input, index })
+}
+
+fn mysql_aggregate(
+    scope: &Scope<'_>,
+    function: &Function,
+    whole_sum: bool,
+    unique: Option<&Field>,
+) -> R<String> {
+    let [word] = function.name.0.as_slice() else {
+        return Err("sql_unsupported");
+    };
+    let name = word
+        .as_ident()
+        .filter(|id| id.quote_style.is_none())
+        .ok_or("sql_unsupported")?
+        .value
+        .to_ascii_lowercase();
+    if unique.is_some() && name != "sum" {
+        return Err("sql_unique");
+    }
+    let arg = super::aggregate_argument(function)?;
+    if name == "count"
+        && (matches!(arg, FunctionArgExpr::Wildcard)
+            || matches!(arg,FunctionArgExpr::Expr(e) if super::ordinal(e,1)==Some(0)))
+    {
+        return Ok("count()".into());
+    }
+    let FunctionArgExpr::Expr(e) = arg else {
+        return Err("sql_unsupported");
+    };
+    let c = resolve(scope, e, "mysql")?;
+    let field = scope.field(c);
+    match name.as_str() {
+        "count" => {}
+        "sum" if whole_sum && field.decimal.is_some_and(|(p, _)| p <= 43) => {
+            if unique.is_none() {
+                return Err("sql_unique");
+            }
+        }
+        _ => return Err("sql_unsupported"),
+    }
+    Ok(format!("{name}({})", scope.read(c)))
+}
+
 pub(crate) fn translate(
     sql: &str,
     sources: &[Source],
     query: &str,
     dialect: &str,
     database: &str,
+    unique: Option<&Field>,
 ) -> R<Candidate> {
-    let [source] = sources else {
+    if sources.is_empty() || (dialect != "mysql" && sources.len() != 1) {
         return Err("contract_sources");
-    };
-    if database != source.namespace || sql.contains("--") || sql.contains("/*") || sql.contains('#')
+    }
+    if sources.iter().any(|s| s.namespace != database)
+        || sql.contains("--")
+        || sql.contains("/*")
+        || sql.contains('#')
     {
         return Err("sql_source");
     }
@@ -156,79 +301,92 @@ pub(crate) fn translate(
         let [from] = select.from.as_slice() else {
             return Err("sql_unsupported");
         };
-        if !from.joins.is_empty()
-            || q.order_by.is_some()
-            || !matches!(&select.group_by, GroupByExpr::Expressions(v,m) if v.is_empty() && m.is_empty())
+        let GroupByExpr::Expressions(keys, modifiers) = &select.group_by else {
+            return Err("sql_unsupported");
+        };
+        if q.order_by.is_some()
+            || !modifiers.is_empty()
+            || dialect != "mysql" && (!from.joins.is_empty() || !keys.is_empty())
         {
             return Err("sql_unsupported");
         }
-        let (table, alias) = plain_table(&from.relation)?;
-        let relation = match table.0.as_slice() {
-            [one] if dialect == "duckdb" => head(one.as_ident().ok_or("sql_source")?, dialect)?,
-            [ns, relation]
-                if dialect != "duckdb"
-                    && head(ns.as_ident().ok_or("sql_source")?, dialect)? == database =>
-            {
-                exact(relation.as_ident().ok_or("sql_source")?, dialect)?
-            }
-            _ => return Err("sql_source"),
+        let mut text = declare(sources, query, dialect, unique)?;
+        text.extend(["query ", query, ":\n"]);
+        let mut scope = Scope {
+            sources,
+            bindings: Vec::new(),
         };
-        if relation != source.relation {
-            return Err("sql_source");
-        }
-        let qualifier = match alias {
-            Some(a) if a.at.is_none() && a.columns.is_empty() => head(&a.name, dialect)?.to_owned(),
-            None => source.relation.clone(),
-            _ => return Err("sql_unsupported"),
-        };
-        let resolve = |expr: &Expr| {
-            let column = match expr {
-                Expr::Identifier(col) if !super::value_function(col) => {
-                    column_name(col, dialect, true)?
-                }
-                Expr::CompoundIdentifier(path) => match path.as_slice() {
-                    [q, col] if head(q, dialect)? == qualifier => column_name(col, dialect, false)?,
-                    _ => return Err("sql_column"),
-                },
-                _ => return Err("sql_unsupported"),
-            };
-            let mut matched = source
-                .fields
-                .iter()
-                .filter(|f| f.column.eq_ignore_ascii_case(column));
-            let f = matched.next().ok_or("sql_column")?;
-            if f.column != column || matched.next().is_some() {
-                return Err("sql_column");
-            }
-            Ok(f)
-        };
-        let mut text = declare(sources, query, dialect)?;
-        text.extend(["query ", query, ":\n    from ", &source.name, "\n"]);
+        scope.from(select, database, dialect, &mut text)?;
         if let Some(expr) = &select.selection {
             let condition = super::filter::render(expr, dialect, &|e| {
-                let f = resolve(e)?;
-                Ok((f.name.clone(), f.is_integer(dialect)))
+                let c = resolve(&scope, e, dialect)?;
+                Ok((scope.read(c), scope.field(c).is_integer(dialect)))
             })?;
             text.extend(["    where ", &condition, "\n"]);
         }
+
+        let mut grouped = Vec::new();
+        for expr in keys {
+            let c = resolve(&scope, expr, dialect)?;
+            if !scope.field(c).is_integer(dialect) || grouped.contains(&c) {
+                return Err("sql_unsupported");
+            }
+            grouped.push(c);
+        }
+        if !grouped.is_empty() {
+            let group = grouped
+                .iter()
+                .map(|&c| scope.read(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.extend(["    group by ", &group, "\n"]);
+        }
         text.push_str("    select:\n");
+        let whole_sum = from.joins.is_empty()
+            && select.selection.is_none()
+            && keys.is_empty()
+            && select.projection.len() == 1;
+        if unique.is_some() && !whole_sum {
+            return Err("sql_unique");
+        }
         let mut labels = BTreeSet::new();
+        let mut aggregate = false;
+        let mut ungrouped = false;
         for item in &select.projection {
             let (expr, alias) = match item {
                 SelectItem::UnnamedExpr(e) => (e, None),
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(exact(alias, dialect)?)),
                 _ => return Err("sql_unsupported"),
             };
-            let f = resolve(expr)?;
-            let label = pietto_name(alias.unwrap_or(&f.column))?;
+            let (value, label) = match expr {
+                Expr::Function(f) if dialect == "mysql" => {
+                    aggregate = true;
+                    (
+                        mysql_aggregate(&scope, f, whole_sum, unique)?,
+                        alias.ok_or("sql_output")?,
+                    )
+                }
+                _ => {
+                    let c = resolve(&scope, expr, dialect)?;
+                    ungrouped |= !grouped.contains(&c);
+                    (scope.read(c), alias.unwrap_or(&scope.field(c).column))
+                }
+            };
+            let label = pietto_name(label)?;
             if !labels.insert(label.to_ascii_lowercase()) {
                 return Err("sql_output");
             }
-            if f.name == label {
+            if value == label {
                 text.extend(["        ", label, "\n"]);
             } else {
-                text.extend(["        ", label, " = ", &f.name, "\n"]);
+                text.extend(["        ", label, " = ", &value, "\n"]);
             }
+        }
+        if unique.is_some() && !aggregate {
+            return Err("sql_unique");
+        }
+        if aggregate && ungrouped || !keys.is_empty() && !aggregate {
+            return Err("sql_unsupported");
         }
         super::check_tokens(sql, q, dialect, true)?;
         if ambiguous_space(sql, dialect) {
@@ -236,13 +394,8 @@ pub(crate) fn translate(
         }
         Ok(Candidate {
             text,
-            source_index: 0,
-            bindings: vec![Binding {
-                source_index: 0,
-                qualifier,
-                name: source.name.clone(),
-                join: None,
-            }],
+            source_index: scope.bindings.first().ok_or("sql_source")?.source_index,
+            bindings: scope.bindings,
         })
     })
 }
@@ -267,10 +420,11 @@ mod tests {
                 name: "id".into(),
                 column: column.into(),
                 storage: storage.into(),
+                decimal: None,
                 nullable: true,
             }],
         };
-        translate(sql, &[source], "report", dialect, ns)
+        translate(sql, &[source], "report", dialect, ns, None)
     }
 
     #[test]

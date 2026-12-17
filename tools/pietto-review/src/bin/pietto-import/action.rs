@@ -52,15 +52,11 @@ fn observed(path: &Path, limit: usize) -> R<Value> {
     }))
 }
 
-fn convert(
-    dialect: &str,
-    sql: &Path,
-    database: &str,
-    contract: &Path,
-    query: &str,
-    out: &Path,
-    approval: Option<&str>,
-) -> R<Value> {
+fn convert(dialect: &str, args: &[&str], approval: Option<&str>, unique: Option<&str>) -> R<Value> {
+    let [sql, database, contract, query, out] = args else {
+        return Err("usage");
+    };
+    let (sql, contract, out) = (Path::new(sql), Path::new(contract), Path::new(out));
     let mode = if approval.is_some() {
         Stage::Apply
     } else {
@@ -68,7 +64,7 @@ fn convert(
     };
     let source = observed(sql, SQL)?;
     let mapping = observed(contract, CONTRACT)?;
-    let prepared = prepare_for(dialect, sql, None, database, contract, query)?;
+    let prepared = prepare_for(dialect, sql, None, database, contract, query, unique)?;
     let (_, _, target) = destination(out)?;
     let compiler = pietto_review::compiler().ok_or("action_compiler")?;
     let mut reply = Value::Null;
@@ -98,12 +94,15 @@ fn convert(
         {
             return Err("action_stale");
         }
-        let receipt = json!({
+        let mut receipt = json!({
             "format":FORMAT, "dialect":dialect, "destination":target, "database":database, "query":query,
             "source":source, "contract":mapping,
             "compiler_sha256":hex_digest(compiler),
             "files":hashes
         });
+        if unique.is_some() {
+            receipt["assumed_unique"] = prepared.source["assumed_unique"].clone();
+        }
         let content = serde_json::to_string_pretty(&receipt).map_err(|_| "review_json")? + "\n";
         let sha = digest(&content);
         if approval.is_some_and(|expected| expected != sha) {
@@ -155,7 +154,7 @@ fn verify(dialect: &str, out: &Path, expected: &str) -> R<Value> {
     )
 }
 
-pub(super) fn execute(words: &[&str]) -> R<Value> {
+pub(super) fn execute(words: &[&str], unique: Option<&str>) -> R<Value> {
     let [command, args @ ..] = words else {
         return Err("usage");
     };
@@ -164,24 +163,8 @@ pub(super) fn execute(words: &[&str]) -> R<Value> {
         return Err("usage");
     }
     match (operation, args) {
-        ("propose", [sql, db, contract, query, out]) => convert(
-            dialect,
-            Path::new(sql),
-            db,
-            Path::new(contract),
-            query,
-            Path::new(out),
-            None,
-        ),
-        ("apply", [sql, db, contract, query, out, sha]) => convert(
-            dialect,
-            Path::new(sql),
-            db,
-            Path::new(contract),
-            query,
-            Path::new(out),
-            Some(sha),
-        ),
+        ("propose", args) => convert(dialect, args, None, unique),
+        ("apply", [args @ .., sha]) => convert(dialect, args, Some(sha), unique),
         ("verify", [out, sha]) => verify(dialect, Path::new(out), sha),
         _ => Err("usage"),
     }

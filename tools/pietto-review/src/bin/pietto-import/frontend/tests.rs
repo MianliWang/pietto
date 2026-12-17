@@ -13,6 +13,7 @@ fn sources() -> Vec<Source> {
                     column: column.into(),
                     name: logical.into(),
                     storage: storage.into(),
+                    decimal: None,
                     nullable,
                 })
                 .collect(),

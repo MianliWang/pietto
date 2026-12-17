@@ -60,7 +60,10 @@ fn sources(text: &str, dialect: &str) -> R<Vec<Source>> {
         return Err("contract_target");
     }
     let items = c["sources"].as_array().ok_or("contract_sources")?;
-    if items.is_empty() || items.len() > 9 || (dialect != "postgres" && items.len() != 1) {
+    if items.is_empty()
+        || items.len() > 9
+        || (matches!(dialect, "duckdb" | "sqlite") && items.len() != 1)
+    {
         return Err("contract_sources");
     }
     let scan = if dialect == "duckdb" {
@@ -68,10 +71,35 @@ fn sources(text: &str, dialect: &str) -> R<Vec<Source>> {
     } else {
         "relation_rows"
     };
-    items.iter().map(|s| source(s, scan)).collect()
+    items.iter().map(|s| source(s, scan, dialect)).collect()
 }
 
-fn source(s: &Value, scan: &str) -> R<Source> {
+fn decimal(repr: &Value, dialect: &str, kind: &str) -> R<Option<(u8, u8)>> {
+    let (max_precision, max_scale) = match (dialect, kind) {
+        ("postgres", "pg_numeric") => (65, 65),
+        ("mysql", "my_decimal") => (65, 30),
+        ("duckdb", "arrow_decimal128") => (38, 38),
+        _ => return Ok(None),
+    };
+    let storage = &repr["storage"];
+    let number = |name: &str| {
+        storage[name]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or("sql_storage")
+    };
+    let (p, s) = (number("precision")?, number("scale")?);
+    if !(1..=max_precision).contains(&p)
+        || s > p.min(max_scale)
+        || storage.as_object().is_none_or(|o| o.len() != 3)
+        || repr["domain"] != json!({"kind":"decimal","precision":p,"scale":s})
+    {
+        return Err("sql_storage");
+    }
+    Ok(Some((p, s)))
+}
+
+fn source(s: &Value, scan: &str, dialect: &str) -> R<Source> {
     let sel = &s["selector"];
     if sel["kind"] != "source"
         || sel["module"] != "main.pietto"
@@ -91,10 +119,12 @@ fn source(s: &Value, scan: &str) -> R<Source> {
             return Err("contract_ordinal");
         }
         let repr = &f["representation"];
+        let storage = field(&repr["storage"]["kind"])?;
         fields.push(Field {
             name: field(&f["name"])?.into(),
             column: field(&f["column"])?.into(),
-            storage: field(&repr["storage"]["kind"])?.into(),
+            storage: storage.into(),
+            decimal: decimal(repr, dialect, storage)?,
             nullable: repr["nullable"].as_bool().ok_or("contract_nullable")?,
         });
     }
@@ -267,6 +297,7 @@ fn prepare_for(
     database: &str,
     contract: &Path,
     query: &str,
+    unique: Option<&str>,
 ) -> R<Prepared> {
     if database.is_empty() || database.len() > 63 || database.chars().any(char::is_control) {
         return Err("database");
@@ -274,6 +305,9 @@ fn prepare_for(
     let (parent, name) = files::split(contract).map_err(|_| "contract_path")?;
     let contract = files::read(&parent, name, CONTRACT).map_err(|_| "contract_file")?;
     let sources = sources(&contract, dialect)?;
+    let unique = unique
+        .map(|key| frontend::unique_field(&sources, dialect, key))
+        .transpose()?;
     let mut manifest_id = None;
     let mut original = None;
     let (path, sql, translated) = if let Some(id) = model {
@@ -299,7 +333,7 @@ fn prepare_for(
         let parsed = if dialect == "postgres" {
             frontend::translate(&sql, &sources, query, database)?
         } else {
-            frontend::direct::translate(&sql, &sources, query, dialect, database)?
+            frontend::direct::translate(&sql, &sources, query, dialect, database, unique)?
         };
         (name.to_owned(), sql, parsed)
     };
@@ -318,6 +352,13 @@ fn prepare_for(
     let mut info = json!({"input_path_sha256":digest(root.to_str().ok_or("invalid_path")?),"file":path,"model":model,"manifest_sha256":manifest_id,"model_sha256":original.as_deref().map(digest),
                       "sql_sha256":digest(&sql),"contract_sha256":digest(&contract),"database":database,
                       "namespace":source.namespace,"relation":source.relation,"project_source":source.name});
+    if let Some(key) = unique {
+        info["assumed_unique"] = json!({
+            "field":format!("{}.{}", source.name, key.name),
+            "namespace":source.namespace,"relation":source.relation,
+            "physical_column":key.column,"verification":"not_checked"
+        });
+    }
     if translated.bindings.len() > 1 {
         info["occurrences"] = Value::Array(
             translated
@@ -452,7 +493,19 @@ fn read_json(path: &str) -> R<Value> {
 
 fn execute(args: &[String]) -> R<Value> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
-    match words.as_slice() {
+    // Only SQL conversions can make a source fact part of the proposal.
+    let (words, unique) = match words.as_slice() {
+        [
+            cmd @ ("mysql" | "propose-mysql" | "apply-mysql"),
+            ..,
+            "--assume-unique",
+            key,
+        ] if words.len() == if *cmd == "apply-mysql" { 9 } else { 8 } => {
+            (&words[..words.len() - 2], Some(*key))
+        }
+        rest => (rest, None),
+    };
+    match words {
         ["compare-contracts", old, new] => drift::compare(old, new, None),
         ["compare-contracts", old, new, keys] => drift::compare(old, new, Some(keys)),
         ["review-plan", file, dialect] => plan::review(file, dialect, None),
@@ -465,7 +518,7 @@ fn execute(args: &[String]) -> R<Value> {
                 .iter()
                 .any(|prefix| name.starts_with(prefix)) =>
         {
-            action::execute(&words)
+            action::execute(words, unique)
         }
         ["changes", path] => changes(Path::new(path)),
         ["scan", path] => inventory(Path::new(path), None),
@@ -478,6 +531,7 @@ fn execute(args: &[String]) -> R<Value> {
                 db,
                 Path::new(contract),
                 query,
+                None,
             )?,
             Path::new(out),
         ),
@@ -496,6 +550,7 @@ fn execute(args: &[String]) -> R<Value> {
                 db,
                 Path::new(contract),
                 query,
+                unique,
             )?,
             Path::new(out),
         ),
