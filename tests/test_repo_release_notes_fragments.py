@@ -1885,6 +1885,111 @@ def _publish(
     )
 
 
+def test_signed_handoff_covers_tag_commit_wheels_and_gate(tmp_path: Path) -> None:
+    """No key or signing operation. Inspect exactly what reaches OpenSSH."""
+    from unittest.mock import patch
+
+    from scripts import verify_candidate
+
+    commit, sums, gate = "a" * 40, "b" * 64, "c" * 64
+    signers = tmp_path / "signers"
+    signers.touch()
+    message = (
+        f"object {commit}\ntype commit\ntag v0.2.42\ntagger Reviewer <{publish_release.EMAIL}> 1 +0000\n\n"
+        f"pietto 0.2.42\n\nSHA256SUMS-SHA256: {sums}\nGate2-SHA256: {gate}\n"
+    ).encode()
+    signature = b"-----BEGIN SSH SIGNATURE-----\ninvalid\n-----END SSH SIGNATURE-----\n"
+
+    def inspect(command, *, input, check):
+        assert command[:-1] == [
+            "ssh-keygen",
+            "-Y",
+            "verify",
+            "-f",
+            str(signers.resolve()),
+            "-I",
+            "pietto-release",
+            "-n",
+            "git",
+            "-s",
+        ]
+        assert Path(command[-1]).read_bytes() == signature
+        assert input == message and check is True
+
+    def verify(raw: bytes) -> None:
+        verify_candidate.verify_tag(raw, "0.2.42", commit, sums, gate, signers)
+
+    with patch.object(
+        verify_candidate.subprocess, "run", side_effect=inspect
+    ) as runner:
+        verify(message + signature)
+        runner.assert_called_once()
+        runner.reset_mock()
+        for mismatch in (
+            message,
+            message + signature * 2,
+            message + signature + b"extra\n",
+            *(
+                message.replace(before, after) + signature
+                for before, after in (
+                    (b"type commit", b"type tag"),
+                    (b"tag v0.2.42", b"tag v0.2.43"),
+                    (commit.encode(), b"d" * 40),
+                    (sums.encode(), b"d" * 64),
+                    (gate.encode(), b"d" * 64),
+                )
+            ),
+        ):
+            with pytest.raises(ValueError):
+                verify(mismatch)
+        runner.assert_not_called()
+        runner.side_effect = subprocess.CalledProcessError(1, "ssh-keygen")
+        with pytest.raises(subprocess.CalledProcessError):
+            verify(message + signature)
+
+
+def test_candidate_stages_only_the_authenticated_bytes(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from scripts import verify_candidate as candidate
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    commit = "a" * 40
+    stage = tmp_path / "stage"
+    sums = dist / "SHA256SUMS"
+    wheels = {"example.whl": b"original"}
+    sums.write_bytes(publish_release.sums_of(wheels))
+    project = '[project]\nversion = "0.2.42"\nrequires-python = ">=3.13"'
+    with (
+        patch.object(
+            candidate.inventory.publisher,
+            "git",
+            side_effect=[commit, project, b"tag"] * 4,
+        ),
+        patch.object(candidate, "verify_tag") as check,
+        patch.object(candidate.inventory, "wheel_inputs", return_value=wheels),
+    ):
+
+        def stage_files() -> None:
+            candidate.verify(commit, dist, "f" * 64, tmp_path / "signers", stage)
+
+        check.side_effect = ValueError("unsigned")
+        with pytest.raises(ValueError, match="unsigned"):
+            stage_files()
+        assert not stage.exists()
+        check.side_effect = None
+        sums.write_bytes(b"replaced")
+        with pytest.raises(ValueError, match="wheel set changed"):
+            stage_files()
+        assert not stage.exists()
+        sums.write_bytes(publish_release.sums_of(wheels))
+        stage_files()
+        assert {file.name: file.read_bytes() for file in stage.iterdir()} == wheels
+        with pytest.raises(FileExistsError):
+            stage_files()
+
+
 def test_publish_release_dry_run_of_a_release_ready_commit(tmp_path: Path) -> None:
     repo, commit, tree, dist = _release_ready(tmp_path)
 
