@@ -1,5 +1,10 @@
 //! Typed, checked change blocks. A change is selected separately from the
 //! read-only Script. Its table declarations never become query sources.
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 use crate::{
     cst::Cst,
     parser_api::{_MAX_NON_EOF_TOKENS, Diag},
@@ -124,6 +129,20 @@ fn error(span: &Span, message: &str) -> Diag {
     Diag::err("PIE-P1000", message, span.line, span.column)
 }
 
+fn incomplete(c: &Cst<'_>, node: u32) -> Diag {
+    let token = c.tk(c.n(node).start);
+    Diag::err(
+        "PIE-P1000",
+        "Incomplete change declaration.",
+        token.line,
+        token.col + 1,
+    )
+}
+
+fn required(c: &Cst<'_>, parent: u32, rule: u16) -> R<u32> {
+    c.rule(parent, rule).ok_or_else(|| incomplete(c, parent))
+}
+
 struct Builder<'c, 'a> {
     c: &'c Cst<'a>,
     path: Option<Arc<pyvalue::PyStr>>,
@@ -132,30 +151,30 @@ struct Builder<'c, 'a> {
 }
 
 impl Builder<'_, '_> {
-    fn span(&self, n: u32) -> Span {
+    fn span(&self, n: u32) -> R<Span> {
         let begin = self.c.tk(self.c.n(n).start);
         let end = self
             .c
-            .tk(self.c.last_sig(n).expect("a change item has a token"));
-        Span {
+            .tk(self.c.last_sig(n).ok_or_else(|| incomplete(self.c, n))?);
+        Ok(Span {
             path: self.path.clone(),
             line: begin.line,
             column: begin.col + 1,
             end_line: end.line,
             end_column: end.col + 1 + end.text(self.c.src).chars().count() as u32,
             occurrence: 0,
-        }
+        })
     }
 
-    fn name(&self, n: u32) -> Name {
-        Name {
+    fn name(&self, n: u32) -> R<Name> {
+        Ok(Name {
             text: self.c.text(n),
-            span: self.span(n),
-        }
+            span: self.span(n)?,
+        })
     }
 
     fn physical(&self, n: u32) -> R<Name> {
-        let name = self.name(n);
+        let name = self.name(n)?;
         if name.text.len() > 63
             || !name.text.starts_with(|c: char| c.is_ascii_lowercase())
             || !name
@@ -178,7 +197,7 @@ impl Builder<'_, '_> {
             [prefix, name] => (Some(self.physical(*prefix)?), *name),
             _ => {
                 return Err(error(
-                    &self.span(n),
+                    &self.span(n)?,
                     "Expected a table name with at most one namespace.",
                 ));
             }
@@ -190,16 +209,16 @@ impl Builder<'_, '_> {
     }
 
     fn column(&self, n: u32) -> R<Column> {
-        let name = self.physical(self.c.rule(n, RULE_fieldName).unwrap())?;
-        let ty = self.c.rule(n, RULE_typeExpression).unwrap();
-        let base = self.c.rule(ty, RULE_typeReference).unwrap();
+        let name = self.physical(required(self.c, n, RULE_fieldName)?)?;
+        let ty = required(self.c, n, RULE_typeExpression)?;
+        let base = required(self.c, ty, RULE_typeReference)?;
         let kind = match self.c.text(base).as_str() {
             "Int" => Kind::Int,
             "Text" => Kind::Text,
             "Bool" => Kind::Bool,
             _ => {
                 return Err(error(
-                    &self.span(ty),
+                    &self.span(ty)?,
                     "A change column needs Int, Bool or Text, optionally followed by '| None'.",
                 ));
             }
@@ -207,7 +226,7 @@ impl Builder<'_, '_> {
         let nullable = if let Some(modifier) = self.c.rule(ty, RULE_nullabilityModifier) {
             if !self.c.has_tok(modifier, PIPE) {
                 return Err(error(
-                    &self.span(modifier),
+                    &self.span(modifier)?,
                     "Write '| None' for a nullable change column.",
                 ));
             }
@@ -240,12 +259,12 @@ impl Builder<'_, '_> {
                     "Expanded change shapes exceed the file's token budget.",
                 )
             })?;
-        let body = self.c.rule(node, RULE_shapeBody).unwrap();
+        let body = required(self.c, node, RULE_shapeBody)?;
         let mut columns = Vec::new();
         for item in self.c.rules(body, RULE_shapeItem) {
             let Some(field) = self.c.rule(item, RULE_fieldDefinition) else {
                 return Err(error(
-                    &self.span(item),
+                    &self.span(item)?,
                     "A change shape cannot include checks, unique clauses or indexes.",
                 ));
             };
@@ -253,7 +272,7 @@ impl Builder<'_, '_> {
                 || self.c.rule(field, RULE_fieldDeriveClause).is_some()
             {
                 return Err(error(
-                    &self.span(field),
+                    &self.span(field)?,
                     "A change shape needs plain columns without derived values, annotations or constraints.",
                 ));
             }
@@ -262,14 +281,14 @@ impl Builder<'_, '_> {
         Ok((
             ShapeReference {
                 name: shape,
-                declaration: self.span(node),
+                declaration: self.span(node)?,
             },
             columns,
         ))
     }
 
     fn literal(&self, n: u32) -> R<Literal> {
-        let span = self.span(n);
+        let span = self.span(n)?;
         let c = self.c;
         let value = match c.tk(c.n(n).start).ty {
             TRUE => Value::Bool(true),
@@ -311,16 +330,16 @@ impl Builder<'_, '_> {
             .rules(n, RULE_changeAssignment)
             .into_iter()
             .map(|item| {
-                let name = self.physical(self.c.rule(item, RULE_fieldName).unwrap())?;
-                let value = self.literal(self.c.rule(item, RULE_changeLiteral).unwrap())?;
+                let name = self.physical(required(self.c, item, RULE_fieldName)?)?;
+                let value = self.literal(required(self.c, item, RULE_changeLiteral)?)?;
                 Ok((name, value))
             })
             .collect()
     }
 
     fn filter(&self, n: u32) -> R<Filter> {
-        let condition = self.c.rule(n, RULE_changePredicate).unwrap();
-        let name = self.physical(self.c.rule(condition, RULE_fieldName).unwrap())?;
+        let condition = required(self.c, n, RULE_changePredicate)?;
+        let name = self.physical(required(self.c, condition, RULE_fieldName)?)?;
         let predicate = if let Some(literal) = self.c.rule(condition, RULE_changeLiteral) {
             let literal = self.literal(literal)?;
             if literal.value == Value::None {
@@ -340,12 +359,12 @@ impl Builder<'_, '_> {
 
     fn statement(&mut self, n: u32) -> R<Statement> {
         let c = self.c;
-        let table = self.relation(c.rule(n, RULE_changeRelation).unwrap())?;
+        let table = self.relation(required(c, n, RULE_changeRelation)?)?;
         let mut shape = None;
         let action = match c.tk(c.n(n).start).ty {
             CREATE => Action::Create(match c.rule(n, RULE_identifier) {
                 Some(id) => {
-                    let (reference, columns) = self.shape_columns(self.name(id))?;
+                    let (reference, columns) = self.shape_columns(self.name(id)?)?;
                     shape = Some(reference);
                     columns
                 }
@@ -356,20 +375,23 @@ impl Builder<'_, '_> {
                     .collect::<R<_>>()?,
             }),
             ALTER if c.has_tok(n, ADD) => {
-                Action::Add(self.column(c.rule(n, RULE_changeColumn).unwrap())?)
+                Action::Add(self.column(required(c, n, RULE_changeColumn)?)?)
             }
             ALTER => {
                 let fields = c.rules(n, RULE_fieldName);
-                Action::Rename(self.physical(fields[0])?, self.physical(fields[1])?)
+                let [old, new] = fields.as_slice() else {
+                    return Err(incomplete(c, n));
+                };
+                Action::Rename(self.physical(*old)?, self.physical(*new)?)
             }
             DROP => Action::Drop,
             INSERT => Action::Insert(self.assignments(n)?),
             UPDATE => Action::Update(self.assignments(n)?, self.filter(n)?),
             DELETE => Action::Delete(self.filter(n)?),
-            _ => return Err(error(&self.span(n), "Expected a change statement.")),
+            _ => return Err(error(&self.span(n)?, "Expected a change statement.")),
         };
         Ok(Statement {
-            span: self.span(n),
+            span: self.span(n)?,
             table,
             action,
             shape,
@@ -383,7 +405,7 @@ impl Builder<'_, '_> {
         for item in self.c.rules(n, RULE_changeStatement) {
             if statements.len() == 256 {
                 return Err(error(
-                    &self.span(item),
+                    &self.span(item)?,
                     "A single change may contain at most 256 statements.",
                 ));
             }
@@ -392,7 +414,7 @@ impl Builder<'_, '_> {
         let external_tables = check::validate(&mut statements)?;
         Ok(Change {
             name,
-            span: self.span(n),
+            span: self.span(n)?,
             statements,
             external_tables,
         })
@@ -411,7 +433,7 @@ pub(crate) fn build(
     let mut shapes = BTreeMap::new();
     for def in c.rules(root, RULE_definition) {
         if let Some(shape) = c.rule(def, RULE_shapeDefinition) {
-            let id = c.rule(shape, RULE_identifier).unwrap();
+            let id = required(c, shape, RULE_identifier).map_err(|err| vec![err])?;
             shapes
                 .entry(c.tk_text(c.n(id).start))
                 .and_modify(|entry| *entry = None)
@@ -428,7 +450,9 @@ pub(crate) fn build(
     let mut changes = Vec::new();
     let mut errors = Vec::new();
     for block in blocks {
-        let name = builder.name(c.rule(block, RULE_identifier).unwrap());
+        let name = required(c, block, RULE_identifier)
+            .and_then(|id| builder.name(id))
+            .map_err(|err| vec![err])?;
         if !seen.insert(name.text.clone()) {
             errors.push(error(
                 &name.span,

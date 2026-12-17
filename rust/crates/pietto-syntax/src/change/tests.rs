@@ -25,6 +25,29 @@ fn refused(source: &str) -> ParseResult {
 }
 
 #[test]
+fn an_incomplete_change_tree_never_returns_a_partial_batch() {
+    use crate::parser_api::{_parse_contained, ParseTree, Reading};
+    use crate::tokens::{RULE_changeRelation, RULE_identifier};
+
+    let source = "change setup:\n    drop table items\nchange cleanup:\n    drop table logs\n";
+    let mut trees = Vec::new();
+    let parsed = _parse_contained(source, None, Reading::MODERN, Some(&mut trees));
+    assert_eq!(parsed.changes.len(), 2);
+    let mut tree = trees.pop().unwrap();
+    // Simulate an incomplete tree reaching the checked builder after parsing.
+    let relation = tree
+        .nodes
+        .iter_mut()
+        .filter(|n| n.rule == RULE_changeRelation)
+        .max_by_key(|n| n.start)
+        .unwrap();
+    relation.rule = RULE_identifier;
+    let errors = super::build(&tree.cst(), ParseTree::ROOT, None).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_eq!((errors[0].code, errors[0].line), ("PIE-P1000", 4));
+}
+
+#[test]
 fn mixed_script_keeps_query_definitions_separate_and_shape_and_use_locations() {
     let source = r#"shape Sale:
     id: Int

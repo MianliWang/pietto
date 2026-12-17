@@ -27,8 +27,8 @@ struct Field {
 
 impl B<'_, '_> {
     pub(super) fn recursive_lets(&mut self, intro: u32, body: u32, out: &mut Vec<J>) -> BR<()> {
-        let name = self.text(self.r(intro, RULE_identifier).unwrap());
-        let quantifier = self.r(body, RULE_setQuantifier).unwrap();
+        let name = self.text(self.required(intro, RULE_identifier)?);
+        let quantifier = self.required(body, RULE_setQuantifier)?;
         let depth = match (self.t(quantifier, ALL), self.t(body, NUMBER)) {
             (None, None) => None,
             (None, Some(k)) => {
@@ -95,9 +95,9 @@ impl B<'_, '_> {
 
     fn graph_inputs(&self, body: u32, rule: u16) -> BR<Vec<u32>> {
         let clauses = self.rs(body, rule);
-        if clauses.len() > 4096 {
+        if let Some(&excess) = clauses.get(4096) {
             return Err(self.graph_error(
-                clauses[4096],
+                excess,
                 "A recursive graph accepts at most 4096 anchors and 4096 steps.",
             ));
         }
@@ -177,8 +177,7 @@ impl B<'_, '_> {
         // Each occurrence of a UNION ALL row expands independently. With
         // DISTINCT, first discovery enqueues a vertex at most once.
         let mut cursor = 0;
-        while cursor < rows.len() {
-            let Row { vertex, depth, .. } = rows[cursor];
+        while let Some(&Row { vertex, depth, .. }) = rows.get(cursor) {
             cursor += 1;
             if Some(depth) == limit {
                 break;
@@ -515,8 +514,8 @@ impl B<'_, '_> {
                 ],
             ));
         }
-        let quantifier = self.r(body, RULE_setQuantifier).unwrap();
-        let key = self.t(body, UNION).unwrap();
+        let quantifier = self.required(body, RULE_setQuantifier)?;
+        let key = self.token(body, UNION)?;
         let token = self.c.tk(key);
         let operator_span = self.span_j(token.line, token.col + 1, self.end_position(key), 0);
         Ok(obj(

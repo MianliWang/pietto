@@ -6,6 +6,7 @@
 //!
 //! The parser is the hand-written route (spike b1 with H1, `probes/h1`): it
 //! reproduces ANTLR's tokens, trees and recovery diagnostics, not its mechanics.
+#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used))]
 
 use crate::ast_builder::B;
 use crate::cst::{Ch, Cst, NO_PARENT, Node};
@@ -428,15 +429,17 @@ fn is_zs(c: char) -> bool {
 
 /// py: `parser_api.py:806`
 pub fn is_indentation_character(t: &Tok, src: &str) -> bool {
+    indentation_character(t, src).is_some()
+}
+
+fn indentation_character(t: &Tok, src: &str) -> Option<char> {
     if t.ty != UNKNOWN {
-        return false;
+        return None;
     }
-    let c = t
-        .text(src)
+    t.text(src)
         .chars()
         .next()
-        .expect("an UNKNOWN token has one character");
-    c == '\u{b}' || c == '\u{c}' || is_zs(c)
+        .filter(|&c| c == '\u{b}' || c == '\u{c}' || is_zs(c))
 }
 
 /// py: `parser_api.py:237`; without `build` it stops once the parser has its tokens.
@@ -493,13 +496,14 @@ pub fn _parse_source(
         }
     }
     for (i, t) in raw.iter().enumerate() {
-        if is_indentation_character(t, &src) && (i == 0 || raw[i - 1].ty == NEWLINE) {
-            let c = t.text(&src).chars().next().unwrap() as u32;
+        if (i == 0 || raw[i - 1].ty == NEWLINE)
+            && let Some(c) = indentation_character(t, &src)
+        {
             causes.push(Diag::at(
                 "PIE-P1000",
                 format!(
                     "Unexpected character U+{:04X} in indentation; indent with spaces.",
-                    c
+                    u32::from(c)
                 ),
                 t,
             ));
@@ -602,7 +606,7 @@ pub fn _parse_source(
 fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut pending = vec![root];
-    while let Some(n) = pending.pop() {
+    'walk: while let Some(n) = pending.pop() {
         let r = c.rule_of(n);
         if r == RULE_tableBody {
             if c.rule(n, RULE_letClause).is_none()
@@ -612,39 +616,34 @@ fn _misplaced_steps(c: &Cst, root: u32) -> Vec<u32> {
                 continue;
             }
             let mut steps: Vec<u32> = Vec::new();
+            let mut window = false;
+            let mut from = 0;
             for s in c.rules(n, RULE_relationStep) {
-                if steps.is_empty() || c.n(s).start > c.n(*steps.last().unwrap()).start {
-                    steps.push(s);
+                let start = c.n(s).start;
+                if steps.last().is_some_and(|&last| start <= c.n(last).start) {
+                    continue;
                 }
-            }
-            let joined: Vec<usize> = (0..steps.len())
-                .filter(|&i| c.rule(steps[i], RULE_joinClause).is_some())
-                .collect();
-            let window = (0..steps.len())
-                .find(|&i| c.rule(steps[i], RULE_namedWindowDeclaration).is_some())
-                .unwrap_or(steps.len());
-            if let Some(&last) = joined.last()
-                && window < last
-            {
-                let k = joined.iter().find(|&&i| i > window).unwrap();
-                out.push(c.n(steps[*k]).start);
-                continue;
+                steps.push(s);
+                // A JOIN after a named window takes precedence. Only the
+                // steps after the final JOIN participate in the WHERE check.
+                if c.rule(s, RULE_joinClause).is_some() {
+                    if window {
+                        out.push(start);
+                        continue 'walk;
+                    }
+                    from = steps.len();
+                }
+                window = window || c.rule(s, RULE_namedWindowDeclaration).is_some();
             }
             let mut where_ = false;
-            let mut broke = false;
-            let from = joined.last().map(|j| j + 1).unwrap_or(0);
             for &s in &steps[from..] {
                 if where_ {
                     out.push(c.n(s).start);
-                    broke = true;
-                    break;
+                    continue 'walk;
                 }
                 where_ = c.rule(s, RULE_whereClause).is_some();
             }
-            if !broke
-                && where_
-                && let Some(l) = c.rule(n, RULE_letClause)
-            {
+            if where_ && let Some(l) = c.rule(n, RULE_letClause) {
                 out.push(c.n(l).start);
             }
         } else if matches!(
@@ -731,46 +730,55 @@ fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
     while let Some(n) = pending.pop() {
         let node = c.n(n);
         let kind = node.rule;
-        let terms: Vec<(u32, &str)> = c.toks_text(n);
-        let text: Vec<&str> = terms.iter().map(|(_, s)| *s).collect();
-        let find = |w: &str| terms.iter().find(|(_, s)| *s == w).map(|(k, _)| *k);
+        let terms = c.toks_text(n);
+        let first = terms.first().copied();
+        let find = |word: &str| {
+            terms
+                .iter()
+                .find_map(|&(k, text)| (text == word).then_some(k))
+        };
         let start = node.start;
         let mut found: Option<(u32, String)> = None;
         match kind {
-            RULE_sourceDefinition if text.contains(&"is") => found = Some((find("is").unwrap(), "Bind the source with '=' instead of 'is'.".into())),
+            RULE_sourceDefinition => {
+                found = find("is").map(|k| (k, "Bind the source with '=' instead of 'is'.".into()));
+            }
             RULE_nullabilityModifier => {
                 let owner = c.n(c.n(n).parent).parent;
                 let owner_rule = if is_root(c, owner) { u16::MAX } else { c.rule_of(owner) };
-                if text.contains(&"not") {
-                    found = Some((terms[0].0, "Write 'T' instead of 'T not null'; a bare type is never None.".into()));
+                let at = first.map_or(start, |(k, _)| k);
+                if find("not").is_some() {
+                    found = Some((at, "Write 'T' instead of 'T not null'; a bare type is never None.".into()));
                 } else if owner_rule == RULE_typeDefinition {
-                    found = Some((terms[0].0, "Declare 'type Name = T' and write 'Name | None' where a value may be None.".into()));
-                } else if text.contains(&"nullable") {
-                    found = Some((terms[0].0, "Write 'T | None' instead of 'T nullable'.".into()));
+                    found = Some((at, "Declare 'type Name = T' and write 'Name | None' where a value may be None.".into()));
+                } else if find("nullable").is_some() {
+                    found = Some((at, "Write 'T | None' instead of 'T nullable'.".into()));
                 }
             }
-            RULE_literal if !text.is_empty() && ["true", "false", "null"].contains(&text[0]) => {
-                found = Some((terms[0].0, _retired_literal_suggestion(c, n, text[0])))
+            RULE_literal => {
+                if let Some((k, literal @ ("true" | "false" | "null"))) = first {
+                    found = Some((k, _retired_literal_suggestion(c, n, literal)));
+                }
             }
             RULE_comparisonExpression | RULE_qualifyComparisonExpression => {
-                if text.contains(&"between") {
-                    found = Some((find("between").unwrap(), "Write 'lower <= value <= upper' instead of 'value between lower and upper'.".into()));
-                } else if text.contains(&"null") {
-                    found = Some((find("null").unwrap(), "Write 'is None' or 'is not None'.".into()));
+                if let Some(k) = find("between") {
+                    found = Some((k, "Write 'lower <= value <= upper' instead of 'value between lower and upper'.".into()));
+                } else if let Some(k) = find("null") {
+                    found = Some((k, "Write 'is None' or 'is not None'.".into()));
                 }
             }
-            RULE_primaryExpression | RULE_qualifyPrimaryExpression if text.contains(&"cast") => {
-                found = Some((find("cast").unwrap(), "Use 'Float(value)' for the supported Int-to-Float conversion; other conversions remain unsupported.".into()))
+            RULE_primaryExpression | RULE_qualifyPrimaryExpression => {
+                found = find("cast").map(|k| (k, "Use 'Float(value)' for the supported Int-to-Float conversion; other conversions remain unsupported.".into()));
             }
-            RULE_constraintBody | RULE_deriveBody if !text.contains(&"return") => found = Some((start, "Add 'return' before the body expression.".into())),
-            RULE_uniqueDefinition | RULE_indexDefinition | RULE_checkDefinition if !text.contains(&"=") => {
+            RULE_constraintBody | RULE_deriveBody if find("return").is_none() => found = Some((start, "Add 'return' before the body expression.".into())),
+            RULE_uniqueDefinition | RULE_indexDefinition | RULE_checkDefinition if find("=").is_none() => {
                 found = Some((start, "Use 'name = unique(fields)', 'name = index(fields)', or 'name = check(predicate)'.".into()))
             }
-            RULE_importStatement if !text.is_empty() && text[0] == "import" => {
+            RULE_importStatement if matches!(first, Some((_, "import"))) => {
                 found = Some((start, "Write from \"path\" import kind Name, retaining each explicit declaration kind.".into()))
             }
-            RULE_exportStatement if text.contains(&":") => {
-                found = Some((find(":").unwrap(), "Write 'export kind Name' or a parenthesized list with explicit kinds.".into()))
+            RULE_exportStatement => {
+                found = find(":").map(|k| (k, "Write 'export kind Name' or a parenthesized list with explicit kinds.".into()));
             }
             RULE_relationshipDefinition => {
                 found = Some((
@@ -788,48 +796,49 @@ fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
                 let ids = c.rules(n, RULE_identifier);
                 let target = c.text(ids[0]);
                 let negation = if join == "anti" { "not " } else { "" };
-                if text.contains(&"as") {
+                if let Some(k) = find("as") {
                     let alias = c.text(ids[1]);
-                    found = Some((find("as").unwrap(), format!("Write 'where {}any(predicate for {} in {})' instead of '{} join {} as {}'; relationship traversal requires an explicit migration review.", negation, alias, target, join, target, alias)));
+                    found = Some((k, format!("Write 'where {}any(predicate for {} in {})' instead of '{} join {} as {}'; relationship traversal requires an explicit migration review.", negation, alias, target, join, target, alias)));
                 } else {
                     found = Some((start, format!("Write 'where {}any(predicate for {} in {})' instead of '{} join {} on predicate'.", negation, target, target, join, target)));
                 }
             }
-            RULE_joinClause if text.contains(&"as") => {
-                let join = c.tk_text(start);
-                let rewrite = if join == "cross" { "join alias" } else { "join alias on predicate" };
-                found = Some((find("as").unwrap(), format!("Name the input with 'let alias = relation', then write '{} {}'; relationship traversal requires an explicit migration review.", join, rewrite)));
+            RULE_joinClause => {
+                if let Some(k) = find("as") {
+                    let join = c.tk_text(start);
+                    let rewrite = if join == "cross" { "join alias" } else { "join alias on predicate" };
+                    found = Some((k, format!("Name the input with 'let alias = relation', then write '{} {}'; relationship traversal requires an explicit migration review.", join, rewrite)));
+                }
             }
-            RULE_enumDefinition if !text.contains(&":") => {
-                let l = c.rule(n, RULE_enumLine).unwrap();
-                found = Some((c.n(l).start, "Write ':' after the enum name, as in 'enum Status: active, suspended'.".into()))
+            RULE_enumDefinition if find(":").is_none() => {
+                let at = c.rule(n, RULE_enumLine).map_or(start, |line| c.n(line).start);
+                found = Some((at, "Write ':' after the enum name, as in 'enum Status: active, suspended'.".into()))
             }
             RULE_letClause => found = Some((start, "Write each new query name as 'let name = expression'.".into())),
-            RULE_satisfyingClause if text.contains(&"satisfying") => {
+            RULE_satisfyingClause if find("satisfying").is_some() => {
                 found = Some((start, "Use 'having predicate', or 'having:' followed by an indented block.".into()))
             }
-            RULE_namedWindowDeclaration if text.is_empty() || text[0] != "let" => {
+            RULE_namedWindowDeclaration if !matches!(first, Some((_, "let"))) => {
                 found = Some((start, "Name the window with 'let name = window(...)' among the lets after FROM and every JOIN, before 'where', 'group by' and 'select'.".into()))
             }
             RULE_namedWindowDeclaration if c.rule_of(node.parent) == RULE_tableBody => {
                 found = Some((start, "Move the window before 'select', among the lets after FROM and every JOIN, before 'where' and 'group by'.".into()))
             }
-            RULE_windowSpec | RULE_qualifyInlineWindowSpec if text.contains(&":") => {
-                found = Some((find(":").unwrap(), "Use 'window(partition by ... order by ...)' with parentheses.".into()))
+            RULE_windowSpec | RULE_qualifyInlineWindowSpec => {
+                found = find(":").map(|k| (k, "Use 'window(partition by ... order by ...)' with parentheses.".into()));
             }
-            RULE_groupByClause | RULE_selectClause | RULE_orderByClause | RULE_partitionByClause | RULE_whereClause | RULE_satisfyingClause
-                if text.contains(&":") =>
-            {
-                let colon = find(":").unwrap();
-                let colon_tok = c.tk(colon);
-                let following = node.kids.iter().find_map(|k| match k {
-                    Ch::N(x) if c.tk(c.n(*x).start).start > colon_tok.start => Some(c.n(*x).start),
-                    _ => None,
-                });
-                if let Some(f) = following
-                    && c.tk(f).line == colon_tok.line && !c.tk_text(f).trim().is_empty() {
+            RULE_groupByClause | RULE_selectClause | RULE_orderByClause | RULE_partitionByClause | RULE_whereClause | RULE_satisfyingClause => {
+                if let Some(colon) = find(":") {
+                    let colon_tok = c.tk(colon);
+                    let following = node.kids.iter().find_map(|k| match k {
+                        Ch::N(x) if c.tk(c.n(*x).start).start > colon_tok.start => Some(c.n(*x).start),
+                        _ => None,
+                    });
+                    if let Some(f) = following
+                        && c.tk(f).line == colon_tok.line && !c.tk_text(f).trim().is_empty() {
                         found = Some((colon, "Omit ':' for a single-line clause; keep ':' before an indented block.".into()));
                     }
+                }
             }
             _ => {}
         }
@@ -1105,7 +1114,7 @@ pub fn finish(
         Ok(ast) => {
             let mut d = ordered;
             if modern_admitted {
-                d.extend(_double_minus_warnings(out.lex.as_ref().unwrap()));
+                d.extend(_double_minus_warnings(out.lex.as_deref().unwrap_or(tokens)));
             }
             out.diags = source_ordered(d);
             out.ast = Some(ast);

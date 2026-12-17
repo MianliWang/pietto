@@ -4,6 +4,7 @@
 //! Offsets are byte offsets into the source without its BOM (Python counts code points; every
 //! comparison and slice keeps the same order and text). A token's start is [`s`], one past its
 //! end [`e`]; a context's first and last tokens are [`first`] and [`stop`].
+#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used))]
 #![allow(clippy::too_many_arguments)] // Python signatures kept (RS-6)
 
 use std::collections::{HashMap, HashSet};
@@ -291,7 +292,7 @@ pub type _Header = (Vec<_Edit>, Vec<Arc<Diagnostic>>);
 
 /// py: `source_migration.py:160` — the rest of a header line after its value: up to a comment,
 /// or through the line break.
-fn header_line_end(body: &str, at: usize) -> usize {
+fn header_line_end(body: &str, at: usize) -> Option<usize> {
     let rest = &body[at..];
     let blanks = rest.len() - rest.trim_start_matches([' ', '\t']).len();
     let after = &rest[blanks..];
@@ -302,9 +303,9 @@ fn header_line_end(body: &str, at: usize) -> usize {
     } else if after.starts_with(['\n', '\r']) {
         1
     } else {
-        panic!("a header line ends after its value")
+        return None;
     };
-    at + blanks + taken
+    Some(at + blanks + taken)
 }
 
 /// py: `source_migration.py:173` — the deletion of each header line that has no effect, and
@@ -336,9 +337,15 @@ pub fn _header(lines: &[(Tok, Tok)], body: &str, path: Path<'_>) -> _Header {
             );
             Arc::make_mut(&mut refusal).suggestion = Some(hint.into());
             manual.push(refusal);
-        } else {
-            let end = header_line_end(body, value.b1 as usize);
+        } else if let Some(end) = header_line_end(body, value.b1 as usize) {
             edits.push((start.b0 as usize, end, String::new()));
+        } else {
+            manual.push(_manual(
+                start,
+                path,
+                "Review the text after this header value. No migrated source was emitted.".into(),
+                Some((value, value_text)),
+            ));
         }
     }
     (edits, manual)
@@ -462,7 +469,9 @@ pub fn _legacy_return_expression(c: &Cst<'_>, expression: u32) -> bool {
         }
         pending.extend(rule_children(c, context));
     }
-    panic!("an admitted direct in(...) expression must have a call suffix")
+    // Without the matching suffix we cannot rule out a legacy reading.
+    // Keep it ambiguous so that migration requires manual review.
+    true
 }
 
 /// py: `source_migration.py:323`
@@ -654,10 +663,18 @@ fn _rewrite(
                         RULE_qualifyAdditiveExpression
                     },
                 );
-                let [value, lower, upper] = operands[..] else {
-                    panic!("a BETWEEN has three operands")
+                let ([value, lower, upper], Some(conjunction)) = (&operands[..], c.tok(node, AND))
+                else {
+                    diagnostics.push(manual_at(
+                        context,
+                        between,
+                        "Review the bounds of this comparison. No migrated source was emitted."
+                            .into(),
+                        None,
+                    ));
+                    return edits;
                 };
-                let conjunction = c.tok(node, AND).expect("a BETWEEN has its AND");
+                let (value, lower, upper) = (*value, *lower, *upper);
                 let text_of = |operand| {
                     _render(
                         source,
