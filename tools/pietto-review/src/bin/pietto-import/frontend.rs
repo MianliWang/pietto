@@ -5,7 +5,7 @@ mod cte;
 pub(super) mod direct;
 mod filter;
 
-use std::{collections::BTreeSet, fmt::Write, thread};
+use std::{collections::BTreeSet, thread};
 
 use sqlparser::{
     ast::{
@@ -335,7 +335,7 @@ fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'s
         {
             return Err("sql_source");
         }
-        writeln!(text, "shape {shape}:").unwrap();
+        text.extend(["shape ", &shape, ":\n"]);
         let (mut logical, mut physical) = (BTreeSet::new(), BTreeSet::new());
         for field in &source.fields {
             if !logical.insert(pietto_name(&field.name)?) || !physical.insert(name(&field.column)?)
@@ -378,7 +378,7 @@ fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'s
                 _ => return Err("sql_storage"),
             };
             let optional = if field.nullable { " | None" } else { "" };
-            writeln!(text, "    {}: {ty}{optional}", field.name).unwrap();
+            text.extend(["    ", &field.name, ": ", ty, optional, "\n"]);
         }
         let relation = name(&source.relation)?;
         let target = match dialect {
@@ -390,7 +390,15 @@ fn declare(sources: &[Source], query: &str, dialect: &str) -> Result<String, &'s
             "duckdb" if source.namespace == "arrow" => format!("duckdb.arrow(\"{relation}\")"),
             _ => return Err("sql_source"),
         };
-        writeln!(text, "\nsource {}: {shape} = {target}\n", source.name).unwrap();
+        text.extend([
+            "\nsource ",
+            &source.name,
+            ": ",
+            &shape,
+            " = ",
+            &target,
+            "\n\n",
+        ]);
     }
     Ok(text)
 }
@@ -648,7 +656,6 @@ impl Scope<'_> {
         let joined = !from.joins.is_empty();
         let first = bind(&from.relation, self.sources, database, joined, None)?;
         self.add(first, text)?;
-        writeln!(text, "    from {}", self.bindings[0].name).unwrap();
         for join in &from.joins {
             if join.global {
                 return Err("sql_unsupported");
@@ -663,12 +670,7 @@ impl Scope<'_> {
             let next = bind(&join.relation, self.sources, database, true, Some(kind))?;
             self.add(next, text)?;
             let condition = self.join_condition(expr)?;
-            writeln!(
-                text,
-                "    {kind} join {} on {condition}",
-                self.bindings.last().unwrap().name
-            )
-            .unwrap();
+            text.extend([" on ", &condition, "\n"]);
         }
         Ok(())
     }
@@ -683,7 +685,11 @@ impl Scope<'_> {
         }
         let name = &self.sources[binding.source_index].name;
         if binding.name != *name {
-            writeln!(text, "    let {} = {name}", binding.name).unwrap();
+            text.extend(["    let ", &binding.name, " = ", name, "\n"]);
+        }
+        match binding.join {
+            None => text.extend(["    from ", &binding.name, "\n"]),
+            Some(kind) => text.extend(["    ", kind, " join ", &binding.name]),
         }
         self.bindings.push(binding);
         Ok(())
@@ -881,7 +887,7 @@ fn block(
             let c = scope.resolve(e)?;
             Ok((scope.read(c), scope.field(c).is_integer("postgres")))
         })?;
-        writeln!(text, "    where {condition}").unwrap();
+        text.extend(["    where ", &condition, "\n"]);
     }
     let GroupByExpr::Expressions(group, modifiers) = &select.group_by else {
         return Err("sql_unsupported");
@@ -909,9 +915,9 @@ fn block(
             .map(|&k| scope.read(k))
             .collect::<Vec<_>>()
             .join(", ");
-        writeln!(text, "    group by {names}").unwrap();
+        text.extend(["    group by ", &names, "\n"]);
     }
-    writeln!(text, "    select:").unwrap();
+    text.push_str("    select:\n");
     let mut fields = Vec::new();
     let mut origins = Vec::new();
     let mut labels = BTreeSet::new();
@@ -956,9 +962,9 @@ fn block(
             return Err("sql_output");
         }
         if label == value {
-            writeln!(text, "        {value}").unwrap();
+            text.extend(["        ", &value, "\n"]);
         } else {
-            writeln!(text, "        {label} = {value}").unwrap();
+            text.extend(["        ", &label, " = ", &value, "\n"]);
         }
         fields.push(Field {
             name: label.clone(),
@@ -972,12 +978,8 @@ fn block(
         return Err("sql_unsupported");
     }
     if let Some(order) = &statement.order_by {
-        writeln!(
-            text,
-            "    order by {}",
-            scope.order(order, &fields, &origins, grouped)?
-        )
-        .unwrap();
+        let keys = scope.order(order, &fields, &origins, grouped)?;
+        text.extend(["    order by ", &keys, "\n"]);
     }
     Ok(Block {
         text,
@@ -998,11 +1000,10 @@ fn candidate(
     let body = block(statement, sources, database, &[])?;
     debug_assert!(!body.fields.is_empty());
     let mut text = declarations(sources, query)?;
-    writeln!(text, "query {query}:").unwrap();
-    text.push_str(&body.text);
+    text.extend(["query ", query, ":\n", &body.text]);
     Ok(Candidate {
         text,
-        source_index: body.bindings[0].source_index,
+        source_index: body.bindings.first().ok_or("sql_source")?.source_index,
         bindings: body.bindings,
     })
 }

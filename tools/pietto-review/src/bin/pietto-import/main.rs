@@ -1,5 +1,9 @@
 //! Offline SQL review pilot. No repository code is loaded or executed.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 
 mod action;
 mod dbt;
@@ -29,10 +33,11 @@ fn digest(text: &str) -> String {
     hex_digest(&Sha256::digest(text.as_bytes()))
 }
 fn hex_digest(bytes: &[u8]) -> String {
-    use std::fmt::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").unwrap();
+    for &byte in bytes {
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     hex
 }

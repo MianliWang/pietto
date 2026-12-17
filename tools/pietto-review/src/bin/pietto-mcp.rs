@@ -1,6 +1,10 @@
 //! Read-only MCP over a single local stdio session. Only the launcher
 //! chooses the project, query and disclosure policy.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 
 use pietto_review::{context, input};
 use serde_json::{Value, json};

@@ -1,6 +1,10 @@
 //! Explicit, local reuse of completed project batch JSON. The regular CLI
 //! and wheel never create a session, open a cache or read this program's data.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 
 mod disk;
 

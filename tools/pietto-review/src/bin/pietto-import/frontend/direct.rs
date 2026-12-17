@@ -4,7 +4,7 @@ use super::{
 };
 use crate::R;
 use sqlparser::ast::{Expr, GroupByExpr, Ident, SelectItem, Statement};
-use std::{collections::BTreeSet, fmt::Write};
+use std::collections::BTreeSet;
 
 // Additional collisions outside sqlparser 0.64's common keyword table.
 // Checked against MySQL 8.4.12 INFORMATION_SCHEMA.KEYWORDS, DuckDB 2.0.1
@@ -203,15 +203,15 @@ pub(crate) fn translate(
             Ok(f)
         };
         let mut text = declare(sources, query, dialect)?;
-        writeln!(text, "query {query}:\n    from {}", source.name).unwrap();
+        text.extend(["query ", query, ":\n    from ", &source.name, "\n"]);
         if let Some(expr) = &select.selection {
             let condition = super::filter::render(expr, dialect, &|e| {
                 let f = resolve(e)?;
                 Ok((f.name.clone(), f.is_integer(dialect)))
             })?;
-            writeln!(text, "    where {condition}").unwrap();
+            text.extend(["    where ", &condition, "\n"]);
         }
-        writeln!(text, "    select:").unwrap();
+        text.push_str("    select:\n");
         let mut labels = BTreeSet::new();
         for item in &select.projection {
             let (expr, alias) = match item {
@@ -225,9 +225,9 @@ pub(crate) fn translate(
                 return Err("sql_output");
             }
             if f.name == label {
-                writeln!(text, "        {label}").unwrap();
+                text.extend(["        ", label, "\n"]);
             } else {
-                writeln!(text, "        {label} = {}", f.name).unwrap();
+                text.extend(["        ", label, " = ", &f.name, "\n"]);
             }
         }
         super::check_tokens(sql, q, dialect, true)?;

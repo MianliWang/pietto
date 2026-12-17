@@ -2,7 +2,7 @@
 //! namespace is reserved for local relations and never comes from a contract.
 use super::{Candidate, Query, Source, block, declarations, pietto_name, relation_alias};
 use crate::R;
-use std::{collections::BTreeSet, fmt::Write};
+use std::collections::BTreeSet;
 
 pub(super) fn translate(
     statement: &Query,
@@ -16,7 +16,7 @@ pub(super) fn translate(
         return Err("sql_unsupported");
     }
     let mut text = declarations(sources, query)?;
-    writeln!(text, "query {query}:").unwrap();
+    text.extend(["query ", query, ":\n"]);
     let mut scope = sources.to_vec();
     let mut bindings = Vec::new();
     let mut used = BTreeSet::new();
@@ -35,9 +35,9 @@ pub(super) fn translate(
             return Err("sql_identifier");
         }
         let body = block(&cte.query, &scope, database, &cte.alias.columns)?;
-        writeln!(text, "    let {name}:").unwrap();
+        text.extend(["    let ", &name, ":\n"]);
         for line in body.text.lines() {
-            writeln!(text, "    {line}").unwrap();
+            text.extend(["    ", line, "\n"]);
         }
         for bound in body.bindings {
             if bound.source_index < sources.len() {
