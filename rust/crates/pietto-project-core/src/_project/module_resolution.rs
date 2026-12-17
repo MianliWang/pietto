@@ -1,4 +1,13 @@
 //! Mirror of `pietto._project.module_resolution` (`src/pietto/_project/module_resolution.py`, 1782 lines; Pietto 191f0eed).
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing
+    )
+)]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -15,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Definition, Id, Span, TypeDef, TypeExpr};
+use pietto_ast::ast_nodes::{Ast, Definition, Id, TypeDef, TypeExpr};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::{PyError, PyErrorKind};
 
@@ -29,9 +38,7 @@ use crate::_project::module_bindings::{
 use crate::_project::module_carrier::{
     ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
 };
-use crate::_project::module_catalog::{
-    ProjectDeclarationOccurrence, ProjectModuleCatalog, occ_def_raw,
-};
+use crate::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_raw};
 use crate::_project::module_exports::{
     ProjectModuleExportIssue, ProjectModuleExportIssueStatus, ProjectModuleExportSurface,
 };
@@ -303,6 +310,15 @@ pub struct _DirectTypeResolution {
         Option<std::sync::Arc<crate::_project::module_resolution::ProjectResolvedNominalSymbol>>,
 }
 
+impl _DirectTypeResolution {
+    fn alias_target(&self) -> Result<&Arc<ProjectNominalDeclarationIdentity>, PyError> {
+        self.symbol
+            .as_ref()
+            .map(|symbol| &symbol.target_identity)
+            .ok_or_else(|| type_error("Nominal direct type requires a resolved symbol."))
+    }
+}
+
 /// py: `_project/module_resolution.py:647`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct _CanonicalType {
@@ -310,6 +326,13 @@ pub struct _CanonicalType {
     pub name: String,
     pub target_identity:
         Option<std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>>,
+}
+
+fn type_error(message: &str) -> PyError {
+    PyError {
+        kind: PyErrorKind::TypeError,
+        message: message.to_owned(),
+    }
 }
 
 fn value_error(message: &str) -> PyError {
@@ -331,11 +354,16 @@ fn is_type_kind(kind: ProjectSymbolKind) -> bool {
     _TYPE_KINDS.contains(&kind)
 }
 
-fn definition_span(ast: &Ast, occurrence: &ProjectDeclarationOccurrence) -> Span {
-    ast.node(occ_def_raw(&occurrence.definition))
+fn definition_location(
+    ast: &Ast,
+    occurrence: &ProjectDeclarationOccurrence,
+    module_path: &pyvalue::PyStr,
+) -> Result<Arc<SourceLocation>, PyError> {
+    let span = ast
+        .node(occ_def_raw(&occurrence.definition))
         .span()
-        .expect("a definition has a span")
-        .clone()
+        .ok_or_else(|| type_error("A declaration requires a definition span."))?;
+    Ok(_location(span, module_path))
 }
 
 fn type_def(occurrence: &ProjectDeclarationOccurrence) -> Option<Id<TypeDef>> {
@@ -448,7 +476,7 @@ impl ProjectResolvedModuleTypeReference {
             let symbol = self
                 .direct_symbol
                 .as_ref()
-                .expect("TypeError: Nominal direct type requires a resolved symbol.");
+                .ok_or_else(|| type_error("Nominal direct type requires a resolved symbol."))?;
             check(
                 _resolved_kind(symbol.declaration_kind())? == self.direct_kind,
                 "Direct type kind must match its nominal symbol.",
@@ -482,7 +510,7 @@ impl ProjectResolvedModuleTypeReference {
             let identity = self
                 .canonical_target_identity
                 .as_ref()
-                .expect("TypeError: Canonical nominal type requires a target identity.");
+                .ok_or_else(|| type_error("Canonical nominal type requires a target identity."))?;
             check(
                 _resolved_kind(identity.declaration_kind)? == self.canonical_kind
                     && identity.declared_name == self.canonical_name,
@@ -509,6 +537,13 @@ impl ProjectResolvedModuleTypeReference {
 }
 
 impl ProjectModuleSourceShapeReference {
+    fn shape_name<'a>(&self, ast: &'a Ast) -> Result<&'a str, PyError> {
+        ast.get(self.source)
+            .shape_name
+            .as_deref()
+            .ok_or_else(|| value_error("Source shape reference must match a shaped source."))
+    }
+
     /// py: line 283
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
         check(
@@ -843,16 +878,6 @@ pub fn _build_project_type_source_resolution_set(
             cycle_by_path.insert(member.identity.path.clone(), cycle.clone());
         }
     }
-    let catalog_by_path: HashMap<&pyvalue::PyStr, &Arc<ProjectModuleCatalog>> = catalogs
-        .catalogs
-        .iter()
-        .map(|catalog| (&catalog.module.path, catalog))
-        .collect();
-    let environment_by_path: HashMap<&pyvalue::PyStr, _> = bindings
-        .environments
-        .iter()
-        .map(|environment| (&environment.module.path, environment))
-        .collect();
     let surface_by_path: IndexMap<pyvalue::PyStr, Arc<ProjectModuleExportSurface>> = exports
         .surfaces
         .iter()
@@ -863,8 +888,11 @@ pub fn _build_project_type_source_resolution_set(
     let mut drafts: Vec<_ModuleResolutionDraft> = Vec::new();
     for vertex in &dependency_vertices {
         let module = &vertex.module;
-        let catalog = catalog_by_path[&module.path];
-        let binding_environment = environment_by_path[&module.path];
+        // _validate_builder_inputs checked the exact module at each position.
+        let (catalog, binding_environment) = usize::try_from(module.position)
+            .ok()
+            .and_then(|i| catalogs.catalogs.get(i).zip(bindings.environments.get(i)))
+            .ok_or_else(|| value_error("Type/source resolver inputs must cover every module."))?;
         let mut draft = _ModuleResolutionDraft {
             module: module.clone(),
             catalog: catalog.clone(),
@@ -909,6 +937,11 @@ pub fn _build_project_type_source_resolution_set(
             direct_by_reference.insert(reference, direct);
         }
     }
+    let direct = |reference: &Arc<ProjectModuleTypeReference>| {
+        direct_by_reference
+            .get(reference)
+            .ok_or_else(|| value_error("Missing direct type resolution."))
+    };
     let mut alias_base_by_identity: IndexMap<
         Arc<ProjectNominalDeclarationIdentity>,
         Arc<_DirectTypeResolution>,
@@ -931,10 +964,8 @@ pub fn _build_project_type_source_resolution_set(
             if reference.role == ProjectModuleTypeReferenceRole::TypeAliasBase
                 && local_symbol_identities.contains(&reference.owner.identity)
             {
-                alias_base_by_identity.insert(
-                    reference.owner.identity.clone(),
-                    direct_by_reference[reference].clone(),
-                );
+                alias_base_by_identity
+                    .insert(reference.owner.identity.clone(), direct(reference)?.clone());
                 alias_occurrence_by_identity
                     .insert(reference.owner.identity.clone(), reference.owner.clone());
             }
@@ -943,15 +974,12 @@ pub fn _build_project_type_source_resolution_set(
     let (canonical_by_alias, cycle_issues) =
         _expand_aliases(ast, &alias_base_by_identity, &alias_occurrence_by_identity)?;
     for issue in cycle_issues {
-        if let Some(draft) = drafts
+        let draft = drafts
             .iter_mut()
             .rev()
             .find(|draft| draft.module.path == issue.owning_module_path)
-        {
-            draft.issues.push(issue);
-        } else {
-            panic!("KeyError: {:?}", issue.owning_module_path);
-        }
+            .ok_or_else(|| value_error("Alias cycle requires its owning module."))?;
+        draft.issues.push(issue);
     }
 
     let mut environments = Vec::new();
@@ -963,7 +991,7 @@ pub fn _build_project_type_source_resolution_set(
             .map(|reference| {
                 _resolved_type_reference(
                     ast,
-                    &direct_by_reference[reference],
+                    direct(reference)?,
                     &alias_base_by_identity,
                     &canonical_by_alias,
                 )
@@ -1021,34 +1049,30 @@ pub fn _dependency_first_vertices(
         .iter()
         .filter(|vertex| !cyclic.contains(vertex))
         .collect();
-    let remaining: HashMap<&Arc<ProjectModuleGraphVertex>, Vec<Arc<ProjectModuleGraphVertex>>> =
-        valid
-            .iter()
-            .map(|vertex| {
-                let targets = graph
-                    .outgoing(vertex)
-                    .iter()
-                    .filter(|edge| valid.contains(&&edge.target))
-                    .map(|edge| edge.target.clone())
-                    .collect();
-                (*vertex, targets)
-            })
-            .collect();
+    let remaining: Vec<_> = valid
+        .iter()
+        .map(|vertex| {
+            let targets = graph
+                .outgoing(vertex)
+                .iter()
+                .filter(|edge| valid.contains(&&edge.target))
+                .map(|edge| edge.target.clone())
+                .collect::<Vec<_>>();
+            (*vertex, targets)
+        })
+        .collect();
     let mut emitted: Vec<Arc<ProjectModuleGraphVertex>> = Vec::new();
     while emitted.len() < valid.len() {
         // `min` by position over the ready vertices, which `valid` lists in position order.
-        let chosen = valid.iter().find(|vertex| {
-            !emitted.contains(vertex)
-                && remaining[**vertex]
-                    .iter()
-                    .all(|target| emitted.contains(target))
+        let chosen = remaining.iter().find(|(vertex, targets)| {
+            !emitted.contains(vertex) && targets.iter().all(|target| emitted.contains(target))
         });
-        let Some(chosen) = chosen else {
+        let Some((chosen, _)) = chosen else {
             return Err(value_error(
                 "Acyclic module graph must have a dependency-first order.",
             ));
         };
-        emitted.push((*chosen).clone());
+        emitted.push(Arc::clone(chosen));
     }
     Ok(emitted)
 }
@@ -1107,7 +1131,7 @@ pub fn _collect_module_diagnostic_blockers(
             .iter()
             .map(|issue| &issue.request)
             .min_by_key(|item| (item.module_statement_position, item.item_position))
-            .expect("a bucket holds an issue");
+            .ok_or_else(|| value_error("Blocked module binding requires a binding issue."))?;
         let location = _location(&_import_binding_span(ast, request), &path);
         let related = _ordered_related_locations(
             &location,
@@ -1173,17 +1197,17 @@ pub fn _collect_module_diagnostic_blockers(
             .iter()
             .flat_map(|issue| issue.local_occurrences.iter().cloned())
             .collect();
-        check(
-            !roots.is_empty() && occurrences.len() >= 2,
-            "Blocked local ambiguity requires its Slice 8 root.",
-        )?;
-        let location = roots[0].location.clone();
+        let root = roots
+            .first()
+            .filter(|_| occurrences.len() >= 2)
+            .ok_or_else(|| value_error("Blocked local ambiguity requires its Slice 8 root."))?;
+        let location = root.location.clone();
         let related = _ordered_related_locations(
             &location,
             &occurrences
                 .iter()
-                .map(|occurrence| _location(&definition_span(ast, occurrence), &path))
-                .collect::<Vec<_>>(),
+                .map(|occurrence| definition_location(ast, occurrence, &path))
+                .collect::<Result<Vec<_>, _>>()?,
         );
         draft
             .issues
@@ -1272,7 +1296,10 @@ pub fn _collect_local_symbols(
                 continue;
             }
             if !blocked {
-                draft.symbols.push(_local_symbol(&path, &occurrences[0])?);
+                let occurrence = occurrences
+                    .first()
+                    .ok_or_else(|| value_error("A local symbol requires its occurrence."))?;
+                draft.symbols.push(_local_symbol(&path, occurrence)?);
             }
         }
     }
@@ -1334,7 +1361,9 @@ pub fn _collect_imported_symbols(
             None
         };
         if let Some(cycle_path) = cycle_path {
-            let cycle = &cycle_by_path[cycle_path];
+            let cycle = cycle_by_path
+                .get(cycle_path)
+                .ok_or_else(|| value_error("Cyclic module requires a graph cycle."))?;
             let roots = _suppressing_diagnostics_for_cycle(cycle, module_diagnostics);
             check(
                 !roots.is_empty(),
@@ -1373,15 +1402,16 @@ pub fn _collect_imported_symbols(
             "Imported nominal target must precede its importer.",
         )?;
         let occurrences = catalogs.find_identity(&binding.target_identity);
-        check(
-            occurrences.len() == 1,
-            "Imported nominal target must have one exact occurrence.",
-        )?;
+        let [target] = occurrences.as_slice() else {
+            return Err(value_error(
+                "Imported nominal target must have one exact occurrence.",
+            ));
+        };
         let symbol = ProjectResolvedNominalSymbol {
             owning_module_path: path.clone(),
             local_name: local_name.clone(),
             target_identity: binding.target_identity.clone(),
-            target_occurrence: occurrences[0].clone(),
+            target_occurrence: target.clone(),
             local_occurrence: None,
             imported_binding: Some(binding.clone()),
         };
@@ -1536,16 +1566,24 @@ pub fn _expand_aliases(
     PyError,
 > {
     type Identity = Arc<ProjectNominalDeclarationIdentity>;
-    let order = |identity: &Identity| {
-        let occurrence = &occurrences[identity];
-        (occurrence.module_position, occurrence.declaration_position)
+    let locate = |identity: &Identity| {
+        let occurrence = occurrences
+            .get(identity)
+            .ok_or_else(|| value_error("Type alias requires its declaration occurrence."))?;
+        Ok::<_, PyError>((
+            (occurrence.module_position, occurrence.declaration_position),
+            occurrence,
+        ))
     };
     let mut canonical: IndexMap<Identity, Arc<_CanonicalType>> = IndexMap::new();
     let mut reported_cycles: HashSet<Vec<(i64, i64)>> = HashSet::new();
     let mut issues = Vec::new();
-    let mut starts: Vec<&Identity> = alias_bases.keys().collect();
-    starts.sort_by_key(|identity| order(identity));
-    for start in starts {
+    let mut starts = alias_bases
+        .keys()
+        .map(|id| locate(id).map(|(position, _)| (position, id)))
+        .collect::<Result<Vec<_>, _>>()?;
+    starts.sort_by_key(|(position, _)| *position);
+    for (_, start) in starts {
         if canonical.contains_key(start) {
             continue;
         }
@@ -1557,54 +1595,53 @@ pub fn _expand_aliases(
                 break existing.clone();
             }
             if let Some(&cycle_start) = positions.get(&cursor) {
-                let cycle: Vec<Identity> = path[cycle_start..].to_vec();
+                let cycle = path
+                    .get(cycle_start..)
+                    .ok_or_else(|| value_error("Alias cycle requires its first occurrence."))?;
                 let terminal = _UNKNOWN_CANONICAL.clone();
-                for identity in &cycle {
+                let mut ordered = Vec::with_capacity(cycle.len());
+                for identity in cycle {
                     canonical.insert(identity.clone(), terminal.clone());
+                    let (position, occurrence) = locate(identity)?;
+                    ordered.push((position, identity, occurrence));
                 }
-                let mut ordered_cycle = cycle.clone();
-                ordered_cycle.sort_by_key(|identity| order(identity));
-                let cycle_key: Vec<(i64, i64)> = ordered_cycle.iter().map(order).collect();
-                if !reported_cycles.contains(&cycle_key) {
-                    let anchor = ordered_cycle[0].clone();
-                    let anchor_occurrence = &occurrences[&anchor];
-                    let anchor_definition =
-                        type_def(anchor_occurrence).expect("AssertionError: an alias TypeDef");
-                    let location = _location(
-                        &ast.get(ast.get(anchor_definition).base).span,
-                        &anchor.module_path,
-                    );
-                    let related_all = ordered_cycle
+                ordered.sort_by_key(|(position, _, _)| *position);
+                let cycle_key = ordered.iter().map(|(position, _, _)| *position).collect();
+                if reported_cycles.insert(cycle_key) {
+                    let related_all = ordered
                         .iter()
-                        .map(|identity| {
+                        .map(|(_, identity, occurrence)| {
                             Ok(_location(
-                                &_type_alias_base_span(ast, &occurrences[identity])?,
+                                &_type_alias_base_span(ast, occurrence)?,
                                 &identity.module_path,
                             ))
                         })
                         .collect::<Result<Vec<_>, PyError>>()?;
-                    let related = _ordered_related_locations(&location, &related_all);
+                    let ((_, anchor, _), location) = ordered
+                        .first()
+                        .zip(related_all.first())
+                        .ok_or_else(|| value_error("Alias cycle requires its first occurrence."))?;
+                    let related = _ordered_related_locations(location, &related_all);
                     let diagnostic = _diagnostic(
                         "PIE-S2003",
                         &format!("Type alias cycle involving {}", anchor.declared_name),
-                        &location,
+                        location,
                     );
                     issues.push(checked_issue(ProjectTypeSourceResolutionIssue {
                         related_locations: related,
                         diagnostic: Some(diagnostic),
-                        occurrences: ordered_cycle
+                        occurrences: ordered
                             .iter()
-                            .map(|identity| occurrences[identity].clone())
+                            .map(|(_, _, occurrence)| Arc::clone(occurrence))
                             .collect(),
-                        alias_cycle: ordered_cycle.clone(),
+                        alias_cycle: ordered.iter().map(|(_, id, _)| Arc::clone(id)).collect(),
                         ..blank_issue(
                             ProjectTypeSourceResolutionIssueStatus::TypeAliasCycle,
                             &anchor.module_path,
                             Some(&anchor.declared_name),
-                            location,
+                            location.clone(),
                         )
                     })?);
-                    reported_cycles.insert(cycle_key);
                 }
                 break terminal;
             }
@@ -1614,12 +1651,7 @@ pub fn _expand_aliases(
                 break _UNKNOWN_CANONICAL.clone();
             };
             if direct.kind == ProjectResolvedTypeKind::TypeAlias {
-                cursor = direct
-                    .symbol
-                    .as_ref()
-                    .expect("AssertionError: an alias symbol")
-                    .target_identity
-                    .clone();
+                cursor = direct.alias_target()?.clone();
                 continue;
             }
             break _canonical_from_direct(ast, direct);
@@ -1651,17 +1683,13 @@ pub fn _resolved_type_reference(
     PyError,
 > {
     let (canonical, alias_chain) = if direct.kind == ProjectResolvedTypeKind::TypeAlias {
-        let target = &direct
-            .symbol
-            .as_ref()
-            .expect("AssertionError: an alias symbol")
-            .target_identity;
+        let target = direct.alias_target()?;
         (
             canonical_by_alias
                 .get(target)
                 .cloned()
                 .unwrap_or_else(|| _UNKNOWN_CANONICAL.clone()),
-            _alias_chain(target, alias_bases),
+            _alias_chain(target, alias_bases)?,
         )
     } else {
         (_canonical_from_direct(ast, direct), Vec::new())
@@ -1686,24 +1714,19 @@ pub fn _alias_chain(
         std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>,
         std::sync::Arc<crate::_project::module_resolution::_DirectTypeResolution>,
     >,
-) -> Vec<std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>> {
+) -> Result<Vec<Arc<ProjectNominalDeclarationIdentity>>, PyError> {
     let mut chain: Vec<Arc<ProjectNominalDeclarationIdentity>> = Vec::new();
     let mut cursor = start.clone();
     while !chain.contains(&cursor) {
         chain.push(cursor.clone());
         match alias_bases.get(&cursor) {
             Some(direct) if direct.kind == ProjectResolvedTypeKind::TypeAlias => {
-                cursor = direct
-                    .symbol
-                    .as_ref()
-                    .expect("AssertionError: an alias symbol")
-                    .target_identity
-                    .clone();
+                cursor = direct.alias_target()?.clone();
             }
             _ => break,
         }
     }
-    chain
+    Ok(chain)
 }
 
 /// py: `_project/module_resolution.py:1345`
@@ -1720,15 +1743,11 @@ pub fn _resolve_source_shapes(
 > {
     let mut resolutions = Vec::new();
     for reference in draft.source_references.clone() {
-        let name = ast
-            .get(reference.source)
-            .shape_name
-            .clone()
-            .expect("AssertionError: a shaped source");
-        if draft.blocked_type_names.contains(&name) || draft.ambiguous_type_names.contains(&name) {
+        let name = reference.shape_name(ast)?;
+        if draft.blocked_type_names.contains(name) || draft.ambiguous_type_names.contains(name) {
             continue;
         }
-        if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name.as_str()) {
+        if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name) {
             _append_source_issue(ast, draft, &reference, true)?;
             continue;
         }
@@ -1770,10 +1789,7 @@ pub fn _append_source_issue(
     incompatible: bool,
 ) -> Result<(), PyError> {
     let source = ast.get(reference.source);
-    let name = source
-        .shape_name
-        .as_deref()
-        .expect("AssertionError: a shaped source");
+    let name = reference.shape_name(ast)?;
     let location = _location(&source.span, &draft.module.path);
     let (status, message) = if incompatible {
         (
@@ -1807,7 +1823,12 @@ pub fn _duplicate_issue(
     std::sync::Arc<crate::_project::module_resolution::ProjectTypeSourceResolutionIssue>,
     PyError,
 > {
-    let location = _location(&definition_span(ast, &occurrences[1]), module_path);
+    let [_, second, ..] = occurrences else {
+        return Err(value_error(
+            "Duplicate declarations require at least two occurrences.",
+        ));
+    };
+    let location = definition_location(ast, second, module_path)?;
     let (namespace, status) = if type_namespace {
         (
             "type",
@@ -1823,8 +1844,8 @@ pub fn _duplicate_issue(
         &location,
         &occurrences
             .iter()
-            .map(|occurrence| _location(&definition_span(ast, occurrence), module_path))
-            .collect::<Vec<_>>(),
+            .map(|occurrence| definition_location(ast, occurrence, module_path))
+            .collect::<Result<Vec<_>, _>>()?,
     );
     checked_issue(ProjectTypeSourceResolutionIssue {
         related_locations: related,
@@ -1849,12 +1870,11 @@ pub fn _cycle_member_issues(
     let mut issues = Vec::new();
     for cycle in &graph.cycles {
         let roots = _suppressing_diagnostics_for_cycle(cycle, module_diagnostics);
-        check(
-            !roots.is_empty(),
-            "Cyclic module requires one PIE-S2703 root.",
-        )?;
+        let root = roots
+            .first()
+            .ok_or_else(|| value_error("Cyclic module requires one PIE-S2703 root."))?;
         for member in &cycle.component.members {
-            let location = roots[0].location.clone();
+            let location = root.location.clone();
             let related = _ordered_related_locations(
                 &location,
                 &roots
@@ -1862,7 +1882,7 @@ pub fn _cycle_member_issues(
                     .map(|root| root.location.clone())
                     .collect::<Vec<_>>(),
             );
-            issues.push(checked_issue(ProjectTypeSourceResolutionIssue {
+            let issue = checked_issue(ProjectTypeSourceResolutionIssue {
                 related_locations: related,
                 cycle: Some(cycle.clone()),
                 suppressing_diagnostics: roots.clone(),
@@ -1872,11 +1892,16 @@ pub fn _cycle_member_issues(
                     None,
                     location,
                 )
-            })?);
+            })?;
+            let vertices = graph.find_path(&issue.owning_module_path);
+            let [vertex] = vertices.as_slice() else {
+                return Err(value_error("Cyclic module requires its graph vertex."));
+            };
+            issues.push((vertex.position, issue));
         }
     }
-    issues.sort_by_key(|item| graph.find_path(&item.owning_module_path)[0].position);
-    Ok(issues)
+    issues.sort_by_key(|(position, _)| *position);
+    Ok(issues.into_iter().map(|(_, issue)| issue).collect())
 }
 
 /// py: `_project/module_resolution.py:1483`
@@ -1970,10 +1995,22 @@ pub fn _validate_builder_inputs(
             module.compilation_mode == ProjectCompilationMode::ExplicitModules
                 && module.position == position as i64
                 && module.parsed_input.is_some()
-                && Arc::ptr_eq(&catalogs.catalogs[position].module, module)
-                && Arc::ptr_eq(&exports.surfaces[position].module, module)
-                && Arc::ptr_eq(&bindings.environments[position].module, module)
-                && Arc::ptr_eq(&graph.vertices[position].module, module),
+                && catalogs
+                    .catalogs
+                    .get(position)
+                    .is_some_and(|c| Arc::ptr_eq(&c.module, module))
+                && exports
+                    .surfaces
+                    .get(position)
+                    .is_some_and(|s| Arc::ptr_eq(&s.module, module))
+                && bindings
+                    .environments
+                    .get(position)
+                    .is_some_and(|e| Arc::ptr_eq(&e.module, module))
+                && graph
+                    .vertices
+                    .get(position)
+                    .is_some_and(|v| Arc::ptr_eq(&v.module, module)),
             "Type/source resolver inputs must retain module order.",
         )?;
     }
@@ -2095,9 +2132,14 @@ pub fn _resolved_kind(
     }
 }
 
-/// `_canonical_from_direct` for a non-builtin direct type, which reads no node.
-fn canonical_without_ast(direct: &_DirectTypeResolution) -> Arc<_CanonicalType> {
+/// py: `_project/module_resolution.py:1701`
+pub fn _canonical_from_direct(ast: &Ast, direct: &_DirectTypeResolution) -> Arc<_CanonicalType> {
     match (&direct.kind, &direct.symbol) {
+        (ProjectResolvedTypeKind::Builtin, _) => Arc::new(_CanonicalType {
+            kind: direct.kind,
+            name: ast.get(direct.reference.type_expr).name.clone(),
+            target_identity: None,
+        }),
         (ProjectResolvedTypeKind::Enum | ProjectResolvedTypeKind::Shape, Some(symbol)) => {
             Arc::new(_CanonicalType {
                 kind: direct.kind,
@@ -2105,26 +2147,8 @@ fn canonical_without_ast(direct: &_DirectTypeResolution) -> Arc<_CanonicalType> 
                 target_identity: Some(symbol.target_identity.clone()),
             })
         }
-        (ProjectResolvedTypeKind::Builtin, _) => {
-            panic!("a builtin canonical type reads its node: use _canonical_from_direct")
-        }
         _ => _UNKNOWN_CANONICAL.clone(),
     }
-}
-
-/// py: `_project/module_resolution.py:1701`
-pub fn _canonical_from_direct(
-    ast: &Ast,
-    direct: &std::sync::Arc<crate::_project::module_resolution::_DirectTypeResolution>,
-) -> std::sync::Arc<crate::_project::module_resolution::_CanonicalType> {
-    if direct.kind == ProjectResolvedTypeKind::Builtin {
-        return Arc::new(_CanonicalType {
-            kind: direct.kind,
-            name: ast.get(direct.reference.type_expr).name.clone(),
-            target_identity: None,
-        });
-    }
-    canonical_without_ast(direct)
 }
 
 /// py: `_project/module_resolution.py:1717`
@@ -2132,7 +2156,8 @@ pub fn _type_alias_base_span(
     ast: &Ast,
     occurrence: &std::sync::Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence>,
 ) -> Result<pietto_ast::ast_nodes::Span, PyError> {
-    let definition = type_def(occurrence).expect("TypeError: Alias occurrence requires a TypeDef.");
+    let definition =
+        type_def(occurrence).ok_or_else(|| type_error("Alias occurrence requires a TypeDef."))?;
     Ok(ast.get(ast.get(definition).base).span.clone())
 }
 
@@ -2181,10 +2206,8 @@ pub fn _issue_source_key(
         location.column,
         location.end_line.unwrap_or(-1),
         location.end_column.unwrap_or(-1),
-        ProjectTypeSourceResolutionIssueStatus::ALL
-            .iter()
-            .position(|status| *status == issue.status)
-            .expect("a status"),
+        // Diagnostics use declaration order, whereas Ord compares the status text.
+        issue.status as usize,
         issue.local_name.clone().unwrap_or_default(),
     )
 }

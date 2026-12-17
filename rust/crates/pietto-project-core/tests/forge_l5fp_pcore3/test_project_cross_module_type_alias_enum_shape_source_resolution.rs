@@ -12,6 +12,7 @@ use pietto_project_core::_project::module_catalog::{
 };
 use pietto_project_core::_project::module_relation_resolution::_expression_read_containers;
 use pietto_project_core::_project::module_resolution::{
+    _DirectTypeResolution, _expand_aliases, _resolved_type_reference,
     ProjectModuleTypeReferenceRole as Role, ProjectTypeSourceResolutionIssueStatus as Status,
 };
 use pietto_project_core::_project::project_relationship_predicates::{
@@ -176,7 +177,7 @@ fn test_environment_lookups_are_complete_tuple_backed_and_immutable() {
             ),
         ],
     );
-    let (_stages, semantic) = project.semantic();
+    let (stages, semantic) = project.semantic();
     let resolution_set = semantic
         .module_type_source_resolutions
         .as_ref()
@@ -189,6 +190,47 @@ fn test_environment_lookups_are_complete_tuple_backed_and_immutable() {
     assert_eq!(environment.find_type_name("Row").len(), 1);
     assert_eq!(environment.find_source_name("rows").len(), 1);
     assert!(environment.find_type_name("missing").is_empty());
+
+    // Drop one piece of evidence at a time from the same checked module.
+    let resolution = |role| {
+        environment
+            .type_resolutions
+            .iter()
+            .find(|item| item.reference.role == role)
+            .expect("checked type reference")
+    };
+    let field = resolution(Role::ShapeFieldType);
+    let mut missing_symbol = field.as_ref().clone();
+    missing_symbol.direct_symbol = None;
+    let error = missing_symbol
+        .__post_init__()
+        .expect_err("missing alias symbol");
+    assert_eq!(error.kind, pyvalue::PyErrorKind::TypeError);
+    let direct = Arc::new(_DirectTypeResolution {
+        reference: field.reference.clone(),
+        kind: field.direct_kind,
+        symbol: None,
+    });
+    let base = resolution(Role::TypeAliasBase);
+    let bases = indexmap::IndexMap::from([(
+        base.reference.owner.identity.clone(),
+        Arc::new(_DirectTypeResolution {
+            reference: base.reference.clone(),
+            kind: base.direct_kind,
+            symbol: base.direct_symbol.clone(),
+        }),
+    )]);
+    assert_eq!(
+        _resolved_type_reference(&stages.ast, &direct, &bases, &Default::default())
+            .expect_err("missing direct symbol"),
+        error
+    );
+    assert_eq!(
+        _expand_aliases(&stages.ast, &bases, &Default::default())
+            .expect_err("missing alias declaration")
+            .kind,
+        pyvalue::PyErrorKind::ValueError
+    );
 }
 
 /// `owner.definition.name` of a table or query occurrence (a relation let is a query view).
