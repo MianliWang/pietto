@@ -131,8 +131,24 @@ digest). `scripts/publish_release.py`
 binds the four wheels of the release-wheel run on the release commit (no sdist)
 to the Gate 2 tree, checks them against that run's `SHA256SUMS`, and requires
 its Linux x86-64 wheel to have the member list and file contents of the wheel
-Gate 2 installed; by default it only does a dry run, which reads local Git
-objects and those files and writes `SHA256SUMS`. Only `--execute`
+Gate 2 installed. Supply `--gate2-run RUN` for both dry runs and publication.
+Use the completed launcher's run directory with `--gate2-wheel` pointing
+to the Linux x86-64 wheel from that run. Keep `RESULT`, `logs/launcher.log`,
+`logs/validate.exit` and `logs/validate.log` together. The preflight checks
+the starting commit and tree and the final PASS against Git. The launcher
+and validation logs must agree on the wheel name and digest, successful
+validation exit and test summary. Retain the final timing lines from
+`validate.py --timings`. The preflight recounts Python 3.13 pytest progress
+marks against the collection, pass and skip totals. Missing or contradictory
+evidence stops publication.
+
+By default the script runs offline and writes `SHA256SUMS` in a new
+`--out` directory. A successful preflight also writes `gate2.json` there.
+It contains the commit, tree, wheel and log digests, Python version, test
+counts and result. Review and retain this summary with the release record.
+It contains no raw logs or local paths. A reviewer with the logs can check
+their digests. The file itself cannot authenticate the runner. The script
+does not upload the summary or change the release assets. Only `--execute`
 tags and publishes; it reads its two tokens from the environment, never prints
 them, and is refused where `CI` or `GITHUB_ACTIONS` is set. It stops at the
 first failure and undoes nothing: a stop after the tag push can leave the tag

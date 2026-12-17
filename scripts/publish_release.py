@@ -6,12 +6,16 @@ wheels and SHA256SUMS, PyPI upload, then byte checks of both channels.
 `gh run download RUN --name release-wheels-<commit> --dir DIR` gives the four
 abi3 wheels, cp3N-abi3 for the commit's requires-python >=3.N, and the compare
 job's SHA256SUMS, and no sdist (SW-03 B).
+--gate2-run is the completed launcher directory. A successful preflight writes
+a shareable gate2.json next to SHA256SUMS. Only wheels and SHA256SUMS go
+to GitHub. The record does not include paths, process output or credentials.
 --gate2-wheel is the Linux x86-64 wheel that Gate 2 installed: the release's
 must have its member list and each member's content (PL.135 (3), SW-04 A′).
 
-Dry run by default. A dry run reads only local Git objects, --dist-dir and
---gate2-wheel, writes SHA256SUMS into the new directory --out, prints every
-action it would take, reads no credential and opens no network connection.
+Dry run by default. A dry run reads local Git objects, --dist-dir,
+--gate2-wheel and --gate2-run. On success it writes SHA256SUMS and gate2.json
+in a new --out directory. It prints the proposed actions without reading
+credentials or opening a network connection.
 
 --execute is refused before anything else where the environment variable CI or
 GITHUB_ACTIONS is set: CI runs only the dry run and the self-tests. Otherwise
@@ -49,7 +53,7 @@ audit is CLEAN, every checklist item passed, and the wheel install smoke of
 --dist-dir passed.
 
 usage: python3 -I -B scripts/publish_release.py --repo ROOT --commit SHA --tree TREE
-           --version X --dist-dir DIR --gate2-wheel WHEEL --out DIR --ci-jobs N [--execute]
+           --version X --dist-dir DIR --gate2-wheel WHEEL --gate2-run RUN --out DIR --ci-jobs N [--execute]
 """
 
 from __future__ import annotations
@@ -179,10 +183,120 @@ def slug(text: str) -> str:
     return text.replace(" ", "-")
 
 
+def gate2_record(
+    run: Path, commit: str, tree: str, wheel_name: str, wheel: bytes
+) -> dict[str, object]:
+    """Bind one local launcher run to the installed wheel. Never export raw log text."""
+    try:
+        logs = run / "logs"
+        if (run / "RESULT").read_bytes().strip() != b"PASS" or (
+            logs / "validate.exit"
+        ).read_bytes().strip() != b"0":
+            raise Stop("Gate 2 result or validation exit is not successful")
+        launcher = (logs / "launcher.log").read_bytes()
+        validation = (logs / "validate.log").read_bytes()
+    except OSError:
+        raise Stop("missing or unreadable Gate 2 evidence") from None
+
+    def one(pattern: str, text: str, field: str) -> re.Match[str]:
+        hits = list(re.finditer(pattern, text, re.MULTILINE))
+        if len(hits) != 1:
+            raise Stop(f"missing or ambiguous Gate 2 {field}")
+        return hits[0]
+
+    log = launcher.decode(errors="replace")
+    head = one(r"^\S+ head=(\S+) tree=(\S+)$", log, "input")
+    finish = one(r"^\S+ GATE2 (\S+) \S+ (\S+) (\S+)$", log, "verdict")
+    if (
+        head.groups() != (commit, tree)
+        or finish.groups() != ("PASS", commit, tree)
+        or head.start() >= finish.start()
+        or finish.end() != len(log.rstrip())
+    ):
+        raise Stop(
+            "Gate 2 input or final PASS does not match the release commit and tree"
+        )
+
+    ended = one(r"^\S+ END validate rc=(\S+) .*$", log, "validation exit")
+    summary = one(r"^ +validate +(\S+) +\d+$", log, "validation summary")
+    built = one(r"^wheel: (\S+)  (.+)$", log, "launcher wheel")
+    if not (
+        head.start() < ended.start() < summary.start() < built.start() < finish.start()
+        and ended[1] == summary[1] == "0"
+    ):
+        raise Stop("inconsistent Gate 2 launcher validation status")
+
+    tests = validation.decode(errors="replace")
+    installed = one(r"^\[validate\] wheel (\S+) sha256=(\S+)$", tests, "wheel")
+    digest = sha256(wheel)
+    if installed.groups() != (wheel_name, digest) or (
+        Path(built[2]).name,
+        built[1],
+    ) != (wheel_name, digest):
+        raise Stop("Gate 2 installed wheel does not match the supplied wheel")
+    # Select the only session before checking its version and outcome.
+    # A second failing session must not disappear behind a success-only regex.
+    platform = one(r"^platform .* -- Python .*$", tests, "interpreter")
+    version = re.fullmatch(
+        r"platform linux -- Python (3\.13\.\d+), pytest-.*", platform[0]
+    )
+    collection = one(r"^(\d+) workers \[(\d+) items\]$", tests, "collection")
+    result = one(r"^=+ .* in .*s.* =+$", tests, "pytest result")
+    if not log.startswith("\n" + result[0] + "\n", built.end()):
+        raise Stop("Gate 2 launcher and validation test summaries disagree")
+    if not re.fullmatch(
+        r"\n\[validate\] tests completed in \d+\.\d+s\n\[validate\] total completed in \d+\.\d+s\n?",
+        tests[result.end() :],
+    ):
+        raise Stop("unexpected or incomplete Gate 2 validation log")
+    counts = re.fullmatch(
+        r"=+ (\d+) passed(?:, (\d+) skipped)? in \d+(?:\.\d+)?s(?: \([0-9:]+\))? =+",
+        result[0],
+    )
+    if not version or not counts or not int(collection[1]):
+        raise Stop("unexpected Gate 2 pytest session")
+    passed, skipped = int(counts[1]), int(counts[2] or 0)
+    # Count pytest's individual progress marks as well as its summary.
+    progress = tests[collection.end() : result.start()].splitlines()
+    marks = []
+    percent = 0
+    for line in progress:
+        if not line:
+            continue
+        match = re.fullmatch(r"([.s]+) +\[ *(\d{1,3})%\]", line)
+        if not match or not percent <= int(match[2]) <= 100:
+            raise Stop("unexpected Gate 2 pytest progress")
+        percent = int(match[2])
+        marks.append(match[1])
+    events = "".join(marks)
+    if (
+        not installed.start() < platform.start() < collection.start() < result.start()
+        or not passed
+        or (events.count("."), events.count("s")) != (passed, skipped)
+        or percent != 100
+        or int(collection[2]) != passed + skipped
+    ):
+        raise Stop("inconsistent Gate 2 test counts or order")
+
+    return {
+        "commit": commit,
+        "tree": tree,
+        "result": "PASS",
+        "python": version[1],
+        "collected": len(events),
+        "passed": passed,
+        "skipped": skipped,
+        "wheel": wheel_name,
+        "wheel_sha256": digest,
+        "launcher_sha256": sha256(launcher),
+        "validate_sha256": sha256(validation),
+    }
+
+
 def preflight(
-    repo: Path, commit: str, tree: str, version: str, dist: Path, gate2: Path
-) -> tuple[str, dict[str, bytes], list[str]]:
-    """Local checks only. Returns (release-notes heading, the wheels' bytes, problems)."""
+    repo: Path, commit: str, tree: str, version: str, dist: Path, gate2: Path, run: Path
+) -> tuple[str, dict[str, bytes], list[str], dict[str, object]]:
+    """Local checks only. Returns the heading, wheels, problems and local Gate 2 record."""
     problems: list[str] = []
     show = lambda path: git(repo, "show", f"{commit}:{path}", binary=True)  # noqa: E731
     if (actual := git(repo, "rev-parse", f"{commit}^{{tree}}").strip()) != tree:
@@ -272,12 +386,15 @@ def preflight(
         problems.extend(
             binding_problems(show, data[name], abi, platform, version, tracked)
         )
-    problems.extend(
-        gate2_problems(
-            data[f"pietto-{version}-{abi}-{GATE2_PLATFORM}.whl"], gate2.read_bytes()
-        )
-    )
-    return (titles[0] if len(titles) == 1 else ""), data, problems
+    wheel_name = f"pietto-{version}-{abi}-{GATE2_PLATFORM}.whl"
+    installed = gate2.read_bytes()
+    problems.extend(gate2_problems(data[wheel_name], installed))
+    record = {}
+    try:
+        record = gate2_record(run, commit, actual, wheel_name, installed)
+    except Stop as error:
+        problems.append(str(error))
+    return (titles[0] if len(titles) == 1 else ""), data, problems, record
 
 
 def odd(name: str) -> bool:
@@ -632,6 +749,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--dist-dir", type=Path, required=True)
     parser.add_argument("--gate2-wheel", type=Path, required=True)
+    parser.add_argument("--gate2-run", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ci-jobs", type=int, required=True)
     parser.add_argument("--execute", action="store_true")
@@ -648,10 +766,20 @@ def main(argv: list[str]) -> int:
             # Before the first git command, so no child process inherits a token.
             secrets = read_tokens(os.environ)
         commit = git(args.repo, "rev-parse", f"{args.commit}^{{commit}}").strip()
-        title, data, problems = preflight(
-            args.repo, commit, args.tree, version, args.dist_dir, args.gate2_wheel
+        title, data, problems, record = preflight(
+            args.repo,
+            commit,
+            args.tree,
+            version,
+            args.dist_dir,
+            args.gate2_wheel,
+            args.gate2_run,
         )
         sums = write_sums(args.out, data)
+        if not problems:
+            with (args.out / "gate2.json").open("x", encoding="utf-8") as output:
+                json.dump(record, output, indent=2, sort_keys=True)
+                output.write("\n")
     except (Stop, FileExistsError) as error:
         print(f"STOP {shown(str(error), secrets)}", file=sys.stderr)
         return 1

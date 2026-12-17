@@ -763,7 +763,7 @@ def _run(
 
     def fake_preflight(*arguments):
         note_environment("preflight")
-        return "T — 7.8.9", WHEELS, []
+        return "T — 7.8.9", WHEELS, [], {"result": "PASS"}
 
     def recorded_http(
         url, token=None, method="GET", body=None, content_type="application/json"
@@ -805,6 +805,8 @@ def _run(
                 str(work),
                 "--gate2-wheel",
                 str(work / "gate2.whl"),
+                "--gate2-run",
+                str(work / "gate2"),
                 "--out",
                 str(work / "sums"),
                 "--ci-jobs",
@@ -1802,7 +1804,37 @@ def _release_ready(
         (dist / name).write_bytes(content)
     (dist / "SHA256SUMS").write_bytes(publish_release.sums_of(wheels))
     (tmp_path / "gate2.whl").write_bytes(_wheel(date_time=(2026, 12, 9, 12, 0, 0)))
+    _validation_run(tmp_path, commit, tree)
     return repo, commit, tree, dist
+
+
+def _validation_run(root: Path, commit: str, tree: str) -> None:
+    logs = root / "gate2/logs"
+    logs.mkdir(parents=True)
+    digest = hashlib.sha256((root / "gate2.whl").read_bytes()).hexdigest()
+    summary = "================ 3 passed, 1 skipped in 1.50s =================\n"
+    (logs.parent / "RESULT").write_bytes(b"PASS\n")
+    (logs / "validate.exit").write_bytes(b"0\n")
+    (logs / "launcher.log").write_bytes(
+        (
+            f"00:00:00Z head={commit} tree={tree}\n"
+            "00:11:00Z END validate rc=0 wall=120s\n"
+            "  validate         0   120\n"
+            f"wheel: {digest}  /private local path not for the summary/{X86_WHEEL}\n"
+            f"{summary}"
+            f"00:12:00Z GATE2 PASS example {commit} {tree}\n"
+        ).encode()
+    )
+    (logs / "validate.log").write_bytes(
+        (
+            f"[validate] wheel {X86_WHEEL} sha256={digest}\n"
+            "platform linux -- Python 3.13.13, pytest-9.2.0, pluggy-1.6.0\n"
+            "2 workers [4 items]\n\n..    [ 50%]\n.s    [100%]\n"
+            f"{summary}"
+            "[validate] tests completed in 2.000s\n"
+            "[validate] total completed in 119.999s\n"
+        ).encode()
+    )
 
 
 def _publish(
@@ -1822,6 +1854,8 @@ def _publish(
         dist,
         "--gate2-wheel",
         tmp_path / "gate2.whl",
+        "--gate2-run",
+        tmp_path / "gate2",
         "--out",
         tmp_path / "sums",
         "--ci-jobs",
@@ -1853,6 +1887,26 @@ def test_publish_release_dry_run_of_a_release_ready_commit(tmp_path: Path) -> No
     assert (result.returncode, result.stderr) == (0, "")
     assert (tmp_path / "sums/SHA256SUMS").read_text(encoding="utf-8") == sums
     assert (dist / "SHA256SUMS").read_text(encoding="utf-8") == sums
+    record = json.loads((tmp_path / "sums/gate2.json").read_bytes())
+    assert record == {
+        "commit": commit,
+        "tree": tree,
+        "result": "PASS",
+        "python": "3.13.13",
+        "passed": 3,
+        "skipped": 1,
+        "collected": 4,
+        "wheel": X86_WHEEL,
+        "wheel_sha256": hashlib.sha256(
+            (tmp_path / "gate2.whl").read_bytes()
+        ).hexdigest(),
+        **{
+            f"{name}_sha256": hashlib.sha256(
+                (tmp_path / f"gate2/logs/{name}.log").read_bytes()
+            ).hexdigest()
+            for name in ("launcher", "validate")
+        },
+    }
     assert result.stdout.startswith(
         f"DRY RUN: pietto 7.8.9 from {commit} (Gate 2 tree {tree})\n"
     )
@@ -1860,6 +1914,63 @@ def test_publish_release_dry_run_of_a_release_ready_commit(tmp_path: Path) -> No
     assert result.stdout.endswith(
         "comparator self-check passed; no credential read, no network used\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("file", "before", "after"),
+    [
+        ("RESULT", b"PASS", b"FAILED"),
+        ("logs/validate.exit", b"0", b"1"),
+        ("logs/launcher.log", b"head=", b"head=f"),
+        ("logs/launcher.log", b"PASS example ", b"PASS example f"),
+        ("logs/launcher.log", b"tree=", b"tree=f"),
+        ("logs/launcher.log", b"GATE2 PASS", b"GATE2 FAILED"),
+        ("logs/launcher.log", b"rc=0", b"rc=1"),
+        ("logs/launcher.log", b"0   120", b"1   120"),
+        ("logs/launcher.log", b"wheel: ", b"wheel: f"),
+        ("logs/launcher.log", b"7.8.9-", b"7.8.8-"),
+        ("logs/launcher.log", b"3 passed", b"4 passed"),
+        ("logs/validate.log", b"119.999s", b"119.999s\n1 failed in 0.10s"),
+        ("logs/validate.log", b"119.999s", b""),
+        ("logs/validate.log", b"3.13.13", b"3.14.5"),
+        (
+            "logs/validate.log",
+            b"platform linux",
+            b"platform linux -- Python 3.14.5, pytest-9\nplatform linux",
+        ),
+        ("logs/validate.log", b"2 workers", b"0 workers"),
+        ("logs/validate.log", b"100%", b"98%"),
+        ("logs/validate.log", b"1.50s ===", b"1.50s ===\n==== 1 failed in 0.10s ==="),
+        ("logs/validate.log", b"7.8.9-", b"7.8.8-"),
+        ("logs/validate.log", b"sha256=", b"sha256=f"),
+        ("logs/validate.log", b".s ", b".. "),
+        ("logs/validate.log", b"4 items", b"5 items"),
+        ("logs/validate.log", b"3 passed", b"2 passed"),
+        ("logs/validate.log", b"1 skipped", b"2 skipped"),
+        ("logs/validate.log", b"2 workers", b"2 workers [4 items]\n2 workers"),
+        ("logs/validate.log", b"1 skipped", b"1 skipped, 1 failed"),
+    ],
+)
+def test_gate2_rejects_inconsistent_records(tmp_path, file, before, after):
+    commit, tree = "1" * 40, "2" * 40
+    (tmp_path / "gate2.whl").write_bytes(b"wheel")
+    _validation_run(tmp_path, commit, tree)
+    run = tmp_path / "gate2"
+    target = run / file
+    data = target.read_bytes()
+    assert before in data
+    target.write_bytes(data.replace(before, after, 1))
+    with pytest.raises(publish_release.Stop):
+        publish_release.gate2_record(run, commit, tree, X86_WHEEL, b"wheel")
+
+
+def test_publish_release_requires_gate2_logs_before_publication(tmp_path):
+    repo, _, tree, dist = _release_ready(tmp_path)
+    (tmp_path / "gate2/logs/validate.log").unlink()
+    result = _publish(tmp_path, repo, tree, dist)
+    assert result.returncode == 1
+    assert "missing or unreadable Gate 2 evidence" in result.stderr
+    assert not (tmp_path / "sums/gate2.json").exists()
 
 
 def test_publish_release_dry_run_reports_each_preflight_problem(tmp_path: Path) -> None:
