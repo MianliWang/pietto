@@ -22,8 +22,7 @@ use pietto_ast::ast_nodes::Ast;
 
 use crate::_project::model::{ProjectDeclarationOccurrenceIdentity, ProjectSymbolKind};
 use crate::_project::module_attribution::{
-    ProjectModuleAttributionFactSet, ProjectModuleDependencyKind,
-    ProjectModuleReferenceOccurrenceIdentity, ProjectModuleReferenceRole,
+    _relation_reference_identity, ProjectModuleAttributionFactSet, ProjectModuleDependencyKind,
 };
 use crate::_project::module_semantic_fact_preservation::{
     ProjectModuleFactOccurrenceRole, ProjectModuleSemanticFactSet,
@@ -399,12 +398,7 @@ pub fn _exact_relation_authority(
     let Some(resolution) = &semantic.resolution else {
         panic!("ValueError: Concrete derived consumer requires exact resolution.");
     };
-    let reference = Arc::new(ProjectModuleReferenceOccurrenceIdentity {
-        owner: consumer.subject.anchor.identity.clone(),
-        role: ProjectModuleReferenceRole::RelationFrom,
-        member_position: 0,
-    });
-    reference.__post_init__();
+    let reference = _relation_reference_identity(consumer.subject.anchor.identity.clone());
     let target = _declaration_identity(&resolution.target_symbol.target_occurrence);
     let dependencies = attribution.find_reference_dependencies(&reference);
     let matches: Vec<_> = dependencies

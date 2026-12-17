@@ -76,8 +76,8 @@ use crate::_project::project_duckdb_sql::{
 };
 use crate::_project::project_sql_emission_aggregation::{is_source_definition, operator_kind};
 use crate::_project::project_sql_emission_contract::{
-    self as contract, Blocker, BlockerSubject, CODES, InputError, MAX_ARTIFACT_BYTES, MAX_NODES,
-    MAX_PARAMETERS, MAX_SQL_BYTES, Premise, PremiseScope, blocked_stage_span,
+    self as contract, Blocker, BlockerSubject, CODES, InputError, MAX_NODES, MAX_PARAMETERS,
+    Premise, PremiseScope, ResourceLimits, blocked_stage_span,
 };
 use crate::_project::project_sql_emission_scopes::{reference_source_ports, stage_origins};
 use crate::_project::project_sql_emission_suggestions::blocker_suggestion;
@@ -514,45 +514,6 @@ pub fn _key(span: &Span) -> (PyStr, i64, i64) {
         i64::from(span.line),
         i64::from(span.column),
     )
-}
-
-/// py: `_project/project_duckdb_emission.py:301`
-/// The contract's resource limits (validated: known keys, positive ints) under the route's.
-pub fn _limits(premises: &[Arc<Premise>]) -> IndexMap<String, i64> {
-    let mut limits: IndexMap<String, i64> = [
-        ("sql_bytes", MAX_SQL_BYTES),
-        ("artifact_bytes", MAX_ARTIFACT_BYTES),
-        ("nodes", MAX_NODES),
-        ("parameters", MAX_PARAMETERS),
-        ("columns", COLUMNS),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v))
-    .collect();
-    for premise in premises {
-        if matches!(premise.scope, PremiseScope::Statement) && premise.key == "resource_limits" {
-            let text = std::str::from_utf8(&premise.value).expect("canonical UTF-8");
-            let value = pyvalue::json_read::loads(
-                &PyStr::from(text),
-                &mut pyvalue::json_read::Hooks::default(),
-            )
-            .expect("canonical JSON");
-            let Value::Object(items) = value else {
-                continue;
-            };
-            for (key, value) in items {
-                let (Key::Str(key), Value::Int(value)) = (key, value) else {
-                    continue;
-                };
-                let key = key.as_str().unwrap_or_default().to_owned();
-                let current = limits[&key];
-                if contract::int_cmp(&value, &PyInt::from(current)).is_lt() {
-                    limits[&key] = value.decimal_unlimited().parse().expect("below a limit");
-                }
-            }
-        }
-    }
-    limits
 }
 
 /// py: `_project/project_duckdb_emission.py:316`
@@ -2379,7 +2340,7 @@ pub struct _Rules<'a> {
     pub values: Option<_Values<'a>>,
     pub reads: Vec<Arc<ProjectSQLParameterRead>>,
     pub ordered: Vec<Arc<ProjectSQLSourceBinding>>,
-    pub limits: IndexMap<String, i64>,
+    pub limits: ResourceLimits,
     pub source_map: Option<Arc<ProjectSQLSourceMap>>,
     pub assessment: Option<Arc<ProjectSQLTargetAssessmentVerification>>,
     stages: Option<Arc<DuckDBStages>>,
@@ -2408,7 +2369,7 @@ impl<'a> _Rules<'a> {
             values: None,
             reads: Vec::new(),
             ordered: Vec::new(),
-            limits: IndexMap::new(),
+            limits: ResourceLimits::route(COLUMNS, MAX_PARAMETERS).bound(&contract.premises),
             source_map: None,
             assessment: None,
             stages: None,
@@ -2483,8 +2444,7 @@ impl<'a> _Rules<'a> {
             rules.projections()?;
         }
         rules.parameters()?;
-        let limits = _limits(premises);
-        rules.environment(limits)?;
+        rules.environment()?;
         rules.evidence()?;
         for source in rules.ordered.clone() {
             rules.source(&source)?;
@@ -2896,7 +2856,8 @@ impl<'a> _Rules<'a> {
         Ok(())
     }
     /// py: line 1243
-    pub fn environment(&mut self, limits: IndexMap<String, i64>) -> Raises<()> {
+    pub fn environment(&mut self) -> Raises<()> {
+        let limits = self.limits;
         let plan = self.plan().clone();
         let statement: Vec<Arc<Premise>> = self
             .contract
@@ -2939,23 +2900,22 @@ impl<'a> _Rules<'a> {
                 (written(node) - 1) * parameters
             })
             .sum();
-        if self.reads.len() as i64 + window_reads + repeated > limits["parameters"] {
+        if self.reads.len() as i64 + window_reads + repeated > limits.parameters {
             self.fail_at(15.0, "PIE-B1007", "parameter_occurrence_limit");
         }
-        let columns = limits["columns"];
+        let columns = limits.columns;
         if plan
             .sources
             .iter()
             .any(|s| _ports(&plan, s).len() as i64 > columns)
             || plan.exports.len() as i64 > columns
             || match &self.stages {
-                Some(stages) => stages.nodes() > limits["nodes"] || stages.width() > columns,
-                None => self.values().nodes()? > limits["nodes"],
+                Some(stages) => stages.nodes() > limits.nodes || stages.width() > columns,
+                None => self.values().nodes()? > limits.nodes,
             }
         {
             self.fail_at(16.0, "PIE-B1007", "generated_structure_limit");
         }
-        self.limits = limits;
         Ok(())
     }
     /// py: line 1276
@@ -4609,7 +4569,7 @@ pub fn emit_duckdb_sql(
         return blocked("PIE-B1008", "plan_ast_correspondence");
     }
     let (sql, tokens) = render(&select);
-    if sql.len() as i64 > rules.limits["sql_bytes"] {
+    if sql.len() as i64 > rules.limits.sql_bytes {
         return blocked("PIE-B1007", "sql_byte_limit");
     }
     let build = |document: Vec<u8>| DuckDBArtifact {
@@ -4627,7 +4587,7 @@ pub fn emit_duckdb_sql(
     if !verify_artifact(ast, &artifact)? {
         return blocked("PIE-B1008", "artifact_correspondence");
     }
-    if artifact.document.len() as i64 > rules.limits["artifact_bytes"] {
+    if artifact.document.len() as i64 > rules.limits.artifact_bytes {
         return blocked("PIE-B1007", "public_artifact_byte_limit");
     }
     let mut outcome = DuckDBEmission::new("VERIFIED", diagnostics);

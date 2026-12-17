@@ -2,7 +2,6 @@
 //! against the oracle dump (`tools/emit2/dump_premises.py`).
 #![allow(clippy::arc_with_non_send_sync)] // plan objects are single-threaded fixtures here
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_ast as ast;
@@ -79,8 +78,7 @@ fn representation_and_premise_laws_match_the_oracle() {
         } else {
             want
         };
-        let quiet = crate::thread_hook::thread_panic_hook(|_| {});
-        let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
+        let got = match name.as_str() {
             "resolved_representation_problem" => {
                 let nullability = match &args[1] {
                     Value::Bool(b) => BoolOrStr::Bool(*b),
@@ -124,14 +122,81 @@ fn representation_and_premise_laws_match_the_oracle() {
                 text(&args[1]).as_bytes(),
             )),
             other => panic!("unknown fn {other}"),
-        }));
-        drop(quiet);
-        let raised = matches!(want, Value::Object(pairs) if pairs.len() == 1 && matches!(&pairs[0].0, Key::Str(k) if k.as_str() == Some("raise")));
-        match got {
-            Ok(got) => assert!(!raised && got == *want, "{raw}\n got {got:?}"),
-            Err(_) => assert!(raised, "{raw}\n panicked"),
+        };
+        // The historical oracle raised on malformed internal values. Require the
+        // matching rejection instead, without catching a panic in the code under test.
+        if let Value::Object(pairs) = want {
+            let [(Key::Str(key), class)] = pairs.as_slice() else {
+                panic!("{raw}")
+            };
+            assert_eq!(key.as_str(), Some("raise"));
+            match (name.as_str(), text(class).as_str()) {
+                ("resolved_representation_problem", "AttributeError" | "KeyError") => {
+                    assert_eq!(
+                        got,
+                        loads(r#"["PIE-B1002","physical_storage_or_domain_mismatch"]"#),
+                        "{raw}"
+                    );
+                }
+                (route, "JSONDecodeError") => {
+                    let detail = match route {
+                        "field_premise_problems" => "field_domain_premise_mismatch",
+                        "naming_premise_problems" => "identifier_case_declaration_mismatch",
+                        "source_premise_problems" => "client_encoding_mismatch",
+                        "operator_premise_problems"
+                            if premises(&args[0])
+                                .iter()
+                                .any(|p| p.key == "operator_environment" && p.value == b"{") =>
+                        {
+                            "operator_environment_declaration_mismatch"
+                        }
+                        "operator_premise_problems" => "parameter_protocol_declaration_mismatch",
+                        _ => panic!("{raw}"),
+                    };
+                    assert!(
+                        items(&got).contains(&problem(&("PIE-B1005".into(), detail.into()))),
+                        "{raw}\n got {got:?}"
+                    );
+                }
+                _ => panic!("{raw}"),
+            }
+        } else {
+            assert_eq!(got, *want, "{raw}");
         }
         cases += 1;
     }
     assert!(cases > 20_000, "{cases}");
+}
+
+#[test]
+fn resource_limits_only_narrow_after_comparing_to_the_route_ceiling() {
+    for family in ["postgres", "mysql"] {
+        let defaults = ast::resource_limits_of(family, &[]);
+        for value in ["9223372036854775808".to_owned(), "9".repeat(101)] {
+            let limits = |body: String| {
+                Arc::new(Premise {
+                    position: 0,
+                    key: "resource_limits".into(),
+                    scope: PremiseScope::Statement,
+                    value: body.into_bytes(),
+                })
+            };
+            let large = limits(format!(
+                r#"{{"sql_bytes":{value},"artifact_bytes":{value},"nodes":{value},"parameters":{value},"columns":{value}}}"#
+            ));
+            assert_eq!(
+                ast::resource_limits_of(family, std::slice::from_ref(&large)),
+                defaults
+            );
+            let smaller = limits(r#"{"nodes":1,"parameters":0}"#.to_owned());
+            assert_eq!(
+                ast::resource_limits_of(family, &[smaller, large]),
+                ast::ResourceLimits {
+                    nodes: 1,
+                    parameters: 0,
+                    ..defaults
+                }
+            );
+        }
+    }
 }

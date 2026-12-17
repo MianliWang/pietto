@@ -71,8 +71,7 @@ use pyvalue::{PyInt, PyStr};
 
 use crate::_project::project_sql_emission::{diagnostic_value, failure_value, object};
 use crate::_project::project_sql_emission_contract::{
-    self as contract, Blocker, BlockerSubject, CODES, InputError, MAX_ARTIFACT_BYTES, MAX_NODES,
-    MAX_SQL_BYTES, Premise, PremiseScope,
+    self as contract, Blocker, BlockerSubject, CODES, InputError, PremiseScope, ResourceLimits,
 };
 use crate::_project::project_sql_emission_scopes::reference_source_ports;
 use crate::_project::project_sql_emission_suggestions::blocker_suggestion;
@@ -462,47 +461,6 @@ pub fn _key(span: &Span) -> (PyStr, i64, i64) {
 pub fn _fold(name: &str) -> String {
     // ASCII only, as SQLite folds identifiers.
     name.chars().map(|c| c.to_ascii_lowercase()).collect()
-}
-
-/// py: `_project/project_sqlite_emission.py:329`: the contract's resource limits (validated:
-/// known keys, positive ints) under the route's.
-pub fn _limits(premises: &[Arc<Premise>]) -> IndexMap<String, i64> {
-    let mut limits: IndexMap<String, i64> = [
-        ("sql_bytes", MAX_SQL_BYTES),
-        ("artifact_bytes", MAX_ARTIFACT_BYTES),
-        ("nodes", MAX_NODES),
-        ("parameters", PARAMETERS),
-        ("columns", COLUMNS),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value))
-    .collect();
-    for premise in premises {
-        if !matches!(premise.scope, PremiseScope::Statement) || premise.key != "resource_limits" {
-            continue;
-        }
-        let text = std::str::from_utf8(&premise.value).expect("canonical UTF-8");
-        let value = pyvalue::json_read::loads(
-            &PyStr::from(text),
-            &mut pyvalue::json_read::Hooks::default(),
-        )
-        .expect("canonical JSON");
-        let Value::Object(items) = value else {
-            continue;
-        };
-        for (key, value) in items {
-            let (Key::Str(key), Value::Int(value)) = (key, value) else {
-                continue;
-            };
-            let key = key.as_str().unwrap_or_default().to_owned();
-            if let Some(current) = limits.get_mut(&key)
-                && contract::int_cmp(&value, &PyInt::from(*current)).is_lt()
-            {
-                *current = value.decimal_unlimited().parse().expect("below a limit");
-            }
-        }
-    }
-    limits
 }
 
 /// py: `_project/project_sqlite_emission.py:345`: the connector's callee as written.
@@ -2088,7 +2046,7 @@ struct Checker<'a> {
 pub struct _Rules {
     sum_keys: BTreeSet<usize>,
     pub found: BTreeMap<u32, Arc<Blocker>>,
-    pub limits: IndexMap<String, i64>,
+    pub limits: ResourceLimits,
     pub source_map: Option<Arc<ProjectSQLSourceMap>>,
     pub assessment: Option<Arc<ProjectSQLTargetAssessmentVerification>>,
 }
@@ -2182,7 +2140,7 @@ impl _Rules {
                 fail_into(&found, 4.0, "PIE-B1003", detail, subject, None, vec![]);
             }
         }
-        let limits = _limits(premises);
+        let limits = ResourceLimits::route(COLUMNS, PARAMETERS).bound(premises);
         let plan = match &checked.plan {
             PlanOr::ProjectSQLPlan(plan) => plan,
             PlanOr::ProjectSQLPlanUnavailable(unavailable) => {
@@ -2275,7 +2233,7 @@ impl Checker<'_> {
         );
     }
 
-    fn run(mut self, limits: IndexMap<String, i64>) -> _Rules {
+    fn run(mut self, limits: ResourceLimits) -> _Rules {
         self.shape();
         self.windows();
         self.joins();
@@ -2976,7 +2934,7 @@ impl Checker<'_> {
     }
 
     /// py: line 1294
-    fn environment(&self, limits: &IndexMap<String, i64>) {
+    fn environment(&self, limits: &ResourceLimits) {
         let (plan, view) = (self.plan, &self.view);
         let computed = (plan.projections.iter())
             .any(|p| view.direct(view.expression(&p.expression)).is_none());
@@ -3003,7 +2961,7 @@ impl Checker<'_> {
                 self.fail_at(rule, "PIE-B1005", &format!("{key}_declaration_mismatch"));
             }
         }
-        if self.reads.len() as i64 > limits["parameters"] {
+        if self.reads.len() as i64 > limits.parameters {
             self.fail_at(19.0, "PIE-B1007", "parameter_occurrence_limit");
         }
         if plan.sources.is_empty() && !plan.values_bodies.is_empty() {
@@ -3042,16 +3000,16 @@ impl Checker<'_> {
         if plan
             .sources
             .iter()
-            .any(|s| _ports(plan, s).len() as i64 > limits["columns"])
+            .any(|s| _ports(plan, s).len() as i64 > limits.columns)
             || plan
                 .values_bodies
                 .iter()
-                .any(|b| b.columns.len() as i64 > limits["columns"])
-            || tuple_width > limits["columns"]
-            || plan.exports.len() as i64 > limits["columns"]
-            || (ranks > 0 && (view.ports.len() + ranks) as i64 > limits["columns"])
+                .any(|b| b.columns.len() as i64 > limits.columns)
+            || tuple_width > limits.columns
+            || plan.exports.len() as i64 > limits.columns
+            || (ranks > 0 && (view.ports.len() + ranks) as i64 > limits.columns)
             || plan.joins.len() as i64 >= _INPUTS
-            || nodes > limits["nodes"]
+            || nodes > limits.nodes
             || depth + tuple_width > DEPTH
         {
             self.fail_at(20.0, "PIE-B1007", "generated_structure_limit");
@@ -4777,7 +4735,7 @@ pub fn emit_sqlite_sql(
         _ => return blocked("PIE-B1008", "plan_ast_correspondence"),
     };
     let (sql, tokens) = render(&statement);
-    if sql.len() as i64 > rules.limits["sql_bytes"] {
+    if sql.len() as i64 > rules.limits.sql_bytes {
         return blocked("PIE-B1007", "sql_byte_limit");
     }
     let mut artifact = SQLiteArtifact {
@@ -4797,7 +4755,7 @@ pub fn emit_sqlite_sql(
     if !verify_artifact(&artifact) {
         return blocked("PIE-B1008", "artifact_correspondence");
     }
-    if artifact.document.len() as i64 > rules.limits["artifact_bytes"] {
+    if artifact.document.len() as i64 > rules.limits.artifact_bytes {
         return blocked("PIE-B1007", "public_artifact_byte_limit");
     }
     Arc::new(SQLiteEmission {

@@ -11,6 +11,8 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use crate::_project::project_sql_emission_contract::{get_member as object_get, retained_json};
+
 /// py: `_project/project_sql_emission_rows.py:28`
 pub const ARITHMETIC: &[&str] = &["+", "-", "*", "/", "%"];
 
@@ -9276,19 +9278,16 @@ pub fn block_read_column(target: &SQLBlockTarget) -> Option<(String, std::sync::
 }
 
 /// py: `_project/project_sql_emission_rows.py:6570`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn signed_range(storage: &Dict) -> Option<(i64, i64)> {
     let _frame = crate::frames::enter("signed_range");
-    let kind = storage.get("kind").expect("storage[\"kind\"]");
-    let bits = INT_WIDTHS
-        .iter()
-        .find(|(k, _)| str_is(kind, k))
-        .map(|(_, bits)| *bits)?;
+    let bits = int_width(storage.get("kind")?)?;
     let half = 1i128 << (bits - 1);
     Some(((-half) as i64, (half - 1) as i64))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6577`
-/// shortcut: `int(domain["min"])` within i64 (every domain this crate writes is); a wider text panics, upgrade to PyInt bounds if one appears.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn int_bounds(realization: &Realization) -> Option<(i64, i64)> {
     let domain = &realization.domain;
     if realization.tag != "Int"
@@ -9298,14 +9297,11 @@ pub fn int_bounds(realization: &Realization) -> Option<(i64, i64)> {
     {
         return None;
     }
-    let number = |key: &str| match domain.get(key).expect("domain[key]") {
-        pyvalue::json::Value::Str(text) => text
-            .as_str()
-            .and_then(|t| t.parse().ok())
-            .expect("int(text)"),
-        other => int_of(other).expect("int(value)"),
+    let number = |key: &str| match domain.get(key)? {
+        pyvalue::json::Value::Str(text) => text.as_str()?.parse().ok(),
+        other => int_of(other),
     };
-    Some((number("min"), number("max")))
+    Some((number("min")?, number("max")?))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6584`
@@ -9355,6 +9351,7 @@ pub fn value_nullable(
 
 /// py: `_project/project_sql_emission_rows.py:6624`
 /// The physical realization the accepted contract already fixed for one field.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn field_realization(
     field: &crate::_project::project_sql_emission_contract::BoundField,
 ) -> Option<std::sync::Arc<Realization>> {
@@ -9368,35 +9365,16 @@ pub fn field_realization(
             &f.evidence.resolved_type
         }
     };
-    // `json.loads` raises before the kind test; the contract reader already accepted these bytes.
-    let text = std::str::from_utf8(&field.representation).expect("UTF-8 representation");
-    let value = json_value(text).expect("json.loads(field.representation)");
     if logical.kind != ProjectResolvedTypeKind::Builtin {
         return None;
     }
-    let member = |key: &str| object_get(&value, key).expect("value[key]");
-    let object = |key: &str| match member(key) {
-        pyvalue::json::Value::Object(pairs) => pairs
-            .iter()
-            .map(|(k, v)| match k {
-                pyvalue::json::Key::Str(k) => (k.as_str().expect("str key").to_owned(), v.clone()),
-                other => panic!("dict key {other:?}"),
-            })
-            .collect::<Dict>(),
-        other => panic!("a validated representation's {key} is a dict, not {other:?}"),
-    };
-    let nullable = match member("nullable") {
-        pyvalue::json::Value::Bool(b) => crate::py::BoolOrStr::Bool(*b),
-        pyvalue::json::Value::Str(s) => {
-            crate::py::BoolOrStr::Str(s.as_str().expect("str").to_owned())
-        }
-        other => panic!("a validated representation's nullable is a bool, not {other:?}"),
-    };
+    let value = retained_json(&field.representation)?;
+    let (storage, nullable, domain) = representation_parts(&value)?;
     source_realization(&std::sync::Arc::new(Realization::new(
         &logical.name,
-        object("storage"),
+        storage,
         nullable,
-        object("domain"),
+        domain,
         None,
     )))
 }
@@ -9421,32 +9399,37 @@ fn caught<T>(raised: pietto_plan::_project::project_sql_plan::Raised) -> Option<
     }
 }
 
-/// A validated representation's `storage`, `nullable` and `domain`.
-pub fn representation_parts(value: &pyvalue::json::Value) -> (Dict, crate::py::BoolOrStr, Dict) {
-    let member = |key: &str| object_get(value, key).expect("described[key]");
-    let object = |key: &str| match member(key) {
-        pyvalue::json::Value::Object(pairs) => pairs
+/// Read storage and domain together. Neither a missing part nor a malformed one
+/// supplies evidence for a field or literal.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn representation_parts(
+    value: &pyvalue::json::Value,
+) -> Option<(Dict, crate::py::BoolOrStr, Dict)> {
+    use pyvalue::json::{Key, Value};
+    let object = |key: &str| {
+        let Value::Object(pairs) = object_get(value, key)? else {
+            return None;
+        };
+        pairs
             .iter()
-            .map(|(k, v)| match k {
-                pyvalue::json::Key::Str(k) => (k.as_str().expect("str key").to_owned(), v.clone()),
-                other => panic!("dict key {other:?}"),
+            .map(|(k, v)| {
+                let Key::Str(k) = k else { return None };
+                Some((k.as_str()?.to_owned(), v.clone()))
             })
-            .collect::<Dict>(),
-        other => panic!("a representation's {key} is a dict, not {other:?}"),
+            .collect::<Option<Dict>>()
     };
-    let nullable = match member("nullable") {
-        pyvalue::json::Value::Bool(b) => crate::py::BoolOrStr::Bool(*b),
-        pyvalue::json::Value::Str(s) => {
-            crate::py::BoolOrStr::Str(s.as_str().expect("str").to_owned())
-        }
-        other => panic!("a representation's nullable is a bool, not {other:?}"),
+    let nullable = match object_get(value, "nullable")? {
+        Value::Bool(b) => crate::py::BoolOrStr::Bool(*b),
+        Value::Str(s) => crate::py::BoolOrStr::Str(s.as_str()?.to_owned()),
+        _ => return None,
     };
-    (object("storage"), nullable, object("domain"))
+    Some((object("storage")?, nullable, object("domain")?))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6635`
 /// The realization of a constant chain (a typed NULL, or a literal or bound literal under
 /// its signs).
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn constant_realization(
     ast: &Ast,
     value: &RowValue,
@@ -9459,13 +9442,16 @@ pub fn constant_realization(
     use pietto_plan::_project::project_sql_plan::Raised;
     use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as C;
     use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
-    let constant = constant_of(value).expect("constant_realization of a constant row value");
+    let constant =
+        constant_of(value).ok_or_else(|| Raised::value_error("expected a constant row value"))?;
     let original = match &constant {
         C::SQLNull(null) => {
-            let value_type = null
-                .original
-                .value_type()
-                .expect("AttributeError: 'NoneType' object has no attribute 'kind'");
+            let value_type = null.original.value_type().ok_or_else(|| {
+                Raised::new(
+                    "AttributeError",
+                    "'NoneType' object has no attribute 'kind'",
+                )
+            })?;
             if value_type.kind != ValueTypeKind::Known
                 || value_type.resolved_type.kind != TypeKind::Builtin
                 || value_type.nullability != EffectiveNullability::Nullable
@@ -9488,32 +9474,32 @@ pub fn constant_realization(
     };
     crate::frames::peak(&["representation", "result_value", "value_nodes"]);
     let described = representation(ast, &constant, family)?;
-    let tag = tag_of(ast, original)
-        .expect("assert tag is not None")
-        .to_owned();
+    let tag = tag_of(ast, original).ok_or_else(|| Raised::value_error("missing constant type"))?;
     let result = result_value(ast, &constant)?;
-    let (storage, nullable, domain) = representation_parts(&described);
-    let proven = match (tag.as_str(), &result) {
+    let (storage, nullable, domain) = representation_parts(&described)
+        .ok_or_else(|| Raised::value_error("invalid literal representation"))?;
+    let proven = match (tag, &result) {
         ("Int", PyValue::Int(n)) => {
             let n: i64 = n
                 .decimal_unlimited()
                 .parse()
-                .expect("literal_representation bounds an Int literal to its storage");
+                .map_err(|_| Raised::value_error("integer literal outside its storage"))?;
             Some((n, n))
         }
         _ => None,
     };
     Ok(std::sync::Arc::new(Realization::new(
-        &tag, storage, nullable, domain, proven,
+        tag, storage, nullable, domain, proven,
     )))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6663`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _arithmetic_storage(family: &str, left: &Realization, right: &Realization) -> Option<Dict> {
     if family == "mysql" {
         return Some(dict(&[("kind", "my_signed_int")]));
     }
-    let bits = |r: &Realization| int_width(r.storage.get("kind").expect("storage[\"kind\"]"));
+    let bits = |r: &Realization| int_width(r.storage.get("kind")?);
     let (left_bits, right_bits) = (bits(left)?, bits(right)?);
     let kind = match left_bits.max(right_bits) {
         16 => "pg_int2",
@@ -14659,17 +14645,6 @@ fn json_value(text: &str) -> Option<pyvalue::json::Value> {
         &mut pyvalue::json_read::Hooks::default(),
     )
     .ok()
-}
-
-/// `value.get(key)` of a JSON object (None for another value or a missing key).
-fn object_get<'a>(value: &'a pyvalue::json::Value, key: &str) -> Option<&'a pyvalue::json::Value> {
-    match value {
-        pyvalue::json::Value::Object(pairs) => pairs
-            .iter()
-            .find(|(k, _)| matches!(k, pyvalue::json::Key::Str(s) if s.as_str() == Some(key)))
-            .map(|(_, v)| v),
-        _ => None,
-    }
 }
 
 /// Opaque `Debug` for the nodes that hold plan values (the plan's types have none).

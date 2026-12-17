@@ -1,8 +1,6 @@
-//! Mirror of `pietto._project.module_attribution` (`src/pietto/_project/module_attribution.py`, 3555 lines; Pietto 191f0eed).
-//!
-//! Python's exact-type checks (`TypeError`) hold by construction; value invariants
-//! in the builder and resolution checks return Python errors. Some internal carrier
-//! constructors still assert invariants inherited from the original implementation.
+//! Attribute each reference, dependency and row lineage to its exact module evidence.
+//! Invalid evidence returns through the same error path as the builder's root checks.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -221,16 +219,6 @@ impl Ord for ProjectModuleProjectionKind {
     }
 }
 
-fn _position(value: i64, label: &str) {
-    _validate_position(value, label);
-}
-
-fn _module_path(path: &pyvalue::PyStr) {
-    if let Err(error) = ProjectModuleIdentity::new(path) {
-        panic!("{error:?}");
-    }
-}
-
 /// py: `_project/module_attribution.py:165`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectModuleImportOccurrenceIdentity {
@@ -242,12 +230,14 @@ pub struct ProjectModuleImportOccurrenceIdentity {
 }
 impl ProjectModuleImportOccurrenceIdentity {
     /// py: line 174
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.exported_name.is_empty() {
-            panic!("ValueError: Import occurrence requires an exported name.");
+            return Err(attribution_error(
+                "Import occurrence requires an exported name.",
+            ));
         }
-        _position(self.module_statement_position, "import statement");
-        _position(self.item_position, "import item");
+        _validate_position(self.module_statement_position, "import statement")?;
+        _validate_position(self.item_position, "import item")
     }
 }
 
@@ -263,13 +253,15 @@ pub struct ProjectModuleFacadeOccurrenceIdentity {
 }
 impl ProjectModuleFacadeOccurrenceIdentity {
     /// py: line 198
-    pub fn __post_init__(&self) {
-        _module_path(&self.owning_module_path);
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        ProjectModuleIdentity::new(&self.owning_module_path)?;
         if self.exposed_name.is_empty() {
-            panic!("ValueError: Facade occurrence requires an exposed name.");
+            return Err(attribution_error(
+                "Facade occurrence requires an exposed name.",
+            ));
         }
-        _position(self.module_statement_position, "export statement");
-        _position(self.item_position, "export item");
+        _validate_position(self.module_statement_position, "export statement")?;
+        _validate_position(self.item_position, "export item")
     }
 }
 
@@ -285,18 +277,18 @@ impl ProjectModuleReferenceOccurrenceIdentity {
         owner: Arc<ProjectDeclarationOccurrenceIdentity>,
         role: ProjectModuleReferenceRole,
         member_position: i64,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             owner,
             role,
             member_position,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 218
-    pub fn __post_init__(&self) {
-        _position(self.member_position, "reference member");
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        _validate_position(self.member_position, "reference member")
     }
 }
 
@@ -313,19 +305,21 @@ impl ProjectModuleRelationOutputFieldAttribution {
         identity: Arc<ProjectModuleRowFieldIdentity>,
         relation: Arc<ProjectModuleRelationSemanticFacts>,
         semantic_field: Arc<ProjectRowField>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             identity,
             relation,
             semantic_field,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 238
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.identity.kind != ProjectModuleRowFieldKind::RelationOutput {
-            panic!("TypeError: Relation output attribution requires an exact output identity.");
+            return Err(type_error(
+                "Relation output attribution requires an exact output identity.",
+            ));
         }
         let schema = self.relation.state.schema.as_ref();
         let (true, ProjectRelationRowSchemaStatus::Concrete, Some(schema), true) = (
@@ -334,7 +328,9 @@ impl ProjectModuleRelationOutputFieldAttribution {
             schema,
             _declaration_identity(&self.relation.owner) == self.identity.owner,
         ) else {
-            panic!("ValueError: Relation output attribution requires one concrete relation owner.");
+            return Err(attribution_error(
+                "Relation output attribution requires one concrete relation owner.",
+            ));
         };
         let position = self.identity.field_position as usize;
         if !schema
@@ -343,8 +339,11 @@ impl ProjectModuleRelationOutputFieldAttribution {
             .is_some_and(|(_, field)| Arc::ptr_eq(field, &self.semantic_field))
             || self.identity.name != self.semantic_field.name
         {
-            panic!("ValueError: Relation output identity must retain exact semantic field order.");
+            return Err(attribution_error(
+                "Relation output identity must retain exact semantic field order.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -374,11 +373,11 @@ pub struct ProjectModuleImportAttribution {
 py_eq!(ProjectModuleImportAttribution; hash; identity);
 impl ProjectModuleImportAttribution {
     /// py: line 307 (holds by construction)
-    pub fn new(request: &Arc<ProjectModuleImportRequest>) -> Arc<Self> {
-        Arc::new(Self {
-            identity: _import_identity(request),
+    pub fn new(request: &Arc<ProjectModuleImportRequest>) -> Result<Arc<Self>, PyError> {
+        Ok(Arc::new(Self {
+            identity: _import_identity(request)?,
             request: request.clone(),
-        })
+        }))
     }
 }
 
@@ -394,14 +393,17 @@ pub struct ProjectModuleFacadeAttribution {
 py_eq!(ProjectModuleFacadeAttribution; hash; identity, origin, target_identity, target_occurrence);
 impl ProjectModuleFacadeAttribution {
     /// py: line 330
-    pub fn __post_init__(&self) {
-        if *_facade_identity(&self.entry) != *self.identity
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        if *_facade_identity(&self.entry)? != *self.identity
             || self.entry.origin != self.origin
             || self.entry.target_identity != self.target_identity
             || self.target_occurrence.identity != self.target_identity
         {
-            panic!("ValueError: Facade attribution evidence does not match.");
+            return Err(attribution_error(
+                "Facade attribution evidence does not match.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -442,25 +444,27 @@ impl ProjectModuleReferenceAttribution {
         member_position: i64,
         owner_occurrence: &Arc<ProjectDeclarationOccurrence>,
         site: _ReferenceSite,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             identity: ProjectModuleReferenceOccurrenceIdentity::new(
                 owner.clone(),
                 role,
                 member_position,
-            ),
+            )?,
             owner_occurrence: owner_occurrence.clone(),
             site,
         };
-        value.__post_init__(ast);
-        Arc::new(value)
+        value.__post_init__(ast)?;
+        Ok(Arc::new(value))
     }
     /// py: line 365
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
         if _declaration_identity(&self.owner_occurrence) != self.identity.owner {
-            panic!("ValueError: Reference attribution owner evidence does not match.");
+            return Err(attribution_error(
+                "Reference attribution owner evidence does not match.",
+            ));
         }
-        _validate_reference_site(ast, &self.identity, &self.owner_occurrence, &self.site);
+        _validate_reference_site(ast, &self.identity, &self.owner_occurrence, &self.site)
     }
 }
 
@@ -474,7 +478,7 @@ pub struct ProjectModuleAccessHop {
 }
 impl ProjectModuleAccessHop {
     /// py: line 388
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         let binding = &self.import_occurrence.binding_identity;
         let facade = &self.facade_occurrence;
         if facade.owning_module_path != self.import_occurrence.target_module_path.as_str()
@@ -484,8 +488,11 @@ impl ProjectModuleAccessHop {
             || self.target_identity.namespace != facade.namespace
             || self.target_identity.declaration_kind != facade.declaration_kind
         {
-            panic!("ValueError: Access hop identities do not form one direct route.");
+            return Err(attribution_error(
+                "Access hop identities do not form one direct route.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -503,39 +510,55 @@ pub struct ProjectModuleOriginPath {
 }
 impl ProjectModuleOriginPath {
     /// py: line 423
-    pub fn __post_init__(&self) {
-        _module_path(&self.owning_module_path);
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        ProjectModuleIdentity::new(&self.owning_module_path)?;
         if self.local_name.is_empty() {
-            panic!("ValueError: Origin path requires a local lookup name.");
-        }
-        if self.local_occurrence.is_none() == self.import_occurrence.is_none() {
-            panic!("ValueError: Origin path requires exactly one local source.");
+            return Err(attribution_error(
+                "Origin path requires a local lookup name.",
+            ));
         }
         let target = &self.target_occurrence.identity;
-        if target.namespace != self.namespace || target.declaration_kind != self.declaration_kind {
-            panic!("ValueError: Origin path target namespace or kind mismatch.");
-        }
-        if let Some(local) = &self.local_occurrence {
-            if *local != self.target_occurrence
-                || target.module_path != self.owning_module_path
-                || target.declared_name != self.local_name
-                || !self.hops.is_empty()
-            {
-                panic!("ValueError: Local origin path must be one exact self path.");
+        let imported = match (&self.local_occurrence, &self.import_occurrence) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(attribution_error(
+                    "Origin path requires exactly one local source.",
+                ));
             }
-            return;
-        }
-        let imported = self.import_occurrence.as_ref().expect("checked above");
+            _ if target.namespace != self.namespace
+                || target.declaration_kind != self.declaration_kind =>
+            {
+                return Err(attribution_error(
+                    "Origin path target namespace or kind mismatch.",
+                ));
+            }
+            (Some(local), None) => {
+                if *local != self.target_occurrence
+                    || target.module_path != self.owning_module_path
+                    || target.declared_name != self.local_name
+                    || !self.hops.is_empty()
+                {
+                    return Err(attribution_error(
+                        "Local origin path must be one exact self path.",
+                    ));
+                }
+                return Ok(());
+            }
+            (None, Some(imported)) => imported,
+        };
         let binding = &imported.binding_identity;
         if binding.owning_module_path != self.owning_module_path
             || binding.namespace != self.namespace
             || binding.declaration_kind != self.declaration_kind
             || binding.local_binding_name != self.local_name
-            || self.hops.is_empty()
-            || self.hops[0].import_occurrence != *imported
+            || self
+                .hops
+                .first()
+                .is_none_or(|first| first.import_occurrence != *imported)
             || self.hops.iter().any(|hop| hop.target_identity != *target)
         {
-            panic!("ValueError: Imported origin path does not match its local binding.");
+            return Err(attribution_error(
+                "Imported origin path does not match its local binding.",
+            ));
         }
         for pair in self.hops.windows(2) {
             let (current, following) = (&pair[0], &pair[1]);
@@ -551,15 +574,20 @@ impl ProjectModuleOriginPath {
                     .local_binding_name
                     != current.facade_occurrence.exposed_name
             {
-                panic!("ValueError: Origin path re-export hops are not contiguous.");
+                return Err(attribution_error(
+                    "Origin path re-export hops are not contiguous.",
+                ));
             }
         }
-        let last = self.hops.last().expect("checked above");
-        if last.facade_origin != ProjectModuleExportEntryOrigin::LocalDeclaration
-            || last.facade_occurrence.owning_module_path != target.module_path
-        {
-            panic!("ValueError: Imported origin path must terminate at a local facade.");
+        if self.hops.last().is_none_or(|last| {
+            last.facade_origin != ProjectModuleExportEntryOrigin::LocalDeclaration
+                || last.facade_occurrence.owning_module_path != target.module_path
+        }) {
+            return Err(attribution_error(
+                "Imported origin path must terminate at a local facade.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -575,22 +603,25 @@ impl ProjectModuleReferenceProvenanceHop {
         reference: Arc<ProjectModuleReferenceOccurrenceIdentity>,
         target: Arc<ProjectDeclarationOccurrenceIdentity>,
         origin: Arc<ProjectModuleOriginPath>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             reference,
             target,
             origin,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 492
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.origin.target_occurrence != self.target
             || self.origin.owning_module_path != self.reference.owner.identity.module_path
         {
-            panic!("ValueError: Provenance hop target and origin disagree.");
+            return Err(attribution_error(
+                "Provenance hop target and origin disagree.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -610,7 +641,7 @@ impl ProjectModuleReferenceProvenancePath {
         terminal_builtin: Option<String>,
         terminal_reference: Option<Arc<ProjectModuleReferenceOccurrenceIdentity>>,
         terminal_target: Option<Arc<ProjectDeclarationOccurrenceIdentity>>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             reference,
             hops,
@@ -618,54 +649,75 @@ impl ProjectModuleReferenceProvenancePath {
             terminal_reference,
             terminal_target,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 517
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.terminal_builtin.is_none() == self.terminal_target.is_none() {
-            panic!("ValueError: Provenance path requires exactly one terminal.");
+            return Err(attribution_error(
+                "Provenance path requires exactly one terminal.",
+            ));
         }
         if let Some(builtin) = &self.terminal_builtin {
             if !_PROJECT_BUILTIN_TYPE_NAMES.contains(&builtin.as_str()) {
-                panic!("ValueError: Provenance builtin terminal must be canonical.");
+                return Err(attribution_error(
+                    "Provenance builtin terminal must be canonical.",
+                ));
             }
             if self.terminal_reference.is_none() {
-                panic!("TypeError: Builtin provenance requires its terminal reference.");
+                return Err(type_error(
+                    "Builtin provenance requires its terminal reference.",
+                ));
             }
         } else if self.terminal_reference.is_some() {
-            panic!("ValueError: Nominal provenance forbids a builtin reference.");
+            return Err(attribution_error(
+                "Nominal provenance forbids a builtin reference.",
+            ));
         }
         if let (Some(first), Some(last)) = (self.hops.first(), self.hops.last()) {
             if first.reference != self.reference {
-                panic!("ValueError: Provenance path must start at its reference.");
+                return Err(attribution_error(
+                    "Provenance path must start at its reference.",
+                ));
             }
             if self
                 .hops
                 .windows(2)
                 .any(|pair| pair[1].reference.owner != pair[0].target)
             {
-                panic!("ValueError: Provenance alias hops are not contiguous.");
+                return Err(attribution_error(
+                    "Provenance alias hops are not contiguous.",
+                ));
             }
             if self
                 .terminal_target
                 .as_ref()
                 .is_some_and(|target| last.target != *target)
             {
-                panic!("ValueError: Provenance nominal terminal is not the final hop.");
+                return Err(attribution_error(
+                    "Provenance nominal terminal is not the final hop.",
+                ));
             }
             if self
                 .terminal_reference
                 .as_ref()
                 .is_some_and(|reference| reference.owner != last.target)
             {
-                panic!("ValueError: Builtin provenance terminal is not contiguous.");
+                return Err(attribution_error(
+                    "Builtin provenance terminal is not contiguous.",
+                ));
             }
         } else if self.terminal_target.is_some() {
-            panic!("ValueError: Nominal provenance terminal requires a hop.");
+            return Err(attribution_error(
+                "Nominal provenance terminal requires a hop.",
+            ));
         } else if self.terminal_reference.as_ref() != Some(&self.reference) {
-            panic!("ValueError: Direct builtin provenance must retain its reference.");
+            return Err(attribution_error(
+                "Direct builtin provenance must retain its reference.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -694,12 +746,15 @@ pub struct ProjectModuleImportDependencyFact {
 }
 impl ProjectModuleImportDependencyFact {
     /// py: line 594
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.import_occurrence.binding_identity.owning_module_path != self.origin.path
             || self.target.path != self.import_occurrence.target_module_path.as_str()
         {
-            panic!("ValueError: Module dependency endpoints do not match evidence.");
+            return Err(attribution_error(
+                "Module dependency endpoints do not match evidence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -719,7 +774,7 @@ impl ProjectModuleDependencyFact {
         target_declaration: Option<Arc<ProjectDeclarationOccurrenceIdentity>>,
         target_row_field: Option<Arc<ProjectModuleRowFieldIdentity>>,
         origin_path: Arc<ProjectModuleOriginPath>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             kind,
             reference,
@@ -727,34 +782,45 @@ impl ProjectModuleDependencyFact {
             target_row_field,
             origin_path: Some(origin_path),
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 620
-    pub fn __post_init__(&self) {
-        if self.target_declaration.is_none() == self.target_row_field.is_none() {
-            panic!("ValueError: Dependency fact requires exactly one target domain.");
-        }
-        if self.kind == ProjectModuleDependencyKind::RowFieldReference {
-            if self.target_row_field.is_none() {
-                panic!("ValueError: Row dependency requires a row-field target.");
-            }
-        } else if self.target_declaration.is_none() {
-            panic!("ValueError: Nominal dependency requires a declaration target.");
-        }
-        let Some(origin_path) = &self.origin_path else {
-            panic!("ValueError: Concrete dependency requires its exact origin path.");
-        };
+    pub fn __post_init__(&self) -> Result<(), PyError> {
+        let row = self.kind == ProjectModuleDependencyKind::RowFieldReference;
         let target_owner = match (&self.target_declaration, &self.target_row_field) {
-            (Some(declaration), _) => declaration,
-            (None, Some(field)) => &field.owner,
-            (None, None) => unreachable!(),
+            (Some(declaration), None) if !row => declaration,
+            (None, Some(field)) if row => &field.owner,
+            (Some(_), None) => {
+                return Err(attribution_error(
+                    "Row dependency requires a row-field target.",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(attribution_error(
+                    "Nominal dependency requires a declaration target.",
+                ));
+            }
+            _ => {
+                return Err(attribution_error(
+                    "Dependency fact requires exactly one target domain.",
+                ));
+            }
         };
+        let Some(origin_path) = &self.origin_path else {
+            return Err(attribution_error(
+                "Concrete dependency requires its exact origin path.",
+            ));
+        };
+
         if origin_path.target_occurrence != *target_owner
             || origin_path.owning_module_path != self.reference.owner.identity.module_path
         {
-            panic!("ValueError: Dependency target and origin path disagree.");
+            return Err(attribution_error(
+                "Dependency target and origin path disagree.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -767,12 +833,14 @@ pub struct ProjectModuleSourceFieldOrigin {
 }
 impl ProjectModuleSourceFieldOrigin {
     /// py: line 655
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.source_field.kind != ProjectModuleRowFieldKind::SourceField {
-            panic!("TypeError: Source field origin requires a source-row field.");
+            return Err(type_error(
+                "Source field origin requires a source-row field.",
+            ));
         }
         if self.shape_field.kind != ProjectModuleRowFieldKind::ShapeField {
-            panic!("TypeError: Source field origin requires a shape field.");
+            return Err(type_error("Source field origin requires a shape field."));
         }
         let provenance = &self.source_shape_provenance;
         if provenance.reference.owner != self.source_field.owner
@@ -781,8 +849,11 @@ impl ProjectModuleSourceFieldOrigin {
             || self.source_field.field_position != self.shape_field.field_position
             || self.source_field.name != self.shape_field.name
         {
-            panic!("ValueError: Source and shape field origin facts do not align.");
+            return Err(attribution_error(
+                "Source and shape field origin facts do not align.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -797,20 +868,25 @@ pub struct ProjectModuleRowLineageHop {
 }
 impl ProjectModuleRowLineageHop {
     /// py: line 690
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.reference.role != ProjectModuleReferenceRole::RowField {
-            panic!("TypeError: Row lineage hop requires a row-field reference.");
+            return Err(type_error(
+                "Row lineage hop requires a row-field reference.",
+            ));
         }
         if self.output_field.kind != ProjectModuleRowFieldKind::RelationOutput {
-            panic!("TypeError: Row lineage hop requires a relation output.");
+            return Err(type_error("Row lineage hop requires a relation output."));
         }
         if self.reference.owner != self.output_field.owner
             || self.reference.member_position != self.output_field.field_position
             || self.relation_origin.target_occurrence != self.upstream_field.owner
             || self.relation_origin.owning_module_path != self.reference.owner.identity.module_path
         {
-            panic!("ValueError: Row lineage hop occurrence identities do not align.");
+            return Err(attribution_error(
+                "Row lineage hop occurrence identities do not align.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -823,29 +899,36 @@ pub struct ProjectModuleRowLineagePath {
 }
 impl ProjectModuleRowLineagePath {
     /// py: line 723
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.root_field.kind != ProjectModuleRowFieldKind::SourceField {
-            panic!("TypeError: Row lineage path requires a source-field root.");
+            return Err(type_error("Row lineage path requires a source-field root."));
         }
         let (Some(first), Some(last)) = (self.hops.first(), self.hops.last()) else {
             if self.output_field != self.root_field {
-                panic!("ValueError: Zero-hop lineage must be its source-field root.");
+                return Err(attribution_error(
+                    "Zero-hop lineage must be its source-field root.",
+                ));
             }
-            return;
+            return Ok(());
         };
         if first.output_field != self.output_field {
-            panic!("ValueError: Row lineage path must start at its output field.");
+            return Err(attribution_error(
+                "Row lineage path must start at its output field.",
+            ));
         }
         if self
             .hops
             .windows(2)
             .any(|pair| pair[0].upstream_field != pair[1].output_field)
         {
-            panic!("ValueError: Row lineage hops are not contiguous.");
+            return Err(attribution_error("Row lineage hops are not contiguous."));
         }
         if last.upstream_field != self.root_field {
-            panic!("ValueError: Row lineage path must terminate at its root field.");
+            return Err(attribution_error(
+                "Row lineage path must terminate at its root field.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -857,18 +940,23 @@ pub struct ProjectModuleRowFieldLineage {
 }
 impl ProjectModuleRowFieldLineage {
     /// py: line 751
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.paths.is_empty()
             || self
                 .paths
                 .iter()
                 .any(|path| path.output_field != self.field)
         {
-            panic!("ValueError: Concrete row field lineage requires complete paths.");
+            return Err(attribution_error(
+                "Concrete row field lineage requires complete paths.",
+            ));
         }
         if self.paths.iter().collect::<HashSet<_>>().len() != self.paths.len() {
-            panic!("ValueError: Row field lineage forbids duplicate exact paths.");
+            return Err(attribution_error(
+                "Row field lineage forbids duplicate exact paths.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -882,30 +970,39 @@ pub struct ProjectModuleRelationLineage {
 }
 impl ProjectModuleRelationLineage {
     /// py: line 772
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !_RELATION_KINDS.contains(&self.owner.identity.declaration_kind) {
-            panic!("TypeError: Relation lineage requires a relation occurrence.");
+            return Err(type_error(
+                "Relation lineage requires a relation occurrence.",
+            ));
         }
         if self.status != ProjectRelationRowSchemaStatus::Concrete {
             if !self.fields.is_empty() {
-                panic!("ValueError: Non-concrete relation lineage must be empty.");
+                return Err(attribution_error(
+                    "Non-concrete relation lineage must be empty.",
+                ));
             }
-            return;
+            return Ok(());
         }
         if self
             .fields
             .iter()
             .any(|field| field.field.owner != self.owner)
         {
-            panic!("ValueError: Relation lineage fields must belong to its owner.");
+            return Err(attribution_error(
+                "Relation lineage fields must belong to its owner.",
+            ));
         }
         if self
             .fields
             .windows(2)
             .any(|pair| pair[0].field.field_position >= pair[1].field.field_position)
         {
-            panic!("ValueError: Relation lineage fields must be unique and ordered.");
+            return Err(attribution_error(
+                "Relation lineage fields must be unique and ordered.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -1020,10 +1117,7 @@ impl ProjectModuleAttributionFactSet {
     /// constructor, `_build_project_module_attribution_fact_set`), so Python's re-verification
     /// of those collections against the same authority is not repeated; the lookup indexes
     /// are built here.
-    pub fn new(
-        binding_authority: Arc<ProjectModuleBindingEnvironmentSet>,
-        authority: Arc<_ProjectModuleAttributionAuthority>,
-    ) -> Arc<Self> {
+    fn new(authority: Arc<_ProjectModuleAttributionAuthority>) -> Arc<Self> {
         let (
             declarations,
             imports,
@@ -1037,9 +1131,7 @@ impl ProjectModuleAttributionFactSet {
             relation_output_fields,
             row_lineages,
         ) = authority.collections.clone();
-        if !Arc::ptr_eq(&authority.binding_authority, &binding_authority) {
-            panic!("ValueError: Attribution fact set must retain exact binding authority.");
-        }
+
         let mut declaration_occurrences = IndexMap::new();
         for value in &declarations {
             declaration_occurrences.insert(value.identity.clone(), value.occurrence.clone());
@@ -1078,7 +1170,7 @@ impl ProjectModuleAttributionFactSet {
                 item.identity.clone()
             }),
             _row_lineages_by_owner: _bucket(&row_lineages, |item| item.owner.clone()),
-            binding_authority,
+            binding_authority: authority.binding_authority.clone(),
             _authority: authority,
             declarations,
             imports,
@@ -1096,9 +1188,11 @@ impl ProjectModuleAttributionFactSet {
     /// py: line 1003, the checks `new` skips (its collections are the authority's canonical ones
     /// by construction): a copy with replaced fields (Python's `dataclasses.replace`) runs them.
     /// The exact-type checks (`_require_tuple`, the authority types) are the field types here.
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !Arc::ptr_eq(&self._authority.binding_authority, &self.binding_authority) {
-            panic!("ValueError: Attribution fact set must retain exact binding authority.");
+            return Err(attribution_error(
+                "Attribution fact set must retain exact binding authority.",
+            ));
         }
         fn repeats<T: std::hash::Hash + Eq>(values: &[T]) -> bool {
             values.iter().collect::<HashSet<_>>().len() != values.len()
@@ -1120,7 +1214,9 @@ impl ProjectModuleAttributionFactSet {
             (repeats(&self.row_lineages), "row lineages"),
         ] {
             if repeated {
-                panic!("ValueError: Fact-set {label} must not repeat exact facts.");
+                return Err(attribution_error(format!(
+                    "Fact-set {label} must not repeat exact facts."
+                )));
             }
         }
         fn keys<T, K>(values: &[Arc<T>], key: impl Fn(&T) -> &K) -> Vec<&K> {
@@ -1155,7 +1251,9 @@ impl ProjectModuleAttributionFactSet {
             ),
         ] {
             if repeated {
-                panic!("ValueError: Fact-set {label} identities must be unique.");
+                return Err(attribution_error(format!(
+                    "Fact-set {label} identities must be unique."
+                )));
             }
         }
         // Relation lets own references and outputs but are not declarations.
@@ -1188,25 +1286,35 @@ impl ProjectModuleAttributionFactSet {
         if (self.relation_output_fields.iter())
             .any(|item| !declaration_ids.contains(&item.identity.owner))
         {
-            panic!("ValueError: Relation output field owner must be a declaration attribution.");
+            return Err(attribution_error(
+                "Relation output field owner must be a declaration attribution.",
+            ));
         }
         if (self.facades.iter()).any(|item| !declaration_ids.contains(&item.target_occurrence)) {
-            panic!("ValueError: Facade attribution target must be a declaration.");
+            return Err(attribution_error(
+                "Facade attribution target must be a declaration.",
+            ));
         }
         for origin in &self.origins {
             if !declaration_ids.contains(&origin.target_occurrence) {
-                panic!("ValueError: Origin target must be a declaration attribution.");
+                return Err(attribution_error(
+                    "Origin target must be a declaration attribution.",
+                ));
             }
             match &origin.local_occurrence {
                 Some(local) => {
                     if !declaration_ids.contains(local) {
-                        panic!("ValueError: Local origin must use a declaration attribution.");
+                        return Err(attribution_error(
+                            "Local origin must use a declaration attribution.",
+                        ));
                     }
                 }
                 None => {
                     if !(origin.import_occurrence.as_ref()).is_some_and(|i| import_ids.contains(i))
                     {
-                        panic!("ValueError: Imported origin must use an import attribution.");
+                        return Err(attribution_error(
+                            "Imported origin must use an import attribution.",
+                        ));
                     }
                 }
             }
@@ -1214,39 +1322,53 @@ impl ProjectModuleAttributionFactSet {
                 let facade = facades_by_id.get(&hop.facade_occurrence);
                 let Some(facade) = facade.filter(|_| import_ids.contains(&hop.import_occurrence))
                 else {
-                    panic!("ValueError: Origin hops require retained import and facade facts.");
+                    return Err(attribution_error(
+                        "Origin hops require retained import and facade facts.",
+                    ));
                 };
                 if facade.origin != hop.facade_origin
                     || facade.target_identity != hop.target_identity
                     || facade.target_occurrence != origin.target_occurrence
                 {
-                    panic!("ValueError: Origin hop must match its retained facade attribution.");
+                    return Err(attribution_error(
+                        "Origin hop must match its retained facade attribution.",
+                    ));
                 }
             }
         }
         if (self.references.iter()).any(|item| !declaration_ids.contains(&item.identity.owner)) {
-            panic!("ValueError: Reference owner must be a declaration attribution.");
+            return Err(attribution_error(
+                "Reference owner must be a declaration attribution.",
+            ));
         }
         let mut provenance_paths = HashSet::new();
         let mut relation_origins_by_owner: HashMap<_, HashSet<_>> = HashMap::new();
         for provenance in &self.reference_provenance {
             if !reference_ids.contains(&provenance.reference) {
-                panic!("ValueError: Provenance requires a raw reference attribution.");
+                return Err(attribution_error(
+                    "Provenance requires a raw reference attribution.",
+                ));
             }
             for path in &provenance.paths {
                 provenance_paths.insert(path);
                 if (path.terminal_target.as_ref()).is_some_and(|t| !declaration_ids.contains(t)) {
-                    panic!("ValueError: Provenance terminal must be a declaration.");
+                    return Err(attribution_error(
+                        "Provenance terminal must be a declaration.",
+                    ));
                 }
                 if (path.terminal_reference.as_ref()).is_some_and(|r| !reference_ids.contains(r)) {
-                    panic!("ValueError: Builtin terminal requires a raw reference.");
+                    return Err(attribution_error(
+                        "Builtin terminal requires a raw reference.",
+                    ));
                 }
                 if path.hops.iter().any(|hop| {
                     !reference_ids.contains(&hop.reference)
                         || !declaration_ids.contains(&hop.target)
                         || !origin_paths.contains(&hop.origin)
                 }) {
-                    panic!("ValueError: Provenance hops must close over retained facts.");
+                    return Err(attribution_error(
+                        "Provenance hops must close over retained facts.",
+                    ));
                 }
                 if provenance.reference.role == ProjectModuleReferenceRole::RelationFrom
                     && let Some(first) = path.hops.first()
@@ -1260,26 +1382,38 @@ impl ProjectModuleAttributionFactSet {
         if (self.module_dependencies.iter())
             .any(|item| !import_ids.contains(&item.import_occurrence))
         {
-            panic!("ValueError: Module dependency requires an import attribution.");
+            return Err(attribution_error(
+                "Module dependency requires an import attribution.",
+            ));
         }
         for dependency in &self.dependencies {
             if !reference_ids.contains(&dependency.reference) {
-                panic!("ValueError: Dependency requires a raw reference attribution.");
+                return Err(attribution_error(
+                    "Dependency requires a raw reference attribution.",
+                ));
             }
             if !(dependency.origin_path.as_ref()).is_some_and(|path| origin_paths.contains(path)) {
-                panic!("ValueError: Dependency requires a retained origin path.");
+                return Err(attribution_error(
+                    "Dependency requires a retained origin path.",
+                ));
             }
             if (dependency.target_declaration.as_ref())
                 .is_some_and(|target| !declaration_ids.contains(target))
             {
-                panic!("ValueError: Dependency target must be a declaration attribution.");
+                return Err(attribution_error(
+                    "Dependency target must be a declaration attribution.",
+                ));
             }
             if let Some(field) = &dependency.target_row_field {
                 if !declaration_ids.contains(&field.owner) {
-                    panic!("ValueError: Row dependency owner must be a declaration.");
+                    return Err(attribution_error(
+                        "Row dependency owner must be a declaration.",
+                    ));
                 }
                 if !lineage_by_field.contains_key(field) {
-                    panic!("ValueError: Row dependency target must be a retained row field.");
+                    return Err(attribution_error(
+                        "Row dependency target must be a retained row field.",
+                    ));
                 }
             }
         }
@@ -1287,28 +1421,40 @@ impl ProjectModuleAttributionFactSet {
             if !declaration_ids.contains(&source_origin.source_field.owner)
                 || !declaration_ids.contains(&source_origin.shape_field.owner)
             {
-                panic!("ValueError: Source-field origin owners must be declarations.");
+                return Err(attribution_error(
+                    "Source-field origin owners must be declarations.",
+                ));
             }
             if !provenance_paths.contains(&source_origin.source_shape_provenance) {
-                panic!("ValueError: Source-field origin provenance must be retained.");
+                return Err(attribution_error(
+                    "Source-field origin provenance must be retained.",
+                ));
             }
             let Some(source_lineage) = lineage_by_field.get(&source_origin.source_field) else {
-                panic!("ValueError: Source-field origin requires its retained row field.");
+                return Err(attribution_error(
+                    "Source-field origin requires its retained row field.",
+                ));
             };
             if source_lineage.paths.len() != 1
                 || source_lineage.paths[0].root_field != source_origin.source_field
                 || !source_lineage.paths[0].hops.is_empty()
             {
-                panic!("ValueError: Source-field origin requires one zero-hop retained lineage.");
+                return Err(attribution_error(
+                    "Source-field origin requires one zero-hop retained lineage.",
+                ));
             }
         }
         for lineage in &self.row_lineages {
             if !declaration_ids.contains(&lineage.owner) {
-                panic!("ValueError: Row lineage owner must be a declaration.");
+                return Err(attribution_error(
+                    "Row lineage owner must be a declaration.",
+                ));
             }
             for path in lineage.fields.iter().flat_map(|field| field.paths.iter()) {
                 if !source_origins_by_field.contains(&path.root_field) {
-                    panic!("ValueError: Row lineage root requires a source-field origin.");
+                    return Err(attribution_error(
+                        "Row lineage root requires a source-field origin.",
+                    ));
                 }
                 if !lineage_by_field.contains_key(&path.output_field)
                     || path.hops.iter().any(|hop| {
@@ -1316,21 +1462,25 @@ impl ProjectModuleAttributionFactSet {
                             || !lineage_by_field.contains_key(&hop.upstream_field)
                     })
                 {
-                    panic!("ValueError: Row lineage path fields must be retained.");
+                    return Err(attribution_error(
+                        "Row lineage path fields must be retained.",
+                    ));
                 }
                 if path.hops.iter().any(|hop| {
                     !reference_ids.contains(&hop.reference)
                         || !origin_paths.contains(&hop.relation_origin)
                 }) {
-                    panic!("ValueError: Row lineage paths must close over retained facts.");
+                    return Err(attribution_error(
+                        "Row lineage paths must close over retained facts.",
+                    ));
                 }
                 if path.hops.iter().any(|hop| {
                     !(relation_origins_by_owner.get(&hop.reference.owner))
                         .is_some_and(|origins| origins.contains(&hop.relation_origin))
                 }) {
-                    panic!(
-                        "ValueError: Row lineage route must match retained relation provenance."
-                    );
+                    return Err(attribution_error(
+                        "Row lineage route must match retained relation provenance.",
+                    ));
                 }
             }
         }
@@ -1340,12 +1490,12 @@ impl ProjectModuleAttributionFactSet {
             .flat_map(|path| path.hops.iter())
         {
             expected_dependencies.insert(ProjectModuleDependencyFact::new(
-                _dependency_kind(hop.reference.role),
+                _dependency_kind(hop.reference.role)?,
                 hop.reference.clone(),
                 Some(hop.target.clone()),
                 None,
                 hop.origin.clone(),
-            ));
+            )?);
         }
         for hop in (self.row_lineages.iter())
             .flat_map(|lineage| lineage.fields.iter())
@@ -1358,20 +1508,26 @@ impl ProjectModuleAttributionFactSet {
                 None,
                 Some(hop.upstream_field.clone()),
                 hop.relation_origin.clone(),
-            ));
+            )?);
         }
         if self.dependencies.iter().collect::<HashSet<_>>()
             != expected_dependencies.iter().collect()
         {
-            panic!("ValueError: Dependencies must exactly match retained paths.");
+            return Err(attribution_error(
+                "Dependencies must exactly match retained paths.",
+            ));
         }
         let (expected_imports, expected_module_dependencies) =
-            _binding_authority_attribution_projection(&self.binding_authority);
+            _binding_authority_attribution_projection(&self.binding_authority)?;
         if self.imports != expected_imports {
-            panic!("ValueError: Imports must exactly match ordered binding authority requests.");
+            return Err(attribution_error(
+                "Imports must exactly match ordered binding authority requests.",
+            ));
         }
         if self.module_dependencies != expected_module_dependencies {
-            panic!("ValueError: Module dependencies must exactly match ordered binding authority.");
+            return Err(attribution_error(
+                "Module dependencies must exactly match ordered binding authority.",
+            ));
         }
         fn same<T>(supplied: &[Arc<T>], canonical: &[Arc<T>]) -> bool {
             supplied.len() == canonical.len()
@@ -1393,8 +1549,11 @@ impl ProjectModuleAttributionFactSet {
             && same(&self.relation_output_fields, &canonical.9)
             && same(&self.row_lineages, &canonical.10))
         {
-            panic!("ValueError: Fact set must retain exact complete canonical authority facts.");
+            return Err(attribution_error(
+                "Fact set must retain exact complete canonical authority facts.",
+            ));
         }
+        Ok(())
     }
     /// py: line 1332
     pub fn find_origin_target(
@@ -1475,10 +1634,7 @@ type _ImportedOrigins =
 type _ProvenanceByReference =
     IndexMap<Arc<ProjectModuleReferenceOccurrenceIdentity>, Arc<ProjectModuleReferenceProvenance>>;
 
-/// py: `_project/module_attribution.py:1403`. The builder-input validators
-/// (`_validate_builder_inputs` and the identity-closure checks that rebuild the module
-/// diagnostic, type/source and relation resolution sets) are not ported: they re-check that
-/// the one in-process caller passed its own canonical roots (a defect if not, blueprint 2.5).
+/// Derive the canonical products after validating the builder inputs and their resolution closure.
 pub fn _derive_project_module_attribution_fact_collections(
     ast: &Ast,
     catalogs: &Arc<ProjectModuleCatalogSet>,
@@ -1488,7 +1644,7 @@ pub fn _derive_project_module_attribution_fact_collections(
     type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
     semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
-) -> _ProjectModuleAttributionFactCollections {
+) -> Result<_ProjectModuleAttributionFactCollections, PyError> {
     let declarations: Vec<_> = catalogs
         .catalogs
         .iter()
@@ -1500,14 +1656,14 @@ pub fn _derive_project_module_attribution_fact_collections(
         .iter()
         .flat_map(|environment| environment.requests.iter())
         .map(ProjectModuleImportAttribution::new)
-        .collect();
+        .collect::<Result<_, PyError>>()?;
     let facades: Vec<_> = exports
         .surfaces
         .iter()
         .flat_map(|surface| surface.entries.iter())
         .map(|entry| _facade_attribution(entry, catalogs))
-        .collect();
-    let references = _collect_reference_attributions(ast, catalogs);
+        .collect::<Result<_, PyError>>()?;
+    let references = _collect_reference_attributions(ast, catalogs)?;
 
     // A relation let is reached only through its own scope: one self path.
     let local_identities = declarations
@@ -1533,16 +1689,16 @@ pub fn _derive_project_module_attribution_fact_collections(
                 import_occurrence: None,
                 hops: Vec::new(),
             };
-            origin.__post_init__();
-            Arc::new(origin)
+            origin.__post_init__()?;
+            Ok(Arc::new(origin))
         })
-        .collect();
+        .collect::<Result<_, PyError>>()?;
     let imported_origins: Vec<Arc<ProjectModuleOriginPath>> = bindings
         .environments
         .iter()
         .flat_map(|environment| environment.bindings.iter())
         .map(|binding| _binding_origin_path(ast, binding, catalogs, exports, bindings))
-        .collect();
+        .collect::<Result<_, PyError>>()?;
     let local_origin_by_occurrence: _LocalOrigins = local_origins
         .iter()
         .filter_map(|origin| Some((origin.local_occurrence.clone()?, origin.clone())))
@@ -1554,7 +1710,7 @@ pub fn _derive_project_module_attribution_fact_collections(
     let origins: Vec<_> = local_origins.into_iter().chain(imported_origins).collect();
 
     let mut provenance_by_reference: _ProvenanceByReference = IndexMap::new();
-    let alias_resolution_by_owner = _alias_resolution_index(type_source_resolutions);
+    let alias_resolution_by_owner = _alias_resolution_index(type_source_resolutions)?;
     for environment in &type_source_resolutions.environments {
         for resolution in &environment.type_resolutions {
             if resolution.canonical_kind == ProjectResolvedTypeKind::Unknown {
@@ -1565,16 +1721,16 @@ pub fn _derive_project_module_attribution_fact_collections(
                 &alias_resolution_by_owner,
                 &local_origin_by_occurrence,
                 &imported_origin_by_occurrence,
-            );
+            )?;
             _insert_one(
                 &mut provenance_by_reference,
                 path.reference.clone(),
                 ProjectModuleReferenceProvenance::single(path),
                 "type reference provenance",
-            );
+            )?;
         }
         for resolution in &environment.source_shape_resolutions {
-            let reference = _source_reference_identity(&resolution.reference);
+            let reference = _source_reference_identity(&resolution.reference)?;
             let symbol = &resolution.target_symbol;
             let origin = _origin_for_symbol(
                 (
@@ -1585,7 +1741,7 @@ pub fn _derive_project_module_attribution_fact_collections(
                 &local_origin_by_occurrence,
                 &imported_origin_by_occurrence,
                 "Resolved nominal symbol lacks one exact origin path.",
-            );
+            )?;
             _insert_one(
                 &mut provenance_by_reference,
                 reference.clone(),
@@ -1593,19 +1749,20 @@ pub fn _derive_project_module_attribution_fact_collections(
                     reference,
                     &symbol.target_occurrence,
                     origin,
-                )),
+                )?),
                 "source-shape provenance",
-            );
+            )?;
         }
     }
     for environment in &relation_resolutions.environments {
         for resolution in &environment.resolutions {
-            let reference = _relation_reference_identity(&resolution.reference);
+            let reference =
+                _relation_reference_identity(_declaration_identity(&resolution.reference.owner));
             let origin = _origin_for_relation_symbol(
                 &resolution.target_symbol,
                 &local_origin_by_occurrence,
                 &imported_origin_by_occurrence,
-            );
+            )?;
             _insert_one(
                 &mut provenance_by_reference,
                 reference.clone(),
@@ -1613,9 +1770,9 @@ pub fn _derive_project_module_attribution_fact_collections(
                     reference,
                     &resolution.target_symbol.target_occurrence,
                     origin,
-                )),
+                )?),
                 "relation provenance",
-            );
+            )?;
         }
     }
     let reference_provenance: Vec<_> = references
@@ -1628,14 +1785,14 @@ pub fn _derive_project_module_attribution_fact_collections(
         .iter()
         .map(|edge| {
             let fact = ProjectModuleImportDependencyFact {
-                import_occurrence: _import_identity(&edge.request),
+                import_occurrence: _import_identity(&edge.request)?,
                 origin: edge.origin.identity.clone(),
                 target: edge.target.identity.clone(),
             };
-            fact.__post_init__();
-            Arc::new(fact)
+            fact.__post_init__()?;
+            Ok(Arc::new(fact))
         })
-        .collect();
+        .collect::<Result<_, PyError>>()?;
 
     let mut dependencies: Vec<Arc<ProjectModuleDependencyFact>> = Vec::new();
     let mut dependency_seen = HashSet::new();
@@ -1643,12 +1800,12 @@ pub fn _derive_project_module_attribution_fact_collections(
         for path in &provenance.paths {
             for hop in &path.hops {
                 let dependency = ProjectModuleDependencyFact::new(
-                    _dependency_kind(hop.reference.role),
+                    _dependency_kind(hop.reference.role)?,
                     hop.reference.clone(),
                     Some(hop.target.clone()),
                     None,
                     hop.origin.clone(),
-                );
+                )?;
                 _append_exact_unique(&mut dependencies, &mut dependency_seen, dependency);
             }
         }
@@ -1660,12 +1817,12 @@ pub fn _derive_project_module_attribution_fact_collections(
         &provenance_by_reference,
         &local_origin_by_occurrence,
         &imported_origin_by_occurrence,
-    );
+    )?;
     for dependency in row_dependencies {
         _append_exact_unique(&mut dependencies, &mut dependency_seen, dependency);
     }
     let relation_output_fields =
-        _build_relation_output_field_attributions(semantic_facts, &row_lineages);
+        _build_relation_output_field_attributions(semantic_facts, &row_lineages)?;
 
     let reference_order: HashMap<&Arc<ProjectModuleReferenceOccurrenceIdentity>, usize> =
         references
@@ -1673,13 +1830,20 @@ pub fn _derive_project_module_attribution_fact_collections(
             .enumerate()
             .map(|(position, attribution)| (&attribution.identity, position))
             .collect();
-    dependencies.sort_by_key(|item| {
-        *reference_order
-            .get(&item.reference)
-            .expect("ValueError: Concrete dependency lacks its raw reference attribution.")
-    });
+    let mut ordered = Vec::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        let position = reference_order.get(&dependency.reference).ok_or_else(|| {
+            attribution_error("Concrete dependency lacks its raw reference attribution.")
+        })?;
+        ordered.push((*position, dependency));
+    }
+    ordered.sort_by_key(|(position, _)| *position);
+    let dependencies = ordered
+        .into_iter()
+        .map(|(_, dependency)| dependency)
+        .collect();
 
-    (
+    Ok((
         declarations,
         imports,
         facades,
@@ -1691,14 +1855,14 @@ pub fn _derive_project_module_attribution_fact_collections(
         source_field_origins,
         relation_output_fields,
         row_lineages,
-    )
+    ))
 }
 
 fn _one_hop_path(
     reference: Arc<ProjectModuleReferenceOccurrenceIdentity>,
     target_occurrence: &Arc<ProjectDeclarationOccurrence>,
     origin: Arc<ProjectModuleOriginPath>,
-) -> Arc<ProjectModuleReferenceProvenancePath> {
+) -> Result<Arc<ProjectModuleReferenceProvenancePath>, PyError> {
     let target = _declaration_identity(target_occurrence);
     ProjectModuleReferenceProvenancePath::new(
         reference.clone(),
@@ -1706,7 +1870,7 @@ fn _one_hop_path(
             reference,
             target.clone(),
             origin,
-        )],
+        )?],
         None,
         None,
         Some(target),
@@ -1717,13 +1881,15 @@ fn _one_hop_path(
 pub fn _build_relation_output_field_attributions(
     semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
     row_lineages: &[Arc<ProjectModuleRelationLineage>],
-) -> Vec<Arc<ProjectModuleRelationOutputFieldAttribution>> {
+) -> Result<Vec<Arc<ProjectModuleRelationOutputFieldAttribution>>, PyError> {
     let lineage_by_owner: HashMap<_, _> = row_lineages
         .iter()
         .map(|item| (&item.owner, item))
         .collect();
     if lineage_by_owner.len() != row_lineages.len() {
-        panic!("ValueError: Relation output fields require unique lineage owners.");
+        return Err(attribution_error(
+            "Relation output fields require unique lineage owners.",
+        ));
     }
     let mut attributions = Vec::new();
     for environment in &semantic_facts.environments {
@@ -1733,7 +1899,9 @@ pub fn _build_relation_output_field_attributions(
             }
             let owner = _declaration_identity(&relation.owner);
             let Some(lineage) = lineage_by_owner.get(&owner) else {
-                panic!("ValueError: Relation output fields require one retained lineage state.");
+                return Err(attribution_error(
+                    "Relation output fields require one retained lineage state.",
+                ));
             };
             if relation.state.status != ProjectRelationRowSchemaStatus::Concrete {
                 continue;
@@ -1741,7 +1909,9 @@ pub fn _build_relation_output_field_attributions(
             let schema = match &relation.state.schema {
                 Some(schema) if !schema.is_unknown => schema,
                 _ => {
-                    panic!("ValueError: Concrete relation output fields require a concrete schema.")
+                    return Err(attribution_error(
+                        "Concrete relation output fields require a concrete schema.",
+                    ));
                 }
             };
             let identities: Vec<Arc<ProjectModuleRowFieldIdentity>> =
@@ -1767,20 +1937,20 @@ pub fn _build_relation_output_field_attributions(
                         .collect()
                 };
             if identities.len() != schema.fields.len() {
-                panic!("ValueError: Concrete lineage must reconcile complete output identities.");
+                return Err(attribution_error(
+                    "Concrete lineage must reconcile complete output identities.",
+                ));
             }
-            attributions.extend(identities.into_iter().zip(schema.fields.values()).map(
-                |(identity, semantic_field)| {
-                    ProjectModuleRelationOutputFieldAttribution::new(
-                        identity,
-                        relation.clone(),
-                        semantic_field.clone(),
-                    )
-                },
-            ));
+            for (identity, semantic_field) in identities.into_iter().zip(schema.fields.values()) {
+                attributions.push(ProjectModuleRelationOutputFieldAttribution::new(
+                    identity,
+                    relation.clone(),
+                    semantic_field.clone(),
+                )?);
+            }
         }
     }
-    attributions
+    Ok(attributions)
 }
 
 /// py: `_project/module_attribution.py:1717`
@@ -1823,7 +1993,7 @@ pub fn _build_project_module_attribution_fact_set(
         type_source_resolutions,
         relation_resolutions,
         semantic_facts,
-    );
+    )?;
     let authority = Arc::new(_ProjectModuleAttributionAuthority {
         parse_result: parse_result.clone(),
         selected_input_index: selected_input_index.clone(),
@@ -1839,10 +2009,7 @@ pub fn _build_project_module_attribution_fact_set(
         semantic_facts: semantic_facts.clone(),
         collections,
     });
-    Ok(ProjectModuleAttributionFactSet::new(
-        bindings.clone(),
-        authority,
-    ))
+    Ok(ProjectModuleAttributionFactSet::new(authority))
 }
 
 /// The allocations of `values` (Python's `_is_exact_member` authority tuples).
@@ -1878,9 +2045,16 @@ fn _same_sources(left: &[ProjectSource], right: &[ProjectSource]) -> bool {
         })
 }
 
-fn attribution_error(message: &str) -> PyError {
+fn attribution_error(message: impl Into<String>) -> PyError {
     PyError {
         kind: PyErrorKind::ValueError,
+        message: message.into(),
+    }
+}
+
+fn type_error(message: &str) -> PyError {
+    PyError {
+        kind: PyErrorKind::TypeError,
         message: message.to_owned(),
     }
 }
@@ -1906,7 +2080,6 @@ macro_rules! symbol_retains_roots {
 }
 
 /// py: `_project/module_attribution.py:2424`. The exact-type checks are the parameter types.
-#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _validate_builder_inputs(
     ast: &Ast,
     parse_result: &Arc<ProjectParseCheckResult>,
@@ -2053,21 +2226,22 @@ pub fn _validate_builder_inputs(
             };
             match &occurrence.definition {
                 OccDef::Definition(Definition::TypeDef(_)) => {
-                    expected_type_references.push(reference(Role::TypeAliasBase, 0));
+                    expected_type_references.push(reference(Role::TypeAliasBase, 0)?);
                 }
-                OccDef::Definition(Definition::ShapeDef(id)) => expected_type_references.extend(
-                    (0..ast.get(*id).fields().len())
-                        .map(|position| reference(Role::ShapeFieldType, position)),
-                ),
+                OccDef::Definition(Definition::ShapeDef(id)) => {
+                    for position in 0..ast.get(*id).fields().len() {
+                        expected_type_references.push(reference(Role::ShapeFieldType, position)?);
+                    }
+                }
                 OccDef::Definition(Definition::SourceDef(id))
                     if ast.get(*id).shape_name.is_some() =>
                 {
-                    expected_source_references.push(reference(Role::SourceShape, 0));
+                    expected_source_references.push(reference(Role::SourceShape, 0)?);
                 }
                 _ => {}
             }
             if _is_table_or_query(&occurrence.definition) {
-                expected_relation_references.push(reference(Role::RelationFrom, 0));
+                expected_relation_references.push(_relation_reference_identity(owner));
             }
         }
         // Compare untrusted positions before constructing a validated identity.
@@ -2089,14 +2263,14 @@ pub fn _validate_builder_inputs(
         }
         let actual_source_references: Vec<_> = (type_environment.source_shape_references.iter())
             .map(_source_reference_identity)
-            .collect();
+            .collect::<Result<_, PyError>>()?;
         if actual_source_references != expected_source_references {
             return Err(attribution_error(
                 "Source references must cover exact catalog references.",
             ));
         }
         let actual_relation_references: Vec<_> = (environment.references.iter())
-            .map(_relation_reference_identity)
+            .map(|reference| _relation_reference_identity(_declaration_identity(&reference.owner)))
             .collect();
         if actual_relation_references != expected_relation_references {
             return Err(attribution_error(
@@ -2187,7 +2361,6 @@ fn _dependency_first_identities(
 /// py: `_project/module_attribution.py:2671`: every resolver evidence leaf is bound to the exact
 /// retained input roots. Rust's AST equality is arena identity, so the canonical-outcome
 /// comparisons here also refuse a value-equal AST leaf of another parse in the same arena.
-#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _validate_resolution_identity_closure(
     ast: &Ast,
     modules: &[Arc<ProjectLogicalModule>],
@@ -2568,9 +2741,11 @@ fn _row_state_retains_exact_ast(
         (None, None) => true,
         (Some(schema), Some(expected_schema)) => {
             schema.fields.keys().eq(expected_schema.fields.keys())
-                && (schema.fields.iter()).all(|(name, field)| {
-                    _row_field_retains_exact_ast(field, &expected_schema.fields[name])
-                })
+                && schema
+                    .fields
+                    .values()
+                    .zip(expected_schema.fields.values())
+                    .all(|(field, expected)| _row_field_retains_exact_ast(field, expected))
         }
         _ => false,
     }
@@ -2634,13 +2809,13 @@ fn _row_field(
 pub fn _collect_reference_attributions(
     ast: &Ast,
     catalogs: &Arc<ProjectModuleCatalogSet>,
-) -> Vec<Arc<ProjectModuleReferenceAttribution>> {
+) -> Result<Vec<Arc<ProjectModuleReferenceAttribution>>, PyError> {
     use ProjectModuleReferenceRole as Role;
     let mut attributions = Vec::new();
     for catalog in &catalogs.catalogs {
         for occurrence in catalog.relation_owners() {
             let owner = _declaration_identity(&occurrence);
-            let mut push = |role, position: usize, site| {
+            let mut push = |role, position: usize, site| -> Result<(), PyError> {
                 attributions.push(ProjectModuleReferenceAttribution::new(
                     ast,
                     &owner,
@@ -2648,7 +2823,8 @@ pub fn _collect_reference_attributions(
                     position as i64,
                     &occurrence,
                     site,
-                ));
+                )?);
+                Ok(())
             };
             match &occurrence.definition {
                 OccDef::Definition(Definition::TypeDef(id)) => {
@@ -2656,18 +2832,18 @@ pub fn _collect_reference_attributions(
                         Role::TypeAliasBase,
                         0,
                         _ReferenceSite::TypeExpr(ast.get(*id).base),
-                    );
+                    )?;
                 }
                 OccDef::Definition(Definition::ShapeDef(id)) => {
                     for (position, field_def) in ast.get(*id).fields().into_iter().enumerate() {
                         let site = _ReferenceSite::TypeExpr(ast.get(field_def).type_expr);
-                        push(Role::ShapeFieldType, position, site);
+                        push(Role::ShapeFieldType, position, site)?;
                     }
                 }
                 OccDef::Definition(Definition::SourceDef(id))
                     if ast.get(*id).shape_name.is_some() =>
                 {
-                    push(Role::SourceShape, 0, _ReferenceSite::SourceDef(*id));
+                    push(Role::SourceShape, 0, _ReferenceSite::SourceDef(*id))?;
                 }
                 _ => {}
             }
@@ -2680,7 +2856,7 @@ pub fn _collect_reference_attributions(
                 Role::RelationFrom,
                 0,
                 _ReferenceSite::FromClause(from_clause),
-            );
+            )?;
             let let_names: HashSet<&str> = let_clause
                 .map(|clause| {
                     ast.get(clause)
@@ -2696,31 +2872,33 @@ pub fn _collect_reference_attributions(
                     Expr::DottedNameExpr(_) => {}
                     _ => continue,
                 }
-                push(Role::RowField, position, _ReferenceSite::SelectItem(*item));
+                push(Role::RowField, position, _ReferenceSite::SelectItem(*item))?;
             }
         }
     }
-    attributions
+    Ok(attributions)
 }
 
 /// py: `_project/module_attribution.py:1871`
 pub fn _facade_attribution(
     entry: &Arc<ProjectModuleExportEntry>,
     catalogs: &Arc<ProjectModuleCatalogSet>,
-) -> Arc<ProjectModuleFacadeAttribution> {
+) -> Result<Arc<ProjectModuleFacadeAttribution>, PyError> {
     let occurrences = catalogs.find_identity(&entry.target_identity);
-    if occurrences.len() != 1 {
-        panic!("ValueError: Resolved facade target must have one exact occurrence.");
-    }
+    let [occurrence] = occurrences.as_slice() else {
+        return Err(attribution_error(
+            "Resolved facade target must have one exact occurrence.",
+        ));
+    };
     let value = ProjectModuleFacadeAttribution {
-        identity: _facade_identity(entry),
+        identity: _facade_identity(entry)?,
         origin: entry.origin,
         target_identity: entry.target_identity.clone(),
-        target_occurrence: _declaration_identity(&occurrences[0]),
+        target_occurrence: _declaration_identity(occurrence),
         entry: entry.clone(),
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/module_attribution.py:1887`
@@ -2730,90 +2908,98 @@ pub fn _binding_origin_path(
     catalogs: &Arc<ProjectModuleCatalogSet>,
     exports: &Arc<ProjectModuleExportSurfaceSet>,
     bindings: &Arc<ProjectModuleBindingEnvironmentSet>,
-) -> Arc<ProjectModuleOriginPath> {
+) -> Result<Arc<ProjectModuleOriginPath>, PyError> {
     let mut hops = Vec::new();
     let mut current = initial.clone();
     let mut visited = HashSet::new();
     loop {
-        let import_occurrence = _import_identity(&current.request);
+        let import_occurrence = _import_identity(&current.request)?;
         if !visited.insert(import_occurrence.clone()) {
-            panic!("ValueError: Explicit re-export origin path must be acyclic.");
+            return Err(attribution_error(
+                "Explicit re-export origin path must be acyclic.",
+            ));
         }
-        let entry = _exact_facade_entry(&current, exports);
+        let entry = _exact_facade_entry(&current, exports)?;
         let hop = ProjectModuleAccessHop {
             import_occurrence,
-            facade_occurrence: _facade_identity(&entry),
+            facade_occurrence: _facade_identity(&entry)?,
             facade_origin: entry.origin,
             target_identity: current.target_identity.clone(),
         };
-        hop.__post_init__();
+        hop.__post_init__()?;
         hops.push(Arc::new(hop));
         if entry.origin == ProjectModuleExportEntryOrigin::LocalDeclaration {
             break;
         }
         let ResolvedFrom::ProjectImportedExportCandidate(candidate) = &entry.resolved_from else {
-            panic!("TypeError: Explicit re-export requires its imported candidate.");
+            return Err(type_error(
+                "Explicit re-export requires its imported candidate.",
+            ));
         };
-        let matches: Vec<_> = bindings
+        let mut matches = bindings
             .environments
             .iter()
             .flat_map(|environment| environment.bindings.iter())
-            .filter(|binding| _candidate_matches_binding(ast, candidate, binding))
-            .collect();
-        if matches.len() != 1 {
-            panic!("ValueError: Explicit re-export candidate requires one exact binding.");
-        }
-        current = matches[0].clone();
+            .filter(|binding| _candidate_matches_binding(ast, candidate, binding));
+        let (Some(next), None) = (matches.next(), matches.next()) else {
+            return Err(attribution_error(
+                "Explicit re-export candidate requires one exact binding.",
+            ));
+        };
+        current = next.clone();
         if current.target_identity != initial.target_identity {
-            panic!("ValueError: Re-export path cannot rewrite nominal target identity.");
+            return Err(attribution_error(
+                "Re-export path cannot rewrite nominal target identity.",
+            ));
         }
     }
     let occurrences = catalogs.find_identity(&initial.target_identity);
-    if occurrences.len() != 1 {
-        panic!("ValueError: Imported origin target must have one exact occurrence.");
-    }
+    let [occurrence] = occurrences.as_slice() else {
+        return Err(attribution_error(
+            "Imported origin target must have one exact occurrence.",
+        ));
+    };
     let origin = ProjectModuleOriginPath {
         owning_module_path: initial.identity.owning_module_path.clone(),
         namespace: initial.identity.namespace,
         declaration_kind: initial.identity.declaration_kind,
         local_name: initial.identity.local_binding_name.clone(),
-        target_occurrence: _declaration_identity(&occurrences[0]),
+        target_occurrence: _declaration_identity(occurrence),
         local_occurrence: None,
-        import_occurrence: Some(_import_identity(&initial.request)),
+        import_occurrence: Some(_import_identity(&initial.request)?),
         hops,
     };
-    origin.__post_init__();
-    Arc::new(origin)
+    origin.__post_init__()?;
+    Ok(Arc::new(origin))
 }
 
 /// py: `_project/module_attribution.py:1940`
 pub fn _exact_facade_entry(
     binding: &Arc<ProjectResolvedImportedBinding>,
     exports: &Arc<ProjectModuleExportSurfaceSet>,
-) -> Arc<ProjectModuleExportEntry> {
+) -> Result<Arc<ProjectModuleExportEntry>, PyError> {
     let surfaces = exports.find_module_path(&binding.target_module_path);
-    if surfaces.len() != 1 {
-        panic!("ValueError: Resolved binding requires one exact direct facade.");
-    }
+    let [surface] = surfaces.as_slice() else {
+        return Err(attribution_error(
+            "Resolved binding requires one exact direct facade.",
+        ));
+    };
     let expected = &binding.resolved_entry;
-    let matches: Vec<_> = surfaces[0]
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.namespace == binding.identity.namespace
-                && entry.declaration_kind == binding.identity.declaration_kind
-                && entry.exposed_name == binding.request.exported_name
-                && entry.target_identity == binding.target_identity
-                && entry.origin == expected.origin
-                && entry.request.module_statement_position
-                    == expected.request.module_statement_position
-                && entry.request.item_position == expected.request.item_position
-        })
-        .collect();
-    if matches.len() != 1 {
-        panic!("ValueError: Resolved binding direct facade must have one exact entry.");
-    }
-    matches[0].clone()
+    let mut matches = surface.entries.iter().filter(|entry| {
+        entry.namespace == binding.identity.namespace
+            && entry.declaration_kind == binding.identity.declaration_kind
+            && entry.exposed_name == binding.request.exported_name
+            && entry.target_identity == binding.target_identity
+            && entry.origin == expected.origin
+            && entry.request.module_statement_position == expected.request.module_statement_position
+            && entry.request.item_position == expected.request.item_position
+    });
+    let (Some(entry), None) = (matches.next(), matches.next()) else {
+        return Err(attribution_error(
+            "Resolved binding direct facade must have one exact entry.",
+        ));
+    };
+    Ok(entry.clone())
 }
 
 /// py: `_project/module_attribution.py:1965`
@@ -2840,7 +3026,10 @@ pub fn _candidate_matches_binding(
 /// py: `_project/module_attribution.py:1986`
 pub fn _alias_resolution_index(
     resolutions: &Arc<ProjectTypeSourceResolutionSet>,
-) -> IndexMap<Arc<ProjectDeclarationOccurrenceIdentity>, Arc<ProjectResolvedModuleTypeReference>> {
+) -> Result<
+    IndexMap<Arc<ProjectDeclarationOccurrenceIdentity>, Arc<ProjectResolvedModuleTypeReference>>,
+    PyError,
+> {
     let mut result = IndexMap::new();
     for environment in &resolutions.environments {
         for resolution in &environment.type_resolutions {
@@ -2852,10 +3041,10 @@ pub fn _alias_resolution_index(
                 _declaration_identity(&resolution.reference.owner),
                 resolution.clone(),
                 "type alias base resolution",
-            );
+            )?;
         }
     }
-    result
+    Ok(result)
 }
 
 /// py: `_project/module_attribution.py:2012` (`active` is always empty at its only caller).
@@ -2867,15 +3056,17 @@ pub fn _type_provenance_path(
     >,
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
-) -> Arc<ProjectModuleReferenceProvenancePath> {
-    let first_reference = _type_reference_identity(&resolution.reference);
+) -> Result<Arc<ProjectModuleReferenceProvenancePath>, PyError> {
+    let first_reference = _type_reference_identity(&resolution.reference)?;
     let mut current = resolution.clone();
     let mut visited = HashSet::new();
     let mut hops = Vec::new();
     loop {
-        let reference = _type_reference_identity(&current.reference);
+        let reference = _type_reference_identity(&current.reference)?;
         if !visited.insert(reference.clone()) {
-            panic!("ValueError: Concrete type provenance must be acyclic.");
+            return Err(attribution_error(
+                "Concrete type provenance must be acyclic.",
+            ));
         }
         if current.direct_kind == ProjectResolvedTypeKind::Builtin {
             return ProjectModuleReferenceProvenancePath::new(
@@ -2887,15 +3078,17 @@ pub fn _type_provenance_path(
             );
         }
         let Some(symbol) = &current.direct_symbol else {
-            panic!("ValueError: Concrete nominal type provenance requires a symbol.");
+            return Err(attribution_error(
+                "Concrete nominal type provenance requires a symbol.",
+            ));
         };
         let target = _declaration_identity(&symbol.target_occurrence);
-        let origin = _origin_for_nominal_symbol(symbol, local_origins, imported_origins);
+        let origin = _origin_for_nominal_symbol(symbol, local_origins, imported_origins)?;
         hops.push(ProjectModuleReferenceProvenanceHop::new(
             reference,
             target.clone(),
             origin,
-        ));
+        )?);
         if current.direct_kind != ProjectResolvedTypeKind::TypeAlias {
             return ProjectModuleReferenceProvenancePath::new(
                 first_reference,
@@ -2906,7 +3099,9 @@ pub fn _type_provenance_path(
             );
         }
         let Some(next_resolution) = alias_resolution_by_owner.get(&target) else {
-            panic!("ValueError: Concrete alias provenance requires its base resolution.");
+            return Err(attribution_error(
+                "Concrete alias provenance requires its base resolution.",
+            ));
         };
         current = next_resolution.clone();
     }
@@ -2921,17 +3116,17 @@ fn _origin_for_symbol(
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
     message: &str,
-) -> Arc<ProjectModuleOriginPath> {
+) -> Result<Arc<ProjectModuleOriginPath>, PyError> {
     let result = match (local_occurrence, imported_binding) {
-        (Some(local), _) => local_origins.get(&_declaration_identity(local)),
-        (None, Some(binding)) => imported_origins.get(&_import_identity(&binding.request)),
-        (None, None) => panic!("AssertionError"),
+        (Some(local), None) => local_origins.get(&_declaration_identity(local)),
+        (None, Some(binding)) => imported_origins.get(&_import_identity(&binding.request)?),
+        _ => None,
     };
     match result {
         Some(origin) if origin.target_occurrence == _declaration_identity(target_occurrence) => {
-            origin.clone()
+            Ok(origin.clone())
         }
-        _ => panic!("ValueError: {message}"),
+        _ => Err(attribution_error(message)),
     }
 }
 
@@ -2940,7 +3135,7 @@ pub fn _origin_for_nominal_symbol(
     symbol: &Arc<ProjectResolvedNominalSymbol>,
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
-) -> Arc<ProjectModuleOriginPath> {
+) -> Result<Arc<ProjectModuleOriginPath>, PyError> {
     _origin_for_symbol(
         (
             &symbol.local_occurrence,
@@ -2958,7 +3153,7 @@ pub fn _origin_for_relation_symbol(
     symbol: &Arc<ProjectResolvedModuleRelationSymbol>,
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
-) -> Arc<ProjectModuleOriginPath> {
+) -> Result<Arc<ProjectModuleOriginPath>, PyError> {
     _origin_for_symbol(
         (
             &symbol.local_occurrence,
@@ -2979,11 +3174,14 @@ pub fn _build_row_facts(
     provenance_by_reference: &_ProvenanceByReference,
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
-) -> (
-    Vec<Arc<ProjectModuleSourceFieldOrigin>>,
-    Vec<Arc<ProjectModuleRelationLineage>>,
-    Vec<Arc<ProjectModuleDependencyFact>>,
-) {
+) -> Result<
+    (
+        Vec<Arc<ProjectModuleSourceFieldOrigin>>,
+        Vec<Arc<ProjectModuleRelationLineage>>,
+        Vec<Arc<ProjectModuleDependencyFact>>,
+    ),
+    PyError,
+> {
     let facts: Vec<&Arc<ProjectModuleRelationRowFact>> = relation_resolutions
         .environments
         .iter()
@@ -3017,40 +3215,54 @@ pub fn _build_row_facts(
             continue;
         }
         if fact.state.status != ProjectRelationRowSchemaStatus::Concrete {
-            lineage_by_owner.insert(owner, _empty_lineage(fact));
+            lineage_by_owner.insert(owner, _empty_lineage(fact)?);
             continue;
         }
         let schema = match &fact.state.schema {
             Some(schema) if !schema.is_unknown => schema,
-            _ => panic!("ValueError: Concrete source row fact requires a concrete schema."),
+            _ => {
+                return Err(attribution_error(
+                    "Concrete source row fact requires a concrete schema.",
+                ));
+            }
         };
         let reference = ProjectModuleReferenceOccurrenceIdentity::new(
             owner.clone(),
             ProjectModuleReferenceRole::SourceShape,
             0,
-        );
-        let provenance = match provenance_by_reference.get(&reference) {
-            Some(provenance) if provenance.paths.len() == 1 => provenance,
-            _ => panic!("ValueError: Concrete source requires one exact shape provenance."),
+        )?;
+        let Some([provenance_path]) = provenance_by_reference
+            .get(&reference)
+            .map(|provenance| provenance.paths.as_slice())
+        else {
+            return Err(attribution_error(
+                "Concrete source requires one exact shape provenance.",
+            ));
         };
-        let provenance_path = &provenance.paths[0];
         let Some(shape_owner) = &provenance_path.terminal_target else {
-            panic!("ValueError: Concrete source shape must terminate nominally.");
+            return Err(attribution_error(
+                "Concrete source shape must terminate nominally.",
+            ));
         };
         let shape_occurrences = catalogs.find_identity(&shape_owner.identity);
-        if shape_occurrences.len() != 1 {
-            panic!("ValueError: Concrete source shape requires one occurrence.");
-        }
-        let OccDef::Definition(Definition::ShapeDef(shape)) = shape_occurrences[0].definition
-        else {
-            panic!("ValueError: Concrete source shape terminal must be a ShapeDef.");
+        let [shape_occurrence] = shape_occurrences.as_slice() else {
+            return Err(attribution_error(
+                "Concrete source shape requires one occurrence.",
+            ));
+        };
+        let OccDef::Definition(Definition::ShapeDef(shape)) = shape_occurrence.definition else {
+            return Err(attribution_error(
+                "Concrete source shape terminal must be a ShapeDef.",
+            ));
         };
         let shape_fields = ast.get(shape).fields();
         if !schema.fields.keys().map(String::as_str).eq(shape_fields
             .iter()
             .map(|field| ast.get(*field).name.as_str()))
         {
-            panic!("ValueError: Concrete source schema must retain exact shape order.");
+            return Err(attribution_error(
+                "Concrete source schema must retain exact shape order.",
+            ));
         }
         let mut field_lineages = Vec::new();
         for (position, field_def) in shape_fields.iter().enumerate() {
@@ -3072,19 +3284,19 @@ pub fn _build_row_facts(
                 shape_field,
                 source_shape_provenance: provenance_path.clone(),
             };
-            origin.__post_init__();
+            origin.__post_init__()?;
             source_origins.push(Arc::new(origin));
             let path = ProjectModuleRowLineagePath {
                 output_field: source_field.clone(),
                 root_field: source_field.clone(),
                 hops: Vec::new(),
             };
-            path.__post_init__();
+            path.__post_init__()?;
             let lineage = ProjectModuleRowFieldLineage {
                 field: source_field,
                 paths: vec![Arc::new(path)],
             };
-            lineage.__post_init__();
+            lineage.__post_init__()?;
             field_lineages.push(Arc::new(lineage));
         }
         let lineage = ProjectModuleRelationLineage {
@@ -3093,7 +3305,7 @@ pub fn _build_row_facts(
             reason: fact.state.reason,
             fields: field_lineages,
         };
-        lineage.__post_init__();
+        lineage.__post_init__()?;
         lineage_by_owner.insert(owner, Arc::new(lineage));
     }
 
@@ -3108,9 +3320,11 @@ pub fn _build_row_facts(
                 | OccDef::UnnestRelationDef(_)
         ) {
             if fact.state.status == ProjectRelationRowSchemaStatus::Concrete {
-                panic!("ValueError: Set syntax cannot publish concrete lineage.");
+                return Err(attribution_error(
+                    "Set syntax cannot publish concrete lineage.",
+                ));
             }
-            lineage_by_owner.insert(_declaration_identity(&fact.owner), _empty_lineage(fact));
+            lineage_by_owner.insert(_declaration_identity(&fact.owner), _empty_lineage(fact)?);
             continue;
         }
         if !_is_table_or_query(definition) {
@@ -3119,7 +3333,7 @@ pub fn _build_row_facts(
         if fact.state.status == ProjectRelationRowSchemaStatus::Concrete {
             pending.push(fact);
         } else {
-            lineage_by_owner.insert(_declaration_identity(&fact.owner), _empty_lineage(fact));
+            lineage_by_owner.insert(_declaration_identity(&fact.owner), _empty_lineage(fact)?);
         }
     }
 
@@ -3129,7 +3343,9 @@ pub fn _build_row_facts(
         for fact in pending {
             let owner = _declaration_identity(&fact.owner);
             let Some(resolution) = resolution_by_owner.get(&owner) else {
-                panic!("ValueError: Concrete relation row requires one exact resolution.");
+                return Err(attribution_error(
+                    "Concrete relation row requires one exact resolution.",
+                ));
             };
             let target_owner = _declaration_identity(&resolution.target_symbol.target_occurrence);
             let Some(upstream) = lineage_by_owner.get(&target_owner) else {
@@ -3137,7 +3353,9 @@ pub fn _build_row_facts(
                 continue;
             };
             if upstream.status != ProjectRelationRowSchemaStatus::Concrete {
-                panic!("ValueError: Concrete relation row requires concrete upstream.");
+                return Err(attribution_error(
+                    "Concrete relation row requires concrete upstream.",
+                ));
             }
             let (lineage, dependencies) = _concrete_relation_lineage(
                 ast,
@@ -3146,7 +3364,7 @@ pub fn _build_row_facts(
                 upstream,
                 local_origins,
                 imported_origins,
-            );
+            )?;
             lineage_by_owner.insert(owner, lineage);
             for dependency in dependencies {
                 _append_exact_unique(&mut row_dependencies, &mut row_dependency_seen, dependency);
@@ -3154,7 +3372,9 @@ pub fn _build_row_facts(
             progressed = true;
         }
         if !progressed {
-            panic!("ValueError: Concrete acyclic row lineage must make finite progress.");
+            return Err(attribution_error(
+                "Concrete acyclic row lineage must make finite progress.",
+            ));
         }
         pending = next_pending;
     }
@@ -3170,9 +3390,9 @@ pub fn _build_row_facts(
             lineage_by_owner
                 .get(owner)
                 .cloned()
-                .expect("ValueError: Row lineage must cover every retained row fact.")
+                .ok_or_else(|| attribution_error("Row lineage must cover every retained row fact."))
         })
-        .collect();
+        .collect::<Result<_, PyError>>()?;
     source_origins.sort_by_key(|item| {
         (
             item.source_field.owner.module_position,
@@ -3180,7 +3400,7 @@ pub fn _build_row_facts(
             item.source_field.field_position,
         )
     });
-    (source_origins, row_lineages, row_dependencies)
+    Ok((source_origins, row_lineages, row_dependencies))
 }
 
 /// py: `_project/module_attribution.py:2304`
@@ -3191,17 +3411,26 @@ pub fn _concrete_relation_lineage(
     upstream: &Arc<ProjectModuleRelationLineage>,
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
-) -> (
-    Arc<ProjectModuleRelationLineage>,
-    Vec<Arc<ProjectModuleDependencyFact>>,
-) {
+) -> Result<
+    (
+        Arc<ProjectModuleRelationLineage>,
+        Vec<Arc<ProjectModuleDependencyFact>>,
+    ),
+    PyError,
+> {
     let owner = _declaration_identity(&fact.owner);
     let Some((from_clause, select_items, _)) = _select_relation(ast, &fact.owner.definition) else {
-        panic!("TypeError: Concrete relation lineage requires a table or query.");
+        return Err(type_error(
+            "Concrete relation lineage requires a table or query.",
+        ));
     };
     let schema = match &fact.state.schema {
         Some(schema) if !schema.is_unknown => schema,
-        _ => panic!("ValueError: Concrete relation lineage requires a concrete schema."),
+        _ => {
+            return Err(attribution_error(
+                "Concrete relation lineage requires a concrete schema.",
+            ));
+        }
     };
     let upstream_by_name: HashMap<&str, &Arc<ProjectModuleRowFieldLineage>> = upstream
         .fields
@@ -3209,10 +3438,12 @@ pub fn _concrete_relation_lineage(
         .map(|item| (item.field.name.as_str(), item))
         .collect();
     if upstream_by_name.len() != upstream.fields.len() {
-        panic!("ValueError: Concrete upstream lineage fields must have unique names.");
+        return Err(attribution_error(
+            "Concrete upstream lineage fields must have unique names.",
+        ));
     }
     let relation_origin =
-        _origin_for_relation_symbol(&resolution.target_symbol, local_origins, imported_origins);
+        _origin_for_relation_symbol(&resolution.target_symbol, local_origins, imported_origins)?;
     let from = ast.get(from_clause);
     let source_name = from
         .binding_name
@@ -3225,10 +3456,14 @@ pub fn _concrete_relation_lineage(
     let mut output_names = Vec::new();
     for (position, item) in select_items.iter().enumerate() {
         let Some((output_name, lookup_name)) = _direct_field_names(ast, *item, source_name) else {
-            panic!("ValueError: Concrete Slice 11 lineage requires direct fields only.");
+            return Err(attribution_error(
+                "Concrete Slice 11 lineage requires direct fields only.",
+            ));
         };
         let Some(upstream_lineage) = upstream_by_name.get(lookup_name.as_str()) else {
-            panic!("ValueError: Concrete lineage requires one upstream field.");
+            return Err(attribution_error(
+                "Concrete lineage requires one upstream field.",
+            ));
         };
         let output_field = _row_field(
             &owner,
@@ -3240,7 +3475,7 @@ pub fn _concrete_relation_lineage(
             owner.clone(),
             ProjectModuleReferenceRole::RowField,
             position as i64,
-        );
+        )?;
         let projection_kind = if output_name == lookup_name {
             ProjectModuleProjectionKind::Direct
         } else {
@@ -3257,7 +3492,7 @@ pub fn _concrete_relation_lineage(
                     upstream_field: upstream_lineage.field.clone(),
                     relation_origin: relation_origin.clone(),
                 };
-                hop.__post_init__();
+                hop.__post_init__()?;
                 let path = ProjectModuleRowLineagePath {
                     output_field: output_field.clone(),
                     root_field: upstream_path.root_field.clone(),
@@ -3265,15 +3500,15 @@ pub fn _concrete_relation_lineage(
                         .chain(upstream_path.hops.iter().cloned())
                         .collect(),
                 };
-                path.__post_init__();
-                Arc::new(path)
+                path.__post_init__()?;
+                Ok(Arc::new(path))
             })
-            .collect();
+            .collect::<Result<_, PyError>>()?;
         let field_lineage = ProjectModuleRowFieldLineage {
             field: output_field,
             paths,
         };
-        field_lineage.__post_init__();
+        field_lineage.__post_init__()?;
         fields.push(Arc::new(field_lineage));
         let dependency = ProjectModuleDependencyFact::new(
             ProjectModuleDependencyKind::RowFieldReference,
@@ -3281,12 +3516,14 @@ pub fn _concrete_relation_lineage(
             None,
             Some(upstream_lineage.field.clone()),
             relation_origin.clone(),
-        );
+        )?;
         _append_exact_unique(&mut dependencies, &mut dependency_seen, dependency);
         output_names.push(output_name);
     }
     if !schema.fields.keys().eq(output_names.iter()) {
-        panic!("ValueError: Concrete lineage outputs must retain exact schema order.");
+        return Err(attribution_error(
+            "Concrete lineage outputs must retain exact schema order.",
+        ));
     }
     let lineage = ProjectModuleRelationLineage {
         owner,
@@ -3294,16 +3531,18 @@ pub fn _concrete_relation_lineage(
         reason: fact.state.reason,
         fields,
     };
-    lineage.__post_init__();
-    (Arc::new(lineage), dependencies)
+    lineage.__post_init__()?;
+    Ok((Arc::new(lineage), dependencies))
 }
 
 /// py: `_project/module_attribution.py:2412`
 pub fn _empty_lineage(
     fact: &Arc<ProjectModuleRelationRowFact>,
-) -> Arc<ProjectModuleRelationLineage> {
+) -> Result<Arc<ProjectModuleRelationLineage>, PyError> {
     if fact.state.status == ProjectRelationRowSchemaStatus::Concrete {
-        panic!("ValueError: Concrete row facts require concrete lineage.");
+        return Err(attribution_error(
+            "Concrete row facts require concrete lineage.",
+        ));
     }
     let lineage = ProjectModuleRelationLineage {
         owner: _declaration_identity(&fact.owner),
@@ -3311,8 +3550,8 @@ pub fn _empty_lineage(
         reason: fact.state.reason,
         fields: Vec::new(),
     };
-    lineage.__post_init__();
-    Arc::new(lineage)
+    lineage.__post_init__()?;
+    Ok(Arc::new(lineage))
 }
 
 /// py: `_project/module_attribution.py:3256`
@@ -3326,39 +3565,47 @@ pub fn _declaration_identity(
 /// dependency facts of the binding authority.
 pub fn _binding_authority_attribution_projection(
     binding_authority: &ProjectModuleBindingEnvironmentSet,
-) -> (
-    Vec<Arc<ProjectModuleImportAttribution>>,
-    Vec<Arc<ProjectModuleImportDependencyFact>>,
-) {
-    let requests = || {
-        (binding_authority.environments.iter())
-            .flat_map(|environment| environment.requests.iter().map(move |r| (environment, r)))
-    };
-    let imports = requests()
-        .map(|(_, request)| ProjectModuleImportAttribution::new(request))
-        .collect();
-    let module_dependencies = requests()
-        .filter_map(|(environment, request)| {
-            let path = pyvalue::PyStr::from(request.target_module_path.as_str());
+) -> Result<
+    (
+        Vec<Arc<ProjectModuleImportAttribution>>,
+        Vec<Arc<ProjectModuleImportDependencyFact>>,
+    ),
+    PyError,
+> {
+    let mut imports = Vec::new();
+    let mut module_dependencies = Vec::new();
+    for environment in &binding_authority.environments {
+        for request in &environment.requests {
+            let import = ProjectModuleImportAttribution::new(request)?;
+            let path = PyStr::from(request.target_module_path.as_str());
             let targets = binding_authority.find_module_path(&path);
-            targets.first().map(|target| {
-                let fact = ProjectModuleImportDependencyFact {
-                    import_occurrence: _import_identity(request),
-                    origin: Arc::new(environment.module.identity().expect("a module identity")),
-                    target: Arc::new(target.module.identity().expect("a module identity")),
-                };
-                fact.__post_init__();
-                Arc::new(fact)
-            })
-        })
-        .collect();
-    (imports, module_dependencies)
+            match targets.as_slice() {
+                [] => {}
+                [target] => {
+                    let fact = ProjectModuleImportDependencyFact {
+                        import_occurrence: import.identity.clone(),
+                        origin: Arc::new(environment.module.identity()?),
+                        target: Arc::new(target.module.identity()?),
+                    };
+                    fact.__post_init__()?;
+                    module_dependencies.push(Arc::new(fact));
+                }
+                _ => {
+                    return Err(attribution_error(
+                        "Module dependency requires one exact target.",
+                    ));
+                }
+            }
+            imports.push(import);
+        }
+    }
+    Ok((imports, module_dependencies))
 }
 
 /// py: `_project/module_attribution.py:3264`
 pub fn _import_identity(
     request: &Arc<ProjectModuleImportRequest>,
-) -> Arc<ProjectModuleImportOccurrenceIdentity> {
+) -> Result<Arc<ProjectModuleImportOccurrenceIdentity>, PyError> {
     let value = ProjectModuleImportOccurrenceIdentity {
         binding_identity: request.identity.clone(),
         target_module_path: request.target_module_path.clone(),
@@ -3366,14 +3613,14 @@ pub fn _import_identity(
         module_statement_position: request.module_statement_position,
         item_position: request.item_position,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/module_attribution.py:3311`
 pub fn _facade_identity(
     entry: &Arc<ProjectModuleExportEntry>,
-) -> Arc<ProjectModuleFacadeOccurrenceIdentity> {
+) -> Result<Arc<ProjectModuleFacadeOccurrenceIdentity>, PyError> {
     let value = ProjectModuleFacadeOccurrenceIdentity {
         owning_module_path: entry.owning_module_path.clone(),
         namespace: entry.namespace,
@@ -3382,14 +3629,14 @@ pub fn _facade_identity(
         module_statement_position: entry.request.module_statement_position,
         item_position: entry.request.item_position,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/module_attribution.py:3326`
 pub fn _type_reference_identity(
     reference: &Arc<ProjectModuleTypeReference>,
-) -> Arc<ProjectModuleReferenceOccurrenceIdentity> {
+) -> Result<Arc<ProjectModuleReferenceOccurrenceIdentity>, PyError> {
     ProjectModuleReferenceOccurrenceIdentity::new(
         _declaration_identity(&reference.owner),
         _type_reference_role(reference),
@@ -3409,7 +3656,7 @@ fn _type_reference_role(reference: &ProjectModuleTypeReference) -> ProjectModule
 /// py: `_project/module_attribution.py:3346`
 pub fn _source_reference_identity(
     reference: &Arc<ProjectModuleSourceShapeReference>,
-) -> Arc<ProjectModuleReferenceOccurrenceIdentity> {
+) -> Result<Arc<ProjectModuleReferenceOccurrenceIdentity>, PyError> {
     ProjectModuleReferenceOccurrenceIdentity::new(
         _declaration_identity(&reference.owner),
         ProjectModuleReferenceRole::SourceShape,
@@ -3417,20 +3664,23 @@ pub fn _source_reference_identity(
     )
 }
 
-/// py: `_project/module_attribution.py:3358`
+/// A relation's FROM reference always occupies member zero. Each caller supplies
+/// its own retained owner so the IR can check it against the resolved evidence.
 pub fn _relation_reference_identity(
-    reference: &Arc<ProjectModuleRelationReference>,
+    owner: Arc<ProjectDeclarationOccurrenceIdentity>,
 ) -> Arc<ProjectModuleReferenceOccurrenceIdentity> {
-    ProjectModuleReferenceOccurrenceIdentity::new(
-        _declaration_identity(&reference.owner),
-        ProjectModuleReferenceRole::RelationFrom,
-        0,
-    )
+    Arc::new(ProjectModuleReferenceOccurrenceIdentity {
+        owner,
+        role: ProjectModuleReferenceRole::RelationFrom,
+        member_position: 0,
+    })
 }
 
 /// py: `_project/module_attribution.py:3370`
-pub fn _dependency_kind(role: ProjectModuleReferenceRole) -> ProjectModuleDependencyKind {
-    match role {
+pub fn _dependency_kind(
+    role: ProjectModuleReferenceRole,
+) -> Result<ProjectModuleDependencyKind, PyError> {
+    Ok(match role {
         ProjectModuleReferenceRole::TypeAliasBase | ProjectModuleReferenceRole::ShapeFieldType => {
             ProjectModuleDependencyKind::TypeReference
         }
@@ -3439,9 +3689,11 @@ pub fn _dependency_kind(role: ProjectModuleReferenceRole) -> ProjectModuleDepend
         }
         ProjectModuleReferenceRole::RelationFrom => ProjectModuleDependencyKind::RelationReference,
         ProjectModuleReferenceRole::RowField => {
-            panic!("ValueError: Row-field dependencies are built from row lineage.")
+            return Err(attribution_error(
+                "Row-field dependencies are built from row lineage.",
+            ));
         }
-    }
+    })
 }
 
 /// py: `_project/module_attribution.py:3385`
@@ -3450,7 +3702,7 @@ pub fn _validate_reference_site(
     identity: &ProjectModuleReferenceOccurrenceIdentity,
     owner_occurrence: &ProjectDeclarationOccurrence,
     site: &_ReferenceSite,
-) {
+) -> Result<(), PyError> {
     let definition = &owner_occurrence.definition;
     let position = identity.member_position as usize;
     let valid = match (identity.role, definition, site) {
@@ -3489,8 +3741,11 @@ pub fn _validate_reference_site(
         _ => false,
     };
     if !valid {
-        panic!("ValueError: Reference attribution does not match its retained site.");
+        return Err(attribution_error(
+            "Reference attribution does not match its retained site.",
+        ));
     }
+    Ok(())
 }
 
 /// py: `_project/module_attribution.py:3430`
@@ -3517,10 +3772,13 @@ pub fn _direct_field_names(
 }
 
 /// py: `_project/module_attribution.py:3445`
-pub fn _validate_position(value: i64, label: &str) {
+pub fn _validate_position(value: i64, label: &str) -> Result<(), PyError> {
     if value < 0 {
-        panic!("ValueError: {label} position must be a non-negative integer.");
+        return Err(attribution_error(format!(
+            "{label} position must be a non-negative integer."
+        )));
     }
+    Ok(())
 }
 
 /// py: `_project/module_attribution.py:3465` (`_tuple_mapping` folded in)
@@ -3541,11 +3799,16 @@ pub fn _insert_one<KeyT: std::hash::Hash + Eq, ValueT>(
     key: KeyT,
     value: ValueT,
     label: &str,
-) {
-    if values.contains_key(&key) {
-        panic!("ValueError: Duplicate {label} occurrence.");
+) -> Result<(), PyError> {
+    match values.entry(key) {
+        indexmap::map::Entry::Vacant(entry) => {
+            entry.insert(value);
+        }
+        indexmap::map::Entry::Occupied(_) => {
+            return Err(attribution_error(format!("Duplicate {label} occurrence.")));
+        }
     }
-    values.insert(key, value);
+    Ok(())
 }
 
 /// py: `_project/module_attribution.py:3492`

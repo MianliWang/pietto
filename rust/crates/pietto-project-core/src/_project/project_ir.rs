@@ -23,7 +23,7 @@ use crate::_project::model::{
     project_declaration_occurrence_identity,
 };
 use crate::_project::module_attribution::{
-    ProjectModuleDependencyFact, ProjectModuleDependencyKind,
+    _relation_reference_identity, ProjectModuleDependencyFact, ProjectModuleDependencyKind,
     ProjectModuleReferenceOccurrenceIdentity, ProjectModuleReferenceRole,
 };
 use crate::_project::module_catalog::ProjectDeclarationOccurrence;
@@ -188,12 +188,8 @@ impl ProjectIRResolvedRelationAnchor {
         resolution: Arc<ProjectResolvedModuleRelationReference>,
         dependency: Arc<ProjectModuleDependencyFact>,
     ) -> Arc<Self> {
-        let reference = Arc::new(ProjectModuleReferenceOccurrenceIdentity {
-            owner: _declaration_identity(&resolution.reference.owner),
-            role: ProjectModuleReferenceRole::RelationFrom,
-            member_position: 0,
-        });
-        reference.__post_init__();
+        let reference =
+            _relation_reference_identity(_declaration_identity(&resolution.reference.owner));
         let target = _declaration_identity(&resolution.target_symbol.target_occurrence);
         _validate_relation_identity(&target, "Resolved relation target");
         if dependency.kind != ProjectModuleDependencyKind::RelationReference

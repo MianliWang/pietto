@@ -27,7 +27,9 @@ use crate::_project::project_sql_emission_aggregation as grouping;
 use crate::_project::project_sql_emission_ast::{
     GeneratedRequirement, OrCompiled, OriginalRequirement, Producer, SQLSymbol, Unit, unit_column,
 };
-use crate::_project::project_sql_emission_contract::{BoundSource, PreparedEmission};
+use crate::_project::project_sql_emission_contract::{
+    BoundSource, PreparedEmission, ResourceLimits,
+};
 use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput, JoinOutput};
 use crate::_project::project_sql_emission_nested::{self as nested, CollectColumn, GroupColumn};
 use crate::_project::project_sql_emission_rendering::{RenderedSQL, Subject as RenderSubject};
@@ -142,13 +144,13 @@ pub fn bound(ast: &Ast, request: &PreparedEmission) -> bool {
 /// construction; here the request must be bound to `ast` and every retained derivation to the
 /// request's verification, so a grafted request never reads one project's nodes in another's
 /// arena.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, Raised> {
     use pietto_plan::_project::project_sql_plan_requirements::verify_project_sql_requirement_report;
     use pietto_plan::_project::project_sql_plan_source_maps::verify_project_sql_source_map;
     use pietto_plan::_project::project_sql_plan_target_assessment::verify_project_sql_target_assessment;
     use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
     use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as Plan;
-    use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockEntry as Entry;
     let checked = &request.verification;
     if !bound(ast, request) {
         return Ok(false);
@@ -191,72 +193,157 @@ pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, R
     if !scopes::verify_emission_layout(ast, &request.layout, checked) {
         return Ok(false);
     }
-    // Binding was done once. Check retained occurrence/ordinal correspondence, without running
-    // a selector resolver or the construction-time Decimal rule.
-    let text =
-        pyvalue::codec::decode_utf8(&request.normalized_bytes, pyvalue::codec::Errors::Strict)
-            .expect("normalized bytes are UTF-8");
-    let document = pyvalue::json_read::loads(&text, &mut pyvalue::json_read::Hooks::default())
-        .expect("normalized bytes are JSON");
-    let descriptions = json_items(json_member(&document, "sources"));
+    Ok(retained_sources(ast, request).is_some())
+}
+
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn checked_limits(request: &PreparedEmission) -> Check<ResourceLimits> {
+    ResourceLimits::for_server(&request.family)
+        .checked(&request.premises)
+        .ok_or("ValueError")
+}
+
+/// Check the original bindings without rerunning selector resolution or Decimal inference.
+/// Missing or unreadable evidence invalidates the request just like a stale identity.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn retained_sources(ast: &Ast, request: &PreparedEmission) -> Option<()> {
+    use crate::_project::project_sql_emission_contract::{
+        MAX_INPUT_BYTES, PremiseScope, canonical, get_member, is_str, read_contract, site_block,
+    };
+    use pietto_project_core::_project::model::ProjectSymbolKind;
+    use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+    use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockEntry as Entry;
+    let checked = &request.verification;
+    // Decode only the accepted input, with the same depth, duplicate-key and finite
+    // number checks as preparation. The serializer consumes its canonical form.
+    if request.accepted_bytes.len() > MAX_INPUT_BYTES as usize {
+        return None;
+    }
+    let (document, normalized) = read_contract(&request.accepted_bytes).ok()?;
+    if normalized != request.normalized_bytes
+        || !matches!(&document, Value::Object(items) if items.len() == 4)
+        || !is_str(
+            get_member(&document, "format")?,
+            "pietto.emission-contract.v1",
+        )
+    {
+        return None;
+    }
+    let Value::Array(descriptions) = get_member(&document, "sources")? else {
+        return None;
+    };
     if descriptions.len() != request.sources.len() {
-        return Ok(false);
+        return None;
     }
     let root = checked.analysis_bundle.root();
-    let options = pyvalue::json::DumpsOptions {
-        ensure_ascii: false,
-        sort_keys: true,
-        allow_nan: true,
-        compact: true,
+    let same_source = |raw: &Value, owner: &Arc<ProjectDeclarationOccurrence>| {
+        let identity = &owner.identity;
+        Some(
+            matches!(raw, Value::Object(items) if items.len() == 3)
+                && identity.declaration_kind == ProjectSymbolKind::Source
+                && is_str(get_member(raw, "kind")?, "source")
+                && matches!(get_member(raw, "module")?, Value::Str(path) if path == &identity.module_path)
+                && is_str(get_member(raw, "name")?, &identity.declared_name)
+                && root.owners.iter().any(|item| Arc::ptr_eq(item, owner)),
+        )
     };
+    let same_ref = |raw: &Value, reference: &Ref| {
+        Some(
+            matches!(raw, Value::Object(items) if items.len() == 2)
+                && is_str(get_member(raw, "kind")?, reference.kind.value())
+                && get_member(raw, "position")? == &Value::Int(PyInt::from(reference.position)),
+        )
+    };
+    // Binding visits the environment before source-local declarations. All these
+    // values are retained for publication, including non-resource premises.
+    let mut bound = request.premises.iter().enumerate();
+    let mut limits = ResourceLimits::for_server(&request.family);
+    let mut check_premises =
+        |raw: &Value, enclosing: Option<&Arc<ProjectDeclarationOccurrence>>| {
+            let Value::Array(items) = raw else {
+                return None;
+            };
+            for item in items {
+                let (position, premise) = bound.next()?;
+                let scope = get_member(item, "scope")?;
+                let value = get_member(item, "value")?;
+                if !matches!(item, Value::Object(fields) if fields.len() == 3)
+                    || premise.position != position as i64
+                    || !is_str(get_member(item, "key")?, &premise.key)
+                    || canonical(value).ok()? != premise.value
+                {
+                    return None;
+                }
+                let matches_scope = match &premise.scope {
+                    PremiseScope::Statement => is_str(scope, "statement"),
+                    PremiseScope::Source(owner) if is_str(scope, "source") => {
+                        Arc::ptr_eq(enclosing?, owner)
+                    }
+                    PremiseScope::Source(owner) => {
+                        matches!(scope, Value::Object(fields) if fields.len() == 2)
+                            && is_str(get_member(scope, "kind")?, "source")
+                            && same_source(get_member(scope, "selector")?, owner)?
+                    }
+                    PremiseScope::Expression(owner, site) => {
+                        matches!(scope, Value::Object(fields) if fields.len() == 4)
+                            && is_str(get_member(scope, "kind")?, "expression")
+                            && same_source(get_member(scope, "source")?, owner)?
+                            && same_ref(get_member(scope, "site")?, site.r#ref())?
+                            && same_ref(get_member(scope, "context")?, &site_block(site))?
+                    }
+                    PremiseScope::CompiledSource(_) | PremiseScope::CompiledExpression(..) => false,
+                };
+                if !matches_scope {
+                    return None;
+                }
+                if premise.key == "resource_limits" {
+                    if !matches!(premise.scope, PremiseScope::Statement) {
+                        return None;
+                    }
+                    limits.lower(value)?;
+                }
+            }
+            Some(())
+        };
+    check_premises(get_member(&document, "environment")?, None)?;
     for (source, description) in request.sources.iter().zip(descriptions) {
-        let selector = pyvalue::json::dumps(json_member(description, "selector"), &options)
-            .expect("a JSON selector");
-        let relation = json_member(description, "relation");
-        let field_descriptions = json_items(json_member(description, "fields"));
-        if source.selector != selector.as_surrogatepass_bytes()
-            || !json_str_is(json_member(relation, "namespace"), &source.namespace)
-            || !json_str_is(json_member(relation, "name"), &source.name)
+        let owner = source.owner.as_project()?;
+        check_premises(get_member(description, "premises")?, Some(owner))?;
+        let selector = get_member(description, "selector")?;
+        let relation = get_member(description, "relation")?;
+        let Value::Array(field_descriptions) = get_member(description, "fields")? else {
+            return None;
+        };
+        if !matches!(description, Value::Object(items) if items.len() == 5)
+            || !is_str(get_member(description, "scan")?, "relation_rows")
+            || source.selector != canonical(selector).ok()?
+            || !same_source(selector, owner)?
+            || !matches!(relation, Value::Object(items) if items.len() == 2)
+            || !is_str(get_member(relation, "namespace")?, &source.namespace)
+            || !is_str(get_member(relation, "name")?, &source.name)
             || source.fields.len() != field_descriptions.len()
         {
-            return Ok(false);
+            return None;
         }
-        let entries = root.find_owner(&source.owner);
-        let ([Entry::ProjectIRReusedEffectiveOutput(entry)], true) = (
-            &entries[..],
-            root.owners
-                .iter()
-                .any(|owner| Arc::ptr_eq(owner, &source.owner)),
-        ) else {
-            return Ok(false);
+        let entries = root.find_owner(owner);
+        let [Entry::ProjectIRReusedEffectiveOutput(entry)] = &entries[..] else {
+            return None;
         };
         let fields = &entry.active_properties.relational.fields;
         for (field, field_description) in source.fields.iter().zip(field_descriptions) {
-            let representation = pyvalue::json_read::loads(
-                &pyvalue::codec::decode_utf8(&field.representation, pyvalue::codec::Errors::Strict)
-                    .expect("UTF-8 representation"),
-                &mut pyvalue::json_read::Hooks::default(),
-            )
-            .expect("a JSON representation");
-            if !py_eq(
-                &Value::Int(PyInt::from(field.ordinal)),
-                json_member(field_description, "ordinal"),
-            ) || !json_str_is(json_member(field_description, "name"), &field.name)
-                || !json_str_is(json_member(field_description, "column"), &field.column)
-                || !py_eq(
-                    &representation,
-                    json_member(field_description, "representation"),
-                )
+            if !matches!(field_description, Value::Object(items) if items.len() == 4)
+                || get_member(field_description, "ordinal")?
+                    != &Value::Int(PyInt::from(field.ordinal))
+                || !is_str(get_member(field_description, "name")?, &field.name)
+                || !is_str(get_member(field_description, "column")?, &field.column)
+                || canonical(get_member(field_description, "representation")?).ok()?
+                    != field.representation
             {
-                return Ok(false);
+                return None;
             }
-            let retained = usize::try_from(field.ordinal)
-                .ok()
-                .and_then(|i| fields.get(i));
-            if !retained.is_some_and(|retained| Arc::ptr_eq(&field.field, retained))
-                || field.name != field.field.evidence.name
-            {
-                return Ok(false);
+            let retained = fields.get(usize::try_from(field.ordinal).ok()?)?;
+            if !field.field.is(retained) || field.name != retained.evidence.name {
+                return None;
             }
             if let Some(resolution) = &field.resolution {
                 let types = &checked
@@ -270,15 +357,18 @@ pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, R
                             .any(|value| Arc::ptr_eq(resolution, value))
                     })
                 }) {
-                    return Ok(false);
+                    return None;
                 }
             }
             if let Some(decimal) = &field.decimal {
                 // This is correspondence to the retained checked argument values, not
                 // creation/validation of a Pietto Decimal semantic fact.
-                let Some(expression) = field.decimal_expression else {
-                    return Ok(false);
-                };
+                let expression = field.decimal_expression?;
+                if expression.raw().index() >= ast.len()
+                    || ast.cast(expression.raw()) != Some(expression)
+                {
+                    return None;
+                }
                 let arguments = &ast.get(expression).arguments;
                 let values: Vec<Option<i128>> = arguments
                     .iter()
@@ -296,65 +386,12 @@ pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, R
                     })
                     .collect();
                 if values != [Some(decimal.precision.into()), Some(decimal.scale.into())] {
-                    return Ok(false);
+                    return None;
                 }
             }
         }
     }
-    Ok(true)
-}
-
-/// `document[name]` of a JSON object this crate wrote (a miss is a defect).
-fn json_member<'a>(value: &'a Value, name: &str) -> &'a Value {
-    let Value::Object(pairs) = value else {
-        panic!("TypeError: not a JSON object")
-    };
-    &pairs
-        .iter()
-        .find(|(key, _)| matches!(key, pyvalue::json::Key::Str(k) if k.as_str() == Some(name)))
-        .unwrap_or_else(|| panic!("KeyError: {name}"))
-        .1
-}
-
-fn json_items(value: &Value) -> &[Value] {
-    match value {
-        Value::Array(items) => items,
-        _ => panic!("TypeError: not a JSON array"),
-    }
-}
-
-fn json_str_is(value: &Value, text: &str) -> bool {
-    matches!(value, Value::Str(s) if s.as_str() == Some(text))
-}
-
-/// Python `==` of two JSON values: dicts compare as maps, and `1 == 1.0 == True`.
-fn py_eq(left: &Value, right: &Value) -> bool {
-    fn number(value: &Value) -> Option<f64> {
-        match value {
-            Value::Bool(b) => Some(f64::from(u8::from(*b))),
-            Value::Float(x) => Some(*x),
-            _ => None,
-        }
-    }
-    match (left, right) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, value)| {
-                    b.iter()
-                        .any(|(other, item)| other == key && py_eq(value, item))
-                })
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| py_eq(x, y))
-        }
-        (Value::Int(a), Value::Int(b)) => a == b,
-        (Value::Int(n), other) | (other, Value::Int(n)) => number(other)
-            .is_some_and(|x| n.decimal_unlimited().parse::<f64>().is_ok_and(|y| x == y)),
-        (a, b) => match (number(a), number(b)) {
-            (Some(x), Some(y)) => x == y,
-            _ => a == b,
-        },
-    }
+    bound.next().is_none().then_some(())
 }
 
 /// py: `_project/project_sql_emission_verification.py:263`
@@ -437,9 +474,7 @@ fn _verify_sql_ast(
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
     guarded: Option<&dyn crate::ports::GuardPort>,
 ) -> Check<bool> {
-    use crate::_project::project_sql_emission_ast::{
-        SQLCTE, projection_chain_shape, resource_limits, terminal_ref,
-    };
+    use crate::_project::project_sql_emission_ast::{SQLCTE, projection_chain_shape, terminal_ref};
     use crate::py::{
         SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned,
         SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
@@ -840,7 +875,7 @@ fn _verify_sql_ast(
     let unique: HashSet<*const SQLSymbol> = symbols.iter().copied().collect();
     if unique.len() != symbols.len()
         || i64::try_from(nodes + value_nodes.len() + symbols.len()).unwrap_or(i64::MAX)
-            > resource_limits(request).nodes
+            > checked_limits(request)?.nodes
     {
         return Ok(false);
     }
@@ -1514,7 +1549,7 @@ fn _verify_sql_bytes(
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
     rendered: &RenderedSQL,
 ) -> Check<bool> {
-    use crate::_project::project_sql_emission_ast::{SQLSelect, resource_limits};
+    use crate::_project::project_sql_emission_ast::SQLSelect;
     use crate::py::{
         SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned,
         SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
@@ -1527,7 +1562,7 @@ fn _verify_sql_bytes(
     }
     let request = &select.request;
     std::str::from_utf8(&rendered.sql).map_err(|_| "UnicodeError")?;
-    if i64::try_from(rendered.sql.len()).unwrap_or(i64::MAX) > resource_limits(request).sql_bytes {
+    if i64::try_from(rendered.sql.len()).unwrap_or(i64::MAX) > checked_limits(request)?.sql_bytes {
         return Ok(false);
     }
     let family = request.family.as_str();
@@ -2026,8 +2061,9 @@ pub fn _verify_base_structure(
         }
         // Accepted bytes are retained, not reopened; semantic target changes invalidate this
         // product even when a query's spelling is unchanged.
-        use crate::_project::project_sqlite_emission::{json_value, member_get};
-        let document = json_value(&request.normalized_bytes);
+        use crate::_project::project_sql_emission_contract::retained_json;
+        use crate::_project::project_sqlite_emission::member_get;
+        let document = retained_json(&request.normalized_bytes).ok_or("ValueError")?;
         let target = member_get(&document, "target").ok_or("KeyError")?;
         let text = |key: &str| match member_get(target, key) {
             Some(pyvalue::json::Value::Str(text)) => text.as_str().map(str::to_owned),
@@ -2121,7 +2157,6 @@ fn parameter_leaves_correspond(
         PlanRefOrRef,
     )],
 ) -> Check<Option<Vec<LeafOwner>>> {
-    use crate::_project::project_sql_emission_ast::resource_limits;
     let tokens: Vec<_> = artifact
         .rendered
         .events
@@ -2131,7 +2166,7 @@ fn parameter_leaves_correspond(
     if artifact.parameter_uses.len() != leaves.len()
         || tokens.len() != leaves.len()
         || i64::try_from(leaves.len()).unwrap_or(i64::MAX)
-            > resource_limits(&artifact.request).parameters
+            > checked_limits(&artifact.request)?.parameters
     {
         return Ok(None);
     }
@@ -10110,7 +10145,7 @@ fn _verify_row_query(
         "project_sql_emission_verification.verify_row_query",
     );
     use crate::_project::project_sql_emission_ast::{
-        admitted_row_shape, definition_blocks, projection_chain_shape, resource_limits,
+        admitted_row_shape, definition_blocks, projection_chain_shape,
     };
     use crate::_project::project_sql_emission_joins as joining;
     use crate::_project::project_sql_emission_results as resulting;
@@ -10359,7 +10394,7 @@ fn _verify_row_query(
         nodes += 3 + 2 * width + if body.r#final() { 0 } else { 2 + width };
     }
     ensure(
-        nodes == query_nodes && nodes <= resource_limits(request).nodes,
+        nodes == query_nodes && nodes <= checked_limits(request)?.nodes,
         "node count",
     )
 }
@@ -11675,7 +11710,9 @@ mod row_bytes {
             (None, None) => unreachable!("matched above"),
         };
         if i64::try_from(rendered.sql.len()).unwrap_or(i64::MAX)
-            > crate::_project::project_sql_emission_ast::resource_limits_of(family, premises)
+            > ResourceLimits::for_server(family)
+                .checked(premises)
+                .ok_or("ValueError")?
                 .sql_bytes
         {
             return Ok(false);

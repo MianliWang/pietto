@@ -56,6 +56,7 @@ use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinTail;
 use crate::_project::project_sql_emission_aggregation as grouping;
 use crate::_project::project_sql_emission_contract::{
     Blocker, BlockerSubject, BoundField, BoundSource, Premise, PremiseScope, PreparedEmission,
+    retained_json,
 };
 use crate::_project::project_sql_emission_joins as joining;
 use crate::_project::project_sql_emission_nested as collecting;
@@ -1132,67 +1133,15 @@ pub fn resource_limits(
     resource_limits_of(&request.family, &request.premises)
 }
 
-/// `resource_limits(request)` over a request's `family` and `premises` (either request type).
-pub fn resource_limits_of(
-    family: &str,
-    premises: &[Arc<crate::_project::project_sql_emission_contract::Premise>],
-) -> ResourceLimits {
-    use crate::_project::project_sql_emission_contract as contract;
-    use pyvalue::json::{Key, Value};
-    let mut limits = ResourceLimits {
-        sql_bytes: contract::MAX_SQL_BYTES,
-        artifact_bytes: contract::MAX_ARTIFACT_BYTES,
-        nodes: contract::MAX_NODES,
-        parameters: contract::MAX_PARAMETERS,
-        columns: if family == "postgres" { 1664 } else { 4096 },
-    };
-    for premise in premises {
-        if !matches!(premise.scope, contract::PremiseScope::Statement)
-            || premise.key != "resource_limits"
-        {
-            continue;
-        }
-        let text = std::str::from_utf8(&premise.value).expect("UnicodeDecodeError: a premise");
-        let value = pyvalue::json_read::loads(
-            &pyvalue::PyStr::from(text),
-            &mut pyvalue::json_read::Hooks::default(),
-        )
-        .expect("JSONDecodeError: a resource_limits premise");
-        let Value::Object(pairs) = value else {
-            panic!("AttributeError: a resource_limits premise is an object")
-        };
-        for (key, value) in &pairs {
-            let key = match key {
-                Key::Str(key) => key.as_str().unwrap_or_default(),
-                _ => panic!("KeyError: a resource limit key"),
-            };
-            let slot = match key {
-                "sql_bytes" => &mut limits.sql_bytes,
-                "artifact_bytes" => &mut limits.artifact_bytes,
-                "nodes" => &mut limits.nodes,
-                "parameters" => &mut limits.parameters,
-                "columns" => &mut limits.columns,
-                _ => panic!("KeyError: {key:?}"),
-            };
-            let value = crate::_project::project_sql_emission_rows::int_of(value)
-                .expect("TypeError: a resource limit is an int");
-            *slot = (*slot).min(value);
-        }
-    }
-    limits
-}
+pub use crate::_project::project_sql_emission_contract::ResourceLimits;
 
-/// `resource_limits(request)`'s dict, by key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResourceLimits {
-    pub sql_bytes: i64,
-    pub artifact_bytes: i64,
-    pub nodes: i64,
-    pub parameters: i64,
-    pub columns: i64,
+/// The PostgreSQL and MySQL routes share their parameter cap.
+pub fn resource_limits_of(family: &str, premises: &[Arc<Premise>]) -> ResourceLimits {
+    ResourceLimits::for_server(family).bound(premises)
 }
 
 /// py: `_project/project_sql_emission_ast.py:269`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn representation_problem(
     ast: &Ast,
     field: &BoundField,
@@ -1202,19 +1151,18 @@ pub fn representation_problem(
         ProjectResolvedTypeKind, ProjectRowFieldNullability,
     };
     let problem = |code: &str, detail: &str| Some((code.to_owned(), detail.to_owned()));
-    let text =
-        std::str::from_utf8(&field.representation).expect("UnicodeDecodeError: a representation");
-    let value = pyvalue::json_read::loads(
-        &pyvalue::PyStr::from(text),
-        &mut pyvalue::json_read::Hooks::default(),
-    )
-    .expect("JSONDecodeError: a representation");
-    let evidence = &field.field.evidence;
+    let Some(value) = retained_json(&field.representation) else {
+        return problem("PIE-B1002", "physical_storage_or_domain_mismatch");
+    };
+    let Some(project_field) = field.field.as_project() else {
+        return problem("PIE-B1004", "logical_type_evidence_missing");
+    };
+    let evidence = &project_field.evidence;
     let logical = &evidence.resolved_type;
-    let declared = evidence
-        .field_def
-        .map(|definition| ast.get(definition).type_expr)
-        .expect("AttributeError: 'NoneType' object has no attribute 'type_expr'");
+    let Some(definition) = evidence.field_def else {
+        return problem("PIE-B1004", "logical_type_evidence_missing");
+    };
+    let declared = ast.get(definition).type_expr;
     match &field.resolution {
         Some(resolution)
             if resolution.reference.type_expr == declared
@@ -1225,16 +1173,18 @@ pub fn representation_problem(
     if logical.kind != ProjectResolvedTypeKind::Builtin {
         return problem("PIE-B1003", "representation_not_in_initial_domain");
     }
-    if matches!(logical.name.as_str(), "Timestamp" | "UUID") {
-        let entry = field.scalar_meaning.as_ref().map(|bundle| {
-            crate::_project::project_scalar_meaning::_source_entry(Some(bundle), &field.field)
-                .unwrap_or_else(|error| panic!("ScalarMeaningError: {error}"))
-        });
-        if !matches!(entry, Some(Some(_))) {
-            return problem("PIE-B1004", "logical_temporal_or_uuid_meaning_missing");
-        }
+    if matches!(logical.name.as_str(), "Timestamp" | "UUID")
+        && !matches!(
+            crate::_project::project_scalar_meaning::_source_entry(
+                field.scalar_meaning.as_deref(),
+                project_field,
+            ),
+            Ok(Some(_))
+        )
+    {
+        return problem("PIE-B1004", "logical_temporal_or_uuid_meaning_missing");
     }
-    let nullability = match field.field.effective_nullability {
+    let nullability = match project_field.effective_nullability {
         ProjectRowFieldNullability::NonNull => crate::py::BoolOrStr::Bool(false),
         ProjectRowFieldNullability::Nullable => crate::py::BoolOrStr::Bool(true),
         ProjectRowFieldNullability::Unknown => crate::py::BoolOrStr::Str("unknown".to_owned()),
@@ -1251,6 +1201,7 @@ pub fn representation_problem(
 /// py: `_project/project_sql_emission_ast.py:305`
 /// Existing target representation law after resolved logical admission (`value` a
 /// contract-validated representation object).
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn resolved_representation_problem(
     tag: &str,
     nullability: &crate::py::BoolOrStr,
@@ -1260,21 +1211,20 @@ pub fn resolved_representation_problem(
 ) -> Option<(String, String)> {
     use pyvalue::json::Value as V;
     let problem = |code: &str, detail: &str| Some((code.to_owned(), detail.to_owned()));
-    let (storage, nullable, domain) = rows::representation_parts(value);
+    let mismatch = || problem("PIE-B1002", "physical_storage_or_domain_mismatch");
+    let Some((storage, nullable, domain)) = rows::representation_parts(value) else {
+        return mismatch();
+    };
     if nullable != *nullability {
         return problem("PIE-B1002", "nullability_mismatch");
     }
-    let get = |dict: &rows::Dict, key: &str| -> V {
-        rows::get(dict, key)
-            .cloned()
-            .unwrap_or_else(|| panic!("KeyError: {key:?}"))
+    let Some(kind) = storage
+        .get("kind")
+        .and_then(crate::_project::project_sql_emission_contract::str_of)
+    else {
+        return mismatch();
     };
-    let is = |value: &V, text: &str| rows::str_is(value, text);
-    let kind = get(&storage, "kind");
-    let kind = match &kind {
-        V::Str(s) => s.as_str().unwrap_or_default().to_owned(),
-        other => panic!("AttributeError: {other:?} has no attribute 'startswith'"),
-    };
+    let is = |key: &str, expected: &str| domain.get(key).is_some_and(|v| rows::str_is(v, expected));
     let prefix = if family == "postgres" { "pg_" } else { "my_" };
     let mut valid = kind.starts_with(prefix);
     // shortcut: `int(x)` of an int or a canonical decimal string within i128; an unparsable
@@ -1299,48 +1249,45 @@ pub fn resolved_representation_problem(
     let s = |text: &str| rows::str_value(text);
     match tag {
         "Int" => {
-            let bits = match kind.as_str() {
+            let bits = match kind {
                 "pg_int2" | "my_smallint" => Some(16),
                 "pg_int4" | "my_int" => Some(32),
                 "pg_int8" | "my_bigint" => Some(64),
                 _ => None,
             };
-            valid = valid && bits.is_some() && is(&get(&domain, "kind"), "int_range");
+            valid = valid && bits.is_some() && is("kind", "int_range");
             if let (true, Some(bits)) = (valid, bits) {
                 let bound = 1i128 << (bits - 1);
-                valid = match (int(&get(&domain, "min")), int(&get(&domain, "max"))) {
+                valid = match (
+                    domain.get("min").and_then(int),
+                    domain.get("max").and_then(int),
+                ) {
                     (Some(min), Some(max)) => -bound <= min && min <= max && max < bound,
                     _ => false,
                 };
             }
         }
         "Bool" => {
-            valid = valid
-                && matches!(kind.as_str(), "pg_bool" | "my_bool01")
-                && is(&get(&domain, "kind"), "bool01");
+            valid = valid && matches!(kind, "pg_bool" | "my_bool01") && is("kind", "bool01");
         }
         "Text" => {
-            valid = valid
-                && matches!(kind.as_str(), "pg_text" | "my_varchar")
-                && is(&get(&domain, "kind"), "text");
+            valid = valid && matches!(kind, "pg_text" | "my_varchar") && is("kind", "text");
             if valid {
                 let expected = if family == "postgres" {
                     ["UTF8", "C", "NO PAD"]
                 } else {
                     ["utf8mb4", "utf8mb4_0900_bin", "NO PAD"]
                 };
-                let found: Vec<V> = ["encoding", "collation", "padding"]
-                    .iter()
-                    .map(|key| get(&domain, key))
-                    .collect();
-                valid = found
-                    .iter()
+                valid = ["encoding", "collation", "padding"]
+                    .into_iter()
                     .zip(expected)
-                    .all(|(value, want)| is(value, want));
+                    .all(|(key, want)| is(key, want));
                 if kind == "my_varchar" && valid {
-                    let length = get(&storage, "length");
-                    valid = py_le(&get(&domain, "max_characters"), &length)
-                        && py_le(&length, &rows::int_value(16383));
+                    valid = matches!(
+                        (domain.get("max_characters"), storage.get("length")),
+                        (Some(V::Int(maximum)), Some(V::Int(length)))
+                            if maximum <= length && *length <= pyvalue::PyInt::from(16383)
+                    );
                 }
             }
         }
@@ -1348,16 +1295,17 @@ pub fn resolved_representation_problem(
             let Some(pair) = decimal else {
                 return problem("PIE-B1004", "validated_decimal_parameters_missing");
             };
-            valid = valid
-                && matches!(kind.as_str(), "pg_numeric" | "my_decimal")
-                && is(&get(&domain, "kind"), "decimal");
+            valid = valid && matches!(kind, "pg_numeric" | "my_decimal") && is("kind", "decimal");
             if valid {
-                let pair_value = V::Array(vec![rows::int_value(pair.0), rows::int_value(pair.1)]);
-                let of =
-                    |dict: &rows::Dict| V::Array(vec![get(dict, "precision"), get(dict, "scale")]);
-                valid = rows::py_eq(&pair_value, &of(&storage))
-                    && rows::py_eq(&of(&storage), &of(&domain))
-                    && rows::decimal_fits_target(family, pair.0, pair.1);
+                valid = [("precision", pair.0), ("scale", pair.1)].into_iter().all(
+                    |(key, expected)| {
+                        let Some(actual) = storage.get(key) else {
+                            return false;
+                        };
+                        rows::py_eq(&rows::int_value(expected), actual)
+                            && domain.get(key).is_some_and(|v| rows::py_eq(actual, v))
+                    },
+                ) && rows::decimal_fits_target(family, pair.0, pair.1);
             }
         }
         "Timestamp" => {
@@ -1407,40 +1355,12 @@ pub fn resolved_representation_problem(
                 && exact(&domain, &[("kind", s("date"))]);
         }
         "Float" => {
-            valid = valid
-                && matches!(kind.as_str(), "pg_float8" | "my_double")
-                && is(&get(&domain, "kind"), "finite_float");
+            valid =
+                valid && matches!(kind, "pg_float8" | "my_double") && is("kind", "finite_float");
         }
         _ => return problem("PIE-B1003", "representation_not_in_initial_domain"),
     }
-    if valid {
-        None
-    } else {
-        problem("PIE-B1002", "physical_storage_or_domain_mismatch")
-    }
-}
-
-/// Python `left <= right` of two JSON numbers (TypeError for another pair).
-fn py_le(left: &pyvalue::json::Value, right: &pyvalue::json::Value) -> bool {
-    use pyvalue::json::Value as V;
-    let number = |value: &V| -> f64 {
-        match value {
-            V::Int(n) => n.decimal_unlimited().parse::<f64>().expect("an int"),
-            V::Float(f) => *f,
-            V::Bool(b) => f64::from(u8::from(*b)),
-            other => panic!("TypeError: '<=' not supported for {other:?}"),
-        }
-    };
-    match (left, right) {
-        (V::Int(a), V::Int(b)) => {
-            let wide = |n: &pyvalue::PyInt| n.decimal_unlimited().parse::<i128>().ok();
-            match (wide(a), wide(b)) {
-                (Some(a), Some(b)) => a <= b,
-                _ => number(left) <= number(right),
-            }
-        }
-        _ => number(left) <= number(right),
-    }
+    if valid { None } else { mismatch() }
 }
 
 /// py: `_project/project_sql_emission_ast.py:406`
@@ -1470,6 +1390,7 @@ pub const PREMISE_VALUES: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// py: `_project/project_sql_emission_ast.py:417`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn operator_premise_problems(
     premises: &[Arc<Premise>],
     family: &str,
@@ -1510,42 +1431,17 @@ fn premise_value(key: &str, family: &str) -> Option<&'static str> {
         .map(|(_, value)| *value)
 }
 
-/// `json.loads(p.value)`, raising as Python does on a malformed premise.
-fn premise_json(premise: &Premise) -> pyvalue::json::Value {
-    json_bytes(&premise.value)
-}
-
-/// `json.loads(data)` of UTF-8 bytes, raising as Python does on malformed input.
-fn json_bytes(data: &[u8]) -> pyvalue::json::Value {
-    let text = std::str::from_utf8(data).expect("UnicodeDecodeError: a JSON value");
-    pyvalue::json_read::loads(
-        &pyvalue::PyStr::from(text),
-        &mut pyvalue::json_read::Hooks::default(),
-    )
-    .unwrap_or_else(|error| panic!("JSONDecodeError: {error:?}"))
-}
-
-/// `value.get(key)` of a JSON object (AttributeError for another value).
-fn member<'a>(value: &'a pyvalue::json::Value, key: &str) -> Option<&'a pyvalue::json::Value> {
-    match value {
-        pyvalue::json::Value::Object(pairs) => pairs
-            .iter()
-            .find(|(k, _)| matches!(k, pyvalue::json::Key::Str(s) if s.as_str() == Some(key)))
-            .map(|(_, v)| v),
-        other => panic!("AttributeError: {other:?} has no attribute 'get'"),
-    }
-}
-
-/// `json.loads(p.value) == expected` of a str-or-None expectation.
+/// Malformed retained bytes cannot prove a premise, even for a JSON null expectation.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn premise_value_is(premise: &Premise, expected: Option<&str>) -> bool {
-    let value = premise_json(premise);
-    match expected {
+    retained_json(&premise.value).is_some_and(|value| match expected {
         Some(text) => rows::str_is(&value, text),
         None => matches!(value, pyvalue::json::Value::Null),
-    }
+    })
 }
 
 /// py: `_project/project_sql_emission_ast.py:430`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn naming_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(String, String)> {
     let names: Vec<&Arc<Premise>> = premises
         .iter()
@@ -1568,6 +1464,7 @@ pub fn naming_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
 }
 
 /// py: `_project/project_sql_emission_ast.py:441`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn source_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(String, String)> {
     let mut result = Vec::new();
     for key in ["row_domain_matches", "read_only_object"] {
@@ -1601,26 +1498,35 @@ pub fn source_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
 }
 
 /// py: `_project/project_sql_emission_ast.py:458`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn field_premise_problems(
     premises: &[Arc<Premise>],
     representation: &[u8],
 ) -> Vec<(String, String)> {
-    let value = json_bytes(representation);
-    let domain = member(&value, "domain").unwrap_or_else(|| panic!("KeyError: 'domain'"));
+    use crate::_project::project_sql_emission_contract::get_member;
+    let mismatch = || {
+        (
+            "PIE-B1005".to_owned(),
+            "field_domain_premise_mismatch".to_owned(),
+        )
+    };
+    let value = retained_json(representation);
+    let Some(domain @ pyvalue::json::Value::Object(_)) =
+        value.as_ref().and_then(|v| get_member(v, "domain"))
+    else {
+        return vec![mismatch()];
+    };
     let mut result = Vec::new();
     for premise in premises {
         let expected = if premise.key == "value_domain" {
             Some(domain)
         } else {
-            member(domain, &premise.key)
+            get_member(domain, &premise.key)
         };
         if let Some(expected) = expected.filter(|v| !matches!(v, pyvalue::json::Value::Null))
-            && !rows::py_eq(&premise_json(premise), expected)
+            && !retained_json(&premise.value).is_some_and(|v| rows::py_eq(&v, expected))
         {
-            result.push((
-                "PIE-B1005".to_owned(),
-                "field_domain_premise_mismatch".to_owned(),
-            ));
+            result.push(mismatch());
         }
     }
     result

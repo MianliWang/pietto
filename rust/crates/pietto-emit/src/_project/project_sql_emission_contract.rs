@@ -119,6 +119,13 @@ pub fn canonical(value: &Value) -> Result<Vec<u8>, PyError> {
     }
 }
 
+/// Decode retained JSON without assuming that a verifier received intact bytes.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn retained_json(data: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(data).ok()?;
+    loads(&PyStr::from(text), &mut Hooks::default()).ok()
+}
+
 /// `canonical` of a value known to hold no non-finite float and no lone surrogate.
 pub fn canonical_bytes(value: &Value) -> Vec<u8> {
     canonical(value).expect("a validated JSON value")
@@ -510,7 +517,7 @@ pub fn member<'v>(items: &'v [(Key, Value)], key: &str) -> &'v Value {
 }
 
 /// `value.get(key)` of a dict, `None` (JSON `null` never equals a str here) otherwise.
-fn get_member<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
+pub(super) fn get_member<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
     match value {
         Value::Object(items) => items.iter().find(|(k, _)| key_is(k, key)).map(|(_, v)| v),
         _ => None,
@@ -911,14 +918,86 @@ pub const STATEMENT_KEYS: &[&str] = &[
     "resource_limits",
 ];
 
-/// py: `_project/project_sql_emission_contract.py:435`
-pub const RESOURCE_KEYS: &[&str] = &[
-    "sql_bytes",
-    "artifact_bytes",
-    "nodes",
-    "parameters",
-    "columns",
-];
+/// Each target starts with its own ceilings. A statement can only lower them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimits {
+    pub sql_bytes: i64,
+    pub artifact_bytes: i64,
+    pub nodes: i64,
+    pub parameters: i64,
+    pub columns: i64,
+}
+
+impl ResourceLimits {
+    pub(super) fn route(columns: i64, parameters: i64) -> Self {
+        Self {
+            sql_bytes: MAX_SQL_BYTES,
+            artifact_bytes: MAX_ARTIFACT_BYTES,
+            nodes: MAX_NODES,
+            parameters,
+            columns,
+        }
+    }
+
+    pub(super) fn for_server(family: &str) -> Self {
+        Self::route(
+            if family == "postgres" { 1664 } else { 4096 },
+            MAX_PARAMETERS,
+        )
+    }
+
+    /// Contract binding validates each object before storing its canonical bytes.
+    /// Readers of potentially stale records use `checked` instead.
+    pub(super) fn bound(self, premises: &[Arc<Premise>]) -> Self {
+        self.checked(premises)
+            .expect("bound resource limits have validated canonical bytes")
+    }
+
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn checked(mut self, premises: &[Arc<Premise>]) -> Option<Self> {
+        for premise in premises {
+            if premise.key == "resource_limits" {
+                if !matches!(premise.scope, PremiseScope::Statement) {
+                    return None;
+                }
+                self.lower(&retained_json(&premise.value)?)?;
+            }
+        }
+        Some(self)
+    }
+
+    /// The contract admits integers wider than i64. Compare first in the input
+    /// domain. Only a smaller, nonnegative value needs conversion.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn lower(&mut self, value: &Value) -> Option<()> {
+        let Value::Object(items) = value else {
+            return None;
+        };
+        if items.is_empty() {
+            return None;
+        }
+        for (key, bound) in items {
+            let (Key::Str(key), Value::Int(n)) = (key, bound) else {
+                return None;
+            };
+            let slot = match key.as_str()? {
+                "sql_bytes" => &mut self.sql_bytes,
+                "artifact_bytes" => &mut self.artifact_bytes,
+                "nodes" => &mut self.nodes,
+                "parameters" => &mut self.parameters,
+                "columns" => &mut self.columns,
+                _ => return None,
+            };
+            if *n < PyInt::from(0) {
+                return None;
+            }
+            if *n < PyInt::from(*slot) {
+                *slot = n.decimal_unlimited().parse().ok()?;
+            }
+        }
+        Some(())
+    }
+}
 
 /// py: `_project/project_sql_emission_contract.py:438`
 pub fn validate_resolved_premise(
@@ -948,16 +1027,9 @@ pub fn validate_resolved_premise(
             true
         }
         "comparison_prefix_bytes" => _integer(value, 1),
-        "resource_limits" => match value {
-            Value::Object(items) => {
-                !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|(k, _)| matches!(k, Key::Str(k) if k.as_str().is_some_and(|k| RESOURCE_KEYS.contains(&k))))
-                    && items.iter().all(|(_, v)| _integer(v, 0))
-            }
-            _ => false,
-        },
+        "resource_limits" => ResourceLimits::route(i64::MAX, i64::MAX)
+            .lower(value)
+            .is_some(),
         _ => _text(value),
     };
     if !valid {
@@ -1058,25 +1130,13 @@ pub fn _structure_limit_blocker(
     use crate::_project::project_sql_emission_joins::admitted_join_shape;
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStagePortKind;
 
-    let mut limit = PyInt::from(MAX_NODES);
-    for premise in premises {
-        if matches!(premise.scope, PremiseScope::Statement) && premise.key == "resource_limits" {
-            let text = std::str::from_utf8(&premise.value).expect("canonical UTF-8");
-            let value = loads(&PyStr::from(text), &mut Hooks::default()).expect("canonical JSON");
-            if let Some(Value::Int(nodes)) = get_member(&value, "nodes")
-                && int_cmp(nodes, &limit).is_lt()
-            {
-                limit = nodes.clone();
-            }
-        }
-    }
+    let limit = ResourceLimits::for_server(family).bound(premises).nodes;
     let columns = plan
         .stage_ports
         .iter()
         .filter(|port| port.kind == ProjectSQLStagePortKind::Export)
         .count();
-    let generated = PyInt::from(2 * columns as i64);
-    if int_cmp(&generated, &limit).is_le()
+    if columns as i64 <= limit / 2
         || projection_chain_shape(ast, plan)
         || !(admitted_row_shape(ast, plan)
             || admitted_join_shape(ast, plan, family, &Default::default()))

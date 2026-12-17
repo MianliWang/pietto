@@ -196,9 +196,9 @@ fn test_field_level_named_binding_mutations() {
                 input_uses = with_last(graft!(
                     last,
                     origin_path = {
-                        // `replace(origin_path)`: its `__post_init__` cannot fail in Rust.
+                        // A structurally valid copy still has a different identity.
                         let copied = graft!(last.origin_path);
-                        copied.__post_init__();
+                        copied.__post_init__().expect("valid origin path copy");
                         Arc::new(copied)
                     }
                 ))

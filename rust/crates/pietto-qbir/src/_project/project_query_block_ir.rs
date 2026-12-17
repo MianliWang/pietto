@@ -3904,8 +3904,7 @@ pub fn _resolved_relation_anchor(
     PyError,
 > {
     use pietto_project_core::_project::module_attribution::{
-        ProjectModuleDependencyKind, ProjectModuleReferenceOccurrenceIdentity,
-        ProjectModuleReferenceRole,
+        _relation_reference_identity, ProjectModuleDependencyKind,
     };
     use pietto_project_core::py::ProjectResolvedModuleRelationReferenceOrProjectRelationBindingOccurrenceEtc16094c as Evidence;
     let resolution = match (&dependency.evidence, dependency.dependency_ordinal) {
@@ -3916,12 +3915,7 @@ pub fn _resolved_relation_anchor(
             ));
         }
     };
-    let reference = Arc::new(ProjectModuleReferenceOccurrenceIdentity {
-        owner: _declaration_identity(&dependency.consumer),
-        role: ProjectModuleReferenceRole::RelationFrom,
-        member_position: 0,
-    });
-    reference.__post_init__();
+    let reference = _relation_reference_identity(_declaration_identity(&dependency.consumer));
     let target = _declaration_identity(&dependency.target);
     let dependencies = plan.attribution.find_reference_dependencies(&reference);
     let matches: Vec<_> = dependencies

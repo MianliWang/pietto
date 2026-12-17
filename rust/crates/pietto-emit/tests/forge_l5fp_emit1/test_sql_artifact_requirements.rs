@@ -422,6 +422,170 @@ fn with_request(
     changed
 }
 
+#[test]
+fn malformed_retained_source_descriptions_fail_verification() {
+    use pietto_emit::_project::project_sql_emission::realize_project_sql;
+    use pietto_emit::_project::project_sql_emission_verification::prepared_current;
+
+    for target in TARGETS {
+        let case = built(target, "G_emission_table_bag");
+        let artifact = case.artifact();
+        let original = &artifact.request;
+        assert!(prepared_current(&original.arena, original).unwrap());
+        for bytes in [
+            &[0xff][..],
+            b"{",
+            b"[]",
+            b"{}",
+            br#"{"sources":{}}"#,
+            br#"{"sources":[{}]}"#,
+            br#"{"sources":[{"selector":{},"relation":{},"fields":42}]}"#,
+        ] {
+            let request = graft_request(original, |r| r.normalized_bytes = bytes.to_vec());
+            assert!(!prepared_current(&original.arena, &request).unwrap());
+            let outcome = realize_project_sql(&original.arena, &request);
+            assert_eq!(outcome.status, "INPUT_REJECTED");
+            assert_eq!(outcome.cli_errors[0].kind, "emission_selector");
+            refused(
+                with_request(artifact, request.clone()),
+                &request,
+                "retained sources",
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_contract_requires_exact_premises_and_field_descriptions() {
+    use pietto_emit::_project::project_sql_emission::realize_project_sql;
+    use pietto_emit::_project::project_sql_emission_verification::prepared_current;
+
+    for target in TARGETS {
+        let case = built(target, "G_emission_table_bag");
+        let artifact = case.artifact();
+        let original = &artifact.request;
+        let contract = std::str::from_utf8(&original.normalized_bytes).unwrap();
+        let padded = graft_request(original, |r| r.accepted_bytes.push(b'\n'));
+        let emitted = realize_project_sql(&original.arena, &padded);
+        assert_eq!(emitted.status, "VERIFIED");
+        assert_eq!(
+            emitted
+                .artifact
+                .as_ref()
+                .unwrap()
+                .base()
+                .unwrap()
+                .rendered
+                .sql,
+            artifact.rendered.sql
+        );
+
+        let reject = |request: Arc<PreparedEmission>, reason: &str| {
+            assert!(
+                !prepared_current(&original.arena, &request).unwrap(),
+                "{reason}"
+            );
+            let outcome = realize_project_sql(&original.arena, &request);
+            assert_eq!(outcome.status, "INPUT_REJECTED", "{reason}");
+            assert_eq!(outcome.cli_errors[0].kind, "emission_selector");
+            assert!(serialize_project_sql_emission(&outcome).is_ok());
+        };
+        let stale = contract.replacen(r#""builtin_only""#, r#""changed""#, 1);
+        reject(
+            graft_request(original, |r| r.accepted_bytes = stale.into_bytes()),
+            "accepted input",
+        );
+        // Change both copies so a valid JSON mutation passes the byte comparison
+        // and must be caught by the original bindings, before producing any artifact.
+        for (before, after) in [
+            (r#""builtin_only""#, "NaN"),
+            (r#""builtin_only""#, r#""\ud800""#),
+            (r#""builtin_only""#, r#""changed""#),
+            (r#""scope":"statement""#, r#""scope":"source""#),
+            (r#""scope":"source""#, r#""scope":"statement""#),
+            (r#""value":true"#, r#""value":1"#),
+            (r#""value":true"#, r#""value":true,"value":true"#),
+            (r#""ordinal":0"#, r#""ordinal":false"#),
+            (r#""nullable":false"#, r#""nullable":0"#),
+            (r#""relation_rows""#, r#""unknown""#),
+        ] {
+            let changed = contract.replacen(before, after, 1);
+            assert_ne!(changed, contract, "{target}: {before}");
+            reject(
+                graft_request(original, |r| {
+                    r.normalized_bytes = changed.into_bytes();
+                    r.accepted_bytes.clone_from(&r.normalized_bytes);
+                }),
+                after,
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_resource_limits_must_match_the_validated_contract() {
+    use pietto_emit::_project::project_sql_emission::realize_project_sql;
+    use pietto_emit::_project::project_sql_emission_contract::{
+        Preparation, canonical, prepare_project_sql_emission, read_contract,
+    };
+
+    for target in TARGETS {
+        let case = built(target, "G_emission_table_bag");
+        let artifact = case.artifact();
+        let original = &artifact.request;
+        let (mut contract, _) = read_contract(&original.normalized_bytes).unwrap();
+        let Value::Object(fields) = &mut contract else {
+            panic!("contract")
+        };
+        let (_, Value::Array(environment)) = fields
+            .iter_mut()
+            .find(|(key, _)| *key == pyvalue::json::Key::Str("environment".into()))
+            .unwrap()
+        else {
+            panic!("environment")
+        };
+        let position = environment.len();
+        environment.push(read_contract(
+            br#"{"key":"resource_limits","scope":"statement","value":{"nodes":9223372036854775808}}"#,
+        ).unwrap().0);
+        let Preparation::Prepared(prepared) = prepare_project_sql_emission(
+            &original.arena,
+            &original.verification,
+            &canonical(&contract).unwrap(),
+            Some(original.target_request.clone()),
+            original.scalar_meaning.clone(),
+            false,
+        ) else {
+            panic!("wide limit should not constrain the query")
+        };
+        let emitted = realize_project_sql(&original.arena, &prepared);
+        assert_eq!(emitted.status, "VERIFIED");
+        let base = emitted.artifact.as_ref().unwrap().base().unwrap();
+        assert_eq!(base.rendered.sql, artifact.rendered.sql);
+        let limit = &prepared.premises[position];
+        assert_eq!(limit.key, "resource_limits");
+        for value in [b"{".as_slice(), br#"{"nodes":-1}"#, br#"{"nodes":200}"#] {
+            let stale = graft_request(&prepared, |r| {
+                r.premises[position] = Arc::new(Premise {
+                    value: value.to_vec(),
+                    position: limit.position,
+                    key: limit.key.clone(),
+                    scope: limit.scope.clone(),
+                });
+            });
+            assert_eq!(
+                realize_project_sql(&original.arena, &stale).status,
+                "INPUT_REJECTED"
+            );
+            refused(
+                with_request(base, stale.clone()),
+                &stale,
+                "retained resource limit",
+            );
+        }
+    }
+}
+
 /// tests/test_sql_artifact_requirements.py::test_grafted_stale_and_decoded_roots_are_refused
 ///
 /// `foreign_artifact_request` and `foreign_verification_root` read one project's plan nodes in

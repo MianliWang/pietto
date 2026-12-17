@@ -146,11 +146,18 @@ fn test_private_carriers_are_frozen_slotted_with_exact_enums_and_sidecar() {
     let mut rebound = (*first).clone();
     rebound.binding_authority = second.binding_authority.clone();
     assert!(rebound == *first);
+    // Check the typed error directly. The forge replacement helper also catches panics.
+    assert_py_err!(
+        rebound.__post_init__(),
+        ValueError,
+        "retain exact binding authority"
+    );
 }
 
 /// tests/test_project_module_attribution_dependency_origin_provenance_lineage.py::test_module_import_dependencies_retain_every_graph_evidence_occurrence
 #[test]
-fn test_module_import_dependencies_retain_every_graph_evidence_occurrence() {
+fn test_module_import_dependencies_retain_every_graph_evidence_occurrence()
+-> Result<(), pyvalue::PyError> {
     let (_stages, semantic) = semantic_project(
         "import_deps",
         &[
@@ -173,13 +180,13 @@ fn test_module_import_dependencies_retain_every_graph_evidence_occurrence() {
         .collect();
     let evidence: Vec<_> = (graph.evidence_edges.iter())
         .map(|edge| {
-            (
-                _import_identity(&edge.request),
+            Ok((
+                _import_identity(&edge.request)?,
                 edge.origin.identity.clone(),
                 edge.target.identity.clone(),
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<_, pyvalue::PyError>>()?;
     assert_eq!(retained, evidence);
     let names: Vec<_> = (facts.module_dependencies.iter())
         .map(|item| {
@@ -227,6 +234,7 @@ fn test_module_import_dependencies_retain_every_graph_evidence_occurrence() {
     assert_eq!(empty_target.imports.len(), 1);
     assert_eq!(empty_target.module_dependencies.len(), 1);
     assert!(empty_target.declarations.is_empty());
+    Ok(())
 }
 
 /// tests/test_project_module_attribution_dependency_origin_provenance_lineage.py::test_fact_set_lookups_are_complete_tuple_backed_immutable_and_no_winner
@@ -237,7 +245,8 @@ fn test_module_import_dependencies_retain_every_graph_evidence_occurrence() {
 /// `init=False` refusal (dataclass machinery: `_ProjectModuleAttributionAuthority` has one
 /// derived `collections` field and no validator of its own).
 #[test]
-fn test_fact_set_lookups_are_complete_tuple_backed_immutable_and_no_winner() {
+fn test_fact_set_lookups_are_complete_tuple_backed_immutable_and_no_winner()
+-> Result<(), pyvalue::PyError> {
     const LIBRARY: &str =
         "type Base = Text\ntype Other = Int\nexport (\n    type Base,\n    type Other)\n";
     let (stages, semantic) =
@@ -379,19 +388,32 @@ fn test_fact_set_lookups_are_complete_tuple_backed_immutable_and_no_winner() {
         "canonical authority facts"
     );
 
-    // `replace(facts._authority)`: the same roots, every product derived again.
     let authority = &facts._authority;
-    let rebuilt_authority = Arc::new(_ProjectModuleAttributionAuthority {
-        collections: _derive_project_module_attribution_fact_collections(
+    let derive = |graph| {
+        _derive_project_module_attribution_fact_collections(
             &stages.ast,
             &authority.catalogs,
             &authority.exports,
             &authority.binding_authority,
-            &authority.graph,
+            graph,
             &authority.type_source_resolutions,
             &authority.relation_resolutions,
             &authority.semantic_facts,
-        ),
+        )
+    };
+    // An invalid occurrence in a later edge must fail the entire derivation.
+    let mut invalid = authority.graph.clone();
+    let edge = Arc::make_mut(&mut Arc::make_mut(&mut invalid).evidence_edges[1]);
+    Arc::make_mut(&mut edge.request).item_position = -1;
+    assert_py_err!(
+        derive(&invalid),
+        ValueError,
+        "import item position must be a non-negative integer"
+    );
+
+    // `replace(facts._authority)`: the same roots, every product derived again.
+    let rebuilt_authority = Arc::new(_ProjectModuleAttributionAuthority {
+        collections: derive(&authority.graph)?,
         ..(**authority).clone()
     });
     assert!(!Arc::ptr_eq(&rebuilt_authority, authority));
@@ -446,6 +468,13 @@ fn test_fact_set_lookups_are_complete_tuple_backed_immutable_and_no_winner() {
         )],
     );
     let row_facts = self::facts(&row_semantic);
+    let mut invalid_origin = (*row_facts.source_field_origins[0]).clone();
+    invalid_origin.source_field = invalid_origin.shape_field.clone();
+    assert_py_err!(
+        invalid_origin.__post_init__(),
+        TypeError,
+        "requires a source-row field"
+    );
     assert_py_err!(
         replace!(&*row_facts; reference_provenance = Vec::new()),
         ValueError,
@@ -608,6 +637,7 @@ fn test_fact_set_lookups_are_complete_tuple_backed_immutable_and_no_winner() {
         ValueError,
         "retained relation provenance"
     );
+    Ok(())
 }
 
 /// `_build_project_module_attribution_fact_set(parse_result, modules, index, snapshots,
