@@ -16,7 +16,7 @@ Crate graph (normal and build dependencies; dev-dependencies are exempt):
      library or binary root says #![forbid(unsafe_code)], except that an UNSAFE crate may
      instead deny it: then its [lints] are the workspace's with unsafe_code and
      undocumented_unsafe_blocks denied, its roots say #![deny(unsafe_code)], and no inner
-     attribute in its sources allows unsafe_code, so each site allows it itself.
+     attribute or module declaration in its sources allows unsafe_code.
 Crate policy:
   5. every registry requirement of a member is exact (=x.y.z);
   6. every locked package is a member, comes from crates.io with a checksum, or is a VENDORED
@@ -145,8 +145,17 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 MIN_AGE = timedelta(days=14)
 ROOT_KINDS = {"lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro", "bin"}
 EXACT = re.compile(r"=\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?")
-# shortcut: an outer #[allow(unsafe_code)] on a `mod` item is not caught; add it if one appears.
-INNER_ALLOW = re.compile(r"#!\[[^\]]*\b(?:allow|expect|warn)\s*\([^)]*\bunsafe_code\b")
+# Enforce site-local exceptions in normal Rust source. This source check
+# complements rustc's lint and cannot inspect macro expansions.
+UNSAFE_OVERRIDE = r"\[[^\]]*\b(?:allow|expect|warn)\s*\([^)]*\bunsafe_code\b[^\]]*\]"
+INNER_ALLOW = re.compile(r"#!\s*" + UNSAFE_OVERRIDE)
+MODULE_ALLOW = re.compile(
+    r"^\s*#\s*"
+    + UNSAFE_OVERRIDE
+    + r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/|#\s*\[[^\]]*\])*+"
+    + r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\b",
+    re.MULTILINE,
+)
 # Rule 10: the third-party crates that base and compile crates reach (all features, all targets;
 # Phase84 S2). A crate added here is reviewed for sockets first.
 COMPILE_REACH = {
@@ -311,7 +320,12 @@ def violations(
                     "undocumented_unsafe_blocks denied"
                 )
             for source in sorted(Path(package["manifest_path"]).parent.rglob("*.rs")):
-                if INNER_ALLOW.search(source.read_text("utf-8")):
+                text = source.read_text("utf-8")
+                if MODULE_ALLOW.search(text):
+                    found.append(
+                        f"{name}: {source.name} allows unsafe_code on a module"
+                    )
+                if INNER_ALLOW.search(text):
                     found.append(
                         f"{name}: {source.name} allows unsafe_code in an inner attribute"
                     )

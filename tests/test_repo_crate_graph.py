@@ -228,12 +228,24 @@ def test_only_the_unsafe_crates_deny_unsafe_code_and_none_allows_it_wholesale(
     (crates / "pietto-adbc/src/ffi.rs").write_text(
         "#![cfg_attr(unix, allow(dead_code, unsafe_code))]\n", "utf-8"
     )
+    (crates / "pietto-adbc/src/driver.rs").write_text(
+        "#[cfg_attr(unix, allow(unsafe_code))]\n"
+        "// Keep the exception on the actual FFI site.\n"
+        "#[cfg(unix)]\npub(crate) mod unix;\n",
+        "utf-8",
+    )
+    (crates / "pietto-adbc/src/inline.rs").write_text(
+        "#[warn(unsafe_code)] mod ffi {}\n", "utf-8"
+    )
     (crates / "pietto-adbc/src/site.rs").write_text(
-        "#[allow(unsafe_code)]\nfn f() {}\n", "utf-8"
+        "#[allow(unsafe_code)]\n/* site */ fn f() {}\n/* other */ mod separate;\n",
+        "utf-8",
     )
     assert _check(tree) == [
         "pietto-adbc: [lints] are not the workspace's with unsafe_code and undocumented_unsafe_blocks denied",
+        "pietto-adbc: driver.rs allows unsafe_code on a module",
         "pietto-adbc: ffi.rs allows unsafe_code in an inner attribute",
+        "pietto-adbc: inline.rs allows unsafe_code on a module",
         "pietto-adbc: root lib.rs lacks #![deny(unsafe_code)]",
         "pietto-semantic: root lib.rs lacks #![forbid(unsafe_code)]",
         "pyvalue: does not inherit the workspace lints",

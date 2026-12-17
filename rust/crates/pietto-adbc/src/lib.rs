@@ -127,14 +127,6 @@ struct Driver {
     ffi: FFI_AdbcDriver,
 }
 
-#[allow(unsafe_code)]
-// SAFETY: the driver struct is function pointers plus the driver's own state, which adbc.h
-// lets any thread use; it is never written after its init.
-unsafe impl Send for Driver {}
-#[allow(unsafe_code)]
-// SAFETY: as for Send; shared access only reads the function pointers.
-unsafe impl Sync for Driver {}
-
 /// `AdbcDriverManagerDefaultEntrypoint`: `libadbc_driver_postgresql.so` is
 /// `AdbcDriverPostgresqlInit`.
 fn entrypoint(library: &Path) -> String {
@@ -229,11 +221,8 @@ impl Drop for DatabaseInner {
 }
 
 #[allow(unsafe_code)]
-// SAFETY: the handle is only written by `new` and `drop`, each with sole access; connections
-// pass it to ConnectionInit, which adbc.h lets run on any thread.
-unsafe impl Send for DatabaseInner {}
-#[allow(unsafe_code)]
-// SAFETY: as for Send.
+// SAFETY: only new and drop write the handle, each with sole access. Connections retain
+// the database and may share it across ConnectionInit calls on different threads (adbc.h).
 unsafe impl Sync for DatabaseInner {}
 
 /// An `AdbcDatabase` (`adbc_driver_manager.AdbcDatabase(driver=..., **options)`).
@@ -311,12 +300,9 @@ impl Drop for ConnectionInner {
 }
 
 #[allow(unsafe_code)]
-// SAFETY: ordinary calls go through `&mut Connection` or a statement, one at a time; the only
-// overlapping call is ConnectionCancel, which adbc.h makes thread-safe. Calls use raw pointers
-// from the UnsafeCell, never Rust references.
-unsafe impl Send for ConnectionInner {}
-#[allow(unsafe_code)]
-// SAFETY: as for Send.
+// SAFETY: Pietto serializes ordinary calls on a connection. Only ConnectionCancel can
+// overlap them (thread-safe per adbc.h). Statements and active cancellation calls keep
+// the connection alive via Arc. Shared access passes the raw UnsafeCell pointer to C.
 unsafe impl Sync for ConnectionInner {}
 
 /// An `AdbcConnection`.
@@ -443,11 +429,6 @@ impl std::fmt::Debug for Statement {
         f.write_str("Statement")
     }
 }
-
-#[allow(unsafe_code)]
-// SAFETY: a statement is used through `&mut self` only, one call at a time, from any thread
-// (adbc.h); its connection is Send and Sync.
-unsafe impl Send for Statement {}
 
 impl Drop for Statement {
     fn drop(&mut self) {
@@ -811,6 +792,17 @@ unsafe fn next_i32(ptr: &mut *const u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_thread_bounds() {
+        fn shared<T: Send + Sync>() {}
+        fn movable<T: Send>() {}
+
+        shared::<Database>();
+        shared::<Connection>();
+        shared::<CancelHandle>();
+        movable::<Statement>();
+    }
 
     #[test]
     fn entrypoints() {
