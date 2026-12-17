@@ -89,6 +89,8 @@ that drop customers or double-count credit.
   for project contracts, dialect differences and Python execution. DuckDB
   requires a project. For Arrow, pandas and NumPy together, install
   `pietto[arrow,interop-pandas,interop-numpy]==0.2.7`.
+  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/main/docs/interop.md#installing)
+  for the combined installation.
 - [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
   cover `capabilities`, `fetch`, `export-dbt` and `export-cube`.
 - [SQL migration and MCP tools](https://github.com/MianliWang/pietto/tree/main/tools/pietto-review)

@@ -31,6 +31,8 @@ Dependencies are installed from their own distributions and are not bundled.
 From 0.2.4 the core package depends on no other distribution; `0.2.3`
 required `antlr4-python3-runtime` 4.13.2 (`License: BSD`), and only the
 extras install the distributions below.
+In development wheels, `analytics` selects the union of `arrow` and all
+five `interop-*` extras in the table, including their transitive dependencies.
 The table gives the license fields of the distributions' core metadata.
 The original review on 2026-11-15 covered the wheels and sdists then
 listed in `uv.lock`. On 2026-12-14 we checked every locked wheel and sdist

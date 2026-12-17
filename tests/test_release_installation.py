@@ -49,6 +49,8 @@ EXTRAS = {
     "interop-scipy": ["scipy==1.18.1"],
     "interop-matplotlib": ["matplotlib==3.11.2"],
 }
+INTEROP = tuple(extra for extra in EXTRAS if extra.startswith("interop-"))
+EXTRAS["analytics"] = [pin for extra in ("arrow", *INTEROP) for pin in EXTRAS[extra]]
 ROUTES = ("execute-postgres", "execute-mysql", "execute-postgres-adbc")
 # The wheel depends on nothing; the ANTLR runtime is development-only (R-L5-5).
 CORE: set[str] = set()
@@ -92,19 +94,8 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
     assert package["version"] == project["version"]
     assert "dependencies" not in package
     assert package["optional-dependencies"] == {
-        "arrow": [{"name": "pyarrow"}],
-        "execute-mysql": [{"name": "pyarrow"}],
-        "execute-postgres": [{"name": "pyarrow"}],
-        "execute-postgres-adbc": [
-            {"name": "adbc-driver-postgresql"},
-            {"name": "pyarrow"},
-        ],
-        "execute-duckdb": [{"name": "pyarrow"}],
-        "interop-matplotlib": [{"name": "matplotlib"}],
-        "interop-numpy": [{"name": "numpy"}],
-        "interop-pandas": [{"name": "pandas"}],
-        "interop-polars": [{"name": "polars"}],
-        "interop-scipy": [{"name": "scipy"}],
+        extra: [{"name": name} for name in sorted(_pins(requirements))]
+        for extra, requirements in EXTRAS.items()
     }
     assert package["metadata"]["provides-extras"] == list(EXTRAS)
     # Ruff follows the development lock independently of the runtime pins.
@@ -165,8 +156,7 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         assert wheel["hash"] == "sha256:" + found[2]
 
 
-@pytest.mark.parametrize("extras", list(CLOSURES))
-def test_locked_closure_of_each_selection(extras):
+def _locked_closure(extras):
     command = [
         "uv",
         "export",
@@ -193,13 +183,19 @@ def test_locked_closure_of_each_selection(extras):
         },
     )
     assert result.returncode == 0, result.stderr
-    exported = {
-        line.strip() for line in result.stdout.splitlines() if line[:1].isalpha()
-    }
-    assert exported == CLOSURES[extras]
+    return {line.strip() for line in result.stdout.splitlines() if line[:1].isalpha()}
 
 
-INTEROP = tuple(extra for extra in EXTRAS if extra.startswith("interop-"))
+@pytest.mark.parametrize("extras", list(CLOSURES))
+def test_locked_closure_of_each_selection(extras):
+    assert _locked_closure(extras) == CLOSURES[extras]
+
+
+def test_analytics_installs_arrow_and_each_interop_closure_without_adbc():
+    combined = _locked_closure(("analytics",))
+    assert combined == _locked_closure(("arrow", *INTEROP))
+    assert set(EXTRAS["analytics"]) <= combined
+    assert not any(pin.startswith("adbc-") for pin in combined)
 
 
 def test_extra_env_cells_and_allowlists_cover_each_new_extra_pin():
@@ -210,7 +206,7 @@ def test_extra_env_cells_and_allowlists_cover_each_new_extra_pin():
         **{extra: ("arrow", extra) for extra in INTEROP},
     }
     allowed = smoke._allowlist_blocks()
-    for extra in ("execute-duckdb", *INTEROP):
+    for extra in ("execute-duckdb", *INTEROP, "analytics"):
         for name, version in _pins(EXTRAS[extra]).items():
             assert allowed[name][0] == version
     # polars pins its runtime exactly itself (D80.05).
@@ -380,6 +376,10 @@ ROUTE_DAMAGE = {
         b"adbc-driver-postgresql==1.13.0; extra == 'execute-postgres'",
     ): REQUIREMENTS_DIFFER,
     (b"Provides-Extra: execute-postgres-adbc\n", b""): EXTRAS_DIFFER,
+    (
+        b"Requires-Dist: pyarrow==26.0.1; extra == 'analytics'\n",
+        b"Requires-Dist: adbc-driver-postgresql==1.13.0; extra == 'analytics'\n",
+    ): REQUIREMENTS_DIFFER,
     (
         b"Provides-Extra: execute-mysql\n",
         b"Provides-Extra: execute-mysql\nProvides-Extra: execute-all\n",

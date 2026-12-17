@@ -625,6 +625,14 @@ version = "0.2.7"
 source = { editable = "." }
 
 [package.optional-dependencies]
+analytics = [
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "polars" },
+    { name = "pyarrow" },
+    { name = "scipy" },
+]
 arrow = [
     { name = "pyarrow" },
 ]
@@ -679,18 +687,24 @@ target-conformance = [
 [package.metadata]
 requires-dist = [
     { name = "adbc-driver-postgresql", marker = "extra == 'execute-postgres-adbc'", specifier = "==1.13.0" },
+    { name = "matplotlib", marker = "extra == 'analytics'", specifier = "==3.11.2" },
     { name = "matplotlib", marker = "extra == 'interop-matplotlib'", specifier = "==3.11.2" },
+    { name = "numpy", marker = "extra == 'analytics'", specifier = "==2.5.5" },
     { name = "numpy", marker = "extra == 'interop-numpy'", specifier = "==2.5.5" },
+    { name = "pandas", marker = "extra == 'analytics'", specifier = "==3.1.2" },
     { name = "pandas", marker = "extra == 'interop-pandas'", specifier = "==3.1.2" },
+    { name = "polars", marker = "extra == 'analytics'", specifier = "==2.2.0" },
     { name = "polars", marker = "extra == 'interop-polars'", specifier = "==2.2.0" },
+    { name = "pyarrow", marker = "extra == 'analytics'", specifier = "==26.0.1" },
     { name = "pyarrow", marker = "extra == 'arrow'", specifier = "==26.0.1" },
     { name = "pyarrow", marker = "extra == 'execute-duckdb'", specifier = "==26.0.1" },
     { name = "pyarrow", marker = "extra == 'execute-mysql'", specifier = "==26.0.1" },
     { name = "pyarrow", marker = "extra == 'execute-postgres'", specifier = "==26.0.1" },
     { name = "pyarrow", marker = "extra == 'execute-postgres-adbc'", specifier = "==26.0.1" },
+    { name = "scipy", marker = "extra == 'analytics'", specifier = "==1.18.1" },
     { name = "scipy", marker = "extra == 'interop-scipy'", specifier = "==1.18.1" },
 ]
-provides-extras = ["arrow", "execute-postgres", "execute-mysql", "execute-postgres-adbc", "execute-duckdb", "interop-pandas", "interop-polars", "interop-numpy", "interop-scipy", "interop-matplotlib"]
+provides-extras = ["arrow", "execute-postgres", "execute-mysql", "execute-postgres-adbc", "execute-duckdb", "interop-pandas", "interop-polars", "interop-numpy", "interop-scipy", "interop-matplotlib", "analytics"]
 
 [package.metadata.requires-dev]
 dev = [

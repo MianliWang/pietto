@@ -107,6 +107,14 @@ interop-scipy = [
 interop-matplotlib = [
     "matplotlib==3.11.2",
 ]
+analytics = [
+    "pyarrow==26.0.1",
+    "pandas==3.1.2",
+    "polars==2.2.0",
+    "numpy==2.5.5",
+    "scipy==1.18.1",
+    "matplotlib==3.11.2",
+]
 
 [project.scripts]
 pietto = "pietto.cli:main"

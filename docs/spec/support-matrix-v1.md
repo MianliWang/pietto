@@ -104,6 +104,12 @@ detect every directory race
 The package's classifiers name Linux and Windows and no other operating
 system; the macOS arm64 wheel adds none, since macOS is not verified.
 
+Development wheels add the [`analytics` extra](../interop.md#installing).
+It selects the same pins as `arrow` and the five `interop-*` extras together,
+without the PostgreSQL ADBC driver. The individual qualifications above
+remain unchanged. There is no separate qualification for the combined
+environment. The 0.2.7 release uses the individual extras.
+
 ## Targets and accepted releases
 
 Pietto 0.2.7 accepts one release per target family. A contract naming a
@@ -144,7 +150,7 @@ When an existing extra's pin may move is the compatibility policy's.
 | [`emit-change`](cli-json-v1.md#emit-change) | One named change in a file or selected project module | Same | Same, including single files | Same |
 | [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Explicit-module project | Explicit-module project | Explicit-module project |
 | Recursive `let` over source columns | Explicit-module project, `union all limit` with depth 0–8 | Same | Same | Unsupported. The generated joins and set operation are outside project admission. |
-| [`capabilities --project`](capability-report-v1.md) | One schema 2 query and its contract | Same | Unsupported CLI choice, exit 2 | Unsupported CLI choice, exit 2 |
+| [`capabilities --project`](capability-report-v1.md) | One schema 2 query and its contract | Same | Same in development, usage error on 0.2.7 | Same in development, usage error on 0.2.7 |
 | `--rewrite-rules v1` of project `emit-sql`, `compile_sql` and `compile_all_sql` | alpha ([rewrite rules](../language.md#rewrite-rules), Rewrites); rule set `v1` holds R1, `not in` as guarded NOT EXISTS reads, and R3, a DISTINCT over distinct input as a plain SELECT | unsupported: BLOCKED `PIE-B1003` `rewrite_rules_not_admitted_on_target` | as MySQL | as MySQL |
 | [Cube export](cube-export-v1.md) | alpha, stdout YAML on Linux x86-64 (Cube 1.8) | unsupported | unsupported | unsupported |
 | `execute()` with the deployment premise's `verify_keys=True` | Opt-in for joined aggregations over `postgres_rows` or `postgres_adbc` (Declared keys) | Opt-in over `mysql_rows` (Declared keys) | Automatic checks for joined aggregations and keys required by ordered aggregates | Automatic checks for joined aggregations and keys used for sum or order proofs |

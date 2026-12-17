@@ -55,7 +55,18 @@ with execute(query, route="postgres_rows", access=access, premise=premise) as re
 
 ## Installing
 
-Each library has its own extra beside `arrow`; there is no combined extra.
+Choose `arrow` and the extra for each library you need. To install all
+five libraries with the published 0.2.7 wheel, use this command.
+
+```sh
+python -m pip install "pietto[arrow,interop-pandas,interop-polars,interop-numpy,interop-scipy,interop-matplotlib]==0.2.7"
+```
+
+**Development wheels** also provide `pietto[analytics]` for the same
+combination. Set `wheel` to the local wheel path and run
+`python -m pip install "${wheel}[analytics]"`. This extra includes PyArrow
+and the five pins below. Add `execute-postgres-adbc` separately if you need
+the PostgreSQL ADBC driver. The published 0.2.7 wheels lack `analytics`.
 
 | Extra | Pins | Functions |
 | --- | --- | --- |

@@ -110,6 +110,13 @@ def metadata_bytes() -> bytes:
     url_metadata = b"".join(
         f"Project-URL: {label}, {url}\n".encode("utf-8") for label, url in contract.urls
     )
+    extra_metadata = b"".join(
+        f"Provides-Extra: {extra}\n".encode()
+        + b"".join(
+            f"Requires-Dist: {pin}; extra == '{extra}'\n".encode() for pin in pins
+        )
+        for extra, pins in contract.extras
+    )
     return b"".join(
         (
             b"Metadata-Version: 2.4\n",
@@ -122,27 +129,7 @@ def metadata_bytes() -> bytes:
             b"Requires-Python: >=3.13\n",
             url_metadata,
             dependency_metadata,
-            b"Provides-Extra: arrow\n",
-            b"Requires-Dist: pyarrow==26.0.1; extra == 'arrow'\n",
-            b"Provides-Extra: execute-postgres\n",
-            b"Requires-Dist: pyarrow==26.0.1; extra == 'execute-postgres'\n",
-            b"Provides-Extra: execute-mysql\n",
-            b"Requires-Dist: pyarrow==26.0.1; extra == 'execute-mysql'\n",
-            b"Provides-Extra: execute-postgres-adbc\n",
-            b"Requires-Dist: pyarrow==26.0.1; extra == 'execute-postgres-adbc'\n",
-            b"Requires-Dist: adbc-driver-postgresql==1.13.0; extra == 'execute-postgres-adbc'\n",
-            b"Provides-Extra: execute-duckdb\n",
-            b"Requires-Dist: pyarrow==26.0.1; extra == 'execute-duckdb'\n",
-            b"Provides-Extra: interop-pandas\n",
-            b"Requires-Dist: pandas==3.1.2; extra == 'interop-pandas'\n",
-            b"Provides-Extra: interop-polars\n",
-            b"Requires-Dist: polars==2.2.0; extra == 'interop-polars'\n",
-            b"Provides-Extra: interop-numpy\n",
-            b"Requires-Dist: numpy==2.5.5; extra == 'interop-numpy'\n",
-            b"Provides-Extra: interop-scipy\n",
-            b"Requires-Dist: scipy==1.18.1; extra == 'interop-scipy'\n",
-            b"Provides-Extra: interop-matplotlib\n",
-            b"Requires-Dist: matplotlib==3.11.2; extra == 'interop-matplotlib'\n",
+            extra_metadata,
             b"Description-Content-Type: text/markdown\n",
             b"\n",
             (REPO_ROOT / "README.md").read_bytes(),

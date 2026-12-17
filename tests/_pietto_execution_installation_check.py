@@ -76,6 +76,11 @@ REQUIRES = frozenset(
         ("matplotlib", (), "==3.11.2", "interop-matplotlib"),
     }
 )
+REQUIRES |= frozenset(
+    (name, extras, specifier, "analytics")
+    for name, extras, specifier, marker in REQUIRES
+    if marker == "arrow" or marker.startswith("interop-")
+)
 PROVIDES = (
     "arrow",
     "execute-postgres",
@@ -87,6 +92,7 @@ PROVIDES = (
     "interop-numpy",
     "interop-scipy",
     "interop-matplotlib",
+    "analytics",
 )
 ROUTES = ("postgres_rows", "postgres_adbc", "mysql_rows")
 ROUTE_SELECTION = {

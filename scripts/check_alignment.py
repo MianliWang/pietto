@@ -18,6 +18,8 @@ FAMILIES = (
     "test_execution_compiled_source_free::",
 )
 CHECKS = (
+    "tests/test_cli_capabilities.py",
+    "tests/test_release_installation.py",
     "tests/test_sql_project_scalar_expressions.py",
     "tests/test_sql_sqlite_project_emission.py",
     "tests/test_project_grouped_aggregate_project_row_schema.py",
