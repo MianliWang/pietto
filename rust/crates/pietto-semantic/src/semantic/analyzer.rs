@@ -48,7 +48,8 @@ use crate::semantic::any_values::{
 use crate::semantic::callables::{check_callable_bodies, check_callable_signatures};
 use crate::semantic::catalog::BUILTIN_TYPE_NAMES;
 use crate::semantic::constants::{
-    constant_diagnostics, int_literal_diagnostics, substitute_constants,
+    constant_diagnostics, int_literal_diagnostics, minimum_magnitude, negation_diagnostics,
+    substitute_constants,
 };
 use crate::semantic::emission_warnings::emission_warnings;
 use crate::semantic::existence_generators::{
@@ -363,6 +364,10 @@ pub fn _analyze_script(
         return refused(mode, diagnostics, script);
     }
     let before_inlining = script;
+    // Only the minimum Int can overflow under another sign. Keep the
+    // expanded bodies in that case, including defs with no call site.
+    let check_signs = single_file && ast.ids().any(|node| minimum_magnitude(ast, node));
+    let mut templates = IndexMap::new();
     let (script, inline_diagnostics) = inline_functions(
         ast,
         shadows,
@@ -370,7 +375,7 @@ pub fn _analyze_script(
         Some(&mut recorder(&mut any_trace)),
         &IndexMap::new(),
         &IndexMap::new(),
-        None,
+        check_signs.then_some(&mut templates),
     );
     if !inline_diagnostics.is_empty() {
         let dropped = drop_repeated_operand_diagnostics(ast, parsed, &inline_diagnostics);
@@ -412,6 +417,7 @@ pub fn _analyze_script(
     };
     let dropped = drop_repeated_call_diagnostics(ast, parsed, &result.diagnostics);
     let mut diagnostics = name_uncallable_calls(ast, &dropped, !single_file, &[parsed]);
+    let analyzed = result.script.unwrap_or(script);
     // Only an otherwise valid file: a limit, window frame or window
     // count out of range keeps its own error alone. A warning is no
     // error, so an lpad width beyond it is PIE-S2385 and PIE-S2364.
@@ -420,9 +426,15 @@ pub fn _analyze_script(
             .iter()
             .any(|item| item.severity == Severity::Error)
     {
-        diagnostics = merge(&diagnostics, &int_literal_diagnostics(ast, parsed));
+        // Check raw magnitudes first. Inlining must not make a positive
+        // 2^63 argument legal by placing a minus in front of it.
+        let mut errors = int_literal_diagnostics(ast, parsed);
+        if check_signs && errors.is_empty() {
+            errors =
+                negation_diagnostics(ast, before_inlining, analyzed, &result.model, &templates);
+        }
+        diagnostics = merge(&diagnostics, &errors);
     }
-    let analyzed = result.script.unwrap_or(script);
     let mut warnings = habit_warnings(
         ast,
         parsed,

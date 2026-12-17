@@ -1770,3 +1770,111 @@ def test_a_single_file_int_literal_is_signed_64_bit(tmp_path: Path) -> None:
     project = cli_public.project(tmp_path, {"main.pietto": source})
     checked = cli_public.run("check", "--project", str(project), "--format", "json")
     assert (checked.code, checked.json["diagnostics"]) == (0, [])
+
+
+def test_single_file_reports_the_first_overflowing_sign(tmp_path: Path) -> None:
+    source = SOURCE_64.format(
+        "a = - -9223372036854775808\n"
+        "        b = - - -9223372036854775808\n"
+        "        c = -(+(-9_223_372_036_854_775_808))\n"
+        "        d = --9223372036854775808"
+    )
+    diagnostics = check(source).diagnostics
+    assert [(d.code, d.location.line, d.location.column) for d in diagnostics] == [
+        ("PIE-P1009", 13, 13),
+        ("PIE-S2364", 10, 13),
+        ("PIE-S2364", 11, 15),
+        ("PIE-S2364", 12, 13),
+        ("PIE-S2364", 13, 13),
+    ]
+    assert diagnostics[1].message == (
+        "Negating -9223372036854775808 exceeds the signed 64-bit Int range."
+    )
+    project = cli_public.project(tmp_path, {"main.pietto": source})
+    checked = cli_public.run("check", "--project", project, "--format", "json")
+    assert (checked.code, checked.codes) == (0, ["PIE-P1009"])
+
+
+def test_single_file_overflow_follows_constants_lets_and_inlined_arguments() -> None:
+    source = (
+        "cutoff: Int = -9223372036854775808\n"
+        "def echo(v: Int) -> Int: return v\n"
+        "def invert(v: Int) -> Int: return -v\n"
+        "def fixed() -> Int: return -9223372036854775808\n"
+        "def twice(v: Int) -> Int: return v + v\n"
+    ) + SOURCE_64.replace(
+        "    select:", "    let low = +cutoff\n    let lo = echo(low)\n    select:"
+    ).format(
+        "a = -cutoff\n"
+        "        b = -fixed()\n"
+        "        c = invert(-9223372036854775808)\n"
+        "        d = -echo(-9223372036854775808)\n"
+        "        e = -lo\n"
+        "        f = twice(-lo)"
+    )
+    assert [
+        (d.code, d.location.line, d.location.column) for d in check(source).diagnostics
+    ] == [
+        ("PIE-S2364", 17, 13),
+        ("PIE-S2364", 18, 13),
+        ("PIE-S2364", 19, 13),
+        ("PIE-S2364", 20, 13),
+        ("PIE-S2364", 21, 13),
+        ("PIE-S2364", 22, 19),
+    ]
+    # A fixed error belongs to its declaration, even across repeated calls.
+    definitions = (
+        "def hidden() -> Int: return -(-9223372036854775808)\n"
+        "def nested() -> Int: return hidden()\n"
+    )
+    for expression in ("id", "nested() + hidden()"):
+        result = check(definitions + SOURCE_64.format(f"a = {expression}"))
+        assert [(d.code, d.location.line) for d in result.diagnostics] == [
+            ("PIE-S2364", 1)
+        ]
+    # A positive out-of-range argument keeps the error at its own literal.
+    positive = "def invert(v: Int) -> Int: return -v\n" + SOURCE_64.format(
+        "a = invert(9223372036854775808)"
+    )
+    assert [(d.code, d.location.column) for d in check(positive).diagnostics] == [
+        ("PIE-S2364", 20)
+    ]
+
+
+def test_single_file_negation_stops_at_other_operations_and_errors() -> None:
+    valid = SOURCE_64.format(
+        "a = - -9223372036854775807\n"
+        "        b = + -9223372036854775808\n"
+        "        c = -(id + -9223372036854775808)\n"
+        "        d = -id\n"
+        "        e = - -9223372036854775808.0"
+    )
+    assert check(valid).diagnostics == ()
+    scoped = SOURCE_64.replace(
+        "    select:", "    let lo = -9223372036854775808\n    select:"
+    ).format("a = lo")
+    scoped += "query peer:\n    from rows\n    let lo = -1\n    select x = -lo\n"
+    assert check(scoped).diagnostics == ()
+    erroneous = SOURCE_64.format("a = -(-9223372036854775808)\n        b = missing")
+    assert [d.code for d in check(erroneous).diagnostics] == ["PIE-S2102"]
+
+
+def test_single_file_negation_uses_the_overridden_constant(tmp_path: Path) -> None:
+    source = "cutoff: Int = 1\n" + SOURCE_64.format("a = -cutoff")
+    assert check(source).diagnostics == ()
+    result = cli_public.emit_sql(
+        tmp_path,
+        source,
+        "postgres",
+        "--format",
+        "json",
+        "--set",
+        "cutoff=-9223372036854775808",
+    )
+    assert (result.code, result.codes, result.json["artifacts"]) == (
+        1,
+        ["PIE-S2364"],
+        [],
+    )
+    restored = source.replace("Int = 1", "Int = -9223372036854775808")
+    assert check(restored, "main.pietto", "--set", "cutoff=-1").diagnostics == ()

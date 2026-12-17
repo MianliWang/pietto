@@ -1,20 +1,23 @@
 //! Mirror of `pietto.semantic.constants` (`src/pietto/semantic/constants.py`, 476 lines; Pietto 191f0eed).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, ConstantDef, Date, DateTime, Definition, Expr, GroupByItem, Id, LiteralExpr, LiteralValue,
-    NameExpr, NodeId, Nullability, OrderItem, Script, SelectItem, Span, TypeExpr, UnaryExpr,
+    NameExpr, Node, NodeId, Nullability, OrderItem, Script, SelectItem, Span, TypeExpr, UnaryExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::{PyInt, PyStr};
 
 use crate::_builtin_shadows::_SHADOWABLE;
+use crate::py::TableDefOrQueryDef;
 use crate::semantic::inline_functions::{
-    _RESERVED_NAMES, _children, _rebuild, _tree_nodes, OccurrenceObserver,
+    _RESERVED_NAMES, _children, _def_call_name, _rebuild, _text, _tree_nodes, DefTemplate,
+    OccurrenceObserver,
 };
+use crate::semantic::model::SemanticModel;
 
 /// py: `semantic/constants.py:49`
 pub const CONSTANT_CODE: &str = "PIE-S2391";
@@ -676,7 +679,7 @@ pub fn _key_read<'a>(ast: &'a Ast, node: NodeId, names: &BTreeSet<String>) -> Op
 /// its constants: definitions, fields, parameters, lets, outputs, windows,
 /// bindings and imports.
 pub fn _declared_names(ast: &Ast, script: Id<Script>) -> BTreeSet<String> {
-    use pietto_ast::ast_nodes::{FieldValue, Node};
+    use pietto_ast::ast_nodes::FieldValue;
 
     let mut found = BTreeSet::new();
     let mut pending: Vec<FieldValue> = ast
@@ -784,6 +787,105 @@ pub fn int_literal_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnos
         }
     }
     found
+}
+
+/// The unsigned digit token that can form a signed Int only under a direct minus.
+pub fn minimum_magnitude(ast: &Ast, node: NodeId) -> bool {
+    static MAGNITUDE: LazyLock<PyInt> = LazyLock::new(|| PyInt::from(i64::MIN.unsigned_abs()));
+    matches!(ast.node(node), Node::LiteralExpr(literal)
+        if matches!(&literal.value, LiteralValue::Int(n)
+            if n.digit_count() == 19 && *n == *MAGNITUDE))
+}
+
+// A plus preserves the minimum. Stop at the first minus: looking through
+// another minus would lose the intermediate overflow in -(-(-2^63)).
+fn is_minimum(ast: &Ast, mut value: Expr, lets: &BTreeSet<&str>) -> bool {
+    while let Expr::UnaryExpr(id) = value {
+        let unary = ast.get(id);
+        match unary.operator.as_str() {
+            "+" => value = unary.operand,
+            "-" => return minimum_magnitude(ast, unary.operand.raw()),
+            _ => return false,
+        }
+    }
+    matches!(value, Expr::NameExpr(id) if lets.contains(ast.get(id).name.as_str()))
+}
+
+/// Check signs on the expanded single-file expressions, after the literal
+/// and all its arguments have passed their own range checks. Report copies
+/// of one offending expression at its written location only once.
+pub(super) fn negation_diagnostics(
+    ast: &Ast,
+    before_inlining: Id<Script>,
+    script: Id<Script>,
+    model: &SemanticModel,
+    templates: &IndexMap<String, Arc<DefTemplate>>,
+) -> Vec<Arc<Diagnostic>> {
+    let empty = BTreeSet::new();
+    let mut found = BTreeMap::new();
+    let mut invalid = IndexMap::new();
+    let bodies = templates
+        .iter()
+        .map(|(name, t)| (t.body.raw(), Some((name, t.function))));
+    let roots = _children(ast, script.raw())
+        .into_iter()
+        .map(|root| (root, None));
+    for (root, template) in bodies.chain(roots) {
+        // A binding can read only earlier bindings of this relation.
+        // Summarize aliases once rather than expanding every read.
+        let mut lets = BTreeSet::new();
+        if let Some(owner) = Definition::of(ast, root).and_then(TableDefOrQueryDef::of)
+            && let Some(scope) = model.let_scopes.get(&owner)
+        {
+            for &id in &scope.bindings {
+                let binding = ast.get(id);
+                if scope.value_types.contains_key(&binding.name)
+                    && is_minimum(ast, binding.expression, &lets)
+                {
+                    lets.insert(binding.name.as_str());
+                }
+            }
+        }
+        let mut pending = vec![(root, &lets)];
+        while let Some((node, mut visible)) = pending.pop() {
+            if matches!(ast.node(node), Node::JoinOnClause(_)) {
+                visible = &empty;
+            }
+            if let Node::UnaryExpr(unary) = ast.node(node)
+                && unary.operator == "-"
+                && is_minimum(ast, unary.operand, visible)
+            {
+                found.insert(_text(&unary.span), &unary.span);
+                if let Some((name, function)) = template {
+                    invalid.insert(name.clone(), function);
+                }
+            }
+            pending.extend(
+                _children(ast, node)
+                    .into_iter()
+                    .map(|child| (child, visible)),
+            );
+        }
+    }
+    // A body that overflows without any argument reports at its declaration.
+    // Remove copies at calls of that def, including calls in other defs.
+    if !invalid.is_empty() {
+        for node in _tree_nodes(ast, before_inlining.raw()) {
+            if _def_call_name(ast, node, &invalid).is_some() {
+                found.remove(&_text(span_of(ast, node)));
+            }
+        }
+    }
+    found
+        .into_values()
+        .map(|span| {
+            _error(
+                "PIE-S2364",
+                "Negating -9223372036854775808 exceeds the signed 64-bit Int range.",
+                span,
+            )
+        })
+        .collect()
 }
 
 /// py: `semantic/constants.py:464`

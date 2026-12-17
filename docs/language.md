@@ -3730,7 +3730,17 @@ an `Int` literal, with a sign written directly before it, lies in the signed
 with no other error reports PIE-S2364 at it, beside a `Decimal` or `Float`
 value too (write such a `Float` with a decimal point); a warning is no such
 error, so an `lpad` width or `substr` index beyond the range is PIE-S2385 and
-PIE-S2364. `lower <= value <= upper`
+PIE-S2364.
+
+Each subsequent unary `+` or `-` on that integer must also stay in range.
+For example, `+(-9223372036854775808)` is valid. In
+`-(-(-9223372036854775808))`, the middle minus would produce 9223372036854775808,
+so a single file reports PIE-S2364 there even though the final mathematical
+result fits. This check follows constant values (including `--set` overrides),
+scalar `let` bindings and expanded `def` calls. It stops at a column or
+another operation such as addition.
+
+`lower <= value <= upper`
 uses the existing inclusive-range semantics, including NULL bounds, and other
 admitted comparison chains preserve source order. For a half-open range, such
 as the timestamps of one month, write `start <= ts < stop`, which includes
