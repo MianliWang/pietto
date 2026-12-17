@@ -1794,6 +1794,17 @@ fn interop_streams(
     }
 }
 
+#[test]
+fn ipc_claims_require_a_complete_header() {
+    let frame = [0xff; _HEADER_SIZE + 1];
+    for end in 0.._HEADER_SIZE {
+        assert!(Claims::unpack(&frame[..end]).is_none());
+    }
+    let claims = Claims::unpack(&frame).expect("header and one payload byte");
+    assert_eq!(claims.pack(), frame[.._HEADER_SIZE]);
+    assert_eq!(Claims::unpack(&claims.pack()), Some(claims));
+}
+
 /// `dump_interop.py`'s `ipc`: `open_ipc` on the oracle's `encode_ipc` frame and its variants.
 fn interop_ipc(
     tally: &mut Tally,
@@ -1813,7 +1824,7 @@ fn interop_ipc(
     );
     let payload = &frame[_HEADER_SIZE..];
     let reframe = |payload: &[u8]| -> Vec<u8> {
-        let mut claims = Claims::unpack(&frame);
+        let mut claims = Claims::unpack(&frame).expect("complete IPC fixture");
         claims.size = payload.len() as u64;
         claims.digest = pyvalue::hashlib::sha256_digest(payload);
         [&claims.pack()[..], payload].concat()

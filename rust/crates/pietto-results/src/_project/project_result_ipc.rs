@@ -1,4 +1,5 @@
 //! Mirror of `pietto._project.project_result_ipc` (`src/pietto/_project/project_result_ipc.py`, 474 lines; Pietto 191f0eed).
+#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used))]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -365,17 +366,22 @@ pub struct Claims {
     pub digest: [u8; 32],
 }
 impl Claims {
-    /// `_HEADER.unpack_from(data)`; `data` holds at least `_HEADER_SIZE` bytes.
-    pub fn unpack(data: &[u8]) -> Self {
-        let u64_at = |at: usize| u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
-        Self {
-            magic: data[..12].try_into().unwrap(),
-            rows: u64_at(12),
-            batches: u64_at(20),
-            size: u64_at(28),
-            contract: data[36..68].try_into().unwrap(),
-            digest: data[68..100].try_into().unwrap(),
-        }
+    /// Decode the fixed-width prefix, leaving any following IPC payload untouched.
+    pub fn unpack(data: &[u8]) -> Option<Self> {
+        let (magic, data) = data.split_first_chunk()?;
+        let (rows, data) = data.split_first_chunk()?;
+        let (batches, data) = data.split_first_chunk()?;
+        let (size, data) = data.split_first_chunk()?;
+        let (contract, data) = data.split_first_chunk()?;
+        let digest = data.first_chunk()?;
+        Some(Self {
+            magic: *magic,
+            rows: u64::from_be_bytes(*rows),
+            batches: u64::from_be_bytes(*batches),
+            size: u64::from_be_bytes(*size),
+            contract: *contract,
+            digest: *digest,
+        })
     }
     /// `_HEADER.pack(...)`.
     pub fn pack(&self) -> [u8; _HEADER_SIZE] {
@@ -398,10 +404,9 @@ pub fn _frame<'d>(
     ipc_limits: &IPCLimits,
 ) -> Result<(Claims, &'d [u8]), Raise> {
     let ceiling = _ceiling(ipc_limits)?;
-    if data.len() < _HEADER_SIZE {
+    let Some(claims) = Claims::unpack(data) else {
         return fail("IPC_FRAME");
-    }
-    let claims = Claims::unpack(data);
+    };
     if claims.magic != *_MAGIC || (data.len() - _HEADER_SIZE) as u64 != claims.size {
         return fail("IPC_FRAME");
     }
@@ -468,7 +473,7 @@ impl IPCStream {
     /// py: line 315
     pub fn _check(&self) -> Result<(), Raise> {
         self._managed._reader._check_original()?;
-        if Claims::unpack(&self._frame) != self._claims
+        if Claims::unpack(&self._frame).as_ref() != Some(&self._claims)
             || _contract_digest(&self._binding)? != self._claims.contract
         {
             return fail("IPC_IDENTITY");
@@ -578,10 +583,7 @@ pub fn _admit_payload(payload: &[u8], max_batches: i64) -> Result<(), Raise> {
 /// `MessageReader.read_next_message` (Arrow C++ `MessageDecoder`): the metadata, header type and
 /// end of the message at `at`; None at the end of the stream or at framing damage.
 fn _next_message(payload: &[u8], mut at: usize) -> Option<(&[u8], MessageHeader, usize)> {
-    let word = |at: usize| {
-        let bytes = payload.get(at..at + 4)?;
-        Some(i32::from_le_bytes(bytes.try_into().expect("four bytes")))
-    };
+    let word = |at: usize| Some(i32::from_le_bytes(*payload.get(at..)?.first_chunk()?));
     let mut length = word(at)?;
     at += 4;
     if length == -1 {
