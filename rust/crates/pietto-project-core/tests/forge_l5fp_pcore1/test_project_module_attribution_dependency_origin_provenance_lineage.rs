@@ -29,7 +29,7 @@ use pietto_project_core::_project::selected_input_index::ProjectSelectedInputInd
 use pietto_project_core::_project::trusted_source::ProjectSource;
 use pyvalue::PyStr;
 
-use crate::forge::{Project, Stages, py_panic, reversed, semantic_result};
+use crate::forge::{Project, Stages, reversed, semantic_result};
 
 /// `_semantic_project(root, sources)`: the parse (asserted ok) and its empty semantic result.
 pub(super) fn semantic_project(
@@ -625,23 +625,21 @@ fn build(
     relation_set: &Arc<ProjectModuleRelationResolutionSet>,
     semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
 ) -> Result<Arc<ProjectModuleAttributionFactSet>, pyvalue::PyError> {
-    py_panic(|| {
-        _build_project_module_attribution_fact_set(
-            ast,
-            parse_result,
-            modules,
-            index,
-            snapshots,
-            semantic.module_catalogs.as_ref().unwrap(),
-            semantic.module_exports.as_ref().unwrap(),
-            semantic.module_bindings.as_ref().unwrap(),
-            semantic.module_graph.as_ref().unwrap(),
-            semantic.module_diagnostic_facts.as_ref().unwrap(),
-            type_set,
-            relation_set,
-            semantic_facts,
-        )
-    })
+    _build_project_module_attribution_fact_set(
+        ast,
+        parse_result,
+        modules,
+        index,
+        snapshots,
+        semantic.module_catalogs.as_ref().unwrap(),
+        semantic.module_exports.as_ref().unwrap(),
+        semantic.module_bindings.as_ref().unwrap(),
+        semantic.module_graph.as_ref().unwrap(),
+        semantic.module_diagnostic_facts.as_ref().unwrap(),
+        type_set,
+        relation_set,
+        semantic_facts,
+    )
 }
 
 /// `replace(parse_result, ...)`: `ProjectParseCheckResult` has no validator, so a copy with the
@@ -663,19 +661,17 @@ fn closure(
     module_diagnostic_facts: &Arc<ProjectModuleDiagnosticSet>,
     relation_set: &Arc<ProjectModuleRelationResolutionSet>,
 ) -> Result<(), pyvalue::PyError> {
-    py_panic(|| {
-        _validate_resolution_identity_closure(
-            ast,
-            &semantic.modules,
-            semantic.module_catalogs.as_ref().unwrap(),
-            semantic.module_exports.as_ref().unwrap(),
-            semantic.module_bindings.as_ref().unwrap(),
-            semantic.module_graph.as_ref().unwrap(),
-            module_diagnostic_facts,
-            semantic.module_type_source_resolutions.as_ref().unwrap(),
-            relation_set,
-        )
-    })
+    _validate_resolution_identity_closure(
+        ast,
+        &semantic.modules,
+        semantic.module_catalogs.as_ref().unwrap(),
+        semantic.module_exports.as_ref().unwrap(),
+        semantic.module_bindings.as_ref().unwrap(),
+        semantic.module_graph.as_ref().unwrap(),
+        module_diagnostic_facts,
+        semantic.module_type_source_resolutions.as_ref().unwrap(),
+        relation_set,
+    )
 }
 
 /// tests/test_project_module_attribution_dependency_origin_provenance_lineage.py::test_unknown_ambiguous_and_blocked_references_have_raw_attribution_but_no_provenance
@@ -1141,6 +1137,14 @@ fn test_builder_rejects_incomplete_or_misaligned_retained_inputs() {
         "canonical current resolution outcomes"
     );
 
+    let no_index = Arc::new(parse_with(&parse_result, |parse| {
+        parse.selected_input_index = None
+    }));
+    assert_py_err!(
+        build_empty_project_semantic_result(&mut stages.ast, &no_index),
+        ValueError,
+        "requires a selected-input index"
+    );
     let ast = &stages.ast;
     let index = semantic.selected_input_index.clone().unwrap();
     let snapshots = &semantic.trusted_source_snapshots;
@@ -1335,6 +1339,23 @@ fn test_builder_rejects_incomplete_or_misaligned_retained_inputs() {
         ),
         ValueError,
         "exact graph dependency order"
+    );
+    let mut invalid = type_set.clone();
+    let first = Arc::make_mut(&mut Arc::make_mut(&mut invalid).environments[0]);
+    let resolution = Arc::make_mut(&mut first.type_resolutions[0]);
+    Arc::make_mut(&mut resolution.reference).member_position = -1;
+    assert_py_err!(
+        run(
+            &parse_result,
+            modules,
+            &index,
+            snapshots,
+            &invalid,
+            &relation_set,
+            &semantic_facts
+        ),
+        ValueError,
+        "cover exact catalog references"
     );
     let incomplete_environment =
         Arc::new(replace!(&*type_set.environments[0]; type_resolutions = Vec::new()).unwrap());

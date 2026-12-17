@@ -2351,10 +2351,9 @@ pub fn _project_semantic_result(
             module_resolution, module_semantic_fact_preservation, nested_relation_facts,
         };
         let modules = &parse_result.modules;
-        let selected_input_index = parse_result
-            .selected_input_index
-            .as_ref()
-            .expect("an explicit-module parse result has a selected-input index");
+        let selected_input_index = parse_result.selected_input_index.as_ref().ok_or_else(|| {
+            value_error("An explicit-module parse result requires a selected-input index.")
+        })?;
         let module_catalogs = module_catalog::_build_project_module_catalog_set(ast, modules)?;
         let module_bindings = module_bindings::_build_project_module_binding_environment_set(
             ast,
@@ -2422,7 +2421,7 @@ pub fn _project_semantic_result(
                 &module_type_source_resolutions,
                 &module_relation_resolutions,
                 &module_semantic_facts,
-            );
+            )?;
         let module_package_identity_facts =
             module_package_neutral_identity::_build_project_module_package_neutral_identity_fact_set(
                 selected_input_index,

@@ -1,8 +1,8 @@
 //! Mirror of `pietto._project.module_attribution` (`src/pietto/_project/module_attribution.py`, 3555 lines; Pietto 191f0eed).
 //!
 //! Python's exact-type checks (`TypeError`) hold by construction; value invariants
-//! (`ValueError`) panic with the Python message (blueprint 2.5). Builders validate each
-//! carrier where Python constructs it.
+//! in the builder and resolution checks return Python errors. Some internal carrier
+//! constructors still assert invariants inherited from the original implementation.
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -69,6 +69,7 @@ use crate::_project::selected_input_index::{ProjectSelectedInputEntry, ProjectSe
 use crate::_project::trusted_source::ProjectSource;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use crate::py::ProjectDeclarationOccurrenceOrProjectImportedExportCandidate as ResolvedFrom;
+use pyvalue::{PyError, PyErrorKind};
 
 /// py: `_project/module_attribution.py:103`
 pub const _RELATION_KINDS: &[ProjectSymbolKind] = &[
@@ -1797,7 +1798,7 @@ pub fn _build_project_module_attribution_fact_set(
     type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
     semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
-) -> Arc<ProjectModuleAttributionFactSet> {
+) -> Result<Arc<ProjectModuleAttributionFactSet>, PyError> {
     _validate_builder_inputs(
         ast,
         parse_result,
@@ -1812,7 +1813,7 @@ pub fn _build_project_module_attribution_fact_set(
         type_source_resolutions,
         relation_resolutions,
         semantic_facts,
-    );
+    )?;
     let collections = _derive_project_module_attribution_fact_collections(
         ast,
         catalogs,
@@ -1838,7 +1839,10 @@ pub fn _build_project_module_attribution_fact_set(
         semantic_facts: semantic_facts.clone(),
         collections,
     });
-    ProjectModuleAttributionFactSet::new(bindings.clone(), authority)
+    Ok(ProjectModuleAttributionFactSet::new(
+        bindings.clone(),
+        authority,
+    ))
 }
 
 /// The allocations of `values` (Python's `_is_exact_member` authority tuples).
@@ -1874,10 +1878,15 @@ fn _same_sources(left: &[ProjectSource], right: &[ProjectSource]) -> bool {
         })
 }
 
-macro_rules! current_roots {
-    () => {
-        panic!("ValueError: Attribution resolver facts must retain exact current roots.")
-    };
+fn attribution_error(message: &str) -> PyError {
+    PyError {
+        kind: PyErrorKind::ValueError,
+        message: message.to_owned(),
+    }
+}
+
+fn resolver_error() -> PyError {
+    attribution_error("Attribution resolver facts must retain exact current roots.")
 }
 
 /// A resolved symbol (type/source or relation) retains its exact catalog occurrence, identity
@@ -1897,6 +1906,7 @@ macro_rules! symbol_retains_roots {
 }
 
 /// py: `_project/module_attribution.py:2424`. The exact-type checks are the parameter types.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _validate_builder_inputs(
     ast: &Ast,
     parse_result: &Arc<ProjectParseCheckResult>,
@@ -1911,7 +1921,7 @@ pub fn _validate_builder_inputs(
     type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
     semantic_facts: &Arc<ProjectModuleSemanticFactSet>,
-) {
+) -> Result<(), PyError> {
     use crate::_project::module_carrier::ProjectCompilationMode as Mode;
     use ProjectModuleReferenceRole as Role;
     if !parse_result.ok()
@@ -1928,7 +1938,9 @@ pub fn _validate_builder_inputs(
         || !(parse_result.pinned_root.as_ref())
             .is_some_and(|root| Arc::ptr_eq(root, &selected_input_index.pinned_root))
     {
-        panic!("ValueError: Attribution builder inputs must retain exact parse result roots.");
+        return Err(attribution_error(
+            "Attribution builder inputs must retain exact parse result roots.",
+        ));
     }
     let lengths: HashSet<usize> = [
         modules.len(),
@@ -1944,7 +1956,9 @@ pub fn _validate_builder_inputs(
     .into_iter()
     .collect();
     if lengths.len() != 1 {
-        panic!("ValueError: Attribution inputs must cover every selected module.");
+        return Err(attribution_error(
+            "Attribution inputs must cover every selected module.",
+        ));
     }
     for (position, module) in modules.iter().enumerate() {
         let selected_input = &selected_input_index.entries[position];
@@ -1966,19 +1980,23 @@ pub fn _validate_builder_inputs(
             || !Arc::ptr_eq(&bindings.environments[position].module, module)
             || !Arc::ptr_eq(&graph.vertices[position].module, module)
         {
-            panic!(
-                "ValueError: Attribution inputs must retain exact ordered selected input authority."
-            );
+            return Err(attribution_error(
+                "Attribution inputs must retain exact ordered selected input authority.",
+            ));
         }
     }
     if !Arc::ptr_eq(&graph.binding_authority, bindings) {
-        panic!("ValueError: Attribution graph must retain the exact binding authority object.");
+        return Err(attribution_error(
+            "Attribution graph must retain the exact binding authority object.",
+        ));
     }
-    let expected_dependency_order = _dependency_first_identities(graph);
+    let expected_dependency_order = _dependency_first_identities(graph)?;
     if type_source_resolutions.dependency_order != expected_dependency_order
         || relation_resolutions.dependency_order != expected_dependency_order
     {
-        panic!("ValueError: Attribution resolvers require the exact graph dependency order.");
+        return Err(attribution_error(
+            "Attribution resolvers require the exact graph dependency order.",
+        ));
     }
     let dependency_paths: Vec<&PyStr> = (type_source_resolutions.dependency_order.iter())
         .map(|identity| &identity.path)
@@ -1997,7 +2015,9 @@ pub fn _validate_builder_inputs(
             .map(|e| &e.module.path)
             .collect(),
     ) {
-        panic!("ValueError: Attribution resolver environments must be dependency ordered.");
+        return Err(attribution_error(
+            "Attribution resolver environments must be dependency ordered.",
+        ));
     }
     let cyclic_paths: HashSet<&PyStr> = (graph.cycles.iter())
         .flat_map(|cycle| cycle.component.members.iter())
@@ -2008,18 +2028,21 @@ pub fn _validate_builder_inputs(
         .filter(|path| !cyclic_paths.contains(path))
         .collect();
     if dependency_paths.iter().copied().collect::<HashSet<_>>() != expected_acyclic {
-        panic!("ValueError: Attribution resolvers must cover every acyclic module.");
+        return Err(attribution_error(
+            "Attribution resolvers must cover every acyclic module.",
+        ));
     }
     let catalog_by_path: HashMap<&PyStr, _> = (catalogs.catalogs.iter())
         .map(|catalog| (&catalog.module.path, catalog))
         .collect();
-    let type_environment_by_path: HashMap<&PyStr, _> = (type_source_resolutions.environments)
+    for (environment, type_environment) in relation_resolutions
+        .environments
         .iter()
-        .map(|environment| (&environment.module.path, environment))
-        .collect();
-    for environment in &relation_resolutions.environments {
-        let catalog = catalog_by_path[&environment.module.path];
-        let type_environment = type_environment_by_path[&environment.module.path];
+        .zip(&type_source_resolutions.environments)
+    {
+        let catalog = catalog_by_path
+            .get(&environment.module.path)
+            .ok_or_else(resolver_error)?;
         let mut expected_type_references = Vec::new();
         let mut expected_source_references = Vec::new();
         let mut expected_relation_references = Vec::new();
@@ -2047,23 +2070,38 @@ pub fn _validate_builder_inputs(
                 expected_relation_references.push(reference(Role::RelationFrom, 0));
             }
         }
-        let actual_type_references: Vec<_> = (type_environment.type_resolutions.iter())
-            .map(|resolution| _type_reference_identity(&resolution.reference))
-            .collect();
-        if actual_type_references != expected_type_references {
-            panic!("ValueError: Type resolutions must cover exact catalog references.");
+        // Compare untrusted positions before constructing a validated identity.
+        if type_environment.type_resolutions.len() != expected_type_references.len()
+            || type_environment
+                .type_resolutions
+                .iter()
+                .zip(&expected_type_references)
+                .any(|(resolution, expected)| {
+                    let reference = &resolution.reference;
+                    reference.member_position != expected.member_position
+                        || _type_reference_role(reference) != expected.role
+                        || _declaration_identity(&reference.owner) != expected.owner
+                })
+        {
+            return Err(attribution_error(
+                "Type resolutions must cover exact catalog references.",
+            ));
         }
         let actual_source_references: Vec<_> = (type_environment.source_shape_references.iter())
             .map(_source_reference_identity)
             .collect();
         if actual_source_references != expected_source_references {
-            panic!("ValueError: Source references must cover exact catalog references.");
+            return Err(attribution_error(
+                "Source references must cover exact catalog references.",
+            ));
         }
         let actual_relation_references: Vec<_> = (environment.references.iter())
             .map(_relation_reference_identity)
             .collect();
         if actual_relation_references != expected_relation_references {
-            panic!("ValueError: Relation references must cover exact catalog references.");
+            return Err(attribution_error(
+                "Relation references must cover exact catalog references.",
+            ));
         }
         let expected: Vec<_> = (catalog.relation_owners().into_iter())
             .filter(|occurrence| _RELATION_KINDS.contains(&occurrence.identity.declaration_kind))
@@ -2071,7 +2109,9 @@ pub fn _validate_builder_inputs(
         if environment.row_facts.len() != expected.len()
             || (environment.row_facts.iter().zip(&expected)).any(|(fact, item)| fact.owner != *item)
         {
-            panic!("ValueError: Relation row facts must cover exact catalog occurrences.");
+            return Err(attribution_error(
+                "Relation row facts must cover exact catalog occurrences.",
+            ));
         }
     }
     let expected_pairs: HashSet<_> = (graph.evidence_edges.iter())
@@ -2081,7 +2121,9 @@ pub fn _validate_builder_inputs(
         .map(|edge| (&edge.origin, &edge.target))
         .collect();
     if actual_pairs != expected_pairs {
-        panic!("ValueError: Module canonical edges must cover every evidence pair.");
+        return Err(attribution_error(
+            "Module canonical edges must cover every evidence pair.",
+        ));
     }
     for edge in &graph.edges {
         let expected_evidence: Vec<_> = (graph.evidence_edges.iter())
@@ -2089,7 +2131,9 @@ pub fn _validate_builder_inputs(
             .cloned()
             .collect();
         if edge.evidence_edges != expected_evidence {
-            panic!("ValueError: Module canonical edge evidence must be complete.");
+            return Err(attribution_error(
+                "Module canonical edge evidence must be complete.",
+            ));
         }
     }
     for component in &graph.components {
@@ -2099,7 +2143,9 @@ pub fn _validate_builder_inputs(
             .cloned()
             .collect();
         if component.internal_edges != expected_internal {
-            panic!("ValueError: Module component internal edges must be complete.");
+            return Err(attribution_error(
+                "Module component internal edges must be complete.",
+            ));
         }
     }
     _validate_resolution_identity_closure(
@@ -2112,7 +2158,7 @@ pub fn _validate_builder_inputs(
         module_diagnostic_facts,
         type_source_resolutions,
         relation_resolutions,
-    );
+    )?;
     let semantic_authority = &semantic_facts.authority;
     if !_same_arcs(&semantic_authority.modules, modules)
         || !Arc::ptr_eq(&semantic_authority.catalogs, catalogs)
@@ -2121,24 +2167,27 @@ pub fn _validate_builder_inputs(
             relation_resolutions,
         )
     {
-        panic!("ValueError: Attribution builder requires exact semantic-fact authority roots.");
+        return Err(attribution_error(
+            "Attribution builder requires exact semantic-fact authority roots.",
+        ));
     }
+    Ok(())
 }
 
 /// py: `_project/module_attribution.py:3222`: the graph's dependency-first module identities.
-pub fn _dependency_first_identities(
+fn _dependency_first_identities(
     graph: &Arc<ProjectModuleGraph>,
-) -> Vec<Arc<ProjectModuleIdentity>> {
-    (_dependency_first_vertices(graph)
-        .unwrap_or_else(|error| panic!("{error}"))
-        .iter())
-    .map(|vertex| vertex.identity.clone())
-    .collect()
+) -> Result<Vec<Arc<ProjectModuleIdentity>>, PyError> {
+    Ok(_dependency_first_vertices(graph)?
+        .iter()
+        .map(|vertex| vertex.identity.clone())
+        .collect())
 }
 
 /// py: `_project/module_attribution.py:2671`: every resolver evidence leaf is bound to the exact
 /// retained input roots. Rust's AST equality is arena identity, so the canonical-outcome
 /// comparisons here also refuse a value-equal AST leaf of another parse in the same arena.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _validate_resolution_identity_closure(
     ast: &Ast,
     modules: &[Arc<ProjectLogicalModule>],
@@ -2149,19 +2198,22 @@ pub fn _validate_resolution_identity_closure(
     module_diagnostic_facts: &Arc<ProjectModuleDiagnosticSet>,
     type_source_resolutions: &Arc<ProjectTypeSourceResolutionSet>,
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
-) {
+) -> Result<(), PyError> {
     let diagnostic_authority = &module_diagnostic_facts._canonical_authority;
     if !Arc::ptr_eq(&diagnostic_authority.graph, graph)
         || !Arc::ptr_eq(&diagnostic_authority.exports, exports)
         || !Arc::ptr_eq(&diagnostic_authority.binding_authority, bindings)
     {
-        panic!("ValueError: Attribution diagnostics must retain exact canonical authority roots.");
+        return Err(attribution_error(
+            "Attribution diagnostics must retain exact canonical authority roots.",
+        ));
     }
     let expected_module_diagnostic_facts =
-        _build_project_module_diagnostic_set(ast, graph, exports, bindings)
-            .unwrap_or_else(|error| panic!("{error}"));
+        _build_project_module_diagnostic_set(ast, graph, exports, bindings)?;
     if **module_diagnostic_facts != *expected_module_diagnostic_facts {
-        panic!("ValueError: Attribution diagnostics must match the canonical current outcome.");
+        return Err(attribution_error(
+            "Attribution diagnostics must match the canonical current outcome.",
+        ));
     }
     let expected_type_source_resolutions = _build_project_type_source_resolution_set(
         ast,
@@ -2171,12 +2223,11 @@ pub fn _validate_resolution_identity_closure(
         bindings,
         graph,
         &expected_module_diagnostic_facts,
-    )
-    .unwrap_or_else(|error| panic!("{error}"));
+    )?;
     if **type_source_resolutions != *expected_type_source_resolutions {
-        panic!(
-            "ValueError: Attribution resolvers must match canonical current resolution outcomes."
-        );
+        return Err(attribution_error(
+            "Attribution resolvers must match canonical current resolution outcomes.",
+        ));
     }
     let expected_relation_resolutions = _build_project_module_relation_resolution_set(
         ast,
@@ -2187,12 +2238,11 @@ pub fn _validate_resolution_identity_closure(
         graph,
         &expected_module_diagnostic_facts,
         &expected_type_source_resolutions,
-    )
-    .unwrap_or_else(|error| panic!("{error}"));
+    )?;
     if **relation_resolutions != *expected_relation_resolutions {
-        panic!(
-            "ValueError: Attribution resolvers must match canonical current resolution outcomes."
-        );
+        return Err(attribution_error(
+            "Attribution resolvers must match canonical current resolution outcomes.",
+        ));
     }
 
     let module_by_path: HashMap<&PyStr, &Arc<ProjectLogicalModule>> = modules
@@ -2235,7 +2285,9 @@ pub fn _validate_resolution_identity_closure(
         &module_diagnostic_facts.diagnostics,
         &module_diagnostic_list,
     ) {
-        panic!("ValueError: Attribution diagnostic facts must retain exact current roots.");
+        return Err(attribution_error(
+            "Attribution diagnostic facts must retain exact current roots.",
+        ));
     }
     let module_diagnostics = _exact_set(&module_diagnostic_list);
     let graph_issues = _exact_set(&graph.issues);
@@ -2257,10 +2309,12 @@ pub fn _validate_resolution_identity_closure(
                 .iter()
                 .all(|issue| _has(&binding_issues, issue)))
         {
-            panic!("ValueError: Attribution diagnostic facts must retain exact current roots.");
+            return Err(attribution_error(
+                "Attribution diagnostic facts must retain exact current roots.",
+            ));
         }
     }
-    let expected_dependency_order = _dependency_first_identities(graph);
+    let expected_dependency_order = _dependency_first_identities(graph)?;
     if !_same_arcs(
         &type_source_resolutions.dependency_order,
         &expected_dependency_order,
@@ -2268,7 +2322,7 @@ pub fn _validate_resolution_identity_closure(
         &relation_resolutions.dependency_order,
         &expected_dependency_order,
     ) {
-        current_roots!();
+        return Err(resolver_error());
     }
 
     // py: `_validate_type_source_identity_closure` (line 2820).
@@ -2279,12 +2333,12 @@ pub fn _validate_resolution_identity_closure(
         if !(module_by_path.get(&environment.module.path))
             .is_some_and(|module| Arc::ptr_eq(module, &environment.module))
         {
-            current_roots!();
+            return Err(resolver_error());
         }
         let symbols = _exact_set(&environment.symbols);
         for symbol in &environment.symbols {
             if !symbol_retains_roots!(symbol, &occurrences, imported_bindings_by_path) {
-                current_roots!();
+                return Err(resolver_error());
             }
         }
         for resolution in &environment.type_resolutions {
@@ -2297,7 +2351,7 @@ pub fn _validate_resolution_identity_closure(
                 || !(resolution.alias_chain.iter())
                     .all(|identity| _has(&occurrence_identities, identity))
             {
-                current_roots!();
+                return Err(resolver_error());
             }
         }
         let current_source_references = _exact_set(&environment.source_shape_references);
@@ -2312,7 +2366,7 @@ pub fn _validate_resolution_identity_closure(
             !_has(&current_source_references, &resolution.reference)
                 || !_has(&symbols, &resolution.target_symbol)
         }) {
-            current_roots!();
+            return Err(resolver_error());
         }
         environment_issues.extend(environment.issues.iter().cloned());
     }
@@ -2331,21 +2385,21 @@ pub fn _validate_resolution_identity_closure(
             && (issue.alias_cycle.iter()).all(|item| _has(&occurrence_identities, item))
             && (issue.suppressing_diagnostics.iter()).all(|item| _has(&module_diagnostics, item)))
         {
-            current_roots!();
+            return Err(resolver_error());
         }
     }
     let issues = &type_source_resolutions.issues;
     if issues.len() < environment_issues.len()
         || !_same_arcs(&issues[..environment_issues.len()], &environment_issues)
     {
-        current_roots!();
+        return Err(resolver_error());
     }
     let emitted: Vec<_> = issues
         .iter()
         .filter_map(|issue| issue.diagnostic.clone())
         .collect();
     if !_same_arcs(&type_source_resolutions.diagnostics, &emitted) {
-        current_roots!();
+        return Err(resolver_error());
     }
 
     // py: `_validate_relation_identity_closure` (line 2942).
@@ -2357,7 +2411,7 @@ pub fn _validate_resolution_identity_closure(
         if !(module_by_path.get(&environment.module.path))
             .is_some_and(|module| Arc::ptr_eq(module, &environment.module))
         {
-            current_roots!();
+            return Err(resolver_error());
         }
         let all_symbols: Vec<_> = (environment.symbols.iter())
             .chain(&environment.let_symbols)
@@ -2369,7 +2423,7 @@ pub fn _validate_resolution_identity_closure(
             .collect();
         for symbol in &all_symbols {
             if !symbol_retains_roots!(symbol, &occurrences, imported_bindings_by_path) {
-                current_roots!();
+                return Err(resolver_error());
             }
         }
         let current_references = _exact_set(&environment.references);
@@ -2401,7 +2455,7 @@ pub fn _validate_resolution_identity_closure(
                 })
         }) || !row_fields_retain_exact_ast
         {
-            current_roots!();
+            return Err(resolver_error());
         }
         environment_issues.extend(environment.issues.iter().cloned());
     }
@@ -2421,15 +2475,13 @@ pub fn _validate_resolution_identity_closure(
         let mut retains_exact_relation_roots = !has_relation_roots;
         if has_relation_roots
             && issue.status == ProjectModuleRelationResolutionIssueStatus::ModuleDiagnosticBlocked
-            && issue.occurrences.len() == 1
+            && let [target_occurrence] = issue.occurrences.as_slice()
         {
-            let target_occurrence = &issue.occurrences[0];
             let roots = _exact_imported_target_blocker_roots(
                 &issues[..position],
                 &target_occurrence.identity,
                 target_occurrence,
-            )
-            .unwrap_or_else(|error| panic!("{error}"));
+            )?;
             retains_exact_relation_roots = _same_arcs(&issue.suppressing_diagnostics, &roots);
         }
         let select_item_retained = issue.select_item.is_none_or(|item| {
@@ -2463,21 +2515,22 @@ pub fn _validate_resolution_identity_closure(
             && (issue.suppressing_diagnostics.iter())
                 .all(|item| _has(&suppressing_diagnostics, item)))
         {
-            current_roots!();
+            return Err(resolver_error());
         }
     }
     if issues.len() < environment_issues.len()
         || !_same_arcs(&issues[..environment_issues.len()], &environment_issues)
     {
-        current_roots!();
+        return Err(resolver_error());
     }
     let emitted: Vec<_> = issues
         .iter()
         .filter_map(|issue| issue.diagnostic.clone())
         .collect();
     if !_same_arcs(&relation_resolutions.diagnostics, &emitted) {
-        current_roots!();
+        return Err(resolver_error());
     }
+    Ok(())
 }
 
 /// py: `_project/module_attribution.py:3131`
@@ -3337,17 +3390,20 @@ pub fn _facade_identity(
 pub fn _type_reference_identity(
     reference: &Arc<ProjectModuleTypeReference>,
 ) -> Arc<ProjectModuleReferenceOccurrenceIdentity> {
-    let role = match reference.role {
+    ProjectModuleReferenceOccurrenceIdentity::new(
+        _declaration_identity(&reference.owner),
+        _type_reference_role(reference),
+        reference.member_position,
+    )
+}
+
+fn _type_reference_role(reference: &ProjectModuleTypeReference) -> ProjectModuleReferenceRole {
+    match reference.role {
         ProjectModuleTypeReferenceRole::TypeAliasBase => ProjectModuleReferenceRole::TypeAliasBase,
         ProjectModuleTypeReferenceRole::ShapeFieldType => {
             ProjectModuleReferenceRole::ShapeFieldType
         }
-    };
-    ProjectModuleReferenceOccurrenceIdentity::new(
-        _declaration_identity(&reference.owner),
-        role,
-        reference.member_position,
-    )
+    }
 }
 
 /// py: `_project/module_attribution.py:3346`
