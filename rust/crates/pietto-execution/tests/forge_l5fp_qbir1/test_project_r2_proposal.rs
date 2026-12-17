@@ -162,6 +162,17 @@ fn test_mysql_r2_refuses_a_form_that_0111_refused() {
 fn test_mysql_r2_keeps_extended_numeric_forms_unqualified() {
     use pyvalue::json::{Key, Value as Json};
 
+    fn field<'a>(record: &'a mut Json, name: &str) -> &'a mut Json {
+        let Json::Object(fields) = record else {
+            panic!("expected object")
+        };
+        &mut fields
+            .iter_mut()
+            .find(|(key, _)| *key == Key::Str(pyvalue::PyStr::from(name)))
+            .expect("recorded field")
+            .1
+    }
+
     let (_, records) = nodes("test_mysql_r2_refuses_a_form_that_0111_refused")
         .into_iter()
         .find(|(node, _)| param(node) == "S15")
@@ -174,6 +185,18 @@ fn test_mysql_r2_keeps_extended_numeric_forms_unqualified() {
     let source = text(get(files, "main.pietto"));
     let (head, _) = source.split_once("    select:").expect("selection");
     let key = |name: &str| Key::Str(pyvalue::PyStr::from(name));
+    let mut record = Json::Object(vec![
+        (key("args"), get(compile, "args").clone()),
+        (key("files"), files.clone()),
+    ]);
+    let mut compile_body = |policy: &str, body: &str| {
+        *field(field(&mut record, "args"), "literal_policy") = Json::Str(policy.into());
+        *field(field(&mut record, "files"), "main.pietto") =
+            Json::Str(format!("{head}    {body}\n").as_str().into());
+        let mut replay = Replay::new();
+        let query = replay.compile(&record).expect("ordinary compilation");
+        (replay, query)
+    };
     for (selection, refusal) in [
         ("r = d + n", unqualified()),
         ("r = abs(n)", unqualified()),
@@ -186,26 +209,56 @@ fn test_mysql_r2_keeps_extended_numeric_forms_unqualified() {
             r1004("REFINEMENT_WINDOW_FUNCTION"),
         ),
     ] {
-        let Json::Object(mut project) = files.clone() else {
-            panic!("files")
-        };
-        let (_, module) = project
-            .iter_mut()
-            .find(|(k, _)| *k == key("main.pietto"))
-            .expect("module");
-        *module = Json::Str(pyvalue::PyStr::from(
-            format!("{head}    select {selection}\n").as_str(),
-        ));
-        let record = Json::Object(vec![
-            (key("args"), get(compile, "args").clone()),
-            (key("files"), Json::Object(project)),
-        ]);
-        let mut replay = Replay::new();
-        let query = replay.compile(&record).expect("ordinary compilation");
+        let (replay, query) = compile_body("preserve", &format!("select {selection}"));
         assert_eq!(query._main_emits, Some(false), "{selection}");
         let query = Value::Object(Instance::CompiledQuery(query));
         for call in calls {
             assert_eq!(replay.call(call, Some(&query)), refusal, "{selection}");
+        }
+    }
+
+    // Use each query's own fixed values. An unknown named parameter forces
+    // recover through the same qualification check without a binding.
+    let mut save = calls[0].clone();
+    let mut recover = calls[1].clone();
+    assert_eq!(text(get(&save, "kind")), "save");
+    assert_eq!(text(get(&recover, "kind")), "recover");
+    for call in [&mut save, &mut recover] {
+        *field(field(call, "args"), "values") = Json::Null;
+    }
+    let mut unbound = recover.clone();
+    *field(field(&mut unbound, "args"), "parameters") = Json::Object(vec![(
+        key("dict"),
+        Json::Array(vec![Json::Array(vec![
+            Json::Str("extra".into()),
+            Json::Str("unexpected".into()),
+        ])]),
+    )]);
+    for policy in ["preserve", "bind-safe"] {
+        for (body, qualified) in [
+            ("where id >= -9223372036854775808\n    select id", false),
+            ("select low = -9223372036854775808", false),
+            ("where id >= -9223372036854775807\n    select id", true),
+            (
+                "select id\n\ntable unused:\n    from nums\n    select low = -9223372036854775808",
+                true,
+            ),
+        ] {
+            let (replay, query) = compile_body(policy, body);
+            assert_eq!(query._main_emits, Some(qualified), "{policy}: {body}");
+            let query = Value::Object(Instance::CompiledQuery(query));
+            let expected = if qualified {
+                workspace()
+            } else {
+                unqualified()
+            };
+            for call in [&save, &recover, &unbound] {
+                assert_eq!(
+                    replay.call(call, Some(&query)),
+                    expected,
+                    "{policy}: {body}"
+                );
+            }
         }
     }
 }

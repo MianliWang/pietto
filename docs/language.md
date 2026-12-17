@@ -5408,8 +5408,9 @@ the parameter a non-null `Int` that the line compares by `>` or `>=`
 (`x > lo`). Under `bind-safe` a WHERE literal of the query or of a plain
 upstream is a placeholder bound with its value (a negative literal a
 minus over its magnitude's) where the MySQL SQL binds one; a literal it
-keeps inline, such as a `coalesce` default, a `contains` needle, a HAVING
-literal or a LIMIT, stays inline
+keeps inline, such as the direct `Int` minimum `-9223372036854775808`,
+a `coalesce` default, a `contains` needle, a HAVING literal or a LIMIT,
+stays inline
 (`where coalesce(a, 0) > 3` binds the 3 alone). A parameter of another type
 (`Decimal(p, s)`, `Date`, `Timestamp`, `UUID`, which keep their
 PIE-B1003 alone), a `Float` parameter that is read, a read under a minus

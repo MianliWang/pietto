@@ -115,7 +115,7 @@ pub fn _export_dbt_at(
         return report.result(Vec::new());
     }
     // The batch's frames at `load_project_config`; no Python caller sets them here.
-    let context = match _prepared(request.project, request.contract, 1000 - 9) {
+    let context = match _prepared(request.project, request.contract, 1000 - 9, "postgres") {
         Ok(context) => context,
         Err(common) => {
             report.outcome(&common);

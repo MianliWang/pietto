@@ -33,9 +33,11 @@ use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
-use pietto_project::_project::check::{_parse_only_admitted, ProjectAdmission};
+use pietto_project::_project::check::{ProjectAdmission, parse_for_sql};
 use pietto_project_base::_project::project_verification_scope::{entry, item};
-use pietto_project_core::_project::model::build_empty_project_semantic_result_at;
+use pietto_project_core::_project::model::{
+    ProjectParseCheckResult, build_empty_project_semantic_result_at,
+};
 use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_name};
 use pietto_project_core::_project::module_package_compilation::{
@@ -680,7 +682,17 @@ pub fn _emit_selected(
     as_main: bool,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
-    let context = match _prepared(project, contract, frames) {
+    let context = match encoded_project(project).and_then(|root| {
+        prepare_context(
+            &root,
+            contract,
+            frames,
+            ProjectAdmission::PackageRoot,
+            matches!(dialect, "postgres" | "mysql"),
+            as_main && dialect == "mysql",
+            &mut None,
+        )
+    }) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
     };
@@ -714,6 +726,23 @@ fn selection_depth(as_main: bool) -> (u32, u32) {
     (at, frames)
 }
 
+fn matching_owners<'a>(
+    context: &'a _EmissionContext,
+    module: &PyStr,
+    kind: &str,
+    name: &PyStr,
+) -> Vec<&'a Arc<ProjectDeclarationOccurrence>> {
+    context
+        .owners
+        .iter()
+        .filter(|owner| {
+            module_path(&context.modules, owner) == module
+                && owner.identity.declaration_kind.value() == kind
+                && *name == owner_name(&context.ast, owner)
+        })
+        .collect()
+}
+
 fn emit_from_context(
     context: &_EmissionContext,
     module: &PyStr,
@@ -727,15 +756,7 @@ fn emit_from_context(
     at: u32,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let package_root = context.package_compilation.is_some();
-    let owners: Vec<&Arc<ProjectDeclarationOccurrence>> = context
-        .owners
-        .iter()
-        .filter(|owner| {
-            module_path(&context.modules, owner) == module
-                && owner.identity.declaration_kind.value() == kind
-                && *name == owner_name(&context.ast, owner)
-        })
-        .collect();
+    let owners = matching_owners(context, module, kind, name);
     let rejected = |message: &PyStr| {
         let error = input_error("emission_selector", message);
         let outcome = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
@@ -779,18 +800,44 @@ fn emit_from_context(
         // `except Exception: main_emits = False`: a raised defect is a panic here.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pairing::closed(|| {
-                _emit_owner_at(
+                // R2 must reproduce the old compiler on the same opened inputs.
+                // Re-select in the original plan, since lowering can change owner
+                // identities and a minimum in another query need not affect this one.
+                let original;
+                let context = if let Some(completed) = &context.mysql_original {
+                    let bundle = plan_bundle(&context.ast, completed).ok()?;
+                    original = _EmissionContext {
+                        modules: completed.semantic_result.modules.clone(),
+                        owners: exposed_owners(
+                            completed,
+                            &bundle,
+                            context.package_compilation.as_deref(),
+                        ),
+                        completed: completed.clone(),
+                        mysql_original: None,
+                        bundle,
+                        ..context.clone()
+                    };
+                    &original
+                } else {
+                    context
+                };
+                let selected = matching_owners(context, module, kind, name);
+                let [owner] = selected.as_slice() else {
+                    return None;
+                };
+                Some(_emit_owner_at(
                     owner_frames,
                     context,
-                    owners[0],
+                    owner,
                     dialect,
                     policy,
                     rewrite_rules,
                     true,
-                )
+                ))
             })
         }))
-        .is_ok_and(|again| status(&again) == "VERIFIED")
+        .is_ok_and(|again| again.is_some_and(|outcome| status(&outcome) == "VERIFIED"))
     });
     (outcome, context.protected.clone(), main_emits, package_root)
 }
@@ -813,6 +860,8 @@ pub fn query_capabilities(
                 contract,
                 frames,
                 ProjectAdmission::Default,
+                matches!(dialect, "postgres" | "mysql"),
+                false,
                 &mut checked,
             )
         });
@@ -929,6 +978,8 @@ pub fn query_capabilities(
 pub struct _EmissionContext {
     pub ast: Arc<Ast>,
     pub completed: Arc<ProjectConcreteCompletedSemanticResult>,
+    // Only live MySQL compilation needs pre-lowering semantics for R2.
+    mysql_original: Option<Arc<ProjectConcreteCompletedSemanticResult>>,
     pub bundle: Arc<ProjectIRQueryBlockAnalysisBundle>,
     pub modules: Vec<Arc<ProjectLogicalModule>>,
     pub owners: Vec<Arc<ProjectDeclarationOccurrence>>,
@@ -956,8 +1007,9 @@ pub(crate) fn _prepared(
     project: &PyStr,
     contract: &PyStr,
     frames: u32,
+    dialect: &str,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
-    _prepare_emission_context_at(&encoded_project(project)?, contract, frames)
+    _prepare_emission_context_at(&encoded_project(project)?, contract, frames, dialect)
 }
 
 fn encoded_project(project: &PyStr) -> Result<PathBuf, Arc<EmissionOutcome>> {
@@ -1028,7 +1080,15 @@ pub fn _prepare_emission_context(
     project: &Path,
     contract: &PyStr,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
-    _prepare_emission_context_at(project, contract, 1000 - 7)
+    prepare_context(
+        project,
+        contract,
+        1000 - 7,
+        ProjectAdmission::PackageRoot,
+        false,
+        false,
+        &mut None,
+    )
 }
 
 /// [`_prepare_emission_context`] with `frames`, Python's at `load_project_config` (`_parse_only`),
@@ -1037,12 +1097,15 @@ pub fn _prepare_emission_context_at(
     project: &Path,
     contract: &PyStr,
     frames: u32,
+    dialect: &str,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
         contract,
         frames,
         ProjectAdmission::PackageRoot,
+        matches!(dialect, "postgres" | "mysql"),
+        false,
         &mut None,
     )
 }
@@ -1052,6 +1115,8 @@ fn prepare_context(
     contract: &PyStr,
     frames: u32,
     admission: ProjectAdmission,
+    anchor_ints: bool,
+    retain_mysql_original: bool,
     checked: &mut Option<bool>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
@@ -1065,15 +1130,14 @@ fn prepare_context(
     let mut ast = Ast::new();
     // shortcut: check_project_parse_only does not raise (Python's OSError and ValueError, which
     // this maps to project_root "Project root could not be pinned."): no Rust path fails there.
-    let parsed = _parse_only_admitted(
+    let (parsed, signed) = parse_for_sql(
         &mut ast,
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
-        &indexmap::IndexMap::new(),
-        &std::collections::BTreeSet::new(),
         frames,
         admission,
+        anchor_ints,
     );
-    let mut diagnostics = parsed.diagnostics.clone();
+    let diagnostics = parsed.diagnostics.clone();
     let unnamed: Vec<PyStr> = parsed
         .inputs
         .iter()
@@ -1161,75 +1225,62 @@ fn prepare_context(
     // Python's depth at `build_empty_project_semantic_result` and
     // `build_project_completed_semantic_result`: a frame below this function, whose
     // `_check_project_parse_only` (2 below) is at `1000 - frames`.
-    let depth = 999 - frames as usize;
+    let depth = 999 - frames;
     // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
-    let semantic = match catch_type_or_value_error(|| {
-        #[cfg(feature = "forge-hooks")]
-        crate::_project::forge_hooks::called("cli.build_empty_project_semantic_result");
-        build_empty_project_semantic_result_at(
-            &mut ast,
-            &parsed,
-            i64::try_from(depth).expect("a frame depth"),
-        )
-    }) {
-        Ok(semantic) => semantic,
-        Err(raised) => return Err(planning_failure(&ast, raised, &diagnostics, &scripts)),
+    let analyze = |ast: &mut Ast,
+                   inputs: &Arc<ProjectParseCheckResult>,
+                   status: &mut Option<bool>| {
+        let result = catch_type_or_value_error(|| {
+            #[cfg(feature = "forge-hooks")]
+            crate::_project::forge_hooks::called("cli.build_empty_project_semantic_result");
+            let semantic = build_empty_project_semantic_result_at(ast, inputs, i64::from(depth))?;
+            build_project_completed_semantic_result_at(ast, &semantic, depth as usize)
+        })
+        .map_err(|raised| planning_failure(ast, raised, &diagnostics, &scripts))?;
+        let errors = match result {
+            ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(x) if x.ok => {
+                *status = Some(true);
+                return Ok(x);
+            }
+            ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(x) => {
+                x.diagnostics.clone()
+            }
+            ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(x) => {
+                x.diagnostics.clone()
+            }
+        };
+        *status = Some(false);
+        Err(_normalized_failure("BLOCKED", &errors, &[], &[], None))
     };
-    let completed = match catch_type_or_value_error(|| {
-        build_project_completed_semantic_result_at(&mut ast, &semantic, depth)
-    })
-    .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?
-    {
-        ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) => {
-            diagnostics = completed.diagnostics.clone();
-            completed
-        }
-        ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(completed) => {
-            *checked = Some(false);
+    let mut completed = analyze(&mut ast, &parsed, checked)?;
+    // The first check owns public diagnostics. Rebuild the lowered plan's
+    // semantic identities using the same opened inputs, without further I/O.
+    let diagnostics = completed.diagnostics.clone();
+    let mut mysql_original = None;
+    if let Some(signed) = signed {
+        mysql_original = retain_mysql_original.then_some(completed);
+        let lowered = signed.finish(&mut ast);
+        if !lowered.ok() {
             return Err(_normalized_failure(
                 "BLOCKED",
-                &completed.diagnostics,
+                &lowered.diagnostics,
                 &[],
                 &[],
                 None,
             ));
         }
-    };
-    *checked = Some(completed.ok);
-    if !completed.ok {
-        return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
+        completed = analyze(&mut ast, &lowered, &mut None)?;
     }
     let ast = Arc::new(ast);
-    let ir = catch_type_or_value_error(|| {
-        #[cfg(feature = "forge-hooks")]
-        crate::_project::forge_hooks::called("cli.build_project_query_block_ir");
-        build_project_query_block_ir(&completed, &ast)
-    })
-    .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
-    let bundle = catch_type_or_value_error(|| {
-        #[cfg(feature = "forge-hooks")]
-        crate::_project::forge_hooks::called("cli.verify_project_query_block_ir");
-        verify_project_query_block_ir(&ir, &ast)
-            .and_then(|verified| build_project_query_block_ir_analysis_bundle(&verified))
-    })
-    .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
+    let bundle = plan_bundle(&ast, &completed)
+        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
     let package_compilation = parsed.package_compilation.clone();
-    let modules = &completed.semantic_result.modules;
-    let owners = ir
-        .owners
-        .iter()
-        .filter(|owner| {
-            !owner.block_local()
-                && KINDS.contains(&owner.identity.declaration_kind.value())
-                && _dependency_package(package_compilation.as_deref(), module_path(modules, owner))
-                    .is_none()
-        })
-        .cloned()
-        .collect();
+    let owners = exposed_owners(&completed, &bundle, package_compilation.as_deref());
     Ok(Arc::new(_EmissionContext {
         modules: completed.semantic_result.modules.clone(),
         ast,
         completed,
+        mysql_original,
         bundle,
         owners,
         contract_bytes: Arc::new(contract_bytes),
@@ -1238,6 +1289,44 @@ fn prepare_context(
         unnamed,
         package_compilation,
     }))
+}
+
+fn plan_bundle(
+    ast: &Ast,
+    completed: &Arc<ProjectConcreteCompletedSemanticResult>,
+) -> Result<Arc<ProjectIRQueryBlockAnalysisBundle>, PyError> {
+    let ir = catch_type_or_value_error(|| {
+        #[cfg(feature = "forge-hooks")]
+        crate::_project::forge_hooks::called("cli.build_project_query_block_ir");
+        build_project_query_block_ir(completed, ast)
+    })?;
+    let bundle = catch_type_or_value_error(|| {
+        #[cfg(feature = "forge-hooks")]
+        crate::_project::forge_hooks::called("cli.verify_project_query_block_ir");
+        verify_project_query_block_ir(&ir, ast)
+            .and_then(|verified| build_project_query_block_ir_analysis_bundle(&verified))
+    })?;
+    Ok(bundle)
+}
+
+fn exposed_owners(
+    completed: &ProjectConcreteCompletedSemanticResult,
+    bundle: &ProjectIRQueryBlockAnalysisBundle,
+    package_compilation: Option<&ProjectPackageCompilation>,
+) -> Vec<Arc<ProjectDeclarationOccurrence>> {
+    let modules = &completed.semantic_result.modules;
+    bundle
+        .verification
+        .root
+        .owners
+        .iter()
+        .filter(|owner| {
+            !owner.block_local()
+                && KINDS.contains(&owner.identity.declaration_kind.value())
+                && _dependency_package(package_compilation, module_path(modules, owner)).is_none()
+        })
+        .cloned()
+        .collect()
 }
 
 /// `raise` of an error no caller catches: a defect, not an outcome.
@@ -1763,19 +1852,26 @@ fn finish_batch_error(
 /// A batch whose trusted inputs, semantic analysis and IR were acquired
 /// together. The offline review tool can inspect the inputs and emit the
 /// same batch without reopening the project between those two operations.
-pub struct PreparedBatch(Result<Arc<_EmissionContext>, Arc<EmissionOutcome>>);
+pub struct PreparedBatch<'a> {
+    prepared: Result<Arc<_EmissionContext>, Arc<EmissionOutcome>>,
+    dialect: &'a str,
+}
 
-impl PreparedBatch {
-    pub fn open(project: &Path, contract: &str) -> Self {
-        Self(_prepare_emission_context_at(
-            project,
-            &PyStr::from(contract),
-            BATCH_FRAMES,
-        ))
+impl<'a> PreparedBatch<'a> {
+    pub fn open(project: &Path, contract: &str, dialect: &'a str) -> Self {
+        Self {
+            prepared: _prepare_emission_context_at(
+                project,
+                &PyStr::from(contract),
+                BATCH_FRAMES,
+                dialect,
+            ),
+            dialect,
+        }
     }
 
     pub fn context(&self) -> Option<&_EmissionContext> {
-        self.0.as_deref().ok()
+        self.prepared.as_deref().ok()
     }
 
     pub fn json(
@@ -1783,12 +1879,12 @@ impl PreparedBatch {
         module: Option<&PyStr>,
         kind: Option<&str>,
         name: Option<&PyStr>,
-        dialect: &str,
         policy: ProjectSQLLiteralPolicy,
         rewrite_rules: &str,
     ) -> Result<Arc<ProjectEmitResult>, PyError> {
+        let Self { prepared, dialect } = self;
         emit_batch(
-            || self.0,
+            || prepared,
             module,
             kind,
             name,
@@ -1825,7 +1921,7 @@ pub fn _run_project_emit_sql_batch(
     python: Version,
 ) -> Result<Arc<ProjectEmitResult>, _BatchStop> {
     emit_batch(
-        || _prepared(project, contract, BATCH_FRAMES),
+        || _prepared(project, contract, BATCH_FRAMES, dialect),
         module,
         kind,
         name,

@@ -1079,6 +1079,15 @@ The values:
 - A slot is one literal. In `where id > -1` the slot holds `1` and the minus
   stays part of the query, so `values=(5,)` means `id > -5`. `LIMIT` counts and
   window frames are part of the query, never slots.
+- The direct lower bound `-9223372036854775808` stays in PostgreSQL and
+  MySQL project SQL even under `bind-safe`. Its magnitude would exceed
+  the largest `Int` slot value. With only `where id >= -9223372036854775808`,
+  `query.slots` is empty and `values=(5,)` fails with `PIE-R1006`
+  (`BINDING_SLOTS`). In `where id >= -9223372036854775808 and id > -1`,
+  only the `1` occupies a slot. Passing `values=(5,)` changes the second
+  comparison to `id > -5`. To vary the lower bound itself, declare
+  `query result(low: Int):` and use `where id >= low` with
+  `parameters={"low": 5}`.
 - A value of the right type can still make the query impossible to prepare:
   under a sign or inside arithmetic, a slot accepts only values whose result
   stays representable for every value that the contract's domains allow, so
@@ -2314,7 +2323,8 @@ or a successful semantic check alone establishes none of those premises.
   still fails closed at its first page, with `terminal` `FAILED` and no
   public reason.
 - On MySQL, `save_recoverable` and `recover` refuse a query in a form that
-  `0.1.11` refused, the forms that Phase77 opens in `0.1.12`, the MySQL
+  `0.1.11` refused, including a predicate or projection that requires
+  the direct `Int` lower bound, the forms that Phase77 opens in `0.1.12`, the MySQL
   `Float` `same_value` in a null-safe JOIN `on` that `0.2.1` opens and the
   `Float` `+`, `-`, `*` and sign of MC's
   [E4 cell](language.md#mysql-float-arithmetic-cell) and of

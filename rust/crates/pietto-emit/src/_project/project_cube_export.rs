@@ -518,7 +518,7 @@ impl Cube {
 /// Validate the entire selection before creating any stdout bytes.
 pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<ProjectEmitResult> {
     let mut report = Report::new("cube");
-    let context = match _prepared(request.project, request.contract, 1000 - 9) {
+    let context = match _prepared(request.project, request.contract, 1000 - 9, "postgres") {
         Ok(context) => context,
         Err(common) => {
             report.outcome(&common);

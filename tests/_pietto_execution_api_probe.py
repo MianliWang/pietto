@@ -396,6 +396,8 @@ elif case == "refused":
 elif case == "rows":
     import pyarrow as pa
 
+    if "extra_values" in config:
+        result["extra_values"] = rejected(lambda: attempt(values=tuple(config["extra_values"])))
     rows = []
     result["before"] = effects()
     result["schema"] = [[field.name, str(field.type), field.nullable] for field in pa.schema(handle)]
@@ -1602,6 +1604,12 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         encoding="utf-8",
     )
     wide = write_example(work / "wide", relation="items_wide")
+    minimum = write_example(work / "minimum")
+    with (minimum / "main.pietto").open("a", encoding="utf-8") as main:
+        main.write(
+            "\nquery minimum:\n    from items\n    where id >= -1\n"
+            "    select id = -9223372036854775808, label\n"
+        )
     nested_captured = write_nested_collect(work / "nested", closed=False)
     nested_closed = write_nested_collect(work / "nested", closed=True)
     unnest_projects = {
@@ -1690,6 +1698,25 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         report["bind_safe"] = case(
             python, work, {**reader, "case": "rows", "policy": "bind-safe"}, extra=quiet
         )
+        min_query = {
+            **reader,
+            "case": "rows",
+            "project": str(minimum),
+            "query": {"kind": "query", "name": "minimum"},
+        }
+        # Only the 1 in -1 is replaceable. Rebinding it to -5 leaves id >= 5.
+        for policy, values in (("preserve", ()), ("bind-safe", (-5,))):
+            request = dict(
+                min_query, policy=policy, values=values, extra_values=(*values, 5)
+            )
+            result = case(python, work, request, extra=quiet)["result"]
+            assert result is not None, policy
+            assert result["extra_values"][:2] == ["PIE-R1006", "BINDING_SLOTS"], policy
+            assert result["schema"][0] == ["id", "int64", False], policy
+            lower = 5 if values else -1
+            assert result["rows"] == sorted(
+                [-(2**63), label] for i, label in ROWS if i >= lower
+            ), policy
         report["schema_empty"] = case(
             python,
             work,

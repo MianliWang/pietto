@@ -2132,10 +2132,14 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 let site = refs.one(get("site")?, &["site"])?;
                 let literal = refs.one(get("literal")?, &["literal"])?;
                 need(points(literal.get("site")?, &site.address), "SLOT_SITE")?;
+                // The signed minimum stays inline. An ordinary Int slot may still
+                // receive that value at binding time.
                 need(
                     is(site.get("disposition")?, "bound")
                         && is_in(site.get("role")?, &["select", "let", "where", "on"])
-                        && site.get("reason")?.is_none(),
+                        && site.get("reason")?.is_none()
+                        && !matches!(literal.get("value")?, Value::Scalar(s)
+                            if matches!(s.value, ScalarValue::Int(i64::MIN))),
                     "SLOT_ELIGIBILITY",
                 )?;
                 need(

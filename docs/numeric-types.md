@@ -36,6 +36,11 @@ Start with [physical storage](#match-the-actual-column), then check the
   no such contract. It widens operands that could overflow early,
   so `id + 1` on a 32-bit column can produce 2147483648. Reading `id`
   directly keeps its storage width. A true 64-bit overflow still fails.
+  In a PostgreSQL or MySQL project, write the lower bound directly,
+  for example `where id >= -9223372036854775808`. Both literal policies
+  keep this constant in SQL. For a variable threshold, use a named
+  `Int` parameter (see [binding values](execution.md#values)). The positive magnitude `9223372036854775808`
+  exceeds the range of `Int`, even inside `-(+9223372036854775808)`.
 - `Decimal(p, s)` has `p` total digits and `s` fractional digits.
   Both source fields and query parameters require `1 ≤ p ≤ 65` and
   `0 ≤ s ≤ p`. Emission then checks the selected target's limits.

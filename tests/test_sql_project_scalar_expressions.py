@@ -27,6 +27,80 @@ def emit(tmp_path, target, body, policy="preserve_literals", *, imported=None):
     return probe.compile_case(tmp_path, source, item["contract"], policy)
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_signed_minimum_survives_predicate_and_replay(tmp_path, target, policy):
+    body = """query result:
+    from rows
+    where id >= -(9_223_372_036_854_775_808)
+    select id
+"""
+    _, data = emit(tmp_path, target, body, policy)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    physical = "pg_catalog.int8" if target == "postgres" else "SIGNED"
+    assert f">= CAST(-9223372036854775808 AS {physical})" in document["sql"]
+    assert document["fixed_values"] == document["parameter_uses"] == []
+    assert _verify_execution_replay(tmp_path, target, "query", policy).slots == ()
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_signed_minimum_keeps_neighbouring_slot_order_and_sign(tmp_path, target):
+    body = """query result:
+    from rows
+    where id >= -9223372036854775808 and id > -1
+    select id, high = 7
+"""
+    policy = "bind_safe_literals"
+    _, data = emit(tmp_path, target, body, policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED"
+    assert [(v["slot"], v["value"]) for v in doc["fixed_values"]] == [
+        (0, "1"),
+        (1, "7"),
+    ]
+    first = "$1" if target == "postgres" else "?"
+    assert f"> (-CAST({first} AS " in doc["sql"]
+    assert _verify_execution_replay(tmp_path, target, "query", policy).slots == (
+        "Int",
+        "Int",
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "-(+9223372036854775808)",
+        "-(-9223372036854775808)",
+    ],
+)
+def test_signed_minimum_does_not_admit_overflow(tmp_path, target, value):
+    body = f"query result:\n    from rows\n    where id >= {value}\n    select id\n"
+    _, data = emit(tmp_path, target, body, "bind_safe_literals")
+    document = json.loads(data)
+    assert document["status"] == "BLOCKED"
+    assert "sql" not in document
+    assert [b["code"] for b in document["blockers"]] == ["PIE-B1002"]
+
+
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+def test_mysql_signed_minimum_reaches_the_division_check(tmp_path, policy):
+    body = """query result:
+    from rows
+    select id, n = -9223372036854775808 / -1
+"""
+    _, data = emit(tmp_path, "mysql", body, policy)
+    document = json.loads(data)
+    assert document["status"] == "BLOCKED"
+    assert "sql" not in document
+    assert [(b["code"], b["subject"]["detail"]) for b in document["blockers"]] == [
+        ("PIE-B1003", "binary_operator_not_admitted")
+    ]
+
+
 def _verify_execution_replay(tmp_path, target, kind, policy="preserve_literals"):
     from pietto import execution
 
@@ -47,6 +121,8 @@ def _verify_execution_replay(tmp_path, target, kind, policy="preserve_literals")
         accepted_compatibility=bundle.compatibility,
     )
     assert execution.export_bundle(loaded).payload == bundle.payload
+    assert query.slots == loaded.slots
+    return loaded
 
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
@@ -737,3 +813,68 @@ def test_matches_binds_text_and_pattern_as_values(tmp_path, target):
         assert doc["sql"].count("?") == 2 and "REGEXP_LIKE(" in doc["sql"]
     assert probe.decode_public(data) == doc
     _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (
+            """query result:
+    from rows
+    select:
+        id
+        prev = lag(id, 1, -9223372036854775808) window(order by id)
+""",
+            "PIE-S2104",
+        ),
+        (
+            """query result:
+    from rows
+    select id
+
+query other:
+    values(id: Int):
+        +(-9223372036854775808)
+""",
+            "PIE-S2363",
+        ),
+    ],
+)
+def test_signed_minimum_keeps_project_errors(tmp_path, target, body, code):
+    _, data = emit(tmp_path, target, body)
+    document = json.loads(data)
+    assert document["status"] == "BLOCKED"
+    assert "sql" not in document
+    assert [d["code"] for d in document["diagnostics"]] == [code]
+    assert not document["blockers"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("definition", "expression", "valid"),
+    [
+        ("identity(x: Int) -> Int: return x", "identity(-9223372036854775808)", True),
+        ("identity(x: Int) -> Int: return x", "-identity(9223372036854775808)", False),
+        ("negate(x: Int) -> Int: return -x", "negate(9223372036854775808)", False),
+        ("magnitude() -> Int: return 9223372036854775808", "-magnitude()", False),
+    ],
+)
+def test_signed_minimum_requires_a_direct_minus_before_inlining(
+    tmp_path, target, definition, expression, valid
+):
+    body = f"""def {definition}
+
+query result:
+    from rows
+    select id, n = {expression}
+"""
+    _, data = emit(tmp_path, target, body)
+    document = json.loads(data)
+    if valid:
+        assert document["status"] == "VERIFIED"
+        assert "CAST(-9223372036854775808 AS " in document["sql"]
+    else:
+        assert document["status"] == "BLOCKED"
+        assert "sql" not in document
+        assert [b["code"] for b in document["blockers"]] == ["PIE-B1002"]

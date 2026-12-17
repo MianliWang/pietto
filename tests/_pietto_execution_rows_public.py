@@ -519,6 +519,12 @@ def write_cases(
                 else emission.mysql_rounding
             )
             source, declaration = build(variant)
+            if case == "arithmetic":
+                source += """
+query minimum:
+    from rows
+    select signed_minimum = -9223372036854775808, ordinary = -1
+"""
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), variant
         elif case == "analytics":
@@ -600,7 +606,14 @@ def _schema(schema: Any) -> list[list[Any]]:
 
 
 def _read(
-    e: Any, pa: Any, query: Any, route: str, inputs: tuple, parameters=None
+    e: Any,
+    pa: Any,
+    query: Any,
+    route: str,
+    inputs: tuple,
+    parameters=None,
+    *,
+    values=None,
 ) -> dict[str, Any]:
     access, premise, limits = inputs
     try:
@@ -611,6 +624,7 @@ def _read(
             premise=premise,
             limits=limits,
             parameters=parameters,
+            values=values,
         )
     except BaseException as error:
         return {"refused": _raised(error)}
@@ -720,6 +734,33 @@ def worker() -> int:
                 for route in config["routes"]
             },
         }
+        if cell["key"].startswith("arithmetic-"):
+            # Reuse the three arithmetic rows without changing the recorded result.
+            minimum = e.compile_query(
+                cell["root"],
+                module="main.pietto",
+                kind="query",
+                name="minimum",
+                dialect=target,
+                emission_contract="contract.json",
+                literal_policy=cell["policy"],
+            )
+            values = (5,) if cell["policy"] == "bind-safe" else ()
+            read = _read(e, pa, minimum, "mysql_rows", inputs, values=values)
+            failures = judge_route(
+                "mysql_rows",
+                read,
+                [(-(2**63), -5 if values else -1)] * 3,
+                False,
+                [["signed_minimum", "int64", False], ["ordinary", "int64", False]],
+            )
+            assert not failures, failures
+            extra = _read(e, pa, minimum, "mysql_rows", inputs, values=(*values, 5))
+            refused = extra["refused"]
+            assert (refused["code"], refused["detail"]) == (
+                "PIE-R1006",
+                "BINDING_SLOTS",
+            )
     descriptor = os.open(config["output"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         json.dump(facts, stream, sort_keys=True, indent=1)

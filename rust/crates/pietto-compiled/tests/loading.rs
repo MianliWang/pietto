@@ -11,8 +11,12 @@ use std::sync::Arc;
 
 use common::Exec;
 use pietto_compiled::_project::project_compiled_loading::load_compiled;
+use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
-use pietto_project_base::_project::project_compiled_schema::{SchemaError, Value};
+use pietto_project_base::_project::project_compiled_schema::{
+    ScalarValue, SchemaError, Value, content_pin, decode, encode,
+};
+use pietto_project_core::ports::PyValue;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
@@ -70,6 +74,64 @@ fn rendered(result: &Result<impl Sized, SchemaError>) -> String {
         Ok(_) => "ok".into(),
         Err(SchemaError::Compiled(e)) => format!("CompiledError:{}", e.0),
         Err(SchemaError::Python(name) | SchemaError::Raised(name, _)) => (*name).to_owned(),
+    }
+}
+
+#[test]
+fn signed_minimum_can_replace_an_int_slot_but_cannot_create_one() {
+    // PostgreSQL and MySQL comparisons with ordinary Int slots.
+    for raw in [
+        include_bytes!("fixtures/cases/1/vpure.bundle").as_slice(),
+        include_bytes!("fixtures/cases/9/vpure.bundle").as_slice(),
+    ] {
+        let mut description = decode(raw).expect("bundle");
+        let load = |bytes: &[u8]| {
+            load_compiled(
+                bytes,
+                &content_pin(bytes).expect("pin"),
+                &description.producer,
+                &description.compatibility,
+                &description.compatibility,
+                Arc::new(DescriptionCheckImpl(Exec)),
+                &Exec,
+            )
+        };
+        let root = load(raw).expect("ordinary slots");
+        let slots: Vec<_> = root
+            .description
+            .records()
+            .filter(|r| r.address.kind == "slot")
+            .collect();
+        let values = vec![PyValue::Int(i64::MIN.into()); slots.len()];
+        let (artifact, _) = emit_compiled(&root, &values, None, &Exec).expect("rebind to minimum");
+        assert_eq!(artifact.fixed_values.len(), slots.len());
+        assert!(
+            artifact
+                .fixed_values
+                .iter()
+                .all(|f| matches!(&f.value, PyValue::Int(i) if *i == i64::MIN.into()))
+        );
+
+        let literal = slots[0]
+            .get("literal")
+            .expect("literal")
+            .address()
+            .expect("address");
+        let record = description
+            .members
+            .iter_mut()
+            .flat_map(|(_, group)| group)
+            .find(|r| &r.address == literal)
+            .expect("slot literal");
+        let [_, Value::Scalar(scalar), _] = record.values.as_mut_slice() else {
+            panic!("literal record")
+        };
+        scalar.value = ScalarValue::Int(i64::MIN);
+        let changed = encode(&description).expect("encode");
+        assert_eq!(
+            rendered(&load(&changed)),
+            "CompiledError:COMPILED_SLOT_ELIGIBILITY"
+        );
     }
 }
 

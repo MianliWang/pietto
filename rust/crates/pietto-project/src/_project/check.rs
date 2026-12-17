@@ -374,6 +374,7 @@ pub fn _check_pass(
         _PASS_FRAMES,
         ProjectAdmission::PackageRoot,
         Some(&mut changes),
+        None,
     );
     let parse = with_import_hints(&ast, parse);
     let mut related = module_related_locations(
@@ -1108,7 +1109,100 @@ pub fn _check_project_parse_only(
     frames: u32,
     admission: ProjectAdmission,
 ) -> Arc<ProjectParseCheckResult> {
-    read_project(ast, root, overlays, exclude, frames, admission, None)
+    read_project(ast, root, overlays, exclude, frames, admission, None, None)
+}
+
+/// A target that casts literals before applying unary signs needs the
+/// minimum as one signed Int. Keep the ordinary project for the first
+/// check, including syntax and semantics of all unselected owners.
+pub fn parse_for_sql(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    frames: u32,
+    admission: ProjectAdmission,
+    anchor_ints: bool,
+) -> (Arc<ProjectParseCheckResult>, Option<SignedInputs>) {
+    let mut signed = None;
+    let parsed = read_project(
+        ast,
+        root,
+        &IndexMap::new(),
+        &BTreeSet::new(),
+        frames,
+        admission,
+        None,
+        anchor_ints.then_some(&mut signed),
+    );
+    (with_import_hints(ast, parsed), signed)
+}
+
+/// The same opened sources, with direct signs lowered before inlining.
+/// A minus outside a call cannot rescue an out-of-range argument.
+pub struct SignedInputs {
+    selection: Arc<ProjectDiscoveryResult>,
+    package: Option<Arc<ProjectPackageCompilation>>,
+    frames: u32,
+    read: Vec<_Read>,
+}
+
+impl SignedInputs {
+    pub fn finish(self, ast: &mut Ast) -> Arc<ProjectParseCheckResult> {
+        let result = finish_project(ast, &self.selection, self.package, self.frames, self.read);
+        with_import_hints(ast, result)
+    }
+}
+
+fn signed_inputs(ast: &mut Ast, inputs: &[_Read]) -> Option<Vec<_Read>> {
+    use pietto_ast::ast_nodes::{LiteralExpr, LiteralValue, Node, NodeId};
+    use pietto_semantic::semantic::constants::minimum_magnitude;
+    use pietto_semantic::semantic::inline_functions::_rebuild;
+
+    fn minimum_span(ast: &Ast, node: NodeId) -> Option<&Span> {
+        if let Node::UnaryExpr(sign) = ast.node(node)
+            && sign.operator == "-"
+            && minimum_magnitude(ast, sign.operand.raw())
+        {
+            return Some(&sign.span);
+        }
+        None
+    }
+
+    if !ast.ids().any(|id| minimum_span(ast, id).is_some()) {
+        return None;
+    }
+    let mut read = Vec::with_capacity(inputs.len());
+    let mut changed = false;
+    for input in inputs {
+        let _Read::Input(item) = input else {
+            return None;
+        };
+        let raw = _rebuild(
+            ast,
+            item.ast.raw(),
+            &mut |ast, _, node| {
+                let Some(span) = minimum_span(ast, node) else {
+                    return node;
+                };
+                ast.push(LiteralExpr {
+                    span: span.clone(),
+                    value: LiteralValue::Int(i64::MIN.into()),
+                })
+                .raw()
+            },
+            None,
+        );
+        changed |= raw != item.ast.raw();
+        read.push(admit_input(
+            ast,
+            &item.entry,
+            item.trusted_source.clone(),
+            item.diagnostics.clone(),
+            item.ast,
+            ast.cast(raw)?,
+            true,
+        ));
+    }
+    changed.then_some(read)
 }
 
 // Local to one pass. A retry gets its own facts from its own opened inputs.
@@ -1122,6 +1216,7 @@ fn read_project(
     frames: u32,
     admission: ProjectAdmission,
     mut changes: Option<&mut EditorChanges>,
+    signed: Option<&mut Option<SignedInputs>>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1203,6 +1298,33 @@ fn read_project(
         }
     }
     let package_compilation = package.map(|(compilation, _)| compilation);
+    if explicit_modules
+        && let Some(slot) = signed
+        && let Some(alternate) = signed_inputs(ast, &read)
+    {
+        *slot = Some(SignedInputs {
+            selection: selection.clone(),
+            package: package_compilation.clone(),
+            frames,
+            read: alternate,
+        });
+    }
+    finish_project(ast, &selection, package_compilation, frames, read)
+}
+
+fn finish_project(
+    ast: &mut Ast,
+    selection: &ProjectDiscoveryResult,
+    package_compilation: Option<Arc<ProjectPackageCompilation>>,
+    frames: u32,
+    mut read: Vec<_Read>,
+) -> Arc<ProjectParseCheckResult> {
+    let index = selection
+        .selected_input_index
+        .as_ref()
+        .expect("selected inputs");
+    let pinned_root = selection.pinned_root.as_ref().expect("pinned root");
+    let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
     let def_imports = if explicit_modules {
         _def_imports(ast, index, &read, package_compilation.as_ref())
     } else {
@@ -2416,8 +2538,28 @@ fn read_input(
         ));
     }
     let parsed = parsed.rebased(ast.append(parse_result.nodes));
+    admit_input(
+        ast,
+        selected_input,
+        trusted_source,
+        diagnostics,
+        parsed,
+        parsed,
+        explicit_modules,
+    )
+}
+
+fn admit_input(
+    ast: &mut Ast,
+    selected_input: &Arc<ProjectSelectedInputEntry>,
+    trusted_source: ProjectSource,
+    diagnostics: Vec<Arc<Diagnostic>>,
+    parsed: Id<Script>,
+    script: Id<Script>,
+    explicit_modules: bool,
+) -> _Read {
     // A SELECT item's `any(... for o in group)` is the test of a group.
-    let mut script = group_any_calls(ast, parsed);
+    let mut script = group_any_calls(ast, script);
     let (mut existence_generators, mut existence_diagnostics, mut any_trace) =
         (Vec::new(), Vec::new(), None);
     if explicit_modules {

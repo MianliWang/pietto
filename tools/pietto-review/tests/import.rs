@@ -528,6 +528,29 @@ fn typed_cte_with_positional_aggregates_round_trips_through_the_public_compiler(
 }
 
 #[test]
+fn postgres_filter_keeps_the_signed_minimum_and_rejects_out_of_range_casts() {
+    let w = Workspace::new("signed-min");
+    let write = |value: &str| {
+        w.write(
+            "legacy/report.sql",
+            &format!("SELECT order_id FROM app.lines WHERE qty = CAST({value} AS bigint)"),
+        )
+    };
+    for value in ["-9223372036854775809", "9223372036854775808"] {
+        write(value);
+        w.refuses(PLAIN, "sql_unsupported");
+        w.no_candidate();
+    }
+    write("-9223372036854775808");
+    w.ok(PLAIN);
+    w.review(&["order_id"]);
+    assert!(
+        w.read("reviews/first/generated.sql")
+            .contains("CAST(-9223372036854775808 AS pg_catalog.int8)")
+    );
+}
+
+#[test]
 fn comparison_preserves_case_distinct_arrow_columns() {
     let w = Workspace::new("arrow-case");
     let mut doc: Value = serde_json::from_str(include_str!(concat!(

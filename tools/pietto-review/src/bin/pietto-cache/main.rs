@@ -133,8 +133,11 @@ struct Session {
 
 impl Session {
     fn compile(&mut self, args: &Args) -> Option<Reply> {
-        let batch =
-            PreparedBatch::open(Path::new(&args["--project"]), &args["--emission-contract"]);
+        let batch = PreparedBatch::open(
+            Path::new(&args["--project"]),
+            &args["--emission-contract"],
+            &args["--dialect"],
+        );
         let mut status = "bypass";
         let mut slot = None;
         let identity = batch.context().and_then(|c| key(args, c));
@@ -169,7 +172,6 @@ impl Session {
                 module.as_ref(),
                 args.get("--kind").map(String::as_str),
                 name.as_ref(),
-                &args["--dialect"],
                 policy,
                 &args["--rewrite-rules"],
             )

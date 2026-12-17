@@ -1145,10 +1145,14 @@ pub fn classify(
     if policy == ProjectSQLLiteralPolicy::PreserveLiterals {
         return Ok(Some(Why::Policy));
     }
-    if !matches!(
-        position.role,
-        R::Select | R::Let | R::Where | R::On | R::Unknown
-    ) {
+    // A signed minimum has no positive Int operand to substitute for
+    // the digit token. Keep the entire constant in SQL under both policies.
+    if matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+        || !matches!(
+            position.role,
+            R::Select | R::Let | R::Where | R::On | R::Unknown
+        )
+    {
         return Ok(Some(Why::Specialized));
     }
     if position.role == R::Unknown || position.expression.is_none() {

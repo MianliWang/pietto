@@ -2874,3 +2874,25 @@ checks the review tools when inputs change. Both Rust workspaces get
 separate groups for routine dependency proposals. The tool workspace
 remains source-only with its own lock and [notices](../tools/pietto-review/DEPENDENCIES.md).
 These changes apply to the checkout after the 0.2.7 release.
+
+## Signed integer bounds and MySQL query shape, 2026-12-16
+
+For project SQL that casts a literal before applying unary signs, treat
+a direct minus on 2⁶³ as one signed `Int` during SQL preparation. Keep
+the parsed source and the signed span. PostgreSQL 18.6 rejects a cast
+of the positive magnitude to `int8`. On MySQL 8.4.12, negating a cast
+of that magnitude to `SIGNED` can yield a positive decimal. Both targets
+accept the signed minimum directly. Keep it inline even with `bind-safe`,
+because 2⁶³ cannot occupy an `Int` slot and changing the scope of a
+replacement would move the sign. Report any later unsupported operation
+at the step that fails. MySQL R2 checks the same selected declaration
+against the original expression before signing the literal, preserving
+D77.67 and D77.68 even when another declaration uses the minimum.
+DuckDB and SQLite already handle the direct minimum with their own
+range checks. They keep their previous SQL and source mapping.
+
+The MySQL left-join grouping experiment leaves the generated CTEs
+unchanged. Repeated wins for a grouped count do not establish a benefit
+for filtered queries. Any later rule needs a separate decision on its
+eligible shapes and proof that it keeps unmatched rows, duplicate counts
+and predicate placement.
