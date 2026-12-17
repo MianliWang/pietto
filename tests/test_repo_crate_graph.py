@@ -3,11 +3,14 @@ of a Rust workspace, and nothing for one that keeps them."""
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 from typing import Any
+import zipfile
 
 import pytest
 
@@ -444,3 +447,340 @@ def test_only_the_shell_reaches_pietto_fetch_whose_edges_are_pinned(
         "pietto-fetch: tls.rs says dangerous",
         "pietto-native: lib.rs names pietto_fetch",
     ]
+
+
+@pytest.fixture
+def supply() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "pietto_inventory", ROOT / "scripts/supply_chain.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_target_inventory_retains_both_parents_and_omits_build_tools(
+    supply: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = f"""0|pietto-native v0.0.0 ({tmp_path}/source tree)
+1|left v1
+2|common v2
+1|right v1
+2|common v2 (*)
+"""
+
+    def cargo(*args: str) -> str:
+        assert "normal,no-proc-macro" in args
+        return tree
+
+    monkeypatch.setattr(supply.notices, "cargo", cargo)
+    target = supply.notices.TARGETS[0]
+    edges = supply.notices.linked_graph(target)
+    crates = {key: supply.component(*key, "cargo") for key in edges}
+    crates["build-tool", "9"] = supply.component("build-tool", "9", "cargo")
+    rendered = supply.wheel_inventory(
+        "trial.whl", target, crates, edges, None, "0" * 64
+    )
+    assert str(tmp_path).encode() not in rendered and b"build-tool" not in rendered
+    doc = json.loads(rendered)
+    assert "hashes" not in doc["metadata"]["component"]
+    links = {row["ref"]: row["dependsOn"] for row in doc["dependencies"]}
+    assert links["cargo:left@1"] == links["cargo:right@1"] == ["cargo:common@2"]
+    tree = tree.replace("1|left", "3|left")
+    with pytest.raises(ValueError, match="depth"):
+        supply.notices.linked_graph(target)
+
+
+def test_registry_archive_must_match_its_lock_and_source(
+    supply: Any, tmp_path: Path
+) -> None:
+    registry = tmp_path / "registry"
+    archive = registry / "cache/index/sample-1.crate"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"crate")
+    package = {
+        "name": "sample",
+        "version": "1",
+        "source": graph.CRATES_IO,
+        "manifest_path": str(registry / "src/index/sample-1/Cargo.toml"),
+    }
+    locked = {"source": graph.CRATES_IO, "checksum": supply.sha(b"crate")}
+    item = supply.rust_item(package, locked)
+    assert item["hashes"] == [{"alg": "SHA-256", "content": locked["checksum"]}]
+    with pytest.raises(supply.Refused, match="source"):
+        supply.rust_item(package, locked | {"source": None})
+    archive.write_bytes(b"other")
+    with pytest.raises(supply.Refused, match="checksum"):
+        supply.rust_item(package, locked)
+
+
+def test_uv_inventory_follows_selected_extras_and_checks_its_file_set(
+    supply: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supply, "ROOT", tmp_path)
+    lock = tmp_path / "uv.lock"
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "p"\n', "utf-8")
+    project = {
+        "name": "p",
+        "version": "1",
+        "dependencies": [],
+        "optional-dependencies": {"read": ["a==1"]},
+    }
+    text = """[[package]]
+name = "p"
+version = "1"
+source = { editable = "." }
+[package.optional-dependencies]
+read = [{name = "a"}]
+[package.dev-dependencies]
+dev = [{name = "a", extra = ["binary"]}]
+"""
+    for name in ("a", "b"):
+        text += f"""
+[[package]]
+name = "{name}"
+version = "1"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [{{ url = "https://files.pythonhosted.org/packages/{name}.whl", hash = "sha256:{"0" * 64}" }}]
+"""
+        if name == "a":
+            text += '[package.optional-dependencies]\nbinary = [{name = "b"}]\n'
+    lock.write_text(text, "utf-8")
+    data = supply.python_inventory(project, lock)
+    doc = json.loads(data)
+    uses = {
+        c["name"]: p["value"]
+        for c in doc["components"]
+        for p in c["properties"]
+        if p["name"] == "pietto:usage"
+    }
+    assert uses["a"] == "extra:read,tool:dev"
+    assert uses["b"] == "tool:dev"
+    out = tmp_path / "inventory"
+    docs = {"python.cdx.json": data}
+    supply.write_or_check(out, docs, False)
+    supply.write_or_check(out, docs, True)
+    with pytest.raises(FileExistsError):
+        supply.write_or_check(out, docs, False)
+    stray = out / "extra"
+    stray.touch()
+    with pytest.raises(supply.Refused, match="file set"):
+        supply.write_or_check(out, docs, True)
+    stray.unlink()
+    (out / "python.cdx.json").write_bytes(data + b" ")
+    with pytest.raises(supply.Refused, match="differs"):
+        supply.write_or_check(out, docs, True)
+    (out / "python.cdx.json").unlink()
+    with pytest.raises(supply.Refused, match="file set"):
+        supply.write_or_check(out, docs, True)
+    for change in ("marker = \"sys_platform == 'linux'\"", 'extra = ["binary"]'):
+        lock.write_text(
+            text.replace('read = [{name = "a"}]', f'read = [{{name = "a", {change}}}]'),
+            "utf-8",
+        )
+        with pytest.raises(supply.Refused, match="optional"):
+            supply.python_inventory(project, lock)
+    lock.write_text(text.replace("https://pypi.org/simple", "file:///private"), "utf-8")
+    with pytest.raises(supply.Refused, match="registry"):
+        supply.python_inventory(project, lock)
+
+
+def test_inventory_binds_the_wheels_even_if_the_sums_are_recomputed(
+    supply: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supply, "ROOT", tmp_path)
+    project = {"version": "1", "license-files": [], "requires-python": ">=3.13"}
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nversion="1"\nlicense-files=[]\nrequires-python=">=3.13"\n', "utf-8"
+    )
+    (tmp_path / "README.md").write_bytes(b"about")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    info = "pietto-1.dist-info/"
+    for platform in supply.publisher.PLATFORMS:
+        suffix = "pyd" if platform == "win_amd64" else "abi3.so"
+        tag = f"cp313-abi3-{platform}"
+        files = {
+            f"pietto/_native.{suffix}": platform.encode(),
+            "pietto/_native.marker": b"0" * 64,
+            info
+            + "METADATA": b"Metadata-Version: 2.4\nName: pietto\nVersion: 1\nRequires-Python: >=3.13\n\nabout\n",
+            info + "entry_points.txt": b"",
+            info + "WHEEL": f"Root-Is-Purelib: false\nTag: {tag}\n".encode(),
+        }
+        rows = []
+        for name, data in files.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+            rows.append(f"{name},sha256={digest.decode().rstrip('=')},{len(data)}")
+        files[info + "RECORD"] = ("\n".join([*rows, info + "RECORD,,"]) + "\n").encode()
+        with zipfile.ZipFile(dist / f"pietto-1-{tag}.whl", "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+
+    def update_sums() -> None:
+        data = {p.name: p.read_bytes() for p in dist.glob("*.whl")}
+        (dist / "SHA256SUMS").write_bytes(supply.publisher.sums_of(data))
+
+    update_sums()
+    wheels = supply.wheel_inputs(dist, project, "cp313-abi3")
+    # Signed candidates must use the approved commit even from an edited worktree.
+    commit = "a" * 40
+
+    def read_commit(root, flag, command, *args, binary=False):
+        assert root == tmp_path and flag == "--no-replace-objects"
+        if command == "ls-tree":
+            assert args[-2:] == (commit, "src/pietto")
+            return ""
+        assert command == "show" and binary and args[0].startswith(commit + ":")
+        path = args[0].split(":", 1)[1]
+        return b"committed" if path == "README.md" else (root / path).read_bytes()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(supply.publisher, "git", read_commit)
+        with pytest.raises(supply.Refused, match="contents"):
+            supply.wheel_inputs(dist, project, "cp313-abi3", commit=commit)
+    # These deliberately tiny binary stand-ins satisfy the packaging checks.
+    # Their bytes cannot prove the extension includes the release feature.
+    target, platform = next(iter(supply.PLATFORMS.items()))
+    wheel_name = f"pietto-1-cp313-abi3-{platform}.whl"
+    native = ("pietto-native", "1")
+    duck = ("duckdb", "2")
+    crates = {k: supply.component(*k, "workspace") for k in [native, duck]}
+    edges = {native: {duck}, duck: set()}
+
+    def inventory(wheel: bytes | None) -> dict[str, Any]:
+        return json.loads(
+            supply.wheel_inventory(wheel_name, target, crates, edges, wheel, "0" * 64)
+        )
+
+    projected, observed = inventory(None), inventory(wheels[wheel_name])
+    assert projected["dependencies"] == observed["dependencies"]
+    root = observed["metadata"]["component"]
+    assert root["bom-ref"] == f"projection:{target}" and "hashes" not in root
+    props = {p["name"]: p["value"] for p in root["properties"]}
+    assert props["pietto:expected_feature"] == supply.notices.FEATURES
+    assert props["pietto:observed_marker"] == "0" * 64
+    assert props["pietto:observed_wheel_sha256"] == supply.sha(wheels[wheel_name])
+    assert props["pietto:observed_extension_sha256"] == supply.sha(platform.encode())
+
+    one, two, *_ = sorted(wheels)
+    (dist / one).write_bytes(wheels[two])
+    with pytest.raises(supply.Refused, match="SHA256SUMS"):
+        supply.wheel_inputs(dist, project, "cp313-abi3")
+    update_sums()
+    with pytest.raises(supply.Refused, match="contents"):
+        supply.wheel_inputs(dist, project, "cp313-abi3")
+    (dist / one).unlink()
+    with pytest.raises(supply.Refused, match="directory"):
+        supply.wheel_inputs(dist, project, "cp313-abi3")
+
+
+def test_inventory_diff_keeps_versions_and_same_release_digests_separate(
+    supply: Any,
+) -> None:
+    def state(version: str, digest: str) -> Any:
+        crates = [
+            supply.component("a", v, "cargo") for v in ("1", version, version + ".1")
+        ]
+        crates[0]["hashes"] = supply.hashes(digest)
+        package = supply.component("lib", "4", "pypi", usage="tool:dev")
+        package["externalReferences"] = [
+            {
+                "url": "https://files.pythonhosted.org/packages/lib.whl",
+                "hashes": supply.hashes(digest),
+            }
+        ]
+        items = {item["bom-ref"]: item for item in [*crates, package]}
+        return items, {ref: set() for ref in items}
+
+    old, new = "0" * 64, "1" * 64
+    diff = supply.changes(state("2", old), state("3", new))
+    assert diff["versions"] == {
+        "cargo:a": {
+            "removed": ["cargo:a@2", "cargo:a@2.1"],
+            "added": ["cargo:a@3", "cargo:a@3.1"],
+        }
+    }
+    assert diff["digests"] == {
+        "cargo:a@1": {"sha256": [old, new]},
+        "pypi:lib@4": {"https://files.pythonhosted.org/packages/lib.whl": [old, new]},
+    }
+    assert diff["usage"] == {"pypi:lib@4": ["tool:dev", "tool:dev"]}
+
+
+def test_inventory_compare_separates_tools_from_target_projections(
+    supply: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def lock(name: str, digest: bytes, nodes: list[Tree]) -> bytes:
+        root = supply.lock_root(ROOT / name, digest)
+        items = {item["bom-ref"]: item for item in nodes}
+        return supply.document(root, items, {key: set() for key in items}, set(items))
+
+    before, after = tmp_path / "before", tmp_path / "after"
+    native = supply.component("pietto-native", "1", "workspace")
+    linked = supply.component("linked", "1", "cargo")
+    python = supply.component("pietto", "1", "workspace", usage="project")
+    first = next(iter(supply.PLATFORMS))
+    for directory, version in ((before, "1"), (after, "2")):
+        digest = version.encode()
+        build = supply.component("build", version, "cargo")
+        tool = supply.component("tool", version, "cargo")
+        docs = {
+            "rust.cdx.json": lock("rust/Cargo.lock", digest, [native, linked, build]),
+            "review.cdx.json": lock("tools/pietto-review/Cargo.lock", digest, [tool]),
+            "python.cdx.json": lock("uv.lock", b"uv", [python]),
+        }
+        packages = {("pietto-native", "1"): native, ("linked", "1"): linked}
+        for target, platform in supply.PLATFORMS.items():
+            wheel = f"pietto-1-cp313-abi3-{platform}.whl"
+            edges: dict[tuple[str, str], set[tuple[str, str]]] = {
+                ("pietto-native", "1"): set()
+            }
+            if target == first and directory == after:
+                edges["pietto-native", "1"].add(("linked", "1"))
+                edges["linked", "1"] = set()
+            docs[wheel + ".cdx.json"] = supply.wheel_inventory(
+                wheel, target, packages, edges, None, supply.sha(digest)
+            )
+        supply.write_or_check(directory, docs, False)
+
+    monkeypatch.setattr(
+        supply.sys, "argv", ["supply_chain.py", "--compare", str(before), str(after)]
+    )
+    assert supply.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report["lock:tools/pietto-review/Cargo.lock"]["versions"]) == {
+        "cargo:tool"
+    }
+    assert set(report["lock:rust/Cargo.lock"]["versions"]) == {"cargo:build"}
+    assert report["lock:uv.lock"] == {}
+    for target in supply.PLATFORMS:
+        actual = report[f"projection:{target}"]
+        if target == first:
+            assert actual == {
+                "added": ["cargo:linked@1"],
+                "edges": {
+                    "workspace:pietto-native@1": {
+                        "added": ["cargo:linked@1"],
+                        "removed": [],
+                    }
+                },
+            }
+        else:
+            assert actual == {}
+    reverse = supply.changes(
+        supply.read_inventories(after)[f"projection:{first}"],
+        supply.read_inventories(before)[f"projection:{first}"],
+    )
+    assert reverse["removed"] == ["cargo:linked@1"]
+    supply.write_or_check(after, docs, True)
+    (after / "rust.cdx.json").write_bytes((before / "rust.cdx.json").read_bytes())
+    assert supply.main() == 1
+    assert "differs" in capsys.readouterr().err
+    (after / "review.cdx.json").unlink()
+    assert supply.main() == 1
+    assert "incomplete" in capsys.readouterr().err

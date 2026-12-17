@@ -18,6 +18,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "rust"
@@ -31,22 +32,64 @@ TARGETS = (
 )
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE")
 RULE = "=" * 78
+Crate = tuple[str, str]
 
 
-def cargo(*args: str) -> str:
+def cargo(*args: str, workspace: Path = RUST) -> str:
     return subprocess.run(
         ["cargo", *args, "--locked", "--offline"],
-        cwd=RUST,
+        cwd=workspace,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         check=True,
     ).stdout
 
 
-def render() -> str:
-    metadata = json.loads(
+def native_metadata() -> dict[str, Any]:
+    return json.loads(
         cargo("metadata", "--format-version", "1", "--features", FEATURES)
     )
+
+
+def linked_graph(target: str) -> dict[Crate, set[Crate]]:
+    """Normal edges for one release target. Keep every occurrence's parent,
+    including Cargo's repeated (*) subtrees, but never export local paths."""
+    tree = cargo(
+        "tree",
+        "-p",
+        "pietto-native",
+        "--features",
+        FEATURES,
+        "--target",
+        target,
+        "--edges",
+        "normal,no-proc-macro",
+        "--prefix",
+        "depth",
+        "--format",
+        "|{p}",
+    )
+    graph: dict[Crate, set[Crate]] = {}
+    parents: list[Crate] = []
+    for line in tree.splitlines():
+        depth, _, package = line.partition("|")
+        name, version, *_ = package.split()
+        level = int(depth)
+        if not 0 <= level <= len(parents) or (level == 0) != (not parents):
+            raise ValueError("invalid Cargo tree depth")
+        key = name, version.removeprefix("v")
+        graph.setdefault(key, set())
+        if level:
+            graph[parents[level - 1]].add(key)
+        parents[level:] = [key]
+    if not parents or parents[0][0] != "pietto-native":
+        raise ValueError("missing native root")
+    return graph
+
+
+def render() -> str:
+    metadata = native_metadata()
     members = set(metadata["workspace_members"])
     packages = {
         (p["name"], p["version"]): p
@@ -55,28 +98,7 @@ def render() -> str:
     }
     linked: dict[tuple[str, str], list[str]] = {}
     for target in TARGETS:
-        tree = cargo(
-            "tree",
-            "-p",
-            "pietto-native",
-            "--features",
-            FEATURES,
-            "--target",
-            target,
-            "--edges",
-            "normal,no-proc-macro",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}",
-        )
-        # Each line reads "NAME vVERSION", then " (PATH)" or " (*)" for some.
-        for key in sorted(
-            {
-                (line.split()[0], line.split()[1].removeprefix("v"))
-                for line in tree.splitlines()
-            }
-        ):
+        for key in sorted(linked_graph(target)):
             if key in packages:
                 linked.setdefault(key, []).append(target)
     texts: dict[str, str] = {}
@@ -128,7 +150,7 @@ def render() -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--check", action="store_true")
     text = render()
     if parser.parse_args().check:
