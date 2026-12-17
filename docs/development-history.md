@@ -1,0 +1,667 @@
+# Validation history for Phases 66–68
+
+[Historical records](history.md) · [Current development guide](development.md)
+· [CI workload governance](architecture/ci-workload-governance-v1.md)
+
+These records describe the test suites, budgets and release conditions at
+the time of each campaign. Some commands and files have since been retired.
+For today's checks use [validation tiers](development.md#validation-tiers),
+[runner acceptance](development.md#validation-runner-acceptance) and
+[job store validation](development.md#job-store-validation).
+
+- [Phase 66 window membership](#phase66-g8-native-window-membership-evidence)
+- [Runtime measurements](#interlude-v-three-slice-execution-route) and
+  [CI decomposition](#interlude-v-ci-closure)
+- [Phase 67 private result checks](#phase67-private-result-product-checks)
+- [Phase 68 execution experiments](#phase68-explicit-local-premise-experiments),
+  [job storage](#phase68-s11-job-store-validation) and
+  [completion audit](#phase68-s20-completion-audit-validation)
+
+## Phase66 G8 native window membership evidence
+
+本节保留 G8 当时的交付边界；当前 Phase66 已完成，后续安排见下方 Interlude V three-Slice route。
+
+[Unnumbered G8 evidence closure](spec/phase66-pre-slice16-g8-window-qualify-native-membership-evidence-closure-v1.md)
+补齐 R11/C09 的 native window/QUALIFY membership witness；原 Slice16 re-audit HOLD 是
+证据缺口，发现时没有证明 product defect。只加强 A_window_qualify 的两个既有 variants：
+selected→SEMI、hidden→ANTI，完整 right terminal 决定 membership，最终只输出左列。
+独立 BAG 分别为 [0,1] 与 [BIG,BIG]，F9 同时检查分区、disjoint supports 和独立 ranking。
+63 cases/195 documents、189 API+6 console、原 status counts 和33 MiB ceiling 全部不变。
+
+G8 is `COMPLETED / PUBLISHED` only upon successful natural exact-head CI and strict raw
+receipt verification on its ordinary publication. Phase66 remains `ACTIVE`; Slice16
+requires a fresh re-audit from the G8 publication; its prior HOLD remains history.
+N66=16，package/CLI=0.1.0。Phase67 NOT STARTED；v4 planning accepted candidate, not activated。
+G8 历史交付当时选择先完成 evidence closure；下列调度状态不替代当前 Interlude V route：
+Interlude V Slice1 COMPLETED / PUBLISHED，future slices NOT AUTHORIZED / NOT STARTED。
+不要自动重启 Slice16 或 Phase67，也不重新贴回旧 HOLD candidate。
+
+
+## Interlude V three-Slice execution route
+
+S2 交付时 Interlude V `ACTIVE`, total route = 3：S1 OOM guard 已发布；
+[S2 current-suite measurement and runtime optimization](spec/validation-performance-interlude-v-slice2-runtime-cost-reduction-v1.md)
+把测量与单一 cell-coordination 优化合并交付，`performance_outcome=MEASURED_GAIN`；
+S2 `COMPLETED / PUBLISHED` 以 guarded validation、ordinary publication、自然 exact-head
+五-job CI 和 fresh raw receipts strict verification 为条件。S3 `NEXT / NOT STARTED`，
+将 CI gate decomposition、evidence-dependent sharding、Dependabot grouping、最终 benchmark
+和 closure 合为一个另行 dispatch 的 Slice。Phase66 COMPLETED / N66=16；Phase67 NOT STARTED；
+accepted v4 retained；package/CLI=0.1.0。
+
+同四个消费者的 pytest 观察为 562.66s → 176.46s，16 cells/98 requests 在本机可用解释器集合下
+逐 request 身份、cell 内顺序和原始输出不变。共享 acquisition 生产窗口为 553.711s → 168.707s，
+生产 wall 之和为 568.418s → 656.885s；收益来自已有四 workers 重叠生产，未减少观察工作。
+无新增 pool、持久结果 cache、阈值或 admission policy。短实验不能替代 full suite/CI 时间。
+
+本次两次自动重建 `.venv` 是保留的执行偏差；用户只前瞻接受已重建的 CPython3.13.13/locked
+环境继续同一 S2。before/after 存在 environment/cache instance discontinuity，不是 fully controlled
+比较，不能把数值差异全部归因于补丁。当前依赖版本/import locations 已核对，旧环境未保留的
+metadata 仍未知。任务外部 launcher 对所有 project-level uv 命令统一设置 `UV_PYTHON=3.13.13`；
+廉价 Ruff 使用已核验 `.venv/bin/ruff`。仅 `--locked` 不禁止环境同步，`--no-sync` 也不证明环境正确。
+解释器固定应覆盖所有工具；显式 3.12/3.13 probe children、seed/mode 和 fixture-owned 安装保持不变。
+详见 S2 spec 对 Phase66 J04/J05/J06 的消费和 S3 cost/coverage handoff。
+
+
+## Interlude V CI closure
+
+[S3 decomposition and closure](spec/validation-performance-interlude-v-slice3-ci-decomposition-and-closure-v1.md)
+关闭三-Slice Interlude；S1/S2/S3 COMPLETED / PUBLISHED 以最终 sealed publication、全部11个
+自然 CI jobs、逐版本 coverage reconciliation 与两份 native raw receipts strict verification 为条件。
+Phase66 COMPLETED / N66=16；Phase67 NEXT / NOT STARTED，accepted v4 retained，需要新的
+rebind/repository freeze 授权；package/CLI0.1.0。不自动进入 Phase67，不追加 S4。
+
+普通本地 `scripts/validate.py --timings --oom-guard on` 仍执行全部六 gates；CI 使用明确标为
+partial 的 `scripts/ci_validation.py gates/run/collect/verify`。S3 当时采用两个分区；后续独立的
+[CI remaining-tail maintenance](spec/ci-remaining-tail-rebalance-v1.md) 采用每版本三个 invocations：
+`matrix/loadfile`、`standalone/load`、`remaining/loadfile`。仅 Phase65/66 六个独立 mode 节点
+使用 native load，从单独 job 的启动即参与逐 node 分发，不再按同文件绑定。共享矩阵成员与
+loadfile 不变，各分区保留 resource policy、ceiling4 和独立新鲜根，不复制 semantic observations。
+检查与 runtime jobs 并行，Python3.12/3.13/3.14 完成 jobs 必须同时核对依赖 success 和完整报告，
+最后 target aggregate 才接收 complete compiler status。无新的池或持久结果 cache。
+
+`collect` 独立获取未分区 U；每个真实分区记录 full-collection identity、实际选中 IDs 及
+setup/call/teardown 终态，跨 job 消费者验证 disjoint union 和全部终态。原有 test skips 仍记录，
+job 的 skipped/cancelled/failed/missing 不能由报告 PASS 覆盖。JSON report 每份最多8 MiB，
+只含 IDs、状态和小型既有 manifest properties，不含 SQL/semantic graphs；一日保留，current
+run/attempt/checkout/runtime 绑定，使用既有 pinned raw artifact transport 和 digest-mismatch:error。
+它不是来源权威、数据库 receipt 或跨运行结果缓存。
+
+共同 lock/Ruff 由3.12 checks job 执行一次。Pyright 的 effective imports/stubs 没有被证明等价，
+因此 production/test typing 均在两版本保留。generated/golden/package smoke 同样各保留一次；
+pytest 中的真实 generated-guard consumer 也要求 runtime jobs 保留 Java21。
+CI maintenance 的 Gate2 使用一次 Python3.13 coverage-equivalent rehearsal：全部 static gates、
+独立完整 collection、三个新鲜分区串行执行并对账，随后 generated/golden/installed smoke 各一次；
+所有重负载使用 guard on。
+这消耗一个 full-suite-equivalent start，不能再额外跑 monolithic suite 作为“保险”。
+
+当时的 Dependabot 配置（现行 Cargo 策略见[独立工具](development.md#standalone-review-tools)）保留两生态的 daily/timezone/open-PR-limit；仅将 Ruff、Pyright、pytest、pytest-cov、
+pytest-xdist 的 minor/patch version updates 组成 tooling group，并将 Actions minor/patch 分组。
+major 独立，driver/runtime/target pins 不入 tooling group；不忽略安全更新、不自动合并、不升级版本。
+分组节省尚未观察，只能报告配置与代表性匹配检查。
+
+S1/S2 的计数和 S2 环境事件保留在独立历史记录。S3 使用新的受限 ledger；每个 project-level uv
+命令仍由任务外部 launcher 固定已核验 CPython3.13.13，CI 使用各自明确的 interpreter。
+决策教训是区分 waiting/CPU、invocation-local reuse、runtime-dependent gates 和真实 node coverage；
+冻结前还必须查全 script inventories 的直接 readers。具体时长分开记录 pytest、gate、job、critical
+path 与 summed runner time，不从一次 hosted run 推出版本因果或稳定 p95。
+
+CI 的 setup-python 对每个逻辑 family 使用确切 patch（3.12.14 / 3.13.15 / 3.14.10），因为 coverage/report
+上下文按完整 `python_version` 严格相等核对：PR #81 的 3.12 collection 记录 3.12.14，而同 family
+的聚合消费者被浮动 `"3.12"` 解析为 3.12.15，因此被拒绝。升级 patch 时同一 family 的全部
+producer/consumer/target 站点一起改（`tests/test_ci_workflow.py` 守护）；不放宽相等性，
+不回到 minor 浮动选择；`--python` 逻辑标签与 artifact 名称不变。
+Windows job 不产生 report，不属于这些 family；3.12 安全补丁没有 Windows 构建，Windows 3.12
+固定为最后一个有 Windows 构建的 3.12.10，Windows 3.13、3.14 与 Linux 同为 3.13.15、3.14.10。
+`Qualified 3.13` job 不用 setup-python：uv 0.11.19 安装集成主机的 CPython 3.13.13（PL.108），
+它也不产生 coverage report，不属于这些 family。
+
+CI runtime 使用 `--durations=30 --durations-min=1`，另从实际 pytest reports 输出有界的慢节点、
+文件累计耗时和 worker 摘要；setup/call/teardown 与 child start/finish 分开，时序不取自 parent
+收到报告的时间。计时不进入 coverage schema 或 native receipts，也不决定成员。fixture 依赖分组
+与耗时平衡是不同问题：同文件封装可能串行化独立测试，完整报告正确不代表调度已最优。
+
+
+## 当前 CI workload governance 与 Phase67
+
+[CI governance v1](architecture/ci-workload-governance-v1.md) 取代R1的当前placement；旧段落保留历史。
+当前六个分区是 shared-acquisition/loadfile、
+general-runtime-1/2/3/4/5/loadfile（general-runtime/default 拆成五份，拆法见上面的治理文档，
+三分片的来历见[插段记录](spec/post-phase68-performance-interlude-v1.md)，五分片见治理文档）。普通local validator仍不改变selection；pytest.ini只注册marker。
+新special节点用ci_workload声明class/family/group/profile，registry负责placement；无placement即拒绝。
+新ordinary自动纳入实际U。添加测试时说明扩展的assurance、预计资源影响及正负检查，不要求精确秒数。
+
+coverage v2保存resolved descriptor table/indices与policy身份，独立于health v1；旧coverage v1只属历史。
+managed canonical store与它的passive observer随compiler-differential族在`0.2.4`退役，现在没有测试产生managed
+production；owner shard至多一个独立cell manifest且production等于它，synthetic stores与memo reads不算重复。
+health通过required报告与GitHub Job Summary进入正常CI；最终aggregate只读获取current runtime summaries
+和bounded main history，artifact字节按ID/size/digest/context验证。只有此job有actions:read，无写权限。
+health不足历史可为INSUFFICIENT_EVIDENCE；slow正确结果不失败，不自动调参、改配置、retry或省略测试。
+
+三个Package jobs各在独立环境跑真实PyArrow26.0.1 probe，completion要求完整readiness；core安装与CLI
+仍无Arrow。开发机统一外部launcher固定既有project解释器，隔离实验明确指定现有解释器，禁止环境重建。
+本次Gate2仅一次3.13完整equivalent：static、独立U、四分区串行、全部对账/health、auxiliary和精确输入匹配的
+两解释器小probe；不能另加monolithic/full3.12/cold-matrix。本期 [brief](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/brief.md)、
+[Slice01](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-01.md) 与 [lessons](references/engineering-lessons.md) 供后续phase消费。
+
+## Phase67 private result product checks
+
+From `0.2.4` these checks are retired: the installed result product run
+(`_pietto_results_product` and `_pietto_results_consumer`, its steps in the
+three `Package` jobs, completion's `--product` and
+`ci_validation.py check-product`) and the aggregate's replay of the
+Phase67 consumer (Slice14) left with the Python implementation that they
+observed, and the Rust crates' tests and the conformance corpus witness the
+result layer. This section and the Slice sections after it, through
+Slice16, record what the checks did while they ran.
+
+[Slice02](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-02.md) 在普通 Arrow-free tests 中检查 retained contract/producer identity；
+三个 Package jobs 另在 fresh isolated3.12/3.13/3.14 环境安装 locked core dependencies、candidate wheel，
+然后按原 hash lock 安装 PyArrow25.0.1（Slice02历史路径；当前S13见下）。原九组 SDK probe 保持；新增 installed product consumer 使用 `-I`，
+核验全部实际 Pietto import origins、当前 source input closure、14组测值/负例及 run context。
+completion 必须消费独立 product artifact；coverage、health 和 SDK report schema 不变。
+新增 src 文件改变 native package input fingerprint，必须取得当前 head 的 fresh native receipts。
+
+协作约定：用户提交 terminal Slice report 后，协调 ChatGPT 在同一回复审查并给出下一份完整 English prompt；
+HOLD 则给出 focused continuation 或 consolidated decision sheet。执行代理在当前授权终态停止，
+不因这条协调约定自动开始下一 Slice，也不引入 scheduler/automation service。
+
+
+## Slice03 private result contract 与轻量过程记录
+
+[Slice03](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-03.md) 增加三private owners：stdlib-only pure boundary、checked exporter、独立runtime correspondence。三个Package jobs及completion沿用现有required product report；不得把pure PASS、metadata或canonical bytes当作producer binding authority。比较两runtime的完整documents，排除外部evidence envelope；native inputs随新模块改变，必须消费fresh自然CI receipts。
+
+每个后续Slice在原外部ledger旁记录轻量JSONL步骤及中文成本摘要：meaningful step的start/end/recovered/note，workflow/step/parent、起止/monotonic elapsed、timing basis、purpose、sanitized action、outcome/reason/retry、evidence refs、budget categories。长命令启动前写start，结束后写同step end；ledger仍唯一计数权威，raw logs留外部。报告区分Slice观察窗口、命令时间、HOLD/user wait、CI wall与runner sum，parent/child不重复相加；缺失时间明确unknown。终态附evidence-linked步骤/成本摘要和下一Slice至多三条改进建议，历史缺口不否定正确执行的product gates，不自动增加benchmark、豁免或scope。
+
+## Slice04 scalar result检查
+
+[Slice04](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-04.md) 沿用同一private consumer，默认Arrow保留signed producer width，显式request按完整int_range判断无损；Bool行carrier与logical batch不同，finite Float64按IEEE bits验证signed zero。原23product与9SDK案例独立保留，新案例通过同一report/damage/input-origin链；core仍Arrow-free，codec格式及batch limits保持。native普通文件准备统一预检，不重跑已绿gates改善计时。
+
+## Slice05 Text result检查
+
+[Slice05](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-05.md) 沿用required product consumer：38个命名案例与36个report-damage controls，同步末端exact assertions；原9 SDK组、30product cases和6份canonical文档保留。新增4份Text/mixed文档完整bytes在local及downloaded CI报告跨runtime比较。UTF-8/offset资源和NULL槽由真实PyArrow25.0.1验证（已封存的Slice05测量）；普通pytest保持Arrow-free，fresh native receipts仍绑定当前input closure。
+
+## Slice06 Decimal result checks
+
+[Slice06](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-06.md) 的shared参数域扩展与private结果层属于一个候选、一次author/Ponytail review和一次完整3.13 equivalent。required product报告扩展至47个命名案例/45个damage controls，两个local与natural-CI运行时比较原10份及新增4份canonical完整bytes。context/traps/flags、实际scaled coefficients、retained-buffer先检查与constructor/checker拒绝层均有独立见证；core保持Arrow-free。
+
+## Slice07 private meaning与结果验证
+
+[Slice07](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-07.md) 先以Arrow-free acquisition/preparation/result vertical关闭Q2，再跑Timestamp/UUID矩阵；public/default缺meaning仍拒绝。new scalar owner改变package input closure，因此仍需fresh native CI，旧native manifest未扩为新高precision/temporal查询。required product消费者验证56cases/54damage controls，原14份与新增4份canonical完整bytes跨local/CI双runtime比较；默认UUID与显式binary16具有同一neutral contract。
+
+## Slice08 finite scalar与midpoint验证
+
+[Slice08](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-08.md) 在原required consumer新增8组，精确64product/62damage controls，保留9SDK和原18份完整canonical documents，新增4份mixed/nullable文档。positional snapshots同时记录ordinal、label、type、values与validity；重复label不用dict列oracle。合法empty absent buffer先经full structural validation再跳过零长度值扫描，非空检查不减。actual文档scanner与current lifecycle读者在full前执行；midpoint文档进入final tested tree，费用/raw/native终态保留外部ledger。
+
+## Slice09 bounded finite reader验证
+
+[Slice09](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-09.md) 复用S08 fixtures和单一scalar checker，usage由同一次validated traversal返回；verify_batch原返回None行为保持。required product精确74groups/72damage controls，9SDK组及22份neutral完整documents不变，新增reader模块由实际installed origins/input closure消费。source失败使用真实from_batches iterable；稀有close/StopIteration/控制流异常明确标为test injection。初组就覆盖unknown/short/extra、empty≠EOF、late error及cleanup；actual doc scanners/current reader/typing inventory在full前执行。四分区、自然15jobs及fresh native receipts仍必需，native package-members新增reader路径不豁免33MiB限制。
+
+## Slice10 CPU协议验证
+
+[S10](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-10.md) 将required product扩为84groups/82实质damage controls，保留9SDK和22全文。真实consumer与wrapper计数/注入控制分别标明；native输入closure随interop模块刷新。自然CI观察允许foreground串行预取已上传raw，最终required inventory/context/bytes与三个data-only native strict仍完整执行，提前下载不证明成功。
+
+## Slice11 ingress验证
+
+[S11](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-11.md) 沿用required consumer，严格92product/90damage及9SDK，原22documents四runtime全文一致。独立SDK native fixture与producer rows配对，不经producer mapper重建Arrow输入；接受点、原raw-reader lease、source/delivery终态与layout-specific cost分别观测。S09/S10直接manifest readers、typing/lifecycle及实际doc scanner在full前检查。
+
+## Slice12 private IPC验证
+
+[Slice12](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-12.md) required product为102groups/100实质damage controls，九SDK和22份完整neutral文档保持。S01 boundary-prefix见证仅说明Arrow短流可读；产品framing与caller extent各自拒绝对应损坏。原S11 launcher/guard验证双runtime实际wheel/origins，Git/network由supervisor闭合；local candidate不宣称发布或native执行。
+
+## Slice13 optional Arrow extra 与安装隔离
+
+[Slice13](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-13.md) 通过唯一 `pietto[arrow]` 选择精确
+`pyarrow==26.0.1`（已发布 `0.1.10` 为 `26.0.0`），默认 locked setup 与既有core `.venv` 保持Arrow-free。
+三个Package jobs由 `scripts/package_smoke.py --dist-dir ... --extra-env ...`
+各构建一个wheel/sdist，先在全新core环境验证无PyArrow、lazy imports、真实缺依赖
+拒绝及原CLI/SQL，再在另一个全新prefix以候选wheel的 `[arrow,execute-duckdb]` 安装
+（D79.07；裸 `--extra-env PATH` 即该arrow-ready单元，其installed check另跑七条真实
+`duckdb_arrow` 查询并核对字面结果：B1的过滤，B2的分组聚合加`having`、`order by`
+加`limit`、字面量与两参数过滤，第二层的`Int`算术、按`Date`参数过滤的`Date`与
+`Decimal`字段及输入元组上的inner JOIN），每个 `--extra-env interop-X=PATH`
+另在全新prefix安装 `[arrow,interop-X]`（D80.05）；各单元只按自身locked closure取
+`ci/` 哈希允许清单中的块预装。hash-pinned
+requirements仅预置并校验tested dependencies，随后wheel extra完整解析，不使用 `--no-deps`
+绕过selector。独立SDK9、product102/100及原22份neutral全文仍走既有required reports。
+
+已发布 `0.1.10` 的实测矩阵只覆盖Linux x86-64、CPython3.12/3.13、PyArrow26.0.0；本checkout的PyArrow26.0.1由三个Package jobs在CPython3.12/3.13/3.14上检查；不是环境marker或其他平台
+支持承诺。安装日志记录exact wheel SHA、distribution metadata与resolved site-packages
+origins；raw/native闭合分别证明CI产物与既有native设施；除arrow-ready单元那几条进程内
+DuckDB查询外，不宣称数据库执行安装测试。
+
+## Slice14 fixture与captured-native replay
+
+[S14](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-14.md) 在原installed product consumer加入八组，固定110/108，
+保留九SDK及22份neutral全文；普通pytest仍offline。新helper仅显式加载闭合test-helper集合，
+小child复制该集合并移动TABLE projects，production origins必须来自同一installed wheel。
+
+原aggregate严格验两份完整native receipts后，复用S13 `_install_extra` 安装当前wheel[arrow]
+到独立3.13环境，再消费八个原执行观察；不重跑110组或SDK。sidecar≤2MiB且位于pair-only
+目录外，raw artifact总数28；其自身失败、上传或identity失败均使aggregate失败。native
+receipt schema/fixtures/queries及15-job图不变。自然CI后同一helper在保留的两个final local
+extra环境重放当前receipt，比较semantic observations及typed BAG，不比较路径/偶然fetch顺序。
+只有该closure后才清理owned环境。外层driver与child都固定已核验解释器，所有失败累计记录。
+
+## Slice15 whole-result laws
+
+[S15](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-15.md) 将当前required product扩至120groups/118damage；
+core-only checker保持Arrow-free，两个installedruntime运行真实七类whole-result routes和独立值oracle。
+S14 helper加载/复制/input closure同步闭合新helper；原八native-replay cells、sidecar和28raw总数保持。
+22neutral全文须比较当前双runtime与verified S14 expected bytes；IPC bytes不作canonical承诺。
+先cheapfocused、一次完整review/repair与follow-up，再原guarded full/package/publication/current-replay。
+完整support/readiness矩阵和所有预算见唯一S15合同，S16/Phase68不自动开始。
+
+## Slice16 audit与最终回归
+
+[完成审计](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/completion-audit.md)使用原owner/probes，普通新principal仅offline检查
+引用、支持和边界，不以18行/PASS文字证明完成。原120/118、SDK9、22neutral全文、八replay cells、
+15jobs/28raw保持；新的pytest数只取真实collection。四个clean core/extra cells消费同candidate wheel，
+完整全文同时比较当前双runtime及verified S15 expected；历史结果不代替新执行。
+最终closure与cleanup顺序见[唯一规则](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-67/slice-16.md#唯一闭环规则)，S16外部ledger累计所有失败。
+Phase68需独立FULL gate，本次不执行该gate；不得新增skip、benchmark或性能interlude。
+
+## Phase68 explicit local premise experiments
+
+[S01](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-01.md) adds an intentionally invoked test-only `scripts/phase68_executor_premise.py` and an offline data-only checker. Experimental dependencies are isolated by `ci/phase68-executor-premise-requirements.txt`; they never enter core or the four clean Phase67 regression cells. Local observed facts are not newly exercised hosted-CI driver support.
+Ordinary new tests remain in independent full collection with no workload placement change. The S01 contract retains guarded3.13 final equivalence, two-runtime SDK9/120118/22documents, exact natural CI28raw/native/current replay. The one external ledger counts all failures and starts; complete unsupported and inconclusive environment have different terminals.
+
+## Phase68 S02 historical validation and repair policy
+
+[S02](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-02.md) used its closed dispatch Section 8 as its sole
+execution-budget authority: causal corrections/focused starts have approved
+24/24 headroom. Historical S01 counts and unconditional local install matrix
+remain historical. A consolidated review finding set permits later diagnosed
+in-scope repairs within that cumulative authority; no unchanged luck retries.
+
+Select auxiliary local gates by their registered input closure and actual CI
+consumer, not merely by absence of production edits. Record NOT_REQUIRED_LOCAL,
+CURRENT_CI or REUSED_UNCHANGED with origin; never a fabricated local PASS.
+Focused behavior/direct readers, appropriate Ruff/Pyright, one authoritative
+Python3.13 full regression and exact-head natural CI remain current. The normal
+`scripts/validate.py --timings --oom-guard on --pytest-maxprocesses 4` path runs its six
+gates once; selecting it does not additionally run an equivalent partition suite.
+Natural CI retains independent collection, four partitions, managed acquisition,
+all package/native/replay consumers and existing worker limits unchanged.
+
+S02 explicit experiment entry is the isolated pinned interpreter followed by
+`scripts/phase68_recovery_premise.py run --directory <new-owned-root> --ledger
+<single-S02-ledger> --tree <actual-tree> --family all`. Ordinary pytest only
+uses stdlib temporary storage/processes and data-only checks; no source DB or
+optional-driver discovery. Source/store/sink results remain local evidence.
+
+## Phase68 S03 execution and validation record
+
+[S03](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-03.md) uses its single dispatch Section 9 and external
+cumulative ledger. P1/P2 qualification and the route predicate enabled its private
+PostgreSQL implementation in the same dispatch. Diagnosed in-envelope corrections,
+delta checks and the authorized ordinary publication proceed under that authority;
+closed S02 budgets and evidence remain unchanged.
+
+Invoke `scripts/phase68_slice3_probe.py all --directory <new-owned-root> --ledger
+<single-S03-ledger> --tree <actual-tree>` with the recorded isolated Python and
+pinned dependencies, after installing the current ordinary wheel there. The
+worker exercises source and installed production origins; the independent data
+checker consumes the report. Ordinary pytest neither discovers credentials nor
+starts a DB. New execution modules remain private and driver/Arrow imports lazy.
+
+Current focused checks, direct inventories, Ruff/Pyright and the guarded unfiltered
+Python3.13 validator are local obligations. New `src` members change wheel/sdist
+and native package fingerprints: exact-head natural CI owns both clean core/Arrow
+cells, SDK/product complete-document comparisons, fresh native receipts and their
+captured replay. Local native experiments are separately required; hosted old
+native families do not certify S03. Generated/golden inputs are unchanged except
+the explicit script inventories, checked locally and again by CI. No duplicate
+local full partition run or untriggered CI-maintenance work is added.
+
+## Validation Consolidation C01 current closure
+
+C01 is separate test/development maintenance after published Phase68 S03; S04
+remains unimplemented. Its dispatch Section 10 and single external ledger own
+all cumulative budgets. The measured cohort keeps original nodes/assertions and
+injection seams. The current unfiltered guarded Python3.13 validator remains
+required, followed by natural exact-head CI and its actual consumers. Native
+S01–S03 campaigns and production inputs are not changed or rerun here.
+
+## Phase68 S05 output bridge validation
+
+[S05](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-05.md) uses its one external ledger and dispatch Section9.
+Its explicit `scripts/phase68_slice5_probe.py campaign` consumes the selected pinned
+isolated Python, current ordinary wheel and registered disposable fixtures. General
+output correspondence, metadata and lossless carrier checks feed the existing scalar,
+batch and Arrow consumers; source/installed PG and test-only MySQL/ADBC claims stay
+separate. The finite named query/type manifest preserves original target exclusions.
+The campaign defaults to both targets; an explicit `--target postgres` keeps the
+complete PostgreSQL rows source/installed and ADBC workers while recording the selected
+target in its report. It is not evidence for MySQL.
+Shared binder/decoder changes require current dependent native acceptance. Ordinary
+pytest remains offline; focused/direct readers, full typing/Ruff, required package
+smoke and the complete guarded unfiltered Python3.13 validator remain local gates.
+Exact-head natural CI owns both runtimes and its unchanged mandatory package, native
+and captured-replay consumers. Acquisition handoff remains S10 review, S19 integration,
+S20 audit-only; this adds no scheduler or performance-maintenance authority.
+
+
+## Phase68 S06 refinement validation
+
+[S06](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-06.md) keeps the original dispatch Section10 ledger and its
+explicit four-path PostgreSQL structural-argument amendment. The original HOLD and
+native 42883 observations remain immutable. Complete source/installed, three-route,
+fresh-process and independent-checker evidence precedes publication; a range fix or
+unverified render is not S06 completion. Internal native fields/work consume the
+existing request limits, and no page bound is a source extent oracle.
+
+Protect the accepted core before every core-targeted uv/validator invocation with
+command-scoped `UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1`; retain separate lock
+checking and the unfiltered guarded validator. Explicit isolated installs retain
+their own scope. Shared admission/verifier/reader changes require current dependent
+acceptance; exact-head CI still owns all existing runtime/partition/native/package
+consumers. Compatible fixtures and passive observations are reused; source/wheel,
+mutation and fresh-process identities are not merged or replaced by a PASS cache.
+
+
+## Phase68 S07 guarded execution validation
+
+[S07](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-07.md) uses one cumulative ledger across its original dispatch,
+multi-hop amendment and explicit budget corrections. Preserve earlier HOLDs and failed raw.
+Before the complete three-route/source-installed campaign, freeze current producing inputs
+and obtain `GREEN_FOR_CURRENT_INPUTS` from bounded fixture/native/control/reader preflight.
+A changed producer or checker meaning invalidates affected readiness; a full campaign or
+full validator is not a diagnostic. Reuse unchanged observations only with exact input reasons.
+
+The explicit S07 launcher owns sequential disposable databases and fresh origin workers.
+Independent checks include complete main and auxiliary sessions, statements, nested writer
+attempts, native terminals and actual-record damage. Driver close returning is followed by
+the existing bounded server-session absence observation; timeout remains failure. Ordinary
+pytest stays offline. Required focused/Ruff/typing and the unfiltered guarded Python3.13 full
+validator remain local; exact-head CI retains all existing runtime/package/native/replay
+consumers. Core no-sync protection and the S19/S20 acquisition boundary remain unchanged.
+
+
+## Phase68 S08 private MySQL acquisition
+
+[S08](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-08.md) requires an explicit scoped
+`MySQLDeploymentPremise` before source discovery. Every owned attempt requalifies
+actual definitions, complete supported dependencies and the current native context.
+The premise supplies definition/security stability only; native lifetime exclusion
+is `NOT_DEMONSTRATED` and compliance is `NOT_INDEPENDENTLY_VERIFIED`.
+
+`scripts/phase68_slice8_probe.py` owns serial source/installed workers and disposable
+MySQL fixtures. Native records retain prepare/execute/binary EOF, commit/delivery,
+control and cleanup separately. Its independent checker must reconcile actual
+native context replies as well as copied observations before complete acceptance.
+The resumed instance retains full 50/52/54 per-origin acceptance,
+authoritative unfiltered Python3.13 validation and natural exact-head CI as closure obligations.
+Ordinary pytest opens no database. Core/profile and cumulative-budget restrictions
+continue across resumptions; no new execution profile is implied.
+
+
+## Phase68 S09 private PostgreSQL ADBC acquisition
+
+[S09](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-09.md) adds a separate explicit PG deployment premise
+and bounded source/registry qualification before evaluating reads. The retained
+raw catalog replies and actual data-session context are checked independently;
+operator compliance and native definition lifetime exclusion remain unproved.
+`scripts/phase68_slice9_probe.py` uses the existing serial owned-worker/resource
+protocol. It captures producing bytes, loaded origins and pinned runtime identity,
+requires matching readiness for the complete source/installed campaign, and keeps
+native EOF, transaction ACK/UNKNOWN, delivery and cleanup distinct. Checked Arrow
+batches are owned independently of the closed source handles. TLS `require` retains
+its encryption-only policy and cannot inherit user CA/CRL/client-key defaults.
+The full denominator is derived from current S05/S06/S07 PostgreSQL owners;
+small preflight, controls and same-version fresh-process refinement retain separate
+histories. Core full validation stays unfiltered; natural CI owns its unchanged
+auxiliary partitions. S10 must freshly accept the route-specific premise and
+qualify native sources; S19 consolidation and S20 audit-only remain unchanged.
+
+
+## Phase68 S10 compiled inputs and acquisition review
+
+[S10](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-10.md) keeps one cumulative dispatch/amendment ledger.
+The complete original pure corpus and no-source corruption checks precede native
+expansion. Small actual three-route representatives precede one integrated review
+and exact-input readiness; the complete named live/bundle/source/installed matrix
+precedes the authoritative unfiltered Python 3.13 validator and natural exact-head CI.
+Source building belongs to the external reference or the new live build boundary;
+the isolated bundle runtime receives explicit bytes/pins/values/access, never source
+graphs or source-rebuilding helpers. Preserve failed attempts and reconsume complete
+unchanged raw when only an independent checker changes.
+
+Phase-end acquisition review: reuse S04/S05/S06/S07 cases and literal oracles,
+S01 resource/runtime identities, S08 registered process ownership, original
+metadata/scalar/native/page consumers, and the existing two isolated prefixes.
+Fresh compiled roots, authorization, qualification, native attempts, installed
+origins and fault cuts remain fresh. Passive tracing is restricted to actual
+native boundaries; expensive semantic validation remains inside the owner timer.
+S19 must consolidate observer assembly and repeated pure reference acquisition
+without caching live qualification or collapsing occurrence/attempt histories.
+S20 stays audit-only. Current code/member/package changes require current
+installed and core-only source-free checks; unchanged grammar/golden producers
+retain their declared independent CI responsibility.
+
+
+## Phase68 S11 job store validation
+
+[S11](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-11.md) keeps one cumulative dispatch ledger. Ordinary
+tests cover the qualified-profile positive branch on the measured local build and
+the explicit refusal on any other runtime (the SQLite of setup-python's
+interpreters in CI included). Natural CI's `Qualified 3.13` job declares
+`qualified` on uv's CPython 3.13.13 and runs the positives in an environment
+with the `arrow` extra
+([CI workload governance](architecture/ci-workload-governance-v1.md)); 39
+of them need PyArrow, and Gate 2's Arrow-free core run skips them (PL.108). An
+explicit storage environment class decides what an observed refusal does; it
+never grants qualification, because the observed profile still decides:
+
+- `hosted-refusal`: the asserted refusal is the result;
+- `qualified`: the test fails with `PIETTO_STORAGE_REQUIRED <category>`;
+- `report`: the test skips with `PIETTO_NOT_RUN storage-positive <category>`, so
+  a positive that did not run is counted, never passed.
+
+`--pietto-storage-class` or `PIETTO_STORAGE_CLASS` declares the class; a
+conflict or an unknown value fails closed. With neither, hosted CI
+(`GITHUB_ACTIONS=true`) is `hosted-refusal` and any other run is `report`.
+Hosted `verify` refuses any `PIETTO_NOT_RUN` skip. No class ever simulates a
+durable PASS. Real process kill/reap, fork and contention
+histories use disposable owned workspaces only. The bounded native bridge
+(`scripts/phase68_slice11_probe.py`) registers in one process and executes from a
+fresh source-free process; S10's original consumers recheck values/SQL/sessions and
+the S11 checker reads a static backup copy against raw records and literal oracles.
+Store code changes the semantic build identity, so current bundles and installed
+witnesses are rebuilt on the final code closure; docs-only changes rerun nothing.
+
+
+## Phase68 S12 capture validation
+
+[S12](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-12.md) keeps one cumulative dispatch ledger. The core
+environment has no Arrow, so ordinary tests cover the pure chunk-frame, coordinate
+and coverage laws on every host, plus v1/v2, file protocol, fence, hole, replay,
+retention and real SIGKILL histories on the qualified local profile (explicit
+refusal elsewhere). Storage mechanics use a labelled Arrow-free storage step;
+real checked Arrow captures run only in the execution profile through
+`scripts/phase68_slice12_probe.py` (`suite`, `bridge`, `representatives`), whose
+S10 consumers and S12 checker read a static backup plus the chunk bytes. Store or
+capture code changes the semantic build identity, so current bundles and installed
+witnesses are rebuilt on the final code closure.
+
+
+## Phase68 S13 replay validation
+
+[S13](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-13.md) keeps one cumulative dispatch ledger. Ordinary
+tests stay Arrow-free: pure interval laws run on every host, and v1/v2/v3,
+acceptance, registration, session supersession, issuance, acknowledgement,
+expiry clocks, late authority changes, fences, faults and real SIGKILL cursor
+cuts run on the qualified local profile through the labelled
+ARROW_FREE_REPLAY_STEP (explicit refusal elsewhere). Real checked Arrow replay
+runs through `scripts/phase68_slice13_probe.py` (`suite`, `bridge`,
+`representatives`) with two explicit profiles: native capture (pinned executor
+requirements) and Arrow-only replay (pinned Arrow requirements, no drivers).
+Bridges stop and remove the source database before any replay; the S10 literal
+consumer and the S13 checker read the recovered rows, a static backup and the
+chunk bytes. Replay code changes the semantic build identity, so current
+bundles and installed witnesses are rebuilt on the final code closure.
+
+
+## Phase68 S14 extraction-recovery validation
+
+[S14](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-14.md) keeps one cumulative dispatch ledger. Ordinary
+tests have no Arrow or database: the segment law is exhaustive over small layouts,
+every admitted R2 family rebuilds one exact specification from live and loaded
+roots, and v4 boundaries, initial basis, barrier/predecessor/extent rules, fresh
+authority, commit ambiguity, coverage, independent history damage, R1 handoff and
+real SIGKILL cuts run on the qualified profile through the labelled
+SYNTHETIC_OPEN_OWNER, ARROW_FREE_MEMBER_CHECK and ARROW_FREE_PAGE_STEP (the real
+step, fences, barrier, publication and verifier still run). Real evidence runs
+through `scripts/phase68_slice14_probe.py`: `matrix` R2-captures every admitted
+family per route and live/bundle, source/installed in an isolated S10 subject,
+abandons it, recovers it in a new subject with another page size, judges the
+complete fresh enumeration with S10's raw checker and the S06/S07 oracles and the
+R2 laws with the S14 checker, then reads every recovered store source-offline in
+a fresh Arrow-only process (guarded groups add a fresh-guard drift refusal);
+`histories` runs real SIGKILL histories A-I and L per route. Extraction code
+changes the semantic build identity, so bundles and installed witnesses are
+rebuilt on the final code closure.
+
+
+## Phase68 S15 cooperative-delivery validation
+
+[S15](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-15.md) keeps one cumulative dispatch ledger. Ordinary
+tests have no Arrow or database: pure key, interval and frontier laws run on every
+host, and v5 and sink boundaries, typed sink effects, window chains, issuance,
+frontier holes, changed batch sizes, lost replies and bounded reconciliation,
+conflicts, authority and clocks, injected faults, protection and retirement, the
+S13 bridge, the relay backpressure step and independent history damage run on the
+qualified profile through the labelled ARROW_FREE_REPLAY_STEP and
+ARROW_FREE_PAYLOAD_STEP (the sink's own transactions, windows, issuance,
+confirmations, fences and the verifier still run); real SIGKILL cuts and
+two-process submissions run in registered children. Real evidence runs through
+`scripts/phase68_slice15_probe.py`: `suite` captures seven-scalar, duplicate,
+empty and late-failure cases with SIMULATED_NATIVE_IO in the Arrow-only profile,
+relays committed chunks to a sink before the source ends, redelivers them in a
+fresh process with batch sizes 1/2/3/whole and through the S13 bridge, and an
+independent checker decodes chunk bytes and sink rows itself against the S12
+literal oracle and refuses coordinated damage; `native` runs per route a joined
+R2 history (relay before EOF, SIGKILL, S14 recovery, next window into the same
+sink, source deletion, driver-free Arrow-only R1 bridge). Delivery code changes
+the semantic build identity, so bundles and installed witnesses are rebuilt on the
+final code closure.
+
+
+## Phase68 S16 complete-publication validation
+
+[S16](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-16.md) keeps one cumulative dispatch ledger. Ordinary
+tests have no Arrow or database: the pure completion truth table, the three route
+cleanup vocabularies and the coverage model run on every host, and v6
+boundaries, closing observations, ordinary, empty and R2 publication, the refusal
+matrix, holes and open attempts, member damage, cancel ordering, stale publishers,
+authority and clocks, injected faults, history retention, protection, S13/S15
+adjacency and independent history damage run on the qualified profile through the
+labelled SYNTHETIC_CLOSED_OWNER and ARROW_FREE_MEMBER_CHECK (the truth table,
+fences, preparation, the publication transaction, queries and the verifier still
+run); real SIGKILL cuts, notification loss, two-process snapshots and both
+cancel/publish orders run in registered children. Real evidence runs through
+`scripts/phase68_slice16_probe.py`: `suite` captures seven-scalar, duplicate,
+empty and late-failure cases with SIMULATED_NATIVE_IO in the Arrow-only profile,
+publishes or refuses them, reads every publication in a fresh process through
+S13, refuses member damage before visibility and shows the archived S15 wheel
+refusing v6; `native` runs per route, entry and source a joined R2 history (S15
+prefix relay, SIGKILL, refused publication before R2, S14 recovery whose real
+owner records the closing observation, source deletion, driver-free Arrow-only
+publish, query and S13 read) plus ordinary, empty, refined and guarded
+publications, and an independent checker recomputes eligibility, members, lineage
+and correspondence from raw relations and refuses coordinated damage. Publication
+code changes the semantic build identity, so bundles and installed witnesses are
+rebuilt on the final code closure.
+
+
+## Phase68 S17 bounded-runtime and collection validation
+
+[S17](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-17.md) keeps one cumulative dispatch ledger. Ordinary
+tests have no Arrow or database: the exhaustive admission/settlement and
+reader/collector lifetime models run on every host; the v7 boundary, claims,
+leases, admissions and settlements, retirement, every protection root alone and
+combined, the retired-generation collection positive with its history intact,
+S13/S14/S15/S16 adjacency, aliases and foreign, replaced, symlinked or missing
+objects, injected deletion cuts and lost-reply queries, root races, storage
+pressure, and the coordinator's overlap, same-job conflict, last-credit races,
+rollback, admission ambiguity, relay and replay high-water marks, explicit
+acknowledgement, control under saturation, deadlines, bounded overtaking and
+close/replacement run on the qualified profile through the labelled
+ARROW_FREE_STORAGE_STEP, SIMULATED_NATIVE_IO, SYNTHETIC_CLOSED_OWNER,
+ARROW_FREE_MEMBER_CHECK and ARROW_FREE_READER steps; an independent checker
+recomputes the S17 laws from raw rows, files and runtime events and names the
+law that rejects each coordinated damage. Separate-process reader/collector
+orders, real SIGKILL at the five collection cuts, coordinator death with
+replacement and an inherited lease run in registered children. Real evidence
+runs through `scripts/phase68_slice17_probe.py`: `suite` drives the runtime in
+the Arrow-only profile with real Arrow, IPC and chunks (overlap, a stalled sink,
+explicit replay acknowledgements, publication, control under saturation,
+retirement with a surviving root, real cross-process reader/collector races, a
+checksum-valid typed-value damage and the archived S16 wheel refusing v7);
+`native` runs per route, entry and source a native R2 relay held by a stalled
+sink beside a mixed-route contention capture (and, for bundles, the S16
+distinctions), a SIGKILL, a replacement runtime's recovery with fresh
+qualification while another relay is cancelled under pressure and a same-job
+unit meets the publisher lock, source deletion, then a driver-free Arrow-only
+runtime that publishes, replays and collects. Runtime and collection code
+changes the semantic build identity, so bundles and installed witnesses are
+rebuilt on the final code closure.
+
+
+## Phase68 S18 installation and compatibility validation
+
+[S18](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-18.md) keeps one cumulative dispatch ledger. Ordinary
+tests have no Arrow, database or network: exact extras, lock entries and the
+locked closure of each selection, artifact METADATA with requirement extras and
+its coordinated damages, the controlled pinned-driver decision table (absent,
+other version, broken transitive or native import, string-prefix traps), each
+route's pins against its declared selection, the PG rows binary-libpq rule, the
+runtime refusing an unavailable selected route before any admission or worker
+without application mutation, a direct owner refusing before it connects, lazy
+imports, the v1-v7 capability matrix and the envelope/schema programs in a fresh
+registered interpreter on the qualified profile, and every law of the
+independent checker with each damage rejected by its designated law. Real
+evidence runs through `scripts/phase68_slice18_probe.py`: `install` verifies the
+lock's exact cp313 Linux artifacts into a wheelhouse, materializes six fresh
+prefixes from the one candidate wheel with a single normal resolver command each
+(`--no-index`, the wheelhouse, exact constraints, no `--no-deps`), runs `uv pip
+check` and an installed fact worker (distributions, every module's bytes against
+the wheel, lazy imports, CLI agreement, each route's driver check, union
+no-fallback controls), two failing resolutions and four damaged-installation
+checks; `compat` compares the current and archived S17 installed capability
+matrices, refuses unknown envelopes before SQLite, a recognized schema damage and
+an S18 v7 workspace under the archived S16 runtime, and separates S17 compiled
+code (refused) from a fresh current subject (accepted). Its `native` family
+(the S17 joined histories in each route's installation, the routed union, a real
+sink lost reply and the driver-free Arrow tail) drove the Python job modules and
+retired with them at the native switch. Registered workers force
+`PSYCOPG_IMPL=binary`; the damaged binary is also observed without that
+override. Production edits change the semantic build identity, so bundles and
+installed witnesses use the final code.
+
+
+## Phase68 S19 joint-assurance validation
+
+[S19](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-19.md) keeps one cumulative dispatch ledger. Its
+joint-assurance campaign (`scripts/phase68_slice19_probe.py`, the matrix producer
+and checker, and the tests of their laws) drove the Python job modules and
+retired with them at the native switch; the S19 record above keeps its laws and
+evidence. Its `consumer` family, a local run of CI's installed-consumer steps,
+went with it: those steps run in `ci.yml`'s jobs.
+
+
+## Phase68 S20 completion-audit validation
+
+[S20](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-20.md) is audit-only and keeps one cumulative dispatch ledger; it adds no product,
+dependency, native-campaign, database-lifecycle or performance work. The
+[completion audit](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/completion-audit.md) consumes S19 campaign04 and check02 under their original
+producing and checking identities. Its data-only recounts read JSON reports and raw files only (never a SQLite store,
+WAL or backup) and re-verify the digests those reports already recorded. Its offline drift principal,
+`tests/test_phase68_slice20_completion_audit.py`, was removed by the post-Phase69 functional test reorganization
+(`8dcc610c`). It had checked that owner modules and named callables resolve, the audit's matrix accounting follows the
+S19 checker's independent `required()` derivation, every brief requirement has one disposition, the closure rule is
+singular, product code imports neither changed transitive dependency, and lesson links resolve; it proved no historical
+execution, and no current test repeats that drift check.
+Package, generated and golden auxiliaries are not required locally while the sdist/wheel inputs (`pyproject.toml` and
+everything it packages: `README.md`, its `license-files`, `src/**`) and generator inputs are unchanged; natural CI still runs every hosted consumer on the exact
+publication. The S19 native-qualified profile (importlib-resources 6.5.2, typing-extensions 4.15.0) and the S20
+locked profile (7.1.0, 4.16.0) stay separate, and a real PostgreSQL ADBC query under the updated pair is NOT_OBSERVED.

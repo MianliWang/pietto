@@ -1,7 +1,8 @@
 # Historical records
 
 [Documentation](README.md) · [Current references](spec/README.md) ·
-[Publication history](status.md) · [Decisions](decisions.md) · [Roadmap](roadmap.md)
+[Current status](status.md) · [Publication history](status-history.md) ·
+[Decisions](decisions.md) · [Roadmap](roadmap.md)
 
 Use this directory to reconstruct why an earlier decision was made. A
 test result belongs to its recorded version, machine and inputs. For a
@@ -48,6 +49,8 @@ identifies specific sections incorporated from older records.
 
 ## Other campaigns
 
+- [Phases 66–68 validation history](development-history.md) covers window membership,
+  test scheduling, result contracts and the first execution experiments.
 - [E-C completion audit](editor/ed03-completion-audit.md)
 - [E-C route — editor core work package](editor/ed03-route.md)
 - [Package compilation completion audit (PC and PC2)](package-compilation/completion-audit.md)

@@ -4,6 +4,9 @@ Pietto checks typed queries and emits SQL for a chosen target. Start with
 [one report](../README.md), then [change a join](../examples/README.md#which-customers-should-stay)
 to see how a filter can drop a customer.
 
+From a checkout, [build a searchable offline copy](../tools/docs-site/README.md)
+to read the guides, examples and reference in a browser without a server.
+
 ## Choose a task
 
 | I want to… | Start here | Check before relying on the result |
@@ -48,6 +51,9 @@ integers while its sum exceeds the result type.
 · [Layering](architecture/layering-and-coupling-laws-v1.md)
 · [Workload governance](architecture/ci-workload-governance-v1.md)
 · [Conformance corpus](../tests/conformance/README.md)
+· [Dependency inventories](supply-chain.md)
+· [Wheel size experiment](../tools/distribution/README.md)
+· [Release rehearsal](../tools/publishing/README.md)
 · [Third-party material](../THIRD_PARTY_NOTICES.md)
 · [Logo files](assets/brand/README.md)
 
