@@ -405,6 +405,15 @@ impl Unit {
             Self::Values(u) => u.body.r#ref(),
         }
     }
+
+    /// Rendering and verification also accept unverified units. An empty
+    /// result boundary list cannot name a producer.
+    pub(crate) fn checked_block_ref(&self) -> Option<PlanRef> {
+        match self {
+            Self::Result(u) => Some(u.boundaries.first()?.r#ref()),
+            _ => Some(self.block_ref()),
+        }
+    }
 }
 
 /// What a read relation scans (`SQLBlockTarget.producer`, `JoinInput.producer`,

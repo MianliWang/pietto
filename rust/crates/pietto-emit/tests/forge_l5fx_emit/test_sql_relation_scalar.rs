@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_ast::{Producer, RowColumn, Unit};
+use pietto_emit::_project::project_sql_emission_rendering::_Writer;
 use pietto_emit::_project::project_sql_emission_results::RowResultBody;
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLBlockRead, SQLBlockTarget};
-use pietto_emit::_project::project_sql_emission_verification::verify_row_query;
+use pietto_emit::_project::project_sql_emission_verification::{
+    verify_row_bytes, verify_row_query,
+};
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
 
 use crate::forge::{
@@ -85,6 +88,27 @@ fn test_a_tampered_scalar_read_is_refused_by_the_emission_verifier() {
             read.target.source.is_some() && read.column == Some(1),
             "{id}"
         );
+        // Exercise the renderer directly, without the plan verifier catching
+        // the missing column or mismatched producer first.
+        let render = |node: &SQLBlockRead| {
+            _Writer::new(&case.ast, &case.artifact().request).block_read(node, "")
+        };
+        render(&read).expect("the original scalar read");
+        let mut missing = copy_read(&read);
+        missing.column = None;
+        let mut target = copy_target(&read.target);
+        target.source = None;
+        let mut mismatched = copy_read(&read);
+        mismatched.target = Arc::new(target);
+        let mut unknown = copy_read(&read);
+        unknown.kind = "unknown".into();
+        for incomplete in [missing, mismatched, unknown] {
+            assert_eq!(
+                render(&incomplete).expect_err("scalar read").class,
+                "ValueError"
+            );
+            assert_replaced_refused(&case, index, &read, incomplete, &id);
+        }
         // The source's other existing column, the other read's block, an existence kind,
         // and a NOT NULL realization of the same carrier.
         let mut column = copy_read(&read);
@@ -157,9 +181,7 @@ fn test_a_forged_correlated_scalar_read_fails_the_verifiers() {
         let changed =
             crate::forge::rendered_with(&case.artifact().rendered, corrupted.into_bytes());
         assert_eq!(
-            pietto_emit::_project::project_sql_emission_verification::verify_row_bytes(
-                &case.ast, query, &changed
-            ),
+            verify_row_bytes(&case.ast, query, &changed),
             Ok(false),
             "{id}"
         );
@@ -189,6 +211,32 @@ fn test_a_forged_ordered_scalar_read_fails_the_verifiers() {
             panic!("{id}: not a result body")
         };
         assert!(result.limit.is_some() && result.order.is_some(), "{id}");
+        // The verifier also checks a supplied AST against its own rendered record.
+        // Keep their identities aligned so it must inspect the producer boundary.
+        if mutation == "dropped_result" {
+            let mut empty = copy_result(&result);
+            empty.boundaries.clear();
+            let mut target = copy_target(&read.target);
+            target.producer = Producer::Unit(Unit::Result(Arc::new(empty)));
+            let mut changed = copy_read(&read);
+            changed.target = Arc::new(target);
+            let artifact = case.artifact();
+            let mut writer = _Writer::new(&case.ast, &artifact.request);
+            assert_eq!(
+                writer
+                    .block_read(&changed, "")
+                    .expect_err("empty result")
+                    .class,
+                "ValueError"
+            );
+            let forged =
+                with_final_value(query, found[0].1, RowValue::SQLBlockRead(Arc::new(changed)));
+            let mut rendered =
+                crate::forge::rendered_with(&artifact.rendered, artifact.rendered.sql.clone());
+            assert_eq!(verify_row_bytes(&case.ast, query, &rendered), Ok(true));
+            rendered.ast = forged.clone();
+            assert_eq!(verify_row_bytes(&case.ast, &forged, &rendered), Ok(false));
+        }
         let first_symbol = units(query)[0].symbol().cloned();
         // Valid-looking values: another static limit, the other direction, the let's own
         // projection (it has the read column too) and the name of the statement's own CTE.

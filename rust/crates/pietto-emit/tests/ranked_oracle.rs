@@ -145,3 +145,37 @@ fn ranked_and_spread_readers_match_the_oracle() {
     }
     assert!(cases > 7000 && ranked > 3000, "{cases} {ranked}");
 }
+
+#[test]
+fn mysql_first_and_last_keep_distinct_ranks_for_the_same_input() {
+    use crate::forge::{Record as Project, assert_bytes_unverified, build_case};
+    use pyvalue::json_read::{Hooks, loads};
+
+    let records = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/project_witnesses.jsonl"),
+    )
+    .expect("project witnesses");
+    let record = records
+        .lines()
+        .map(|line| loads(&pyvalue::PyStr::from(line), &mut Hooks::default()).expect("project"))
+        .find(|item| text(get(item, "name")) == "mysql_first_ranked_partition")
+        .expect("ranked MySQL input");
+    let files = get(&record, "files");
+    let source = text(get(files, "main.pietto")).replace(
+        "f = first(v_int, order by id)",
+        "f = first(v_int, order by id)\n        l = last(v_int, order by id)",
+    );
+    let case = build_case(&Project {
+        test: text(get(&record, "name")).into(),
+        call: 0,
+        files: [("main.pietto".into(), source)].into(),
+        contract: text(get(files, "contract.json")).into(),
+        policy: "preserve_literals".into(),
+    });
+    let sql = std::str::from_utf8(&case.artifact().rendered.sql).expect("SQL");
+    assert!(sql.contains(" ASC) AS `r1`") && sql.contains(" DESC) AS `r2`"));
+    for (from, to) in [("`r1` = 1", "`r2` = 1"), ("AS `r2`", "AS `r1`")] {
+        assert_bytes_unverified(&case, &sql.replacen(from, to, 1), from);
+    }
+}

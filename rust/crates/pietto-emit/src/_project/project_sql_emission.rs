@@ -367,18 +367,17 @@ fn one(code: &str, detail: &str) -> Vec<Arc<Blocker>> {
     ))]
 }
 
-/// `render_sql`'s or `render_row_sql`'s result: `SQLSizeLimit` is a refusal, any other raise a
-/// defect no caller catches.
-fn rendered_or_limit(
-    rendered: crate::_project::project_sql_emission_rendering::Raises<
-        Arc<crate::_project::project_sql_emission_rendering::RenderedSQL>,
-    >,
-) -> Option<Arc<crate::_project::project_sql_emission_rendering::RenderedSQL>> {
+/// A malformed tree cannot produce a partial artifact or be treated as
+/// a size refusal eligible for a rewrite fallback.
+fn render_failure(
+    diagnostics: &[Arc<Diagnostic>],
+    error: &pietto_plan::_project::project_sql_plan::Raised,
+) -> Arc<EmissionOutcome> {
     use crate::_project::project_sql_emission_rendering::SQLSizeLimit;
-    match rendered {
-        Ok(rendered) => Some(rendered),
-        Err(raised) if raised.class == SQLSizeLimit::CLASS => None,
-        Err(raised) => panic!("{}: {}", raised.class, raised.message),
+    if error.class == SQLSizeLimit::CLASS {
+        blocked(diagnostics, one("PIE-B1007", "sql_byte_limit"))
+    } else {
+        blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"))
     }
 }
 
@@ -464,9 +463,9 @@ pub fn _realize_prepared_sql(
     if !blockers.is_empty() {
         return blocked(diagnostics, blockers);
     }
-    let plan = request
-        .plan()
-        .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    let Ok(plan) = request.plan() else {
+        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+    };
     if !projection_chain_shape(ast, &plan) {
         return _realize_row_query(ast, request, diagnostics);
     }
@@ -475,8 +474,9 @@ pub fn _realize_prepared_sql(
     if !verify_sql_ast(ast, request, &query, None) {
         return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
     }
-    let Some(rendered) = rendered_or_limit(render_sql(ast, &select)) else {
-        return blocked(diagnostics, one("PIE-B1007", "sql_byte_limit"));
+    let rendered = match render_sql(ast, &select) {
+        Ok(rendered) => rendered,
+        Err(error) => return render_failure(diagnostics, &error),
     };
     let (original, generated) = build_requirements(ast, request, &select);
     let uses = select
@@ -556,16 +556,17 @@ pub fn _realize_row_query(
         Q::SQLJoinQuery(join) => render_join_sql(ast, join),
         Q::SQLRowQuery(row) => render_row_sql(ast, &R::SQLRowQuery(row.clone())),
         Q::SQLSelect(_) | Q::CompiledSQLQuery(_) => {
-            unreachable!("realize_rows gives a row or JOIN query")
+            return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
         }
     };
-    let Some(rendered) = rendered_or_limit(rendered) else {
-        return blocked(diagnostics, one("PIE-B1007", "sql_byte_limit"));
+    let rendered = match rendered {
+        Ok(rendered) => rendered,
+        Err(error) => return render_failure(diagnostics, &error),
     };
     let (original, generated) = build_row_requirements(ast, request, &query);
-    let plan = request
-        .plan()
-        .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
+    let Ok(plan) = request.plan() else {
+        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+    };
     let uses = row_parameter_leaves(query_units(&query))
         .iter()
         .map(|leaf| leaf.r#use().clone())

@@ -2,7 +2,11 @@
 //!
 //! Typed rendering events with ranges captured in the final UTF-8 stream. Python's exceptions
 //! are values: `Raises<T>` carries `SQLSizeLimit` (class `"SQLSizeLimit"`, a ValueError) and the
-//! renderer's `ValueError`s; an `assert` or an attribute Python could not read is a panic.
+//! renderer's ValueErrors for incomplete nodes. A failed render produces no artifact.
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
 
 use std::sync::Arc;
@@ -36,7 +40,8 @@ use crate::_project::project_sql_emission_nested::{
 };
 use crate::_project::project_sql_emission_results::{self as resulting, RowResultBody};
 use crate::_project::project_sql_emission_rows::{
-    self as rows, PlanRef, RowValue, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
+    self as rows, PlanRef, RowValue, SQLBlockRead, SQLBlockTarget, SQLListOperation, SQLOperation,
+    SQLParameterRead,
 };
 use crate::_project::project_sql_emission_sets::{self as setting, SetBody, SetOperandBody};
 use crate::_project::project_sql_emission_unnest as unnesting;
@@ -164,7 +169,7 @@ pub fn render_sql(
 ) -> Raises<Arc<RenderedSQL>> {
     #[cfg(feature = "forge-hooks")]
     crate::_project::forge_hooks::called("rendering.render_sql");
-    use crate::_project::project_sql_emission_ast::{SQLSelect, terminal_ref};
+    use crate::_project::project_sql_emission_ast::{SQLSelect, terminal_plan_ref};
     use crate::py::{SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned};
     fn body(w: &mut _Writer<'_>, body: &SQLSelect, subject: &Subject) -> Raises<()> {
         let (scan_symbol, scan_use) = match &body.scan {
@@ -181,28 +186,32 @@ pub fn render_sql(
             if i > 0 {
                 w.syntax(", ", "separator", &projection)?;
             }
-            match column {
-                C::SQLLiteralColumn(c) if c.value.is_some() => {
-                    w.constant(c.value.as_ref().expect("a literal value"))?;
-                }
-                _ => {
-                    let (input_port, port) = match column {
-                        C::SQLLiteralColumn(c) => {
-                            let producer = c.producer.as_ref().expect("assert column.producer");
-                            (&producer.input_port.r#ref, terminal_ref(&producer.terminal))
-                        }
-                        C::SQLColumn(c) => (
-                            &c.input_port.r#ref,
-                            match &body.scan {
-                                Scanned::SQLScan(_) => &c.source_port.r#ref,
-                                Scanned::SQLNamedUse(_) => terminal_ref(&c.producer.terminal),
-                            },
-                        ),
-                    };
+            let read =
+                |w: &mut _Writer<'_>, input_port: &Arc<Ref>, port: &Arc<Ref>| -> Raises<()> {
                     w.identifier(&scan_symbol.name, "column_scope", &input_port.into())?;
                     w.syntax(".", "qualifier", &projection)?;
-                    w.identifier(&symbol.name, "column", &port.into())?;
-                }
+                    w.identifier(&symbol.name, "column", &port.into())
+                };
+            match column {
+                C::SQLLiteralColumn(c) => match (&c.value, &c.producer) {
+                    (Some(value), _) => w.constant(value)?,
+                    (None, Some(producer)) => {
+                        let PlanRef::Project(port) = terminal_plan_ref(&producer.terminal) else {
+                            return Err(unrenderable("literal column terminal"));
+                        };
+                        read(w, &producer.input_port.r#ref, &port)?;
+                    }
+                    _ => return Err(unrenderable("literal column")),
+                },
+                C::SQLColumn(c) => match &body.scan {
+                    Scanned::SQLScan(_) => read(w, &c.input_port.r#ref, &c.source_port.r#ref)?,
+                    Scanned::SQLNamedUse(_) => {
+                        let PlanRef::Project(port) = terminal_plan_ref(&c.producer.terminal) else {
+                            return Err(unrenderable("column terminal"));
+                        };
+                        read(w, &c.input_port.r#ref, &port)?;
+                    }
+                },
             }
             w.syntax(" AS ", "alias", &projection)?;
             w.identifier(label, "label", &(&export.r#ref).into())?;
@@ -284,22 +293,13 @@ pub const OPERATORS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// `original.expression.operator` of a sign, binary or comparison original.
-fn expression_operator<'a>(ast: &'a Ast, original: &'a rows::RowOriginal) -> &'a str {
-    original
-        .operator(ast)
-        .expect("AttributeError: an operation original has an operator")
-}
-
-/// py: `_project/project_sql_emission_rendering.py:246`
-pub fn operator_token(ast: &Ast, node: &SQLOperation) -> String {
-    let operator = expression_operator(ast, &node.original);
+/// The operator spelling for an already resolved binary expression.
+pub(super) fn operator_token(node: &SQLOperation, operator: &str) -> Option<String> {
     if node.kind == "comparison" {
         return rows::COMPARISONS
             .iter()
             .find(|(k, _)| *k == operator)
-            .map(|(_, v)| (*v).to_owned())
-            .unwrap_or_else(|| panic!("KeyError: {operator:?}"));
+            .map(|(_, v)| (*v).to_owned());
     }
     let storage = &node.realization.storage;
     if operator == "/"
@@ -310,17 +310,17 @@ pub fn operator_token(ast: &Ast, node: &SQLOperation) -> String {
     {
         // R08: MySQL `/` of integers is DECIMAL; DIV truncates toward zero as PostgreSQL's
         // integer `/` does.
-        return " DIV ".to_owned();
+        return Some(" DIV ".to_owned());
     }
     let operator = if node.kind == "logical" {
         operator.to_uppercase()
     } else {
         operator.to_owned()
     };
-    format!(" {operator} ")
+    Some(format!(" {operator} "))
 }
 
-/// The scalar-call spelling of one family (`KeyError` for another family).
+/// A family-specific spelling for a scalar call.
 fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
     let table: &[(&str, &'static str)] = match family {
         "postgres" => &[
@@ -346,7 +346,7 @@ fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
             ("nullif", "NULLIF"),
             ("coalesce", "COALESCE"),
         ],
-        _ => panic!("KeyError: {family:?}"),
+        _ => return None,
     };
     table.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
@@ -489,10 +489,11 @@ impl<'a> _Writer<'a> {
 
     /// py: line 281
     pub fn emit(&mut self, text: &str, kind: &str, role: &str, subject: &Subject) -> Raises<()> {
-        let length = i64::try_from(text.len()).expect("a chunk length fits i64");
-        if self.offset + length > self.limit {
-            return Err(Raised::new(SQLSizeLimit::CLASS, "SQL byte limit exceeded."));
-        }
+        let end = i64::try_from(text.len())
+            .ok()
+            .and_then(|length| self.offset.checked_add(length))
+            .filter(|&end| end <= self.limit)
+            .ok_or_else(|| Raised::new(SQLSizeLimit::CLASS, "SQL byte limit exceeded."))?;
         self.chunks.extend_from_slice(text.as_bytes());
         let origins = self.origins(subject);
         self.events.push(Arc::new(RenderingEvent {
@@ -500,10 +501,10 @@ impl<'a> _Writer<'a> {
             role: role.to_owned(),
             subject: subject.clone(),
             start: self.offset,
-            end: self.offset + length,
+            end,
             origins,
         }));
-        self.offset += length;
+        self.offset = end;
         Ok(())
     }
 
@@ -535,7 +536,9 @@ impl<'a> _Writer<'a> {
     pub fn constant(&mut self, value: &Constant) -> Raises<()> {
         let ast = self.ast;
         let nodes = parameters::value_nodes(value);
-        let (leaf, wrappers) = nodes.split_last().expect("value_nodes is never empty");
+        let (leaf, wrappers) = nodes
+            .split_last()
+            .ok_or_else(|| unrenderable("empty constant"))?;
         let mut opened = Vec::new();
         for node in wrappers {
             opened.push((node, self.offset));
@@ -544,7 +547,7 @@ impl<'a> _Writer<'a> {
                 let operator = node
                     .original()
                     .operator(ast)
-                    .expect("AttributeError: a sign has an operator");
+                    .ok_or_else(|| unrenderable("unary operator"))?;
                 self.syntax(&format!("({operator}"), "unary_open", &reference)?;
             } else {
                 self.syntax("CAST(", "anchor_open", &reference)?;
@@ -565,7 +568,7 @@ impl<'a> _Writer<'a> {
                 let token = parameters::literal_token(ast, leaf, self.family());
                 self.emit(&token, "literal", tag, &Subject::from(&literal.site))?;
             }
-            _ => unreachable!("value_nodes ends at a leaf"),
+            _ => return Err(unrenderable("constant leaf")),
         }
         for (node, start) in opened.into_iter().rev() {
             let reference = Subject::from(node.original().r#ref());
@@ -579,7 +582,7 @@ impl<'a> _Writer<'a> {
                     self.syntax(&suffix, "anchor_close", &reference)?;
                     self.enclose("anchor", &reference, start);
                 }
-                _ => unreachable!("only signs and anchors wrap a leaf"),
+                _ => return Err(unrenderable("constant wrapper")),
             }
         }
         Ok(())
@@ -602,13 +605,9 @@ impl<'a> _Writer<'a> {
             Original::Compiled(
                 pietto_plan::_project::project_sql_plan_expressions::CompiledPlanValue::CompiledParameterRead(read),
             ) => read.parameter.tag.clone(),
-            Original::WindowArgument(argument) if argument.parameter.is_some() => argument
-                .parameter
-                .as_ref()
-                .expect("a parameter")
-                .tag
-                .clone(),
-            _ => panic!("AttributeError: a parameter read's original names its parameter"),
+            Original::WindowArgument(argument) => argument
+                .parameter.as_ref().ok_or_else(|| unrenderable("window parameter"))?.tag.clone(),
+            _ => return Err(unrenderable("parameter read")),
         };
         self.emit(&text, "parameter", &tag, &reference)?;
         let storage = &value.realization.storage;
@@ -635,45 +634,24 @@ impl<'a> _Writer<'a> {
         let kind = value.kind.as_str();
         let use_ref = Subject::from(&target.r#use.r#ref());
         if kind == "scalar" {
-            let column = value.column.expect("a scalar read names its column");
-            let (name, _) = rows::block_column(target, column).expect("assert read is not None");
+            let (name, _) = value
+                .column
+                .and_then(|at| rows::block_column(target, at))
+                .ok_or_else(|| unrenderable("scalar read"))?;
             self.syntax("(", "scalar_open", &reference)?;
             self.syntax("SELECT ", "scalar_select", &reference)?;
             self.identifier(&target.symbol.name, "scalar_scope", &use_ref)?;
             self.syntax(".", "scalar_column_qualifier", &reference)?;
             self.identifier(&name, "scalar_column", &reference)?;
-        } else {
+        } else if kind == "exists" {
             self.syntax("EXISTS (", "exists_open", &reference)?;
             self.syntax("SELECT ", "exists_select", &reference)?;
             self.emit(SENTINEL, "literal", "exists_sentinel", &reference)?;
+        } else {
+            return Err(unrenderable("block read kind"));
         }
         self.syntax(" FROM ", &format!("{kind}_from"), &reference)?;
-        match (&target.source, &target.producer) {
-            (Some(source), producer) => {
-                let Producer::Source(bound) = producer else {
-                    panic!("AttributeError: a source read's producer is its bound source")
-                };
-                let relation = Subject::from(&source.r#ref());
-                self.identifier(&bound.namespace, &format!("{kind}_namespace"), &relation)?;
-                self.syntax(".", &format!("{kind}_qualifier"), &relation)?;
-                self.identifier(&bound.name, &format!("{kind}_relation"), &relation)?;
-            }
-            (None, Producer::Unit(unit)) if inline_body(unit) => {
-                // A capturing let is the derived relation of its own read.
-                let producer = Subject::from(&unit.block_ref());
-                self.syntax("(", "inline_open", &producer)?;
-                _unit_select(self, unit)?;
-                self.syntax(")", "inline_close", &producer)?;
-            }
-            (None, Producer::Unit(unit)) => {
-                let producer = Subject::from(&unit.block_ref());
-                let symbol = unit.symbol().expect("a named producer has a symbol");
-                self.identifier(&symbol.name, &format!("{kind}_reference"), &producer)?;
-            }
-            (None, _) => panic!("AttributeError: a block read's producer is a unit"),
-        }
-        self.syntax(" AS ", &format!("{kind}_alias"), &use_ref)?;
-        self.identifier(&target.symbol.name, &format!("{kind}_scope"), &use_ref)?;
+        self.block_producer(target, kind, &use_ref)?;
         if let Some(predicate) = &value.predicate {
             self.syntax(" WHERE ", "exists_where", &reference)?;
             self.scalar(predicate, alias)?;
@@ -681,6 +659,65 @@ impl<'a> _Writer<'a> {
         self.syntax(")", &format!("{kind}_close"), &reference)?;
         self.enclose(kind, &reference, start);
         Ok(())
+    }
+
+    /// A read names a table, a correlated inline body, or a CTE. The caller
+    /// owns the FROM token and any column or predicate around this relation.
+    fn block_producer(
+        &mut self,
+        target: &SQLBlockTarget,
+        kind: &str,
+        use_ref: &Subject,
+    ) -> Raises<()> {
+        match (&target.source, &target.producer) {
+            (Some(source), Producer::Source(bound)) => {
+                let relation = Subject::from(&source.r#ref());
+                self.identifier(&bound.namespace, &format!("{kind}_namespace"), &relation)?;
+                self.syntax(".", &format!("{kind}_qualifier"), &relation)?;
+                self.identifier(&bound.name, &format!("{kind}_relation"), &relation)?;
+            }
+            (None, Producer::Unit(unit)) if inline_body(unit) => {
+                // A capturing let is the derived relation of its own read.
+                let producer = unit_subject(unit)?;
+                self.syntax("(", "inline_open", &producer)?;
+                _unit_select(self, unit)?;
+                self.syntax(")", "inline_close", &producer)?;
+            }
+            (None, Producer::Unit(unit)) => {
+                let producer = unit_subject(unit)?;
+                let symbol = unit
+                    .symbol()
+                    .ok_or_else(|| unrenderable("named producer"))?;
+                self.identifier(&symbol.name, &format!("{kind}_reference"), &producer)?;
+            }
+            _ => return Err(unrenderable("block producer")),
+        }
+        self.syntax(" AS ", &format!("{kind}_alias"), use_ref)?;
+        self.identifier(&target.symbol.name, &format!("{kind}_scope"), use_ref)
+    }
+
+    fn membership_column(
+        target: &SQLBlockTarget,
+        guarded: bool,
+    ) -> Raises<(String, &'static str, Subject)> {
+        let (name, _) =
+            rows::block_read_column(target).ok_or_else(|| unrenderable("membership read"))?;
+        let (role, subject) = match (&target.source, &target.producer) {
+            (Some(source), Producer::Source(_)) => {
+                ("in_source_column", Subject::from(&source.r#ref()))
+            }
+            (None, Producer::Unit(unit)) if inline_body(unit) && !guarded => {
+                ("in_column", Subject::from(&unit_column(unit, 0).terminal))
+            }
+            (None, Producer::Unit(unit)) if !inline_body(unit) => {
+                let [column] = unit.cte_columns() else {
+                    return Err(unrenderable("membership column"));
+                };
+                ("in_column", Subject::from(&column.binding))
+            }
+            _ => return Err(unrenderable("membership producer")),
+        };
+        Ok((name, role, subject))
     }
 
     /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`; the producer
@@ -692,8 +729,8 @@ impl<'a> _Writer<'a> {
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
         let target = &value.target;
-        let column = rows::block_read_column(target);
-        let (Some((name, _)), [operand]) = (column, value.operands.as_slice()) else {
+        let (name, role, subject) = Self::membership_column(target, false)?;
+        let [operand] = value.operands.as_slice() else {
             return Err(Raised::value_error("unrenderable membership read"));
         };
         let use_ref = Subject::from(&target.r#use.r#ref());
@@ -708,40 +745,9 @@ impl<'a> _Writer<'a> {
         self.syntax("SELECT ", "in_select", &reference)?;
         self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
         self.syntax(".", "in_column_qualifier", &use_ref)?;
-        match (&target.source, &target.producer) {
-            (Some(source), producer) => {
-                let Producer::Source(bound) = producer else {
-                    panic!("AttributeError: a source read's producer is its bound source")
-                };
-                let relation = Subject::from(&source.r#ref());
-                self.identifier(&name, "in_source_column", &relation)?;
-                self.syntax(" FROM ", "in_from", &reference)?;
-                self.identifier(&bound.namespace, "in_namespace", &relation)?;
-                self.syntax(".", "in_qualifier", &relation)?;
-                self.identifier(&bound.name, "in_relation", &relation)?;
-            }
-            (None, Producer::Unit(unit)) if inline_body(unit) => {
-                // A capturing let is the derived relation of its own read.
-                let terminal = Subject::from(&unit_column(unit, 0).terminal);
-                let producer = Subject::from(&unit.block_ref());
-                self.identifier(&name, "in_column", &terminal)?;
-                self.syntax(" FROM ", "in_from", &reference)?;
-                self.syntax("(", "inline_open", &producer)?;
-                _unit_select(self, unit)?;
-                self.syntax(")", "inline_close", &producer)?;
-            }
-            (None, Producer::Unit(unit)) => {
-                let binding = Subject::from(&unit.cte_columns()[0].binding);
-                let producer = Subject::from(&unit.block_ref());
-                let symbol = unit.symbol().expect("a named producer has a symbol");
-                self.identifier(&name, "in_column", &binding)?;
-                self.syntax(" FROM ", "in_from", &reference)?;
-                self.identifier(&symbol.name, "in_reference", &producer)?;
-            }
-            (None, _) => panic!("AttributeError: a membership read's producer is a unit"),
-        }
-        self.syntax(" AS ", "in_alias", &use_ref)?;
-        self.identifier(&target.symbol.name, "in_scope", &use_ref)?;
+        self.identifier(&name, role, &subject)?;
+        self.syntax(" FROM ", "in_from", &reference)?;
+        self.block_producer(target, "in", &use_ref)?;
         self.syntax("))", "in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
         Ok(())
@@ -757,12 +763,29 @@ impl<'a> _Writer<'a> {
         let [operand] = value.operands.as_slice() else {
             return Err(Raised::value_error("unrenderable guarded membership read"));
         };
+        // Resolve the one eligible column once. Each of the three reads
+        // still owns its events, in SQL order.
+        let target = &value.target;
+        let use_ref = Subject::from(&target.r#use.r#ref());
+        let (name, role, subject) = Self::membership_column(target, true)?;
+        let read = |w: &mut Self, column: bool| -> Raises<()> {
+            w.emit(SENTINEL, "literal", "not_in_sentinel", &reference)?;
+            w.syntax(" FROM ", "not_in_from", &reference)?;
+            w.block_producer(target, "in", &use_ref)?;
+            if column {
+                w.syntax(" WHERE ", "not_in_where", &reference)?;
+                w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
+                w.syntax(".", "in_column_qualifier", &use_ref)?;
+                w.identifier(&name, role, &subject)?;
+            }
+            Ok(())
+        };
         self.syntax("(NOT EXISTS (SELECT ", "not_in_match_open", &reference)?;
-        self.guarded_read(value, &reference, true)?;
+        read(self, true)?;
         self.syntax(" = ", "not_in_match_equal", &reference)?;
         self.scalar(operand, alias)?;
         self.syntax(") AND NOT EXISTS (SELECT ", "not_in_null_open", &reference)?;
-        self.guarded_read(value, &reference, true)?;
+        read(self, true)?;
         self.syntax(" IS NULL) AND (", "not_in_null_close", &reference)?;
         self.scalar(operand, alias)?;
         self.syntax(
@@ -770,69 +793,31 @@ impl<'a> _Writer<'a> {
             "not_in_empty_open",
             &reference,
         )?;
-        self.guarded_read(value, &reference, false)?;
+        read(self, false)?;
         self.syntax(")))", "not_in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
-        Ok(())
-    }
-
-    /// One read of R1's form: `1 FROM <producer> AS <e>`, then ` WHERE <e>.<c>` when it tests
-    /// the column. A correlated producer has no such form (R1 never certifies one).
-    fn guarded_read(
-        &mut self,
-        value: &SQLBlockRead,
-        reference: &Subject,
-        column: bool,
-    ) -> Raises<()> {
-        let target = &value.target;
-        let use_ref = Subject::from(&target.r#use.r#ref());
-        let Some((name, _)) = rows::block_read_column(target) else {
-            return Err(Raised::value_error("unrenderable guarded membership read"));
-        };
-        self.emit(SENTINEL, "literal", "not_in_sentinel", reference)?;
-        self.syntax(" FROM ", "not_in_from", reference)?;
-        let (role, subject) = match (&target.source, &target.producer) {
-            (Some(source), Producer::Source(bound)) => {
-                let relation = Subject::from(&source.r#ref());
-                self.identifier(&bound.namespace, "in_namespace", &relation)?;
-                self.syntax(".", "in_qualifier", &relation)?;
-                self.identifier(&bound.name, "in_relation", &relation)?;
-                ("in_source_column", relation)
-            }
-            (None, Producer::Unit(unit)) if !inline_body(unit) => {
-                let producer = Subject::from(&unit.block_ref());
-                let symbol = unit.symbol().expect("a named producer has a symbol");
-                self.identifier(&symbol.name, "in_reference", &producer)?;
-                ("in_column", Subject::from(&unit.cte_columns()[0].binding))
-            }
-            _ => return Err(Raised::value_error("unrenderable guarded membership read")),
-        };
-        self.syntax(" AS ", "in_alias", &use_ref)?;
-        self.identifier(&target.symbol.name, "in_scope", &use_ref)?;
-        if column {
-            self.syntax(" WHERE ", "not_in_where", reference)?;
-            self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
-            self.syntax(".", "in_column_qualifier", &use_ref)?;
-            self.identifier(&name, role, &subject)?;
-        }
         Ok(())
     }
 
     /// Cast a typed NULL or the first operand of a widened operation to the
     /// target's signed integer type.
     pub fn operand(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
+        let operand = value
+            .operands
+            .get(position)
+            .ok_or_else(|| unrenderable("operand"))?;
         if rows::null_cast(value, position) {
             let start = self.offset;
             let reference = Subject::from(value.original.original_ref());
             self.syntax("CAST(", "null_cast_open", &reference)?;
-            self.scalar(&value.operands[position], alias)?;
+            self.scalar(operand, alias)?;
             let close = rows::null_cast_close(self.family());
             self.syntax(&close, "null_cast_close", &reference)?;
             self.enclose("null_cast", &reference, start);
             return Ok(());
         }
         if position != 0 || !rows::int8_widened(self.ast, self.family(), value) {
-            return self.scalar(&value.operands[position], alias);
+            return self.scalar(operand, alias);
         }
         let start = self.offset;
         let reference = Subject::from(value.original.original_ref());
@@ -847,7 +832,7 @@ impl<'a> _Writer<'a> {
             )
         };
         self.syntax(rows::INT8_WIDEN[0], open, &reference)?;
-        self.scalar(&value.operands[0], alias)?;
+        self.scalar(operand, alias)?;
         self.syntax(suffix, close, &reference)?;
         self.enclose(role, &reference, start);
         Ok(())
@@ -868,7 +853,7 @@ impl<'a> _Writer<'a> {
             w.syntax(".", "qualifier", &reference)?;
             w.identifier(&read.count, "list_count", &port)
         };
-        if value.operation == "len" {
+        if value.operation == "len" && value.operands.is_empty() {
             count(self)?;
             self.enclose("list_operation", &reference, start);
             return Ok(());
@@ -876,16 +861,18 @@ impl<'a> _Writer<'a> {
         self.syntax("CASE WHEN ", "list_open", &reference)?;
         count(self)?;
         self.syntax(" IS NULL THEN NULL ELSE ", "list_present", &reference)?;
-        let mut operands = value.operands.iter();
-        if value.operation == "sum" {
+        let (summed, test) = match (value.operation.as_str(), value.operands.as_slice()) {
+            ("sum", [term]) => (Some(term), None),
+            ("sum", [term, test]) => (Some(term), Some(test)),
+            ("any", [test]) => (None, Some(test)),
+            _ => return Err(unrenderable("list operation")),
+        };
+        if let Some(summed) = summed {
             self.syntax(
                 "COALESCE((SELECT CAST(SUM(CAST(",
                 "list_sum_open",
                 &reference,
             )?;
-            let summed = operands
-                .next()
-                .expect("StopIteration: a sum has its operand");
             self.scalar(summed, alias)?;
             self.syntax(
                 " AS pg_catalog.int8)) AS pg_catalog.int8)",
@@ -914,30 +901,26 @@ impl<'a> _Writer<'a> {
         let symbol = value
             .symbol
             .as_ref()
-            .expect("AttributeError: a list operation other than len has an alias");
+            .ok_or_else(|| unrenderable("list row alias"))?;
         self.identifier(&symbol.name, "list_rows_scope", &reference)?;
         self.syntax(" (", "list_columns_open", &reference)?;
-        for index in 0..read.arrays.len() {
+        // The column names are ordinal. Resolve the collected terminals once,
+        // in order, rather than cloning the entire list for each column.
+        let group =
+            collecting::original_group(&read.group).ok_or_else(|| unrenderable("list group"))?;
+        let children = group.collect.child_refs();
+        if children.len() != read.arrays.len()
+            || group.lateral.target.named_width() != Some(children.len())
+        {
+            return Err(unrenderable("list column count"));
+        }
+        for (index, child) in children.iter().enumerate() {
             if index > 0 {
                 self.syntax(", ", "separator", &reference)?;
             }
-            let column = rows::list_element_column(value, index as i64);
-            self.identifier(
-                &column.name,
-                "list_column",
-                &Subject::from(&column.terminal),
-            )?;
+            self.identifier(&format!("c{index}"), "list_column", &Subject::from(child))?;
         }
         self.syntax(")", "list_columns_close", &reference)?;
-        let mut test = operands.next();
-        if value.operation == "any" {
-            test = Some(
-                value
-                    .operands
-                    .first()
-                    .expect("StopIteration: any has its test"),
-            );
-        }
         if let Some(test) = test {
             self.syntax(" WHERE ", "list_where", &reference)?;
             self.scalar(test, alias)?;
@@ -953,10 +936,7 @@ impl<'a> _Writer<'a> {
     }
 
     /// `_ClockWriter.scalar` of a `now()` read: the one statement-time parameter.
-    fn clock_read(&mut self, value: &RowValue, index: i64) -> Raises<()> {
-        let RowValue::SQLOperation(operation) = value else {
-            unreachable!("now() is a scalar call")
-        };
+    fn clock_read(&mut self, operation: &SQLOperation, index: i64) -> Raises<()> {
         let start = self.offset;
         let reference = Subject::from(operation.original.original_ref());
         self.syntax(&format!("CAST(${index}"), "scalar_call_open", &reference)?;
@@ -970,9 +950,10 @@ impl<'a> _Writer<'a> {
     /// py: line 563: one admitted tree; a reference with its own scope reads that relation.
     pub fn scalar(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
         if let Some(index) = self.clock_index
+            && let RowValue::SQLOperation(operation) = value
             && now(value)
         {
-            return self.clock_read(value, index);
+            return self.clock_read(operation, index);
         }
         let start = self.offset;
         let value = match value {
@@ -1026,27 +1007,30 @@ impl<'a> _Writer<'a> {
         let ast = self.ast;
         let family = self.family();
         let reference = Subject::from(value.original.original_ref());
-        let operands = &value.operands;
+        let operands = value.operands.as_slice();
         let tag = value.realization.tag.as_str();
-        match value.kind.as_str() {
-            "sign" => {
-                let operator = expression_operator(ast, &value.original);
+        let (left, right) = match (value.kind.as_str(), operands) {
+            ("sign", [_]) => {
+                let operator = value
+                    .original
+                    .operator(ast)
+                    .ok_or_else(|| unrenderable("operator"))?;
                 self.syntax(&format!("({operator}"), "unary_open", &reference)?;
                 self.operand(value, 0, alias)?;
                 self.syntax(")", "unary_close", &reference)?;
                 self.enclose("unary", &reference, start);
                 return Ok(());
             }
-            "not" => {
+            ("not", [operand]) => {
                 self.syntax("(NOT ", "not_open", &reference)?;
-                self.scalar(&operands[0], alias)?;
+                self.scalar(operand, alias)?;
                 self.syntax(")", "not_close", &reference)?;
                 self.enclose("not", &reference, start);
                 return Ok(());
             }
-            "null_test" => {
+            ("null_test", [operand]) => {
                 self.syntax("(", "is_null_open", &reference)?;
-                self.scalar(&operands[0], alias)?;
+                self.scalar(operand, alias)?;
                 let test = if value.original.negated(ast) {
                     " IS NOT NULL"
                 } else {
@@ -1057,40 +1041,40 @@ impl<'a> _Writer<'a> {
                 self.enclose("is_null", &reference, start);
                 return Ok(());
             }
-            "between" => {
+            ("between", [operand, low, high]) => {
                 self.syntax("(", "between_open", &reference)?;
-                self.scalar(&operands[0], alias)?;
+                self.scalar(operand, alias)?;
                 self.syntax(" BETWEEN ", "between_operator", &reference)?;
-                self.scalar(&operands[1], alias)?;
+                self.scalar(low, alias)?;
                 self.syntax(" AND ", "between_separator", &reference)?;
-                self.scalar(&operands[2], alias)?;
+                self.scalar(high, alias)?;
                 self.syntax(")", "between_close", &reference)?;
                 self.enclose("between", &reference, start);
                 return Ok(());
             }
-            "scalar_call" => return self.scalar_call(value, alias, start),
-            "conditional" => {
+            ("scalar_call", _) => return self.scalar_call(value, alias, start),
+            ("conditional", [yes, test, no]) => {
                 self.syntax("(CASE WHEN ", "conditional_open", &reference)?;
-                self.scalar(&operands[1], alias)?;
+                self.scalar(test, alias)?;
                 self.syntax(" THEN ", "conditional_then", &reference)?;
-                self.scalar(&operands[0], alias)?;
+                self.scalar(yes, alias)?;
                 self.syntax(" ELSE ", "conditional_else", &reference)?;
-                self.scalar(&operands[2], alias)?;
+                self.scalar(no, alias)?;
                 self.syntax(" END)", "conditional_close", &reference)?;
                 self.enclose("conditional", &reference, start);
                 return Ok(());
             }
-            "membership" => {
+            ("membership", [operand, rest @ ..]) => {
                 let negated = value.original.negated(ast);
-                if operands.len() == 1 {
+                if rest.is_empty() {
                     let constant = if negated { "TRUE" } else { "FALSE" };
                     self.syntax(constant, "membership_constant", &reference)?;
                 } else {
                     self.syntax("(", "membership_open", &reference)?;
-                    self.scalar(&operands[0], alias)?;
+                    self.scalar(operand, alias)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syntax(operator, "membership_operator", &reference)?;
-                    for (position, operand) in operands[1..].iter().enumerate() {
+                    for (position, operand) in rest.iter().enumerate() {
                         if position > 0 {
                             self.syntax(", ", "membership_separator", &reference)?;
                         }
@@ -1101,7 +1085,7 @@ impl<'a> _Writer<'a> {
                 self.enclose("membership", &reference, start);
                 return Ok(());
             }
-            "cast" => {
+            ("cast", [operand]) => {
                 let physical = match (tag, family) {
                     ("Float", "postgres") => "pg_catalog.float8",
                     ("Float", _) => "DOUBLE",
@@ -1113,7 +1097,7 @@ impl<'a> _Writer<'a> {
                     "cast_open",
                     &reference,
                 )?;
-                self.scalar(&operands[0], alias)?;
+                self.scalar(operand, alias)?;
                 let close = if text {
                     format!(" AS {physical}) COLLATE \"C\")")
                 } else {
@@ -1123,15 +1107,19 @@ impl<'a> _Writer<'a> {
                 self.enclose("cast", &reference, start);
                 return Ok(());
             }
-            _ => {}
-        }
-        let operator = expression_operator(ast, &value.original);
+            ("logical" | "arithmetic" | "comparison", [left, right]) => (left, right),
+            _ => return Err(unrenderable("operation")),
+        };
+        let operator = value
+            .original
+            .operator(ast)
+            .ok_or_else(|| unrenderable("operator"))?;
         if value.kind == "comparison" && matches!(operator, "like" | "not like") {
             self.syntax("(", "comparison_open", &reference)?;
-            self.scalar(&operands[0], alias)?;
-            let token = operator_token(ast, value);
+            self.scalar(left, alias)?;
+            let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
             self.syntax(&token, "comparison_operator", &reference)?;
-            self.scalar(&operands[1], alias)?;
+            self.scalar(right, alias)?;
             self.syntax(" ESCAPE '!'", "comparison_escape", &reference)?;
             self.syntax(")", "comparison_close", &reference)?;
             self.enclose("comparison", &reference, start);
@@ -1141,9 +1129,9 @@ impl<'a> _Writer<'a> {
         if value.kind == "arithmetic" && operator == "%" && tag == "Float" && family == "postgres" {
             use pietto_observe::_project::project_sql_emission_portable_schema::FLOAT_REMAINDER_TOKENS as T;
             self.syntax(T[0], "float_remainder_open", &reference)?;
-            self.scalar(&operands[0], alias)?;
+            self.scalar(left, alias)?;
             self.syntax(T[1], "float_remainder_between", &reference)?;
-            self.scalar(&operands[1], alias)?;
+            self.scalar(right, alias)?;
             self.syntax(T[2], "float_remainder_close", &reference)?;
             self.enclose("binary", &reference, start);
             return Ok(());
@@ -1175,7 +1163,7 @@ impl<'a> _Writer<'a> {
             };
             self.syntax("CAST((", "decimal_arithmetic_open", &reference)?;
             self.operand(value, 0, alias)?;
-            let token = operator_token(ast, value);
+            let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
             self.syntax(&token, "arithmetic_operator", &reference)?;
             self.operand(value, 1, alias)?;
             self.syntax(
@@ -1201,10 +1189,10 @@ impl<'a> _Writer<'a> {
             .iter()
             .find(|(kind, _)| *kind == value.kind)
             .map(|(_, roles)| *roles)
-            .unwrap_or_else(|| panic!("KeyError: {:?}", value.kind));
+            .ok_or_else(|| unrenderable("operation"))?;
         self.syntax("(", roles[0], &reference)?;
         self.operand(value, 0, alias)?;
-        let token = operator_token(ast, value);
+        let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
         self.syntax(&token, roles[1], &reference)?;
         self.operand(value, 1, alias)?;
         self.syntax(")", roles[2], &reference)?;
@@ -1221,7 +1209,10 @@ impl<'a> _Writer<'a> {
         let name = value
             .original
             .callee_name()
-            .expect("AttributeError: a scalar call names its callee");
+            .ok_or_else(|| unrenderable("scalar call"))?;
+        if !matches!(family, "postgres" | "mysql") {
+            return Err(unrenderable("scalar call"));
+        }
         let spelling = call_spelling(family, name);
         let postgres = family == "postgres";
         match name {
@@ -1237,7 +1228,7 @@ impl<'a> _Writer<'a> {
                 self.syntax(opening, "scalar_call_open", &reference)?;
                 self.syntax(")", "scalar_call_close", &reference)?;
             }
-            "round" if family == "mysql" && tag == "Decimal" => {
+            "round" if family == "mysql" && tag == "Decimal" && matches!(operands.len(), 1 | 2) => {
                 // MySQL infers a different scale when digits is a placeholder.
                 // Anchor the exact static width after rounding in both policies.
                 let (p, s) = rows::_decimal_parameters(family, &value.realization)
@@ -1351,7 +1342,7 @@ impl<'a> _Writer<'a> {
                 } else if !postgres {
                     return Err(unrenderable("scalar call"));
                 }
-                if operands.len() != positions.iter().max().expect("positions") + 1 {
+                if operands.len() != if name == "lpad" { 3 } else { 2 } {
                     return Err(unrenderable("scalar call"));
                 }
                 for (index, text) in texts.iter().enumerate() {
@@ -1363,8 +1354,13 @@ impl<'a> _Writer<'a> {
                         "scalar_call_separator"
                     };
                     self.syntax(text, role, &reference)?;
-                    if index < positions.len() {
-                        self.scalar(&operands[positions[index]], alias)?;
+                    if let Some(&position) = positions.get(index) {
+                        self.scalar(
+                            operands
+                                .get(position)
+                                .ok_or_else(|| unrenderable("scalar call"))?,
+                            alias,
+                        )?;
                     }
                 }
             }
@@ -1409,10 +1405,13 @@ impl<'a> _Writer<'a> {
                 }
             }
             "substr" => {
+                let [text, start, length] = operands.as_slice() else {
+                    return Err(unrenderable("scalar call"));
+                };
                 let opening = if postgres { "substring(" } else { "SUBSTRING(" };
                 self.syntax(opening, "scalar_call_open", &reference)?;
-                self.scalar(&operands[0], alias)?;
-                for (position, separator) in [(1, " FROM "), (2, " FOR ")] {
+                self.scalar(text, alias)?;
+                for (operand, separator) in [(start, " FROM "), (length, " FOR ")] {
                     self.syntax(
                         if postgres { separator } else { ", " },
                         "scalar_call_separator",
@@ -1421,7 +1420,7 @@ impl<'a> _Writer<'a> {
                     if postgres {
                         self.syntax("CAST(", "scalar_call_index_cast_open", &reference)?;
                     }
-                    self.scalar(&operands[position], alias)?;
+                    self.scalar(operand, alias)?;
                     if postgres {
                         self.syntax(
                             " AS pg_catalog.int4)",
@@ -1433,9 +1432,12 @@ impl<'a> _Writer<'a> {
                 self.syntax(")", "scalar_call_close", &reference)?;
             }
             "len" => {
-                let spelling = spelling.expect("assert spelling is not None");
+                let [text] = operands.as_slice() else {
+                    return Err(unrenderable("scalar call"));
+                };
+                let spelling = spelling.ok_or_else(|| unrenderable("length"))?;
                 self.syntax(&format!("CAST({spelling}("), "scalar_call_open", &reference)?;
-                self.scalar(&operands[0], alias)?;
+                self.scalar(text, alias)?;
                 let cast = if postgres {
                     "pg_catalog.int8"
                 } else {
@@ -1444,13 +1446,16 @@ impl<'a> _Writer<'a> {
                 self.syntax(&format!(") AS {cast})"), "scalar_call_close", &reference)?;
             }
             "date_of" => {
+                let [date] = operands.as_slice() else {
+                    return Err(unrenderable("scalar call"));
+                };
                 if postgres {
                     self.syntax("CAST(", "scalar_call_open", &reference)?;
-                    self.scalar(&operands[0], alias)?;
+                    self.scalar(date, alias)?;
                     self.syntax(" AS date)", "scalar_call_close", &reference)?;
                 } else {
                     self.syntax("DATE(", "scalar_call_open", &reference)?;
-                    self.scalar(&operands[0], alias)?;
+                    self.scalar(date, alias)?;
                     self.syntax(")", "scalar_call_close", &reference)?;
                 }
             }
@@ -1518,13 +1523,16 @@ impl<'a> _Writer<'a> {
                 }
             }
             "sign" | "year" | "month" | "day" | "hour" | "minute" => {
+                let [operand] = operands.as_slice() else {
+                    return Err(unrenderable("scalar call"));
+                };
                 if postgres && name != "sign" {
                     self.syntax(
                         &format!("CAST(EXTRACT({} FROM ", name.to_uppercase()),
                         "scalar_call_open",
                         &reference,
                     )?;
-                    self.scalar(&operands[0], alias)?;
+                    self.scalar(operand, alias)?;
                     self.syntax(") AS pg_catalog.int8)", "scalar_call_close", &reference)?;
                 } else {
                     let function = if family == "mysql" {
@@ -1538,7 +1546,7 @@ impl<'a> _Writer<'a> {
                         "SIGNED"
                     };
                     self.syntax(&format!("CAST({function}("), "scalar_call_open", &reference)?;
-                    self.scalar(&operands[0], alias)?;
+                    self.scalar(operand, alias)?;
                     self.syntax(&format!(") AS {cast})"), "scalar_call_close", &reference)?;
                 }
             }
@@ -1623,33 +1631,42 @@ pub fn _ranked_value(
     w.syntax(".", "aggregate_rank_qualifier", &reference)?;
     w.identifier(rank, "rank_column", &reference)?;
     w.syntax(" = 1 THEN ", "aggregate_rank_then", &reference)?;
-    w.scalar(argument(column), alias)?;
+    w.scalar(argument(column)?, alias)?;
     w.syntax(" END", "aggregate_rank_close", &reference)?;
     w.syntax(")", "aggregate_close", &reference)?;
     w.enclose("aggregate", &reference, start);
     Ok(())
 }
 
+fn aggregate_direction(function: &str, direction: &str) -> Raises<(String, String)> {
+    if !matches!(direction, "asc" | "desc") {
+        return Err(unrenderable("aggregate direction"));
+    }
+    Ok(grouping::rendered_direction(function, direction))
+}
+
 /// `column.argument` where Python reads it unchecked.
-fn argument(column: &AggregateValueColumn) -> &RowValue {
+fn argument(column: &AggregateValueColumn) -> Raises<&RowValue> {
     column
         .argument
         .as_ref()
-        .expect("an aggregate with this shape has an argument")
+        .ok_or_else(|| unrenderable("aggregate argument"))
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1176`: MySQL's ranked derived table
 /// (Phase77 S13): the columns the aggregation reads, then one ROW_NUMBER per `first` or
 /// `last` over its group's rows in its own order, over the body's own scan.
-pub fn _ranked_rows(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<()> {
-    let stage = body
-        .aggregation
-        .as_ref()
-        .expect("a ranked body has its aggregation");
+fn ranked_rows(
+    w: &mut _Writer<'_>,
+    body: &RowBody,
+    alias: &str,
+    stage: &AggregateStage,
+    layout: &grouping::RankedLayout,
+) -> Raises<()> {
     let reference = Subject::from(&stage.aggregation.r#ref());
-    let (listed, ranks) = grouping::ranked_layout(stage);
+    w.syntax(" FROM ", "from", &reference)?;
     w.syntax("(SELECT ", "rank_open", &reference)?;
-    for (position, read) in listed.iter().enumerate() {
+    for (position, read) in layout.listed.iter().enumerate() {
         if position > 0 {
             w.syntax(", ", "rank_separator", &reference)?;
         }
@@ -1661,7 +1678,7 @@ pub fn _ranked_rows(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<
             &Subject::from(&read.terminal),
         )?;
     }
-    for (column, name) in &ranks {
+    for (column, name) in &layout.ranks {
         let subject = Subject::from(&column.aggregate.r#ref());
         w.syntax(", ", "rank_separator", &subject)?;
         w.syntax("ROW_NUMBER() OVER (", "aggregate_rank_window", &subject)?;
@@ -1672,7 +1689,7 @@ pub fn _ranked_rows(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<
                     w.syntax(", ", "aggregate_rank_separator", &subject)?;
                 }
                 let StageKey::Key(key) = key else {
-                    panic!("AttributeError: a nested key has no read column")
+                    return Err(unrenderable("ranked key"));
                 };
                 w.identifier(alias, "rank_partition_scope", &subject)?;
                 w.syntax(".", "aggregate_rank_partition_qualifier", &subject)?;
@@ -1690,7 +1707,7 @@ pub fn _ranked_rows(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raises<
                 w.syntax(", ", "aggregate_rank_separator", &subject)?;
             }
             w.scalar(&item.value, alias)?;
-            let (text, role) = grouping::rendered_direction(&column.function, &item.direction);
+            let (text, role) = aggregate_direction(&column.function, &item.direction)?;
             w.syntax(&text, &role, &subject)?;
         }
         w.syntax(") AS ", "aggregate_rank_alias", &subject)?;
@@ -1747,7 +1764,7 @@ pub fn _aggregate_value(
             w.syntax("CASE WHEN ", "aggregate_filter_open", &reference)?;
             w.scalar(test, alias)?;
             w.syntax(" THEN ", "aggregate_filter_then", &reference)?;
-            w.scalar(argument(column), alias)?;
+            w.scalar(argument(column)?, alias)?;
             w.syntax(" END", "aggregate_filter_close", &reference)
         })?;
         w.syntax(", 0)", "aggregate_zero_close", &reference)?;
@@ -1758,7 +1775,7 @@ pub fn _aggregate_value(
         if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
             return Err(unrenderable("MySQL sum"));
         }
-        sum_guard(w, &reference, &mut |w| w.scalar(argument(column), alias))?;
+        sum_guard(w, &reference, &mut |w| w.scalar(argument(column)?, alias))?;
         w.enclose("aggregate", &reference, start);
         return Ok(());
     }
@@ -1809,7 +1826,7 @@ pub fn _aggregate_value(
                 return Err(unrenderable("conditional sum"));
             };
             w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
-            w.scalar(argument(column), alias)?;
+            w.scalar(argument(column)?, alias)?;
             w.syntax(
                 &format!(" AS {cast})"),
                 "aggregate_argument_cast_close",
@@ -1828,7 +1845,7 @@ pub fn _aggregate_value(
         {
             return Err(unrenderable("ordered aggregate"));
         }
-        w.scalar(argument(column), alias)?;
+        w.scalar(argument(column)?, alias)?;
         if let Some(delimiter) = &column.delimiter {
             w.syntax(", ", "aggregate_separator", &reference)?;
             w.scalar(delimiter, alias)?;
@@ -1839,13 +1856,13 @@ pub fn _aggregate_value(
                 w.syntax(", ", "aggregate_order_separator", &reference)?;
             }
             w.scalar(&item.value, alias)?;
-            let (text, role) = grouping::rendered_direction(function, &item.direction);
+            let (text, role) = aggregate_direction(function, &item.direction)?;
             w.syntax(&text, &role, &reference)?;
         }
     } else if function == "count_distinct_tuple" {
         // COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END), on
         // MySQL its own COUNT(DISTINCT a, b): a row with any NULL field counts nothing.
-        let members: Vec<&RowValue> = std::iter::once(argument(column))
+        let members: Vec<&RowValue> = std::iter::once(argument(column)?)
             .chain(&column.extra_arguments)
             .collect();
         if !column.distinct
@@ -1898,7 +1915,7 @@ pub fn _aggregate_value(
         }
         w.syntax(") WITHIN GROUP (ORDER BY ", "aggregate_within", &reference)?;
         w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
-        w.scalar(argument(column), alias)?;
+        w.scalar(argument(column)?, alias)?;
         w.syntax(
             &format!(" AS {cast})"),
             "aggregate_argument_cast_close",
@@ -1907,7 +1924,7 @@ pub fn _aggregate_value(
     } else if rows::mysql_counted_operation(family, column) {
         let [(opening, opened), (closing, closed)] = rows::MYSQL_COUNTED_OPERATION;
         w.syntax(opened, opening, &reference)?;
-        w.scalar(argument(column), alias)?;
+        w.scalar(argument(column)?, alias)?;
         w.syntax(closed, closing, &reference)?;
     } else {
         if column.distinct {
@@ -1916,7 +1933,7 @@ pub fn _aggregate_value(
         if column.argument_cast.is_some() {
             w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
         }
-        w.scalar(argument(column), alias)?;
+        w.scalar(argument(column)?, alias)?;
         if let Some(cast) = &column.argument_cast {
             w.syntax(
                 &format!(" AS {cast})"),
@@ -1987,10 +2004,10 @@ pub fn _window_specification(
             w.identifier(alias, "window_order_scope", &terminal)?;
             w.syntax(".", "window_order_qualifier", reference)?;
             w.identifier(&item.read.name, "window_order_column", &terminal)?;
-            let direction = if item.direction == "asc" {
-                " ASC"
-            } else {
-                " DESC"
+            let direction = match item.direction.as_str() {
+                "asc" => " ASC",
+                "desc" => " DESC",
+                _ => return Err(unrenderable("window order direction")),
             };
             w.syntax(direction, "window_order_direction", reference)?;
         }
@@ -2003,7 +2020,7 @@ pub fn _window_specification(
             .iter()
             .find(|(unit, _)| *unit == frame.unit)
             .map(|(_, spelling)| *spelling)
-            .unwrap_or_else(|| panic!("KeyError: {:?}", frame.unit));
+            .ok_or_else(|| unrenderable("window frame unit"))?;
         w.syntax(&format!("{unit} BETWEEN "), "window_frame_unit", reference)?;
         w.syntax(&frame.start.1, "window_frame_start", reference)?;
         w.syntax(" AND ", "window_frame_and", reference)?;
@@ -2051,7 +2068,7 @@ pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) ->
         .iter()
         .find(|(function, _)| *function == column.function)
         .map(|(_, spelling)| *spelling)
-        .unwrap_or_else(|| panic!("KeyError: {:?}", column.function));
+        .ok_or_else(|| unrenderable("window function"))?;
     w.syntax(&format!("{spelling}("), "window_open", &reference)?;
     if column.function == "count" && column.arguments.is_empty() {
         // count() counts every row of the frame, as COUNT(*) does.
@@ -2094,7 +2111,7 @@ pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) ->
             let literal = argument
                 .literal
                 .as_ref()
-                .expect("assert argument.literal is not None");
+                .ok_or_else(|| unrenderable("window argument"))?;
             w.emit(literal, "literal", "window_argument_literal", &reference)?;
         }
     }
@@ -2137,8 +2154,8 @@ fn export_subject(column: &RowColumn) -> Subject {
 }
 
 /// `column.label` of one stage column.
-fn column_label(column: &RowColumn) -> &str {
-    match column {
+fn column_label(column: &RowColumn) -> Raises<&str> {
+    Ok(match column {
         RowColumn::Carry(c) => &c.label,
         RowColumn::Value(c) => &c.label,
         RowColumn::AggregateKey(c) => &c.label,
@@ -2147,9 +2164,9 @@ fn column_label(column: &RowColumn) -> &str {
         RowColumn::Window(c) => &c.label,
         RowColumn::WindowProjection(c) => &c.label,
         RowColumn::Collect(_) | RowColumn::ResultGroup(_) => {
-            unreachable!("a nested group writes its carriers' labels")
+            return Err(unrenderable("nested column label"));
         }
-    }
+    })
 }
 
 /// Compute each SUM and its frame once. Repeating a ROWS window in the
@@ -2162,7 +2179,7 @@ fn window_guard_projection(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> 
         if index != 0 {
             w.syntax(", ", "separator", &export)?;
         }
-        let label = column_label(column);
+        let label = column_label(column)?;
         let read = |w: &mut _Writer<'_>| {
             w.identifier(alias, "checked_scope", &export)?;
             w.syntax(".", "checked_qualifier", &export)?;
@@ -2201,11 +2218,13 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
     if guarded {
         window_guard_projection(w, body, alias)?;
     }
-    let stage = body.aggregation.as_deref();
-    let ranked = grouping::ranked_body(w.family(), stage);
-    let ranks: Vec<(Arc<AggregateValueColumn>, String)> = match stage {
-        Some(stage) if ranked => grouping::ranked_layout(stage).1,
-        _ => Vec::new(),
+    let ranked = match body.aggregation.as_deref() {
+        Some(stage) if grouping::ranked_body(w.family(), Some(stage)) => {
+            let layout =
+                grouping::ranked_layout(stage).ok_or_else(|| unrenderable("ranked aggregation"))?;
+            Some((stage, layout))
+        }
+        _ => None,
     };
     w.syntax("SELECT ", "select", &Subject::from(&body.block.r#ref()))?;
     for (position, column) in body.columns.iter().enumerate() {
@@ -2255,7 +2274,12 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 )?;
             }
             RowColumn::AggregateValue(c) => {
-                match ranks.iter().find(|(ranked, _)| Arc::ptr_eq(ranked, c)) {
+                match ranked.as_ref().and_then(|(_, layout)| {
+                    layout
+                        .ranks
+                        .iter()
+                        .find(|(ranked, _)| Arc::ptr_eq(ranked, c))
+                }) {
                     Some((_, rank)) => _ranked_value(w, c, alias, rank)?,
                     None => _aggregate_value(w, c, alias)?,
                 }
@@ -2273,12 +2297,10 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
             RowColumn::Value(c) => w.scalar(&c.value, alias)?,
         }
         w.syntax(" AS ", "alias", &export)?;
-        w.identifier(column_label(column), "label", &export)?;
+        w.identifier(column_label(column)?, "label", &export)?;
     }
-    if ranked {
-        let stage = stage.expect("a ranked body has its aggregation");
-        w.syntax(" FROM ", "from", &Subject::from(&stage.aggregation.r#ref()))?;
-        _ranked_rows(w, body, alias)?;
+    if let Some((stage, layout)) = ranked {
+        ranked_rows(w, body, alias, stage, &layout)?;
     } else {
         _scan_from(w, scan, alias)?;
     }
@@ -2309,9 +2331,12 @@ pub fn _scan_from(w: &mut _Writer<'_>, scan: &Scan, alias: &str) -> Raises<()> {
             w.identifier(alias, "relation_scope", &use_ref)
         }
         Scan::Named(scan) => {
-            let reference = Subject::from(&scan.body.block_ref());
+            let reference = unit_subject(&scan.body)?;
             let use_ref = Subject::from(&scan.r#use.r#ref());
-            let symbol = scan.body.symbol().expect("a named body has a symbol");
+            let symbol = scan
+                .body
+                .symbol()
+                .ok_or_else(|| unrenderable("named body"))?;
             w.syntax(" FROM ", "from", &reference)?;
             w.identifier(&symbol.name, "cte_reference", &reference)?;
             w.syntax(" AS ", "alias", &use_ref)?;
@@ -2338,13 +2363,13 @@ pub fn _scan_from(w: &mut _Writer<'_>, scan: &Scan, alias: &str) -> Raises<()> {
                     .body
                     .symbol
                     .as_ref()
-                    .expect("a named stage has a symbol");
+                    .ok_or_else(|| unrenderable("named stage"))?;
                 w.identifier(&symbol.name, "stage_reference", &reference)?;
             }
             w.syntax(" AS ", "alias", &block)?;
             w.identifier(alias, "stage_scope", &block)
         }
-        Scan::Result(_) => panic!("AssertionError: a row body scans no result use"),
+        Scan::Result(_) => Err(unrenderable("result scan in a row body")),
     }
 }
 
@@ -2422,7 +2447,13 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
     use crate::py::ResultColumnOrResultGroupColumn as R;
     let scan = &body.scan;
     let alias = scan.symbol.name.as_str();
-    let reference = Subject::from(&body.boundaries[0].r#ref());
+    let reference = Subject::from(
+        &body
+            .boundaries
+            .first()
+            .ok_or_else(|| unrenderable("result boundary"))?
+            .r#ref(),
+    );
     w.syntax("SELECT ", "select", &reference)?;
     // Phase88 88A R3 (`docs/language.md`, Rewrite rules): a DISTINCT over input already
     // distinct, the site of an R3 record of the request's checked rewrite, is a plain SELECT.
@@ -2492,7 +2523,7 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
             .body
             .symbol
             .as_ref()
-            .expect("a named stage has a symbol");
+            .ok_or_else(|| unrenderable("named stage"))?;
         w.identifier(&symbol.name, "stage_reference", &reference)?;
     }
     let boundary = Subject::from(&scan.boundary.r#ref());
@@ -2518,7 +2549,7 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
                 &Subject::from(&item.read.terminal),
             )?;
             w.syntax(
-                &format!(" {}", direction(&item.direction)),
+                &format!(" {}", direction(&item.direction)?),
                 "order_direction",
                 &reference,
             )?;
@@ -2539,12 +2570,12 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
 }
 
 /// `resulting.DIRECTIONS[direction]`.
-fn direction(direction: &str) -> &'static str {
+fn direction(direction: &str) -> Raises<&'static str> {
     resulting::DIRECTIONS
         .iter()
         .find(|(d, _)| *d == direction)
         .map(|(_, spelling)| *spelling)
-        .unwrap_or_else(|| panic!("KeyError: {direction:?}"))
+        .ok_or_else(|| unrenderable("order direction"))
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1743`: a nested group's count and arrays,
@@ -2593,7 +2624,7 @@ pub fn _ordinal(w: &mut _Writer<'_>, ordinal: &CollectOrdinal) -> Raises<()> {
         w.syntax(".", "order_qualifier", &item_ref)?;
         w.identifier(name, "order_column", &Subject::from(&item.read.terminal))?;
         w.syntax(
-            &format!(" {}", direction(item_direction)),
+            &format!(" {}", direction(item_direction)?),
             "order_direction",
             &item_ref,
         )?;
@@ -2610,7 +2641,7 @@ pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises
     let reference = Subject::from(&lateral.collect.r#ref());
     let target = &lateral.target;
     let Producer::Unit(unit) = &target.producer else {
-        panic!("AttributeError: a Collect reads a unit")
+        return Err(unrenderable("collect producer"));
     };
     let use_ref = Subject::from(&target.r#use.r#ref());
     let scope = target.symbol.name.as_str();
@@ -2639,11 +2670,9 @@ pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises
         w.syntax("(", "distinct_wrapper_open", &reference)?;
         w.syntax("SELECT ", "select", &reference)?;
         // Each wrapper column is labelled with the name its array reads.
-        assert_eq!(
-            lateral.arrays.len(),
-            lateral.sources.len(),
-            "zip(strict=True)"
-        );
+        if lateral.arrays.len() != lateral.sources.len() {
+            return Err(unrenderable("collect wrapper width"));
+        }
         for (position, ((child, read, _, _), source)) in
             lateral.arrays.iter().zip(&lateral.sources).enumerate()
         {
@@ -2662,14 +2691,16 @@ pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises
         _ordinal(w, &lateral.ordinal)?;
         w.syntax(" FROM ", "from", &reference)?;
     }
-    let block = Subject::from(&unit.block_ref());
+    let block = unit_subject(unit)?;
     if inline_body(unit) {
         // A captured let is the derived relation of its own read.
         w.syntax("(", "inline_open", &block)?;
         _unit_select(w, unit)?;
         w.syntax(")", "inline_close", &block)?;
     } else {
-        let symbol = unit.symbol().expect("a named producer has a symbol");
+        let symbol = unit
+            .symbol()
+            .ok_or_else(|| unrenderable("named producer"))?;
         w.identifier(&symbol.name, "collect_reference", &block)?;
     }
     if let Some(wrapper) = &lateral.wrapper {
@@ -2761,8 +2792,18 @@ pub fn _set_operand_select(
     let alias = operand.symbol.name.as_str();
     w.syntax("(", "set_operand_open", &reference)?;
     w.syntax("SELECT ", "select", &reference)?;
-    for (position, column) in operand.columns.iter().enumerate() {
-        let subject = Subject::from(&operand.inputs[position].r#ref());
+    if operand.columns.len() != operand.inputs.len() || operand.columns.len() != unit.columns.len()
+    {
+        return Err(unrenderable("set operand width"));
+    }
+    for (position, ((column, input), output)) in operand
+        .columns
+        .iter()
+        .zip(&operand.inputs)
+        .zip(&unit.columns)
+        .enumerate()
+    {
+        let subject = Subject::from(&input.r#ref());
         if position > 0 {
             w.syntax(", ", "separator", &subject)?;
         }
@@ -2774,7 +2815,6 @@ pub fn _set_operand_select(
             &Subject::from(&column.terminal),
         )?;
         w.syntax(" AS ", "alias", &subject)?;
-        let output = &unit.columns[position];
         w.identifier(
             &output.label,
             "label",
@@ -2787,21 +2827,19 @@ pub fn _set_operand_select(
             let source = operand
                 .source
                 .as_ref()
-                .expect("a source operand has its binding");
+                .ok_or_else(|| unrenderable("set operand source"))?;
             let relation = Subject::from(&source.r#ref());
             w.identifier(&bound.namespace, "set_namespace", &relation)?;
             w.syntax(".", "set_qualifier", &relation)?;
             w.identifier(&bound.name, "set_relation", &relation)?;
         }
         Producer::Unit(producer) => {
-            let symbol = producer.symbol().expect("a named producer has a symbol");
-            w.identifier(
-                &symbol.name,
-                "set_reference",
-                &Subject::from(&producer.block_ref()),
-            )?;
+            let symbol = producer
+                .symbol()
+                .ok_or_else(|| unrenderable("named producer"))?;
+            w.identifier(&symbol.name, "set_reference", &unit_subject(producer)?)?;
         }
-        Producer::Unnest(_) => panic!("AttributeError: a SET operand reads no unnest"),
+        Producer::Unnest(_) => return Err(unrenderable("set operand producer")),
     }
     w.syntax(" AS ", "set_alias", &reference)?;
     w.identifier(alias, "set_scope", &reference)?;
@@ -2820,7 +2858,11 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
     for _ in 0..count.saturating_sub(2) {
         w.syntax("(", "set_fold_open", &reference)?;
     }
-    _set_operand_select(w, unit, &unit.operands[0])?;
+    let first = unit
+        .operands
+        .first()
+        .ok_or_else(|| unrenderable("empty set"))?;
+    _set_operand_select(w, unit, first)?;
     for (position, operand) in unit.operands.iter().enumerate().skip(1) {
         w.syntax(&operator, "set_operator", &reference)?;
         _set_operand_select(w, unit, operand)?;
@@ -2875,7 +2917,9 @@ pub fn _values_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
         }
         let open = if family == "postgres" { "(" } else { "ROW(" };
         w.syntax(open, "values_row_open", &reference)?;
-        assert_eq!(row.len(), unit.columns.len(), "zip(strict=True)");
+        if row.len() != unit.columns.len() {
+            return Err(unrenderable("VALUES row width"));
+        }
         for (position, (column, value)) in unit.columns.iter().zip(row).enumerate() {
             let subject = Subject::from(&column.source.r#ref());
             if position > 0 {
@@ -2911,7 +2955,7 @@ pub fn _values_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
 pub fn _function_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
     let reference = Subject::from(&unit.body.r#ref());
     let [column] = unit.columns.as_slice() else {
-        panic!("ValueError: a table function has one column")
+        return Err(unrenderable("table function width"));
     };
     let subject = Subject::from(&column.source.r#ref());
     let binding = unit.scope.name.as_str();
@@ -2950,21 +2994,27 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
     }
 }
 
+fn unit_subject(unit: &Unit) -> Raises<Subject> {
+    let block = unit
+        .checked_block_ref()
+        .ok_or_else(|| unrenderable("result boundary"))?;
+    Ok(Subject::from(&block))
+}
+
 /// The ordered CTE units, then the selected body, under one `WITH`.
 fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
-    let (final_body, cte_units) = units.split_last().expect("a query has its final body");
+    let (final_body, cte_units) = units
+        .split_last()
+        .ok_or_else(|| unrenderable("empty query"))?;
     if !cte_units.is_empty() {
         let scope = w.scope()?;
         w.syntax("WITH ", "with", &scope)?;
         for (index, unit) in cte_units.iter().enumerate() {
-            let reference = match unit {
-                Unit::Join(join) => Subject::from(&join.join.r#ref()),
-                unit => Subject::from(&unit.block_ref()),
-            };
+            let reference = unit_subject(unit)?;
             if index > 0 {
                 w.syntax(", ", "cte_separator", &reference)?;
             }
-            let symbol = unit.symbol().expect("assert unit.symbol is not None");
+            let symbol = unit.symbol().ok_or_else(|| unrenderable("CTE symbol"))?;
             w.identifier(&symbol.name, "cte_name", &reference)?;
             w.syntax(" (", "cte_columns_open", &reference)?;
             _cte_columns(w, unit)?;
@@ -2972,7 +3022,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             _unit_select(w, unit)?;
             w.syntax(")", "cte_body_close", &reference)?;
         }
-        w.syntax(" ", "with_body", &Subject::from(&final_body.block_ref()))?;
+        w.syntax(" ", "with_body", &unit_subject(final_body)?)?;
     }
     _unit_select(w, final_body)
 }
@@ -3005,7 +3055,7 @@ pub fn render_row_sql(
 pub fn _unnest_rows(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
     let reference = Subject::from(&item.original.r#ref());
     let Producer::Unnest(producer) = &item.producer else {
-        panic!("AttributeError: an Unnest input's producer is its rows")
+        return Err(unrenderable("unnest producer"));
     };
     let unnest = Subject::from(&producer.unnest.r#ref());
     let source = Subject::from(&producer.unnest.source_ref());
@@ -3045,7 +3095,11 @@ pub fn _join_relation(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
     match &item.producer {
         Producer::Unnest(_) => return _unnest_rows(w, item),
         Producer::Source(bound) => {
-            let relation = Subject::from(item.source.as_ref().expect("a source input's binding"));
+            let relation = Subject::from(
+                item.source
+                    .as_ref()
+                    .ok_or_else(|| unrenderable("JOIN source"))?,
+            );
             w.identifier(&bound.namespace, "join_namespace", &relation)?;
             w.syntax(".", "join_qualifier", &relation)?;
             w.identifier(&bound.name, "join_relation", &relation)?;
@@ -3056,7 +3110,9 @@ pub fn _join_relation(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
             w.syntax(")", "lateral_close", &reference)?;
         }
         Producer::Unit(unit) => {
-            let symbol = unit.symbol().expect("a named producer has a symbol");
+            let symbol = unit
+                .symbol()
+                .ok_or_else(|| unrenderable("named producer"))?;
             w.identifier(&symbol.name, "join_reference", &reference)?;
         }
     }
@@ -3087,7 +3143,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             }
             let scope = scope
                 .as_ref()
-                .expect("AttributeError: an equality side's scope");
+                .ok_or_else(|| unrenderable("JOIN equality scope"))?;
             w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
             w.syntax(".", "equality_qualifier", &reference)?;
             w.identifier(
@@ -3102,7 +3158,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
     }
     if let Some(predicate) = &unit.predicate {
         if written > 0 {
-            let on = unit.on().expect("a JOIN predicate has its ON");
+            let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
             w.syntax(" AND ", "condition_separator", &Subject::from(&on))?;
         }
         w.scalar(predicate, "")?;
@@ -3151,7 +3207,9 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
                     w.syntax(", ", "separator", &Subject::from(&group.port().plan_ref()))?;
                 }
                 written += 1;
-                let scope = group.scope().expect("AttributeError: a JOIN group's scope");
+                let scope = group
+                    .scope()
+                    .ok_or_else(|| unrenderable("JOIN group scope"))?;
                 let subject = Subject::from(&group.projection_port.plan_ref());
                 let role = "join_column_scope";
                 _carriers(w, &group.carriers, &scope.name, role, &subject, None)?;
@@ -3167,7 +3225,7 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
         let scope = column
             .scope
             .as_ref()
-            .expect("AttributeError: a JOIN column's scope");
+            .ok_or_else(|| unrenderable("JOIN column scope"))?;
         w.identifier(
             &scope.name,
             "join_column_scope",
@@ -3186,7 +3244,7 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
     _join_relation(w, left)?;
     let Some(membership) = unit.membership else {
         let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
-            .unwrap_or_else(|| panic!("KeyError: {kind:?}"));
+            .ok_or_else(|| unrenderable("JOIN kind"))?;
         w.syntax(&format!(" {kind} "), "join_kind", &reference)?;
         _join_relation(w, right)?;
         if unit.kind() != AuthoredJoinKind::Cross {

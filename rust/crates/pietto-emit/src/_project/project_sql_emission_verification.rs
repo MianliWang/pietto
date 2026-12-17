@@ -4200,8 +4200,9 @@ pub fn _verify_body_scope(
     }
     let terminals = unit_terminal_refs(body)?;
     // The CTE is named by its unit index, not its body index.
+    let binding = body.checked_block_ref().ok_or("generated stage scope")?;
     let Some(symbol) = symbol.filter(|s| {
-        s.position == position && s.binding == body.block_ref() && s.name == format!("p{position}")
+        s.position == position && s.binding == binding && s.name == format!("p{position}")
     }) else {
         return Err("generated stage scope");
     };
@@ -11542,6 +11543,13 @@ mod row_bytes {
         RenderSubject::from(subject)
     }
 
+    fn unit_subject(unit: &Unit) -> Check<RenderSubject> {
+        let block = unit
+            .checked_block_ref()
+            .ok_or("IndexError: result boundary")?;
+        Ok(sub(&block))
+    }
+
     /// `{"asc": " ASC", "desc": " DESC"}[direction]`.
     fn direction(direction: &str) -> Check<&'static str> {
         match direction {
@@ -11689,7 +11697,7 @@ mod row_bytes {
             };
             r.syn("with", &scope, "WITH ")?;
             for (index, unit) in ctes.iter().enumerate() {
-                let reference = sub(&unit.block_ref());
+                let reference = unit_subject(unit)?;
                 if index > 0 {
                     r.syn("cte_separator", &reference, ", ")?;
                 }
@@ -11701,7 +11709,7 @@ mod row_bytes {
                 r.unit_select(unit)?;
                 r.syn("cte_body_close", &reference, ")")?;
             }
-            r.syn("with_body", &sub(&last.block_ref()), " ")?;
+            r.syn("with_body", &unit_subject(last)?, " ")?;
         }
         if let Unit::Join(_) = last {
             // Python's `select(units[-1])` of a JOIN unit: it has no scan.
@@ -12033,7 +12041,7 @@ mod row_bytes {
                         return Err("IndexError");
                     }
                     let terminal = sub(&unit_column(unit, 0).terminal);
-                    let producer = sub(&unit.block_ref());
+                    let producer = unit_subject(unit)?;
                     self.ident("in_column", &terminal, &name)?;
                     self.syn("in_from", &reference, " FROM ")?;
                     self.syn("inline_open", &producer, "(")?;
@@ -12045,7 +12053,7 @@ mod row_bytes {
                     let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
                     self.ident("in_column", &sub(binding), &name)?;
                     self.syn("in_from", &reference, " FROM ")?;
-                    self.ident("in_reference", &sub(&unit.block_ref()), &symbol.name)?;
+                    self.ident("in_reference", &unit_subject(unit)?, &symbol.name)?;
                 }
                 _ => return Err("AttributeError: producer"),
             }
@@ -12114,7 +12122,7 @@ mod row_bytes {
                 (None, Producer::Unit(unit)) if !_inline_body(unit) => {
                     let binding = &unit.cte_columns().first().ok_or("IndexError")?.binding;
                     let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
-                    self.ident("in_reference", &sub(&unit.block_ref()), &symbol.name)?;
+                    self.ident("in_reference", &unit_subject(unit)?, &symbol.name)?;
                     ("in_column", sub(binding))
                 }
                 _ => return Err("AttributeError: producer"),
@@ -12170,14 +12178,14 @@ mod row_bytes {
                     self.ident(&format!("{kind}_relation"), &relation, &bound.name)?;
                 }
                 (None, Producer::Unit(unit)) if _inline_body(unit) => {
-                    let producer = sub(&unit.block_ref());
+                    let producer = unit_subject(unit)?;
                     self.syn("inline_open", &producer, "(")?;
                     self.inline_select(unit)?;
                     self.syn("inline_close", &producer, ")")?;
                 }
                 (None, Producer::Unit(unit)) => {
                     let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
-                    let producer = sub(&unit.block_ref());
+                    let producer = unit_subject(unit)?;
                     self.ident(&format!("{kind}_reference"), &producer, &symbol.name)?;
                 }
                 _ => return Err("AttributeError: producer"),
@@ -12411,7 +12419,7 @@ mod row_bytes {
                 self.syn(
                     "comparison_operator",
                     &reference,
-                    &operator_token(ast, value),
+                    &operator_token(value, operator).ok_or("KeyError: operator")?,
                 )?;
                 self.scalar(at(1)?, alias)?;
                 self.syn("comparison_escape", &reference, " ESCAPE '!'")?;
@@ -12460,7 +12468,7 @@ mod row_bytes {
                 self.syn(
                     "arithmetic_operator",
                     &reference,
-                    &operator_token(ast, value),
+                    &operator_token(value, operator).ok_or("KeyError: operator")?,
                 )?;
                 self.operand(value, 1, alias)?;
                 self.syn(
@@ -12495,7 +12503,11 @@ mod row_bytes {
                 .ok_or("KeyError: operation kind")?;
             self.syn(roles[0], &reference, "(")?;
             self.operand(value, 0, alias)?;
-            self.syn(roles[1], &reference, &operator_token(ast, value))?;
+            self.syn(
+                roles[1],
+                &reference,
+                &operator_token(value, operator).ok_or("KeyError: operator")?,
+            )?;
             self.operand(value, 1, alias)?;
             self.syn(roles[2], &reference, ")")?;
             self.span(roles[3], &reference, start);
@@ -12975,7 +12987,7 @@ mod row_bytes {
                 self.ordinal(&lateral.ordinal)?;
                 self.syn("from", &reference, " FROM ")?;
             }
-            let block = sub(&unit.block_ref());
+            let block = unit_subject(unit)?;
             if _inline_body(unit) {
                 self.syn("inline_open", &block, "(")?;
                 self.inline_select(unit)?;
@@ -13043,15 +13055,18 @@ mod row_bytes {
             if guarded {
                 self.window_guard_projection(body, alias)?;
             }
-            let stage = body.aggregation.as_deref();
-            let ranked = grouping::ranked_body(self.family, stage);
-            let ranks: Vec<(Arc<AggregateValueColumn>, String)> = match stage {
-                Some(stage) if ranked => grouping::ranked_layout(stage).1,
-                _ => Vec::new(),
+            // Recompute from this verifier's stage, independently of rendering.
+            let ranked = match body.aggregation.as_deref() {
+                Some(stage) if grouping::ranked_body(self.family, Some(stage)) => {
+                    let layout =
+                        grouping::ranked_layout(stage).ok_or("ValueError: ranked layout")?;
+                    if layout.ranks.len() != stage.values.len() {
+                        return Err("ValueError: ranked aggregation beside another aggregate");
+                    }
+                    Some((stage, layout))
+                }
+                _ => None,
             };
-            if ranked && ranks.len() != stage.map_or(0, |stage| stage.values.len()) {
-                return Err("ValueError: ranked aggregation beside another aggregate");
-            }
             self.syn("select", &sub(&body.block.r#ref()), "SELECT ")?;
             for (position, column) in body.columns.iter().enumerate() {
                 let export = export_subject(column);
@@ -13104,15 +13119,19 @@ mod row_bytes {
                         self.syn(roles[1], &export, ".")?;
                         self.ident(roles[2], &sub(&read.terminal), &read.name)?;
                     }
-                    (None, RowColumn::AggregateValue(c)) if ranked => {
-                        let rank = ranks
-                            .iter()
-                            .find(|(ranked, _)| Arc::ptr_eq(ranked, c))
-                            .map(|(_, rank)| rank.as_str())
-                            .ok_or("KeyError: rank")?;
-                        self.ranked_value(c, alias, rank)?;
+                    (None, RowColumn::AggregateValue(c)) => {
+                        if let Some((_, layout)) = &ranked {
+                            let rank = layout
+                                .ranks
+                                .iter()
+                                .find(|(ranked, _)| Arc::ptr_eq(ranked, c))
+                                .map(|(_, rank)| rank.as_str())
+                                .ok_or("KeyError: rank")?;
+                            self.ranked_value(c, alias, rank)?;
+                        } else {
+                            self.aggregate_value(c, alias)?;
+                        }
                     }
-                    (None, RowColumn::AggregateValue(c)) => self.aggregate_value(c, alias)?,
                     (None, RowColumn::Window(c)) => self.window_value(c, alias)?,
                     (None, RowColumn::Value(c)) => self.scalar(&c.value, alias)?,
                     (None, _) => return Err("AttributeError: value"),
@@ -13120,10 +13139,9 @@ mod row_bytes {
                 self.syn("alias", &export, " AS ")?;
                 self.ident("label", &export, column_label(column)?)?;
             }
-            if ranked {
-                let stage = stage.ok_or("AttributeError: aggregation")?;
+            if let Some((stage, layout)) = ranked {
                 self.syn("from", &sub(&stage.aggregation.r#ref()), " FROM ")?;
-                self.ranked_rows(body, alias, &ranks)?;
+                self.ranked_rows(body, alias, stage, &layout)?;
             } else {
                 self.scan_from(scan, alias)?;
             }
@@ -13149,7 +13167,7 @@ mod row_bytes {
                     self.ident("relation_scope", &use_ref, alias)
                 }
                 Scan::Named(scan) => {
-                    let reference = sub(&scan.body.block_ref());
+                    let reference = unit_subject(&scan.body)?;
                     let use_ref = sub(&scan.r#use.r#ref());
                     let symbol = scan.body.symbol().ok_or("AttributeError: symbol")?;
                     self.syn("from", &reference, " FROM ")?;
@@ -13306,26 +13324,12 @@ mod row_bytes {
             &mut self,
             body: &RowBody,
             alias: &str,
-            ranks: &[(Arc<AggregateValueColumn>, String)],
+            stage: &grouping::AggregateStage,
+            layout: &grouping::RankedLayout,
         ) -> Check<()> {
-            let stage = body
-                .aggregation
-                .as_deref()
-                .ok_or("AttributeError: aggregation")?;
             let reference = sub(&stage.aggregation.r#ref());
-            let (listed, layout) = grouping::ranked_layout(stage);
-            // `dict(layout) != ranks`.
-            if layout.len() != ranks.len()
-                || !layout.iter().all(|(column, name)| {
-                    ranks
-                        .iter()
-                        .any(|(other, rank)| Arc::ptr_eq(column, other) && name == rank)
-                })
-            {
-                return Err("ValueError: ranked layout");
-            }
             self.syn("rank_open", &reference, "(SELECT ")?;
-            for (position, read) in listed.iter().enumerate() {
+            for (position, read) in layout.listed.iter().enumerate() {
                 if position > 0 {
                     self.syn("rank_separator", &reference, ", ")?;
                 }
@@ -13333,7 +13337,7 @@ mod row_bytes {
                 self.syn("rank_carry_qualifier", &reference, ".")?;
                 self.ident("rank_carry_column", &sub(&read.terminal), &read.name)?;
             }
-            for (column, name) in &layout {
+            for (column, name) in &layout.ranks {
                 let subject = sub(&column.aggregate.r#ref());
                 self.syn("rank_separator", &subject, ", ")?;
                 self.syn("aggregate_rank_window", &subject, "ROW_NUMBER() OVER (")?;
@@ -13774,7 +13778,11 @@ mod row_bytes {
             use crate::py::ResultColumnOrResultGroupColumn as R;
             let scan = &body.scan;
             let alias = scan.symbol.name.as_str();
-            self.syn("select", &sub(&body.block().r#ref()), "SELECT ")?;
+            let first = body
+                .boundaries
+                .first()
+                .ok_or("IndexError: result boundary")?;
+            self.syn("select", &sub(&first.r#ref()), "SELECT ")?;
             // Phase88 88A R3's form: an R3 site's DISTINCT over input already distinct is a
             // plain SELECT.
             if let Some(distinct) = &body.distinct
@@ -13912,7 +13920,7 @@ mod row_bytes {
                 }
                 Producer::Unit(producer) => {
                     let symbol = producer.symbol().ok_or("AttributeError: symbol")?;
-                    let block = sub(&producer.block_ref());
+                    let block = unit_subject(producer)?;
                     self.ident("set_reference", &block, &symbol.name)?;
                 }
                 Producer::Unnest(_) => return Err("AttributeError: block"),
@@ -14305,7 +14313,10 @@ pub fn verify_row_generated_requirements(
     let units = query_units(query);
     let mut expect = Expectations::new(ast, request);
     for unit in &units[..units.len().saturating_sub(1)] {
-        expect.named("cte_definition", (&unit.block_ref()).into(), "R03");
+        let Some(block) = unit.checked_block_ref() else {
+            return Ok(false);
+        };
+        expect.named("cte_definition", (&block).into(), "R03");
         for symbol in unit.cte_columns() {
             expect.named("terminal_column", (&symbol.binding).into(), "R03");
         }
@@ -14930,11 +14941,11 @@ impl<'a> Expectations<'a> {
             self.plain("static_limit", (&limit.limit.r#ref()).into(), "R21");
         }
         if !body.r#final && (body.order.is_some() || body.limit.is_some()) {
-            self.named(
-                "inner_result_boundary",
-                (&body.block().r#ref()).into(),
-                "R21",
-            );
+            let first = body
+                .boundaries
+                .first()
+                .ok_or("IndexError: result boundary")?;
+            self.named("inner_result_boundary", (&first.r#ref()).into(), "R21");
         }
         for column in &body.columns {
             let output = match column {

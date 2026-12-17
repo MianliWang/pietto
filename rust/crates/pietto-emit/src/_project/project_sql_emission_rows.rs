@@ -9080,17 +9080,32 @@ pub fn with_nullable(
     std::sync::Arc::new(copy)
 }
 
-/// `target.producer.fields` of a source target (AttributeError for a unit producer).
 fn source_fields(
     target: &SQLBlockTarget,
-) -> &[std::sync::Arc<crate::_project::project_sql_emission_contract::BoundField>] {
+) -> Option<&[std::sync::Arc<crate::_project::project_sql_emission_contract::BoundField>]> {
     match &target.producer {
-        crate::_project::project_sql_emission_ast::Producer::Source(source) => &source.fields,
-        _ => panic!("AttributeError: a unit producer has no fields"),
+        crate::_project::project_sql_emission_ast::Producer::Source(source) => Some(&source.fields),
+        _ => None,
     }
 }
 
 impl SQLBlockTarget {
+    /// Direct width check for a read over a generated producer. JOINs
+    /// publish ports, not named columns.
+    pub(super) fn named_width(&self) -> Option<usize> {
+        use crate::_project::project_sql_emission_ast::{Producer, Unit};
+        let (None, Producer::Unit(unit)) = (&self.source, &self.producer) else {
+            return None;
+        };
+        Some(match unit {
+            Unit::Row(u) => u.columns.len(),
+            Unit::Result(u) => u.columns.len(),
+            Unit::Set(u) => u.columns.len(),
+            Unit::Values(u) => u.columns.len(),
+            Unit::Join(_) => return None,
+        })
+    }
+
     /// `len(target.producer.columns)` of a unit producer (AttributeError for another).
     pub fn producer_width(&self) -> usize {
         unit_outputs(target_unit(self)).len()
@@ -9181,7 +9196,7 @@ pub fn any_column(
         .iter()
         .filter(|item| std::sync::Arc::ptr_eq(&item.r#ref, &target.r#use.producer))
         .collect();
-    let fields: Vec<_> = source_fields(target)
+    let fields: Vec<_> = source_fields(target)?
         .iter()
         .filter(|field| field.ordinal == position)
         .collect();
@@ -9209,24 +9224,28 @@ pub fn block_column(
     column: i64,
 ) -> Option<(String, std::sync::Arc<Realization>)> {
     if target.source.is_some() {
-        let fields: Vec<_> = source_fields(target)
+        let fields: Vec<_> = source_fields(target)?
             .iter()
             .filter(|f| f.ordinal == column)
             .collect();
         let [field] = &fields[..] else { return None };
         return field_realization(field).map(|realization| (field.column.clone(), realization));
     }
+    let at = usize::try_from(column).ok()?;
+    let width = target.named_width()?;
     let producer = target_unit(target);
     let outputs = unit_outputs(producer);
-    let at = usize::try_from(column).ok();
+    let (label, read) = outputs.get(at)?;
+    let realization = read.realization.as_ref()?.clone();
     if producer.symbol().is_none() && !producer.r#final() {
         // A capturing let's inline body: its derived-table columns are its labels.
-        let (label, read) = outputs.get(at?)?;
-        return Some(((*label).to_owned(), read.realization().clone()));
+        return Some(((*label).to_owned(), realization));
     }
     let cte = producer.cte_columns();
-    let at = at.filter(|at| *at < cte.len() && outputs.len() == cte.len())?;
-    Some((cte[at].name.clone(), outputs[at].1.realization().clone()))
+    if width != cte.len() {
+        return None;
+    }
+    Some((cte.get(at)?.name.clone(), realization))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6555`
@@ -9245,9 +9264,9 @@ pub fn scalar_read_realization(read: &Realization) -> std::sync::Arc<Realization
 /// None when the producer has not exactly one column.
 pub fn block_read_column(target: &SQLBlockTarget) -> Option<(String, std::sync::Arc<Realization>)> {
     let width = if target.source.is_some() {
-        source_fields(target).len()
+        source_fields(target)?.len()
     } else {
-        unit_outputs(target_unit(target)).len()
+        target.named_width()?
     };
     if width == 1 {
         block_column(target, 0)

@@ -671,22 +671,21 @@ pub fn ranked_key(realization: Option<&Realization>, group: bool) -> bool {
             && _binary_varchar(realization))
 }
 
-/// py: `_project/project_sql_emission_aggregation.py:771`
+pub(super) struct RankedLayout {
+    pub listed: Vec<Arc<rows::StageColumn>>,
+    pub ranks: Vec<(Arc<AggregateValueColumn>, String)>,
+}
+
 /// MySQL's ranked derived table: the columns its outer SELECT and GROUP BY read (each once,
 /// keys first) and one ROW_NUMBER name per `first`/`last`, lengthened by `_` past every
 /// non-ASCII read name, then while it case-folds to an ASCII read name.
-pub fn ranked_layout(
-    stage: &AggregateStage,
-) -> (
-    Vec<Arc<rows::StageColumn>>,
-    Vec<(Arc<AggregateValueColumn>, String)>,
-) {
+pub(super) fn ranked_layout(stage: &AggregateStage) -> Option<RankedLayout> {
     let mut listed: IndexMap<String, Arc<rows::StageColumn>> = IndexMap::new();
     for column in &stage.keys {
         let read = match column {
             StageKey::Key(key) => &key.read,
             // A nested key groups only on PostgreSQL (D73.05); a ranked body is MySQL's.
-            StageKey::Group(_) => panic!("AttributeError: a nested key has no read column"),
+            StageKey::Group(_) => return None,
         };
         listed
             .entry(read.name.clone())
@@ -700,7 +699,7 @@ pub fn ranked_layout(
     for column in &ordered {
         let read = match &column.argument {
             Some(rows::RowValue::SQLStageReference(reference)) => reference.column.clone(),
-            _ => panic!("AttributeError: a ranked argument is a stage reference"),
+            _ => return None,
         };
         listed.entry(read.name.clone()).or_insert(read);
     }
@@ -726,7 +725,10 @@ pub fn ranked_layout(
         }
         ranks.push((column.clone(), name));
     }
-    (listed.into_values().collect(), ranks)
+    Some(RankedLayout {
+        listed: listed.into_values().collect(),
+        ranks,
+    })
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:798`
