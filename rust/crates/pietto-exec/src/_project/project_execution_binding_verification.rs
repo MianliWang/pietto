@@ -23,7 +23,7 @@ use pietto_project_core::py::BoolOrStr;
 
 use std::collections::HashMap;
 
-use pietto_ast::ast_nodes::{Ast, FieldValue, LiteralExpr, NodeId, NodeKind};
+use pietto_ast::ast_nodes::{Ast, FieldValue, LiteralExpr, NodeId};
 use pietto_plan::_project::project_sql_emission_parameters::{parameter_valid, value_valid};
 use pietto_project_core::_project::model::ProjectParseCheckResult;
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
@@ -621,11 +621,13 @@ pub fn _syntax_correspondence(
             }
             // The leaf fields (`atom` of each non-node value): the node with its children mapped
             // reads as its image; a replaced literal's value is the bound one.
-            if let Some(expected) = self.replacements.get(&left)
-                && self.old.kind(left) == NodeKind::LiteralExpr
-            {
-                let found = literal_of(self.new, right).expect("a literal");
-                if !atom_eq(&found, expected) {
+            if let Some(expected) = self.replacements.get(&left) {
+                let Some(found) = literal_of(self.new, right) else {
+                    return Err(binding_error("BINDING_LITERAL"));
+                };
+                if self.new.replaced_literal(right).map(|id| id.raw()) != Some(left)
+                    || !atom_eq(&found, expected)
+                {
                     return Err(binding_error("BINDING_LITERAL"));
                 }
                 let span = |ast: &Ast, raw| ast.node(raw).span().cloned();
@@ -633,6 +635,9 @@ pub fn _syntax_correspondence(
                     return Err(binding_error("BINDING_STRUCTURE"));
                 }
                 return Ok(());
+            }
+            if self.new.replaced_literal(right) != self.old.replaced_literal(left) {
+                return Err(binding_error("BINDING_STRUCTURE"));
             }
             let mapped = &self.mapped;
             let image = self

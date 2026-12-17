@@ -523,7 +523,7 @@ def write_cases(
                 source += """
 query minimum:
     from rows
-    select signed_minimum = -9223372036854775808, ordinary = -1
+    select signed_minimum = -9223372036854775808, ordinary = -1, rebound = 7
 """
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), variant
@@ -745,14 +745,18 @@ def worker() -> int:
                 emission_contract="contract.json",
                 literal_policy=cell["policy"],
             )
-            values = (5,) if cell["policy"] == "bind-safe" else ()
+            values = (5, -(2**63)) if cell["policy"] == "bind-safe" else ()
             read = _read(e, pa, minimum, "mysql_rows", inputs, values=values)
             failures = judge_route(
                 "mysql_rows",
                 read,
-                [(-(2**63), -5 if values else -1)] * 3,
+                [(-(2**63), -5 if values else -1, -(2**63) if values else 7)] * 3,
                 False,
-                [["signed_minimum", "int64", False], ["ordinary", "int64", False]],
+                [
+                    ["signed_minimum", "int64", False],
+                    ["ordinary", "int64", False],
+                    ["rebound", "int64", False],
+                ],
             )
             assert not failures, failures
             extra = _read(e, pa, minimum, "mysql_rows", inputs, values=(*values, 5))

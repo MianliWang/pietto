@@ -228,6 +228,51 @@ fn compiled_request(
     compiled.request.clone()
 }
 
+#[test]
+fn signed_minimum_stays_inline_when_an_ordinary_slot_binds_the_same_value() {
+    let min = i128::from(i64::MIN);
+    for target in ["postgres", "mysql"] {
+        let source = product_source(target).replace(
+            "renamed = id",
+            &format!("minimum = {min}\n        renamed = 1"),
+        );
+        let live = template_with(Some(&source), target, None, None);
+        let sql = &live.artifact.fields().rendered().sql;
+        assert!(
+            std::str::from_utf8(sql)
+                .expect("SQL")
+                .contains(&min.to_string())
+        );
+        let root = round_trip(&live.artifact);
+        let loaded = prepare_compiled_template(&root, &supported()).expect("loaded template");
+        for template in [&live, &loaded] {
+            assert_eq!(template.slots.len(), 1, "{target}");
+            let bound = bind_one(template, int(min)).expect("bind signed minimum");
+            assert_eq!(&bound.artifact.fields().rendered().sql, sql, "{target}");
+            assert!(
+                matches!(bound.arguments.as_slice(), [PyValue::Int(n)] if *n == i64::MIN.into())
+            );
+            assert!(matches!(
+                bind_one(template, int(min - 1)),
+                Err(e) if e.message == "BINDING_VALUE:0:Int"
+            ));
+        }
+
+        // Here the slot is valid, but negating its replacement would overflow.
+        let negated = source.replace("renamed = 1", "renamed = -1");
+        let live = template_with(Some(&negated), target, None, None);
+        let root = round_trip(&live.artifact);
+        let loaded = prepare_compiled_template(&root, &supported()).expect("loaded template");
+        for template in [&live, &loaded] {
+            assert!(bind_one(template, int(min + 1)).is_ok());
+            assert!(matches!(
+                bind_one(template, int(min)),
+                Err(e) if e.message == "BINDING_INVALID"
+            ));
+        }
+    }
+}
+
 /// tests/test_execution_compiled_source_free.py::test_all_bindable_tags_a_b_a_current_evidence
 #[test]
 fn test_all_bindable_tags_a_b_a_current_evidence() {

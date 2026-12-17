@@ -13,6 +13,7 @@
 //!   PIE-S2807; the project scan once read a span of every node and panicked).
 //! - fuzzi64 (oracle 0.2.3): emit-sql and explain of an Int literal of magnitude 2**63 under a
 //!   minus sign (i64::MIN), which IR lowering once parsed into i64 and panicked on (fuzzdiff F1).
+//!   The files that also negate the minimum now fail semantic analysis before emission.
 //! - fuzzf3 (oracle 0.2.3 with the same fix; `oracle_equal` marks the runs 0.2.3 itself gives):
 //!   check, explain and emit-sql --project of a relation whose WHERE `in` or `scalar` read names
 //!   a relation cycle member report the cycle's PIE-S2302 (and the `scalar` read's PIE-S2348, as
@@ -68,6 +69,54 @@ fn fuzzi64_cells_match_the_oracle() {
     replay("fuzzi64", 9);
 }
 
+// The two original crash inputs still use the oracle unchanged. Only the
+// commands whose second projection is b=-(-9223372036854775808) differ.
+fn fuzzi64_refusal(argv: &[String], original: &str) -> Option<(String, String)> {
+    const MESSAGE: &str = "Negating -9223372036854775808 exceeds the signed 64-bit Int range.";
+    let args: Vec<_> = argv.iter().map(String::as_str).collect();
+    let tail = match args.as_slice() {
+        ["check" | "explain", "postgres.pietto"]
+        | ["emit-sql", "postgres.pietto", "--dialect", "postgres"]
+        | ["emit-sql", "mysql.pietto", "--dialect", "mysql"]
+        | ["emit-sql", "sqlite.pietto", "--dialect", "sqlite"] => {
+            return Some((
+                String::new(),
+                format!("{}:8:11 PIE-S2364 error: {MESSAGE}\n", args[1]),
+            ));
+        }
+        [
+            "emit-sql",
+            "postgres.pietto",
+            "--dialect",
+            "postgres",
+            "--format",
+            "json",
+        ] => r#""cli_errors": [], "artifacts": [], "output": null}"#,
+        ["explain", "mysql.pietto", "--format", "json"] => concat!(
+            r#""error": {"stage": "semantic", "message": "Semantic Metadata Artifact v1 "#,
+            r#"metadata is unavailable because semantic analysis failed."}}"#,
+        ),
+        _ => return None,
+    };
+    // Keep the oracle's exact envelope, including the path and dialect.
+    let (header, _) = original
+        .split_once(r#""diagnostics": []"#)
+        .expect("the original successful JSON");
+    let header = header.replace(r#""ok": true"#, r#""ok": false"#);
+    let diagnostic = format!(
+        concat!(
+            r#"{{"code": "PIE-S2364", "severity": "error", "message": "{}", "#,
+            r#""location": {{"path": "{}", "line": 8, "column": 11, "#,
+            r#""end_line": 8, "end_column": 34}}, "suggestion": null}}"#,
+        ),
+        MESSAGE, args[1]
+    );
+    Some((
+        format!("{header}\"diagnostics\": [{diagnostic}], {tail}\n"),
+        String::new(),
+    ))
+}
+
 #[test]
 fn fuzzf3_cells_match_the_fixed_oracle() {
     replay("fuzzf3", 17);
@@ -111,21 +160,29 @@ fn replay(set: &str, expected_runs: usize) {
             String::from_utf8_lossy(&done.stdout).into_owned(),
             String::from_utf8_lossy(&done.stderr).into_owned(),
         );
-        let mut stderr = text(field(&entry, "stderr"));
-        if set == "fuzzi64" && argv == ["emit-sql", "sqlite.pietto", "--dialect", "sqlite"] {
-            // SQLite accepts the first projection, i64::MIN. Negating it in the
-            // second projection would leave the signed 64-bit range.
-            let prefix = stderr
-                .strip_suffix("has no arithmetic yet; a sign before a number is arithmetic too\n")
-                .expect("the original SQLite arithmetic refusal");
-            stderr =
-                format!("{prefix}cannot prove that negating this Int stays in signed 64 bits\n");
-        }
-        let want = (
+        let mut want = (
             Some(exit.decimal_unlimited()),
             text(field(&entry, "stdout")),
-            stderr,
+            text(field(&entry, "stderr")),
         );
+        if set == "fuzzi64"
+            && let Some((stdout, stderr)) = fuzzi64_refusal(&argv, &want.1)
+        {
+            let source = std::fs::read_to_string(root.join(set).join(&argv[1])).expect("source");
+            assert!(
+                source
+                    .lines()
+                    .any(|line| line == "        b=-(-9223372036854775808)")
+            );
+            if argv[1] == "sqlite.pietto" {
+                assert_eq!(want.0.as_deref(), Some("1"));
+                assert!(want.1.is_empty() && want.2.starts_with("sqlite.pietto:4:1 PIE-B1000 "));
+            } else {
+                assert_eq!(want.0.as_deref(), Some("0"));
+                assert!(!want.1.is_empty() && want.2.is_empty());
+            }
+            want = (Some("1".into()), stdout, stderr);
+        }
         if got != want {
             failures.push(format!("{argv:?}\n  got  {got:?}\n  want {want:?}"));
         }

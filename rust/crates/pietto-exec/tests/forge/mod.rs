@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_emit::_project::project_sql_emission::EmissionOutcome;
-use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
+use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context_at};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
     ExecutionError, ExecutionLimits, ExecutionRequest, MySQLAccess, PostgresAccess,
@@ -121,18 +121,20 @@ pub fn emission(
     policy: ProjectSQLLiteralPolicy,
 ) -> Arc<EmissionOutcome> {
     let root = project(&[("main.pietto", source), ("contract.json", contract)]);
-    let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
+    let family = if contract.replace(' ', "").contains(r#""family":"mysql""#) {
+        "mysql"
+    } else {
+        "postgres"
+    };
+    let Ok(context) =
+        _prepare_emission_context_at(&root, &"contract.json".into(), 1000 - 7, family)
+    else {
         panic!("no emission context for {source}")
     };
     let owners: Vec<_> = (context.owners.iter())
         .filter(|o| occ_def_name(&context.ast, &o.definition) == Some("result"))
         .collect();
     assert_eq!(owners.len(), 1, "probe selection is not unique");
-    let family = if contract.replace(' ', "").contains(r#""family":"mysql""#) {
-        "mysql"
-    } else {
-        "postgres"
-    };
     let Outcome::EmissionOutcome(outcome) = _emit_owner(&context, owners[0], family, policy, false)
     else {
         panic!("not an emission outcome")

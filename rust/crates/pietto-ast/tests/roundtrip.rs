@@ -179,6 +179,43 @@ fn inlined_arguments_and_sharing() {
 }
 
 #[test]
+fn replacement_source_survives_copy_and_append() {
+    use pietto_ast::ast_nodes::{Ast, LiteralExpr, LiteralValue, Span};
+
+    let mut ast = Ast::new();
+    let literal = LiteralExpr {
+        span: Span {
+            path: None,
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 2,
+            occurrence: 0,
+        },
+        value: LiteralValue::Int(1_i64.into()),
+    };
+    let source = ast.push_checked(literal.clone()).expect("source");
+    let same = ast.push_checked(literal).expect("same spelling and span");
+    let mut image = ast.clone();
+    let bound = image
+        .replace_literal(source, LiteralValue::Int(i64::MIN.into()))
+        .expect("replace");
+    assert_eq!(image.replaced_literal(bound.raw()), Some(source));
+    assert_eq!(image.replaced_literal(same.raw()), None);
+    let copy = image
+        .replace_children(bound.raw(), &mut |_, id| id)
+        .expect("copy");
+    assert_eq!(image.replaced_literal(copy), Some(source));
+    let offset = ast.append(image);
+    assert_eq!(
+        ast.replaced_literal(copy.rebased(offset)),
+        Some(source.rebased(offset))
+    );
+    assert_eq!(ast.replaced_literal(source.raw()), None);
+    assert_eq!(ast.replaced_literal(same.raw().rebased(offset)), None);
+}
+
+#[test]
 fn append_keeps_each_document() {
     // One project arena holds every module's parse: each rebased root writes
     // the bytes its own arena wrote.

@@ -10866,7 +10866,8 @@ pub fn _literal_schema(
         } else if policy == ProjectSQLLiteralPolicy::PreserveLiterals {
             Some(Why::Policy)
         } else if specialized_role(position.role)
-            || matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+            || (matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+                && ast.replaced_literal(position.literal.raw()).is_none())
         {
             Some(Why::Specialized)
         } else if !matches!(position.role, R::Select | R::Let | R::Where | R::On)

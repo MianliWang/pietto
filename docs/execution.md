@@ -1095,7 +1095,9 @@ The values:
   only the `1` occupies a slot. Passing `values=(5,)` changes the second
   comparison to `id > -5`. To vary the lower bound itself, declare
   `query result(low: Int):` and use `where id >= low` with
-  `parameters={"low": 5}`.
+  `parameters={"low": 5}`. An existing plain `Int` slot can itself
+  receive the minimum. For example, `where id >= 0` with
+  `values=(-9223372036854775808,)` keeps its one slot.
 - A value of the right type can still make the query impossible to prepare:
   under a sign or inside arithmetic, a slot accepts only values whose result
   stays representable for every value that the contract's domains allow, so

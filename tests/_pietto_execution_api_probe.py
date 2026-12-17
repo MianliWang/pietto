@@ -1607,7 +1607,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
     minimum = write_example(work / "minimum")
     with (minimum / "main.pietto").open("a", encoding="utf-8") as main:
         main.write(
-            "\nquery minimum:\n    from items\n    where id >= -1\n"
+            "\nquery minimum:\n    from items\n    where id >= -1 and id >= 0\n"
             "    select id = -9223372036854775808, label\n"
         )
     nested_captured = write_nested_collect(work / "nested", closed=False)
@@ -1704,8 +1704,8 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
             "project": str(minimum),
             "query": {"kind": "query", "name": "minimum"},
         }
-        # Only the 1 in -1 is replaceable. Rebinding it to -5 leaves id >= 5.
-        for policy, values in (("preserve", ()), ("bind-safe", (-5,))):
+        # The minus stays in SQL. The plain 0 slot accepts the full Int range.
+        for policy, values in (("preserve", ()), ("bind-safe", (-5, -(2**63)))):
             request = dict(
                 min_query, policy=policy, values=values, extra_values=(*values, 5)
             )
@@ -1713,7 +1713,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
             assert result is not None, policy
             assert result["extra_values"][:2] == ["PIE-R1006", "BINDING_SLOTS"], policy
             assert result["schema"][0] == ["id", "int64", False], policy
-            lower = 5 if values else -1
+            lower = 5 if values else 0
             assert result["rows"] == sorted(
                 [-(2**63), label] for i, label in ROWS if i >= lower
             ), policy

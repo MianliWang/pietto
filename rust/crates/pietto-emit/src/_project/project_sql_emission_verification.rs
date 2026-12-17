@@ -1084,7 +1084,8 @@ pub fn _verify_value(
                         || (reason == Some("specialized_or_structural_context")
                             && policy == "bind_safe_literals"
                             && (!["select", "let", "where", "on", "unknown"].contains(&role)
-                                || matches!(&authored, PyValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+                                || (matches!(&authored, PyValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+                                    && ast.replaced_literal(literal.expression.raw()).is_none())
                                 || _active_specialized_literal(
                                     &plan,
                                     &request.layout,

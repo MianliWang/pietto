@@ -271,15 +271,10 @@ pub fn _syntax_image(
             clone(old, new, child, replacements, memo)?;
         }
         let result = match (replacements.get(&raw), old.cast::<LiteralExpr>(raw)) {
-            (Some(value), Some(literal)) => {
-                let node = old.get(literal);
-                new.push_checked(LiteralExpr {
-                    span: node.span.clone(),
-                    value: literal_value(value)?,
-                })
+            (Some(value), Some(literal)) => new
+                .replace_literal(literal, literal_value(value)?)
                 .map_err(|e| Raised::new("ValueError", &format!("{e:?}")))?
-                .raw()
-            }
+                .raw(),
             _ => new
                 .replace_children(raw, &mut |_, child| memo[&child])
                 .map_err(|e| Raised::new("ValueError", &format!("{e:?}")))?,

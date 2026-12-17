@@ -1146,8 +1146,10 @@ pub fn classify(
         return Ok(Some(Why::Policy));
     }
     // A signed minimum has no positive Int operand to substitute for
-    // the digit token. Keep the entire constant in SQL under both policies.
-    if matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+    // the digit token. An existing slot rebound to the same number has
+    // an ordinary source literal and must keep its position.
+    if (matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+        && ast.replaced_literal(position.literal.raw()).is_none())
         || !matches!(
             position.role,
             R::Select | R::Let | R::Where | R::On | R::Unknown

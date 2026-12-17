@@ -1745,6 +1745,9 @@ impl NodeKind {
 pub struct Ast {
     nodes: Arc<Vec<Node>>,
     inlined: Arc<BTreeMap<NodeId, Vec<InlinedArgument>>>,
+    // Only execution images replace a literal's value. Source arenas allocate
+    // nothing for this map. A matching span or value does not identify a slot.
+    replacements: Option<Arc<BTreeMap<NodeId, Id<LiteralExpr>>>>,
 }
 
 #[cfg(feature = "forge-counters")]
@@ -1820,6 +1823,39 @@ impl Ast {
         Ok(Id::new(self.push_node(node)))
     }
 
+    /// Build a checked literal for a binding while retaining the exact input
+    /// literal. Both identities belong to this arena, including after a clone.
+    pub fn replace_literal(
+        &mut self,
+        original: Id<LiteralExpr>,
+        value: LiteralValue,
+    ) -> Result<Id<LiteralExpr>, AstError> {
+        let replacement = self.push_checked(LiteralExpr {
+            span: self.get(original).span.clone(),
+            value,
+        })?;
+        Arc::make_mut(self.replacements.get_or_insert_with(Arc::default))
+            .insert(replacement.raw(), original);
+        Ok(replacement)
+    }
+
+    /// The source of a value replacement, if any. Ordinary literals, including
+    /// signed constants lowered during compilation, have no replacement source.
+    #[must_use]
+    pub fn replaced_literal(&self, raw: NodeId) -> Option<Id<LiteralExpr>> {
+        self.replacements.as_ref()?.get(&raw).copied()
+    }
+
+    fn push_copy(&mut self, original: NodeId, node: Node) -> NodeId {
+        let copy = self.push_node(node);
+        if let Some(map) = &mut self.replacements
+            && let Some(&source) = map.get(&original)
+        {
+            Arc::make_mut(map).insert(copy, source);
+        }
+        copy
+    }
+
     /// `dataclasses.replace(node, **changed)`: a new node (with no inlined
     /// arguments) whose fields hold `map(field name, child)` for each child
     /// node, in [`fields`](Self::fields) order.
@@ -1836,7 +1872,7 @@ impl Ast {
     ) -> Result<NodeId, AstError> {
         let node = self.node(raw).map_fields(self, map);
         check(&node, self)?;
-        Ok(self.push_node(node))
+        Ok(self.push_copy(raw, node))
     }
 
     /// `dataclasses.replace(node, span=span)`: a new node (with no inlined
@@ -1851,7 +1887,7 @@ impl Ast {
         let mut node = self.node(raw).clone();
         *node.span_mut().expect("a Node has a span") = span;
         check(&node, self)?;
-        Ok(self.push_node(node))
+        Ok(self.push_copy(raw, node))
     }
 
     /// Move every node of `other` after this arena's own, in `other`'s
@@ -1871,6 +1907,12 @@ impl Ast {
         }
         for (raw, arguments) in Arc::unwrap_or_clone(other.inlined) {
             self.own_inlined().insert(raw.rebased(offset), arguments);
+        }
+        if let Some(map) = other.replacements {
+            let dest = Arc::make_mut(self.replacements.get_or_insert_with(Arc::default));
+            for (raw, source) in Arc::unwrap_or_clone(map) {
+                dest.insert(raw.rebased(offset), source.rebased(offset));
+            }
         }
         offset
     }
@@ -1934,7 +1976,7 @@ impl Ast {
         let mut arguments = self.inlined_arguments(expression).to_vec();
         arguments.push(argument);
         let copy = self.node(expression.raw()).clone();
-        let raw = self.push_node(copy);
+        let raw = self.push_copy(expression.raw(), copy);
         self.own_inlined().insert(raw, arguments);
         Expr::of(self, raw).expect("a copy of an expression is an expression")
     }
