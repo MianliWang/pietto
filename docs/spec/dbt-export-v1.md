@@ -26,14 +26,14 @@ or SQL.
 
 The rules come from the owner's answer PL.161 to the export questions: dbt
 first (EQ1 B), this surface (EQ2 A), ordered statements exported with their
-order keys recorded (EQ3 B′) and no data tests (EQ4 A)
+order keys recorded (EQ3 B′) and, by default, no data tests (EQ4 A)
 ([decision record](../decisions.md)).
 
 ## Command
 
 ```text
 pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output DIR
-                  [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
+                  [--model-checks] [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
 ```
 
 - It runs the steps of `pietto emit-sql --project ROOT --all` with
@@ -87,8 +87,8 @@ exclusively, owner-only, with the writer and the rules of batch
 `--output DIR`, and writes `dbt_project.yml` last. A DIR without
 `dbt_project.yml` is incomplete; dbt does not load it.
 
-**Bytes.** The tree depends only on the sources, the contract, the
-selectors and the prefix: UTF-8 without a byte order mark, LF line ends,
+**Bytes.** The sources, contract, selectors, prefix and `--model-checks`
+setting determine the tree. It uses UTF-8 without a byte order mark, LF line ends,
 two-space block YAML (but for the flow sequence of the dbt bound and an
 empty `order_by: []` or `sources: []`), a fixed key order, and no
 timestamp, path, digest or Pietto version. Every YAML string is
@@ -109,11 +109,13 @@ support-matrix claim, not the gate ([dbt versions](#dbt-versions)).
 
 **A model file** holds, in order:
 
-1. one line `-- depends_on: {{ source('<prefix>_<namespace>', '<relation>') }}`
+1. with [model checks](#model-checks), one dependency comment per direct
+   upstream model included in this export,
+2. one line `-- depends_on: {{ source('<prefix>_<namespace>', '<relation>') }}`
    for each distinct relation that the statement reads, in order of first
    appearance in its SQL;
-2. the statement's VERIFIED `sql`, unchanged;
-3. a final `\n`.
+3. the statement's VERIFIED `sql`, unchanged,
+4. a final `\n`.
 
 ```sql
 -- depends_on: {{ source('shop_sales', 'orders') }}
@@ -249,6 +251,9 @@ reading query asks for, and a `table` stores them unordered.
   beside `select id`, or with several, such as `order by id` beside
   `select a = id, b = id`, refuses the statement (R2): a dbt reader could
   not order by it, and none of several is chosen.
+- With `select id`, a key such as `order by -id` also triggers R2 because
+  the output omits the computed value. Use `select opposite = -id` and
+  `order by opposite` to expose the sort key under its own name.
 
 ## Names
 
@@ -314,18 +319,54 @@ for `dbt_input`, and `module path`, `name` or `label` for R11a; `<class>` is
 in table order, R8a's labels by ordinal, R9 at the bucket's first member
 and R10 once per relation in contract order.
 
+## Model checks
+
+Use `--model-checks` to carry a selection's dependencies and testable
+output facts into the generated package. Default exports omit both. With
+this option, a query that reads a selected table named `paid_orders`
+under prefix `shop` gets this first line.
+
+```sql
+-- depends_on: {{ ref('shop_paid_orders') }}
+```
+
+The [dbt reference](https://docs.getdbt.com/reference/dbt-jinja-functions/ref)
+directs dbt to build the selected upstream model first. Each direct
+dependency appears once. Pietto visits relation inputs in compiler order,
+then expression reads such as `exists`, `in` and `scalar`. It follows
+a referenced local `let` at its first use. The search stops at each
+module-level declaration, including one outside the selection.
+Only selected models get references.
+
+For example, a query with `from orders` and `where exists paid_orders`
+depends on the selected `paid_orders` table even if `orders` is a source.
+Selecting the query alone adds no `ref()` and exports no extra model.
+The SQL still reads the original source through its inlined plan. Changing
+an upstream view independently therefore has no effect on the downstream
+results.
+
+The column properties include these [dbt data tests](https://docs.getdbt.com/docs/build/data-tests)
+where applicable.
+
+- `not_null` covers a column whose emitted representation is non-nullable.
+  A nullable right-hand column of a left join remains nullable.
+- `unique` covers a directly projected integer grouping key in a single
+  aggregation owned by the selected statement. The key must stand alone.
+  The rule excludes sets and unnest. If two aliases directly project
+  the same key, both get the test under their own names. A composite
+  key says nothing about either column alone.
+
+Run `dbt build` after reviewing the generated files and your profile.
+Empty models can pass these tests. A passing test on the result of a
+join cannot prove source key uniqueness, a relationship, the input domain,
+or the read assumptions in the contract. The existing qualification
+receipt covers the default export.
+
 ## Not exported
 
-- **No data tests** (EQ4 A): no `not_null`, `unique`, `relationships`,
-  `accepted_values` or other test, and no source columns. Pietto's declared
-  facts (non-null fields, keys, relationships, domains, checks,
-  `read_only_object` and the other contract premises) are not checked by
-  dbt; the premises stay the user's obligation, as for any emitted SQL.
-  Data tests return to the owner with a trigger at Phase84's completion
-  audit.
+- No source column tests, `relationships` or `accepted_values` tests.
 - No materialization, index, constraint, grant or profile configuration.
-- No `ref()` between models: each model inlines every relation it reads as
-  a CTE.
+- No substitution of a materialized dbt model into a query body.
 - No docs blocks, exposures, semantic models or metrics.
 - No other dialect: MySQL, SQLite and DuckDB projects are refused through
   the contract (`emission_contract_schema`).

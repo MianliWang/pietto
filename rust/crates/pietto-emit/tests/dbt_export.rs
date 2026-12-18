@@ -35,11 +35,22 @@ struct Run {
 /// `pietto export-dbt --project ROOT --emission-contract contract.json --prefix PREFIX
 /// --output <new dir> [--name NAME]` with the tree limit given.
 fn export(root: &Path, prefix: &str, name: Option<&str>, limit: usize) -> Run {
+    export_with_checks(root, prefix, name, limit, false)
+}
+
+fn export_with_checks(
+    root: &Path,
+    prefix: &str,
+    name: Option<&str>,
+    limit: usize,
+    model_checks: bool,
+) -> Run {
     let out = scratch().join("out");
     let shown = PyStr::from(out.to_str().expect("UTF-8"));
     let name = name.map(PyStr::from);
     let result = _export_dbt_at(
         &ExportRequest {
+            model_checks,
             project: &PyStr::from(root.to_str().expect("UTF-8")),
             contract: &PyStr::from("contract.json"),
             prefix: &PyStr::from(prefix),
@@ -178,9 +189,11 @@ fn each_statement_rule_refuses_with_its_kind_exit_and_text() {
         ],
     );
     let r2 = "dbt_statement: query q in m.pietto orders by a key that is not exactly one of its output columns, which a dbt model cannot name.";
-    // A key outside the output, and a key that two outputs carry.
+    // Missing output, computed key on a visible input, or several matching outputs.
     for body in [
         "query q:\n    from rows\n    select id\n    order by name\n",
+        "query q:\n    from rows\n    select id\n    order by -id\n",
+        "query q:\n    from rows\n    select id\n    order by id * 0 desc\n",
         "query q:\n    from rows\n    select a = id, b = id\n    order by id\n",
     ] {
         refused(
@@ -511,6 +524,7 @@ fn the_pipelines_own_failures_keep_their_presentation() {
     let shown = PyStr::from(existing.to_str().expect("UTF-8"));
     let result = _export_dbt_at(
         &ExportRequest {
+            model_checks: false,
             project: &PyStr::from(fixture("project").to_str().expect("UTF-8")),
             contract: &PyStr::from("contract.json"),
             prefix: &PyStr::from("Shop"),
@@ -552,6 +566,10 @@ fn an_ordered_or_limited_statement_records_its_keys() {
         (
             "select n = name, id\n    order by name, id desc",
             [("n", "asc", "last"), ("id", "desc", "first")],
+        ),
+        (
+            "select opposite = -id, name\n    order by opposite desc, name",
+            [("opposite", "desc", "first"), ("name", "asc", "last")],
         ),
         (
             "group by name\n    select name, total = count()\n    order by total desc, name",
@@ -784,4 +802,152 @@ fn every_verified_postgres_fixture_becomes_its_model_file() {
         checked >= 150,
         "only {checked} VERIFIED PostgreSQL fixtures"
     );
+}
+
+#[test]
+fn selected_model_dependencies_and_data_tests_preserve_the_verified_body() {
+    if !writable() {
+        return;
+    }
+    let modules = module(
+        "table items:\n    from rows\n    select id, name\n\nquery summary:\n    from items\n    select id, name\n\nquery counts:\n    from rows\n    group by id\n    select k = id, n = count()\n",
+    );
+    let root = project(&modules, &[rows("m.pietto", ITEMS)]);
+    let plain = export(&root, "sales", None, MAX_BATCH_BYTES);
+    let reviewed = export_with_checks(&root, "sales", None, MAX_BATCH_BYTES, true);
+    for run in [&plain, &reviewed] {
+        assert_eq!(run.exit, 0, "{}", run.stderr);
+    }
+    let read =
+        |run: &Run, name: &str| std::fs::read_to_string(run.out.join("models").join(name)).unwrap();
+    let base = read(&plain, "sales_summary.sql");
+    assert_eq!(
+        read(&reviewed, "sales_summary.sql"),
+        format!("-- depends_on: {{{{ ref('sales_items') }}}}\n{base}")
+    );
+    assert_eq!(
+        read(&plain, "sales_counts.sql"),
+        read(&reviewed, "sales_counts.sql")
+    );
+    assert!(!read(&plain, "_pietto_models.yml").contains("data_tests"));
+    let yaml = read(&reviewed, "_pietto_models.yml");
+    assert_eq!(yaml.matches(" - not_null\n").count(), 6, "{yaml}");
+    assert_eq!(yaml.matches(" - unique\n").count(), 1, "{yaml}");
+    assert!(yaml.contains("name: \"k\"\n        quote: true\n        data_type: \"bigint\"\n        data_tests:\n          - not_null\n          - unique\n"));
+    let alone = export_with_checks(&root, "sales", Some("summary"), MAX_BATCH_BYTES, true);
+    assert_eq!(read(&alone, "sales_summary.sql"), base);
+    let small = export_with_checks(&root, "sales", None, 1, true);
+    assert_ne!(small.exit, 0);
+    assert!(!small.out.exists());
+}
+
+#[test]
+fn model_checks_follow_expression_reads_and_only_reachable_local_relations() {
+    if !writable() {
+        return;
+    }
+    let modules = module(
+        "table items:
+    from rows
+    select id, name
+
+query watched:
+    from rows
+    where exists items
+    select id
+
+query threshold:
+    from rows
+    select floor_id = min(id)
+
+query other_report:
+    let picked:
+        from items
+        select id
+    from picked
+    select id
+
+query report:
+    let picked:
+        from watched
+        select id
+    let narrowed:
+        from picked
+        where id >= scalar threshold.floor_id
+        select id
+    from rows
+    where id in narrowed and exists watched
+    select id
+",
+    );
+    let root = project(&modules, &[rows("m.pietto", ITEMS)]);
+    let plain = export(&root, "sales", None, MAX_BATCH_BYTES);
+    let checked = export_with_checks(&root, "sales", None, MAX_BATCH_BYTES, true);
+    let alone = export_with_checks(&root, "sales", Some("report"), MAX_BATCH_BYTES, true);
+    for run in [&plain, &checked, &alone] {
+        assert_eq!(run.exit, 0, "{}", run.stderr);
+    }
+    let read = |run: &Run, name: &str| {
+        std::fs::read_to_string(run.out.join(format!("models/sales_{name}.sql"))).unwrap()
+    };
+    for name in ["watched", "other_report"] {
+        assert_eq!(
+            read(&checked, name),
+            "-- depends_on: {{ ref('sales_items') }}\n".to_owned() + &read(&plain, name)
+        );
+    }
+    let body = read(&plain, "report");
+    assert_eq!(
+        read(&checked, "report"),
+        "-- depends_on: {{ ref('sales_watched') }}\n-- depends_on: {{ ref('sales_threshold') }}\n"
+            .to_owned()
+            + &body
+    );
+    assert_eq!(read(&alone, "report"), body);
+    assert!(!alone.out.join("models/sales_watched.sql").exists());
+}
+
+#[test]
+fn model_checks_use_output_nullability_and_only_single_column_group_keys() {
+    if !writable() {
+        return;
+    }
+    let modules = module(
+        "query joined:
+    from rows
+    let other = rows
+    left join other on rows.id == other.id
+    select kept = rows.id, optional_id = other.id
+
+query composite:
+    from rows
+    group by:
+        id
+        name
+    select id, name, n = count()
+
+query repeated:
+    from rows
+    group by id
+    select first_id = id, second_id = id, n = count()
+",
+    );
+    let root = project(&modules, &[rows("m.pietto", ITEMS)]);
+    let run = export_with_checks(&root, "sales", None, MAX_BATCH_BYTES, true);
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let yaml = std::fs::read_to_string(run.out.join("models/_pietto_models.yml")).unwrap();
+    let model = |name: &str| {
+        yaml.split_once(&format!("  - name: \"sales_{name}\""))
+            .unwrap()
+            .1
+            .split("\n  - name:")
+            .next()
+            .unwrap()
+    };
+    let joined = model("joined");
+    let (kept, optional) = joined.split_once("name: \"optional_id\"").unwrap();
+    assert!(kept.contains("- not_null"), "{joined}");
+    assert!(!optional.contains("data_tests"), "{joined}");
+    assert!(!model("composite").contains("- unique"), "{yaml}");
+    assert_eq!(model("repeated").matches("- unique").count(), 2, "{yaml}");
 }

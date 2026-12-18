@@ -17,8 +17,19 @@ fn export(
     kind: Option<&str>,
     name: Option<&str>,
 ) -> Arc<ProjectEmitResult> {
+    export_typed(root, module, kind, name, false)
+}
+
+fn export_typed(
+    root: &Path,
+    module: Option<&str>,
+    kind: Option<&str>,
+    name: Option<&str>,
+    time_dimensions: bool,
+) -> Arc<ProjectEmitResult> {
     run_export_cube(
         &ExportRequest {
+            time_dimensions,
             project: &PyStr::from(root.to_str().expect("UTF-8")),
             contract: &PyStr::from("contract.json"),
             module: module.map(PyStr::from).as_ref(),
@@ -61,6 +72,20 @@ fn the_shop_document_includes_the_unread_source_in_declaration_order() {
     for _ in 0..2 {
         let result = export(&root, None, None, None);
         assert_eq!(success(&result), include_str!("fixtures/cube_export.yml"));
+    }
+    for (kind, name, number) in [
+        ("source", "orders", 2),
+        ("table", "paid_orders", 2),
+        ("query", "recent_orders", 1),
+    ] {
+        let base = export(&root, None, Some(kind), Some(name));
+        let timed = export_typed(&root, None, Some(kind), Some(name), true);
+        let output = success(&timed);
+        assert_eq!(output.matches("type: 'time'").count(), number);
+        assert_eq!(
+            output.replace("type: 'time'", "type: 'string'"),
+            success(&base)
+        );
     }
     let one = export(
         &root,
@@ -174,6 +199,14 @@ fn every_written_string_rejects_cube_syntax_and_yaml_controls() {
 }
 
 #[test]
+fn a_projected_integer_order_key_keeps_its_own_label() {
+    let body = "query q:\n    from rows\n    select opposite = -id\n    order by opposite desc\n";
+    let root = project(&module(body), &[rows("m.pietto", ITEMS)]);
+    let result = export(&root, None, Some("query"), Some("q"));
+    assert!(success(&result).contains("          - column: 'opposite'\n            direction: 'desc'\n            nulls: 'first'\n"));
+}
+
+#[test]
 fn a_statement_refusal_keeps_all_other_cubes_off_stdout() {
     let check = |body: &str, lines: &[&str]| {
         let root = project(&module(body), &[rows("m.pietto", ITEMS)]);
@@ -188,6 +221,8 @@ fn a_statement_refusal_keeps_all_other_cubes_off_stdout() {
     );
     for body in [
         "select id\n    order by name",
+        "select id\n    order by -id",
+        "select id\n    order by id * 0 desc",
         "select a = id, b = id\n    order by id",
     ] {
         check(

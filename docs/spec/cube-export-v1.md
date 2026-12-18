@@ -13,7 +13,7 @@ during export.
 
 ```text
 pietto export-cube --project ROOT --emission-contract FILE
-                   [--module MODULE] [--kind {source,table,query}] [--name NAME]
+                   [--time-dimensions] [--module MODULE] [--kind {source,table,query}] [--name NAME]
 ```
 
 The PostgreSQL 18.6 contract is read as for
@@ -85,8 +85,16 @@ SQL refers to the quoted physical column through `{CUBE}`.
 | `pg_bool` | `boolean` |
 | `pg_text`, `pg_uuid`, `pg_date`, `pg_timestamp` | `string` |
 
-Date and timestamp dimensions have no time-zone conversion or time
-granularity. Cube chooses the result representation for its clients.
+By default, date and timestamp dimensions are strings. Use
+`--time-dimensions` to export both as [Cube time dimensions](https://docs.cube.dev/reference/data-modeling/dimensions).
+This applies to source columns and to verified table and query outputs.
+A PostgreSQL timestamp without time zone has no inherent offset. Pietto
+adds no conversion. Check the database session and Cube query time zones
+together. With both set to UTC, `2024-02-29 23:59:59.999999` belongs to
+February and midnight a microsecond later belongs to March. A different
+zone can move a row across a bucket boundary. Cube chooses the client
+representation. The existing qualification receipt covers the default
+mapping.
 Each Cube request runs the inlined SQL again. Export defines no
 pre-aggregations, joins between cubes, measures or primary keys.
 Joins already in VERIFIED SQL stay there.
@@ -116,7 +124,10 @@ the origin, in source and statement groups, then declaration and rule
 order. No refusal chooses one winner among colliding declarations.
 
 - Header parameters cannot be bound by a static cube. A final sort key
-  must identify exactly one output column. A `collect` result needs
+  must identify exactly one output column. For example, `select id` with
+  `order by -id` omits the computed sort key and fails this check.
+  Use `select opposite = -id` and `order by opposite` to expose it.
+  A `collect` result needs
   Pietto's reassembly. A storage outside the table above has no mapping.
 - Input strings, including SQL and module paths, cannot contain braces,
   a backslash, a dollar sign, a backtick, C0 or C1 controls, DEL, lone

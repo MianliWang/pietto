@@ -4,6 +4,7 @@
 //! `_EmissionContext`: no document is serialized or re-read for a model, and nothing an earlier
 //! layer decided is decided again. Contract of the output: `docs/spec/dbt-export-v1.md`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,6 +18,8 @@ use crate::_project::project_sql_emission_cli::{
     BATCH_PLATFORM, MAX_BATCH_BYTES, ProjectEmitResult,
 };
 use pietto_argparse::Version;
+use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_project_core::_project::project_completion::ProjectCompletionTopology;
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 
@@ -34,6 +37,7 @@ pub const TREE_LIMIT: &str =
 
 /// One `pietto export-dbt` invocation, as the CLI parsed it.
 pub struct ExportRequest<'a> {
+    pub model_checks: bool,
     pub project: &'a PyStr,
     pub contract: &'a PyStr,
     pub prefix: &'a PyStr,
@@ -146,7 +150,10 @@ pub fn _export_dbt_at(
     if report.exit != 0 {
         return report.result(Vec::new());
     }
-    let package = package(prefix, &selected, &sources);
+    let checks = request
+        .model_checks
+        .then_some(context.completed.completion.topology.as_ref());
+    let package = package(prefix, &selected, &sources, checks);
     if package.size() > limit {
         report.refuse("batch_output_limit", &PyStr::from(TREE_LIMIT));
         return report.result(Vec::new());
@@ -469,8 +476,63 @@ fn quoted(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn package(prefix: &PyStr, selected: &[Selected], sources: &Sources) -> Package {
+/// Keep the completion schedule's input order. Only a reached local let
+/// is transparent. Never cross a module-level model to reach its parents.
+fn model_references<'a>(
+    topology: &ProjectCompletionTopology,
+    selected: &'a [Selected],
+) -> HashMap<*const ProjectDeclarationOccurrence, Vec<&'a str>> {
+    let mut inputs = HashMap::<_, Vec<_>>::new();
+    for (consumer, target) in topology
+        .dependencies
+        .iter()
+        .map(|edge| (&edge.consumer, &edge.target))
+        .chain(
+            topology
+                .expression_uses
+                .iter()
+                .map(|edge| (&edge.consumer, &edge.target)),
+        )
+    {
+        inputs
+            .entry(Arc::as_ptr(consumer))
+            .or_default()
+            .push(target);
+    }
+    let names: HashMap<_, _> = selected
+        .iter()
+        .filter_map(|item| Some((Arc::as_ptr(&item.owner), item.model.as_str()?)))
+        .collect();
+    let mut references = HashMap::<_, Vec<_>>::new();
+    for current in selected {
+        let root = Arc::as_ptr(&current.owner);
+        let mut pending = vec![&current.owner];
+        let mut seen = HashSet::new();
+        while let Some(owner) = pending.pop() {
+            let id = Arc::as_ptr(owner);
+            if !seen.insert(id) {
+                continue;
+            }
+            if id == root || owner.let_position.is_some() {
+                if let Some(reads) = inputs.get(&id) {
+                    pending.extend(reads.iter().rev().copied());
+                }
+            } else if let Some(&name) = names.get(&id) {
+                references.entry(root).or_default().push(name);
+            }
+        }
+    }
+    references
+}
+
+fn package(
+    prefix: &PyStr,
+    selected: &[Selected],
+    sources: &Sources,
+    checks: Option<&ProjectCompletionTopology>,
+) -> Package {
     let prefix = prefix.as_str().expect("R7b refused the rest");
+    let references = checks.map(|topology| model_references(topology, selected));
     let mut files = Vec::new();
     let mut yaml = String::from("models:\n");
     for current in selected {
@@ -479,7 +541,18 @@ fn package(prefix: &PyStr, selected: &[Selected], sources: &Sources) -> Package 
             .expect("a refused package is never written");
         let order = model.order.as_deref().expect("R2 refused the rest");
         let name = current.model.as_str().expect("R7a refused the rest");
-        let file = model_file(prefix, model).expect("R6 refused the rest");
+        let mut file = Vec::new();
+        if let Some(parents) = references
+            .as_ref()
+            .and_then(|refs| refs.get(&Arc::as_ptr(&current.owner)))
+        {
+            for parent in parents {
+                file.extend_from_slice(
+                    format!("-- depends_on: {{{{ ref('{parent}') }}}}\n").as_bytes(),
+                );
+            }
+        }
+        file.extend(model_file(prefix, model).expect("R6 refused the rest"));
         files.push((format!("models/{name}.sql"), file));
         yaml.push_str(&format!("  - name: {}\n", quoted(name)));
         if let Some(sentence) = model_description(model) {
@@ -507,13 +580,30 @@ fn package(prefix: &PyStr, selected: &[Selected], sources: &Sources) -> Package 
             ));
         }
         yaml.push_str("    columns:\n");
-        for (label, representation) in &model.columns {
+        for (position, (label, representation)) in model.columns.iter().enumerate() {
             let data_type = data_type(representation).expect("R3 and R4 refused the rest");
             yaml.push_str(&format!(
                 "      - name: {}\n        quote: true\n        data_type: {}\n",
                 quoted(label),
                 quoted(&data_type)
             ));
+            if checks.is_some() {
+                let nonnull = matches!(member(representation, "nullable"), Value::Bool(false));
+                let unique = model.group_key_outputs.contains(&position)
+                    && matches!(
+                        string(member(member(representation, "storage"), "kind")),
+                        "pg_int2" | "pg_int4" | "pg_int8"
+                    );
+                if nonnull || unique {
+                    yaml.push_str("        data_tests:\n");
+                    if nonnull {
+                        yaml.push_str("          - not_null\n");
+                    }
+                    if unique {
+                        yaml.push_str("          - unique\n");
+                    }
+                }
+            }
         }
     }
     files.push(("models/_pietto_models.yml".to_owned(), yaml.into_bytes()));

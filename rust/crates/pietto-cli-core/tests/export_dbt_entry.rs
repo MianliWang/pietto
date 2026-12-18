@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const USAGE: &str = "usage: pietto export-dbt [-h] --project ROOT --emission-contract FILE
-                         --prefix NAME --output DIR [--module LOGICAL_MODULE]
-                         [--kind {table,query}] [--name NAME]
+                         [--model-checks] --prefix NAME --output DIR
+                         [--module LOGICAL_MODULE] [--kind {table,query}]
+                         [--name NAME]
 ";
 
 fn bin(args: &[&str]) -> (Option<i32>, String, String) {
@@ -50,6 +51,8 @@ options:
   --project ROOT        explicit Pietto project root
   --emission-contract FILE
                         project-relative PostgreSQL emission contract file
+  --model-checks        add dbt dependencies between selected models and tests
+                        for verified column facts
   --prefix NAME         the dbt project's name, which prefixes every model and
                         source
   --output DIR          new directory to write the package to
@@ -144,6 +147,7 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
     let (code, help, error) = bin(&["export-cube", "--help"]);
     assert_eq!((code, error.as_str()), (Some(0), ""));
     assert!(help.contains("--kind {source,table,query}"));
+    assert!(help.contains("--time-dimensions"));
     assert!(!help.contains("--prefix") && !help.contains("--output"));
     let (code, body, error) = bin(&["export-cube"]);
     assert_eq!((code, body.as_str()), (Some(2), ""));

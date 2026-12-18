@@ -28,6 +28,7 @@ pub const INPUT: &str = "cube_input";
 pub const STATEMENT: &str = "cube_statement";
 
 pub struct ExportRequest<'a> {
+    pub time_dimensions: bool,
     pub project: &'a PyStr,
     pub contract: &'a PyStr,
     pub module: Option<&'a PyStr>,
@@ -456,7 +457,7 @@ impl Cube {
         }
     }
 
-    fn write(&self, yaml: &mut String) {
+    fn write(&self, yaml: &mut String, time_dimensions: bool) {
         let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let key = if self.kind == "source" {
             "sql_table"
@@ -499,11 +500,12 @@ impl Cube {
             "    dimensions:\n"
         });
         for field in &self.dimensions {
-            let kind = field
-                .storage
-                .as_deref()
-                .and_then(dimension_type)
-                .expect("unmapped storage refused");
+            let kind = match field.storage.as_deref() {
+                Some("pg_date" | "pg_timestamp") if time_dimensions => "time",
+                storage => storage
+                    .and_then(dimension_type)
+                    .expect("unmapped storage refused"),
+            };
             let sql = format!("{{CUBE}}.{}", identifier(&field.column));
             yaml.push_str(&format!(
                 "      - name: {}\n        sql: {}\n        type: {}\n",
@@ -555,7 +557,7 @@ pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<Pro
         cubes.sort_by_key(|cube| cube.position);
         stdout.push_str("cubes:\n");
         for cube in &cubes {
-            cube.write(&mut stdout);
+            cube.write(&mut stdout, request.time_dimensions);
         }
     }
     report.result(stdout.into_bytes())

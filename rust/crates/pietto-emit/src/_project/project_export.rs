@@ -30,6 +30,8 @@ pub struct Model {
     pub parameters: bool,
     /// `(label, representation)` in ordinal order.
     pub columns: Vec<(String, Value)>,
+    /// Output positions that directly project the selected owner's sole grouping key.
+    pub(super) group_key_outputs: HashSet<usize>,
     /// The relations the plan reads, in order of first appearance in the SQL; None when the
     /// relations the SQL names differ from them (R6).
     pub reads: Option<Vec<(String, String)>>,
@@ -52,7 +54,32 @@ pub fn model(emission: &EmissionOutcome) -> Model {
     let plan = (artifact.request.plan())
         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
     let document = _public_document(emission);
-    let columns = list(member(&document, "columns"))
+    let output = list(member(&document, "columns"));
+    let group_key_outputs = if let [stage] = plan.aggregations.as_slice()
+        && stage.keys.len() == 1
+        && plan.unnests.is_empty()
+        && plan.set_bodies.is_empty()
+        && plan.bindings.definitions.iter().any(|d| {
+            Arc::ptr_eq(&d.r#ref, &stage.definition)
+                && Arc::ptr_eq(
+                    &pietto_plan::_project::project_sql_plan::entry_owner(&d.entry),
+                    &plan.scope.selected_owner,
+                )
+        }) {
+        output
+            .iter()
+            .enumerate()
+            .filter_map(|(position, column)| {
+                let correspondence = optional_member(column, "correspondence")?;
+                let origin = optional_member(correspondence, "aggregate_origin")?;
+                matches!(optional_member(origin, "role")?, Value::Str(role) if role.as_str() == Some("group_key"))
+                    .then_some(position)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let columns = output
         .iter()
         .map(|column| {
             let label = string(member(column, "label")).to_owned();
@@ -99,6 +126,7 @@ pub fn model(emission: &EmissionOutcome) -> Model {
         sql: artifact.rendered.sql.clone(),
         parameters: !plan.parameters.is_empty(),
         columns,
+        group_key_outputs,
         reads,
         read_columns,
         relations,
@@ -232,14 +260,16 @@ fn passed_on(stage: &RowBody, column: &Arc<StageColumn>) -> Option<*const StageC
     Some(Arc::as_ptr(read))
 }
 
-pub(super) fn member<'v>(value: &'v Value, key: &str) -> &'v Value {
+fn optional_member<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
     let Value::Object(items) = value else {
-        panic!("not an object")
+        return None;
     };
     (items.iter())
         .find(|(k, _)| matches!(k, Key::Str(s) if s.as_str() == Some(key)))
         .map(|(_, v)| v)
-        .unwrap_or_else(|| panic!("KeyError: {key:?}"))
+}
+pub(super) fn member<'v>(value: &'v Value, key: &str) -> &'v Value {
+    optional_member(value, key).unwrap_or_else(|| panic!("KeyError: {key:?}"))
 }
 
 pub(super) fn has(value: &Value, key: &str) -> bool {
@@ -307,6 +337,7 @@ pub(super) enum Emitted {
 
 /// One owner of the selection, with what it gave.
 pub(super) struct Selected {
+    pub(super) owner: Arc<ProjectDeclarationOccurrence>,
     pub(super) position: (i64, i64),
     pub(super) module: PyStr,
     pub(super) kind: String,
@@ -496,6 +527,7 @@ pub(super) fn select(
                 }
                 model.push_str(&name);
                 Selected {
+                    owner: owner.clone(),
                     position: (owner.module_position, owner.declaration_position),
                     module: module_path(&context.modules, owner).clone(),
                     kind: owner.identity.declaration_kind.value().to_owned(),

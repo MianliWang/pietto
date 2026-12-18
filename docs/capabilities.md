@@ -111,9 +111,9 @@ even for a VERIFIED result. The report does not connect to the database.
 | --- | --- |
 | [Fetch pinned dependencies](project-package.md#fetching-dependencies) | `pietto fetch` places absent dependencies of a schema 4 package-root project from local streams or HTTPS. Only `--sources` consults manifest locations. HTTPS needs `--ca-file`. Review locations before use. Each dependency has a pin in its manifest. |
 | [Rewrite eligible SQL](language.md#rewrite-rules) | PostgreSQL project emission only. The opt-in `--rewrite-rules v1` covers guarded NOT EXISTS reads and removal of redundant DISTINCT after proof. The default is `off`. |
-| [Export Cube YAML](spec/cube-export-v1.md) | `export-cube` writes a PostgreSQL model to stdout. Map every source field in declaration order, even with `--kind source`. |
-| [Export dbt models](spec/dbt-export-v1.md) | `export-dbt` writes selected VERIFIED PostgreSQL tables and queries to a new package directory. The user runs dbt separately. |
-| [Review legacy SQL](../tools/pietto-review/README.md) | Separate source tools include SQL migration and a local MCP server. They require a separate build. The installed `pietto migrate` command takes Pietto source. |
+| [Export Cube YAML](spec/cube-export-v1.md) | `export-cube` writes a PostgreSQL model to stdout. Map every source field in declaration order, even with `--kind source`. Use `--time-dimensions` for calendar grouping. |
+| [Export dbt models](spec/dbt-export-v1.md) | `export-dbt` writes selected VERIFIED PostgreSQL tables and queries to a new package directory. Add `--model-checks` for dependencies and column tests. Run dbt separately. |
+| [Review legacy SQL](../tools/pietto-review/README.md) | Separately built tools include [schema drafts](../tools/pietto-review/DRAFT.md), SQL migration and a local MCP server. The installed `pietto migrate` command takes Pietto source. |
 
 ### Reading the tables
 
@@ -140,6 +140,11 @@ Target-specific spelling and result differences are listed in
 | Read a `Json` field or test for SQL NULL | yes | yes | yes, `pg_json` or `pg_jsonb` | yes, `my_json` | [Storage](project-package.md#emission-contract-values) |
 | `Float` arithmetic and sign on a field (`price * 2.0`, `-price`) | yes | yes | yes | Bounded forms over DOUBLE fields, including some joins, counts, computed keys and parameters. Unsupported combinations can give PIE-B1003 `float_literal_operands_required` or `unary_sign_requires_int_operand`. | [Float arithmetic](language.md#mysql-float-arithmetic-cell), [additional MySQL forms](language.md#mysql-float-wider-cells) |
 | `+`, `-`, `*` of two `Float` literals (`1.5 * 2.0`) | yes | yes | yes; a result outside binary64, or a product of two non-zero literals that rounds to zero, BLOCKED PIE-B1002 `float_result_not_finite` | as PostgreSQL | [Float values](language.md#float-values), [0.2.2](release-notes-archive.md#a-float-literal-product-that-rounds-to-zero-is-refused) |
+
+A simple one-source project can order by a selected `Int` field with a
+sign or one operation, such as `order by -amount, id` or
+`order by amount + 1, id`. A unique output name for that calculation
+can be a whole key. See [Sources and relations](language.md#sources-and-relations).
 
 ### Aggregates and arithmetic
 
@@ -300,7 +305,7 @@ lists blocker codes and their locations.
 | Columns and parameters | Read `Int`, `Text`, `Bool`, `Float`, `Bytes`, `Date`, `Timestamp` and `UUID`. All except Bytes have parameter forms. Decimal and Json fields give PIE-B1003 `sqlite_field_type_not_admitted`. |
 | Calendar and UUID | Use [civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps) with six fractional digits on timestamps, without a time zone. [UUIDs](spec/sqlite-project-v1.md#uuid-byte-order) are 16-byte network-order BLOBs. Read, bind, test for NULL, or compare with `==` and `!=`. |
 | Text and binary | Project text excludes NUL. Equality uses BINARY collation. Text columns can feed `len`, `substr` and `replace`. Patterns and bounded padding follow the [text rules](spec/sqlite-project-v1.md#text-patterns-and-padding). Case conversion is ASCII only. Bytes admit direct reads, NULL tests and field equality or inequality. |
-| Integer arithmetic | Every intermediate result must fit signed 64 bits. Division and remainder require a nonzero divisor. Missing bounds can give PIE-B1004 `int_arithmetic_range_proof_missing`. |
+| Integer arithmetic | Every intermediate result must fit signed 64 bits, including `order by -amount` after selecting `amount` or `order by fee` after selecting `fee = amount + 1`. Division and remainder require a nonzero divisor. Missing bounds can give PIE-B1004 `int_arithmetic_range_proof_missing`. |
 | Grouping | Direct DISTINCT keys use Int, Text, Bool or Float. Supported forms include compound distinct counts, filtered counts, ordered aggregates and integer percentiles. Integer sums require a [proof for all partial sums](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums) or give PIE-B1004 `sum_int_aggregate_range_proof_missing`. |
 | Windows | Use one source with inline or named windows. Supported forms include ranking, navigation and aggregate windows. A moving sum needs a proved finite ROWS frame. [`qualify`](spec/sqlite-project-v1.md#filtering-a-selected-window) compares a selected integer window result with a literal or parameter. |
 
@@ -347,7 +352,7 @@ identities, even when the same Arrow table supplies both reads.
 | A `Date` literal that is no date (`day == "2024-02-30"`), a date beside a `Timestamp`, a number literal that needs more than 38 digits beside its `Decimal`, a `Decimal` parameter of another scale, or a `having` comparison of a `Date`, `Timestamp` or `Decimal` output | BLOCKED PIE-B1003 `duckdb_filter_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `sum` of a direct `Decimal(p, s)` field with one source read and no JOINs, with or without grouping | yes, nullable `Decimal(38, s)`. Overflow during accumulation or in the result fails with PIE-R3003 | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | `sum` of a `Decimal` field over JOIN rows or of a computed Decimal expression | BLOCKED PIE-B1003 `duckdb_aggregate_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
-| A final computed sort key, such as `order by -amount` | BLOCKED PIE-B1003 `duckdb_order_not_admitted`. A reference to an arithmetic output can give `duckdb_relation_shape_not_admitted`. Supported window keys follow separate rules. | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
+| A single-source `Int` calculation in a comparison or final key | `where amount + 1 > 3`, `order by -amount` after selecting `amount`, or `order by fee` after selecting `fee = amount + 1`. A direct key on two fields such as `order by amount + id` remains blocked. | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | Projected `+`, `-`, `*` or signs with `Int` or `Float` operands | yes for supported operands. Integer overflow, a non-finite Float result, or a nonzero product rounded to zero can fail with PIE-R3003. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
 | `amount + 1` over the full signed range, `amount + k` with an Int parameter, or staged `amount + id + 1` | yes. If a static proof exceeds signed 64 bits the result uses the full signed domain. Execution checks intermediate overflow. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
 | Integer division and remainder | yes with a divisor proved nonzero. Division truncates toward zero. Dividing the minimum signed integer by −1 fails at execution. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |

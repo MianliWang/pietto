@@ -470,6 +470,7 @@ fn _run_export_cube(namespace: &Namespace) -> Out<i64> {
     let kind = ns_str(namespace, "kind").map(|kind| choice(&kind));
     let result = run_export_cube(
         &ExportRequest {
+            time_dimensions: ns_bool(namespace, "time_dimensions"),
             project: &project,
             contract: &contract,
             module: module.as_ref(),
@@ -498,6 +499,7 @@ fn _run_export_dbt(namespace: &Namespace) -> Out<i64> {
     let kind = ns_str(namespace, "kind").map(|kind| choice(&kind));
     let result = pietto_emit::_project::project_dbt_export::run_export_dbt(
         &pietto_emit::_project::project_dbt_export::ExportRequest {
+            model_checks: ns_bool(namespace, "model_checks"),
             project: &project,
             contract: &contract,
             prefix: &prefix,
@@ -831,7 +833,16 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
                 .metavar("FILE")
                 .help("project-relative PostgreSQL emission contract file"),
         );
-        if !cube {
+        if cube {
+            export.add_argument(
+                Arg::option(&["--time-dimensions"])
+                    .store_true()
+                    .help("export PostgreSQL Date and Timestamp fields as Cube time dimensions"),
+            );
+        } else {
+            export.add_argument(Arg::option(&["--model-checks"]).store_true().help(
+                "add dbt dependencies between selected models and tests for verified column facts",
+            ));
             export.add_argument(
                 Arg::option(&["--prefix"])
                     .required()

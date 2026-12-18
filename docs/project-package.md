@@ -1326,6 +1326,9 @@ written all or nothing on Linux and Windows. It is alpha; the
 [dbt export page](spec/dbt-export-v1.md) gives its layout, mapping and
 refusals.
 
+Use [`--model-checks`](spec/dbt-export-v1.md#model-checks) to include
+dependencies between selected models and dbt tests for required fields
+and eligible grouping keys. The SQL body still reads its original inputs.
 Pietto writes files only. Running dbt is a separate operation. The
 [tested combination](spec/dbt-export-v1.md#status) is dbt Core 1.12
 with dbt-postgres 1.11.0 on Linux x86-64.
@@ -1336,6 +1339,8 @@ with dbt-postgres 1.11.0 on Linux x86-64.
 YAML document to standard output. This alpha command maps PostgreSQL
 sources to physical relations and verified tables and queries to SQL.
 It exposes dimensions. Add measures separately in Cube.
+Date and timestamp dimensions default to strings. Pass `--time-dimensions`
+for calendar grouping and check the database and Cube time zones together.
 
 Even with `--kind source`, map every declared field once in declaration
 order. An incomplete, empty or reordered list gives `cube_input`, exit 2
