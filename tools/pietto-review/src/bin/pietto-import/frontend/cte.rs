@@ -34,7 +34,7 @@ pub(super) fn translate(
         if name == query || scope.iter().any(|s| s.name == name) {
             return Err("sql_identifier");
         }
-        let body = block(&cte.query, &scope, database, &cte.alias.columns)?;
+        let body = block(&cte.query, &scope, database, &cte.alias.columns, query, &[])?;
         text.extend(["    let ", &name, ":\n"]);
         for line in body.text.lines() {
             text.extend(["    ", line, "\n"]);
@@ -53,7 +53,7 @@ pub(super) fn translate(
             fields: body.fields,
         });
     }
-    let body = block(&outer, &scope, database, &[])?;
+    let body = block(&outer, &scope, database, &[], query, &[])?;
     text.push_str(&body.text);
     for bound in body.bindings {
         if bound.source_index < sources.len() {

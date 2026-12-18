@@ -55,7 +55,7 @@ fn projection(sql: &str) -> Vec<(String, String, bool)> {
         let [Statement::Query(q)] = statements else {
             panic!("expected one query")
         };
-        let b = block(q, &sources(), "warehouse", &[])?;
+        let b = block(q, &sources(), "warehouse", &[], "report", &[])?;
         Ok(b.fields
             .into_iter()
             .map(|f| (f.column, f.storage, f.nullable))
@@ -368,7 +368,7 @@ fn one_physical_source_cannot_hide_a_dbt_self_join_through_a_cte() {
     let input = sources();
     assert_eq!(translate_pg(sql).unwrap().bindings.len(), 1);
     assert_eq!(
-        super::translate_pg(sql, &input, "report", "warehouse", true).unwrap_err(),
+        super::translate_pg(sql, &input, "report", "warehouse", true, &[]).unwrap_err(),
         "dbt_dependency"
     );
 }

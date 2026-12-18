@@ -70,7 +70,7 @@ pub(crate) fn translate(
     query: &str,
     database: &str,
 ) -> Result<Candidate, &'static str> {
-    translate_pg(sql, sources, query, database, false)
+    translate_pg(sql, sources, query, database, false, &[])
 }
 
 pub(super) fn translate_pg(
@@ -79,6 +79,7 @@ pub(super) fn translate_pg(
     query: &str,
     database: &str,
     dbt: bool,
+    parameters: &[String],
 ) -> Result<Candidate, &'static str> {
     parsed(sql, "postgres", |statements| {
         let [Statement::Query(statement)] = statements else {
@@ -99,7 +100,7 @@ pub(super) fn translate_pg(
                 return Err("dbt_dependency");
             }
         }
-        let candidate = candidate(statement, sources, query, database)?;
+        let candidate = candidate(statement, sources, query, database, parameters)?;
         check_tokens(sql, statement, "postgres", true)?;
         Ok(candidate)
     })
@@ -223,7 +224,7 @@ fn check_tokens(
         // 2AND is trailing junk. Whitespace and comments separate tokens.
         if conversion
             && tokens.windows(2).any(
-                |p| matches!(p, [Token::Number(..), Token::Word(w)] if w.quote_style.is_none()),
+                |p| matches!(p, [Token::Number(..) | Token::Placeholder(_), Token::Word(w)] if w.quote_style.is_none()),
             )
         {
             return Err("sql_syntax");
@@ -612,7 +613,7 @@ pub(super) fn value_function(id: &Ident) -> bool {
         )
 }
 
-fn aggregate_argument(function: &Function) -> Result<&FunctionArgExpr, &'static str> {
+fn plain_arguments(function: &Function) -> Result<&[FunctionArg], &'static str> {
     let FunctionArguments::List(args) = &function.args else {
         return Err("sql_unsupported");
     };
@@ -627,7 +628,11 @@ fn aggregate_argument(function: &Function) -> Result<&FunctionArgExpr, &'static 
     {
         return Err("sql_unsupported");
     }
-    let [FunctionArg::Unnamed(arg)] = &args.args[..] else {
+    Ok(&args.args)
+}
+
+fn aggregate_argument(function: &Function) -> Result<&FunctionArgExpr, &'static str> {
+    let [FunctionArg::Unnamed(arg)] = plain_arguments(function)? else {
         return Err("sql_unsupported");
     };
     Ok(arg)
@@ -676,6 +681,16 @@ impl Scope<'_> {
 
     fn field(&self, c: Column) -> &Field {
         &self.sources[self.bindings[c.input].source_index].fields[c.index]
+    }
+
+    fn nullable(&self, c: Column) -> bool {
+        self.field(c).nullable || self.bindings[c.input].join == Some("left")
+    }
+
+    // A join can repeat a non-null input without changing its value.
+    // Count every occurrence only if this input can never be NULL-extended.
+    fn counts_rows(&self, c: Column) -> bool {
+        self.bindings.len() > 1 && !self.nullable(c)
     }
 
     fn qualified(&self, c: Column) -> String {
@@ -782,6 +797,61 @@ impl Scope<'_> {
         Ok(())
     }
 
+    // MAX(x) is NULL exactly when SUM(x) is NULL on these integer inputs.
+    // Verify the complete wrapper and both bindings before dropping it.
+    fn guarded_sum(&self, expr: &Expr) -> Result<(String, String, &str, bool), &'static str> {
+        fn call<'a>(expr: &'a Expr, expected: &str) -> Result<&'a Function, &'static str> {
+            let Expr::Function(f) = expr else {
+                return Err("sql_unsupported");
+            };
+            let [name] = f.name.0.as_slice() else {
+                return Err("sql_unsupported");
+            };
+            if !name.as_ident().is_some_and(|id| {
+                id.quote_style.is_none() && id.value.eq_ignore_ascii_case(expected)
+            }) {
+                return Err("sql_unsupported");
+            }
+            Ok(f)
+        }
+        let Expr::Case {
+            operand: None,
+            conditions,
+            else_result: Some(otherwise),
+            ..
+        } = expr
+        else {
+            return Err("sql_unsupported");
+        };
+        let [when] = conditions.as_slice() else {
+            return Err("sql_unsupported");
+        };
+        let Expr::IsNull(test) = filter::inner(&when.condition) else {
+            return Err("sql_unsupported");
+        };
+        let FunctionArgExpr::Expr(max_value) = aggregate_argument(call(test, "max")?)? else {
+            return Err("sql_unsupported");
+        };
+        let [
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(total)),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(fallback))),
+        ] = plain_arguments(call(otherwise, "coalesce")?)?
+        else {
+            return Err("sql_unsupported");
+        };
+        let sum = call(total, "sum")?;
+        let FunctionArgExpr::Expr(sum_value) = aggregate_argument(sum)? else {
+            return Err("sql_unsupported");
+        };
+        if !matches!(&when.result, Expr::Value(v) if matches!(v.value, Value::Null))
+            || !matches!(&fallback.value, Value::Number(n, false) if n == "0")
+            || self.resolve(max_value)? != self.resolve(sum_value)?
+        {
+            return Err("sql_unsupported");
+        }
+        self.aggregate(sum, false)
+    }
+
     fn aggregate(
         &self,
         function: &Function,
@@ -811,6 +881,9 @@ impl Scope<'_> {
         })?;
         let field = self.field(c);
         let (storage, nullable) = match name.as_str() {
+            "count" if self.counts_rows(c) => {
+                return Ok(("count()".into(), name, "pg_int8", false));
+            }
             "count" => ("pg_int8", false),
             "sum" if cast_sum && field.is_integer("postgres") => ("pg_int8", true),
             "min" | "max" if field.is_integer("postgres") => (field.storage.as_str(), true),
@@ -827,7 +900,9 @@ impl Scope<'_> {
         fields: &[Field],
         origins: &[Option<Column>],
         grouped: bool,
-    ) -> Result<String, &'static str> {
+        query: &str,
+        text: &mut String,
+    ) -> Result<(), &'static str> {
         let OrderByKind::Expressions(items) = &order.kind else {
             return Err("sql_unsupported");
         };
@@ -835,6 +910,7 @@ impl Scope<'_> {
             return Err("sql_unsupported");
         }
         let mut keys = Vec::new();
+        let mut missing = BTreeSet::new();
         for item in items {
             let descending = match item.options.sort {
                 None | Some(OrderBySort::Asc) => false,
@@ -869,15 +945,20 @@ impl Scope<'_> {
                 e => ordinal(e, fields.len()),
             }
             .ok_or("sql_unsupported")?;
-            // The target uses native NULL ordering. An explicit deviation
-            // is immaterial only for a proven non-null output, such as COUNT.
-            if (fields[index].nullable || origins[index].is_some())
-                && item
-                    .options
-                    .nulls_first
-                    .is_some_and(|first| first != descending)
+            // An explicit deviation from the target default is immaterial
+            // for COUNT. For a nullable aggregate, order by its NULL test
+            // first, without projecting the test into the result.
+            if let Some(first) = item.options.nulls_first
+                && first != descending
             {
-                return Err("sql_unsupported");
+                if origins[index].is_some() {
+                    return Err("sql_unsupported");
+                }
+                if fields[index].nullable {
+                    missing.insert(index);
+                    let direction = if first { "desc" } else { "asc" };
+                    keys.push(format!("imported_missing_{index} {direction}"));
+                }
             }
             let key = match origins[index] {
                 Some(column) if !grouped => self.qualified(column),
@@ -886,7 +967,39 @@ impl Scope<'_> {
             let direction = if descending { "desc" } else { "asc" };
             keys.push(format!("{key} {direction}"));
         }
-        Ok(keys.join(", "))
+        if !missing.is_empty() {
+            let conflicts = |name: &str| {
+                query == name
+                    || fields.iter().any(|f| f.name == name)
+                    || self.sources.iter().any(|s| s.name == name)
+                    || self
+                        .bindings
+                        .iter()
+                        .any(|b| b.name == name || b.qualifier == name)
+            };
+            if conflicts("imported_rows") {
+                return Err("sql_identifier");
+            }
+            let body = std::mem::take(text);
+            text.push_str("    let imported_rows:\n");
+            for line in body.lines() {
+                text.extend(["    ", line, "\n"]);
+            }
+            text.push_str("    from imported_rows\n");
+            for index in missing {
+                let name = format!("imported_missing_{index}");
+                if conflicts(&name) {
+                    return Err("sql_identifier");
+                }
+                text.extend(["    let ", &name, " = ", &fields[index].name, " is None\n"]);
+            }
+            text.push_str("    select:\n");
+            for field in fields {
+                text.extend(["        ", &field.name, "\n"]);
+            }
+        }
+        text.extend(["    order by ", &keys.join(", "), "\n"]);
+        Ok(())
     }
 }
 
@@ -937,11 +1050,26 @@ fn ordinal(e: &Expr, width: usize) -> Option<usize> {
     (pos < width).then_some(pos)
 }
 
+fn group_expression<'a>(
+    expr: &'a Expr,
+    projection: &'a [SelectItem],
+) -> Result<&'a Expr, &'static str> {
+    let Some(index) = ordinal(expr, projection.len()) else {
+        return Ok(expr);
+    };
+    match &projection[index] {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Ok(e),
+        _ => Err("sql_unsupported"),
+    }
+}
+
 fn block(
     statement: &Query,
     sources: &[Source],
     database: &str,
     columns: &[TableAliasColumnDef],
+    query: &str,
+    parameters: &[String],
 ) -> Result<Block, &'static str> {
     let select = select_only(statement)?;
     if !columns.is_empty() && columns.len() != select.projection.len() {
@@ -953,11 +1081,24 @@ fn block(
         bindings: Vec::new(),
     };
     scope.from(select, database, "postgres", &mut text)?;
+    if parameters.iter().any(|p| {
+        scope.bindings.iter().any(|b| b.name == *p)
+            || sources
+                .iter()
+                .any(|s| s.name == *p || s.fields.iter().any(|f| f.name == *p))
+    }) {
+        return Err("sql_parameters");
+    }
     if let Some(expr) = &select.selection {
-        let condition = filter::render(expr, "postgres", &|e| {
-            let c = scope.resolve(e)?;
-            Ok((scope.read(c), scope.field(c).is_integer("postgres")))
-        })?;
+        let condition = filter::render(
+            expr,
+            "postgres",
+            &|e| {
+                let c = scope.resolve(e)?;
+                Ok((scope.read(c), scope.field(c).is_integer("postgres")))
+            },
+            parameters,
+        )?;
         text.extend(["    where ", &condition, "\n"]);
     }
     let GroupByExpr::Expressions(group, modifiers) = &select.group_by else {
@@ -968,17 +1109,7 @@ fn block(
     }
     let keys = group
         .iter()
-        .map(|expr| {
-            let Some(index) = ordinal(expr, select.projection.len()) else {
-                return scope.resolve(expr);
-            };
-            match &select.projection[index] {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                    scope.resolve(e)
-                }
-                _ => Err("sql_unsupported"),
-            }
-        })
+        .map(|expr| scope.resolve(group_expression(expr, &select.projection)?))
         .collect::<Result<Vec<_>, _>>()?;
     if !keys.is_empty() {
         let names = keys
@@ -1003,6 +1134,10 @@ fn block(
                 origins.push(None);
                 scope.aggregate(f, false)?
             }
+            Expr::Case { .. } if alias.is_some() || !columns.is_empty() => {
+                origins.push(None);
+                scope.guarded_sum(expr)?
+            }
             Expr::Cast { .. } if alias.is_some() || !columns.is_empty() => {
                 let Some(Expr::Function(f)) = int8_operand(expr) else {
                     return Err("sql_unsupported");
@@ -1018,7 +1153,7 @@ fn block(
                     scope.read(c),
                     f.column.clone(),
                     f.storage.as_str(),
-                    f.nullable || scope.bindings[c.input].join == Some("left"),
+                    scope.nullable(c),
                 )
             }
         };
@@ -1050,8 +1185,7 @@ fn block(
         return Err("sql_unsupported");
     }
     if let Some(order) = &statement.order_by {
-        let keys = scope.order(order, &fields, &origins, grouped)?;
-        text.extend(["    order by ", &keys, "\n"]);
+        scope.order(order, &fields, &origins, grouped, query, &mut text)?;
     }
     Ok(Block {
         text,
@@ -1065,14 +1199,27 @@ fn candidate(
     sources: &[Source],
     query: &str,
     database: &str,
+    parameters: &[String],
 ) -> Result<Candidate, &'static str> {
     if statement.with.is_some() {
+        if !parameters.is_empty() {
+            return Err("sql_parameters");
+        }
         return cte::translate(statement, sources, query, database);
     }
-    let body = block(statement, sources, database, &[])?;
+    let body = block(statement, sources, database, &[], query, parameters)?;
     debug_assert!(!body.fields.is_empty());
     let mut text = declarations(sources, query)?;
-    text.extend(["query ", query, ":\n", &body.text]);
+    text.extend(["query ", query]);
+    if !parameters.is_empty() {
+        let params = parameters
+            .iter()
+            .map(|name| format!("{name}: Int | None"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.extend(["(", &params, ")"]);
+    }
+    text.extend([":\n", &body.text]);
     Ok(Candidate {
         text,
         source_index: body.bindings.first().ok_or("sql_source")?.source_index,

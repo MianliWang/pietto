@@ -2,7 +2,7 @@
 use crate::R;
 use sqlparser::ast::{BinaryOperator as Op, Expr, UnaryOperator, Value};
 
-fn inner(mut e: &Expr) -> &Expr {
+pub(super) fn inner(mut e: &Expr) -> &Expr {
     while let Expr::Nested(child) = e {
         e = child;
     }
@@ -41,6 +41,7 @@ pub(super) fn render(
     expr: &Expr,
     dialect: &str,
     resolve: &impl Fn(&Expr) -> R<(String, bool)>,
+    parameters: &[String],
 ) -> R<String> {
     match inner(expr) {
         Expr::BinaryOp {
@@ -51,7 +52,7 @@ pub(super) fn render(
             // Preserve explicit grouping across AND/OR. Keep the previous
             // flat spelling for redundant parentheses in a conjunction.
             let operand = |e: &Expr| -> R<String> {
-                let text = render(e, dialect, resolve)?;
+                let text = render(e, dialect, resolve, parameters)?;
                 if matches!(e, Expr::Nested(_))
                     && (*op == Op::Or || matches!(inner(e), Expr::BinaryOp { op: Op::Or, .. }))
                 {
@@ -81,11 +82,24 @@ pub(super) fn render(
             let (name, true) = resolve(column)? else {
                 return Err("sql_unsupported");
             };
-            let number = integer(if dialect == "postgres" {
+            let literal = if dialect == "postgres" {
                 super::int8_operand(literal).unwrap_or(literal)
             } else {
                 literal
-            })?;
+            };
+            let number = if !parameters.is_empty()
+                && let Expr::Value(v) = literal
+                && let Value::Placeholder(marker) = &v.value
+            {
+                let pos = marker
+                    .strip_prefix('$')
+                    .and_then(|digits| digits.parse::<usize>().ok())
+                    .filter(|&i| i > 0 && *marker == format!("${i}"))
+                    .ok_or("sql_parameters")?;
+                parameters.get(pos - 1).ok_or("sql_parameters")?.clone()
+            } else {
+                integer(literal)?
+            };
             let (a, b) = if first {
                 (name, number)
             } else {

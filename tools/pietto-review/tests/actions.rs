@@ -354,3 +354,48 @@ fn approval_is_bound_to_the_explicit_target_and_single_report() {
         assert_eq!(block["order_by"], json!([]));
     }
 }
+
+#[test]
+fn postgres_approval_keeps_typed_slots_and_refuses_silent_renumbering() {
+    let w = Workspace::new("typed");
+    let mut args = PLAN.to_vec();
+    args.extend(["--parameter-types", "int8,int8"]);
+    let sql = "SELECT order_id FROM app.lines WHERE qty >= $1 AND order_id < $2 OR qty = $1";
+    for bad in [
+        sql.replace("$1", "$3"),
+        sql.replace("$1", "$01"),
+        sql.replace("$1", "$0"),
+        sql.replace("$1", "$2"),
+        sql.replace("$1", "$tmp")
+            .replace("$2", "$1")
+            .replace("$tmp", "$2"),
+    ] {
+        fs::write(w.0.join(PLAN[1]), bad).unwrap();
+        w.invoke(&args, Some("sql_parameters"));
+    }
+    fs::write(w.0.join(PLAN[1]), sql).unwrap();
+    w.invoke(&PLAN, Some("sql_unsupported"));
+    w.empty();
+    let preview = w.invoke(&args, None);
+    let receipt: Value =
+        serde_json::from_str(preview["files"]["approval.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        receipt["parameter_types"][0],
+        json!({"name":"arg1","server_index":1,"physical_type":"pg_int8","nullable":true})
+    );
+    assert_eq!(receipt["parameter_types"][1]["server_index"], 2);
+    let program = preview["files"]["main.pietto"].as_str().unwrap();
+    assert!(
+        program.contains("query report(arg1: Int | None, arg2: Int | None):")
+            && program.contains("where qty >= arg1 and order_id < arg2 or qty == arg1")
+    );
+    let sha = preview["sha256"].as_str().unwrap();
+    let mut execute = apply(sha).to_vec();
+    w.invoke(&execute, Some("sql_unsupported"));
+    execute.extend(["--parameter-types", "int8,int4"]);
+    w.invoke(&execute, Some("sql_parameters"));
+    w.empty();
+    execute[8] = "int8,int8";
+    w.invoke(&execute, None);
+    w.invoke(&["verify-postgres", PLAN[5], sha], None);
+}

@@ -75,7 +75,7 @@ fn block(query: &Query, dialect: &str, cte: Option<&str>) -> R<Value> {
     };
     let mut order_by = Vec::new();
     if let Some(order) = &query.order_by {
-        let ("postgres", OrderByKind::Expressions(keys)) = (dialect, &order.kind) else {
+        let ("postgres" | "duckdb", OrderByKind::Expressions(keys)) = (dialect, &order.kind) else {
             return Err("sql_unsupported");
         };
         for key in keys {

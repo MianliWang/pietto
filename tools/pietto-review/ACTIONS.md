@@ -29,6 +29,12 @@ namespace. These values match the [example projects](../../examples/projects).
 | DuckDB | `propose-duckdb` | `apply-duckdb` | `verify-duckdb` | `arrow` |
 | SQLite | `propose-sqlite` | `apply-sqlite` | `verify-sqlite` | `main` |
 
+For [PostgreSQL parameters](IMPORT.md#postgresql-parameters), append the
+same `--parameter-types` list after the output directory for `propose-postgres`
+and after the digest for `apply-postgres`. Inspect `parameter_types` in
+`approval.json` against the original caller's binding types. The digest
+binds these declarations. Keep actual parameter values out of the proposal.
+
 For a [MySQL amount total](IMPORT.md#mysql-joins-and-totals), append
 `--assume-unique entries.seq` after the output directory for
 `propose-mysql` and after the digest for `apply-mysql`. Substitute the

@@ -60,10 +60,7 @@ fn sources(text: &str, dialect: &str) -> R<Vec<Source>> {
         return Err("contract_target");
     }
     let items = c["sources"].as_array().ok_or("contract_sources")?;
-    if items.is_empty()
-        || items.len() > 9
-        || (matches!(dialect, "duckdb" | "sqlite") && items.len() != 1)
-    {
+    if items.is_empty() || items.len() > 9 || (dialect == "sqlite" && items.len() != 1) {
         return Err("contract_sources");
     }
     let scan = if dialect == "duckdb" {
@@ -280,7 +277,15 @@ fn dbt_input<'a>(dir: &std::fs::File, m: &'a Value, id: &str) -> R<(&'a str, &'a
     Ok((path, compiled, src))
 }
 
+#[derive(Clone, Copy)]
+enum Assumption<'a> {
+    None,
+    Unique(&'a str),
+    PgInt8(usize),
+}
+
 struct Prepared {
+    parameters: Vec<String>,
     dialect: String,
     origin: std::path::PathBuf,
     text: String,
@@ -297,7 +302,7 @@ fn prepare_for(
     database: &str,
     contract: &Path,
     query: &str,
-    unique: Option<&str>,
+    assumption: Assumption<'_>,
 ) -> R<Prepared> {
     if database.is_empty() || database.len() > 63 || database.chars().any(char::is_control) {
         return Err("database");
@@ -305,9 +310,15 @@ fn prepare_for(
     let (parent, name) = files::split(contract).map_err(|_| "contract_path")?;
     let contract = files::read(&parent, name, CONTRACT).map_err(|_| "contract_file")?;
     let sources = sources(&contract, dialect)?;
-    let unique = unique
-        .map(|key| frontend::unique_field(&sources, dialect, key))
-        .transpose()?;
+    let mut parameters = Vec::new();
+    let unique = match assumption {
+        Assumption::None => None,
+        Assumption::Unique(key) => Some(frontend::unique_field(&sources, dialect, key)?),
+        Assumption::PgInt8(count) => {
+            parameters = (1..=count).map(|i| format!("arg{i}")).collect();
+            None
+        }
+    };
     let mut manifest_id = None;
     let mut original = None;
     let (path, sql, translated) = if let Some(id) = model {
@@ -316,7 +327,7 @@ fn prepare_for(
             files::read(&dir, "target/manifest.json", MANIFEST).map_err(|_| "dbt_manifest_file")?;
         let m = input::parse(text.as_bytes())?;
         let (path, compiled, src) = dbt_input(&dir, &m, id)?;
-        let parsed = frontend::translate_pg(compiled, &sources, query, database, true)?;
+        let parsed = frontend::translate_pg(compiled, &sources, query, database, true, &[])?;
         if parsed.bindings.len() != 1 || sources.len() != 1 || dialect != "postgres" {
             return Err("dbt_dependency");
         }
@@ -330,7 +341,9 @@ fn prepare_for(
             return Err("sql_path");
         }
         let sql = files::read(&dir, name, SQL)?;
-        let parsed = if dialect == "postgres" {
+        let parsed = if !parameters.is_empty() {
+            frontend::translate_pg(&sql, &sources, query, database, false, &parameters)?
+        } else if dialect == "postgres" {
             frontend::translate(&sql, &sources, query, database)?
         } else {
             frontend::direct::translate(&sql, &sources, query, dialect, database, unique)?
@@ -359,6 +372,19 @@ fn prepare_for(
             "physical_column":key.column,"verification":"not_checked"
         });
     }
+    if !parameters.is_empty() {
+        info["parameter_types"] = Value::Array(
+            parameters
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    json!({
+                        "name": name,"server_index": i+1,"physical_type": "pg_int8","nullable":true
+                    })
+                })
+                .collect(),
+        );
+    }
     if translated.bindings.len() > 1 {
         info["occurrences"] = Value::Array(
             translated
@@ -373,6 +399,7 @@ fn prepare_for(
         );
     }
     Ok(Prepared {
+        parameters,
         dialect: dialect.into(),
         origin: origin.to_owned(),
         text: translated.text,
@@ -385,6 +412,49 @@ fn prepare_for(
 }
 
 impl Prepared {
+    // PostgreSQL slots follow first use. In particular $2 before $1 can
+    // otherwise silently exchange values in the emitted query.
+    fn check_parameters(&self, artifact: &Value) -> R<()> {
+        if self.parameters.is_empty() {
+            return Ok(());
+        }
+        let slots = artifact["parameters"].as_array().ok_or("sql_parameters")?;
+        if slots.len() != self.parameters.len() || artifact["fixed_values"] != json!([]) {
+            return Err("sql_parameters");
+        }
+        for (i, (slot, name)) in slots.iter().zip(&self.parameters).enumerate() {
+            if slot["name"] != *name
+                || slot["tag"] != "Int"
+                || slot["nullable"] != true
+                || slot["parameter"] != i
+            {
+                return Err("sql_parameters");
+            }
+        }
+        let mut used = vec![false; slots.len()];
+        for item in artifact["parameter_uses"]
+            .as_array()
+            .ok_or("sql_parameters")?
+        {
+            let Some(pos) = item["server_index"]
+                .as_u64()
+                .and_then(|s| usize::try_from(s).ok())
+                .and_then(|s| s.checked_sub(1))
+            else {
+                return Err("sql_parameters");
+            };
+            if item["owner"] != json!({"kind":"parameter","parameter":pos})
+                || item["physical_type"] != "pg_int8"
+            {
+                return Err("sql_parameters");
+            }
+            *used.get_mut(pos).ok_or("sql_parameters")? = true;
+        }
+        if used.contains(&false) {
+            return Err("sql_parameters");
+        }
+        Ok(())
+    }
     fn write(&self, save: &mut dyn FnMut(&'static str, &str) -> R<()>, project: &str) -> R<()> {
         let Self {
             text,
@@ -408,6 +478,7 @@ impl Prepared {
             save("model.sql", src)?;
         }
         let artifact = checked(project, query, &self.dialect)?;
+        self.check_parameters(&artifact)?;
         let emitted = field(&artifact["sql"])?;
         save("generated.sql", emitted)?;
         let mut columns = vec![];
@@ -494,16 +565,28 @@ fn read_json(path: &str) -> R<Value> {
 fn execute(args: &[String]) -> R<Value> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     // Only SQL conversions can make a source fact part of the proposal.
-    let (words, unique) = match words.as_slice() {
+    let (words, assumption) = match words.as_slice() {
         [
             cmd @ ("mysql" | "propose-mysql" | "apply-mysql"),
             ..,
             "--assume-unique",
             key,
         ] if words.len() == if *cmd == "apply-mysql" { 9 } else { 8 } => {
-            (&words[..words.len() - 2], Some(*key))
+            (&words[..words.len() - 2], Assumption::Unique(key))
         }
-        rest => (rest, None),
+        [
+            cmd @ ("postgres" | "propose-postgres" | "apply-postgres"),
+            ..,
+            "--parameter-types",
+            types,
+        ] if words.len() == if *cmd == "apply-postgres" { 9 } else { 8 } => {
+            let n = types.split(',').count();
+            if n > 256 || !types.split(',').all(|part| part == "int8") {
+                return Err("sql_parameters");
+            }
+            (&words[..words.len() - 2], Assumption::PgInt8(n))
+        }
+        rest => (rest, Assumption::None),
     };
     match words {
         ["compare-contracts", old, new] => drift::compare(old, new, None),
@@ -518,7 +601,7 @@ fn execute(args: &[String]) -> R<Value> {
                 .iter()
                 .any(|prefix| name.starts_with(prefix)) =>
         {
-            action::execute(words, unique)
+            action::execute(words, assumption)
         }
         ["changes", path] => changes(Path::new(path)),
         ["scan", path] => inventory(Path::new(path), None),
@@ -531,7 +614,7 @@ fn execute(args: &[String]) -> R<Value> {
                 db,
                 Path::new(contract),
                 query,
-                None,
+                Assumption::None,
             )?,
             Path::new(out),
         ),
@@ -550,7 +633,7 @@ fn execute(args: &[String]) -> R<Value> {
                 db,
                 Path::new(contract),
                 query,
-                unique,
+                assumption,
             )?,
             Path::new(out),
         ),

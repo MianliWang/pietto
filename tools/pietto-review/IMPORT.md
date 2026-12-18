@@ -267,9 +267,9 @@ MySQL. Recheck a candidate with the compiler that will consume it.
 For **MySQL, DuckDB and SQLite**, start with direct columns from one
 input. Match physical names and qualifiers exactly. Use backticks for
 quoted MySQL identifiers and double quotes for DuckDB and SQLite. Labels
-must remain distinct ignoring ASCII case. Omit comments, ordering and
-CTEs. Only MySQL has the additional joins and aggregates described
-below. Prefer ordinary spaces, tabs or
+must remain distinct ignoring ASCII case. Omit CTEs. DuckDB and
+MySQL have additional forms below. Only DuckDB accepts a trailing
+comment and selected ordering. Prefer ordinary spaces, tabs or
 line breaks. A Unicode line separator can become part of a DuckDB label.
 SQLite rejects a vertical tab at the start of a whitespace sequence.
 
@@ -292,6 +292,38 @@ whether the server accepts an unquoted keyword.
 DuckDB 2.0.1 also accepts an unquoted `region` column in these projections
 and filters. Match the contract spelling, including the case. This exception
 does not authorize `region` as an unquoted relation name or alias.
+
+### DuckDB counts
+
+For example, use the [visits contract](../../examples/projects/duckdb/contract.json)
+and an Arrow registration named `visits`.
+
+```sql
+SELECT wait_minutes AS minutes, COUNT(*) AS n
+FROM visits
+GROUP BY 1
+ORDER BY 2 DESC NULLS LAST
+```
+
+Group by direct integer columns or their one-based projection positions.
+Use a label for every count. `COUNT(*)` and `COUNT(1)` include rows whose
+key is NULL. `COUNT(wait_minutes)` excludes NULL values. For the last
+line, use positions of counts with explicit `ASC` or `DESC` and explicit
+`NULLS FIRST` or `NULLS LAST`. A count cannot be NULL. The importer
+avoids relying on the original session's default ordering.
+
+For `INNER JOIN` or `LEFT JOIN`, qualify each column and join integer
+columns with equality, as in the MySQL example below. Use up to nine
+occurrences. The importer can replace `COUNT(column)` with `count()`
+when the field cannot be NULL after joining. Check both unmatched rows
+and repeated matches when comparing the original and generated SQL.
+Grouped sums of Arrow int64 input remain outside this path. DuckDB can
+return a HUGEINT beyond Pietto's Int range.
+
+A generator may leave a separate final line starting with `-- ` followed
+by ordinary printable ASCII. Keep a single such comment. Embedded carriage
+returns, additional comment markers and templates are refused. Compare
+`original.sql` to inspect the exact text.
 
 ### MySQL joins and totals
 
@@ -354,7 +386,14 @@ between numbers and keywords, as in `qty = 2 AND order_id = 1`.
   positions outside the output fail in both grouping and ordering.
 - `COUNT(1)` and `COUNT(*)` count rows. `COUNT(column)` skips NULL.
   Integer `MIN` and `MAX` and `SUM` on `pg_int2` or `pg_int4` are supported.
-  The compiler can still reject counting a right-hand column after a left join.
+  A non-null field from the first input or an inner join contributes
+  one per row, including repeated matches. This permits `count()` on
+  those fields. The compiler can still reject counting a right-hand
+  column after a left join.
+- A labeled `CASE WHEN MAX(qty) IS NULL THEN NULL ELSE COALESCE(SUM(qty), 0) END`
+  can become `sum(qty)` on a signed two- or four-byte integer. Both references
+  must resolve to the same column. The result stays NULL on an empty input
+  or an all-NULL group.
 - PostgreSQL returns numeric for `SUM(bigint)`. The tool refuses this bare
   form. It can translate `CAST(SUM(CAST(qty AS BIGINT)) AS BIGINT) AS total`
   over a signed integer column. Both casts matter. The result is a nullable
@@ -362,14 +401,41 @@ between numbers and keywords, as in `qty = 2 AND order_id = 1`.
   `pg_catalog.int8` in the casts and name the output.
 - Order the outer result by output labels, qualified projected columns
   or SELECT positions. Use native NULL placement, last for ascending
-  and first for descending. A `COUNT` result cannot be NULL, so the
-  opposite placement also works for that result.
+  and first for descending. An aggregate can use either placement.
+  For `ORDER BY total DESC NULLS LAST`, a nullable total sorts by
+  `total is None` ascending first, then by `total` descending. This
+  adds an inner relation named `imported_rows` and local flags such
+  as `imported_missing_1`, without adding result columns. Conflicting
+  names fail. A `COUNT` result cannot be NULL and needs no such flag.
 - Up to eight nonrecursive CTEs can refer to earlier blocks. Use every
   block. A list such as `WITH r(item, amount) AS (SELECT order_id, qty
   FROM app.lines)` replaces the inner labels in order. Supply one distinct
   name per column or omit the list. Check `cte_columns` in the review
   outline against `original.sql`. Omit nested `WITH`, materialization
   directives and ordering inside a CTE.
+
+### PostgreSQL parameters
+
+For plain PostgreSQL without a CTE, confirm the original binding types
+with the caller before importing an integer comparison with a parameter.
+For example, a report with `WHERE qty >= $1 AND order_id = $2` and two
+known PostgreSQL bigint arguments can use the following command.
+
+```sh
+cat > "$work/legacy/typed.sql" <<'SQL'
+SELECT order_id, qty FROM app.lines WHERE qty >= $1 AND order_id = $2
+SQL
+pietto_import postgres "$work/legacy/typed.sql" warehouse \
+    examples/projects/postgres/contract.json report "$work/reviews/typed" \
+    --parameter-types int8,int8
+```
+
+List one `int8` per position, starting at `$1`, up to 256. The example declares
+`arg1` and `arg2` as `Int | None`. The importer verifies each generated
+server position and physical type. Repeated references to a position
+share the same value. Unknown or unused types, gaps and positions that
+would be renumbered fail. Check `source.parameter_types` in `review.json`.
+No value is supplied or saved. Leave off the option for unparameterized SQL.
 
 Each candidate must also pass normal Pietto project checks and SQL
 emission for its target. A failed check or emission leaves no candidate.
@@ -442,7 +508,7 @@ by the parser. Read `original.sql` for exact spelling and comments.
 outer query with `cte: null`. Each block lists every input in order,
 including repeated aliases, the join kind and `on` condition, then
 `where`, `group_by`, `select` and `order_by`. A CTE input's `cte`
-identifies its definition. For PostgreSQL, sort keys record direction,
+identifies its definition. For PostgreSQL and DuckDB, sort keys record direction,
 NULL placement and whether each was explicit. Row count remains unknown.
 Use the outline to compare intent with the generated SQL. It provides
 no proof of equivalence or business meaning.

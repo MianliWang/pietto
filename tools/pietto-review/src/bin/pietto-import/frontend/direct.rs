@@ -1,10 +1,13 @@
-//! Explicitly qualified inputs, direct projections and MySQL grouped reports.
+//! Explicitly qualified inputs, direct projections and selected grouped reports.
 use super::{
     Binding, Candidate, Column, Field, Scope, Source, declare, name, parsed, pietto_name,
     plain_table, select_only,
 };
 use crate::R;
-use sqlparser::ast::{Expr, Function, FunctionArgExpr, GroupByExpr, Ident, SelectItem, Statement};
+use sqlparser::ast::{
+    Expr, Function, FunctionArgExpr, GroupByExpr, Ident, OrderBy, OrderByKind, OrderBySort,
+    SelectItem, Statement,
+};
 use std::collections::BTreeSet;
 
 // Additional collisions outside sqlparser 0.64's common keyword table.
@@ -168,12 +171,12 @@ pub(super) fn bind_input(
         }
         _ => return Err("sql_source"),
     };
-    let mut matches = sources
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.relation == relation && s.namespace == database);
+    let mut matches = sources.iter().enumerate().filter(|(_, s)| {
+        (s.relation == relation || dialect == "duckdb" && s.relation.eq_ignore_ascii_case(relation))
+            && s.namespace == database
+    });
     let (source_index, source) = matches.next().ok_or("sql_source")?;
-    if matches.next().is_some() {
+    if source.relation != relation || matches.next().is_some() {
         return Err("sql_source");
     }
     let qualifier = match alias {
@@ -233,7 +236,48 @@ pub(super) fn resolve(scope: &Scope<'_>, expr: &Expr, dialect: &str) -> R<Column
     Ok(Column { input, index })
 }
 
-fn mysql_aggregate(
+// The only accepted line comment is a separate final ASCII line.
+// A carriage return can terminate it on DuckDB but not in the parser.
+fn trailing_comment(sql: &str) -> bool {
+    let Some((before, after)) = sql.trim_end_matches(['\n', '\r']).split_once("-- ") else {
+        return false;
+    };
+    before.ends_with('\n')
+        && !after.is_empty()
+        && !before.contains("--")
+        && !after.contains("--")
+        && after.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
+// DuckDB has configurable sort and NULL defaults. Keep explicit order
+// only on count outputs, where NULL placement cannot affect the result.
+fn duck_order(order: &OrderBy, outputs: &[Option<&str>]) -> R<String> {
+    let OrderByKind::Expressions(items) = &order.kind else {
+        return Err("sql_unsupported");
+    };
+    if order.interpolate.is_some() || items.is_empty() {
+        return Err("sql_unsupported");
+    }
+    let mut keys = Vec::new();
+    for item in items {
+        if item.with_fill.is_some() || item.options.nulls_first.is_none() {
+            return Err("sql_unsupported");
+        }
+        let direction = match item.options.sort {
+            Some(OrderBySort::Asc) => "asc",
+            Some(OrderBySort::Desc) => "desc",
+            _ => return Err("sql_unsupported"),
+        };
+        let label = super::ordinal(&item.expr, outputs.len())
+            .and_then(|i| outputs[i])
+            .ok_or("sql_unsupported")?;
+        keys.push(format!("{label} {direction}"));
+    }
+    Ok(keys.join(", "))
+}
+
+fn aggregate(
+    dialect: &str,
     scope: &Scope<'_>,
     function: &Function,
     whole_sum: bool,
@@ -261,11 +305,12 @@ fn mysql_aggregate(
     let FunctionArgExpr::Expr(e) = arg else {
         return Err("sql_unsupported");
     };
-    let c = resolve(scope, e, "mysql")?;
+    let c = resolve(scope, e, dialect)?;
     let field = scope.field(c);
     match name.as_str() {
+        "count" if dialect == "duckdb" && scope.counts_rows(c) => return Ok("count()".into()),
         "count" => {}
-        "sum" if whole_sum && field.decimal.is_some_and(|(p, _)| p <= 43) => {
+        "sum" if dialect == "mysql" && whole_sum && field.decimal.is_some_and(|(p, _)| p <= 43) => {
             if unique.is_none() {
                 return Err("sql_unique");
             }
@@ -283,11 +328,11 @@ pub(crate) fn translate(
     database: &str,
     unique: Option<&Field>,
 ) -> R<Candidate> {
-    if sources.is_empty() || (dialect != "mysql" && sources.len() != 1) {
+    if sources.is_empty() || (dialect == "sqlite" && sources.len() != 1) {
         return Err("contract_sources");
     }
     if sources.iter().any(|s| s.namespace != database)
-        || sql.contains("--")
+        || sql.contains("--") && (dialect != "duckdb" || !trailing_comment(sql))
         || sql.contains("/*")
         || sql.contains('#')
     {
@@ -304,9 +349,9 @@ pub(crate) fn translate(
         let GroupByExpr::Expressions(keys, modifiers) = &select.group_by else {
             return Err("sql_unsupported");
         };
-        if q.order_by.is_some()
+        if q.order_by.is_some() && dialect != "duckdb"
             || !modifiers.is_empty()
-            || dialect != "mysql" && (!from.joins.is_empty() || !keys.is_empty())
+            || dialect == "sqlite" && (!from.joins.is_empty() || !keys.is_empty())
         {
             return Err("sql_unsupported");
         }
@@ -317,16 +362,36 @@ pub(crate) fn translate(
             bindings: Vec::new(),
         };
         scope.from(select, database, dialect, &mut text)?;
+        if dialect == "duckdb" {
+            let mut qualifiers = BTreeSet::new();
+            if scope
+                .bindings
+                .iter()
+                .any(|b| !qualifiers.insert(b.qualifier.to_ascii_lowercase()))
+            {
+                return Err("sql_source");
+            }
+        }
         if let Some(expr) = &select.selection {
-            let condition = super::filter::render(expr, dialect, &|e| {
-                let c = resolve(&scope, e, dialect)?;
-                Ok((scope.read(c), scope.field(c).is_integer(dialect)))
-            })?;
+            let condition = super::filter::render(
+                expr,
+                dialect,
+                &|e| {
+                    let c = resolve(&scope, e, dialect)?;
+                    Ok((scope.read(c), scope.field(c).is_integer(dialect)))
+                },
+                &[],
+            )?;
             text.extend(["    where ", &condition, "\n"]);
         }
 
         let mut grouped = Vec::new();
         for expr in keys {
+            let expr = if dialect == "duckdb" {
+                super::group_expression(expr, &select.projection)?
+            } else {
+                expr
+            };
             let c = resolve(&scope, expr, dialect)?;
             if !scope.field(c).is_integer(dialect) || grouped.contains(&c) {
                 return Err("sql_unsupported");
@@ -350,7 +415,8 @@ pub(crate) fn translate(
             return Err("sql_unique");
         }
         let mut labels = BTreeSet::new();
-        let mut aggregate = false;
+        let mut has_aggregate = false;
+        let mut outputs = Vec::new();
         let mut ungrouped = false;
         for item in &select.projection {
             let (expr, alias) = match item {
@@ -359,10 +425,10 @@ pub(crate) fn translate(
                 _ => return Err("sql_unsupported"),
             };
             let (value, label) = match expr {
-                Expr::Function(f) if dialect == "mysql" => {
-                    aggregate = true;
+                Expr::Function(f) if dialect != "sqlite" => {
+                    has_aggregate = true;
                     (
-                        mysql_aggregate(&scope, f, whole_sum, unique)?,
+                        aggregate(dialect, &scope, f, whole_sum, unique)?,
                         alias.ok_or("sql_output")?,
                     )
                 }
@@ -376,17 +442,23 @@ pub(crate) fn translate(
             if !labels.insert(label.to_ascii_lowercase()) {
                 return Err("sql_output");
             }
+            if q.order_by.is_some() {
+                outputs.push(matches!(expr, Expr::Function(_)).then_some(label));
+            }
             if value == label {
                 text.extend(["        ", label, "\n"]);
             } else {
                 text.extend(["        ", label, " = ", &value, "\n"]);
             }
         }
-        if unique.is_some() && !aggregate {
+        if unique.is_some() && !has_aggregate {
             return Err("sql_unique");
         }
-        if aggregate && ungrouped || !keys.is_empty() && !aggregate {
+        if has_aggregate && ungrouped || !keys.is_empty() && !has_aggregate {
             return Err("sql_unsupported");
+        }
+        if let Some(order) = &q.order_by {
+            text.extend(["    order by ", &duck_order(order, &outputs)?, "\n"]);
         }
         super::check_tokens(sql, q, dialect, true)?;
         if ambiguous_space(sql, dialect) {

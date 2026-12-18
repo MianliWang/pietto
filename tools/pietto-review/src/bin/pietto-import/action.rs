@@ -1,7 +1,7 @@
 //! Reproduce one reviewed conversion. Only the trusted local caller decides
 //! whether to supply the digest. SQL, contracts and model output are data.
 use super::{
-    CONTRACT, MANIFEST, R, SQL, digest,
+    Assumption, CONTRACT, MANIFEST, R, SQL, digest,
     files::{self, Stage},
     hex_digest, input, prepare_for,
 };
@@ -52,7 +52,12 @@ fn observed(path: &Path, limit: usize) -> R<Value> {
     }))
 }
 
-fn convert(dialect: &str, args: &[&str], approval: Option<&str>, unique: Option<&str>) -> R<Value> {
+fn convert(
+    dialect: &str,
+    args: &[&str],
+    approval: Option<&str>,
+    assumption: Assumption<'_>,
+) -> R<Value> {
     let [sql, database, contract, query, out] = args else {
         return Err("usage");
     };
@@ -64,7 +69,7 @@ fn convert(dialect: &str, args: &[&str], approval: Option<&str>, unique: Option<
     };
     let source = observed(sql, SQL)?;
     let mapping = observed(contract, CONTRACT)?;
-    let prepared = prepare_for(dialect, sql, None, database, contract, query, unique)?;
+    let prepared = prepare_for(dialect, sql, None, database, contract, query, assumption)?;
     let (_, _, target) = destination(out)?;
     let compiler = pietto_review::compiler().ok_or("action_compiler")?;
     let mut reply = Value::Null;
@@ -100,8 +105,10 @@ fn convert(dialect: &str, args: &[&str], approval: Option<&str>, unique: Option<
             "compiler_sha256":hex_digest(compiler),
             "files":hashes
         });
-        if unique.is_some() {
-            receipt["assumed_unique"] = prepared.source["assumed_unique"].clone();
+        for key in ["assumed_unique", "parameter_types"] {
+            if let Some(value) = prepared.source.get(key) {
+                receipt[key] = value.clone();
+            }
         }
         let content = serde_json::to_string_pretty(&receipt).map_err(|_| "review_json")? + "\n";
         let sha = digest(&content);
@@ -154,7 +161,7 @@ fn verify(dialect: &str, out: &Path, expected: &str) -> R<Value> {
     )
 }
 
-pub(super) fn execute(words: &[&str], unique: Option<&str>) -> R<Value> {
+pub(super) fn execute(words: &[&str], assumption: Assumption<'_>) -> R<Value> {
     let [command, args @ ..] = words else {
         return Err("usage");
     };
@@ -163,8 +170,8 @@ pub(super) fn execute(words: &[&str], unique: Option<&str>) -> R<Value> {
         return Err("usage");
     }
     match (operation, args) {
-        ("propose", args) => convert(dialect, args, None, unique),
-        ("apply", [args @ .., sha]) => convert(dialect, args, Some(sha), unique),
+        ("propose", args) => convert(dialect, args, None, assumption),
+        ("apply", [args @ .., sha]) => convert(dialect, args, Some(sha), assumption),
         ("verify", [out, sha]) => verify(dialect, Path::new(out), sha),
         _ => Err("usage"),
     }
