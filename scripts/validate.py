@@ -19,10 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("lockfile", ("uv", "lock", "--check")),
-    ("format", ("uv", "run", "ruff", "format", "--check", ".")),
-    ("lint", ("uv", "run", "ruff", "check", ".")),
+TYPING_GATES = (
     ("production typing", ("uv", "run", "pyright", "--threads", "4")),
     (
         "test typing",
@@ -36,6 +33,13 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "4",
         ),
     ),
+)
+
+GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("lockfile", ("uv", "lock", "--check")),
+    ("format", ("uv", "run", "ruff", "format", "--check", ".")),
+    ("lint", ("uv", "run", "ruff", "check", ".")),
+    *TYPING_GATES,
     ("tests", ("uv", "run", "pytest")),
 )
 

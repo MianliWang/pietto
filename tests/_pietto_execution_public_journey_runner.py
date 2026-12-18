@@ -168,10 +168,12 @@ def _verify_repeated_key(
     execution: Any, resource: Any, project: Path, access: Any, premise: Any
 ) -> None:
     """Reopening a compiled self-join must check the new snapshot before delivery."""
-    import pyarrow as pa
+    from importlib import import_module
+
     import _pietto_sql_emission as emission
     from _pietto_execution_source_assurance_probe import manager, quoted
 
+    pa = import_module("pyarrow")
     target = resource.target
     pg = target == "postgres"
     namespace = "public" if pg else "phase66"

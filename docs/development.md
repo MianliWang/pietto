@@ -84,7 +84,11 @@ directory on subsequent runs.
 
 The command runs Rust CLI replays and both binding oracles, requires passing
 tests in each selected family, then builds a development wheel and installs
-it into an isolated locked environment. It checks scalar SQL, grouping,
+it into an isolated locked environment. It runs the same Pyright checks
+for the package and tests as full validation, with both projects pointed
+at that isolated environment even when a local editor environment exists.
+The Python tests cover compiled query replay, the conformance register
+and CI sample, scalar SQL, grouping,
 examples, capability claims, links, release notes, dependency inventories,
 static rules and native packaging. Add focused
 coverage for the affected rows above, including real database checks where

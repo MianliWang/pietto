@@ -194,11 +194,13 @@ def test_integer_order_survives_bundle_replay(
     query, bundle = _assert_replays(tmp_path, "query", "result", policy, target)
     slots = ("Int",) if projection == "fee = id + 1" and policy == "bind-safe" else ()
     assert query.slots == slots
+    assert query.emission is not None
     assert len(json.loads(query.emission)["fixed_values"]) == len(slots)
     if change:
         # Dropping the operation would turn the key back into a bare read.
         # The loader must also reject an invalid operation under a matching pin.
-        _reject_change(bundle, *change, "COMPILED_RESULT_ORDER")
+        old, new = change
+        _reject_change(bundle, old, new, "COMPILED_RESULT_ORDER")
     elif projection == "fee = id + 1":
         # A selected calculation is a valid alias, never a direct field
         # on which a second arithmetic order key can be replayed.
@@ -282,16 +284,20 @@ def _assert_order_unqualified(tmp_path, query, bundle, source):
         "retained",
     )
     workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
-    request = dict(
-        source_requirements=(requirement,),
-        operation=execution.new_operation(),
-        route=query.dialect + "_rows",
-        access=access,
-        premise=premise,
-        limits=execution.ExecutionLimits(),
-    )
+    operation = execution.new_operation()
+    route = query.dialect + "_rows"
+    limits = execution.ExecutionLimits()
     with pytest.raises(execution.RequestRejected) as save:
-        execution.save_recoverable(workspace, query, **request)
+        execution.save_recoverable(
+            workspace,
+            query,
+            source_requirements=(requirement,),
+            operation=operation,
+            route=route,
+            access=access,
+            premise=premise,
+            limits=limits,
+        )
     with pytest.raises(execution.RequestRejected) as restore:
         execution.recover(
             workspace,
@@ -304,7 +310,12 @@ def _assert_order_unqualified(tmp_path, query, bundle, source):
             accepted_compatibility=bundle.compatibility,
             purpose="replay",
             seconds=60,
-            **request,
+            source_requirements=(requirement,),
+            operation=operation,
+            route=route,
+            access=access,
+            premise=premise,
+            limits=limits,
         )
     for refusal in (save, restore):
         assert (refusal.value.code, refusal.value.detail) == (

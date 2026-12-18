@@ -4901,6 +4901,31 @@ authority = "Owner decisions in docs/decisions.md on dialect coverage and checke
 reason = "DuckDB now emits the signed additions in these C24 inputs. The bound argument yields ten rows and an overflowing addition fails on evaluation with PIE-R3003. See the independent expectations in DuckDB preregistration v16."
 
 [[row]]
+id = "RG-R-37"
+category = "R-OPEN"
+between = "anchor~current"
+cells = [
+    "api.compiler::compile-all-sql::project/V_result_blocked/order_expression/mysql::E0",
+    "api.compiler::compile-all-sql::project/V_result_blocked/order_expression/postgres::E0",
+    "api.compiler::compile-sql::project/V_result_blocked/order_expression/mysql::E0",
+    "api.compiler::compile-sql::project/V_result_blocked/order_expression/postgres::E0",
+    "project.emit.bundle::compile-query-export::project/V_result_blocked/order_expression/mysql::E0",
+    "project.emit.bundle::compile-query-export::project/V_result_blocked/order_expression/postgres::E0",
+    "project.emit.mysql::all-json::project/V_result_blocked/order_expression/mysql::E0",
+    "project.emit.mysql::all-output::project/V_result_blocked/order_expression/mysql::E0",
+    "project.emit.mysql::json::project/V_result_blocked/order_expression/mysql::E0",
+    "project.emit.mysql::text::project/V_result_blocked/order_expression/mysql::E0",
+    "project.emit.postgres::all-json::project/V_result_blocked/order_expression/postgres::E0",
+    "project.emit.postgres::all-output::project/V_result_blocked/order_expression/postgres::E0",
+    "project.emit.postgres::json::project/V_result_blocked/order_expression/postgres::E0",
+    "project.emit.postgres::text::project/V_result_blocked/order_expression/postgres::E0",
+]
+match = { count = 14, ids_sha256 = "04c788d1e76a72755410d4519cd013470a390e65a533205a159d9da580a76a13" }
+approved = { by = "lead", record = "PL.150 (2), integer order review 2026-12-17" }
+authority = "Owner approval of checked integer sorting on a selected field in a simple one-source query. See docs/language.md and docs/execution.md."
+reason = "The query selects record_id = id and orders by id + 1. The anchor rejected this key. PostgreSQL and MySQL now add the fixed one with signed 64-bit operands and retain the operation and direction in the compiled bundle."
+
+[[row]]
 id = "RG-SW-13"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"

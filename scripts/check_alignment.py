@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -19,6 +20,9 @@ FAMILIES = (
 )
 CHECKS = (
     "tests/test_cli_capabilities.py",
+    "tests/test_execution_compiled_families.py",
+    "tests/test_harness_conformance.py::test_the_register_is_well_formed_and_pinned",
+    "tests/test_harness_conformance.py::test_the_ci_subset_is_equal_outside_the_register",
     "tests/test_release_installation.py",
     "tests/test_sql_project_scalar_expressions.py",
     "tests/test_sql_sqlite_project_emission.py",
@@ -98,6 +102,36 @@ def main() -> None:
             env.pop(name, None)
         digest = validate.install_wheel(wheel, env)
         print(f"Development wheel {wheel.name} sha256={digest}", flush=True)
+        # A checkout's editor .venv may contain an older wheel. Inherit
+        # both projects' settings, changing only the environment under test.
+        venv = Path(sys.prefix)
+        for name, command in validate.TYPING_GATES:
+            print(f"Checking {name}", flush=True)
+            args = list(command)
+            if "--project" not in args:
+                args.extend(["--project", "pyrightconfig.json"])
+            index = args.index("--project") + 1
+            # Pyright resolves imports between tests relative to the
+            # project root, which is the directory containing this file.
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=validate.REPO_ROOT,
+                prefix=".pyright-",
+                suffix=".json",
+                delete_on_close=False,
+            ) as config:
+                json.dump(
+                    {
+                        "extends": "./" + args[index],
+                        "venvPath": str(venv.parent),
+                        "venv": venv.name,
+                    },
+                    config,
+                )
+                config.close()
+                args[index] = config.name
+                subprocess.run(args, env=env, check=True)
         subprocess.run(
             [sys.executable, "-m", "pytest", "-q", *CHECKS], env=env, check=True
         )
