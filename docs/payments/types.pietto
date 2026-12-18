@@ -1,0 +1,5 @@
+export shape Payment
+
+shape Payment:
+    customer_id: Int
+    amount_cents: Int | None

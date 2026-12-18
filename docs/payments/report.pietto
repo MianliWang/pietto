@@ -1,0 +1,9 @@
+from "binding.pietto" import source payments
+
+query payment_counts:
+    from payments
+    group by customer_id
+    select:
+        customer_id
+        payments_seen = count()
+        priced = count(amount_cents)

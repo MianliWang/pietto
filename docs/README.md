@@ -14,7 +14,7 @@ to read the guides, examples and reference in a browser without a server.
 | Install or upgrade | [Install](../README.md#install) · [Upgrade](upgrading.md) | [Interpreter, platform and wheel availability](spec/support-matrix-v1.md#interpreters-and-platforms) |
 | Write and format a query | [Style](style.md) · [Worked example](worked-example.md) · [Language](language.md) | [Diagnostics](spec/diagnostics.md) · [Editor and VS Code](editor-lsp.md) |
 | Move from one file to modules | [Projects and packages](project-package.md) · [Configuration](spec/pietto-config-v1.md) | [Bind a database contract](project-package.md#writing-a-contract-for-an-existing-database) |
-| Select a database | [Feature overview](capabilities.md) · [Numbers and precision](numeric-types.md) | [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
+| Select a database | [One payment report on four targets](payments/README.md) · [Feature overview](capabilities.md) | [Numbers and precision](numeric-types.md) · [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
 | Investigate a refusal | [Check and emission by mode](capabilities.md) | [Check a project query against its target](spec/capability-report-v1.md) |
 | Inspect a proposed database change | [Write a change block](language.md#change-blocks) | `emit-change` emits a review artifact. Check the actual catalog, permissions, effects and rollback plan separately. |
 | Use Python | [Compile SQL](spec/python-compile-api-v1.md) · [Run read-only queries](execution.md) · [Exchange data](interop.md) | [Route requirements](spec/support-matrix-v1.md#execution-routes) |

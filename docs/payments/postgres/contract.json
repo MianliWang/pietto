@@ -1,0 +1,89 @@
+{
+  "environment": [
+    {
+      "key": "client_encoding",
+      "scope": "statement",
+      "value": "UTF8"
+    },
+    {
+      "key": "operator_environment",
+      "scope": "statement",
+      "value": "builtin_only"
+    },
+    {
+      "key": "identifier_case",
+      "scope": "statement",
+      "value": "quoted_exact"
+    },
+    {
+      "key": "parameter_protocol",
+      "scope": "statement",
+      "value": "postgres_extended"
+    }
+  ],
+  "format": "pietto.emission-contract.v1",
+  "sources": [
+    {
+      "fields": [
+        {
+          "ordinal": 0,
+          "name": "customer_id",
+          "column": "customer_id",
+          "representation": {
+            "storage": {
+              "kind": "pg_int8"
+            },
+            "nullable": false,
+            "domain": {
+              "kind": "int_range",
+              "min": "-9223372036854775808",
+              "max": "9223372036854775807"
+            }
+          }
+        },
+        {
+          "ordinal": 1,
+          "name": "amount_cents",
+          "column": "amount_cents",
+          "representation": {
+            "storage": {
+              "kind": "pg_int8"
+            },
+            "nullable": true,
+            "domain": {
+              "kind": "int_range",
+              "min": "-9223372036854775808",
+              "max": "9223372036854775807"
+            }
+          }
+        }
+      ],
+      "premises": [
+        {
+          "key": "row_domain_matches",
+          "scope": "source",
+          "value": true
+        },
+        {
+          "key": "read_only_object",
+          "scope": "source",
+          "value": true
+        }
+      ],
+      "relation": {
+        "namespace": "app",
+        "name": "payments"
+      },
+      "scan": "relation_rows",
+      "selector": {
+        "kind": "source",
+        "module": "binding.pietto",
+        "name": "payments"
+      }
+    }
+  ],
+  "target": {
+    "family": "postgres",
+    "release": "18.6"
+  }
+}

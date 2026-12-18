@@ -127,3 +127,44 @@ distribution would require an explicit interface and identity policy,
 an installation and upgrade path, and new evidence for Arrow ownership,
 cancellation, dependency checks and replay. This experiment leaves the
 [support matrix](../../docs/spec/support-matrix-v1.md) unchanged.
+
+## How small is the compiler CLI alone?
+
+For a job that checks source and writes SQL, try the existing Rust binary
+in a checkout. This development build needs no Python environment to run.
+
+```bash
+cargo build --locked --release --manifest-path rust/Cargo.toml --bin pietto
+rust/target/release/pietto check --project examples/projects/postgres
+rust/target/release/pietto emit-sql --project examples/projects/postgres \
+    --module main.pietto --kind query --name order_totals \
+    --dialect postgres --emission-contract contract.json --format json
+```
+
+With `CARGO_TARGET_DIR` set, use its `release/pietto`. The binary has no
+Python API or query execution drivers. It can still emit DuckDB SQL.
+The [supported installation](../../README.md#install) remains the native
+wheel. A local Linux build gives no portability guarantee on other hosts.
+
+At `9f366cbc0` on Linux x86-64, Rust 1.100 built a stripped 30,364,304-byte
+executable. Gzip level 6 reduced it to 11,519,156 bytes. The complete
+manylinux wheel for that commit occupied 44,067,540 bytes with 115,797,500
+bytes of uncompressed members. The formats, build environments and
+available features differ. The earlier two-wheel experiment isolates
+the cost of DuckDB more closely.
+
+The CLI and the installed wheel agreed on exit status, stdout and stderr
+for 383 pairs of local check and emission commands, including refusals
+across all four targets. Median elapsed time in milliseconds for a fresh
+process on the same WSL2 host was as follows.
+
+| Invocation | Rust binary | Wheel entry point on CPython 3.13.13 |
+| --- | ---: | ---: |
+| `--help` | 1.3 | 36.3 |
+| PostgreSQL project check with JSON output | 4.5 | 40.0 |
+| PostgreSQL emission above | 10.8 | 49.1 |
+
+Two warm-up pairs preceded 30 measured pairs per case. Order alternated
+and both streams were captured. The timings include launch and shutdown
+on a warm filesystem during development. They do not measure a persistent
+Python process, database time or a production deployment.

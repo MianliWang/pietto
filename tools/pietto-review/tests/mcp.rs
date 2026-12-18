@@ -445,3 +445,62 @@ fn startup_rejects_override_attempts_before_reading_stdin() {
         );
     }
 }
+
+#[test]
+fn one_stdio_session_tracks_repair_and_later_regression_without_disclosing_edits() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+
+    let mut cmd = command("order_totals");
+    let root = std::env::temp_dir().join(format!("pietto-mcp-edits-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let example = cmd.get_current_dir().unwrap();
+    let report = fs::read_to_string(example.join("main.pietto")).unwrap();
+    let broken = report.replace("qty *", "missing_quantity *");
+    for f in ["pietto.toml", "contract.json"] {
+        fs::copy(example.join(f), root.join(f)).unwrap();
+    }
+    let file = root.join("main.pietto");
+    fs::write(&file, &broken).unwrap();
+    let mut child = cmd
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    for (id, body, ok) in [(1, &broken, false), (2, &report, true), (3, &broken, false)] {
+        fs::write(&file, body).unwrap();
+        let request = modern(id, "tools/call", json!({"name":"capabilities"}));
+        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        for withheld in [
+            "missing_quantity",
+            "unit_cents",
+            "order_totals",
+            "main.pietto",
+            "SELECT ",
+        ] {
+            assert!(!line.contains(withheld));
+        }
+        let reply = input::parse(line.as_bytes()).unwrap();
+        assert_eq!(reply["id"], id);
+        let result = structured(&reply);
+        assert_eq!(result["check"]["ok"], ok);
+        assert_eq!(
+            result["sql_emission"]["status"],
+            if ok { "VERIFIED" } else { "BLOCKED" }
+        );
+        if !ok {
+            let diag = &result["diagnostics"][0];
+            assert_eq!(diag["severity"], "error");
+            assert!(diag["location"]["line"].as_u64().unwrap() > 0);
+        }
+        assert_eq!(&fs::read_to_string(&file).unwrap(), body);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -1,0 +1,4 @@
+from "types.pietto" import shape Payment
+export source payments
+
+source payments: Payment = mysql.table("app.payments")

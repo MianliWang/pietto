@@ -5,6 +5,8 @@ Run these commands from the repository root with the
 No database is needed. Start with [one file](#single-files), try
 [two join mistakes](#which-customers-should-stay), or choose a project
 for [PostgreSQL](#postgresql), [MySQL](#mysql), [DuckDB](#duckdb) or [SQLite](#sqlite).
+Compare [one payment report on all four targets](../docs/payments/README.md)
+to see which files change when the data moves.
 
 **Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
 [active email addresses](queries/active_user_emails.pietto) or the

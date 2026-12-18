@@ -1,0 +1,84 @@
+{
+  "format": "pietto.emission-contract.v1",
+  "target": {
+    "family": "sqlite",
+    "release": "3.53.1"
+  },
+  "sources": [
+    {
+      "selector": {
+        "module": "binding.pietto",
+        "kind": "source",
+        "name": "payments"
+      },
+      "relation": {
+        "namespace": "main",
+        "name": "payments"
+      },
+      "scan": "relation_rows",
+      "fields": [
+        {
+          "ordinal": 0,
+          "name": "customer_id",
+          "column": "customer_id",
+          "representation": {
+            "storage": {
+              "kind": "sqlite_integer"
+            },
+            "domain": {
+              "kind": "int_range",
+              "min": "-9223372036854775808",
+              "max": "9223372036854775807"
+            },
+            "nullable": false
+          }
+        },
+        {
+          "ordinal": 1,
+          "name": "amount_cents",
+          "column": "amount_cents",
+          "representation": {
+            "storage": {
+              "kind": "sqlite_integer"
+            },
+            "domain": {
+              "kind": "int_range",
+              "min": "-9223372036854775808",
+              "max": "9223372036854775807"
+            },
+            "nullable": true
+          }
+        }
+      ],
+      "premises": [
+        {
+          "key": "row_domain_matches",
+          "scope": "source",
+          "value": true
+        },
+        {
+          "key": "read_only_object",
+          "scope": "source",
+          "value": true
+        }
+      ]
+    }
+  ],
+  "environment": [
+    {
+      "key": "client_encoding",
+      "scope": "statement",
+      "value": "UTF-8"
+    },
+    {
+      "key": "operator_environment",
+      "scope": "statement",
+      "value": "builtin_only"
+    },
+    {
+      "key": "parameter_protocol",
+      "scope": "statement",
+      "value": "sqlite_prepared"
+    }
+  ]
+}

@@ -144,3 +144,24 @@ projects. The service has no background tasks or mid-call interruption.
   `truncated` marks omitted entries. Counts cover the complete lists.
   Responses are limited to 4 MiB including the text copy. An oversized
   response yields an error without a partial document.
+
+## Review a correction
+
+Use [the payment report](../../docs/payments/README.md) and point the launcher
+at one assembled project with `--module report.pietto --query payment_counts`.
+Keep the same process and request `capabilities` again after each local edit.
+Use a fresh request ID for every call.
+
+1. Change `count(amount_cents)` to `count(absent_amount)` in that copy.
+   Expect a failed check with a location. Use the CLI locally to identify
+   the file and confirm the declared column.
+2. Restore `count(amount_cents)`. Checking should pass and emission should
+   return `VERIFIED`. A client that still reports the earlier error may be
+   displaying a result from before the edit.
+3. Compare with `count()`. Both expressions compile. For customer 2 the
+   expected count of known prices is zero. Counting rows gives one. Ask
+   the reviewer to check this case before accepting a proposed fix.
+
+The process never edits the report. The two successful checks establish
+that the compiler can emit SQL. To establish the intended metric, keep
+a test with duplicate payments and a missing price.

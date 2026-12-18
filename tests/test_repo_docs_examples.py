@@ -377,3 +377,50 @@ def test_the_two_module_example_has_the_sql_of_one_module(
             two.name,
             two.dialect,
         )
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql", "duckdb", "sqlite"])
+def test_shared_payment_report_keeps_its_output_across_bindings(
+    tmp_path: Path, target: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    example = REPO_ROOT / "docs" / "payments"
+    root = tmp_path / target
+    root.mkdir()
+    for name in ("pietto.toml", "types.pietto", "report.pietto"):
+        shutil.copyfile(example / name, root / name)
+    for name in ("binding.pietto", "contract.json"):
+        shutil.copyfile(example / target / name, root / name)
+    assert main(["check", "--project", str(root)]) == 0, capsys.readouterr()
+    capsys.readouterr()
+    command = [
+        "emit-sql",
+        "--project",
+        str(root),
+        "--module",
+        "report.pietto",
+        "--kind",
+        "query",
+        "--name",
+        "payment_counts",
+        "--emission-contract",
+        "contract.json",
+        "--format",
+        "json",
+        "--dialect",
+    ]
+    assert main([*command, target]) == 0, capsys.readouterr()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "VERIFIED" and result["target"]["family"] == target
+    assert [
+        (column["label"], column["logical_type"]["name"], column["nullable"])
+        for column in result["columns"]
+    ] == [
+        ("customer_id", "Int", False),
+        ("payments_seen", "Int", False),
+        ("priced", "Int", False),
+    ]
+    other = "postgres" if target != "postgres" else "mysql"
+    assert main([*command, other]) != 0
+    rejected = json.loads(capsys.readouterr().out)
+    assert rejected["status"] == "INPUT_REJECTED"
+    assert rejected["cli_errors"][0]["kind"] == "emission_contract_schema"

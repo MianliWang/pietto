@@ -131,6 +131,35 @@ target's result type when saving or transferring this value.
   [admitted JOINs](spec/duckdb-arrow-route-v1.md#admission).
   A Decimal sum over the joined rows remains unsupported.
 
+### Why a money average needs a rounding policy
+
+Pietto blocks `avg(Decimal)`. Try this native SQL on the original database
+when reviewing a report, including compiled SQL from a dbt model.
+
+```sql
+WITH payments AS (
+    SELECT CAST(0.01 AS DECIMAL(12, 2)) AS amount
+    UNION ALL SELECT CAST(0.01 AS DECIMAL(12, 2))
+    UNION ALL SELECT CAST(0.02 AS DECIMAL(12, 2))
+)
+SELECT MIN(amount) / 3 AS third, AVG(amount) AS mean FROM payments
+```
+
+| Database and session | Third | Mean |
+| --- | --- | --- |
+| PostgreSQL 18.6 | `0.00333333333333333333` | `0.01333333333333333333` |
+| MySQL 8.4.12, `div_precision_increment = 4` | `0.003333` | `0.013333` |
+| MySQL 8.4.12, `div_precision_increment = 9` | `0.00333333333` | `0.01333333333` |
+| DuckDB 2.0.1, both results `DOUBLE` | `0.0033333333333333335` | `0.013333333333333334` |
+
+On MySQL, check `SELECT @@SESSION.div_precision_increment` in the session
+running the report. On DuckDB, even the whole units can change. Two
+`DECIMAL(24, 2)` amounts of `9007199254740993.01` and
+`9007199254740993.02` averaged to `9007199254740994.0` instead of the
+exact `9007199254740993.015`. For an exact average, preserve the total
+and the non-NULL count over the same rows. Return NULL for a zero count
+and choose the result scale and rounding rule before dividing.
+
 ### Integer range and averages
 
 1. **Range.** Adding 1 to 9223372036854775807 in a sum exceeds the
