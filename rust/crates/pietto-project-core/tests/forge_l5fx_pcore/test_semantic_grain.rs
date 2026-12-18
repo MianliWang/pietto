@@ -14,13 +14,12 @@ use pietto_project_core::_project::project_value_fds::{Mask, build_project_value
 
 use super::ir::{build_stage, declared, semantic_project};
 use super::sources::GRAIN_SOURCE;
-use crate::forge::py_panic;
 
 /// `_grain(root, source)`.
 fn grain(name: &str, source: &str) -> Arc<ProjectGrainOriginSet> {
     let (stages, semantic) = semantic_project(name, &[("main.pietto", source)]);
-    let keys = build_project_row_keys(&stages.ast, &semantic);
-    let fds = build_project_value_fds(&keys);
+    let keys = build_project_row_keys(&stages.ast, &semantic).expect("bind row keys");
+    let fds = build_project_value_fds(&keys).expect("derive functional dependencies");
     build_project_grain_origins(&fds, &build_stage(&stages, &semantic))
 }
 
@@ -50,27 +49,62 @@ fn test_dependency_kernel_is_typed_local_finite_and_arbitrary_width() {
     let factors: Vec<_> = (result.source_origins.iter())
         .map(|origin| origin.basis.universe.factors[0].clone())
         .collect();
-    let universe = ProjectGrainFactorUniverse::new(factors.clone());
+    let universe = ProjectGrainFactorUniverse::new(factors.clone()).unwrap();
     let dependency = Arc::new(ProjectGrainDependencyFact {
         determinants: vec![factors[0].identity.clone()],
         dependents: vec![factors[69].identity.clone()],
     });
     dependency.__post_init__();
-    let index = _compile_grain_dependency_index(&universe, &[dependency]);
-    let seed = ProjectGrainFactorSet::new(&universe, vec![factors[0].identity.clone()]);
-    let closure = grain_dependency_closure(&index, &seed);
+    let index =
+        _compile_grain_dependency_index(&universe, std::slice::from_ref(&dependency)).unwrap();
+    let seed = ProjectGrainFactorSet::new(&universe, vec![factors[0].identity.clone()]).unwrap();
+    let closure = grain_dependency_closure(&index, &seed).unwrap();
     assert_eq!(universe.factors.len(), 70);
     assert!(index.rules[0].rhs_mask == Mask::bit(69));
     assert_eq!(closure.mask.count(), 2);
     assert!(closure.factors == [factors[0].identity.clone(), factors[69].identity.clone()]);
-    let detached = ProjectGrainFactorSet::new(
-        &ProjectGrainFactorUniverse::new(vec![factors[0].clone()]),
-        vec![factors[0].identity.clone()],
-    );
+    let subset = ProjectGrainFactorUniverse::new(vec![factors[0].clone()]).unwrap();
+    let detached = ProjectGrainFactorSet::new(&subset, vec![factors[0].identity.clone()]).unwrap();
     assert_py_err!(
-        py_panic(|| grain_dependency_closure(&index, &detached)),
+        grain_dependency_closure(&index, &detached),
         ValueError,
         "exact local universe"
+    );
+    assert_py_err!(
+        ProjectGrainFactorUniverse::new(vec![factors[0].clone(), factors[0].clone()]),
+        ValueError,
+        "distinct and ordered"
+    );
+    assert_py_err!(
+        _compile_grain_dependency_index(&subset, &[dependency]),
+        ValueError,
+        "outside the exact local universe"
+    );
+    assert_py_err!(
+        ProjectGrainFactorSet::new(
+            &universe,
+            vec![factors[1].identity.clone(), factors[0].identity.clone()]
+        ),
+        ValueError,
+        "exact universe order"
+    );
+    assert!(index.matches_facts());
+    let mut stale = (*seed).clone();
+    stale.mask = Mask::bit(69);
+    assert!(!stale.matches_mask());
+    assert_py_err!(
+        grain_dependency_closure(&index, &Arc::new(stale)),
+        ValueError,
+        "complete local dependency index"
+    );
+    let mut incomplete = (*index).clone();
+    incomplete.incidents[0].clear();
+    assert!(!incomplete.matches_facts());
+    incomplete.incidents[0].push(10);
+    assert_py_err!(
+        grain_dependency_closure(&Arc::new(incomplete), &seed),
+        ValueError,
+        "complete local dependency index"
     );
 }
 

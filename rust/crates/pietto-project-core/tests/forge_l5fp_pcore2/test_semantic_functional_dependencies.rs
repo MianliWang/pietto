@@ -26,7 +26,8 @@ fn facts(name: &str, file: &str, text: &str) -> Arc<ProjectValueFDBasisSet> {
     let config = configured(2);
     let (stages, semantic) =
         Project::new(name, &[("pietto.toml", config.as_str()), (file, text)]).semantic();
-    build_project_value_fds(&build_project_row_keys(&stages.ast, &semantic))
+    build_project_value_fds(&build_project_row_keys(&stages.ast, &semantic).expect("bind row keys"))
+        .expect("derive functional dependencies")
 }
 
 fn basis(result: &ProjectValueFDBasisSet, source_name: &str) -> Arc<ProjectValueFDBasis> {

@@ -144,7 +144,7 @@ pub fn completed_in(
     assert!(parsed.ok(), "{:?}", parsed.diagnostics);
     let semantic = build_empty_project_semantic_result(ast, &parsed).expect("semantic");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        pietto_project_core::_project::project_completed_semantics::build_project_completed_semantic_result(ast, &semantic)
+        pietto_project_core::_project::project_completed_semantics::build_project_completed_semantic_result(ast, &semantic).expect("complete project")
     else {
         panic!("not concrete")
     };

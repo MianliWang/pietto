@@ -164,6 +164,107 @@ def _mysql_inputs(
     )
 
 
+def _verify_repeated_key(
+    execution: Any, resource: Any, project: Path, access: Any, premise: Any
+) -> None:
+    """Reopening a compiled self-join must check the new snapshot before delivery."""
+    import pyarrow as pa
+    import _pietto_sql_emission as emission
+    from _pietto_execution_source_assurance_probe import manager, quoted
+
+    target = resource.target
+    pg = target == "postgres"
+    namespace = "public" if pg else "phase66"
+    table = f"{namespace}.journey_keys"
+    source = f"""shape Item:
+    id: Int
+    key: Int | None
+    pair = unique(key, id)
+
+source lhs: Item = {target}.table("{table}")
+
+query checked:
+    from lhs
+    let other = lhs
+    inner join other on lhs.id == other.id
+    group by:
+        lhs.id
+    select:
+        customer = lhs.id
+        n = count()
+"""
+    contract = json.loads(emission.join_witness(target, "")["contract"])
+    contract["sources"] = contract["sources"][:1]
+    contract["sources"][0]["relation"]["name"] = "journey_keys"
+    project.mkdir(mode=0o700)
+    (project / "pietto.toml").write_text(emission.CONFIG, encoding="utf-8")
+    (project / "main.pietto").write_text(source, encoding="utf-8")
+    (project / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    query = execution.compile_query(
+        project,
+        module="main.pietto",
+        kind="query",
+        name="checked",
+        dialect=target,
+        emission_contract="contract.json",
+        literal_policy="preserve",
+    )
+    checked = type(premise)(premise.schemas, verify_keys=True)
+    routes = ("postgres_rows", "postgres_adbc") if pg else ("mysql_rows",)
+
+    def read(route: str, policy: Any) -> list[tuple[int, int]]:
+        with execution.execute(
+            query, route=route, access=access, premise=policy
+        ) as result:
+            return sorted(
+                (row["customer"], row["n"])
+                for batch in result
+                for row in pa.record_batch(batch).to_pylist()
+            )
+
+    identifier, key = quoted("order.id", target), quoted("key value", target)
+    manager(
+        resource,
+        f"CREATE TABLE {table} ({identifier} BIGINT NOT NULL, {key} BIGINT NULL)",
+    )
+    if pg:
+        manager(resource, f"GRANT SELECT ON {table} TO pietto_query")
+    manager(
+        resource, f"INSERT INTO {table} VALUES (1,NULL),(1,NULL),(90000337,80000673)"
+    )
+    for route in routes:
+        if read(route, checked) != [(1, 4), (90000337, 1)]:
+            raise ValueError("NULLABLE_KEY_ROWS")
+    manager(resource, f"INSERT INTO {table} VALUES (90000337,80000673)")
+    for route in routes:
+        if read(route, premise) != [(1, 4), (90000337, 4)]:
+            raise ValueError("UNCHECKED_KEY_ROWS")
+        try:
+            read(route, checked)
+        except execution.AttemptFailed as error:
+            failure = error.failure
+            outcome = error.outcome
+            # Only failure text can carry these values. The outcome also
+            # includes a random attempt identifier unrelated to the input.
+            message = f"{error!r} {failure!r} {failure}"
+            private = ("90000337", "80000673", "journey_keys", "key value", "order.id")
+            if (
+                failure.code != "PIE-R2007"
+                or failure.detail != target.upper() + "_SOURCE_UNIQUE"
+                or failure.phase != "admission"
+                or failure.relation != (namespace, "journey_keys")
+                or failure.key_fields != ("key value", "order.id")
+                or outcome is None
+                or outcome.primary != failure
+                or outcome.rows != 0
+                or outcome.batches != 0
+                or any(value in message for value in private)
+            ):
+                raise ValueError("KEY_REFUSAL_DETAILS") from error
+        else:
+            raise ValueError("KEY_RECHECK_REQUIRED")
+
+
 def main(snapshot: str, evidence: str) -> int:
     snapshot_root, evidence_root = Path(snapshot), Path(evidence)
     evidence_root.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -213,6 +314,9 @@ def main(snapshot: str, evidence: str) -> int:
 
         postgres_providers = setup_target(postgres)
         r2_access, r2_premise = target_inputs(postgres)
+        _verify_repeated_key(
+            execution, postgres, evidence_root / "postgres-keys", r2_access, r2_premise
+        )
         for route in ("postgres_rows", "postgres_adbc"):
             r2[route] = _r2(
                 execution,
@@ -273,6 +377,9 @@ def main(snapshot: str, evidence: str) -> int:
         _configure_tls(mysql)
         mysql_providers = setup_target(mysql)
         mysql_access, mysql_premise = target_inputs(mysql)
+        _verify_repeated_key(
+            execution, mysql, evidence_root / "mysql-keys", mysql_access, mysql_premise
+        )
         r2["mysql_rows"] = _r2(
             execution,
             journey,

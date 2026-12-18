@@ -33,7 +33,7 @@ fn row_keys(name: &str) -> (Ast, Arc<ProjectRowKeySet>) {
         ],
     );
     let (stages, semantic) = project.semantic();
-    let keys = build_project_row_keys(&stages.ast, &semantic);
+    let keys = build_project_row_keys(&stages.ast, &semantic).expect("bind row keys");
     (stages.ast, keys)
 }
 
@@ -94,7 +94,7 @@ fn subjects_with(keys: &ProjectRowKeySet, target: &Subject, replacement: Subject
 #[test]
 fn test_set_rejects_detached_resolution_and_support_authority() {
     let (ast, result) = row_keys("key_null_detached");
-    result.__post_init__(&ast); // the built set is the accepted control
+    result.__post_init__(&ast).expect("valid row keys"); // the built set is the accepted control
     let evidence = &evidence(&ast, &result, "users_one", "id_key")[0];
     let detached_resolution = Arc::new((*evidence.source_shape_resolution).clone());
     let detached_evidence =
@@ -105,10 +105,46 @@ fn test_set_rejects_detached_resolution_and_support_authority() {
         &Subject::ProjectRowUniquenessEvidence(Arc::clone(evidence)),
         Subject::ProjectRowUniquenessEvidence(Arc::new(detached_evidence)),
     );
+    let mut detached = (*result).clone();
+    detached.subjects = subjects;
     assert_py_err!(
-        replace!(&*result => &ast; subjects = subjects),
+        detached.__post_init__(&ast),
         ValueError,
         "Project root authority"
+    );
+}
+
+#[test]
+fn incomplete_key_evidence_cannot_become_a_functional_dependency() {
+    use pietto_project_core::_project::project_row_keys::resolved_uniqueness_strength;
+    use pietto_project_core::_project::project_value_fds::build_project_value_fds;
+
+    let (ast, keys) = row_keys("incomplete_key_evidence");
+    assert_py_err!(
+        resolved_uniqueness_strength(&[]),
+        ValueError,
+        "nullabilities"
+    );
+    let mut detached = (*keys).clone();
+    Arc::make_mut(&mut detached.candidate_keys[0])
+        .supports
+        .clear();
+    assert_py_err!(
+        detached.__post_init__(&ast),
+        ValueError,
+        "complete direct frontier"
+    );
+    assert_py_err!(
+        build_project_value_fds(&Arc::new(detached)),
+        ValueError,
+        "supporting UNIQUE"
+    );
+    let mut semantic = (*keys.semantic_result).clone();
+    semantic.module_attribution_facts = None;
+    assert_py_err!(
+        build_project_row_keys(&ast, &Arc::new(semantic)),
+        ValueError,
+        "sidecars"
     );
 }
 

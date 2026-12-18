@@ -62,7 +62,7 @@ fn row_keys(name: &str) -> (Ast, Arc<ProjectRowKeySet>) {
         2,
         &[("a.pietto", A), ("b.pietto", B)],
     );
-    let keys = build_project_row_keys(&project.ast, &project.result);
+    let keys = build_project_row_keys(&project.ast, &project.result).expect("bind row keys");
     (project.ast, keys)
 }
 
@@ -318,6 +318,7 @@ fn candidate_frontier_is_complete_non_dominated_and_support_preserving() {
         .collect();
     assert_eq!(authored, ["tenant_id", "id"]);
     let normalized: Vec<_> = _normalized_determinants(&composite)
+        .expect("ordered determinants")
         .iter()
         .map(|f| f.name.clone())
         .collect();

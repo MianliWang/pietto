@@ -75,8 +75,8 @@ struct Roots {
 
 fn roots(name: &str, source: &str) -> Roots {
     let (stages, semantic) = Project::new(name, &[("main.pietto", source)]).semantic();
-    let keys = build_project_row_keys(&stages.ast, &semantic);
-    let fds = build_project_value_fds(&keys);
+    let keys = build_project_row_keys(&stages.ast, &semantic).expect("bind row keys");
+    let fds = build_project_value_fds(&keys).expect("derive functional dependencies");
     let plan = build_project_ir_project_plan(
         &stages.ast,
         semantic.module_semantic_facts.as_ref().expect("facts"),

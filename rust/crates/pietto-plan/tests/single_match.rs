@@ -112,7 +112,7 @@ fn run(
     assert!(parsed.ok(), "{:?}", parsed.diagnostics);
     let semantic = build_empty_project_semantic_result(&mut ast, &parsed).expect("semantic");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(original) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         panic!("not concrete")
     };

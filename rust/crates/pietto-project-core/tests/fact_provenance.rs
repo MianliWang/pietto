@@ -270,3 +270,155 @@ fn semi_and_anti_joins_preserve_the_left_key_and_fd_provenance() {
         assert!(witness.upgrade().is_none());
     }
 }
+
+#[test]
+fn compiled_grouped_input_stops_at_its_owner_and_refuses_unavailable_evidence() {
+    use pietto_project_base::_project::project_compiled_schema::{
+        Address, Record, Records, SchemaError, Value,
+    };
+    use pietto_project_core::_project::project_current_joins::{
+        compiled_grouped_input, compiled_join_input_properties,
+    };
+    use std::cell::RefCell;
+
+    let input = Address::new("use", 0);
+    let result = Address::new("result", 0);
+    let row = Address::new("row", 0);
+    let aggregate = Address::new("aggregate", 0);
+    let scan = Address::new("scan", 0);
+    let owner = Value::Address(Address::new("declaration", 0));
+    let mut records = Records::new();
+    let put = |records: &mut Records, address: &Address, values| {
+        records.insert(
+            address.clone(),
+            Record {
+                address: address.clone(),
+                values,
+            },
+        );
+    };
+    let missing = SchemaError::Python("KeyError");
+    let invalid = SchemaError::Python("ValueError");
+    assert_eq!(
+        compiled_grouped_input(&records, &input),
+        Err(missing.clone())
+    );
+    put(
+        &mut records,
+        &input,
+        vec![Value::None, Value::Address(result.clone())],
+    );
+    put(
+        &mut records,
+        &result,
+        vec![owner.clone(), Value::Address(row.clone())],
+    );
+    assert_eq!(
+        compiled_grouped_input(&records, &input),
+        Err(missing.clone())
+    );
+    put(
+        &mut records,
+        &row,
+        vec![owner.clone(), Value::None, Value::Address(result.clone())],
+    );
+    assert_eq!(
+        compiled_grouped_input(&records, &input),
+        Err(invalid.clone())
+    );
+
+    // An upstream relation with a different owner ends the search before its
+    // own inputs. A non-grouped replay must use only the result's properties.
+    let done = completed();
+    let grouped = result_of(&done, "by_name");
+    let calls = RefCell::new(Vec::new());
+    let built = |address: &Address| {
+        calls.borrow_mut().push(address.clone());
+        if address == &scan {
+            Err(missing.clone())
+        } else {
+            Ok(grouped.clone())
+        }
+    };
+    let foreign = Value::Address(Address::new("declaration", 1));
+    put(&mut records, &row, vec![foreign]);
+    assert_eq!(compiled_grouped_input(&records, &input), Ok(None));
+    let same = compiled_join_input_properties(&records, &input, &built).expect("owner boundary");
+    assert!(Arc::ptr_eq(&same, &grouped));
+    assert_eq!(calls.take(), std::slice::from_ref(&result));
+
+    put(
+        &mut records,
+        &row,
+        vec![
+            owner.clone(),
+            Value::None,
+            Value::Address(aggregate.clone()),
+        ],
+    );
+    let stage = |mode| {
+        vec![
+            owner.clone(),
+            Value::None,
+            Value::Address(scan.clone()),
+            Value::str(mode),
+        ]
+    };
+    put(&mut records, &aggregate, stage("global"));
+    assert_eq!(compiled_grouped_input(&records, &input), Ok(None));
+    put(&mut records, &aggregate, stage("missing"));
+    assert_eq!(compiled_grouped_input(&records, &input), Err(invalid));
+    put(&mut records, &aggregate, stage("grouped"));
+    assert_eq!(
+        compiled_grouped_input(&records, &input),
+        Ok(records.get(&aggregate))
+    );
+    assert!(matches!(
+        compiled_join_input_properties(&records, &input, &built),
+        Err(SchemaError::Python("KeyError"))
+    ));
+    assert_eq!(calls.take(), [result, aggregate, scan]);
+}
+
+#[test]
+fn compiled_join_equality_requires_the_exact_owner_and_input_occurrence() {
+    use pietto_project_base::_project::project_compiled_schema::{
+        Address, Record, Records, SchemaError, Value,
+    };
+    use pietto_project_core::_project::project_current_joins::_compiled_matched_classes;
+
+    let input = result_of(&completed(), "orders");
+    let link = |kind, pos| Value::Address(Address::new(kind, pos));
+    let join = Record {
+        address: Address::new("join", 0),
+        values: vec![
+            link("declaration", 0),
+            Value::Int(0),
+            Value::str("inner"),
+            Value::str("current"),
+            Value::Tuple(Vec::new()),
+            Value::Tuple(vec![link("use", 0), link("use", 1)]),
+            Value::Tuple(vec![link("join_equality", 0)]),
+        ],
+    };
+    let classes = |owner, side| {
+        let mut records = Records::new();
+        for (kind, values) in [
+            (
+                "join_equality",
+                vec![link("join", owner), link("read", 0), link("read", 1)],
+            ),
+            ("read", vec![link("port", 0), link("use", side)]),
+            ("port", vec![link("scan", 0), Value::Int(0)]),
+        ] {
+            let address = Address::new(kind, 0);
+            records.insert(address.clone(), Record { address, values });
+        }
+        _compiled_matched_classes(&records, &join, &input, 0)
+    };
+    let matched = classes(0, 0).expect("left input equality");
+    assert!(matches!(&matched[..], [item] if Arc::ptr_eq(item, &input.value_classes[0])));
+    for bad in [classes(1, 0), classes(0, 1)] {
+        assert!(matches!(bad, Err(SchemaError::Python("ValueError"))));
+    }
+}

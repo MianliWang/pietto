@@ -103,15 +103,18 @@ fn rebuild(
     Arc<ProjectEffectiveOutputCompletion>,
 ) {
     let filters = build_project_joined_row_filters(&mut b.ast, &b.completion);
-    let aggregations = build_project_joined_aggregations(&mut b.ast, &filters);
-    let window_set = build_project_joined_window_stages(&mut b.ast, &aggregations);
+    let aggregations =
+        build_project_joined_aggregations(&mut b.ast, &filters).expect("valid project evidence");
+    let window_set = build_project_joined_window_stages(&mut b.ast, &aggregations)
+        .expect("valid project evidence");
     let qualifies = build_project_joined_qualifies(&mut b.ast, &window_set);
     let outputs = build_project_effective_output_completion(
         &mut b.ast,
         &b.completion,
         &qualifies,
         b.outputs.condition_authority.as_ref(),
-    );
+    )
+    .expect("valid project evidence");
     (qualifies, outputs)
 }
 

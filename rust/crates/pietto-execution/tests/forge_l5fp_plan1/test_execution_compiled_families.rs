@@ -1332,13 +1332,15 @@ fn test_reordered_composite_reverse_match_replays_with_authored_order() {
                 .collect::<Vec<Address>>(),
             other => panic!("{at}: arguments {other:?}"),
         };
-        let old = orphan_free_dependencies(&base.arena, occurrence);
+        let old = orphan_free_dependencies(&base.arena, occurrence)
+            .expect("checked aggregate dependencies");
         let new = compiled_orphan_free_dependencies(
             &*plan.ir,
             &evidence.region,
             &evidence.stage,
             &arguments,
-        );
+        )
+        .expect("checked aggregate dependencies");
         let source_region = source_aggregate
             .input_filter
             .joined_semantics

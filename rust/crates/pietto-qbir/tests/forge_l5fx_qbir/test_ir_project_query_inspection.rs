@@ -30,7 +30,7 @@ use pietto_qbir::_project::project_query_block_ir_verification::{
 };
 use pietto_qbir::py::{PyId, same_objects};
 
-use crate::forge::{Roots, py_check, roots_main, roots_of};
+use crate::forge::{Roots, roots_main, roots_of};
 
 /// `_same_objects(actual, expected)`.
 fn same<T>(actual: &[Arc<T>], expected: &[Arc<T>]) -> bool {
@@ -534,11 +534,7 @@ fn test_primitive_aggregate_inspection_retains_each_composition_leaf() {
             .collect();
         assert_eq!(identities.len(), 4);
         let forged = replace!(facts[0], aggregate = facts[2].aggregate.clone());
-        assert_py_err!(
-            py_check(|| forged.__post_init__()),
-            ValueError,
-            "exact context result"
-        );
+        assert_py_err!(forged.__post_init__(), ValueError, "exact context result");
         let unsafe_first = Arc::new(replace!(facts[0], aggregate = facts[2].aggregate.clone()));
         let mut reordered = facts.clone();
         reordered.swap(0, 1);

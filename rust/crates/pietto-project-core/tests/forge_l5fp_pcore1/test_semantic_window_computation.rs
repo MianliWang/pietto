@@ -160,11 +160,7 @@ fn test_exact_namespace_and_dependency_carriers_reject_lossy_grafts() {
     let stage = stage(&one, "window_joined_ok");
     let pre = &stage.pre_window;
     assert_py_err!(
-        py_panic(|| ProjectJoinedWindowInputNamespace::new(
-            ast,
-            &pre.aggregation,
-            pre.bindings[1..].to_vec()
-        )),
+        ProjectJoinedWindowInputNamespace::new(ast, &pre.aggregation, pre.bindings[1..].to_vec()),
         ValueError,
         "complete and ordered"
     );
@@ -179,7 +175,8 @@ fn test_exact_namespace_and_dependency_carriers_reject_lossy_grafts() {
         "cover exact input occurrences"
     );
     let cloned_namespace =
-        ProjectJoinedWindowInputNamespace::new(ast, &pre.aggregation, pre.bindings.clone());
+        ProjectJoinedWindowInputNamespace::new(ast, &pre.aggregation, pre.bindings.clone())
+            .expect("valid window namespace");
     let relation = &computation.dependencies[0];
     assert_eq!(relation.role, WindowDependencyRole::RelationInput);
     let grafted = ProjectWindowDependencyOccurrence {

@@ -1171,7 +1171,7 @@ pub fn compiled_boundary_proofs(
     let predicate_matches =
         crate::_project::project_current_joins::_compiled_predicate_matched_classes(
             &schema, join, right, 1,
-        );
+        )?;
     let mut calls = Vec::new();
     for call in predicate_calls(&schema, join)? {
         if matches!(call.get("role")?, Value::Str(role) if role == "on") {

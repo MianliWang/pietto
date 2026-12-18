@@ -101,7 +101,7 @@ fn run(case: &Value, root: PathBuf) -> Vec<String> {
     );
     let semantic = build_empty_project_semantic_result(&mut ast, &parsed).expect("semantics");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         return vec!["non-concrete".to_owned()];
     };

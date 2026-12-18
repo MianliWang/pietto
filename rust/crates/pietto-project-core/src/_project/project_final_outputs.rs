@@ -10291,18 +10291,20 @@ fn _twin_output(
     base_entry: &Arc<crate::_project::project_completion::ProjectEffectiveOutputTerminal>,
     row_filter: crate::_project::project_joined_row_filter::ProjectJoinedRowFilterResult,
     current: Arc<crate::_project::project_joined_row_semantics::ProjectConcreteJoinedRowSemantics>,
-) -> Option<Arc<ProjectEffectiveOutputCompletionTerminal>> {
+) -> Result<Option<Arc<ProjectEffectiveOutputCompletionTerminal>>, pyvalue::PyError> {
     use crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2 as Finished;
     let filters = crate::_project::project_joined_row_filter::ProjectJoinedRowFilterSet::new(
         Arc::clone(completion),
         vec![row_filter],
         Some(current),
     );
-    let tail = crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters);
-    match _complete_joined_output(ast, completion, base_entry, &tail.results[0]) {
-        Finished::ProjectEffectiveOutputCompletionTerminal(terminal) => Some(terminal),
-        Finished::ProjectCompletedEffectiveOutput(_) => None,
-    }
+    let tail = crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters)?;
+    Ok(
+        match _complete_joined_output(ast, completion, base_entry, &tail.results[0])? {
+            Finished::ProjectEffectiveOutputCompletionTerminal(terminal) => Some(terminal),
+            Finished::ProjectCompletedEffectiveOutput(_) => None,
+        },
+    )
 }
 
 /// py: `joined_let_twin`: `_let_twin_output` of a historical joined terminal.
@@ -10310,17 +10312,17 @@ pub fn joined_let_twin(
     ast: &mut Ast,
     completion: &Arc<crate::_project::project_completion::ProjectCompletion>,
     entry: &ProjectEffectiveOutputCompletionEntry,
-) -> Option<Arc<ProjectEffectiveOutputCompletionTerminal>> {
+) -> Result<Option<Arc<ProjectEffectiveOutputCompletionTerminal>>, pyvalue::PyError> {
     use crate::_project::project_completion::ProjectJoinedCompletionReadiness as Readiness;
     use crate::_project::project_joined_row_semantics::ProjectJoinedRowSemanticsResult as Semantics;
     let ProjectEffectiveOutputCompletionEntry::ProjectEffectiveOutputTerminal(entry) = entry else {
-        return None;
+        return Ok(None);
     };
     let Some(Readiness::ProjectJoinedRowSemanticsResult(
         Semantics::ProjectNonConcreteJoinedRowSemantics(semantics),
     )) = &entry.joined_completion
     else {
-        return None;
+        return Ok(None);
     };
     _let_twin_output(ast, completion, entry, semantics)
 }
@@ -10333,12 +10335,12 @@ fn _let_twin_output(
     completion: &Arc<crate::_project::project_completion::ProjectCompletion>,
     base_entry: &Arc<crate::_project::project_completion::ProjectEffectiveOutputTerminal>,
     semantics: &crate::_project::project_joined_row_semantics::ProjectNonConcreteJoinedRowSemantics,
-) -> Option<Arc<ProjectEffectiveOutputCompletionTerminal>> {
+) -> Result<Option<Arc<ProjectEffectiveOutputCompletionTerminal>>, pyvalue::PyError> {
     use crate::_project::project_joined_row_semantics::ProjectJoinedRowSemanticsResult as Semantics;
     use crate::_project::project_scalar_namespaces::ProjectJoinedLetNamespaceResult as Namespaces;
     let Namespaces::ProjectNonConcreteJoinedLetNamespaces(namespaces) = &semantics.namespaces
     else {
-        return None;
+        return Ok(None);
     };
     let twin = crate::_project::project_scalar_namespaces::refused_let_twin(ast, namespaces);
     let Semantics::ProjectConcreteJoinedRowSemantics(twin) =
@@ -10347,7 +10349,7 @@ fn _let_twin_output(
             &semantics.attribution,
         )
     else {
-        return None;
+        return Ok(None);
     };
     let row_filter = crate::_project::project_joined_row_filter::build_project_joined_row_filter(
         ast,
@@ -10366,7 +10368,10 @@ pub fn _complete_joined_output(
         crate::_project::project_completion::ProjectEffectiveOutputTerminal,
     >,
     result: &crate::_project::project_joined_qualify::ProjectJoinedQualifyResult,
-) -> crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2 {
+) -> Result<
+    crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2,
+    pyvalue::PyError,
+> {
     use crate::_project::project_joined_qualify::ProjectJoinedQualifyResult as Qualify;
     use crate::py::ProjectCompletedEffectiveOutputOrProjectEffectiveOutputCompletionTerminalEtc1461a2 as Finished;
     use ProjectCompletionBlocker as Blocker;
@@ -10403,21 +10408,23 @@ pub fn _complete_joined_output(
                         base_entry,
                         crate::_project::project_joined_row_filter::ProjectJoinedRowFilterResult::ProjectConcreteJoinedRowFilter(twin_filter),
                         Arc::clone(&row_filter.joined_semantics),
-                    )
+                    )?
                 }
                 _ => None,
             };
-            return Finished::ProjectEffectiveOutputCompletionTerminal(_terminal_twin(
-                &base,
-                Reason::JoinedQualifyNonConcrete,
-                Blocker::ProjectNonConcreteJoinedQualify(Arc::clone(refused)),
-                diagnostics,
-                Some(result),
-                None,
-                None,
-                None,
-                None,
-                twin,
+            return Ok(Finished::ProjectEffectiveOutputCompletionTerminal(
+                _terminal_twin(
+                    &base,
+                    Reason::JoinedQualifyNonConcrete,
+                    Blocker::ProjectNonConcreteJoinedQualify(Arc::clone(refused)),
+                    diagnostics,
+                    Some(result),
+                    None,
+                    None,
+                    None,
+                    None,
+                    twin,
+                ),
             ));
         }
         Qualify::ProjectConcreteJoinedQualify(concrete) => Arc::clone(concrete),
@@ -10437,28 +10444,28 @@ pub fn _complete_joined_output(
         } else {
             name_diagnostics
         };
-        return stop(
+        return Ok(stop(
             Reason::ProjectionNonConcrete,
             Blocker::SelectItems(select_items),
             diagnostics,
-        );
+        ));
     };
     let (fields, blocker, diagnostics) = _joined_final_fields(ast, completion, &concrete, &names);
     let Some(fields) = fields else {
-        return stop(
+        return Ok(stop(
             Reason::ProjectionNonConcrete,
             blocker.expect("a refused projection has its blocker"),
             diagnostics,
-        );
+        ));
     };
     let ordering = match _joined_relation_ordering(ast, &concrete) {
         ProjectRelationOrderingResult::ProjectNonConcreteRelationOrdering(ordering) => {
             let diagnostics = ordering.diagnostics.clone();
-            return stop(
+            return Ok(stop(
                 Reason::OrderNonConcrete,
                 Blocker::ProjectNonConcreteRelationOrdering(ordering),
                 diagnostics,
-            );
+            ));
         }
         ProjectRelationOrderingResult::ProjectRelationOrdering(ordering) => Some(ordering),
         ProjectRelationOrderingResult::None => None,
@@ -10466,11 +10473,11 @@ pub fn _complete_joined_output(
     let limit = match _relation_limit(ast, &owner) {
         ProjectRelationLimitResult::ProjectNonConcreteRelationLimit(limit) => {
             let diagnostics = limit.diagnostics.clone();
-            return stop(
+            return Ok(stop(
                 Reason::LimitNonConcrete,
                 Blocker::ProjectNonConcreteRelationLimit(limit),
                 diagnostics,
-            );
+            ));
         }
         ProjectRelationLimitResult::ProjectRelationLimit(limit) => Some(limit),
         ProjectRelationLimitResult::None => None,
@@ -10482,7 +10489,7 @@ pub fn _complete_joined_output(
             .collect(),
         is_unknown: false,
     });
-    _finish_completed_output(
+    Ok(_finish_completed_output(
         ast,
         completion,
         &owner,
@@ -10494,7 +10501,7 @@ pub fn _complete_joined_output(
         ordering.as_ref(),
         limit.as_ref(),
         &base_entry.dependencies,
-    )
+    ))
 }
 
 /// py: `_project/project_final_outputs.py:7146`
@@ -11990,7 +11997,10 @@ impl _CurrentJoinBuild {
             crate::_project::project_completion::ProjectEffectiveOutputTerminal,
         >,
         available: &[crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry],
-    ) -> Option<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry> {
+    ) -> Result<
+        Option<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry>,
+        pyvalue::PyError,
+    > {
         let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
         use crate::_project::project_current_join_inputs::{
             ProjectCurrentBindingInput, ProjectCurrentInputAuthority, ProjectCurrentInputBlocker,
@@ -12019,7 +12029,7 @@ impl _CurrentJoinBuild {
             .filter(|ledger| Arc::ptr_eq(&ledger.owner, &base_entry.owner))
             .collect();
         let [ledger] = ledgers[..] else {
-            return None;
+            return Ok(None);
         };
         let ledger = Arc::clone(ledger);
         let predicates: Vec<_> = self
@@ -12048,7 +12058,7 @@ impl _CurrentJoinBuild {
                     )
             })
         {
-            return None;
+            return Ok(None);
         }
         let mut bindings = Vec::new();
         for binding in &ledger.bindings {
@@ -12147,7 +12157,7 @@ impl _CurrentJoinBuild {
             self.scopes.push(Arc::clone(&scope));
         }
         if unavailable {
-            return terminal(_terminal(
+            return Ok(terminal(_terminal(
                 &base,
                 Reason::CurrentJoinInputNonConcrete,
                 ProjectCompletionBlocker::ProjectCurrentJoinInputFailure(Arc::new(
@@ -12161,7 +12171,7 @@ impl _CurrentJoinBuild {
                 None,
                 None,
                 Some(&scope),
-            ));
+            )));
         }
         if !failures.is_empty() {
             let facts = _semantic_facts(&self.completion, &base_entry.owner);
@@ -12238,7 +12248,7 @@ impl _CurrentJoinBuild {
                 .filter(|diagnostic| !retired.contains(diagnostic))
                 .cloned()
                 .collect();
-            return terminal(_terminal(
+            return Ok(terminal(_terminal(
                 &base,
                 Reason::CurrentJoinConditionNonConcrete,
                 ProjectCompletionBlocker::JoinConditions(failures),
@@ -12248,14 +12258,14 @@ impl _CurrentJoinBuild {
                 None,
                 None,
                 Some(&scope),
-            ));
+            )));
         }
         if !supported {
-            return Some(
+            return Ok(Some(
                 ProjectEffectiveOutputCompletionEntry::ProjectEffectiveOutputTerminal(Arc::clone(
                     base_entry,
                 )),
-            );
+            ));
         }
         let mut properties = Vec::new();
         let mut completed = false;
@@ -12327,10 +12337,10 @@ impl _CurrentJoinBuild {
             ast,
             &crate::_project::project_query_block::ProjectQueryBlockConstructionResult::ProjectConcreteQueryBlock(Arc::new(block)),
             &self.completion.plan.attribution,
-        ) {
+        )? {
             crate::_project::project_completion::ProjectJoinedCompletionReadiness::ProjectJoinedRowSemanticsResult(result) => result,
             crate::_project::project_completion::ProjectJoinedCompletionReadiness::ProjectNonConcreteQueryBlock(_) => {
-                panic!("TypeError: Current row source lost its exact semantic result.")
+                return Err(crate::_project::model::type_error("Current row source lost its exact semantic result."))
             }
         };
         use crate::py::ProjectConcreteJoinedRowSemanticsOrProjectNonConcreteJoinedRowSemanticsEtc7d2e43 as Readiness;
@@ -12340,8 +12350,8 @@ impl _CurrentJoinBuild {
                     .push(Readiness::ProjectNonConcreteJoinedRowSemantics(Arc::clone(
                         &readiness,
                     )));
-                let twin = _let_twin_output(ast, &self.completion, base_entry, &readiness);
-                return terminal(_terminal_twin(
+                let twin = _let_twin_output(ast, &self.completion, base_entry, &readiness)?;
+                return Ok(terminal(_terminal_twin(
                     &base,
                     Reason::CurrentJoinTailNonConcrete,
                     ProjectCompletionBlocker::ProjectNonConcreteJoinedRowSemantics(readiness),
@@ -12352,7 +12362,7 @@ impl _CurrentJoinBuild {
                     Some(&region),
                     None,
                     twin,
-                ));
+                )));
             }
             Semantics::ProjectConcreteJoinedRowSemantics(readiness) => {
                 self.readiness
@@ -12375,10 +12385,10 @@ impl _CurrentJoinBuild {
             Some(readiness),
         );
         let tail =
-            crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters);
+            crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters)?;
         self.tails.push(Arc::clone(&tail));
-        Some(
-            match _complete_joined_output(ast, &self.completion, base_entry, &tail.results[0]) {
+        Ok(Some(
+            match _complete_joined_output(ast, &self.completion, base_entry, &tail.results[0])? {
                 Finished::ProjectCompletedEffectiveOutput(output) => {
                     ProjectEffectiveOutputCompletionEntry::ProjectCompletedEffectiveOutput(output)
                 }
@@ -12388,7 +12398,7 @@ impl _CurrentJoinBuild {
                     )
                 }
             },
-        )
+        ))
     }
     /// py: line 8495. Adopt only a completed output; any other attempt leaves no trace.
     pub fn attempt_optional(
@@ -12398,20 +12408,23 @@ impl _CurrentJoinBuild {
             crate::_project::project_completion::ProjectEffectiveOutputTerminal,
         >,
         available: &[crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry],
-    ) -> Option<
-        std::sync::Arc<crate::_project::project_final_outputs::ProjectCompletedEffectiveOutput>,
+    ) -> Result<
+        Option<
+            std::sync::Arc<crate::_project::project_final_outputs::ProjectCompletedEffectiveOutput>,
+        >,
+        pyvalue::PyError,
     > {
         let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(1); // py: itself
         // Python restores the mutable maps and truncates the append-only lists: the same state.
         let saved = self.clone();
         if let Some(ProjectEffectiveOutputCompletionEntry::ProjectCompletedEffectiveOutput(
             result,
-        )) = self.attempt(ast, base_entry, available)
+        )) = self.attempt(ast, base_entry, available)?
         {
-            return Some(result);
+            return Ok(Some(result));
         }
         *self = saved;
-        None
+        Ok(None)
     }
     /// py: line 8534
     pub fn condition_result(
@@ -12477,7 +12490,10 @@ pub fn build_project_effective_output_completion(
     join_conditions: Option<
         &std::sync::Arc<crate::_project::project_join_conditions::ProjectJoinConditionSet>,
     >,
-) -> std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion> {
+) -> Result<
+    std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion>,
+    pyvalue::PyError,
+> {
     #[cfg(feature = "forge-counters")]
     pietto_semantic::forge_counters::hit(
         "project_final_outputs.build_project_effective_output_completion",
@@ -12672,10 +12688,10 @@ pub fn build_project_effective_output_completion(
             ) if current_needed => {
                 if optional_route {
                     state
-                        .attempt_optional(ast, terminal, &available)
+                        .attempt_optional(ast, terminal, &available)?
                         .map(E::ProjectCompletedEffectiveOutput)
                 } else {
-                    state.attempt(ast, terminal, &available)
+                    state.attempt(ast, terminal, &available)?
                 }
             }
             _ => None,
@@ -12773,7 +12789,7 @@ pub fn build_project_effective_output_completion(
                     let result = qualify_by_owner
                         .get(&key)
                         .expect("ValueError: Joined-tail completion requires one Slice-11 result.");
-                    finished(_complete_joined_output(ast, completion, terminal, result))
+                    finished(_complete_joined_output(ast, completion, terminal, result)?)
                 }
                 ProjectEffectiveOutputEntry::ProjectEffectiveOutputTerminal(terminal)
                     if terminal.reason == BaseReason::UpstreamEffectiveOutputPending
@@ -12827,7 +12843,7 @@ pub fn build_project_effective_output_completion(
         "ValueError: Slice-11 results must cover the exact joined-tail inventory."
     );
     let state = current_state.as_ref();
-    ProjectEffectiveOutputCompletion::new(
+    Ok(ProjectEffectiveOutputCompletion::new(
         ast,
         Arc::clone(completion),
         Arc::clone(joined_qualifies),
@@ -12843,7 +12859,7 @@ pub fn build_project_effective_output_completion(
         state.map(_CurrentJoinBuild::condition_result),
         state.map(|state| state.scopes.clone()).unwrap_or_default(),
         state.map(|state| state.events.clone()).unwrap_or_default(),
-    )
+    ))
 }
 
 /// py: `_project/project_final_outputs.py:8863`. Whether a completed root requires the

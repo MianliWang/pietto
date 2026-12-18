@@ -2,7 +2,7 @@
 //! Mirror of `pietto._project.project_current_joins` (`src/pietto/_project/project_current_joins.py`, 1123 lines; Pietto 191f0eed).
 //!
 //! Current direct-binary rows from exact authored facts, outside combined IR.
-//! `raise ValueError(msg)` on an invariant is `panic!("ValueError: msg")`.
+//! The compiled path returns schema errors for unavailable JOIN evidence.
 //! The current region owns its JOINs and their properties. The links between
 //! them are weak because a key or FD can name its own JOIN as a witness.
 #![allow(
@@ -23,9 +23,6 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
-use pietto_project_base::_project::project_compiled_schema::{
-    _carried, Address, Record, Records, Value, at, predicate_equalities,
-};
 
 use crate::_project::model::ProjectRowFieldNullability;
 use crate::_project::project_current_join_inputs::{
@@ -1309,16 +1306,25 @@ impl ProjectCurrentJoinRegion {
     pub fn introduction(
         &self,
         binding: &Arc<ProjectRelationBindingOccurrence>,
-    ) -> Arc<ProjectIRJoinInputUseOccurrence> {
+    ) -> Result<Arc<ProjectIRJoinInputUseOccurrence>, pyvalue::PyError> {
+        let invalid = || {
+            crate::_project::model::value_error(
+                "Current introduction requires exact binding membership.",
+            )
+        };
+        let position = usize::try_from(binding.identity.binding_position).map_err(|_| invalid())?;
         if !self
             .ledger
             .bindings
-            .iter()
-            .any(|retained| Arc::ptr_eq(retained, binding))
+            .get(position)
+            .is_some_and(|retained| Arc::ptr_eq(retained, binding))
         {
-            panic!("ValueError: Current introduction requires exact binding membership.");
+            return Err(invalid());
         }
-        self.binding_introductions[binding.identity.binding_position as usize].clone()
+        self.binding_introductions
+            .get(position)
+            .cloned()
+            .ok_or_else(invalid)
     }
 }
 
@@ -1338,193 +1344,6 @@ impl std::hash::Hash for CompiledPropertyInputUse {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::ptr::hash(self, state)
     }
-}
-
-/// A compiled record lookup; Python raises `KeyError`/`ValueError` on a bad record, a
-/// defect once the compiled input verified.
-fn _get<'a>(record: &'a Record, name: &str) -> &'a Value {
-    record
-        .get(name)
-        .unwrap_or_else(|error| panic!("{error:?}: compiled record field {name}"))
-}
-
-fn _at<'a>(records: &'a Records, value: &Value) -> &'a Record {
-    at(records, value).unwrap_or_else(|error| panic!("{error:?}: compiled record address"))
-}
-
-fn _items(value: &Value) -> &[Value] {
-    value
-        .tuple()
-        .unwrap_or_else(|| panic!("TypeError: compiled record field is not a tuple"))
-}
-
-fn _int(value: &Value) -> i64 {
-    match value {
-        Value::Int(value) => *value,
-        _ => panic!("TypeError: compiled ordinal is not an int"),
-    }
-}
-
-fn _address(value: &Value) -> &Address {
-    value
-        .address()
-        .unwrap_or_else(|| panic!("AttributeError: compiled record value is not an address"))
-}
-
-/// py: `_project/project_current_joins.py:1018`
-///
-/// The GROUP BY aggregate of a compiled JOIN input whose own relation groups
-/// its rows, or None (live completion materializes it as its groups,
-/// `ProjectCurrentInputGroupedContext`).
-pub fn compiled_grouped_input<'a>(records: &'a Records, use_: &Address) -> Option<&'a Record> {
-    let mut address = _get(&records[use_], "producer");
-    if _address(address).kind == "source" {
-        return None;
-    }
-    let owner = _get(_at(records, address), "owner");
-    while matches!(_address(address).kind.as_str(), "row" | "window" | "result")
-        && _get(_at(records, address), "owner") == owner
-    {
-        address = _get(_at(records, address), "input");
-    }
-    if _address(address).kind != "aggregate" {
-        return None;
-    }
-    let record = _at(records, address);
-    if _get(record, "owner") != owner
-        || !matches!(_get(record, "mode"), Value::Str(mode) if mode == "grouped")
-    {
-        return None;
-    }
-    Some(record)
-}
-
-/// py: `_project/project_current_joins.py:1042`
-///
-/// One compiled JOIN input's properties as its live binding's JOIN reads
-/// them: a grouped input (`compiled_grouped_input`) without the dependency of
-/// its groups on their source rows.
-pub fn compiled_join_input_properties(
-    records: &Records,
-    use_: &Address,
-    built: CompiledBuiltProperties<'_>,
-) -> Properties {
-    let properties = built(_address(_get(&records[use_], "producer")));
-    let Some(aggregate) = compiled_grouped_input(records, use_) else {
-        return properties;
-    };
-    let group = built(&aggregate.address).grain.active.clone();
-    let rows = built(_address(_get(aggregate, "input")))
-        .grain
-        .active
-        .clone();
-    let grain = &properties.grain;
-    let kept: Vec<_> = grain
-        .dependencies
-        .iter()
-        .filter(|item| item.determinants != group || item.dependents != rows)
-        .cloned()
-        .collect();
-    if kept.len() == grain.dependencies.len() {
-        return properties;
-    }
-    let mut grain = (**grain).clone();
-    grain.dependencies = kept;
-    grain.__post_init__();
-    let replaced = ProjectIROutputRelationalProperties {
-        grain: Arc::new(grain),
-        ..(*properties).clone()
-    };
-    replaced.__post_init__();
-    Arc::new(replaced)
-}
-
-/// py: `_project/project_current_joins.py:971`
-///
-/// The value classes of one input that a compiled JOIN's equalities match.
-pub fn _compiled_matched_classes(
-    records: &Records,
-    record: &Record,
-    incoming: &ProjectIROutputRelationalProperties,
-    side: usize,
-) -> Vec<ValueClass> {
-    let positions: HashSet<i64> = _items(_get(record, "equalities"))
-        .iter()
-        .map(|a| {
-            let operand = _get(_at(records, a), if side == 0 { "left" } else { "right" });
-            _int(_get(
-                _at(records, _get(_at(records, operand), "port")),
-                "ordinal",
-            ))
-        })
-        .collect();
-    _classes_at(&incoming.value_classes, &positions)
-}
-
-/// py: `_project/project_current_joins.py:986`
-///
-/// Project the exact positive ON equalities onto one current JOIN side.
-pub fn _compiled_predicate_matched_classes(
-    records: &Records,
-    record: &Record,
-    incoming: &ProjectIROutputRelationalProperties,
-    side: usize,
-) -> Vec<ValueClass> {
-    let uses = _items(_get(record, "inputs"));
-    let mut positions: HashSet<i64> = HashSet::new();
-    let equalities = predicate_equalities(records, record)
-        .unwrap_or_else(|error| panic!("{error:?}: compiled JOIN predicate"));
-    for equality in equalities {
-        let operands = _items(_get(equality, "operands"));
-        for (own, other) in [(&operands[0], &operands[1]), (&operands[1], &operands[0])] {
-            let is_read = |value: &Value| value.address().is_some_and(|a| a.kind == "read");
-            if is_read(own)
-                && is_read(other)
-                && *_get(_at(records, own), "use") == uses[side]
-                && *_get(_at(records, other), "use") == uses[1 - side]
-            {
-                positions.insert(_int(_get(
-                    _at(records, _get(_at(records, own), "port")),
-                    "ordinal",
-                )));
-            }
-        }
-    }
-    _classes_at(&incoming.value_classes, &positions)
-}
-
-/// py: `_project/project_current_joins.py:1007`
-///
-/// `current_forward_at_most_one` for a compiled JOIN: a key of its right
-/// input is matched by the JOIN's equalities.
-pub fn compiled_forward_at_most_one(
-    records: &Records,
-    record: &Record,
-    right: &ProjectIROutputRelationalProperties,
-) -> bool {
-    let matched = _compiled_matched_classes(records, record, right, 1);
-    let predicate_matched = _compiled_predicate_matched_classes(records, record, right, 1);
-    !resolved_matching_keys(&right.keys, &matched).is_empty()
-        || !resolved_matching_keys(&right.keys, &predicate_matched).is_empty()
-}
-
-/// py: `_project/project_current_joins.py:1111`
-///
-/// `current_grouped_key_match` for a compiled JOIN: its `on` equalities match
-/// every GROUP BY key of a grouped right input.
-pub fn compiled_grouped_key_match(
-    records: &Records,
-    record: &Record,
-    right: &ProjectIROutputRelationalProperties,
-) -> bool {
-    if compiled_grouped_input(records, _address(&_items(_get(record, "inputs"))[1])).is_none() {
-        return false;
-    }
-    let mut matched = _compiled_matched_classes(records, record, right, 1);
-    matched.extend(_compiled_predicate_matched_classes(
-        records, record, right, 1,
-    ));
-    !resolved_matching_keys(&right.keys, &matched).is_empty()
 }
 
 /// py: `_project/project_current_joins.py:1017`
@@ -1554,189 +1373,388 @@ pub fn _local_reverse_factor_groups(
     groups.into_iter().map(|(_, group)| group).collect()
 }
 
-/// `built[address].properties.relational` of one compiled producer (the compiled
-/// lane owns `built`).
-pub type CompiledBuiltProperties<'a> = &'a dyn Fn(&Address) -> Properties;
+pub use compiled::*;
 
-/// `references`: each compiled record's IR reference.
-pub type CompiledReferences = IndexMap<Arc<Address>, Arc<CompiledIRReference>>;
+mod compiled {
+    #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-fn _reference(references: &CompiledReferences, address: &Address) -> Arc<CompiledIRReference> {
-    references
-        .get(address)
-        .unwrap_or_else(|| panic!("KeyError: compiled reference"))
-        .clone()
-}
+    use super::*;
+    use pietto_project_base::_project::project_compiled_schema::{
+        _carried, Address, Record, Records, SchemaError, Value, predicate_equalities,
+    };
 
-fn _producer<'a>(records: &'a Records, use_: &Value) -> &'a Address {
-    _get(_at(records, use_), "producer")
-        .address()
-        .unwrap_or_else(|| panic!("TypeError: compiled producer is not an address"))
-}
+    type Checked<T> = Result<T, SchemaError>;
+    const INVALID: SchemaError = SchemaError::Python("ValueError");
 
-/// py: `_project/project_current_joins.py:1026`
-///
-/// Re-derive local input keys without bounding the accumulated left row.
-pub fn compiled_local_reverse_sources(
-    records: &Records,
-    record: &Record,
-    left: &ProjectIROutputRelationalProperties,
-    built: CompiledBuiltProperties<'_>,
-    references: &CompiledReferences,
-) -> Vec<Vec<ProjectGrainFactorIdentity>> {
-    let is_str = |name: &str, values: &[&str]| matches!(record.get(name), Ok(Value::Str(text)) if values.contains(&text.as_str()));
-    if !is_str("law", &["current"]) || !is_str("kind", &["inner", "right"]) {
-        return Vec::new();
+    fn lookup<'a>(records: &'a Records, address: &Address) -> Checked<&'a Record> {
+        let record = records
+            .get(address)
+            .ok_or(SchemaError::Python("KeyError"))?;
+        if &record.address != address {
+            return Err(INVALID);
+        }
+        Ok(record)
     }
-    let inputs = _items(_get(record, "inputs"));
-    let (left_use, right_use) = (&inputs[0], &inputs[1]);
-    let mut fields: Vec<(Value, HashSet<i64>)> = Vec::new();
-    let equalities = predicate_equalities(records, record)
-        .unwrap_or_else(|error| panic!("{error:?}: compiled JOIN predicate"));
-    for equality in equalities {
-        let operands = _items(_get(equality, "operands"));
-        for (own, other) in [(&operands[0], &operands[1]), (&operands[1], &operands[0])] {
-            let is_read = |value: &Value| value.address().is_some_and(|a| a.kind == "read");
-            if !is_read(own)
-                || !is_read(other)
-                || *_get(_at(records, own), "use") != *left_use
-                || *_get(_at(records, other), "use") != *right_use
-            {
-                continue;
+
+    fn address(value: &Value) -> Checked<&Address> {
+        value.address().ok_or(SchemaError::Python("AttributeError"))
+    }
+
+    fn items(value: &Value) -> Checked<&[Value]> {
+        value.tuple().ok_or(SchemaError::Python("TypeError"))
+    }
+
+    fn pair(value: &Value) -> Checked<&[Value; 2]> {
+        items(value)?.try_into().map_err(|_| INVALID)
+    }
+
+    fn ordinal(record: &Record) -> Checked<i64> {
+        match record.get("ordinal")? {
+            Value::Int(n) if *n >= 0 => Ok(*n),
+            Value::Int(_) => Err(INVALID),
+            _ => Err(SchemaError::Python("TypeError")),
+        }
+    }
+
+    fn producer<'a>(records: &'a Records, use_: &Address) -> Checked<&'a Address> {
+        if use_.kind != "use" {
+            return Err(INVALID);
+        }
+        address(lookup(records, use_)?.get("producer")?)
+    }
+
+    /// Inspect the producer of this input only. Stop at a declaration boundary
+    /// without asking for any of the other declaration's inputs or properties.
+    pub fn compiled_grouped_input<'a>(
+        records: &'a Records,
+        use_: &Address,
+    ) -> Checked<Option<&'a Record>> {
+        let mut record = lookup(records, producer(records, use_)?)?;
+        if record.address.kind == "source" {
+            return Ok(None);
+        }
+        let owner = address(record.get("owner")?)?;
+        // A simple path cannot take more steps than there are records.
+        for _ in 0..records.len() {
+            match record.address.kind.as_str() {
+                "row" | "window" | "result" if address(record.get("owner")?)? == owner => {
+                    record = lookup(records, address(record.get("input")?)?)?;
+                }
+                "aggregate" if address(record.get("owner")?)? == owner => {
+                    let Value::Str(mode) = record.get("mode")? else {
+                        return Err(SchemaError::Python("TypeError"));
+                    };
+                    return match mode.as_str() {
+                        "grouped" => Ok(Some(record)),
+                        "global" => Ok(None),
+                        _ => Err(INVALID),
+                    };
+                }
+                _ => return Ok(None),
             }
-            let (binding, chain) = _carried(
-                records,
-                _get(record, "owner"),
-                _get(_at(records, own), "port"),
-            )
-            .unwrap_or_else(|error| panic!("{error:?}: compiled carried port"));
-            if let Some(last) = chain.last() {
-                let key = if binding.is_none() {
-                    left_use.clone()
-                } else {
-                    binding
-                };
-                let ordinal = _int(_get(last, "ordinal"));
-                match fields.iter_mut().find(|(item, _)| *item == key) {
-                    Some((_, positions)) => {
-                        positions.insert(ordinal);
-                    }
-                    None => fields.push((key, HashSet::from([ordinal]))),
+        }
+        Err(INVALID)
+    }
+
+    /// py: `_project/project_current_joins.py:1042`
+    ///
+    /// One compiled JOIN input's properties as its live binding's JOIN reads
+    /// them: a grouped input (`compiled_grouped_input`) without the dependency of
+    /// its groups on their source rows.
+    pub fn compiled_join_input_properties(
+        records: &Records,
+        use_: &Address,
+        built: CompiledBuiltProperties<'_>,
+    ) -> Checked<Properties> {
+        let properties = built(producer(records, use_)?)?;
+        let Some(aggregate) = compiled_grouped_input(records, use_)? else {
+            return Ok(properties);
+        };
+        let group = built(&aggregate.address)?.grain.active.clone();
+        let rows = built(address(aggregate.get("input")?)?)?
+            .grain
+            .active
+            .clone();
+        let grain = &properties.grain;
+        let kept: Vec<_> = grain
+            .dependencies
+            .iter()
+            .filter(|item| item.determinants != group || item.dependents != rows)
+            .cloned()
+            .collect();
+        if kept.len() == grain.dependencies.len() {
+            return Ok(properties);
+        }
+        let mut grain = (**grain).clone();
+        grain.dependencies = kept;
+        grain.__post_init__();
+        let replaced = ProjectIROutputRelationalProperties {
+            grain: Arc::new(grain),
+            ..(*properties).clone()
+        };
+        replaced.__post_init__();
+        Ok(Arc::new(replaced))
+    }
+
+    /// The classes of one input matched by authored equalities.
+    pub fn _compiled_matched_classes(
+        records: &Records,
+        record: &Record,
+        incoming: &ProjectIROutputRelationalProperties,
+        side: usize,
+    ) -> Checked<Vec<ValueClass>> {
+        let [left, right] = pair(record.get("inputs")?)?;
+        let (field, input) = match side {
+            0 => ("left", left),
+            1 => ("right", right),
+            _ => return Err(INVALID),
+        };
+        let mut positions = HashSet::new();
+        for item in items(record.get("equalities")?)? {
+            let equality = lookup(records, address(item)?)?;
+            let read = lookup(records, address(equality.get(field)?)?)?;
+            if address(equality.get("owner")?)? != &record.address || read.get("use")? != input {
+                return Err(INVALID);
+            }
+            let port = lookup(records, address(read.get("port")?)?)?;
+            positions.insert(ordinal(port)?);
+        }
+        Ok(_classes_at(&incoming.value_classes, &positions))
+    }
+
+    /// Visit the read on the requested side of each positive two-sided equality,
+    /// preserving the original equality order and both operand orientations.
+    fn matched_ports(
+        records: &Records,
+        record: &Record,
+        side: usize,
+        mut visit: impl FnMut(&Value) -> Checked<()>,
+    ) -> Checked<()> {
+        let [left, right] = pair(record.get("inputs")?)?;
+        let (own, other) = match side {
+            0 => (left, right),
+            1 => (right, left),
+            _ => return Err(INVALID),
+        };
+        for equality in predicate_equalities(records, record)? {
+            let [first, second] = pair(equality.get("operands")?)?;
+            let a = lookup(records, address(first)?)?;
+            let b = lookup(records, address(second)?)?;
+            for (read, peer) in [(a, b), (b, a)] {
+                if read.get("use")? == own && peer.get("use")? == other {
+                    visit(read.get("port")?)?;
                 }
             }
         }
+        Ok(())
     }
-    let mut introductions: Vec<JoinUseRef> = Vec::new();
-    for (use_, positions) in &fields {
-        let properties = built(_producer(records, use_));
-        let matched = _classes_at(&properties.value_classes, positions);
-        let address = use_
-            .address()
-            .unwrap_or_else(|| panic!("TypeError: compiled use is not an address"));
-        if !resolved_matching_keys(&properties.keys, &matched).is_empty() {
-            let introduction = JoinUseRef::Compiled(_reference(references, address));
-            if !introductions.contains(&introduction) {
-                introductions.push(introduction);
+
+    pub fn _compiled_predicate_matched_classes(
+        records: &Records,
+        record: &Record,
+        incoming: &ProjectIROutputRelationalProperties,
+        side: usize,
+    ) -> Checked<Vec<ValueClass>> {
+        let mut positions = HashSet::new();
+        matched_ports(records, record, side, |port| {
+            positions.insert(ordinal(lookup(records, address(port)?)?)?);
+            Ok(())
+        })?;
+        Ok(_classes_at(&incoming.value_classes, &positions))
+    }
+
+    /// py: `_project/project_current_joins.py:1007`
+    ///
+    /// `current_forward_at_most_one` for a compiled JOIN: a key of its right
+    /// input is matched by the JOIN's equalities.
+    pub fn compiled_forward_at_most_one(
+        records: &Records,
+        record: &Record,
+        right: &ProjectIROutputRelationalProperties,
+    ) -> Checked<bool> {
+        let matched = _compiled_matched_classes(records, record, right, 1)?;
+        let predicate_matched = _compiled_predicate_matched_classes(records, record, right, 1)?;
+        Ok(!resolved_matching_keys(&right.keys, &matched).is_empty()
+            || !resolved_matching_keys(&right.keys, &predicate_matched).is_empty())
+    }
+
+    /// py: `_project/project_current_joins.py:1111`
+    ///
+    /// `current_grouped_key_match` for a compiled JOIN: its `on` equalities match
+    /// every GROUP BY key of a grouped right input.
+    pub fn compiled_grouped_key_match(
+        records: &Records,
+        record: &Record,
+        right: &ProjectIROutputRelationalProperties,
+    ) -> Checked<bool> {
+        let [_, rhs] = pair(record.get("inputs")?)?;
+        if compiled_grouped_input(records, address(rhs)?)?.is_none() {
+            return Ok(false);
+        }
+        let mut matched = _compiled_matched_classes(records, record, right, 1)?;
+        matched.extend(_compiled_predicate_matched_classes(
+            records, record, right, 1,
+        )?);
+        Ok(!resolved_matching_keys(&right.keys, &matched).is_empty())
+    }
+
+    /// `built[address].properties.relational` of one compiled producer (the compiled
+    /// lane owns `built`).
+    pub type CompiledBuiltProperties<'a> = &'a dyn Fn(&Address) -> Checked<Properties>;
+
+    /// `references`: each compiled record's IR reference.
+    pub type CompiledReferences = IndexMap<Arc<Address>, Arc<CompiledIRReference>>;
+
+    fn reference(
+        references: &CompiledReferences,
+        address: &Address,
+    ) -> Checked<Arc<CompiledIRReference>> {
+        let item = references
+            .get(address)
+            .ok_or(SchemaError::Python("KeyError"))?;
+        if item.kind != address.kind || item.position != address.position {
+            return Err(INVALID);
+        }
+        Ok(item.clone())
+    }
+
+    /// Re-derive local input keys without bounding the accumulated left row.
+    pub fn compiled_local_reverse_sources(
+        records: &Records,
+        record: &Record,
+        left: &ProjectIROutputRelationalProperties,
+        built: CompiledBuiltProperties<'_>,
+        references: &CompiledReferences,
+    ) -> Checked<Vec<Vec<ProjectGrainFactorIdentity>>> {
+        if record.get("law")? != &Value::str("current")
+            || !matches!(record.get("kind")?, Value::Str(kind) if matches!(kind.as_str(), "inner" | "right"))
+        {
+            return Ok(Vec::new());
+        }
+        let [left_use, _] = pair(record.get("inputs")?)?;
+        let mut fields: IndexMap<Address, HashSet<i64>> = IndexMap::new();
+        matched_ports(records, record, 0, |port| {
+            let (binding, chain) = _carried(records, record.get("owner")?, port)?;
+            if let Some((last, prefix)) = chain.split_last() {
+                if prefix.iter().any(|step| step.address == last.address) {
+                    return Err(INVALID);
+                }
+                let input = if binding.is_none() {
+                    left_use
+                } else {
+                    &binding
+                };
+                fields
+                    .entry(address(input)?.clone())
+                    .or_default()
+                    .insert(ordinal(last)?);
+            }
+            Ok(())
+        })?;
+        let mut introductions: Vec<JoinUseRef> = Vec::new();
+        for (input, positions) in &fields {
+            let properties = built(producer(records, input)?)?;
+            let matched = _classes_at(&properties.value_classes, positions);
+            if !resolved_matching_keys(&properties.keys, &matched).is_empty() {
+                let introduction = JoinUseRef::Compiled(reference(references, input)?);
+                if !introductions.contains(&introduction) {
+                    introductions.push(introduction);
+                }
             }
         }
+        Ok(_local_reverse_factor_groups(&left.grain, &introductions))
     }
-    _local_reverse_factor_groups(&left.grain, &introductions)
-}
 
-/// py: `_project/project_current_joins.py:1066`
-///
-/// Bind compiled inputs to the existing current JOIN kernel. Python reads
-/// `completed.root.records`; callers pass those records.
-pub fn compiled_join_properties(
-    records: &Records,
-    record: &Record,
-    output: &ProjectIRRelationalRowOutput,
-    built: CompiledBuiltProperties<'_>,
-    origin: &Arc<dyn ProjectGrainOriginAuthority>,
-    references: &CompiledReferences,
-) -> Properties {
-    let uses: Vec<&Record> = _items(_get(record, "inputs"))
-        .iter()
-        .map(|a| _at(records, a))
-        .collect();
-    let producer = |use_: &Record| {
-        _get(use_, "producer")
-            .address()
-            .unwrap_or_else(|| panic!("TypeError: compiled producer is not an address"))
-            .clone()
-    };
-    let (left, right) = (
-        compiled_join_input_properties(records, &uses[0].address, built),
-        compiled_join_input_properties(records, &uses[1].address, built),
-    );
-    let input_uses: Vec<JoinUseRef> = uses
-        .iter()
-        .map(|item| JoinUseRef::Compiled(_reference(references, &item.address)))
-        .collect();
-    let kind = match _get(record, "kind") {
-        Value::Str(text) => AuthoredJoinKind::from_value(text)
-            .unwrap_or_else(|| panic!("ValueError: '{text}' is not a valid AuthoredJoinKind")),
-        _ => panic!("ValueError: compiled JOIN kind is not text"),
-    };
-    let named_left = producer(uses[0]).kind != "join";
-    if matches!(kind, AuthoredJoinKind::Semi | AuthoredJoinKind::Anti) {
-        // The support and grain witness are the compiled `record`, no `_ADAPTERS` class: the
-        // portable encoder fails closed on it either way, so they stay `Witness::Unset`.
-        return resolved_left_subset_properties(
+    /// py: `_project/project_current_joins.py:1066`
+    ///
+    /// Bind compiled inputs to the existing current JOIN kernel. Python reads
+    /// `completed.root.records`; callers pass those records.
+    pub fn compiled_join_properties(
+        records: &Records,
+        record: &Record,
+        output: &ProjectIRRelationalRowOutput,
+        built: CompiledBuiltProperties<'_>,
+        origin: &Arc<dyn ProjectGrainOriginAuthority>,
+        references: &CompiledReferences,
+    ) -> Checked<Properties> {
+        let [lhs, rhs] = pair(record.get("inputs")?)?;
+        let (lhs, rhs) = (address(lhs)?, address(rhs)?);
+        for (position, input) in [(0, lhs), (1, rhs)] {
+            let usage = lookup(records, input)?;
+            if address(usage.get("consumer")?)? != &record.address || ordinal(usage)? != position {
+                return Err(INVALID);
+            }
+        }
+        let left = compiled_join_input_properties(records, lhs, built)?;
+        let right = compiled_join_input_properties(records, rhs, built)?;
+        let input_uses = [
+            JoinUseRef::Compiled(reference(references, lhs)?),
+            JoinUseRef::Compiled(reference(references, rhs)?),
+        ];
+        let Value::Str(kind) = record.get("kind")? else {
+            return Err(INVALID);
+        };
+        let kind = AuthoredJoinKind::from_value(kind).ok_or(INVALID)?;
+        let named_left = producer(records, lhs)?.kind != "join";
+        if matches!(kind, AuthoredJoinKind::Semi | AuthoredJoinKind::Anti) {
+            // The support and grain witness are the compiled `record`, no `_ADAPTERS` class: the
+            // portable encoder fails closed on it either way, so they stay `Witness::Unset`.
+            return Ok(resolved_left_subset_properties(
+                &left,
+                &right,
+                output,
+                &input_uses,
+                &ProjectIRSupport::Opaque(Witness::Unset),
+                &Witness::Unset,
+                Some(origin),
+                named_left,
+            ));
+        }
+        let matched_left = _compiled_matched_classes(records, record, &left, 0)?;
+        let matched_right = _compiled_matched_classes(records, record, &right, 1)?;
+        let right_keys = right.keys.clone();
+        let forward_keys = if matched_right.is_empty() {
+            Vec::new()
+        } else {
+            resolved_matching_keys(&right_keys, &matched_right)
+        };
+        let reverse_keys = if matched_left.is_empty() {
+            Vec::new()
+        } else {
+            resolved_matching_keys(&left.keys, &matched_left)
+        };
+        let matched_set: HashSet<&ValueClass> = matched_left.iter().collect();
+        let source_is_key = !matched_left.is_empty()
+            && left
+                .keys
+                .iter()
+                .any(|key| key.determinants.iter().collect::<HashSet<_>>() == matched_set);
+        let predicate_forward_keys = resolved_matching_keys(
+            &right_keys,
+            &_compiled_predicate_matched_classes(records, record, &right, 1)?,
+        );
+        let predicate_reverse_keys = resolved_matching_keys(
+            &left.keys,
+            &_compiled_predicate_matched_classes(records, record, &left, 0)?,
+        );
+        Ok(resolved_join_properties(
+            kind,
             &left,
             &right,
             output,
             &input_uses,
+            &JoinNodeRef::Compiled(reference(references, &record.address)?),
+            !forward_keys.is_empty()
+                || !predicate_forward_keys.is_empty()
+                || right.grain.state == ProjectGrainBasisState::Global,
+            (source_is_key && !reverse_keys.is_empty())
+                || !predicate_reverse_keys.is_empty()
+                || left.grain.state == ProjectGrainBasisState::Global,
             &ProjectIRSupport::Opaque(Witness::Unset),
             &Witness::Unset,
             Some(origin),
             named_left,
-        );
+            &compiled_local_reverse_sources(records, record, &left, built, references)?,
+        ))
     }
-    let matched_left = _compiled_matched_classes(records, record, &left, 0);
-    let matched_right = _compiled_matched_classes(records, record, &right, 1);
-    let right_keys = right.keys.clone();
-    let forward_keys = if matched_right.is_empty() {
-        Vec::new()
-    } else {
-        resolved_matching_keys(&right_keys, &matched_right)
-    };
-    let reverse_keys = if matched_left.is_empty() {
-        Vec::new()
-    } else {
-        resolved_matching_keys(&left.keys, &matched_left)
-    };
-    let matched_set: HashSet<&ValueClass> = matched_left.iter().collect();
-    let source_is_key = !matched_left.is_empty()
-        && left
-            .keys
-            .iter()
-            .any(|key| key.determinants.iter().collect::<HashSet<_>>() == matched_set);
-    let predicate_forward_keys = resolved_matching_keys(
-        &right_keys,
-        &_compiled_predicate_matched_classes(records, record, &right, 1),
-    );
-    let predicate_reverse_keys = resolved_matching_keys(
-        &left.keys,
-        &_compiled_predicate_matched_classes(records, record, &left, 0),
-    );
-    resolved_join_properties(
-        kind,
-        &left,
-        &right,
-        output,
-        &input_uses,
-        &JoinNodeRef::Compiled(_reference(references, &record.address)),
-        !forward_keys.is_empty()
-            || !predicate_forward_keys.is_empty()
-            || right.grain.state == ProjectGrainBasisState::Global,
-        (source_is_key && !reverse_keys.is_empty())
-            || !predicate_reverse_keys.is_empty()
-            || left.grain.state == ProjectGrainBasisState::Global,
-        &ProjectIRSupport::Opaque(Witness::Unset),
-        &Witness::Unset,
-        Some(origin),
-        named_left,
-        &compiled_local_reverse_sources(records, record, &left, built, references),
-    )
 }

@@ -274,7 +274,7 @@ fn fresh(
     let (mut ast, parsed, image) = _syntax_image(arena, &parsed, &HashMap::new()).expect("image");
     let semantic = build_empty_project_semantic_result(&mut ast, &parsed).expect("semantics");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(fresh) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         panic!("a concrete completed result")
     };
@@ -445,6 +445,7 @@ fn test_two_join_request_correspondence() {
         let semantic = build_empty_project_semantic_result(&mut arena, &parsed).expect("semantic");
         let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
             build_project_completed_semantic_result(&mut arena, &semantic)
+                .expect("complete project")
         else {
             panic!("a concrete completed result")
         };

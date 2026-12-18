@@ -569,44 +569,50 @@ impl _ProjectCompletedSemanticRoots {
         ast: &mut Ast,
         shadows: &pietto_semantic::_builtin_shadows::ShadowScope,
         semantic_result: Arc<crate::_project::model::ProjectSemanticResult>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, pyvalue::PyError> {
         let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(2); // py: `__init__`, `__post_init__`
         use crate::_project::project_final_outputs::{
             ProjectEffectiveOutputCompletionEntry as E, completed_set_admission_diagnostics,
         };
-        assert!(
-            semantic_result.compilation_mode
-                == crate::_project::module_carrier::ProjectCompilationMode::ExplicitModules,
-            "TypeError: Completed Project semantics require exact concrete roots."
-        );
+        if semantic_result.compilation_mode
+            != crate::_project::module_carrier::ProjectCompilationMode::ExplicitModules
+        {
+            return Err(crate::_project::model::type_error(
+                "Completed Project semantics require exact concrete roots.",
+            ));
+        }
         let source_diagnostics = _source_connector_diagnostics(ast, shadows, &semantic_result);
-        let verification = _build_phase62_verification(ast, &semantic_result);
+        let verification = _build_phase62_verification(ast, &semantic_result)?;
         let join_conditions =
             crate::_project::project_join_conditions::build_project_join_conditions(
                 ast,
                 &verification.root.join_regions.uses,
             );
         let completion =
-            crate::_project::project_completion::build_project_completion(ast, &verification);
+            crate::_project::project_completion::build_project_completion(ast, &verification)?;
         let filters = crate::_project::project_joined_row_filter::build_project_joined_row_filters(
             ast,
             &completion,
         );
         let qualifies =
-            crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters);
+            crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters)?;
         let effective_outputs =
             crate::_project::project_final_outputs::build_project_effective_output_completion(
                 ast,
                 &completion,
                 &qualifies,
                 Some(&join_conditions),
-            );
+            )?;
         let row_references = _completed_row_references(ast, &effective_outputs);
         let order_facts = _completed_order_facts(ast, &effective_outputs);
         let join_conditions = effective_outputs
             .operative_conditions
             .clone()
-            .expect("ValueError: Completed roots lost their operative condition authority.");
+            .ok_or_else(|| {
+                crate::_project::model::value_error(
+                    "Completed roots lost their operative condition authority.",
+                )
+            })?;
         let retired: Vec<_> = effective_outputs
             .join_admissions
             .iter()
@@ -627,7 +633,7 @@ impl _ProjectCompletedSemanticRoots {
                 .row_keys
                 .shape_diagnostics,
             &order_facts,
-        );
+        )?;
         reported.extend(source_diagnostics);
         let ordered = crate::_project::ordered_value_facts::ordered_value_project_diagnostics(
             ast,
@@ -671,7 +677,7 @@ impl _ProjectCompletedSemanticRoots {
                 &input_fields,
             ),
         );
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             semantic_result,
             row_references,
             order_facts,
@@ -680,7 +686,7 @@ impl _ProjectCompletedSemanticRoots {
             effective_outputs,
             join_conditions,
             diagnostics,
-        })
+        }))
     }
 }
 
@@ -1379,16 +1385,17 @@ pub fn _bare_fallback_beside(
 pub fn _fallback_diagnostic(
     ast: &Ast,
     entry: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry,
-) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
+) -> Result<std::sync::Arc<pietto_diag::errors::Diagnostic>, pyvalue::PyError> {
     use crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as E;
     use DefinitionOrValuesRelationDefEtcab6652 as Occ;
-    assert!(
-        matches!(
-            entry,
-            E::ProjectEffectiveOutputTerminal(_) | E::ProjectEffectiveOutputCompletionTerminal(_)
-        ),
-        "TypeError: Project completion fallback requires an exact terminal."
-    );
+    if !matches!(
+        entry,
+        E::ProjectEffectiveOutputTerminal(_) | E::ProjectEffectiveOutputCompletionTerminal(_)
+    ) {
+        return Err(crate::_project::model::type_error(
+            "Project completion fallback requires an exact terminal.",
+        ));
+    }
     let owner = entry.owner();
     let span = match &owner.definition {
         Occ::Definition(Definition::SourceDef(id)) => ast.get(*id).span.clone(),
@@ -1396,7 +1403,11 @@ pub fn _fallback_diagnostic(
         Occ::Definition(Definition::QueryDef(id)) => ast.get(*id).span.clone(),
         Occ::ValuesRelationDef(id) => ast.get(*id).span.clone(),
         Occ::TableFunctionRelationDef(id) => ast.get(*id).span.clone(),
-        _ => panic!("TypeError: Project completion diagnostic requires a relation definition."),
+        _ => {
+            return Err(crate::_project::model::type_error(
+                "Project completion diagnostic requires a relation definition.",
+            ));
+        }
     };
     let name = &owner.identity.declared_name;
     // A source without a shape stops only itself; say what it needs.
@@ -1404,9 +1415,9 @@ pub fn _fallback_diagnostic(
         Occ::Definition(Definition::SourceDef(id)) if ast.get(*id).shape_name.is_none() => format!(
             " (source {name} has no shape, which a project needs to type its rows: write `source {name}: <shape> = ...`)"
         ),
-        _ => _fanout_cause(ast, entry),
+        _ => _fanout_cause(ast, entry)?,
     };
-    Arc::new(Diagnostic::new(
+    Ok(Arc::new(Diagnostic::new(
         "PIE-S2333",
         Severity::Error,
         format!("{_BARE_FALLBACK}{name}{cause}"),
@@ -1418,7 +1429,7 @@ pub fn _fallback_diagnostic(
             Some(span.end_column.into()),
         )),
         None,
-    ))
+    )))
 }
 
 /// py: `_project/project_completed_semantics.py:1103`. Name what each JOIN without `on`
@@ -1594,27 +1605,27 @@ pub fn _refused_aggregation(
 pub fn _fanout_cause(
     ast: &pietto_ast::ast_nodes::Ast,
     entry: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry,
-) -> String {
+) -> Result<String, pyvalue::PyError> {
     // Fan-out is the refusal's root only when no other issue precedes it in the reason
     // ladder; a mixed projection (PIE-S2312) reports its fan-out at each aggregate instead.
     let Some(aggregation) = _refused_aggregation(entry).filter(|aggregation| {
         aggregation.reason
             == crate::_project::project_joined_aggregation::ProjectJoinedAggregationNonConcreteReason::AggregateAlgebraRequired
     }) else {
-        return String::new();
+        return Ok(String::new());
     };
     let risky = _fanout_linkages(&aggregation);
     let clause = if risky.is_empty() {
         _REPEATED_ROWS.to_owned()
     } else {
-        _fanout_clause(ast, &risky)
+        _fanout_clause(ast, &risky)?
     };
     // PIE-S2333 names a cause only when it names a JOIN or a remedy.
-    if clause == _REPEATED_ROWS {
+    Ok(if clause == _REPEATED_ROWS {
         String::new()
     } else {
         format!(" ({clause})")
-    }
+    })
 }
 
 /// py: `_project/project_completed_semantics.py:1260`. The aggregates that may read rows a
@@ -1647,10 +1658,10 @@ pub fn _entry_and_mixed_aggregate_diagnostics(
         >,
     >,
     completion: &std::sync::Arc<crate::_project::project_completion::ProjectCompletion>,
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+) -> Result<Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>, pyvalue::PyError> {
     let own = _entry_error_diagnostics(entry);
-    let mut mixed = _mixed_aggregate_diagnostics(ast, entry, read_types);
-    mixed.extend(_twin_diagnostics(ast, entry, read_types, completion));
+    let mut mixed = _mixed_aggregate_diagnostics(ast, entry, read_types)?;
+    mixed.extend(_twin_diagnostics(ast, entry, read_types, completion)?);
     let mut merged =
         crate::_project::module_semantic_fact_preservation::merge_in_source_order(&own, &mixed);
     // Every Rust diagnostic is located, so only the number of paths decides.
@@ -1660,7 +1671,7 @@ pub fn _entry_and_mixed_aggregate_diagnostics(
     if !mixed.is_empty() && one_path {
         merged.sort_by_key(pietto_semantic::semantic::analyzer::_diagnostic_order);
     }
-    merged
+    Ok(merged)
 }
 
 /// py: `_twin_diagnostics`: the errors of the clauses after a refused WHERE or `let:` clause, as
@@ -1676,14 +1687,14 @@ fn _twin_diagnostics(
         >,
     >,
     completion: &std::sync::Arc<crate::_project::project_completion::ProjectCompletion>,
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+) -> Result<Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>, pyvalue::PyError> {
     use crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as E;
     let twin = match entry {
         E::ProjectEffectiveOutputCompletionTerminal(terminal) => terminal.twin.clone(),
-        _ => crate::_project::project_final_outputs::joined_let_twin(ast, completion, entry),
+        _ => crate::_project::project_final_outputs::joined_let_twin(ast, completion, entry)?,
     };
     let Some(twin) = twin else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let namespace = twin
         .joined_qualify
@@ -1700,12 +1711,12 @@ fn _twin_diagnostics(
         .as_ref()
         .map(|namespace| namespace.refused_names(ast))
         .unwrap_or_default();
-    _entry_and_mixed_aggregate_diagnostics(
+    Ok(_entry_and_mixed_aggregate_diagnostics(
         ast,
         &E::ProjectEffectiveOutputCompletionTerminal(twin),
         read_types,
         completion,
-    )
+    )?
     .into_iter()
     .filter(|diagnostic| {
         diagnostic.code != "PIE-S2102"
@@ -1719,7 +1730,7 @@ fn _twin_diagnostics(
                     == format!("Unknown or unavailable field in ANY predicate: {name}")
             }))
     })
-    .collect()
+    .collect())
 }
 
 /// py: `_project/project_completed_semantics.py:1303`. What a single file also reports of a
@@ -1736,7 +1747,7 @@ pub fn _mixed_aggregate_diagnostics(
             std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
         >,
     >,
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+) -> Result<Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>, pyvalue::PyError> {
     use crate::_project::project_joined_aggregation::ProjectJoinedSelectedOutputIssueKind as Kind;
     let Some(aggregation) = _refused_aggregation(entry).filter(|aggregation| {
         aggregation
@@ -1744,7 +1755,7 @@ pub fn _mixed_aggregate_diagnostics(
             .iter()
             .any(|issue| issue.kind == Kind::MixedGlobalRowProjection)
     }) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let (found, read_fails) = crate::_project::project_final_outputs::mixed_aggregate_diagnostics(
         ast,
@@ -1763,7 +1774,7 @@ pub fn _mixed_aggregate_diagnostics(
         .map(|linkage| {
             // A cause that names no JOIN and no remedy is the bare one, as a single file's
             // PIE-S2381 states it, with its two-level route.
-            let cause = _fanout_clause(ast, std::slice::from_ref(linkage));
+            let cause = _fanout_clause(ast, std::slice::from_ref(linkage))?;
             let mut chars = cause.chars();
             let first: String = chars
                 .next()
@@ -1771,7 +1782,7 @@ pub fn _mixed_aggregate_diagnostics(
                 .flat_map(char::to_uppercase)
                 .collect();
             let span = &ast.get(linkage.aggregate.call).span;
-            Arc::new(Diagnostic::new(
+            Ok(Arc::new(Diagnostic::new(
                 "PIE-S2381",
                 Severity::Error,
                 format!(
@@ -1787,9 +1798,9 @@ pub fn _mixed_aggregate_diagnostics(
                     Some(span.end_column.into()),
                 )),
                 None,
-            ))
+            )))
         })
-        .collect();
+        .collect::<Result<_, pyvalue::PyError>>()?;
     reported.extend(found);
     reported.sort_by(|left, right| {
         (left.location.line, left.location.column, &left.code).cmp(&(
@@ -1798,7 +1809,7 @@ pub fn _mixed_aggregate_diagnostics(
             &right.code,
         ))
     });
-    reported
+    Ok(reported)
 }
 
 /// py: `_project/project_completed_semantics.py:1356`
@@ -1828,7 +1839,7 @@ pub fn _fanout_clause(
     risky: &[std::sync::Arc<
         crate::_project::project_joined_aggregation::ProjectJoinedAggregateGrainLinkage,
     >],
-) -> String {
+) -> Result<String, pyvalue::PyError> {
     use crate::_project::project_current_joins::ProjectCurrentBinaryJoin as Join;
     use crate::_project::project_relationship_uses::ProjectRelationBindingOccurrence as Binding;
     use crate::py::ProjectAnyFieldOrProjectAnyLetValue as Candidate;
@@ -1837,10 +1848,13 @@ pub fn _fanout_clause(
     use std::collections::{BTreeSet, HashSet};
 
     let address = |binding: &Arc<Binding>| Arc::as_ptr(binding) as usize;
-    let region = &risky[0].multifact_region;
-    let index = &region.grain_index;
+    let first = risky.first().ok_or_else(|| {
+        crate::_project::model::value_error("Fan-out requires a repeated aggregate.")
+    })?;
+    let region = &first.multifact_region;
+    let index = &region.evidence()?.grain_index;
     let joins = &region.region.joins;
-    let final_grain = &risky[0].final_grain;
+    let final_grain = &first.final_grain;
     let r#final: _Factors = final_grain.active.iter().cloned().collect();
     // Each refused aggregate's seed with the dependencies only it may use.
     let seeds: Vec<(_Factors, Vec<_Dependency>)> = risky
@@ -1849,7 +1863,7 @@ pub fn _fanout_clause(
             let own = crate::_project::project_joined_aggregation::orphan_free_dependencies(
                 ast,
                 &linkage.aggregate,
-            )
+            )?
             .iter()
             .map(|fact| {
                 (
@@ -1858,33 +1872,34 @@ pub fn _fanout_clause(
                 )
             })
             .collect();
-            (linkage.combined_seed.factors.iter().cloned().collect(), own)
+            Ok((linkage.combined_seed.factors.iter().cloned().collect(), own))
         })
-        .collect();
-    let closure = |factors: &_Factors, extra: &[_Dependency]| -> _Factors {
-        let mut current = factors.clone();
-        loop {
-            let seed: Vec<_> = current.iter().cloned().collect();
-            let closed: _Factors = crate::_project::project_grain::grain_dependency_closure(
-                index,
-                &crate::_project::project_multifact::_factor_set(index, &seed),
-            )
-            .factors
-            .iter()
-            .cloned()
-            .collect();
-            let mut grown = closed.clone();
-            for (lhs, rhs) in extra {
-                if lhs.is_subset(&closed) {
-                    grown.extend(rhs.iter().cloned());
+        .collect::<Result<_, pyvalue::PyError>>()?;
+    let closure =
+        |factors: &_Factors, extra: &[_Dependency]| -> Result<_Factors, pyvalue::PyError> {
+            let mut current = factors.clone();
+            loop {
+                let seed: Vec<_> = current.iter().cloned().collect();
+                let closed: _Factors = crate::_project::project_grain::grain_dependency_closure(
+                    index,
+                    &crate::_project::project_multifact::_factor_set(index, &seed)?,
+                )?
+                .factors
+                .iter()
+                .cloned()
+                .collect();
+                let mut grown = closed.clone();
+                for (lhs, rhs) in extra {
+                    if lhs.is_subset(&closed) {
+                        grown.extend(rhs.iter().cloned());
+                    }
                 }
+                if grown == closed {
+                    return Ok(closed);
+                }
+                current = grown;
             }
-            if grown == closed {
-                return closed;
-            }
-            current = grown;
-        }
-    };
+        };
     // The factors a strict key of this input protects (the engine's law); an input the final
     // grain does not carry (a SEMI or ANTI target) protects nothing and fails closed to no
     // factors.
@@ -1981,19 +1996,34 @@ pub fn _fanout_clause(
 
     // Each named row input (the FROM binding and every JOIN binding), its binding and its
     // factors.
-    let from_binding = &joins[0].condition.ledger.bindings[0];
+    let missing_input = || {
+        crate::_project::model::value_error("Fan-out requires both JOIN inputs and a FROM binding.")
+    };
+    let first_join = joins.first().ok_or_else(missing_input)?;
+    let from_binding = first_join
+        .condition
+        .ledger
+        .bindings
+        .first()
+        .ok_or_else(missing_input)?;
     let mut inputs: IndexMap<String, (Arc<Binding>, _Factors)> = IndexMap::new();
     inputs.insert(
         from_binding.name.clone(),
         (
             Arc::clone(from_binding),
-            localized(&joins[0].left_input, &joins[0].input_uses[0]),
+            localized(
+                &first_join.left_input,
+                first_join.input_uses.first().ok_or_else(missing_input)?,
+            ),
         ),
     );
     let mut edges: Vec<(&Arc<Join>, _Factors, _Factors)> = Vec::new();
     let mut disconnected: Vec<&Arc<Join>> = Vec::new();
     for join in joins {
-        let target = localized(&join.right_input, &join.input_uses[1]);
+        let [_, right] = join.input_uses.as_slice() else {
+            return Err(missing_input());
+        };
+        let target = localized(&join.right_input, right);
         let mut source_inputs = source_bindings(join);
         if source_inputs.is_empty() {
             disconnected.push(join);
@@ -2020,14 +2050,17 @@ pub fn _fanout_clause(
         );
     }
 
-    let grouped = |picked: &[String]| -> bool {
+    let grouped = |picked: &[String]| -> Result<bool, pyvalue::PyError> {
         let protected: _Factors = picked
             .iter()
             .flat_map(|name| inputs[name.as_str()].1.iter().cloned())
             .collect();
-        seeds.iter().all(|(seed, own)| {
-            r#final.is_subset(&closure(&seed.union(&protected).cloned().collect(), own))
-        })
+        for (seed, own) in &seeds {
+            if !r#final.is_subset(&closure(&seed.union(&protected).cloned().collect(), own)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     };
 
     let keyed: Vec<String> = inputs
@@ -2057,14 +2090,14 @@ pub fn _fanout_clause(
         .filter(|name| matchable.contains(&address(&inputs[name.as_str()].0)))
         .cloned()
         .collect();
-    if grouped(&picked) {
+    if grouped(&picked)? {
         for name in picked.clone() {
             let rest: Vec<String> = picked
                 .iter()
                 .filter(|item| **item != name)
                 .cloned()
                 .collect();
-            if grouped(&rest) {
+            if grouped(&rest)? {
                 picked = rest;
             }
         }
@@ -2072,29 +2105,33 @@ pub fn _fanout_clause(
         picked.clear();
     }
 
-    let repeating: Vec<&Arc<Join>> = joins
-        .iter()
-        .filter(|join| {
-            if disconnected.iter().any(|item| Arc::ptr_eq(item, join)) {
-                risky
-                    .iter()
-                    .flat_map(|linkage| &linkage.multiplicity_exposures)
-                    .any(|exposure| Arc::ptr_eq(&exposure.join, join))
-            } else {
-                edges
-                    .iter()
-                    .filter(|(edge, _, _)| Arc::ptr_eq(edge, join))
-                    .any(|(_, source, target)| {
-                        !source.is_empty()
-                            && !target.is_empty()
-                            && seeds.iter().any(|(seed, own)| {
-                                let reached = closure(seed, own);
-                                source.is_subset(&reached) != target.is_subset(&reached)
-                            })
-                    })
+    let mut repeating = Vec::new();
+    for join in joins {
+        if disconnected.iter().any(|item| Arc::ptr_eq(item, join)) {
+            if risky
+                .iter()
+                .flat_map(|linkage| &linkage.multiplicity_exposures)
+                .any(|exposure| Arc::ptr_eq(&exposure.join, join))
+            {
+                repeating.push(join);
             }
-        })
-        .collect();
+            continue;
+        }
+        'edges: for (_, source, target) in
+            edges.iter().filter(|(edge, _, _)| Arc::ptr_eq(edge, join))
+        {
+            if source.is_empty() || target.is_empty() {
+                continue;
+            }
+            for (seed, own) in &seeds {
+                let reached = closure(seed, own)?;
+                if source.is_subset(&reached) != target.is_subset(&reached) {
+                    repeating.push(join);
+                    break 'edges;
+                }
+            }
+        }
+    }
     let repeated: Vec<String> = repeating
         .iter()
         .map(|join| format!("JOIN {}", join.r#use.target_binding.name))
@@ -2113,15 +2150,15 @@ pub fn _fanout_clause(
         // input's key, so an input only such JOINs match is not named. A LEFT JOIN that keeps
         // every row a refused aggregate reads without a match (`unmatched_only_joins`) matches
         // nothing there and proves no key.
-        let unmatched_only: BTreeSet<usize> = risky
-            .iter()
-            .flat_map(|linkage| {
+        let mut unmatched_only = BTreeSet::new();
+        for linkage in risky {
+            unmatched_only.extend(
                 crate::_project::project_joined_aggregation::unmatched_only_joins(
                     ast,
                     &linkage.aggregate,
-                )
-            })
-            .collect();
+                )?,
+            );
+        }
         let mut to_match: Vec<String> = Vec::new();
         let mut unmatched: BTreeSet<usize> = BTreeSet::new();
         for name in &picked {
@@ -2184,7 +2221,7 @@ pub fn _fanout_clause(
         }
         parts.push(others.to_owned());
         remedies.push(parts.join(", "));
-    } else if grouped(&keyed) {
+    } else if grouped(&keyed)? {
         remedies.push(others.to_owned());
     }
     let cause = if repeated.is_empty() {
@@ -2201,11 +2238,11 @@ pub fn _fanout_clause(
             _and_list(&unique)
         )
     };
-    if remedies.is_empty() {
+    Ok(if remedies.is_empty() {
         cause
     } else {
         format!("{cause}; {}", remedies.join(", or "))
-    }
+    })
 }
 
 /// py: `_project/project_completed_semantics.py:1634`
@@ -2443,7 +2480,7 @@ pub fn _final_diagnostics(
     orders: &[std::sync::Arc<
         crate::_project::project_completed_semantics::ProjectCompletedOrderFacts,
     >],
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+) -> Result<Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>, pyvalue::PyError> {
     use crate::_project::model::ProjectRelationRowSchemaReason as RowReason;
     use crate::_project::module_catalog::ProjectDeclarationOccurrence as Occurrence;
     use crate::_project::module_relation_resolution::ProjectModuleRelationResolutionIssueStatus as IssueStatus;
@@ -3009,7 +3046,7 @@ pub fn _final_diagnostics(
                 entry,
                 read_types.as_ref(),
                 &effective_outputs.base,
-            )
+            )?
         };
         let mut candidates =
             crate::_project::module_semantic_fact_preservation::merge_in_source_order(
@@ -3065,7 +3102,7 @@ pub fn _final_diagnostics(
             && owner.unnest.is_none()
             && !unnest_owners.contains(&at(&owner))
         {
-            let fallback = _fallback_diagnostic(ast, entry);
+            let fallback = _fallback_diagnostic(ast, entry)?;
             // A fallback without a cause adds nothing beside an error that an earlier stage
             // already reports inside the relation.
             let span = ast
@@ -3122,7 +3159,7 @@ pub fn _final_diagnostics(
                 && !selected_keys.contains(&id(diagnostic))
         })
         .collect();
-    _one_report_per_nested_read(&kept)
+    Ok(_one_report_per_nested_read(&kept))
 }
 
 /// py: `_project/project_completed_semantics.py:2242`. The PIE-S2102 errors (by `id`) at a
@@ -3281,16 +3318,20 @@ pub fn _one_report_per_nested_read(
 pub fn _build_phase62_verification(
     ast: &Ast,
     semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
-) -> std::sync::Arc<crate::_project::project_phase62_verification::ProjectPhase62VerificationResult>
-{
+) -> Result<
+    std::sync::Arc<crate::_project::project_phase62_verification::ProjectPhase62VerificationResult>,
+    pyvalue::PyError,
+> {
     let (Some(semantic_facts), Some(attribution)) = (
         &semantic_result.module_semantic_facts,
         &semantic_result.module_attribution_facts,
     ) else {
-        panic!("ValueError: Completed Project semantics require exact explicit-module sidecars.");
+        return Err(crate::_project::model::value_error(
+            "Completed Project semantics require exact explicit-module sidecars.",
+        ));
     };
-    let row_keys = crate::_project::project_row_keys::build_project_row_keys(ast, semantic_result);
-    let value_fds = crate::_project::project_value_fds::build_project_value_fds(&row_keys);
+    let row_keys = crate::_project::project_row_keys::build_project_row_keys(ast, semantic_result)?;
+    let value_fds = crate::_project::project_value_fds::build_project_value_fds(&row_keys)?;
     let plan = crate::_project::project_ir_composition::build_project_ir_project_plan(
         ast,
         semantic_facts,
@@ -3332,8 +3373,8 @@ pub fn _build_phase62_verification(
         &evaluation,
         &base_relational,
         &join_regions,
-    );
-    crate::_project::project_phase62_verification::verify_project_phase62(ast, &analysis)
+    )?;
+    Ok(crate::_project::project_phase62_verification::verify_project_phase62(ast, &analysis))
 }
 
 /// [`build_project_completed_semantic_result`] as Python runs it with its own frame at `depth`
@@ -3344,7 +3385,7 @@ pub fn _build_phase62_verification(
 /// caller answers as Python's handler does).
 ///
 /// # Errors
-/// That `RecursionError`.
+/// An exhausted frame budget or an invalid internal evidence chain.
 pub fn build_project_completed_semantic_result_at(
     ast: &mut Ast,
     semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
@@ -3365,14 +3406,18 @@ pub fn build_project_completed_semantic_result_at(
             .map(|parsed| parsed.script)
             .collect();
         let frames = deepest_frame(ast, &scripts, false, Pass::Completion);
-        if i64::try_from(depth).expect("a frame depth") + frames > RECURSION_LIMIT {
+        if i64::try_from(depth)
+            .ok()
+            .and_then(|d| d.checked_add(frames))
+            .is_none_or(|n| n > RECURSION_LIMIT)
+        {
             return Err(crate::_project::model::_recursion_error());
         }
     }
     run_python_frames(depth, || {
         build_project_completed_semantic_result(ast, semantic_result)
     })
-    .ok_or_else(crate::_project::model::_recursion_error)
+    .ok_or_else(crate::_project::model::_recursion_error)?
 }
 
 /// py: `_project/project_completed_semantics.py:2403`. Complete explicit-module Project
@@ -3380,17 +3425,22 @@ pub fn build_project_completed_semantic_result_at(
 pub fn build_project_completed_semantic_result(
     ast: &mut Ast,
     semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
-) -> crate::_project::project_completed_semantics::ProjectCompletedSemanticResult {
+) -> Result<
+    crate::_project::project_completed_semantics::ProjectCompletedSemanticResult,
+    pyvalue::PyError,
+> {
     #[cfg(feature = "forge-counters")]
     pietto_semantic::forge_counters::hit(
         "project_completed_semantics.build_project_completed_semantic_result",
     );
     if let Some(reason) = _non_concrete_reason(semantic_result) {
-        return ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(
-            ProjectNonConcreteCompletedSemanticResult::new(
-                ast,
-                Arc::clone(semantic_result),
-                reason,
+        return Ok(
+            ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(
+                ProjectNonConcreteCompletedSemanticResult::new(
+                    ast,
+                    Arc::clone(semantic_result),
+                    reason,
+                ),
             ),
         );
     }
@@ -3412,9 +3462,11 @@ pub fn build_project_completed_semantic_result(
         &parsed.iter().map(|item| item.script).collect::<Vec<_>>(),
     );
     let _open = shadows.enter();
-    let roots = _ProjectCompletedSemanticRoots::new(ast, &shadows, Arc::clone(semantic_result));
-    ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(
-        ProjectConcreteCompletedSemanticResult::new(ast, roots, Vec::new()),
+    let roots = _ProjectCompletedSemanticRoots::new(ast, &shadows, Arc::clone(semantic_result))?;
+    Ok(
+        ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(
+            ProjectConcreteCompletedSemanticResult::new(ast, roots, Vec::new()),
+        ),
     )
 }
 

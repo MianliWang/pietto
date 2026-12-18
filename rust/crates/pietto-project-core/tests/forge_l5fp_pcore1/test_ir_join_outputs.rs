@@ -185,7 +185,8 @@ fn test_foreign_stale_field_condition_dependency_and_allocation_roots_fail() {
         &local.completion,
         &local.effective_outputs.joined_qualifies,
         Some(&historical),
-    );
+    )
+    .expect("valid project evidence");
     let upstream_owner = output(&ast, &local, "upstream").owner.clone();
     let alternate_parent = (alternate.entries.iter())
         .find_map(|entry| match entry {

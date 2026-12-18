@@ -1,4 +1,5 @@
-//! Mirror of `pietto._project.project_multifact` (`src/pietto/_project/project_multifact.py`, 1831 lines; Pietto 191f0eed).
+//! Bind aggregate occurrences and compare their local grain with retained JOIN evidence.
+#![deny(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -21,7 +22,7 @@ use pietto_project_base::_project::project_compiled_schema::{
 };
 
 use crate::_project::aggregate_grouped_schema::ProjectAggregateExpressionAnalysis;
-use crate::_project::model::ProjectAnyAggregateResultFact;
+use crate::_project::model::{ProjectAnyAggregateResultFact, value_error};
 use crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact;
 use crate::_project::project_current_joins::{
     ProjectCurrentBinaryJoin, ProjectCurrentJoinProperties, ProjectCurrentJoinRegion,
@@ -60,6 +61,7 @@ use crate::py::{
     ProjectIRJoinInputUseOccurrenceOrCompiledGrainUse as IntroductionUse,
 };
 use pietto_project_base::moved::_project::project_compiled_verification::need;
+use pyvalue::PyError;
 
 /// py: `_project/project_multifact.py:65`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -390,10 +392,13 @@ pub struct ProjectAggregateFactIdentity {
 }
 impl ProjectAggregateFactIdentity {
     /// py: line 126
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.aggregate_result_position < 0 {
-            panic!("ValueError: Aggregate fact result position must be non-negative.");
+            return Err(value_error(
+                "Aggregate fact result position must be non-negative.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -402,10 +407,13 @@ impl ProjectAggregateFactIdentity {
 /// Actual aggregate leaves in source order, retaining their outer selection.
 pub fn _aggregate_fact_primitives(
     context: &Arc<ProjectIRAggregateEvaluationContext>,
-) -> Vec<(
-    ProjectAnyAggregateResultFact,
-    Arc<ProjectAggregateExpressionAnalysis>,
-)> {
+) -> Result<
+    Vec<(
+        ProjectAnyAggregateResultFact,
+        Arc<ProjectAggregateExpressionAnalysis>,
+    )>,
+    PyError,
+> {
     let analyses = &context.readiness.finalization.analyses;
     let mut result = Vec::new();
     for outer in &context.aggregate_results {
@@ -416,7 +424,9 @@ pub fn _aggregate_fact_primitives(
             .filter(|item| selects_result(item, outer))
             .collect();
         if selected.len() != 1 {
-            panic!("ValueError: Aggregate primitive requires one exact outer selection.");
+            return Err(value_error(
+                "Aggregate primitive requires one exact outer selection.",
+            ));
         }
         for leaf in _leaves(outer) {
             let matches: Vec<_> = analyses
@@ -426,7 +436,9 @@ pub fn _aggregate_fact_primitives(
                 })
                 .collect();
             if matches.len() != 1 {
-                panic!("ValueError: Aggregate primitive requires one exact leaf analysis.");
+                return Err(value_error(
+                    "Aggregate primitive requires one exact leaf analysis.",
+                ));
             }
             result.push((outer.clone(), matches[0].clone()));
         }
@@ -436,9 +448,11 @@ pub fn _aggregate_fact_primitives(
         .map(|(_, analysis)| analysis.clone())
         .collect();
     if !_same_arcs(&inventory, analyses) {
-        panic!("ValueError: Aggregate primitive inventory must retain every actual leaf.");
+        return Err(value_error(
+            "Aggregate primitive inventory must retain every actual leaf.",
+        ));
     }
-    result
+    Ok(result)
 }
 
 /// py: `_project/project_multifact.py:175`
@@ -462,15 +476,17 @@ pub struct ProjectAggregateFactOccurrence {
 }
 impl ProjectAggregateFactOccurrence {
     /// py: line 204
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         let position = self.identity.aggregate_result_position as usize;
-        let primitives = _aggregate_fact_primitives(&self.context);
+        let primitives = _aggregate_fact_primitives(&self.context)?;
         if *self.identity.aggregate_node != *self.context.operator.node.r#ref
             || position >= primitives.len()
             || !same_aggregate_result(&primitives[position].0, &self.aggregate_result)
             || !Arc::ptr_eq(&primitives[position].1, &self.aggregate)
         {
-            panic!("ValueError: Aggregate fact requires its exact context result.");
+            return Err(value_error(
+                "Aggregate fact requires its exact context result.",
+            ));
         }
         let select_matches: Vec<_> = self
             .context
@@ -484,7 +500,9 @@ impl ProjectAggregateFactOccurrence {
                 && Arc::ptr_eq(select_matches[0], &self.select_fact)
                 && self.selected_output_ordinal == self.select_fact.selected_output_ordinal
         }) else {
-            panic!("ValueError: Aggregate fact requires one exact selected output.");
+            return Err(value_error(
+                "Aggregate fact requires one exact selected output.",
+            ));
         };
         let ordinal = self.selected_output_ordinal;
         let stage_field =
@@ -513,7 +531,9 @@ impl ProjectAggregateFactOccurrence {
             || self.home_field.field_position != ordinal
             || !Arc::ptr_eq(&self.home_field.evidence, selected_field)
         {
-            panic!("ValueError: Aggregate fact requires exact stage and home fields.");
+            return Err(value_error(
+                "Aggregate fact requires exact stage and home fields.",
+            ));
         }
         let final_matches: Vec<_> = self
             .context
@@ -533,7 +553,9 @@ impl ProjectAggregateFactOccurrence {
                 &self.stage_scalar_output.output.occurrence(),
             )
         {
-            panic!("ValueError: Aggregate fact requires its exact final scalar export.");
+            return Err(value_error(
+                "Aggregate fact requires its exact final scalar export.",
+            ));
         }
         let value_matches: Vec<_> = self
             .home_relation_properties
@@ -547,7 +569,9 @@ impl ProjectAggregateFactOccurrence {
             })
             .collect();
         if value_matches.len() != 1 || !Arc::ptr_eq(value_matches[0], &self.home_value_class) {
-            panic!("ValueError: Aggregate fact requires one exact home value class.");
+            return Err(value_error(
+                "Aggregate fact requires one exact home value class.",
+            ));
         }
         let home = &self.home_relation_properties.grain;
         if !Arc::ptr_eq(
@@ -560,8 +584,11 @@ impl ProjectAggregateFactOccurrence {
             || home.active != self.result_intrinsic_grain.active
             || home.dependencies != self.result_intrinsic_grain.dependencies
         {
-            panic!("ValueError: Aggregate fact requires exact source/result/home grain.");
+            return Err(value_error(
+                "Aggregate fact requires exact source/result/home grain.",
+            ));
         }
+        Ok(())
     }
     /// py: line 277
     pub fn aggregate_result_position(&self) -> i64 {
@@ -584,40 +611,49 @@ impl ProjectFactContextualGrain {
         state: ProjectGrainBasisState,
         factors: Vec<ProjectGrainFactorIdentity>,
         evidence: Evidence,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             authority,
             state,
             factors,
             evidence,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 290
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !matches!(
             self.state,
             ProjectGrainBasisState::Factorized | ProjectGrainBasisState::Global
         ) {
-            panic!("ValueError: Concrete contextual grain must be FACTORIZED or GLOBAL.");
+            return Err(value_error(
+                "Concrete contextual grain must be FACTORIZED or GLOBAL.",
+            ));
         }
         let active = &self.authority.active;
         if self.factors.iter().any(|factor| !active.contains(factor)) {
-            panic!("ValueError: Contextual factors require the exact active universe.");
+            return Err(value_error(
+                "Contextual factors require the exact active universe.",
+            ));
         }
         if !self
             .factors
             .iter()
             .eq(active.iter().filter(|factor| self.factors.contains(factor)))
         {
-            panic!("ValueError: Contextual factors must retain authority order.");
+            return Err(value_error(
+                "Contextual factors must retain authority order.",
+            ));
         }
         if (self.state == ProjectGrainBasisState::Global && !self.factors.is_empty())
             || (self.state == ProjectGrainBasisState::Factorized && self.factors.is_empty())
         {
-            panic!("ValueError: Contextual grain state and active factors disagree.");
+            return Err(value_error(
+                "Contextual grain state and active factors disagree.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -654,20 +690,30 @@ pub struct ProjectFactGrainDetermination {
 }
 impl ProjectFactGrainDetermination {
     /// py: line 321
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !(Arc::ptr_eq(&self.seed.universe, &self.requested.universe)
             && Arc::ptr_eq(&self.requested.universe, &self.closure.universe)
             && Arc::ptr_eq(&self.closure.universe, &self.index.universe))
         {
-            panic!("ValueError: Grain determination requires one exact universe.");
+            return Err(value_error(
+                "Grain determination requires one exact universe.",
+            ));
         }
-        let expected = grain_dependency_closure(&self.index, &self.seed);
-        if self.closure.factors != expected.factors {
-            panic!("ValueError: Grain determination closure must replay exactly.");
+        let expected = grain_dependency_closure(&self.index, &self.seed)?;
+        if self.closure.factors != expected.factors
+            || self.closure.mask != expected.mask
+            || !self.requested.matches_mask()
+        {
+            return Err(value_error(
+                "Grain determination closure must replay exactly.",
+            ));
         }
         if self.status != _direction(self.closure.mask.covers(&self.requested.mask)) {
-            panic!("ValueError: Grain determination status must match its closure.");
+            return Err(value_error(
+                "Grain determination status must match its closure.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -683,7 +729,7 @@ pub struct ProjectFactGrainComparison {
 }
 impl ProjectFactGrainComparison {
     /// py: line 351
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !Arc::ptr_eq(&self.left_to_right.index, &self.index)
             || !Arc::ptr_eq(&self.right_to_left.index, &self.index)
             || self.left_to_right.seed.factors != self.left.factors
@@ -691,11 +737,16 @@ impl ProjectFactGrainComparison {
             || self.right_to_left.seed.factors != self.right.factors
             || self.right_to_left.requested.factors != self.left.factors
         {
-            panic!("ValueError: Grain comparison requires two exact directions.");
+            return Err(value_error(
+                "Grain comparison requires two exact directions.",
+            ));
         }
         if self.status != _comparison_status(self.left_to_right.status, self.right_to_left.status) {
-            panic!("ValueError: Grain comparison must derive from both directions.");
+            return Err(value_error(
+                "Grain comparison must derive from both directions.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -718,7 +769,7 @@ impl std::hash::Hash for ProjectCurrentMultiplicityExposure {
 }
 impl ProjectCurrentMultiplicityExposure {
     /// py: line 388
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.factor_additions.is_empty()
             || self.factor_additions.iter().any(|item| {
                 !self
@@ -728,8 +779,11 @@ impl ProjectCurrentMultiplicityExposure {
                     .any(|use_| item.introduction_use == use_.r#ref)
             })
         {
-            panic!("ValueError: Current multiplicity exposure requires exact input factors.");
+            return Err(value_error(
+                "Current multiplicity exposure requires exact input factors.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -743,7 +797,7 @@ pub struct ProjectAggregateFactHomeLocality {
 }
 impl ProjectAggregateFactHomeLocality {
     /// py: line 414
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         let grain = &self.fact.result_intrinsic_grain;
         if !Arc::ptr_eq(
             &self.home_relation_properties,
@@ -754,8 +808,11 @@ impl ProjectAggregateFactHomeLocality {
             || self.contextual_grain.factors != grain.active
             || !evidence_is(&self.contextual_grain.evidence, &self.fact)
         {
-            panic!("ValueError: Home locality requires exact fact result authority.");
+            return Err(value_error(
+                "Home locality requires exact fact result authority.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -771,10 +828,13 @@ pub struct ProjectActualGrainAuthority {
 py_eq!(ProjectActualGrainAuthority; hash; kind);
 impl ProjectActualGrainAuthority {
     /// py: line 436
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.evidence.is_empty() {
-            panic!("ValueError: Actual grain authority requires retained evidence.");
+            return Err(value_error(
+                "Actual grain authority requires retained evidence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -787,10 +847,13 @@ pub struct ProjectActualGrainCandidate {
 py_eq!(ProjectActualGrainCandidate; hash; factors, authorities);
 impl ProjectActualGrainCandidate {
     /// py: line 448
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.authorities.is_empty() {
-            panic!("ValueError: Actual grain candidate requires factors and authority.");
+            return Err(value_error(
+                "Actual grain candidate requires factors and authority.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -803,14 +866,17 @@ pub struct ProjectCommonGrainCandidateEvidence {
 }
 impl ProjectCommonGrainCandidateEvidence {
     /// py: line 463
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !Arc::ptr_eq(&self.left_to_candidate.requested, &self.candidate.factors)
             || !Arc::ptr_eq(&self.right_to_candidate.requested, &self.candidate.factors)
             || self.left_to_candidate.status != ProjectFactGrainDirectionStatus::Proven
             || self.right_to_candidate.status != ProjectFactGrainDirectionStatus::Proven
         {
-            panic!("ValueError: Common candidate must be reached by both facts.");
+            return Err(value_error(
+                "Common candidate must be reached by both facts.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -837,18 +903,18 @@ impl ProjectCommonGrainResult {
         actual_candidates: Vec<Arc<ProjectActualGrainCandidate>>,
         common_candidates: Vec<Arc<ProjectCommonGrainCandidateEvidence>>,
         candidates: Vec<Arc<ProjectCommonGrainCandidateEvidence>>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             status,
             actual_candidates,
             common_candidates,
             candidates,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 482
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.common_candidates.iter().any(|item| {
             !self
                 .actual_candidates
@@ -860,15 +926,20 @@ impl ProjectCommonGrainResult {
                 .iter()
                 .any(|common| Arc::ptr_eq(item, common))
         }) {
-            panic!("ValueError: Common grain candidates must retain actual authority.");
+            return Err(value_error(
+                "Common grain candidates must retain actual authority.",
+            ));
         }
         if !matches!(
             self.status,
             ProjectCommonGrainStatus::Unknown | ProjectCommonGrainStatus::Conflict
         ) && self.status != _common_status(self.candidates.len())
         {
-            panic!("ValueError: Common grain status must match retained candidates.");
+            return Err(value_error(
+                "Common grain status must match retained candidates.",
+            ));
         }
+        Ok(())
     }
     /// py: line 521
     pub fn candidate(&self) -> Option<Arc<ProjectActualGrainCandidate>> {
@@ -922,40 +993,56 @@ pub struct ProjectMultiFactAlignment {
 }
 impl ProjectMultiFactAlignment {
     /// py: line 536
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         use ProjectMultiFactStructuralAlignment as S;
         if Arc::ptr_eq(&self.left, &self.right) {
-            panic!("ValueError: Multi-fact alignment requires two distinct localities.");
+            return Err(value_error(
+                "Multi-fact alignment requires two distinct localities.",
+            ));
         }
         if self.multiplicity_risks.iter().collect::<HashSet<_>>().len()
             != self.multiplicity_risks.len()
         {
-            panic!("ValueError: Multiplicity risks must be a distinct exact tuple.");
+            return Err(value_error(
+                "Multiplicity risks must be a distinct exact tuple.",
+            ));
         }
         if self.requirements.iter().collect::<HashSet<_>>().len() != self.requirements.len() {
-            panic!("ValueError: Alignment requirements must be a distinct exact tuple.");
+            return Err(value_error(
+                "Alignment requirements must be a distinct exact tuple.",
+            ));
         }
         if matches!(self.structural, S::AmbiguousPath | S::InsufficientEvidence) {
             if self.grain_comparison.is_some() || self.finer.is_some() {
-                panic!("ValueError: Non-comparable alignment cannot retain a winner.");
+                return Err(value_error(
+                    "Non-comparable alignment cannot retain a winner.",
+                ));
             }
         } else if self.structural != S::Incompatible && self.grain_comparison.is_none() {
-            panic!("ValueError: Concrete structural alignment requires grain evidence.");
+            return Err(value_error(
+                "Concrete structural alignment requires grain evidence.",
+            ));
         }
         let algebra = self
             .requirements
             .contains(&ProjectMultiFactRequirement::AggregateAlgebraRequired);
         if self.structural == S::ReaggregationRequired && !algebra {
-            panic!("ValueError: Reaggregation requires aggregate algebra authority.");
+            return Err(value_error(
+                "Reaggregation requires aggregate algebra authority.",
+            ));
         }
         if !self.multiplicity_risks.is_empty() && !algebra {
-            panic!("ValueError: Multiplicity risk requires aggregate algebra authority.");
+            return Err(value_error(
+                "Multiplicity risk requires aggregate algebra authority.",
+            ));
         }
         if let Some(comparison) = &self.grain_comparison {
             if !Arc::ptr_eq(&comparison.left, &self.left.contextual_grain)
                 || !Arc::ptr_eq(&comparison.right, &self.right.contextual_grain)
             {
-                panic!("ValueError: Alignment comparison must retain exact localities.");
+                return Err(value_error(
+                    "Alignment comparison must retain exact localities.",
+                ));
             }
             let (expected_structural, expected_finer) =
                 _structural(&self.left, &self.right, comparison, &self.common_grain);
@@ -965,12 +1052,16 @@ impl ProjectMultiFactAlignment {
                 _ => false,
             };
             if self.structural != expected_structural || !finer_is {
-                panic!("ValueError: Alignment structure must replay exact grain proof.");
+                return Err(value_error(
+                    "Alignment structure must replay exact grain proof.",
+                ));
             }
         }
         // Two home localities expose no JOIN multiplicity.
         if !self.multiplicity_risks.is_empty() {
-            panic!("ValueError: Alignment risks must replay exact locality evidence.");
+            return Err(value_error(
+                "Alignment risks must replay exact locality evidence.",
+            ));
         }
         let expected_requirements = if self.structural == S::ReaggregationRequired {
             vec![ProjectMultiFactRequirement::AggregateAlgebraRequired]
@@ -978,8 +1069,11 @@ impl ProjectMultiFactAlignment {
             Vec::new()
         };
         if self.requirements != expected_requirements {
-            panic!("ValueError: Alignment requirements must derive independently.");
+            return Err(value_error(
+                "Alignment requirements must derive independently.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -993,17 +1087,22 @@ pub struct ProjectMultiFactNonConcreteRegionSubject {
 }
 impl ProjectMultiFactNonConcreteRegionSubject {
     /// py: line 646
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         use ProjectMultiFactStructuralAlignment as S;
         if !_same_arcs(&self.blockers, &self.region.blockers)
             || !matches!(self.structural, S::AmbiguousPath | S::InsufficientEvidence)
         {
-            panic!("ValueError: Non-concrete multi-fact subject requires exact blockers.");
+            return Err(value_error(
+                "Non-concrete multi-fact subject requires exact blockers.",
+            ));
         }
         // No blocker is an ambiguous relationship path: no JOIN resolves one.
         if self.structural != S::InsufficientEvidence {
-            panic!("ValueError: Non-concrete classification must retain exact cause.");
+            return Err(value_error(
+                "Non-concrete classification must retain exact cause.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -1073,23 +1172,20 @@ pub struct ProjectMultiFactAnalysis {
 }
 impl ProjectMultiFactAnalysis {
     /// py: line 687
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if !_shared_roots(&self.evaluation, &self.base_relational, &self.join_regions) {
-            panic!("ValueError: Multi-fact analysis requires exact shared roots.");
+            return Err(value_error(
+                "Multi-fact analysis requires exact shared roots.",
+            ));
         }
-        let expected_fact_roots: Vec<_> = self
-            .evaluation
-            .aggregate_contexts
-            .iter()
-            .flat_map(|context| {
-                _aggregate_fact_primitives(context)
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(position, (result, aggregate))| {
-                        (context.clone(), position as i64, result, aggregate)
-                    })
-            })
-            .collect();
+        let mut expected_fact_roots = Vec::new();
+        for context in &self.evaluation.aggregate_contexts {
+            for (position, (result, aggregate)) in
+                _aggregate_fact_primitives(context)?.into_iter().enumerate()
+            {
+                expected_fact_roots.push((context.clone(), position as i64, result, aggregate));
+            }
+        }
         if self.facts.len() != expected_fact_roots.len()
             || self.facts.iter().zip(&expected_fact_roots).any(
                 |(fact, (context, position, result, aggregate))| {
@@ -1100,7 +1196,9 @@ impl ProjectMultiFactAnalysis {
                 },
             )
         {
-            panic!("ValueError: Aggregate fact catalog must cover every result once.");
+            return Err(value_error(
+                "Aggregate fact catalog must cover every result once.",
+            ));
         }
         if self.home_localities.len() != self.facts.len()
             || self
@@ -1109,7 +1207,9 @@ impl ProjectMultiFactAnalysis {
                 .zip(&self.facts)
                 .any(|(locality, fact)| !Arc::ptr_eq(&locality.fact, fact))
         {
-            panic!("ValueError: Every aggregate fact requires one home locality.");
+            return Err(value_error(
+                "Every aggregate fact requires one home locality.",
+            ));
         }
         // Every JOIN region is non-concrete: no authored JOIN joins by itself.
         let regions: Vec<_> = self
@@ -1118,7 +1218,9 @@ impl ProjectMultiFactAnalysis {
             .map(|item| item.region.clone())
             .collect();
         if !_same_arcs(&regions, &self.join_regions.regions) {
-            panic!("ValueError: Multi-fact analysis must retain every JOIN region.");
+            return Err(value_error(
+                "Multi-fact analysis must retain every JOIN region.",
+            ));
         }
         let pairs = _home_pairs(&self.facts, &self.home_localities);
         if self.home_alignments.len() != pairs.len()
@@ -1131,15 +1233,20 @@ impl ProjectMultiFactAnalysis {
                         || !Arc::ptr_eq(&alignment.right, &self.home_localities[*right])
                 })
         {
-            panic!("ValueError: Home alignments must retain deterministic i < j order.");
+            return Err(value_error(
+                "Home alignments must retain deterministic i < j order.",
+            ));
         }
         let (by_context, by_home) = _fact_indexes(&self.evaluation, &self.facts);
         if !_same_object_index(&self.facts_by_context, &by_context) {
-            panic!("ValueError: Multi-fact context facts index must be complete.");
+            return Err(value_error(
+                "Multi-fact context facts index must be complete.",
+            ));
         }
         if !_same_object_index(&self.facts_by_home_output, &by_home) {
-            panic!("ValueError: Multi-fact home facts index must be complete.");
+            return Err(value_error("Multi-fact home facts index must be complete."));
         }
+        Ok(())
     }
 }
 
@@ -1161,11 +1268,15 @@ type PropertiesByOutput =
 pub fn _properties_for_output(
     properties: &PropertiesByOutput,
     output: &Arc<ProjectIRRelationRowOutput>,
-) -> Arc<ProjectIROutputRelationalProperties> {
-    match properties.get(&output.occurrence.r#ref) {
+) -> Result<Arc<ProjectIROutputRelationalProperties>, PyError> {
+    Ok(match properties.get(&output.occurrence.r#ref) {
         Some(item) if item.output.is(&_relation_row(output)) => item.clone(),
-        _ => panic!("ValueError: Aggregate fact output requires one relational property."),
-    }
+        _ => {
+            return Err(value_error(
+                "Aggregate fact output requires one relational property.",
+            ));
+        }
+    })
 }
 
 /// py: `_project/project_multifact.py:778`
@@ -1193,7 +1304,7 @@ pub fn _build_fact(
     aggregate_result_position: i64,
     aggregate_result: &ProjectAnyAggregateResultFact,
     aggregate: &Arc<ProjectAggregateExpressionAnalysis>,
-) -> Arc<ProjectAggregateFactOccurrence> {
+) -> Result<Arc<ProjectAggregateFactOccurrence>, PyError> {
     let select_matches: Vec<_> = context
         .semantic_facts
         .select_facts
@@ -1201,20 +1312,24 @@ pub fn _build_fact(
         .filter(|item| selects_result(item, aggregate_result))
         .collect();
     if select_matches.len() != 1 || select_matches[0].field.is_none() {
-        panic!("ValueError: Aggregate result requires one exact selected field.");
+        return Err(value_error(
+            "Aggregate result requires one exact selected field.",
+        ));
     }
     let select_fact = select_matches[0].clone();
     let ordinal = select_fact.selected_output_ordinal;
-    let input_properties = _properties_for_output(base_properties, &context.input_row_output);
-    let result_properties = _properties_for_output(base_properties, &context.result_row_output);
+    let input_properties = _properties_for_output(base_properties, &context.input_row_output)?;
+    let result_properties = _properties_for_output(base_properties, &context.result_row_output)?;
     let home_properties =
-        _properties_for_output(base_properties, &context.fragment.root_relation_output);
+        _properties_for_output(base_properties, &context.fragment.root_relation_output)?;
     let stage_scalar = project_aggregate_stage_field(&result_properties, &select_fact);
     let (Some(stage_scalar), Some(home_field)) = (
         stage_scalar,
         home_properties.fields.get(ordinal as usize).cloned(),
     ) else {
-        panic!("ValueError: Aggregate selected ordinal is outside exact row authority.");
+        return Err(value_error(
+            "Aggregate selected ordinal is outside exact row authority.",
+        ));
     };
     let final_matches: Vec<_> = context
         .fragment
@@ -1233,14 +1348,16 @@ pub fn _build_fact(
         })
         .collect();
     if final_matches.len() != 1 || value_matches.len() != 1 {
-        panic!("ValueError: Aggregate fact requires exact final field/value authority.");
+        return Err(value_error(
+            "Aggregate fact requires exact final field/value authority.",
+        ));
     }
     let home_value_class = value_matches[0].clone();
     let identity = ProjectAggregateFactIdentity {
         aggregate_node: context.operator.node.r#ref.clone(),
         aggregate_result_position,
     };
-    identity.__post_init__();
+    identity.__post_init__()?;
     let fact = ProjectAggregateFactOccurrence {
         identity: Arc::new(identity),
         context: context.clone(),
@@ -1258,15 +1375,15 @@ pub fn _build_fact(
         home_field,
         home_value_class,
     };
-    fact.__post_init__();
-    Arc::new(fact)
+    fact.__post_init__()?;
+    Ok(Arc::new(fact))
 }
 
 /// py: `_project/project_multifact.py:858`
 pub fn _grain_index(
     authority: &Arc<ProjectIRProvidedIntrinsicGrain>,
-) -> Arc<ProjectGrainDependencyIndex> {
-    let universe = ProjectGrainFactorUniverse::new(authority.factors.clone());
+) -> Result<Arc<ProjectGrainDependencyIndex>, PyError> {
+    let universe = ProjectGrainFactorUniverse::new(authority.factors.clone())?;
     _compile_grain_dependency_index(&universe, &authority.dependencies)
 }
 
@@ -1274,7 +1391,7 @@ pub fn _grain_index(
 pub fn _factor_set(
     index: &Arc<ProjectGrainDependencyIndex>,
     factors: &[ProjectGrainFactorIdentity],
-) -> Arc<ProjectGrainFactorSet> {
+) -> Result<Arc<ProjectGrainFactorSet>, PyError> {
     #[allow(clippy::mutable_key_type)] // identities hash by value; no lock is read
     let selected: HashSet<_> = factors.iter().collect();
     let ordered: Vec<_> = index
@@ -1285,7 +1402,9 @@ pub fn _factor_set(
         .map(|factor| factor.identity.clone())
         .collect();
     if ordered.len() != factors.len() {
-        panic!("ValueError: Fact grain factors require the exact comparison universe.");
+        return Err(value_error(
+            "Fact grain factors require the exact comparison universe.",
+        ));
     }
     ProjectGrainFactorSet::new(&index.universe, ordered)
 }
@@ -1295,13 +1414,13 @@ pub fn _determine(
     index: &Arc<ProjectGrainDependencyIndex>,
     seed: &Arc<ProjectGrainFactorSet>,
     requested: &Arc<ProjectGrainFactorSet>,
-) -> Arc<ProjectFactGrainDetermination> {
+) -> Result<Arc<ProjectFactGrainDetermination>, PyError> {
     if !Arc::ptr_eq(&seed.universe, &index.universe)
         || !Arc::ptr_eq(&requested.universe, &index.universe)
     {
-        panic!("ValueError: Grain determination requires one exact index.");
+        return Err(value_error("Grain determination requires one exact index."));
     }
-    let closure = grain_dependency_closure(index, seed);
+    let closure = grain_dependency_closure(index, seed)?;
     let status = _direction(closure.mask.covers(&requested.mask));
     let value = ProjectFactGrainDetermination {
         index: index.clone(),
@@ -1310,8 +1429,8 @@ pub fn _determine(
         closure,
         status,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/project_multifact.py:902`
@@ -1319,11 +1438,11 @@ pub fn _compare_grains(
     index: &Arc<ProjectGrainDependencyIndex>,
     left: &Arc<ProjectFactContextualGrain>,
     right: &Arc<ProjectFactContextualGrain>,
-) -> Arc<ProjectFactGrainComparison> {
-    let left_set = _factor_set(index, &left.factors);
-    let right_set = _factor_set(index, &right.factors);
-    let left_to_right = _determine(index, &left_set, &right_set);
-    let right_to_left = _determine(index, &right_set, &left_set);
+) -> Result<Arc<ProjectFactGrainComparison>, PyError> {
+    let left_set = _factor_set(index, &left.factors)?;
+    let right_set = _factor_set(index, &right.factors)?;
+    let left_to_right = _determine(index, &left_set, &right_set)?;
+    let right_to_left = _determine(index, &right_set, &left_set)?;
     let value = ProjectFactGrainComparison {
         left: left.clone(),
         right: right.clone(),
@@ -1332,29 +1451,29 @@ pub fn _compare_grains(
         left_to_right,
         right_to_left,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/project_multifact.py:939`
 pub fn _home_locality(
     fact: &Arc<ProjectAggregateFactOccurrence>,
-) -> Arc<ProjectAggregateFactHomeLocality> {
+) -> Result<Arc<ProjectAggregateFactHomeLocality>, PyError> {
     let grain = &fact.result_intrinsic_grain;
     let contextual = ProjectFactContextualGrain::new(
         grain.clone(),
         grain.state,
         grain.active.clone(),
         fact.clone(),
-    );
+    )?;
     let value = ProjectAggregateFactHomeLocality {
         fact: fact.clone(),
         home_relation_properties: fact.home_relation_properties.clone(),
         home_field: fact.home_field.clone(),
         contextual_grain: contextual,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// Python `id(factor)`: the factor object's address.
@@ -1411,9 +1530,9 @@ pub fn _localized_input_factors(
     grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     introduction_use: &IntroductionUse,
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
-) -> Vec<ProjectGrainFactorIdentity> {
+) -> Result<Vec<ProjectGrainFactorIdentity>, PyError> {
     try_localized_input_factors(grain, introduction_use, final_grain)
-        .expect("ValueError: JOIN input grain requires one exact contextual factor.")
+        .ok_or_else(|| value_error("JOIN input grain requires one exact contextual factor."))
 }
 
 /// `_localized_input_factors`, `None` where Python raises its `ValueError` (which
@@ -1516,13 +1635,13 @@ pub fn _add_actual_candidate(
     evidence: Vec<Evidence>,
     factors: &[ProjectGrainFactorIdentity],
     allow_empty: bool,
-) {
+) -> Result<(), PyError> {
     if factors.is_empty() && !allow_empty {
-        return;
+        return Ok(());
     }
-    let factor_set = _factor_set(index, factors);
+    let factor_set = _factor_set(index, factors)?;
     let authority = ProjectActualGrainAuthority { kind, evidence };
-    authority.__post_init__();
+    authority.__post_init__()?;
     let authority = Arc::new(authority);
     let existing = candidates
         .iter()
@@ -1542,11 +1661,12 @@ pub fn _add_actual_candidate(
             }
         }
     };
-    candidate.__post_init__();
+    candidate.__post_init__()?;
     match existing {
         None => candidates.push(Arc::new(candidate)),
         Some(position) => candidates[position] = Arc::new(candidate),
     }
+    Ok(())
 }
 
 /// One current candidate ground: `(kind, evidence, factors, allow_empty)`.
@@ -1562,12 +1682,18 @@ pub type ProjectCurrentCandidateGround = (
 /// Every current input/output authority in JOIN order, before factor grouping.
 pub fn current_candidate_grounds(
     region: &Arc<ProjectCurrentJoinRegion>,
-) -> Vec<ProjectCurrentCandidateGround> {
+) -> Result<Vec<ProjectCurrentCandidateGround>, PyError> {
     let grain = &region.final_properties.relational.grain;
+    if region.joins.len() != region.join_properties.len() {
+        return Err(value_error("Every JOIN requires its properties."));
+    }
     let mut grounds = Vec::new();
     for (join_position, (join, join_properties)) in
         region.joins.iter().zip(&region.join_properties).enumerate()
     {
+        if join.input_uses.len() != 2 {
+            return Err(value_error("Current grain requires both JOIN inputs."));
+        }
         for (position, kind, properties) in [
             (
                 0,
@@ -1591,7 +1717,7 @@ pub fn current_candidate_grounds(
                 &properties.grain,
                 &IntroductionUse::ProjectIRJoinInputUseOccurrence(introduction.clone()),
                 grain,
-            );
+            )?;
             grounds.push((
                 kind,
                 vec![
@@ -1613,10 +1739,17 @@ pub fn current_candidate_grounds(
             _localized_input_factors(
                 current,
                 &IntroductionUse::ProjectIRJoinInputUseOccurrence(
-                    region.joins[join_position + 1].input_uses[0].clone(),
+                    region
+                        .joins
+                        .get(join_position + 1)
+                        .and_then(|next| next.input_uses.first())
+                        .ok_or_else(|| {
+                            value_error("Intermediate JOIN grain requires the next input.")
+                        })?
+                        .clone(),
                 ),
                 grain,
-            )
+            )?
         };
         grounds.push((
             ProjectActualGrainAuthorityKind::JoinOutput,
@@ -1625,7 +1758,7 @@ pub fn current_candidate_grounds(
             current.state == ProjectGrainBasisState::Global,
         ));
     }
-    grounds
+    Ok(grounds)
 }
 
 /// py: `_project/project_multifact.py:1132` (`eq=False`: identity)
@@ -1634,7 +1767,7 @@ pub fn current_candidate_grounds(
 pub struct ProjectCurrentMultiFactRegion {
     pub region: Arc<ProjectCurrentJoinRegion>,
     pub final_properties: Arc<ProjectCurrentJoinProperties>,
-    evidence: std::sync::OnceLock<ProjectCurrentGrainEvidence>,
+    evidence: std::sync::OnceLock<Result<ProjectCurrentGrainEvidence, PyError>>,
 }
 
 pub struct ProjectCurrentGrainEvidence {
@@ -1661,31 +1794,32 @@ impl ProjectCurrentMultiFactRegion {
             evidence: Default::default(),
         }
     }
-}
 
-// Neither comparison nor localization is needed to check a plain projection.
-impl std::ops::Deref for ProjectCurrentMultiFactRegion {
-    type Target = ProjectCurrentGrainEvidence;
-
-    fn deref(&self) -> &Self::Target {
-        self.evidence.get_or_init(|| {
-            let index = _grain_index(&self.final_properties.relational.grain);
-            let mut candidates = Vec::new();
-            for (kind, evidence, factors, allow_empty) in current_candidate_grounds(&self.region) {
-                _add_actual_candidate(
-                    &mut candidates,
-                    &index,
-                    kind,
-                    evidence,
-                    &factors,
-                    allow_empty,
-                );
-            }
-            ProjectCurrentGrainEvidence {
-                grain_index: index,
-                actual_candidates: candidates,
-            }
-        })
+    // Neither comparison nor localization is needed to check a plain projection.
+    pub fn evidence(&self) -> Result<&ProjectCurrentGrainEvidence, PyError> {
+        self.evidence
+            .get_or_init(|| {
+                let index = _grain_index(&self.final_properties.relational.grain)?;
+                let mut candidates = Vec::new();
+                for (kind, evidence, factors, allow_empty) in
+                    current_candidate_grounds(&self.region)?
+                {
+                    _add_actual_candidate(
+                        &mut candidates,
+                        &index,
+                        kind,
+                        evidence,
+                        &factors,
+                        allow_empty,
+                    )?;
+                }
+                Ok(ProjectCurrentGrainEvidence {
+                    grain_index: index,
+                    actual_candidates: candidates,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -1697,43 +1831,43 @@ pub fn _candidate_determinations(
     index: &Arc<ProjectGrainDependencyIndex>,
     grains: &[Arc<ProjectFactContextualGrain>],
     candidates: &[Arc<ProjectActualGrainCandidate>],
-) -> Determinations {
-    let seeds: Vec<_> = grains
+) -> Result<Determinations, PyError> {
+    let seeds = grains
         .iter()
         .map(|grain| _factor_set(index, &grain.factors))
-        .collect();
-    candidates
-        .iter()
-        .map(|candidate| {
-            (
-                candidate.clone(),
-                seeds
-                    .iter()
-                    .map(|seed| _determine(index, seed, &candidate.factors))
-                    .collect(),
-            )
-        })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut determinations = Determinations::new();
+    for candidate in candidates {
+        let items = seeds
+            .iter()
+            .map(|seed| _determine(index, seed, &candidate.factors))
+            .collect::<Result<Vec<_>, _>>()?;
+        if determinations.insert(candidate.clone(), items).is_some() {
+            return Err(value_error(
+                "Candidate determinations require distinct candidates.",
+            ));
+        }
+    }
+    Ok(determinations)
 }
 
 /// py: `_project/project_multifact.py:1179` (Python's unbounded `int` masks are [`Mask`]s).
 pub fn _candidate_dominator_masks(
     index: &Arc<ProjectGrainDependencyIndex>,
     candidates: &[Arc<ProjectActualGrainCandidate>],
-) -> Vec<Mask> {
-    let reaches: Vec<Vec<bool>> = candidates
-        .iter()
-        .map(|source| {
-            candidates
-                .iter()
-                .map(|target| {
-                    _determine(index, &source.factors, &target.factors).status
-                        == ProjectFactGrainDirectionStatus::Proven
-                })
-                .collect()
-        })
-        .collect();
-    (0..candidates.len())
+) -> Result<Vec<Mask>, PyError> {
+    let mut reaches = Vec::with_capacity(candidates.len());
+    for source in candidates {
+        let mut row = Vec::with_capacity(candidates.len());
+        for target in candidates {
+            row.push(
+                _determine(index, &source.factors, &target.factors)?.status
+                    == ProjectFactGrainDirectionStatus::Proven,
+            );
+        }
+        reaches.push(row);
+    }
+    Ok((0..candidates.len())
         .map(|candidate_position| {
             (0..candidates.len())
                 .filter(|other_position| {
@@ -1744,7 +1878,7 @@ pub fn _candidate_dominator_masks(
                     mask.or(&Mask::bit(other_position))
                 })
         })
-        .collect()
+        .collect())
 }
 
 /// py: `_project/project_multifact.py:1202`
@@ -1754,13 +1888,22 @@ pub fn _indexed_common_grain(
     dominator_masks: &[Mask],
     left_position: usize,
     right_position: usize,
-) -> Arc<ProjectCommonGrainResult> {
+) -> Result<Arc<ProjectCommonGrainResult>, PyError> {
+    if actual_candidates.len() != dominator_masks.len()
+        || actual_candidates.len() != determinations.len()
+    {
+        return Err(value_error(
+            "Common grain requires one index entry per candidate.",
+        ));
+    }
     let mut common = Vec::new();
     let mut common_positions = Vec::new();
     let mut common_mask = Mask::default();
     for (candidate_position, candidate) in actual_candidates.iter().enumerate() {
-        let left_to_candidate = &determinations[candidate][left_position];
-        let right_to_candidate = &determinations[candidate][right_position];
+        let (left_to_candidate, right_to_candidate) = determinations
+            .get(candidate)
+            .and_then(|items| items.get(left_position).zip(items.get(right_position)))
+            .ok_or_else(|| value_error("Common grain requires both candidate determinations."))?;
         if left_to_candidate.status == ProjectFactGrainDirectionStatus::Proven
             && right_to_candidate.status == ProjectFactGrainDirectionStatus::Proven
         {
@@ -1771,7 +1914,7 @@ pub fn _indexed_common_grain(
                 left_to_candidate: left_to_candidate.clone(),
                 right_to_candidate: right_to_candidate.clone(),
             };
-            evidence.__post_init__();
+            evidence.__post_init__()?;
             common.push(Arc::new(evidence));
         }
     }
@@ -1795,12 +1938,12 @@ pub fn _common_grain(
     left: &Arc<ProjectFactContextualGrain>,
     right: &Arc<ProjectFactContextualGrain>,
     actual_candidates: &[Arc<ProjectActualGrainCandidate>],
-) -> Arc<ProjectCommonGrainResult> {
+) -> Result<Arc<ProjectCommonGrainResult>, PyError> {
     let grains = [left.clone(), right.clone()];
     _indexed_common_grain(
         actual_candidates,
-        &_candidate_determinations(index, &grains, actual_candidates),
-        &_candidate_dominator_masks(index, actual_candidates),
+        &_candidate_determinations(index, &grains, actual_candidates)?,
+        &_candidate_dominator_masks(index, actual_candidates)?,
         0,
         1,
     )
@@ -1812,14 +1955,14 @@ pub fn _build_alignment(
     right: &ProjectAggregateFactLocality,
     index: &Arc<ProjectGrainDependencyIndex>,
     actual_candidates: &[Arc<ProjectActualGrainCandidate>],
-) -> Arc<ProjectMultiFactAlignment> {
-    let comparison = _compare_grains(index, &left.contextual_grain, &right.contextual_grain);
+) -> Result<Arc<ProjectMultiFactAlignment>, PyError> {
+    let comparison = _compare_grains(index, &left.contextual_grain, &right.contextual_grain)?;
     let common = _common_grain(
         index,
         &left.contextual_grain,
         &right.contextual_grain,
         actual_candidates,
-    );
+    )?;
     let (structural, finer) = _structural(left, right, &comparison, &common);
     let finer = finer.cloned();
     let requirements = if structural == ProjectMultiFactStructuralAlignment::ReaggregationRequired {
@@ -1837,15 +1980,20 @@ pub fn _build_alignment(
         multiplicity_risks: Vec::new(),
         requirements,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/project_multifact.py:1326`
 pub fn _home_alignments(
     facts: &[Arc<ProjectAggregateFactOccurrence>],
     home_localities: &[Arc<ProjectAggregateFactHomeLocality>],
-) -> Vec<Arc<ProjectMultiFactAlignment>> {
+) -> Result<Vec<Arc<ProjectMultiFactAlignment>>, PyError> {
+    if facts.len() != home_localities.len() {
+        return Err(value_error(
+            "Every aggregate fact requires one home locality.",
+        ));
+    }
     let mut contexts: Vec<&Arc<ProjectIRPlanNodeRef>> = Vec::new();
     for fact in facts {
         if !contexts.contains(&&fact.identity.aggregate_node) {
@@ -1864,7 +2012,7 @@ pub fn _home_alignments(
             continue;
         }
         let first = &home_localities[positions[0]];
-        let index = _grain_index(&first.contextual_grain.authority);
+        let index = _grain_index(&first.contextual_grain.authority)?;
         let mut candidates = Vec::new();
         for position in &positions {
             let locality = &home_localities[*position];
@@ -1872,7 +2020,9 @@ pub fn _home_alignments(
                 &locality.contextual_grain.authority,
                 &first.contextual_grain.authority,
             ) {
-                panic!("ValueError: Same-context facts require one result grain authority.");
+                return Err(value_error(
+                    "Same-context facts require one result grain authority.",
+                ));
             }
             _add_actual_candidate(
                 &mut candidates,
@@ -1881,7 +2031,7 @@ pub fn _home_alignments(
                 vec![locality.clone() as Evidence],
                 &locality.contextual_grain.factors,
                 locality.contextual_grain.state == ProjectGrainBasisState::Global,
-            );
+            )?;
         }
         for (offset, left_position) in positions.iter().enumerate() {
             for right_position in &positions[offset + 1..] {
@@ -1890,11 +2040,11 @@ pub fn _home_alignments(
                     &home_localities[*right_position],
                     &index,
                     &candidates,
-                ));
+                )?);
             }
         }
     }
-    alignments
+    Ok(alignments)
 }
 
 /// py: `_project/project_multifact.py:1375`
@@ -1918,7 +2068,7 @@ pub fn _binding_identifies_fact(
 pub fn _non_concrete_subject(
     region: &Arc<ProjectIRNonConcreteJoinRegion>,
     facts: &[Arc<ProjectAggregateFactOccurrence>],
-) -> Arc<ProjectMultiFactNonConcreteRegionSubject> {
+) -> Result<Arc<ProjectMultiFactNonConcreteRegionSubject>, PyError> {
     let identifiable = facts
         .iter()
         .filter(|fact| {
@@ -1936,8 +2086,8 @@ pub fn _non_concrete_subject(
         identifiable_facts: identifiable,
         structural: ProjectMultiFactStructuralAlignment::InsufficientEvidence,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/project_multifact.py:1409`
@@ -1947,9 +2097,11 @@ pub fn build_project_multifact_analysis(
     evaluation: &Arc<ProjectIREvaluationContextStage>,
     base_relational: &Arc<ProjectIRRelationalPropertyStage>,
     join_regions: &Arc<ProjectIRJoinRegionStage>,
-) -> Arc<ProjectMultiFactAnalysis> {
+) -> Result<Arc<ProjectMultiFactAnalysis>, PyError> {
     if !_shared_roots(evaluation, base_relational, join_regions) {
-        panic!("ValueError: Multi-fact construction requires exact shared roots.");
+        return Err(value_error(
+            "Multi-fact construction requires exact shared roots.",
+        ));
     }
     let base_properties: PropertiesByOutput = base_relational
         .outputs
@@ -1957,47 +2109,44 @@ pub fn build_project_multifact_analysis(
         .map(|item| (item.output.occurrence().r#ref.clone(), item.clone()))
         .collect();
     if base_properties.len() != base_relational.outputs.len() {
-        panic!("ValueError: Multi-fact property indexes require distinct outputs.");
+        return Err(value_error(
+            "Multi-fact property indexes require distinct outputs.",
+        ));
     }
-    let facts: Vec<_> = evaluation
-        .aggregate_contexts
-        .iter()
-        .flat_map(|context| {
-            _aggregate_fact_primitives(context)
-                .into_iter()
-                .enumerate()
-                .map(|(position, (result, aggregate))| {
-                    _build_fact(
-                        &base_properties,
-                        context,
-                        position as i64,
-                        &result,
-                        &aggregate,
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let home_localities: Vec<_> = facts.iter().map(_home_locality).collect();
+    let mut facts = Vec::new();
+    for context in &evaluation.aggregate_contexts {
+        for (position, (result, aggregate)) in
+            _aggregate_fact_primitives(context)?.into_iter().enumerate()
+        {
+            facts.push(_build_fact(
+                &base_properties,
+                context,
+                position as i64,
+                &result,
+                &aggregate,
+            )?);
+        }
+    }
+    let home_localities: Vec<_> = facts.iter().map(_home_locality).collect::<Result<_, _>>()?;
     let (facts_by_context, facts_by_home) = _fact_indexes(evaluation, &facts);
     let non_concrete_regions = join_regions
         .regions
         .iter()
         .map(|region| _non_concrete_subject(region, &facts))
-        .collect();
+        .collect::<Result<_, _>>()?;
     let value = ProjectMultiFactAnalysis {
         evaluation: evaluation.clone(),
         base_relational: base_relational.clone(),
         join_regions: join_regions.clone(),
-        home_alignments: _home_alignments(&facts, &home_localities),
+        home_alignments: _home_alignments(&facts, &home_localities)?,
         facts,
         home_localities,
         non_concrete_regions,
         facts_by_context,
         facts_by_home_output: facts_by_home,
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// py: `_project/project_multifact.py:1475`
@@ -2007,19 +2156,23 @@ pub fn analyze_project_fact_locality_pair(
     analysis: &Arc<ProjectMultiFactAnalysis>,
     left: &ProjectAggregateFactLocality,
     right: &ProjectAggregateFactLocality,
-) -> Arc<ProjectMultiFactAlignment> {
+) -> Result<Arc<ProjectMultiFactAlignment>, PyError> {
     if Arc::ptr_eq(left, right) {
-        panic!("ValueError: Pair query requires two distinct fact localities.");
+        return Err(value_error(
+            "Pair query requires two distinct fact localities.",
+        ));
     }
     let retained = &analysis.home_localities;
     if !retained.iter().any(|item| Arc::ptr_eq(left, item))
         || !retained.iter().any(|item| Arc::ptr_eq(right, item))
     {
-        panic!("ValueError: Pair query localities must belong to the exact analysis.");
+        return Err(value_error(
+            "Pair query localities must belong to the exact analysis.",
+        ));
     }
     for alignment in &analysis.home_alignments {
         if Arc::ptr_eq(&alignment.left, left) && Arc::ptr_eq(&alignment.right, right) {
-            return alignment.clone();
+            return Ok(alignment.clone());
         }
     }
     if Arc::ptr_eq(&left.fact.context, &right.fact.context) {
@@ -2027,10 +2180,12 @@ pub fn analyze_project_fact_locality_pair(
             .home_alignments
             .iter()
             .find(|item| Arc::ptr_eq(&item.left, right) && Arc::ptr_eq(&item.right, left))
-            .expect("StopIteration");
+            .ok_or_else(|| {
+                value_error("Two facts from one context require a retained alignment.")
+            })?;
         let index = match &existing.grain_comparison {
             Some(comparison) => comparison.index.clone(),
-            None => _grain_index(&left.contextual_grain.authority),
+            None => _grain_index(&left.contextual_grain.authority)?,
         };
         return _build_alignment(
             left,
@@ -2049,30 +2204,33 @@ pub fn analyze_project_fact_locality_pair(
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        ),
+        )?,
         finer: None,
         multiplicity_risks: Vec::new(),
         requirements: Vec::new(),
     };
-    value.__post_init__();
-    Arc::new(value)
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// `record.get(name)` as an address (Python reads the field and indexes with it).
-fn _record_address<'a>(record: &'a Record, name: &str) -> &'a Address {
+fn _record_address<'a>(record: &'a Record, name: &str) -> Result<&'a Address, CompiledError> {
     record
         .get(name)
         .ok()
         .and_then(Value::address)
-        .unwrap_or_else(|| panic!("KeyError: {name}"))
+        .ok_or_else(|| CompiledError::new("COMPILED_GRAIN_USE_PRODUCER"))
 }
 
 /// `ir.references[address]`.
-fn _reference(ir: &dyn CompiledIrBlock, address: &Address) -> Arc<CompiledIRReference> {
+fn _reference(
+    ir: &dyn CompiledIrBlock,
+    address: &Address,
+) -> Result<Arc<CompiledIRReference>, CompiledError> {
     ir.references()
         .get(address)
         .cloned()
-        .unwrap_or_else(|| panic!("KeyError: {address:?}"))
+        .ok_or_else(|| CompiledError::new("COMPILED_GRAIN_USE"))
 }
 
 /// Python `a is b` on two compiled operators.
@@ -2111,17 +2269,17 @@ impl CompiledGrainUse {
         ir: Arc<dyn CompiledIrBlock>,
         r#ref: Arc<CompiledIRReference>,
         producer: Arc<dyn CompiledIrOperator>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, CompiledError> {
         let value = Self {
             ir,
             r#ref,
             producer,
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 1535
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), CompiledError> {
         let address = Address::new(&self.r#ref.kind, self.r#ref.position);
         if self.r#ref.kind != "use"
             || !self
@@ -2130,15 +2288,22 @@ impl CompiledGrainUse {
                 .get(&address)
                 .is_some_and(|item| Arc::ptr_eq(item, &self.r#ref))
         {
-            panic!("ValueError: COMPILED_GRAIN_USE");
+            return Err(CompiledError::new("COMPILED_GRAIN_USE"));
         }
-        let record = &self.ir.completed().root.records[&address];
-        let producer = _reference(&*self.ir, _record_address(record, "producer"));
+        let record = self
+            .ir
+            .completed()
+            .root
+            .records
+            .get(&address)
+            .ok_or_else(|| CompiledError::new("COMPILED_GRAIN_USE"))?;
+        let producer = _reference(&*self.ir, _record_address(record, "producer")?)?;
         if !self.ir.operators().iter().any(|operator| {
             _same_operator(operator, &self.producer) && Arc::ptr_eq(operator.r#ref(), &producer)
         }) {
-            panic!("ValueError: COMPILED_GRAIN_USE_PRODUCER");
+            return Err(CompiledError::new("COMPILED_GRAIN_USE_PRODUCER"));
         }
+        Ok(())
     }
 }
 
@@ -2161,17 +2326,18 @@ impl std::hash::Hash for CompiledMultiplicityExposure {
 }
 impl CompiledMultiplicityExposure {
     /// py: line 1563
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), CompiledError> {
         if self.join.kind() != "join" || self.factor_additions.is_empty() {
-            panic!("ValueError: COMPILED_MULTIPLICITY_EXPOSURE");
+            return Err(CompiledError::new("COMPILED_MULTIPLICITY_EXPOSURE"));
         }
         if self
             .factor_additions
             .iter()
             .any(|factor| factor.base.is_none() || !Arc::ptr_eq(&factor.r#ref, self.join.r#ref()))
         {
-            panic!("ValueError: COMPILED_MULTIPLICITY_EXPOSURE");
+            return Err(CompiledError::new("COMPILED_MULTIPLICITY_EXPOSURE"));
         }
+        Ok(())
     }
 }
 
@@ -2209,9 +2375,9 @@ pub type CompiledRegionInputs = Vec<(
 pub fn compiled_region_inputs(
     ir: &Arc<dyn CompiledIrBlock>,
     stage: &Arc<dyn CompiledIrOperator>,
-) -> CompiledRegionInputs {
+) -> Result<CompiledRegionInputs, CompiledError> {
     if stage.kind() != "aggregate" {
-        panic!("ValueError: COMPILED_AGGREGATE_REGION_INPUT");
+        return Err(CompiledError::new("COMPILED_AGGREGATE_REGION_INPUT"));
     }
     let operators = ir.operators();
     let joins: Vec<_> = operators
@@ -2226,33 +2392,34 @@ pub fn compiled_region_inputs(
         .iter()
         .map(|operator| (&operator.record().address, operator))
         .collect();
-    let inputs: CompiledRegionInputs = joins
-        .iter()
-        .map(|join| {
-            let addresses = join
-                .record()
-                .get("inputs")
-                .ok()
-                .and_then(Value::tuple)
-                .unwrap_or_else(|| panic!("TypeError: JOIN inputs are a tuple"));
-            let pairs = addresses
-                .iter()
-                .map(|address| {
-                    let address = address.address().expect("JOIN input is an address");
-                    let producer = _record_address(&records[address], "producer");
-                    let producer = by_address
-                        .get(producer)
-                        .unwrap_or_else(|| panic!("KeyError: {producer:?}"));
-                    (address.clone(), (*producer).clone())
-                })
-                .collect();
-            (join.clone(), pairs)
-        })
-        .collect();
-    if joins.is_empty() || stage.record().get("risk_law").map_or(true, Value::is_none) {
-        panic!("ValueError: COMPILED_AGGREGATE_REGION");
+    need(
+        !joins.is_empty() && stage.record().get("risk_law").is_ok_and(|v| !v.is_none()),
+        "AGGREGATE_REGION",
+    )?;
+    need(
+        by_address.len() == operators.len(),
+        "AGGREGATE_REGION_INPUT",
+    )?;
+    let mut inputs = Vec::with_capacity(joins.len());
+    for join in joins {
+        let invalid = || CompiledError::new("COMPILED_AGGREGATE_REGION_INPUT");
+        let addresses = join
+            .record()
+            .get("inputs")
+            .ok()
+            .and_then(Value::tuple)
+            .ok_or_else(invalid)?;
+        need(addresses.len() == 2, "AGGREGATE_REGION_INPUT")?;
+        let mut pairs = Vec::with_capacity(2);
+        for item in addresses {
+            let address = item.address().ok_or_else(invalid)?;
+            let producer = _record_address(records.get(address).ok_or_else(invalid)?, "producer")?;
+            let producer = by_address.get(producer).ok_or_else(invalid)?;
+            pairs.push((address.clone(), (*producer).clone()));
+        }
+        inputs.push((join, pairs));
     }
-    inputs
+    Ok(inputs)
 }
 
 fn _semi_or_anti(join: &Arc<dyn CompiledIrOperator>) -> bool {
@@ -2263,26 +2430,26 @@ fn _semi_or_anti(join: &Arc<dyn CompiledIrOperator>) -> bool {
 pub fn build_compiled_region(
     ir: &Arc<dyn CompiledIrBlock>,
     stage: &Arc<dyn CompiledIrOperator>,
-) -> Arc<CompiledMultiFactRegion> {
-    let inputs = compiled_region_inputs(ir, stage);
+) -> Result<Arc<CompiledMultiFactRegion>, CompiledError> {
+    let inputs = compiled_region_inputs(ir, stage)?;
     let joins: Vec<_> = inputs.iter().map(|(join, _)| join.clone()).collect();
     let final_properties = joins
         .last()
-        .expect("a compiled region has a JOIN")
+        .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION"))?
         .relational()
         .clone();
     let final_grain = &final_properties.grain;
-    let index = _grain_index(final_grain);
-    let uses: IndexMap<Address, Arc<CompiledGrainUse>> = inputs
-        .iter()
-        .flat_map(|(_, pairs)| pairs)
-        .map(|(address, producer)| {
-            (
-                address.clone(),
-                CompiledGrainUse::new(ir.clone(), _reference(&**ir, address), producer.clone()),
-            )
-        })
-        .collect();
+    let index = _grain_index(final_grain)
+        .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_GRAIN_INDEX"))?;
+    let mut uses = IndexMap::new();
+    for (address, producer) in inputs.iter().flat_map(|(_, pairs)| pairs) {
+        let item =
+            CompiledGrainUse::new(ir.clone(), _reference(&**ir, address)?, producer.clone())?;
+        need(
+            uses.insert(address.clone(), item).is_none(),
+            "AGGREGATE_REGION_USES",
+        )?;
+    }
     let mut candidates = Vec::new();
     for (position, (join, pairs)) in inputs.iter().enumerate() {
         for (side, (address, producer)) in pairs.iter().enumerate() {
@@ -2292,12 +2459,15 @@ pub fn build_compiled_region(
             {
                 continue;
             }
-            let use_ = &uses[address];
+            let use_ = uses
+                .get(address)
+                .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION_USE"))?;
             let factors = _localized_input_factors(
                 &properties.grain,
                 &IntroductionUse::CompiledGrainUse(use_.clone()),
                 final_grain,
-            );
+            )
+            .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_CANDIDATE"))?;
             _add_actual_candidate(
                 &mut candidates,
                 &index,
@@ -2313,7 +2483,8 @@ pub fn build_compiled_region(
                 ],
                 &factors,
                 properties.grain.state == ProjectGrainBasisState::Global,
-            );
+            )
+            .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_CANDIDATE"))?;
         }
         let current = &join.relational().grain;
         if current.state == ProjectGrainBasisState::Unknown {
@@ -2324,9 +2495,20 @@ pub fn build_compiled_region(
         } else {
             _localized_input_factors(
                 current,
-                &IntroductionUse::CompiledGrainUse(uses[&inputs[position + 1].1[0].0].clone()),
+                &IntroductionUse::CompiledGrainUse(
+                    uses.get(
+                        &inputs
+                            .get(position + 1)
+                            .and_then(|pair| pair.1.first())
+                            .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION_INPUT"))?
+                            .0,
+                    )
+                    .cloned()
+                    .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION_USE"))?,
+                ),
                 final_grain,
             )
+            .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_CANDIDATE"))?
         };
         _add_actual_candidate(
             &mut candidates,
@@ -2335,16 +2517,17 @@ pub fn build_compiled_region(
             vec![join.clone() as Evidence, current.clone() as Evidence],
             &factors,
             current.state == ProjectGrainBasisState::Global,
-        );
+        )
+        .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_CANDIDATE"))?;
     }
-    Arc::new(CompiledMultiFactRegion {
+    Ok(Arc::new(CompiledMultiFactRegion {
         ir: ir.clone(),
         joins,
         uses,
         final_properties,
         grain_index: index,
         actual_candidates: candidates,
-    })
+    }))
 }
 
 /// py: `_project/project_multifact.py:1682`
@@ -2356,7 +2539,7 @@ pub fn verify_compiled_region(
     ir: &Arc<dyn CompiledIrBlock>,
     stage: &Arc<dyn CompiledIrOperator>,
 ) -> Result<(), CompiledError> {
-    let inputs = compiled_region_inputs(ir, stage);
+    let inputs = compiled_region_inputs(ir, stage)?;
     let joins: Vec<_> = inputs.iter().map(|(join, _)| join.clone()).collect();
     need(
         std::ptr::addr_eq(Arc::as_ptr(&region.ir), Arc::as_ptr(ir))
@@ -2370,7 +2553,7 @@ pub fn verify_compiled_region(
                 &region.final_properties,
                 joins
                     .last()
-                    .expect("a compiled region has a JOIN")
+                    .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION"))?
                     .relational(),
             ),
         "AGGREGATE_REGION",
@@ -2383,10 +2566,13 @@ pub fn verify_compiled_region(
     )?;
     for (_, pairs) in &inputs {
         for (address, producer) in pairs {
-            let use_ = &region.uses[address];
+            let use_ = region
+                .uses
+                .get(address)
+                .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION_USE"))?;
             need(
                 std::ptr::addr_eq(Arc::as_ptr(&use_.ir), Arc::as_ptr(ir))
-                    && Arc::ptr_eq(&use_.r#ref, &_reference(&**ir, address))
+                    && Arc::ptr_eq(&use_.r#ref, &_reference(&**ir, address)?)
                     && _same_operator(&use_.producer, producer),
                 "AGGREGATE_REGION_USE",
             )?;
@@ -2406,11 +2592,7 @@ pub fn verify_compiled_region(
         index.facts == grain.dependencies,
         "AGGREGATE_GRAIN_DEPENDENCIES",
     )?;
-    let expected_index = _compile_grain_dependency_index(&index.universe, &grain.dependencies);
-    need(
-        **index == *expected_index && index.positions.iter().eq(expected_index.positions.iter()),
-        "AGGREGATE_GRAIN_INDEX",
-    )?;
+    need(index.matches_facts(), "AGGREGATE_GRAIN_INDEX")?;
     let mut expected = Vec::new();
     for (position, (join, pairs)) in inputs.iter().enumerate() {
         for (side, (address, producer)) in pairs.iter().enumerate() {
@@ -2419,12 +2601,16 @@ pub fn verify_compiled_region(
             {
                 continue;
             }
-            let use_ = &region.uses[address];
+            let use_ = region
+                .uses
+                .get(address)
+                .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION_USE"))?;
             let factors = _localized_input_factors(
                 local,
                 &IntroductionUse::CompiledGrainUse(use_.clone()),
                 grain,
-            );
+            )
+            .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_CANDIDATE"))?;
             if !factors.is_empty() || local.state == ProjectGrainBasisState::Global {
                 expected.push((
                     factors,
@@ -2451,10 +2637,23 @@ pub fn verify_compiled_region(
             _localized_input_factors(
                 local,
                 &IntroductionUse::CompiledGrainUse(
-                    region.uses[&inputs[position + 1].1[0].0].clone(),
+                    region
+                        .uses
+                        .get(
+                            &inputs
+                                .get(position + 1)
+                                .and_then(|pair| pair.1.first())
+                                .ok_or_else(|| {
+                                    CompiledError::new("COMPILED_AGGREGATE_REGION_INPUT")
+                                })?
+                                .0,
+                        )
+                        .cloned()
+                        .ok_or_else(|| CompiledError::new("COMPILED_AGGREGATE_REGION_USE"))?,
                 ),
                 grain,
             )
+            .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_CANDIDATE"))?
         };
         if !factors.is_empty() || local.state == ProjectGrainBasisState::Global {
             expected.push((
@@ -2517,18 +2716,23 @@ pub fn verify_compiled_grain_comparison(
                 && Arc::ptr_eq(&direction.seed.universe, &index.universe)
                 && direction.seed.factors == seed.factors
                 && Arc::ptr_eq(&direction.requested.universe, &index.universe)
-                && direction.requested.factors == requested.factors,
+                && direction.requested.factors == requested.factors
+                && direction.requested.matches_mask(),
             "GRAIN_COMPARISON_DIRECTION",
         )?;
-        let closure = grain_dependency_closure(index, &direction.seed);
+        let closure = grain_dependency_closure(index, &direction.seed)
+            .map_err(|_| CompiledError::new("COMPILED_AGGREGATE_GRAIN_INDEX"))?;
         let expected = _direction(closure.mask.covers(&direction.requested.mask));
         need(
             Arc::ptr_eq(&direction.closure.universe, &index.universe)
                 && direction.closure.factors == closure.factors
+                && direction.closure.mask == closure.mask
                 && direction.status == expected,
             "GRAIN_COMPARISON_CLOSURE",
         )?;
     }
-    value.__post_init__();
+    value
+        .__post_init__()
+        .map_err(|_| CompiledError::new("COMPILED_GRAIN_COMPARISON_DIRECTION"))?;
     Ok(())
 }

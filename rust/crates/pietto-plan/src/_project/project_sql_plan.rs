@@ -11453,7 +11453,7 @@ pub fn build_compiled_sql_plan(
     let aggregate_evidence =
         pietto_project_core::_project::project_joined_aggregation::build_compiled_aggregate_evidence(
             &block,
-        );
+        )?;
     let mut aggregate_risks = Vec::new();
     for evidence in &aggregate_evidence {
         for risk in evidence.risks() {

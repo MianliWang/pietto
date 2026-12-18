@@ -79,7 +79,7 @@ fn emitted(
         .all(|source| matches!(source, ProjectSource::ProjectOverlaySource(_)));
     let semantic = build_empty_project_semantic_result(&mut ast, &parsed).expect("semantic");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         panic!("probe completion has no concrete root")
     };

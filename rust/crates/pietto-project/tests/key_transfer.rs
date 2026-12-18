@@ -99,8 +99,8 @@ query global_total:
 /// `_stage`: the relational property stage of SOURCE's project under `<tmp>/<name>`.
 fn stage(name: &str) -> (Project, Arc<ProjectIRRelationalPropertyStage>) {
     let project = Project::new(name, 2, &[("main.pietto", SOURCE)]);
-    let keys = build_project_row_keys(&project.ast, &project.result);
-    let fds = build_project_value_fds(&keys);
+    let keys = build_project_row_keys(&project.ast, &project.result).expect("bind row keys");
+    let fds = build_project_value_fds(&keys).expect("derive functional dependencies");
     let facts = project.result.module_semantic_facts.clone().expect("facts");
     let attribution = project
         .result

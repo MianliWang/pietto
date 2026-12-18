@@ -1,7 +1,7 @@
 //! Mirror of `pietto._project.project_grain` (`src/pietto/_project/project_grain.py`, 1255 lines; Pietto 191f0eed).
 //!
 //! Python's unbounded `int` factor masks are [`Mask`] bit sets. Exact-type checks hold by
-//! construction; value invariants panic with the Python message (blueprint 2.5). Origins own
+//! construction. Dependency indices and closures report inconsistent evidence. Origins own
 //! their quotient factors, so a factor's `origin` is a `Weak` back reference.
 #![allow(
     clippy::too_many_arguments,
@@ -18,9 +18,11 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
+use super::model::value_error;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, Definition, GroupByItem, Id, SetOperationKind};
 use pietto_project_base::_project::project_compiled_schema::{Address, Record, Value};
+use pyvalue::PyError;
 
 use crate::_project::aggregate_grouped_clause_facts::{
     ProjectAggregateGroupedClauseReadiness, ProjectAggregateGroupedClauseReadinessStatus,
@@ -603,19 +605,16 @@ pub struct ProjectGrainFactorUniverse {
     pub factors: Vec<Arc<ProjectGrainDomainFactor>>,
 }
 impl ProjectGrainFactorUniverse {
-    pub fn new(factors: Vec<Arc<ProjectGrainDomainFactor>>) -> Arc<Self> {
-        let value = Self { factors };
-        value.__post_init__();
-        Arc::new(value)
-    }
-    /// py: line 406
-    pub fn __post_init__(&self) {
+    pub fn new(factors: Vec<Arc<ProjectGrainDomainFactor>>) -> Result<Arc<Self>, PyError> {
         #[allow(clippy::mutable_key_type)]
-        // identities hash by value; the lint sees an inner lock it never reads
-        let identities: HashSet<_> = self.factors.iter().map(|factor| &factor.identity).collect();
-        if identities.len() != self.factors.len() {
-            panic!("ValueError: Grain universe factors must remain distinct and ordered.");
+        // Identities hash by value. No inner lock is read.
+        let identities: HashSet<_> = factors.iter().map(|factor| &factor.identity).collect();
+        if identities.len() != factors.len() {
+            return Err(value_error(
+                "Grain universe factors must remain distinct and ordered.",
+            ));
         }
+        Ok(Arc::new(Self { factors }))
     }
 }
 
@@ -627,18 +626,6 @@ pub struct ProjectCompiledGrainDependencyRule {
     pub rhs_mask: Mask,
 }
 py_eq!(ProjectCompiledGrainDependencyRule; hash; lhs_mask, rhs_mask);
-impl ProjectCompiledGrainDependencyRule {
-    /// py: line 428
-    pub fn __post_init__(&self) {
-        if self.lhs_mask.is_zero()
-            || self.rhs_mask.is_zero()
-            || !self.lhs_mask.and(&self.rhs_mask).is_zero()
-        {
-            panic!("ValueError: Compiled grain masks must be non-trivial and disjoint.");
-        }
-    }
-}
-
 /// py: `_project/project_grain.py:441`
 pub fn _factor_positions(
     universe: &ProjectGrainFactorUniverse,
@@ -655,15 +642,22 @@ pub fn _factor_positions(
 pub fn _factor_mask(
     positions: &IndexMap<ProjectGrainFactorIdentity, i64>,
     identities: &[ProjectGrainFactorIdentity],
-) -> Mask {
+) -> Result<Mask, PyError> {
     let mut mask = Mask::default();
     for identity in identities {
-        let Some(position) = positions.get(identity) else {
-            panic!("ValueError: Grain factor is outside the exact local universe.");
+        let Some(&position) = positions.get(identity) else {
+            return Err(value_error(
+                "Grain factor is outside the exact local universe.",
+            ));
         };
-        mask = mask.or(&Mask::bit(*position as usize));
+        if position < 0 || position as usize >= positions.len() || mask.has(position as usize) {
+            return Err(value_error(
+                "Grain factor positions must be distinct and in range.",
+            ));
+        }
+        mask = mask.or(&Mask::bit(position as usize));
     }
-    mask
+    Ok(mask)
 }
 
 /// py: `_project/project_grain.py:463`
@@ -677,33 +671,65 @@ pub struct ProjectGrainDependencyIndex {
 }
 py_eq!(ProjectGrainDependencyIndex; universe, facts, rules, incidents);
 
+impl ProjectGrainDependencyIndex {
+    // Rebuild once at the verification boundary, before walking either direction.
+    pub fn matches_facts(&self) -> bool {
+        _compile_grain_dependency_index(&self.universe, &self.facts).is_ok_and(|expected| {
+            self.positions.iter().eq(expected.positions.iter())
+                && self.incidents == expected.incidents
+                && self.rules.len() == expected.rules.len()
+                && self
+                    .rules
+                    .iter()
+                    .zip(&expected.rules)
+                    .all(|(actual, expected)| {
+                        Arc::ptr_eq(&actual.fact, &expected.fact)
+                            && actual.lhs_mask == expected.lhs_mask
+                            && actual.rhs_mask == expected.rhs_mask
+                    })
+        })
+    }
+}
+
 /// py: `_project/project_grain.py:508`. `ProjectGrainDependencyIndex.__post_init__`
 /// re-derives exactly this projection.
 pub fn _compile_grain_dependency_index(
     universe: &Arc<ProjectGrainFactorUniverse>,
     facts: &[Arc<ProjectGrainDependencyFact>],
-) -> Arc<ProjectGrainDependencyIndex> {
+) -> Result<Arc<ProjectGrainDependencyIndex>, PyError> {
     let positions = _factor_positions(universe);
+    if positions.len() != universe.factors.len() {
+        return Err(value_error(
+            "Grain universe factors must remain distinct and ordered.",
+        ));
+    }
     let rules: Vec<_> = facts
         .iter()
         .map(|fact| {
             let rule = ProjectCompiledGrainDependencyRule {
                 fact: fact.clone(),
-                lhs_mask: _factor_mask(&positions, &fact.determinants),
-                rhs_mask: _factor_mask(&positions, &fact.dependents),
+                lhs_mask: _factor_mask(&positions, &fact.determinants)?,
+                rhs_mask: _factor_mask(&positions, &fact.dependents)?,
             };
-            rule.__post_init__();
-            Arc::new(rule)
+            if rule.lhs_mask.is_zero()
+                || rule.rhs_mask.is_zero()
+                || !rule.lhs_mask.and(&rule.rhs_mask).is_zero()
+            {
+                return Err(value_error(
+                    "Compiled grain masks must be non-trivial and disjoint.",
+                ));
+            }
+            Ok(Arc::new(rule))
         })
-        .collect();
+        .collect::<Result<_, PyError>>()?;
     let incidents = _rule_incidents(&rules, universe.factors.len() as i64);
-    Arc::new(ProjectGrainDependencyIndex {
+    Ok(Arc::new(ProjectGrainDependencyIndex {
         universe: universe.clone(),
         facts: facts.to_vec(),
         positions,
         rules,
         incidents,
-    })
+    }))
 }
 
 /// py: `_project/project_grain.py:534`
@@ -734,22 +760,30 @@ impl ProjectGrainFactorSet {
     pub fn new(
         universe: &Arc<ProjectGrainFactorUniverse>,
         factors: Vec<ProjectGrainFactorIdentity>,
-    ) -> Arc<Self> {
-        let mask = _factor_mask(&_factor_positions(universe), &factors);
-        if !factors.iter().eq(universe
-            .factors
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| mask.has(*position))
-            .map(|(_, factor)| &factor.identity))
-        {
-            panic!("ValueError: Grain factor set must follow exact universe order.");
-        }
-        Arc::new(Self {
+    ) -> Result<Arc<Self>, PyError> {
+        let mask = _factor_mask(&_factor_positions(universe), &factors)?;
+        let set = Self {
             universe: universe.clone(),
             factors,
             mask,
-        })
+        };
+        if !set.matches_mask() {
+            return Err(value_error(
+                "Grain factor set must follow exact universe order.",
+            ));
+        }
+        Ok(Arc::new(set))
+    }
+
+    pub fn matches_mask(&self) -> bool {
+        self.mask.count() as usize == self.factors.len()
+            && self.factors.iter().eq(self
+                .universe
+                .factors
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| self.mask.has(*position))
+                .map(|(_, factor)| &factor.identity))
     }
 }
 
@@ -757,9 +791,11 @@ impl ProjectGrainFactorSet {
 pub fn grain_dependency_closure(
     index: &Arc<ProjectGrainDependencyIndex>,
     seed: &Arc<ProjectGrainFactorSet>,
-) -> Arc<ProjectGrainFactorSet> {
+) -> Result<Arc<ProjectGrainFactorSet>, PyError> {
     if !Arc::ptr_eq(&seed.universe, &index.universe) {
-        panic!("ValueError: Grain closure requires one exact local universe.");
+        return Err(value_error(
+            "Grain closure requires one exact local universe.",
+        ));
     }
     let size = index.universe.factors.len();
     let mut closure_mask = seed.mask.clone();
@@ -769,18 +805,30 @@ pub fn grain_dependency_closure(
         .map(|rule| rule.lhs_mask.count())
         .collect();
     let mut fired = vec![false; index.rules.len()];
+    let invalid = || value_error("Grain closure requires the complete local dependency index.");
+    if index.incidents.len() != size || index.positions.len() != size || !seed.matches_mask() {
+        return Err(invalid());
+    }
     let mut pending: VecDeque<usize> = seed
         .factors
         .iter()
-        .map(|factor| index.positions[factor] as usize)
-        .collect();
+        .map(|factor| {
+            index
+                .positions
+                .get(factor)
+                .and_then(|&p| usize::try_from(p).ok())
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<_, _>>()?;
     while let Some(position) = pending.pop_front() {
-        for rule_position in &index.incidents[position] {
+        for rule_position in index.incidents.get(position).ok_or_else(invalid)? {
             let rule_position = *rule_position as usize;
-            if fired[rule_position] {
+            if *fired.get(rule_position).ok_or_else(invalid)? {
                 continue;
             }
-            unsatisfied[rule_position] -= 1;
+            unsatisfied[rule_position] = unsatisfied[rule_position]
+                .checked_sub(1)
+                .ok_or_else(invalid)?;
             if unsatisfied[rule_position] != 0 {
                 continue;
             }
@@ -1300,15 +1348,24 @@ impl ProjectGrainOriginSet {
 impl ProjectGrainOriginAuthority for ProjectGrainOriginSet {}
 
 /// py: `_project/project_grain.py:1124`
-pub fn _empty_dependency_index(
-    factors: Vec<Arc<ProjectGrainDomainFactor>>,
-) -> (
-    Arc<ProjectGrainFactorUniverse>,
-    Arc<ProjectGrainDependencyIndex>,
-) {
-    let universe = ProjectGrainFactorUniverse::new(factors);
-    let index = _compile_grain_dependency_index(&universe, &[]);
-    (universe, index)
+// An origin has zero or one factor and no dependencies. No collision or
+// foreign dependency is possible before the first join.
+fn _empty_dependency_index(
+    factor: Option<ProjectGrainFactorIdentity>,
+) -> Arc<ProjectGrainDependencyIndex> {
+    let universe = Arc::new(ProjectGrainFactorUniverse {
+        factors: factor
+            .into_iter()
+            .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
+            .collect(),
+    });
+    Arc::new(ProjectGrainDependencyIndex {
+        positions: _factor_positions(&universe),
+        incidents: vec![Vec::new(); universe.factors.len()],
+        universe,
+        facts: Vec::new(),
+        rules: Vec::new(),
+    })
 }
 
 fn _concrete_origin(
@@ -1325,15 +1382,10 @@ fn _concrete_origin(
         operator,
     };
     identity.__post_init__();
-    let (universe, dependency_index) = _empty_dependency_index(
-        factor
-            .into_iter()
-            .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
-            .collect(),
-    );
+    let dependency_index = _empty_dependency_index(factor);
     let basis = ProjectGrainBasis {
         state,
-        universe,
+        universe: dependency_index.universe.clone(),
         dependencies: Vec::new(),
         dependency_index,
         witness,

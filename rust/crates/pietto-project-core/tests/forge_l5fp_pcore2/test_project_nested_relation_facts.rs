@@ -412,10 +412,11 @@ fn key_facts(stages: &mut Stages, semantic: &Arc<ProjectSemanticResult>) -> KeyF
     use pietto_project_core::_project::project_row_keys::build_project_row_keys;
     use pietto_project_core::_project::project_value_fds::build_project_value_fds;
 
-    let keys = build_project_row_keys(&stages.ast, semantic);
-    let fds = build_project_value_fds(&keys);
+    let keys = build_project_row_keys(&stages.ast, semantic).expect("bind row keys");
+    let fds = build_project_value_fds(&keys).expect("derive functional dependencies");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
         build_project_completed_semantic_result(&mut stages.ast, semantic)
+            .expect("complete project")
     else {
         panic!("not concrete")
     };

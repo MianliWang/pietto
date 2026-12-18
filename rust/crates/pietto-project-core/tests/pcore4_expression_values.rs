@@ -130,7 +130,12 @@ fn expression_values_match_the_oracle() {
             .collect();
         let root = int(field(&record, "root").expect("a root")) as usize;
         let mut memo = HashMap::new();
-        let actual = expression_values(&root, &mut |node: &usize| shapes[*node].clone(), &mut memo);
+        let actual = expression_values(
+            &root,
+            &mut |node: &usize| Ok(shapes[*node].clone()),
+            &mut memo,
+        )
+        .expect("valid expression");
         let held: BTreeSet<(usize, i64)> = _held(&[memo[&root].clone()]).into_iter().collect();
         let expected = values(field(&record, "values").expect("values"));
         let expected_held: BTreeSet<(usize, i64)> = items(field(&record, "held").expect("held"))
@@ -146,4 +151,81 @@ fn expression_values_match_the_oracle() {
     }
     eprintln!("expression_values: {equal}/{total} equal");
     assert_eq!(equal, total);
+}
+
+#[test]
+fn expression_values_reject_cycles_and_missing_operands_but_reuse_shared_values() {
+    let mut memo = HashMap::new();
+    let mut visits = 0;
+    let cycle = expression_values(
+        &0usize,
+        &mut |node| {
+            visits += 1;
+            Ok(Shape::Pass(1 - *node))
+        },
+        &mut memo,
+    )
+    .unwrap_err();
+    assert_eq!(visits, 2);
+    assert_eq!(cycle.kind, pyvalue::PyErrorKind::ValueError);
+    assert_eq!(cycle.message, "Cyclic aggregate expression evidence.");
+    assert!(memo.is_empty());
+
+    for (role, children) in [("comparison", vec![1]), ("not", vec![])] {
+        let missing = expression_values(
+            &0,
+            &mut |node| {
+                Ok(if *node == 0 {
+                    Shape::Operation(role, "==".to_owned(), children.clone())
+                } else {
+                    Shape::Unknown
+                })
+            },
+            &mut memo,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind, pyvalue::PyErrorKind::ValueError);
+        assert_eq!(
+            missing.message,
+            "Invalid operand count in aggregate evidence."
+        );
+        assert!(!memo.contains_key(&0));
+    }
+    memo.clear();
+    let mut reads = 0;
+    let result = expression_values(
+        &0,
+        &mut |node| {
+            Ok(if *node == 0 {
+                Shape::Operation("comparison", "==".to_owned(), vec![1, 1])
+            } else {
+                reads += 1;
+                Shape::Literal(Literal::Int(IntConst::from_decimal("7")))
+            })
+        },
+        &mut memo,
+    )
+    .expect("repeated operand");
+    assert_eq!(result, BTreeSet::from([Atom::Bool(true)]));
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn expression_values_walk_a_deep_chain_once() {
+    let depth = 8192usize;
+    let mut calls = 0;
+    let answer = expression_values(
+        &depth,
+        &mut |node| {
+            calls += 1;
+            Ok(match *node {
+                0 => Shape::Literal(Literal::Bool(true)),
+                n => Shape::Pass(n - 1),
+            })
+        },
+        &mut HashMap::new(),
+    )
+    .expect("deep expression");
+    assert_eq!(answer, BTreeSet::from([Atom::Bool(true)]));
+    assert_eq!(calls, depth + 1);
 }

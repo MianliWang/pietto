@@ -274,7 +274,9 @@ pub fn roots_with_other(
             assert!(parsed.ok(), "{name}: {:?}", parsed.diagnostics);
             let semantic =
                 build_empty_project_semantic_result(&mut ast, &parsed).expect("semantic");
-            let completed = match build_project_completed_semantic_result(&mut ast, &semantic) {
+            let completed = match build_project_completed_semantic_result(&mut ast, &semantic)
+                .expect("complete project")
+            {
                 ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(c) => c,
                 _ => panic!("{name}: not concrete"),
             };

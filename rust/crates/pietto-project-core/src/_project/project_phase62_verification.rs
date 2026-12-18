@@ -12,7 +12,7 @@
 )] // Python names kept (RS-6)
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -465,9 +465,13 @@ pub fn _determination_valid(determination: &Arc<ProjectFactGrainDetermination>) 
     )) {
         return false;
     }
-    let expected = grain_dependency_closure(&determination.index, &determination.seed);
+    let Ok(expected) = grain_dependency_closure(&determination.index, &determination.seed) else {
+        return false;
+    };
     let proven = expected.mask.covers(&determination.requested.mask);
-    determination.closure.factors == expected.factors
+    determination.requested.matches_mask()
+        && determination.closure.mask == expected.mask
+        && determination.closure.factors == expected.factors
         && determination.status
             == if proven {
                 ProjectFactGrainDirectionStatus::Proven
@@ -477,7 +481,7 @@ pub fn _determination_valid(determination: &Arc<ProjectFactGrainDetermination>) 
 }
 
 /// py: `_project/project_phase62_verification.py:435`
-pub fn _comparison_valid(comparison: &Arc<ProjectFactGrainComparison>) -> bool {
+fn _comparison_valid(comparison: &Arc<ProjectFactGrainComparison>) -> bool {
     if !(Arc::ptr_eq(&comparison.left_to_right.index, &comparison.index)
         && Arc::ptr_eq(&comparison.right_to_left.index, &comparison.index)
         && _determination_valid(&comparison.left_to_right)
@@ -526,7 +530,8 @@ pub fn _verify_multifact_localities(
     let regions = &root.join_regions.regions;
     let mut valid = root.non_concrete_regions.len() == regions.len();
     if !valid {
-        panic!("ValueError: zip() arguments have different lengths");
+        _record(issues, locality_kind, None);
+        return;
     }
     for (subject, region) in root.non_concrete_regions.iter().zip(regions) {
         let identifiable: Vec<_> = root
@@ -573,16 +578,36 @@ pub fn _verify_multifact_alignments(
     root: &Arc<ProjectMultiFactAnalysis>,
     issues: &mut Vec<Arc<ProjectPhase62VerificationIssue>>,
 ) {
+    if root.home_localities.len() != root.facts.len() {
+        _record(
+            issues,
+            ProjectPhase62VerificationIssueKind::MultifactAlignment,
+            None,
+        );
+        return;
+    }
     let expected_home_pairs = _expected_home_pairs(root);
+    // All pairs in a context share the index. Check each index against
+    // its authority once, and the actual two endpoints on every pair.
+    let mut verified = HashSet::new();
     let valid = root.home_alignments.len() == expected_home_pairs.len()
         && root.home_alignments.iter().zip(&expected_home_pairs).all(
             |(alignment, (left, right))| {
+                let Some(comparison) = alignment.grain_comparison.as_ref() else {
+                    return false;
+                };
+                let authority = &left.contextual_grain.authority;
+                let index = &comparison.index;
                 Arc::ptr_eq(&alignment.left, left)
                     && Arc::ptr_eq(&alignment.right, right)
-                    && alignment
-                        .grain_comparison
-                        .as_ref()
-                        .is_some_and(_comparison_valid)
+                    && Arc::ptr_eq(&comparison.left, &left.contextual_grain)
+                    && Arc::ptr_eq(&comparison.right, &right.contextual_grain)
+                    && Arc::ptr_eq(authority, &right.contextual_grain.authority)
+                    && (!verified.insert((Arc::as_ptr(authority), Arc::as_ptr(index)))
+                        || (_same_arcs(&index.universe.factors, &authority.factors)
+                            && _same_arcs(&index.facts, &authority.dependencies)
+                            && index.matches_facts()))
+                    && _comparison_valid(comparison)
                     && alignment.structural == ProjectMultiFactStructuralAlignment::ExactlyAligned
                     && alignment.multiplicity_risks.is_empty()
                     && alignment.requirements.is_empty()

@@ -102,7 +102,7 @@ pub fn completed(
     files: &[(&str, &str)],
 ) -> (Ast, Arc<ProjectConcreteCompletedSemanticResult>) {
     let (mut ast, semantic) = semantic(name, files);
-    match build_project_completed_semantic_result(&mut ast, &semantic) {
+    match build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project") {
         ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) => {
             (ast, completed)
         }

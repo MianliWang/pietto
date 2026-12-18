@@ -2031,7 +2031,7 @@ impl Portable for pietto_project_core::_project::project_joined_row_semantics::P
 impl Portable for pietto_project_core::_project::project_multifact::ProjectCurrentMultiFactRegion {
     fn type_key(&self) -> &'static str { "pietto_project_core::_project::project_multifact::ProjectCurrentMultiFactRegion" }
     fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok("project_current_multi_fact_region") }
-    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("actual_candidates", &self.actual_candidates)?]) }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("actual_candidates", &self.evidence().map_err(|_| super::issue(super::RuntimeIssue::Correspondence))?.actual_candidates)?]) }
 }
 impl Portable for pietto_project_core::_project::project_grain::ProjectGrainFactorSet {
     fn type_key(&self) -> &'static str { "pietto_project_core::_project::project_grain::ProjectGrainFactorSet" }

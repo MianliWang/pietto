@@ -102,7 +102,7 @@ fn test_unknown_full_grain_reaches_a_typed_aggregate_safety_terminal() {
         diagnostics: a.diagnostics.clone(),
         post_aggregate: (),
     };
-    assert_py_err!(py_panic(|| forged.__post_init__()), ValueError, "exact");
+    assert_py_err!(forged.__post_init__(), ValueError, "exact");
 }
 
 /// tests/test_ir_join_null_extensions.py::test_outer_current_binary_rejects_foreign_side_condition_and_allocation_roots

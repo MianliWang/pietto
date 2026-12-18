@@ -135,11 +135,23 @@ fn test_joined_binding_scope_rejects_ordinary_and_foreign_roots() {
     let foreign = joined_environment(&foreign, "profile_join");
 
     assert_py_err!(
-        py_panic(|| build_project_joined_scalar_binding_environment(&ordinary)),
+        build_project_joined_scalar_binding_environment(&ordinary),
         TypeError,
         "verified joined row source"
     );
     assert!(!Arc::ptr_eq(&local.region, &foreign.region));
+    let left = binding(&local, "profile");
+    let other = binding(&foreign, "profile");
+    let introduction = local
+        .region
+        .introduction(&left.binding)
+        .expect("same binding");
+    assert!(Arc::ptr_eq(&introduction, &left.introduction_use));
+    assert_py_err!(
+        local.region.introduction(&other.binding),
+        ValueError,
+        "exact binding membership"
+    );
     let expression = stages.ast.push(DottedNameExpr {
         span: Span {
             path: Some(Arc::new(pyvalue::PyStr::from("slice4.pietto"))),
@@ -175,9 +187,5 @@ fn test_joined_binding_scope_rejects_ordinary_and_foreign_roots() {
         introduction_use: binding(&foreign, "profile").introduction_use.clone(),
         fields: visible.fields.clone(),
     };
-    assert_py_err!(
-        py_panic(|| forged.__post_init__()),
-        ValueError,
-        "JOIN provenance"
-    );
+    assert_py_err!(forged.__post_init__(), ValueError, "JOIN provenance");
 }

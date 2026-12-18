@@ -4941,7 +4941,7 @@ pub fn _current_factor_set_valid(
 ) -> bool {
     Arc::ptr_eq(&value.universe, &index.universe)
         && _same_objects(&value.factors, factors)
-        && value.mask == mf::_factor_set(index, factors).mask
+        && mf::_factor_set(index, factors).is_ok_and(|expected| value.mask == expected.mask)
 }
 
 /// py: `_project/project_query_block_ir_verification.py:3057`
@@ -4958,7 +4958,9 @@ pub fn _current_determination_valid(
     {
         return false;
     }
-    let expected = pg::grain_dependency_closure(index, &value.seed);
+    let Ok(expected) = pg::grain_dependency_closure(index, &value.seed) else {
+        return false;
+    };
     _current_factor_set_valid(&value.closure, index, &expected.factors)
         && value.status
             == if expected.mask.covers(&value.requested.mask) {
@@ -4980,7 +4982,8 @@ pub fn _current_comparison_valid(
         && Arc::ptr_eq(&value.index, index)
         && _current_determination_valid(&value.left_to_right, index, &left.factors, &right.factors)
         && _current_determination_valid(&value.right_to_left, index, &right.factors, &left.factors)
-        && pietto_project_core::_project::project_phase62_verification::_comparison_valid(value)
+        && value.status
+            == mf::_comparison_status(value.left_to_right.status, value.right_to_left.status)
 }
 
 /// py: `_project/project_query_block_ir_verification.py:3092`
@@ -4990,23 +4993,12 @@ pub fn _check_current_candidates(
     region: &Arc<mf::ProjectCurrentMultiFactRegion>,
 ) -> Result<(), PyError> {
     let final_ = &region.region.final_properties;
-    let (basis, index) = (&final_.relational.grain, &region.grain_index);
-    let expected_index = pg::_compile_grain_dependency_index(&index.universe, &basis.dependencies);
+    let evidence = region.evidence()?;
+    let (basis, index) = (&final_.relational.grain, &evidence.grain_index);
     if !(Arc::ptr_eq(&region.final_properties, final_)
         && _same_objects(&index.universe.factors, &basis.factors)
         && _same_objects(&index.facts, &basis.dependencies)
-        && index.positions == expected_index.positions
-        && index.rules.len() == expected_index.rules.len()
-        && index
-            .rules
-            .iter()
-            .zip(&expected_index.rules)
-            .all(|(actual, expected)| {
-                Arc::ptr_eq(&actual.fact, &expected.fact)
-                    && actual.lhs_mask == expected.lhs_mask
-                    && actual.rhs_mask == expected.rhs_mask
-            })
-        && index.incidents == expected_index.incidents)
+        && index.matches_facts())
     {
         return Err(value_error(
             "Current grain index lost its exact final authority.",
@@ -5014,21 +5006,21 @@ pub fn _check_current_candidates(
     }
     // `grounds`: an insertion-ordered dict keyed by the ordered factor tuple.
     let mut grounds: Vec<(Vec<ProjectGrainFactorIdentity>, Vec<_>)> = Vec::new();
-    for (kind, evidence, factors, allow_empty) in mf::current_candidate_grounds(&region.region) {
+    for (kind, evidence, factors, allow_empty) in mf::current_candidate_grounds(&region.region)? {
         if !factors.is_empty() || allow_empty {
-            let ordered = mf::_factor_set(index, &factors).factors.clone();
+            let ordered = mf::_factor_set(index, &factors)?.factors.clone();
             match grounds.iter_mut().find(|(key, _)| *key == ordered) {
                 Some((_, authorities)) => authorities.push((kind, evidence)),
                 None => grounds.push((ordered, vec![(kind, evidence)])),
             }
         }
     }
-    if region.actual_candidates.len() != grounds.len() {
+    if evidence.actual_candidates.len() != grounds.len() {
         return Err(value_error(
             "Current candidates must retain every factor bucket.",
         ));
     }
-    for (candidate, (factors, authorities)) in region.actual_candidates.iter().zip(&grounds) {
+    for (candidate, (factors, authorities)) in evidence.actual_candidates.iter().zip(&grounds) {
         if !(_current_factor_set_valid(&candidate.factors, index, factors)
             && candidate.authorities.len() == authorities.len()
             && candidate
@@ -5054,11 +5046,12 @@ pub fn _check_current_common(
 ) -> Result<(), PyError> {
     use mf::ProjectCommonGrainStatus as S;
     use pietto_project_core::_project::project_value_fds::Mask;
-    let (index, actual) = (&region.grain_index, &region.actual_candidates);
+    let evidence = region.evidence()?;
+    let (index, actual) = (&evidence.grain_index, &evidence.actual_candidates);
     let result = &pair.common_grain;
     let (left, right) = (&pair.left.contextual_grain, &pair.right.contextual_grain);
     let determinations =
-        mf::_candidate_determinations(index, &[left.clone(), right.clone()], actual);
+        mf::_candidate_determinations(index, &[left.clone(), right.clone()], actual)?;
     let mut positions = Vec::new();
     for (position, candidate) in actual.iter().enumerate() {
         let items = determinations
@@ -5071,7 +5064,7 @@ pub fn _check_current_common(
             positions.push(position);
         }
     }
-    let masks = mf::_candidate_dominator_masks(index, actual);
+    let masks = mf::_candidate_dominator_masks(index, actual)?;
     let common_mask = positions.iter().fold(Mask::default(), |mask, &position| {
         mask.or(&Mask::bit(position))
     });
@@ -5384,13 +5377,13 @@ pub fn _check_current_protections(
         let classes: Vec<_> = direct
             .iter()
             .map(|key| ja::_value_class_for_input_field(properties, &key.field_semantics))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let (seed, strict_keys, determinations, factors) = ja::resolved_group_protection(
             properties,
             &IntroductionUse::ProjectIRJoinInputUseOccurrence(introduction.clone()),
             &region.final_properties.relational.grain,
             &classes,
-        );
+        )?;
         if !(protection.input_filter.py_id() == view.filter_id
             && Arc::ptr_eq(&protection.input_properties, properties)
             && Arc::ptr_eq(&protection.introduction_use, introduction)
@@ -5427,11 +5420,11 @@ pub fn _current_orphan_dependencies(
     keys: &[ProjectJoinedAnyGroupKey],
     region: &Arc<mf::ProjectCurrentMultiFactRegion>,
     ast: &Ast,
-) -> Vec<Arc<pg::ProjectGrainDependencyFact>> {
+) -> Result<Vec<Arc<pg::ProjectGrainDependencyFact>>, PyError> {
     let arguments = &ast.get(aggregate.call).arguments;
     // Every Rust region JOIN is a `ProjectCurrentBinaryJoin`.
     if arguments.is_empty() || region.region.joins.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let input_filter = &aggregate.input_filter;
     let occurrences: Vec<_> = keys
@@ -5445,9 +5438,9 @@ pub fn _current_orphan_dependencies(
         .cloned()
         .collect();
     let groups = ja::_protection_members(&occurrences);
-    let mut grouped_holder = |target: ja::UseKey| -> bool {
-        groups.iter().any(|(properties, use_, direct, _)| {
-            Arc::as_ptr(use_) as ja::UseKey == target
+    let mut grouped_holder = |target: ja::UseKey| -> Result<bool, PyError> {
+        for (properties, use_, direct, _) in &groups {
+            if Arc::as_ptr(use_) as ja::UseKey == target
                 && ja::_grouped_nullable_key(
                     properties,
                     &direct
@@ -5455,17 +5448,21 @@ pub fn _current_orphan_dependencies(
                         .map(|key| {
                             ja::_value_class_for_input_field(properties, &key.field_semantics)
                         })
-                        .collect::<Vec<_>>(),
+                        .collect::<Result<Vec<_>, _>>()?,
                     &ja::_current_non_null_classes(input_filter, properties, use_),
                 )
-        })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     };
     let joins: Vec<_> = region
         .region
         .joins
         .iter()
         .map(|join| ja::_region_join(ast, &region.region, join))
-        .collect();
+        .collect::<Result<_, _>>()?;
     let mut unread = ja::current_unread(input_filter, arguments[0]);
     let mut held = ja::current_held(input_filter);
     ja::resolved_orphan_free_dependencies(
@@ -5568,9 +5565,9 @@ pub fn _check_current_aggregate_result(
     let region = readiness.multifact_region();
     let (basis, index) = (
         &region.final_properties.relational.grain,
-        &region.grain_index,
+        &region.evidence()?.grain_index,
     );
-    let definition = ja::_definition(input_filter);
+    let definition = ja::_definition(input_filter)?;
     let key_results: Vec<KeyR> = match result {
         A::ProjectConcreteJoinedAggregation(r) => r
             .group_keys
@@ -5712,7 +5709,7 @@ pub fn _check_current_aggregate_result(
             NameOrDotted::DottedNameExpr(id) => NameExprOrDottedNameExpr::DottedNameExpr(id),
         };
         let (resolutions, source_field, computed_key) =
-            ja::_direct_field_resolution(ast, input_filter, &expression, true);
+            ja::_direct_field_resolution(ast, input_filter, &expression, true)?;
         if actual.len() != resolutions.len()
             || actual
                 .iter()
@@ -5738,7 +5735,7 @@ pub fn _check_current_aggregate_result(
                     && resolutions.len() == 1
                     && _same_objects(
                         &k.field_dependencies,
-                        &ja::_let_field_dependencies(ast, input_filter, &k.let_value()),
+                        &ja::_let_field_dependencies(ast, input_filter, &k.let_value())?,
                     )
             }
         };
@@ -5773,7 +5770,7 @@ pub fn _check_current_aggregate_result(
                     &input_filter.namespace,
                     analysis.normalized_expression(),
                     &analysis.existence_values,
-                );
+                )?;
                 if sa::is_count_distinct_tuple(ast, call) {
                     for &member in &arguments[1..] {
                         dependencies.extend(ja::_resolved_field_dependencies(
@@ -5782,7 +5779,7 @@ pub fn _check_current_aggregate_result(
                             &input_filter.namespace,
                             member,
                             &[],
-                        ));
+                        )?);
                     }
                 }
                 dependencies
@@ -5837,7 +5834,7 @@ pub fn _check_current_aggregate_result(
         .iter()
         .flat_map(|protection| protection.protected_factors.iter().cloned())
         .collect();
-    let protected = ja::_ordered_factors(&basis.active, &protected_factors);
+    let protected = ja::_ordered_factors(&basis.active, &protected_factors)?;
     let computed = if view.grain_linkages.is_empty() {
         Vec::new()
     } else {
@@ -5855,7 +5852,7 @@ pub fn _check_current_aggregate_result(
                 )
             })
             .collect();
-        ja::computed_key_factors(basis, &reads)
+        ja::computed_key_factors(basis, &reads)?
     };
     let joins: Vec<_> = region
         .region
@@ -5889,7 +5886,7 @@ pub fn _check_current_aggregate_result(
             &aggregate.function_name,
             !ast.get(aggregate.call).arguments.is_empty(),
             &reads,
-        );
+        )?;
         let combined = ja::_ordered_factors(
             &basis.active,
             &arguments
@@ -5897,7 +5894,7 @@ pub fn _check_current_aggregate_result(
                 .chain(&protected)
                 .cloned()
                 .collect::<Vec<_>>(),
-        );
+        )?;
         if !(Arc::ptr_eq(&link.multifact_region, &region)
             && Arc::ptr_eq(&link.final_grain, basis)
             && _same_objects(&link.argument_factors, &arguments)
@@ -5911,10 +5908,10 @@ pub fn _check_current_aggregate_result(
         }
         let closure = ja::aggregate_closure(
             index,
-            &_current_orphan_dependencies(aggregate, &keys, &region, ast),
+            &_current_orphan_dependencies(aggregate, &keys, &region, ast)?,
             &link.combined_seed,
             &basis.active,
-        );
+        )?;
         let (context, full) = (&link.contextual_grain, &link.final_comparison.right);
         let state = if closure.factors.is_empty() {
             State::Global
@@ -5936,7 +5933,7 @@ pub fn _check_current_aggregate_result(
                 "Current aggregate contextual grain lost its closure proof.",
             ));
         }
-        let exposures = ja::resolved_multiplicity_exposures(&link.final_comparison, &joins);
+        let exposures = ja::resolved_multiplicity_exposures(&link.final_comparison, &joins)?;
         let (risks, requirements) = if exposures.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -8449,15 +8446,15 @@ mod compiled {
                                 }
                             }
                         }
-                        if indices.is_empty() {
-                            // Python's ValueError from the strength kernel.
-                            return Err(SchemaError::Python("ValueError"));
-                        }
                         let nullabilities: Vec<_> = indices
                             .iter()
                             .map(|i| actual.fields[*i as usize].effective_nullability)
                             .collect();
-                        candidates.push((indices, resolved_uniqueness_strength(&nullabilities)));
+                        candidates.push((
+                            indices,
+                            resolved_uniqueness_strength(&nullabilities)
+                                .map_err(|_| SchemaError::Python("ValueError"))?,
+                        ));
                     }
                     let keys = _frontier_key_signatures(&candidates);
                     let fds = key_fds(&keys, actual.value_classes.len(), Vec::new());
@@ -9005,15 +9002,13 @@ mod compiled {
         let producer = |address: &Address| {
             built
                 .get(address)
-                .unwrap_or_else(|| panic!("KeyError: compiled producer"))
-                .properties
-                .relational
-                .clone()
+                .map(|operator| operator.properties.relational.clone())
+                .ok_or(KEY_ERROR)
         };
         let parents = uses
             .iter()
             .map(|u| compiled_join_input_properties(&plain_records, &u.address, &producer))
-            .collect::<Vec<_>>();
+            .collect::<R<Vec<_>>>()?;
         let [left, right] =
             <[Props; 2]>::try_from(parents).map_err(|_| SchemaError::Python("ValueError"))?;
         let mut matched = Vec::new();
@@ -9397,13 +9392,11 @@ mod compiled {
             let producer = |address: &Address| {
                 built
                     .get(address)
-                    .unwrap_or_else(|| panic!("KeyError: compiled producer"))
-                    .properties
-                    .relational
-                    .clone()
+                    .map(|operator| operator.properties.relational.clone())
+                    .ok_or(KEY_ERROR)
             };
             for source in
-                compiled_local_reverse_sources(&plain(root), record, &left, &producer, refs)
+                compiled_local_reverse_sources(&plain(root), record, &left, &producer, refs)?
             {
                 if !source.is_empty() {
                     edges.push((right_active.clone(), images_of(0, &source)?));

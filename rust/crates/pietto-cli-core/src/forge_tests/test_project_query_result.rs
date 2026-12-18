@@ -81,7 +81,8 @@ fn test_explicit_project_cli_uses_completed_success_with_unchanged_text_and_json
     let mut ast = Ast::new();
     let semantic = semantic_at(&mut ast, &dir);
     assert!(!semantic.ok());
-    let completed = build_project_completed_semantic_result(&mut ast, &semantic);
+    let completed =
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
         completed
     else {
@@ -271,7 +272,7 @@ fn test_module_import_cycles_are_a_typed_terminal_in_builder_check_and_emit_sql(
     let mut ast = Ast::new();
     let semantic = semantic_at(&mut ast, &root);
     let ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(result) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         panic!("not a terminal")
     };

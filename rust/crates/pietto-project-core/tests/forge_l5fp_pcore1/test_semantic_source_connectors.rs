@@ -40,7 +40,10 @@ fn test_completed_source_scan_rejects_missing_module_script() {
     forged.modules[0] = Arc::new(module);
     let forged = Arc::new(forged);
     assert_py_err!(
-        forge::py_panic(|| build_project_completed_semantic_result(&mut one.ast, &forged)),
+        forge::py_panic(
+            || build_project_completed_semantic_result(&mut one.ast, &forged)
+                .expect("complete project")
+        ),
         ValueError,
         "exact module evidence|every module script"
     );
@@ -60,7 +63,7 @@ fn test_completed_nonpositive_modes_do_not_run_source_scan() {
         let semantic = Arc::new(forge::semantic_result(None, None, mode));
         let mut ast = pietto_ast::ast_nodes::Ast::new();
         let ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(result) =
-            build_project_completed_semantic_result(&mut ast, &semantic)
+            build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
         else {
             panic!("{mode:?}: not non-concrete")
         };

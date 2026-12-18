@@ -8818,16 +8818,13 @@ pub fn compiled_relational_properties(
                     }
                 }
             }
-            if selected.is_empty() {
-                // Python's ValueError from the strength kernel.
-                return Err(SchemaError::Python("ValueError"));
-            }
             let strength = resolved_uniqueness_strength(
                 &selected
                     .iter()
                     .map(|c| c.members[0].effective_nullability)
                     .collect::<Vec<_>>(),
-            );
+            )
+            .map_err(|_| SchemaError::Python("ValueError"))?;
             let key = ProjectIROutputCandidateKey {
                 output: row_output.clone(),
                 determinants: selected,
@@ -8868,21 +8865,19 @@ pub fn compiled_relational_properties(
             |address: &pietto_project_base::_project::project_compiled_schema::Address| {
                 built
                     .get(address)
-                    .unwrap_or_else(|| panic!("KeyError: compiled producer"))
-                    .properties
-                    .relational
-                    .clone()
+                    .map(|operator| operator.properties.relational.clone())
+                    .ok_or(_KEY_ERROR)
             };
         // shortcut: core's JOIN kernel reads plain records, so each JOIN copies the record map;
         // pass a shared copy if descriptions with many JOINs show up in profiles.
-        return Ok(compiled_join_properties(
+        return compiled_join_properties(
             &_plain_records(records),
             record,
             &row_output,
             &producer,
             &origins,
             references,
-        ));
+        );
     }
     if kind == "set" {
         let operands = _compiled_items(record.get("operands")?)?;

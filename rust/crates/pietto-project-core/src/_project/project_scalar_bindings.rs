@@ -1,7 +1,6 @@
 //! Mirror of `pietto._project.project_scalar_bindings` (`src/pietto/_project/project_scalar_bindings.py`, 269 lines; Pietto 191f0eed).
 //!
 //! Private Phase-63 authored JOIN binding and visible-field lookup authority.
-//! `raise ValueError(msg)` on an invariant is `panic!("ValueError: msg")`;
 //! `init=False` fields are computed by the `new` constructors.
 #![allow(
     clippy::too_many_arguments,
@@ -15,6 +14,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use crate::_project::model::{type_error, value_error};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
@@ -59,18 +59,24 @@ identity_eq!(
 pub fn _joined_environment_field(
     environment: &Arc<ProjectConcreteScalarEnvironment>,
     candidate: &Arc<ProjectScalarEnvironmentField>,
-) -> Arc<ProjectIRJoinedRowField> {
+) -> Result<Arc<ProjectIRJoinedRowField>, pyvalue::PyError> {
     if !environment
         .fields
         .iter()
         .any(|retained| Arc::ptr_eq(candidate, retained))
     {
-        panic!("ValueError: Visible field must belong to its exact scalar environment.");
+        return Err(value_error(
+            "Visible field must belong to its exact scalar environment.",
+        ));
     }
-    match &candidate.source_field {
+    Ok(match &candidate.source_field {
         ProjectScalarSourceField::ProjectIRJoinedRowField(source) => source.clone(),
-        _ => panic!("TypeError: Joined visibility requires exact joined field occurrences."),
-    }
+        _ => {
+            return Err(type_error(
+                "Joined visibility requires exact joined field occurrences.",
+            ));
+        }
+    })
 }
 
 /// py: `_project/project_scalar_bindings.py:39`
@@ -108,26 +114,33 @@ pub struct ProjectVisibleJoinedBinding {
 }
 impl ProjectVisibleJoinedBinding {
     /// py: line 78
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
         if !_binding_available(&self.scalar_environment, &self.binding) {
-            panic!("ValueError: Visible binding requires exact concrete authority.");
+            return Err(value_error(
+                "Visible binding requires exact concrete authority.",
+            ));
         }
         let mut ids: Vec<*const ProjectScalarEnvironmentField> =
             self.fields.iter().map(Arc::as_ptr).collect();
         ids.sort_unstable();
         ids.dedup();
         if ids.len() != self.fields.len() {
-            panic!("ValueError: Visible binding fields cannot repeat an occurrence.");
+            return Err(value_error(
+                "Visible binding fields cannot repeat an occurrence.",
+            ));
         }
         for item in &self.fields {
-            let source = _joined_environment_field(&self.scalar_environment, item);
+            let source = _joined_environment_field(&self.scalar_environment, item)?;
             if !Arc::ptr_eq(&source.introduction_use, &self.introduction_use) {
-                panic!("ValueError: Visible fields require exact JOIN provenance.");
+                return Err(value_error("Visible fields require exact JOIN provenance."));
             }
         }
         if !self.fields.is_sorted_by_key(|item| item.position) {
-            panic!("ValueError: Visible binding fields must retain final row order.");
+            return Err(value_error(
+                "Visible binding fields must retain final row order.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -145,11 +158,15 @@ pub struct ProjectJoinedScalarBindingEnvironment {
 }
 impl ProjectJoinedScalarBindingEnvironment {
     /// py: line 142 (`__post_init__`)
-    pub fn new(scalar_environment: Arc<ProjectConcreteScalarEnvironment>) -> Self {
+    pub fn new(
+        scalar_environment: Arc<ProjectConcreteScalarEnvironment>,
+    ) -> Result<Self, pyvalue::PyError> {
         let ProjectQueryBlockRowSource::ProjectCurrentJoinedRowSource(row_source) =
             &scalar_environment.row_source
         else {
-            panic!("TypeError: Joined bindings require a verified joined row source.");
+            return Err(type_error(
+                "Joined bindings require a verified joined row source.",
+            ));
         };
         let row_source = row_source.clone();
         let region = row_source.region.clone();
@@ -159,7 +176,9 @@ impl ProjectJoinedScalarBindingEnvironment {
             .iter()
             .any(|binding| !_binding_available(&scalar_environment, binding))
         {
-            panic!("ValueError: Concrete joined bindings require concrete ledger entries.");
+            return Err(value_error(
+                "Concrete joined bindings require concrete ledger entries.",
+            ));
         }
         let mut names: Vec<&str> = ledger
             .bindings
@@ -169,24 +188,26 @@ impl ProjectJoinedScalarBindingEnvironment {
         names.sort_unstable();
         names.dedup();
         if names.len() != ledger.bindings.len() {
-            panic!("ValueError: Concrete joined binding names must be unique.");
+            return Err(value_error("Concrete joined binding names must be unique."));
         }
         let scalar_fields = &scalar_environment.fields;
         let sources: Vec<Arc<ProjectIRJoinedRowField>> = scalar_fields
             .iter()
             .map(|item| _joined_environment_field(&scalar_environment, item))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let introductions: Vec<Arc<ProjectIRJoinInputUseOccurrence>> = ledger
             .bindings
             .iter()
             .map(|binding| region.introduction(binding))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let mut ids: Vec<*const ProjectIRJoinInputUseOccurrence> =
             introductions.iter().map(Arc::as_ptr).collect();
         ids.sort_unstable();
         ids.dedup();
         if ids.len() != introductions.len() {
-            panic!("ValueError: Authored bindings require distinct introduction uses.");
+            return Err(value_error(
+                "Authored bindings require distinct introduction uses.",
+            ));
         }
         let visible_bindings: Vec<Arc<ProjectVisibleJoinedBinding>> = ledger
             .bindings
@@ -204,10 +225,10 @@ impl ProjectJoinedScalarBindingEnvironment {
                         .map(|(item, _)| item.clone())
                         .collect(),
                 };
-                visible.__post_init__();
-                Arc::new(visible)
+                visible.__post_init__()?;
+                Ok(Arc::new(visible))
             })
-            .collect();
+            .collect::<Result<_, pyvalue::PyError>>()?;
         let is_visible = |item: &Arc<ProjectScalarEnvironmentField>| {
             visible_bindings
                 .iter()
@@ -235,13 +256,17 @@ impl ProjectJoinedScalarBindingEnvironment {
         if visible_fields.len() + hidden_fields.len() != scalar_fields.len()
             || visible_count != visible_fields.len()
         {
-            panic!("ValueError: Visible and hidden fields must exactly partition the row.");
+            return Err(value_error(
+                "Visible and hidden fields must exactly partition the row.",
+            ));
         }
         if !hidden_fields.is_empty() {
             // Every field of a current JOIN row is introduced by an authored binding.
-            panic!("ValueError: Hidden fields require non-terminal path provenance.");
+            return Err(value_error(
+                "Hidden fields require non-terminal path provenance.",
+            ));
         }
-        Self {
+        Ok(Self {
             scalar_environment,
             row_source,
             region,
@@ -249,7 +274,7 @@ impl ProjectJoinedScalarBindingEnvironment {
             bindings: visible_bindings,
             visible_fields,
             hidden_fields,
-        }
+        })
     }
 }
 
@@ -258,10 +283,10 @@ impl ProjectJoinedScalarBindingEnvironment {
 /// Build joined visibility only from one exact Slice-3 concrete environment.
 pub fn build_project_joined_scalar_binding_environment(
     scalar_environment: &Arc<ProjectConcreteScalarEnvironment>,
-) -> Arc<ProjectJoinedScalarBindingEnvironment> {
-    Arc::new(ProjectJoinedScalarBindingEnvironment::new(
+) -> Result<Arc<ProjectJoinedScalarBindingEnvironment>, pyvalue::PyError> {
+    Ok(Arc::new(ProjectJoinedScalarBindingEnvironment::new(
         scalar_environment.clone(),
-    ))
+    )?))
 }
 
 /// py: `_project/project_scalar_bindings.py:231`

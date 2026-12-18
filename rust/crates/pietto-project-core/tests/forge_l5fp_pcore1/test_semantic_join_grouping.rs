@@ -55,7 +55,8 @@ fn test_null_proof_visits_only_demanded_operands_in_order() {
         visits.push(ast.get(name).name.clone());
         (BTreeSet::from([Atom::Null, Atom::Value]), None)
     };
-    let values = written_values(&ast, ast.get(clause).expression, &mut leaf);
+    let values = written_values(&ast, ast.get(clause).expression, &mut |name| Ok(leaf(name)))
+        .expect("valid expression");
     // `a is None` reads whether `a` may be None; an empty list never reads its value, and
     // `in ()` is FALSE, so the whole condition is never TRUE.
     assert!(never_true(&values));
@@ -209,7 +210,7 @@ fn with_protections(
         group_protections,
         ..copy_aggregation(result)
     };
-    py_panic(|| forged.__post_init__(ast))
+    forged.__post_init__(ast)
 }
 
 /// `replace(protection, computed_keys=())`.
@@ -220,7 +221,7 @@ fn without_computed_keys(
         computed_keys: Vec::new(),
         ..copy_protection(protection)
     };
-    py_panic(|| forged.__post_init__()).map(|()| Arc::new(forged))
+    forged.__post_init__().map(|()| Arc::new(forged))
 }
 
 /// tests/test_semantic_join_grouping.py::test_computed_key_evidence_rejects_forged_sides
@@ -242,11 +243,7 @@ fn test_computed_key_evidence_rejects_forged_sides() {
         field_dependencies: band.field_dependencies[..1].to_vec(),
         value_type: band.value_type.clone(),
     };
-    assert_py_err!(
-        py_panic(|| forged.__post_init__(ast)),
-        ValueError,
-        "exact LET authority"
-    );
+    assert_py_err!(forged.__post_init__(ast), ValueError, "exact LET authority");
     assert_py_err!(
         without_computed_keys(&result.group_protections[1]),
         ValueError,
@@ -255,16 +252,29 @@ fn test_computed_key_evidence_rejects_forged_sides() {
     let [linkage] = &result.grain_linkages[..] else {
         panic!("one grain linkage")
     };
+    let evidence = linkage
+        .multifact_region
+        .evidence()
+        .expect("checked JOIN region");
+    let factor = &linkage.final_grain.active[0];
+    assert_py_err!(
+        pietto_project_core::_project::project_multifact::_factor_set(
+            &evidence.grain_index,
+            &[factor.clone(), factor.clone()]
+        ),
+        ValueError,
+        "exact comparison universe"
+    );
     let forged_linkage = ProjectJoinedAggregateGrainLinkage {
         computed_key_factors: Vec::new(),
         ..copy_linkage(linkage)
     };
-    let outcome = py_panic(|| forged_linkage.__post_init__(ast)).and_then(|()| {
+    let outcome = forged_linkage.__post_init__(ast).and_then(|()| {
         let forged = ProjectConcreteJoinedAggregation {
             grain_linkages: vec![Arc::new(forged_linkage)],
             ..copy_aggregation(&result)
         };
-        py_panic(|| forged.__post_init__(ast))
+        forged.__post_init__(ast)
     });
     assert_py_err!(outcome, ValueError, "exact source order");
     // The concrete stage re-derives every side's record from the keys: a dropped, reordered or
@@ -384,7 +394,7 @@ fn test_collection_preserves_exact_current_tail_order_and_base_ledger() {
         };
         let ast = &mut built.one.ast;
         assert_py_err!(
-            py_panic(|| build_project_joined_aggregation(ast, &filters, &copy)),
+            build_project_joined_aggregation(ast, &filters, &copy),
             ValueError,
             "exact Slice-8 membership"
         );
@@ -407,17 +417,13 @@ fn test_evidence_carriers_reject_forged_protection_grain_pair_and_output() {
         protected_factors: Vec::new(),
         ..copy_protection(&absorbed.group_protections[0])
     };
-    assert_py_err!(
-        py_panic(|| protection.__post_init__()),
-        ValueError,
-        "proven STRICT key"
-    );
+    assert_py_err!(protection.__post_init__(), ValueError, "proven STRICT key");
     let linkage = ProjectJoinedAggregateGrainLinkage {
         argument_factors: Vec::new(),
         ..copy_linkage(&absorbed.grain_linkages[0])
     };
     assert_py_err!(
-        py_panic(|| linkage.__post_init__(ast)),
+        linkage.__post_init__(ast),
         ValueError,
         "exact Phase-62 roots"
     );
@@ -434,7 +440,7 @@ fn test_evidence_carriers_reject_forged_protection_grain_pair_and_output() {
         requirements: pair.requirements.clone(),
     };
     assert_py_err!(
-        py_panic(|| pair.__post_init__()),
+        pair.__post_init__(),
         ValueError,
         "replay exact grain evidence"
     );

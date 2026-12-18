@@ -1468,8 +1468,11 @@ pub fn build_project_joined_tail(
     filter_set: &std::sync::Arc<
         crate::_project::project_joined_row_filter::ProjectJoinedRowFilterSet,
     >,
-) -> std::sync::Arc<crate::_project::project_joined_qualify::ProjectJoinedQualifySet> {
-    let aggregations = build_project_joined_aggregations(ast, filter_set);
-    let windows = build_project_joined_window_stages(ast, &aggregations);
-    build_project_joined_qualifies(ast, &windows)
+) -> Result<
+    std::sync::Arc<crate::_project::project_joined_qualify::ProjectJoinedQualifySet>,
+    pyvalue::PyError,
+> {
+    let aggregations = build_project_joined_aggregations(ast, filter_set)?;
+    let windows = build_project_joined_window_stages(ast, &aggregations)?;
+    Ok(build_project_joined_qualifies(ast, &windows))
 }

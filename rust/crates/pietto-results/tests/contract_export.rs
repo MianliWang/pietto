@@ -220,7 +220,7 @@ fn run(case: &Value) -> Vec<String> {
     let (mut ast, parsed) = parse_result(case);
     let semantic = build_empty_project_semantic_result(&mut ast, &parsed).expect("semantics");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         return vec!["non-concrete".to_owned()];
     };

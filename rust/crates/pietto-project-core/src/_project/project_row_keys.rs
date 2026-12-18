@@ -1,7 +1,7 @@
-//! Mirror of `pietto._project.project_row_keys` (`src/pietto/_project/project_row_keys.py`, 1471 lines; Pietto 191f0eed).
-//!
-//! Python's exact-type checks (`TypeError`) hold by construction; value invariants
-//! (`ValueError`) panic with the Python message (blueprint 2.5).
+//! Validate authored UNIQUE declarations and bind them to their exact source outputs.
+//! Missing or ambiguous user facts remain non-concrete subjects. Corrupt internal
+//! evidence fails construction before the candidate key frontier is published.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -27,7 +27,7 @@ use pietto_semantic::semantic::shapes::check_shape_structures;
 use crate::_project::model::{
     ProjectDeclarationOccurrenceIdentity, ProjectModuleRowFieldIdentity,
     ProjectRelationRowSchemaStatus, ProjectRowField, ProjectRowFieldNullability,
-    ProjectSemanticResult, ProjectSymbolKind,
+    ProjectSemanticResult, ProjectSymbolKind, type_error, value_error,
 };
 use crate::_project::module_attribution::{
     _declaration_identity, ProjectModuleAttributionFactSet, ProjectModuleSourceFieldOrigin,
@@ -41,6 +41,7 @@ use crate::_project::module_resolution::{
 use crate::_project::module_semantic_fact_preservation::ProjectModuleRelationSemanticFacts;
 use crate::_project::project_ir::py_eq;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
+use pyvalue::PyError;
 
 /// py: `_project/project_row_keys.py:44`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,15 +93,20 @@ pub struct ProjectExactRowOutputConstraintScope {
 py_eq!(ProjectExactRowOutputConstraintScope; hash; kind, owner);
 impl ProjectExactRowOutputConstraintScope {
     /// py: line 65
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.kind != ProjectRelationshipConstraintScopeKind::UnconditionalOnExactRowOutput {
-            panic!("ValueError: Slice 3 constructs only exact-row-output scope.");
+            return Err(value_error(
+                "Slice 3 constructs only exact-row-output scope.",
+            ));
         }
         if _declaration_identity(&self.relation.owner) != self.owner
             || self.relation.state.status != ProjectRelationRowSchemaStatus::Concrete
         {
-            panic!("ValueError: Constraint scope must bind one concrete exact output.");
+            return Err(value_error(
+                "Constraint scope must bind one concrete exact output.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -179,18 +185,22 @@ impl Ord for ProjectRowUniquenessStrength {
 /// py: `_project/project_row_keys.py:110`
 pub fn resolved_uniqueness_strength(
     nullabilities: &[ProjectRowFieldNullability],
-) -> ProjectRowUniquenessStrength {
+) -> Result<ProjectRowUniquenessStrength, PyError> {
     if nullabilities.is_empty() {
-        panic!("ValueError: Uniqueness strength requires exact determinant nullabilities.");
+        return Err(value_error(
+            "Uniqueness strength requires exact determinant nullabilities.",
+        ));
     }
-    if nullabilities
-        .iter()
-        .all(|value| *value == ProjectRowFieldNullability::NonNull)
-    {
-        ProjectRowUniquenessStrength::Strict
-    } else {
-        ProjectRowUniquenessStrength::Lax
-    }
+    Ok(
+        if nullabilities
+            .iter()
+            .all(|value| *value == ProjectRowFieldNullability::NonNull)
+        {
+            ProjectRowUniquenessStrength::Strict
+        } else {
+            ProjectRowUniquenessStrength::Lax
+        },
+    )
 }
 
 /// py: `_project/project_row_keys.py:127`
@@ -418,48 +428,53 @@ impl Ord for ProjectRowKeyFailureReason {
 }
 
 /// py: `_project/project_row_keys.py:179`
-pub fn _require_position(value: i64, label: &str) {
+pub fn _require_position(value: i64, label: &str) -> Result<(), PyError> {
     if value < 0 {
-        panic!("ValueError: {label} must be an exact non-negative position.");
+        return Err(value_error(&format!(
+            "{label} must be an exact non-negative position."
+        )));
     }
+    Ok(())
 }
 
 /// py: `_project/project_row_keys.py:184`
 pub fn _source_resolution_outcome(
     issues: &[Arc<ProjectTypeSourceResolutionIssue>],
-) -> (ProjectRowKeyConstructionState, ProjectRowKeyFailureReason) {
+) -> Result<(ProjectRowKeyConstructionState, ProjectRowKeyFailureReason), PyError> {
     if issues.is_empty() {
-        panic!("ValueError: Unresolved source Shape requires exact resolution issues.");
+        return Err(value_error(
+            "Unresolved source Shape requires exact resolution issues.",
+        ));
     }
     if issues
         .iter()
         .any(|issue| _AMBIGUOUS_SOURCE_STATUSES.contains(&issue.status))
     {
-        return (
+        return Ok((
             ProjectRowKeyConstructionState::Ambiguous,
             ProjectRowKeyFailureReason::AmbiguousSourceShape,
-        );
+        ));
     }
     if issues
         .iter()
         .any(|issue| _BLOCKED_SOURCE_STATUSES.contains(&issue.status))
     {
-        return (
+        return Ok((
             ProjectRowKeyConstructionState::Blocked,
             ProjectRowKeyFailureReason::BlockedSourceShape,
-        );
+        ));
     }
-    (
+    Ok((
         ProjectRowKeyConstructionState::Unknown,
         ProjectRowKeyFailureReason::UnresolvedSourceShape,
-    )
+    ))
 }
 
 /// py: `_project/project_row_keys.py:206`
 pub fn _source_row_outcome(
     status: ProjectRelationRowSchemaStatus,
-) -> (ProjectRowKeyConstructionState, ProjectRowKeyFailureReason) {
-    match status {
+) -> Result<(ProjectRowKeyConstructionState, ProjectRowKeyFailureReason), PyError> {
+    Ok(match status {
         ProjectRelationRowSchemaStatus::Unknown => (
             ProjectRowKeyConstructionState::Unknown,
             ProjectRowKeyFailureReason::UnknownSourceRow,
@@ -473,9 +488,11 @@ pub fn _source_row_outcome(
             ProjectRowKeyFailureReason::BlockedSourceRow,
         ),
         ProjectRelationRowSchemaStatus::Concrete => {
-            panic!("ValueError: Concrete source rows cannot produce a source-state terminal.")
+            return Err(value_error(
+                "Concrete source rows cannot produce a source-state terminal.",
+            ));
         }
-    }
+    })
 }
 
 /// py: `_project/project_row_keys.py:229`
@@ -486,11 +503,12 @@ pub struct ProjectUniqueDeclarationIdentity {
 }
 impl ProjectUniqueDeclarationIdentity {
     /// py: line 235
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.shape.identity.declaration_kind != ProjectSymbolKind::Shape {
-            panic!("TypeError: UNIQUE identity requires a Shape occurrence.");
+            return Err(type_error("UNIQUE identity requires a Shape occurrence."));
         }
-        _require_position(self.shape_item_position, "UNIQUE shape-item position");
+        _require_position(self.shape_item_position, "UNIQUE shape-item position")?;
+        Ok(())
     }
 }
 
@@ -505,13 +523,17 @@ pub struct ProjectUniqueDeclarationOccurrence {
 py_eq!(ProjectUniqueDeclarationOccurrence; identity, diagnostics);
 impl ProjectUniqueDeclarationOccurrence {
     /// py: line 256
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
         let OccDef::Definition(Definition::ShapeDef(shape)) = self.shape_occurrence.definition
         else {
-            panic!("ValueError: UNIQUE occurrence requires its exact owning Shape.");
+            return Err(value_error(
+                "UNIQUE occurrence requires its exact owning Shape.",
+            ));
         };
         if _declaration_identity(&self.shape_occurrence) != self.identity.shape {
-            panic!("ValueError: UNIQUE occurrence requires its exact owning Shape.");
+            return Err(value_error(
+                "UNIQUE occurrence requires its exact owning Shape.",
+            ));
         }
         if ast
             .get(shape)
@@ -519,15 +541,20 @@ impl ProjectUniqueDeclarationOccurrence {
             .get(self.identity.shape_item_position as usize)
             != Some(&ShapeItem::UniqueDef(self.unique))
         {
-            panic!("ValueError: UNIQUE occurrence must retain exact shape-item order.");
+            return Err(value_error(
+                "UNIQUE occurrence must retain exact shape-item order.",
+            ));
         }
         if self
             .diagnostics
             .iter()
             .any(|diagnostic| !_SHAPE_DIAGNOSTIC_CODES.contains(&diagnostic.code.as_str()))
         {
-            panic!("TypeError: UNIQUE diagnostics must retain exact semantic roots.");
+            return Err(type_error(
+                "UNIQUE diagnostics must retain exact semantic roots.",
+            ));
         }
+        Ok(())
     }
     /// py: line 279
     pub fn admitted(&self) -> bool {
@@ -545,19 +572,22 @@ impl ProjectRowUniquenessEvidenceIdentity {
     pub fn new(
         declaration: &Arc<ProjectUniqueDeclarationOccurrence>,
         source: &Arc<ProjectDeclarationOccurrence>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             declaration: declaration.identity.clone(),
             source: _declaration_identity(source),
         };
-        value.__post_init__();
-        Arc::new(value)
+        value.__post_init__()?;
+        Ok(Arc::new(value))
     }
     /// py: line 290
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.source.identity.declaration_kind != ProjectSymbolKind::Source {
-            panic!("TypeError: Evidence identity requires one Source occurrence.");
+            return Err(type_error(
+                "Evidence identity requires one Source occurrence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -573,8 +603,8 @@ pub struct ProjectUniqueDeterminantField {
 py_eq!(ProjectUniqueDeterminantField; hash; evidence_identity, determinant_position, source_origin);
 impl ProjectUniqueDeterminantField {
     /// py: line 309
-    pub fn __post_init__(&self, ast: &Ast) {
-        _require_position(self.determinant_position, "Determinant position");
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+        _require_position(self.determinant_position, "Determinant position")?;
         let name = &ast.get(self.field_def).name;
         if self.source_origin.shape_field.owner != self.evidence_identity.declaration.shape
             || self.source_origin.source_field.owner != self.evidence_identity.source
@@ -582,8 +612,11 @@ impl ProjectUniqueDeterminantField {
             || self.source_origin.source_field.name != *name
             || self.semantic_field.name != *name
         {
-            panic!("ValueError: Determinant field authorities must agree exactly.");
+            return Err(value_error(
+                "Determinant field authorities must agree exactly.",
+            ));
         }
+        Ok(())
     }
     /// py: line 330
     pub fn shape_field_identity(&self) -> Arc<ProjectModuleRowFieldIdentity> {
@@ -620,9 +653,11 @@ py_eq!(
 );
 impl ProjectRowUniquenessEvidence {
     /// py: line 370
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
         if self.declaration.identity != self.identity.declaration || !self.declaration.admitted() {
-            panic!("ValueError: Row uniqueness evidence requires admitted UNIQUE.");
+            return Err(value_error(
+                "Row uniqueness evidence requires admitted UNIQUE.",
+            ));
         }
         let source_occurrence = &self.source_shape_resolution.reference.owner;
         if _declaration_identity(source_occurrence) != self.identity.source
@@ -631,28 +666,34 @@ impl ProjectRowUniquenessEvidence {
                 &self.declaration.shape_occurrence,
             )
         {
-            panic!("ValueError: Evidence requires its exact source-to-Shape resolution.");
+            return Err(value_error(
+                "Evidence requires its exact source-to-Shape resolution.",
+            ));
         }
         if !Arc::ptr_eq(&self.source_semantic.owner, source_occurrence)
             || self.source_semantic.state.status != ProjectRelationRowSchemaStatus::Concrete
         {
-            panic!("ValueError: Evidence requires one concrete source row output.");
+            return Err(value_error(
+                "Evidence requires one concrete source row output.",
+            ));
         }
         if self.scope.owner != self.identity.source
             || !Arc::ptr_eq(&self.scope.relation, &self.source_semantic)
             || self.scope.kind
                 != ProjectRelationshipConstraintScopeKind::UnconditionalOnExactRowOutput
         {
-            panic!("ValueError: Evidence requires exact unconditional source scope.");
+            return Err(value_error(
+                "Evidence requires exact unconditional source scope.",
+            ));
         }
         if self.determinants.is_empty() {
-            panic!("TypeError: Row uniqueness evidence requires determinants.");
+            return Err(type_error("Row uniqueness evidence requires determinants."));
         }
         let unique = ast.get(self.declaration.unique);
         let OccDef::Definition(Definition::ShapeDef(shape)) =
             self.declaration.shape_occurrence.definition
         else {
-            panic!("AssertionError");
+            return Err(value_error("Row key evidence requires its exact Shape."));
         };
         let shape_fields = ast.get(shape).fields();
         let schema = self
@@ -660,7 +701,7 @@ impl ProjectRowUniquenessEvidence {
             .state
             .schema
             .as_ref()
-            .expect("AssertionError");
+            .ok_or_else(|| value_error("A concrete source requires its row schema."))?;
         if self.determinants.len() != unique.field_names.len()
             || self
                 .determinants
@@ -679,7 +720,9 @@ impl ProjectRowUniquenessEvidence {
                             .is_some_and(|field| Arc::ptr_eq(field, &determinant.semantic_field))
                 })
         {
-            panic!("ValueError: Evidence must retain every exact authored determinant.");
+            return Err(value_error(
+                "Evidence must retain every exact authored determinant.",
+            ));
         }
         let determinant_ids: HashSet<_> = self
             .determinants
@@ -687,21 +730,28 @@ impl ProjectRowUniquenessEvidence {
             .map(|determinant| determinant.source_field_identity())
             .collect();
         if determinant_ids.len() != self.determinants.len() {
-            panic!("ValueError: Admitted UNIQUE cannot repeat determinant fields.");
+            return Err(value_error(
+                "Admitted UNIQUE cannot repeat determinant fields.",
+            ));
         }
         if self.null_policy != ProjectUniqueNullPolicy::NullsDistinct {
-            panic!("ValueError: Current authored UNIQUE uses NULLS_DISTINCT.");
+            return Err(value_error("Current authored UNIQUE uses NULLS_DISTINCT."));
         }
         let nullabilities: Vec<_> = self.determinants.iter().map(|d| d.nullability()).collect();
-        if self.strength != resolved_uniqueness_strength(&nullabilities) {
-            panic!("ValueError: Evidence strength must match exact nullability premises.");
+        if self.strength != resolved_uniqueness_strength(&nullabilities)? {
+            return Err(value_error(
+                "Evidence strength must match exact nullability premises.",
+            ));
         }
         if self.origin != ProjectConstraintEvidenceOrigin::AuthoredContract
             || self.trust != ProjectConstraintEvidenceTrust::Trusted
             || self.enforcement != ProjectConstraintEnforcementPosture::ModelContract
         {
-            panic!("ValueError: Slice 4 constructs only trusted authored model evidence.");
+            return Err(value_error(
+                "Slice 4 constructs only trusted authored model evidence.",
+            ));
         }
+        Ok(())
     }
     /// py: line 450
     pub fn state(&self) -> ProjectRowKeyConstructionState {
@@ -728,21 +778,25 @@ py_eq!(
 );
 impl ProjectNonConcreteRowUniquenessSubject {
     /// py: line 487
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         use ProjectRowKeyConstructionState as State;
         use ProjectRowKeyFailureReason as Reason;
         if !matches!(
             self.source.definition,
             OccDef::Definition(Definition::SourceDef(_))
         ) {
-            panic!("TypeError: Non-concrete row key requires a Source occurrence.");
+            return Err(type_error(
+                "Non-concrete row key requires a Source occurrence.",
+            ));
         }
         if self.state == State::Concrete {
-            panic!("ValueError: Non-concrete row key requires a terminal state.");
+            return Err(value_error(
+                "Non-concrete row key requires a terminal state.",
+            ));
         }
         let Some(declaration) = &self.declaration else {
             let (expected_state, expected_reason) =
-                _source_resolution_outcome(&self.resolution_issues);
+                _source_resolution_outcome(&self.resolution_issues)?;
             if self.identity.is_some()
                 || self.source_shape_resolution.is_some()
                 || self.source_semantic.is_some()
@@ -750,22 +804,28 @@ impl ProjectNonConcreteRowUniquenessSubject {
                 || self.state != expected_state
                 || self.reason != expected_reason
             {
-                panic!("ValueError: Unresolved source key must retain resolution roots.");
+                return Err(value_error(
+                    "Unresolved source key must retain resolution roots.",
+                ));
             }
             if self
                 .resolution_issues
                 .iter()
                 .any(|issue| issue.owning_module_path != self.source.identity.module_path)
             {
-                panic!("ValueError: Source resolution issues must be module-local.");
+                return Err(value_error(
+                    "Source resolution issues must be module-local.",
+                ));
             }
-            return;
+            return Ok(());
         };
         if !self.identity.as_ref().is_some_and(|identity| {
             identity.declaration == declaration.identity
                 && identity.source == _declaration_identity(&self.source)
         }) {
-            panic!("ValueError: Failed application requires exact source and UNIQUE identity.");
+            return Err(value_error(
+                "Failed application requires exact source and UNIQUE identity.",
+            ));
         }
         if !self
             .source_shape_resolution
@@ -778,7 +838,9 @@ impl ProjectNonConcreteRowUniquenessSubject {
                     )
             })
         {
-            panic!("ValueError: Failed application requires exact Shape resolution.");
+            return Err(value_error(
+                "Failed application requires exact Shape resolution.",
+            ));
         }
         if self.reason == Reason::InvalidUniqueDeclaration {
             if self.state != State::Blocked
@@ -787,15 +849,19 @@ impl ProjectNonConcreteRowUniquenessSubject {
                 || self.diagnostics != declaration.diagnostics
                 || !self.resolution_issues.is_empty()
             {
-                panic!("ValueError: Invalid UNIQUE application requires exact diagnostics.");
+                return Err(value_error(
+                    "Invalid UNIQUE application requires exact diagnostics.",
+                ));
             }
-            return;
+            return Ok(());
         }
         if !declaration.admitted()
             || !self.diagnostics.is_empty()
             || !self.resolution_issues.is_empty()
         {
-            panic!("ValueError: Resolved application requires admitted UNIQUE authority.");
+            return Err(value_error(
+                "Resolved application requires admitted UNIQUE authority.",
+            ));
         }
         if matches!(
             self.reason,
@@ -807,39 +873,50 @@ impl ProjectNonConcreteRowUniquenessSubject {
                 State::Ambiguous
             };
             if self.source_semantic.is_some() || self.state != expected_state {
-                panic!("ValueError: Source semantic failure must retain exact state.");
+                return Err(value_error(
+                    "Source semantic failure must retain exact state.",
+                ));
             }
-            return;
+            return Ok(());
         }
         let Some(semantic) = self
             .source_semantic
             .as_ref()
             .filter(|semantic| Arc::ptr_eq(&semantic.owner, &self.source))
         else {
-            panic!("ValueError: Failed application requires source semantic authority.");
+            return Err(value_error(
+                "Failed application requires source semantic authority.",
+            ));
         };
         let concrete = semantic.state.status == ProjectRelationRowSchemaStatus::Concrete;
         let (expected_state, expected_reason) = match self.reason {
             Reason::UnknownSourceRow | Reason::DeferredSourceRow | Reason::BlockedSourceRow => {
-                _source_row_outcome(semantic.state.status)
+                _source_row_outcome(semantic.state.status)?
             }
             Reason::MissingDeterminantAuthority => {
                 if !concrete {
-                    panic!("ValueError: Missing determinant requires concrete source rows.");
+                    return Err(value_error(
+                        "Missing determinant requires concrete source rows.",
+                    ));
                 }
                 (State::Unknown, self.reason)
             }
             Reason::ConflictingDeterminantAuthority => {
                 if !concrete {
-                    panic!("ValueError: Conflicting determinant requires concrete source rows.");
+                    return Err(value_error(
+                        "Conflicting determinant requires concrete source rows.",
+                    ));
                 }
                 (State::Ambiguous, self.reason)
             }
-            _ => panic!("ValueError: Unsupported resolved row-key failure reason."),
+            _ => return Err(value_error("Unsupported resolved row-key failure reason.")),
         };
         if expected_state != self.state || expected_reason != self.reason {
-            panic!("ValueError: Failure reason does not support its construction state.");
+            return Err(value_error(
+                "Failure reason does not support its construction state.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -880,9 +957,11 @@ pub struct ProjectCandidateKeyIdentity {
 }
 impl ProjectCandidateKeyIdentity {
     /// py: line 631
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         if self.owner.identity.declaration_kind != ProjectSymbolKind::Source {
-            panic!("TypeError: Candidate key requires one source output owner.");
+            return Err(type_error(
+                "Candidate key requires one source output owner.",
+            ));
         }
         if self.determinants.is_empty()
             || self
@@ -890,7 +969,7 @@ impl ProjectCandidateKeyIdentity {
                 .iter()
                 .any(|determinant| determinant.owner != self.owner)
         {
-            panic!("TypeError: Candidate key requires exact source fields.");
+            return Err(type_error("Candidate key requires exact source fields."));
         }
         if self
             .determinants
@@ -898,8 +977,11 @@ impl ProjectCandidateKeyIdentity {
             .any(|pair| pair[0].field_position >= pair[1].field_position)
             || self.determinants.iter().collect::<HashSet<_>>().len() != self.determinants.len()
         {
-            panic!("ValueError: Candidate determinants must follow exact output order.");
+            return Err(value_error(
+                "Candidate determinants must follow exact output order.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -911,7 +993,7 @@ pub struct ProjectCandidateKeyFact {
 }
 impl ProjectCandidateKeyFact {
     /// py: line 662
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), PyError> {
         let fields: HashSet<_> = self.identity.determinants.iter().collect();
         if self.supports.is_empty()
             || self.supports.iter().any(|support| {
@@ -925,7 +1007,9 @@ impl ProjectCandidateKeyFact {
                         != fields.iter().map(|field| (*field).clone()).collect()
             })
         {
-            panic!("ValueError: Candidate key supports must prove its exact fact.");
+            return Err(value_error(
+                "Candidate key supports must prove its exact fact.",
+            ));
         }
         if self
             .supports
@@ -935,8 +1019,11 @@ impl ProjectCandidateKeyFact {
             .len()
             != self.supports.len()
         {
-            panic!("ValueError: Candidate key support occurrences must remain distinct.");
+            return Err(value_error(
+                "Candidate key support occurrences must remain distinct.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -953,17 +1040,21 @@ py_eq!(ProjectRowKeySet; shape_diagnostics, declarations, subjects, candidate_ke
 impl ProjectRowKeySet {
     /// py: line 699 (the `ValueError` checks; the exact-type `TypeError`s are the Rust field
     /// types). `build_project_row_keys` runs it, as Python's dataclass does.
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
         use ProjectRowUniquenessSubject as Subject;
         if self.semantic_result.compilation_mode != ProjectCompilationMode::ExplicitModules {
-            panic!("TypeError: Project row keys require explicit-module semantics.");
+            return Err(type_error(
+                "Project row keys require explicit-module semantics.",
+            ));
         }
         if self.declarations.iter().any(|declaration| {
             (declaration.diagnostics.iter()).any(|diagnostic| {
                 !(self.shape_diagnostics.iter()).any(|root| Arc::ptr_eq(diagnostic, root))
             })
         }) {
-            panic!("ValueError: UNIQUE declarations require exact checker diagnostics.");
+            return Err(value_error(
+                "UNIQUE declarations require exact checker diagnostics.",
+            ));
         }
         let semantic = &self.semantic_result;
         let (Some(semantic_facts), Some(attribution), Some(resolutions), Some(catalogs)) = (
@@ -972,13 +1063,17 @@ impl ProjectRowKeySet {
             &semantic.module_type_source_resolutions,
             &semantic.module_catalogs,
         ) else {
-            panic!("ValueError: Project row keys require exact existing sidecars.");
+            return Err(value_error(
+                "Project row keys require exact existing sidecars.",
+            ));
         };
         let declaration_by_identity: HashMap<_, _> = (self.declarations.iter())
             .map(|declaration| (&declaration.identity, declaration))
             .collect();
         if declaration_by_identity.len() != self.declarations.len() {
-            panic!("ValueError: UNIQUE declaration identities must remain distinct.");
+            return Err(value_error(
+                "UNIQUE declaration identities must remain distinct.",
+            ));
         }
         let mut expected_declarations = Vec::new();
         for occurrence in catalogs.catalogs.iter().flat_map(|c| &c.occurrences) {
@@ -999,7 +1094,9 @@ impl ProjectRowKeySet {
                 },
             )
         {
-            panic!("ValueError: UNIQUE declarations must retain complete catalog order.");
+            return Err(value_error(
+                "UNIQUE declarations must retain complete catalog order.",
+            ));
         }
         let source_occurrences: Vec<_> = (catalogs.catalogs.iter())
             .flat_map(|catalog| &catalog.occurrences)
@@ -1012,17 +1109,19 @@ impl ProjectRowKeySet {
             .collect();
         let resolution_bucket = |source: &Arc<ProjectDeclarationOccurrence>| {
             let OccDef::Definition(Definition::SourceDef(definition)) = source.definition else {
-                panic!("AssertionError");
+                return Err(value_error(
+                    "Row key resolution requires a Source definition.",
+                ));
             };
             let environment_bucket = resolutions.find_module_path(&source.identity.module_path);
             if environment_bucket.len() != 1 {
-                return Vec::new();
+                return Ok(Vec::new());
             }
-            environment_bucket[0].find_source(ast, definition)
+            Ok(environment_bucket[0].find_source(ast, definition))
         };
         let mut expected_subject_keys = Vec::new();
         for source in &source_occurrences {
-            let bucket = resolution_bucket(source);
+            let bucket = resolution_bucket(source)?;
             if bucket.len() != 1 {
                 expected_subject_keys.push((*source, None));
                 continue;
@@ -1043,13 +1142,17 @@ impl ProjectRowKeySet {
                 },
             )
         {
-            panic!("ValueError: Row uniqueness subjects must retain every application.");
+            return Err(value_error(
+                "Row uniqueness subjects must retain every application.",
+            ));
         }
         let mut concrete_identities = HashSet::new();
         for subject in &self.subjects {
             let source = _subject_source(subject);
             if !(source_occurrences.iter()).any(|occurrence| Arc::ptr_eq(&source, occurrence)) {
-                panic!("ValueError: Row uniqueness subject requires exact source roots.");
+                return Err(value_error(
+                    "Row uniqueness subject requires exact source roots.",
+                ));
             }
             let subject = match subject {
                 Subject::ProjectNonConcreteRowUniquenessSubject(subject) => {
@@ -1057,40 +1160,42 @@ impl ProjectRowKeySet {
                         && !(declaration_by_identity.get(&declaration.identity))
                             .is_some_and(|retained| Arc::ptr_eq(retained, declaration))
                     {
-                        panic!(
-                            "ValueError: Failed application requires retained UNIQUE authority."
-                        );
+                        return Err(value_error(
+                            "Failed application requires retained UNIQUE authority.",
+                        ));
                     }
                     if subject.resolution_issues.iter().any(|issue| {
                         !(resolutions.issues.iter()).any(|root| Arc::ptr_eq(issue, root))
                     }) {
-                        panic!(
-                            "ValueError: Failed application requires exact resolution issue roots."
-                        );
+                        return Err(value_error(
+                            "Failed application requires exact resolution issue roots.",
+                        ));
                     }
                     if subject.declaration.is_none() {
-                        let expected = _source_resolution_issues(ast, &source, resolutions);
+                        let expected = _source_resolution_issues(ast, &source, resolutions)?;
                         if subject.resolution_issues.len() != expected.len()
                             || (subject.resolution_issues.iter().zip(&expected))
                                 .any(|(actual, expected)| !Arc::ptr_eq(actual, expected))
                         {
-                            panic!(
-                                "ValueError: Unresolved source requires complete exact issue roots."
-                            );
+                            return Err(value_error(
+                                "Unresolved source requires complete exact issue roots.",
+                            ));
                         }
                     }
                     if let Some(resolution) = &subject.source_shape_resolution {
-                        let bucket = resolution_bucket(&source);
+                        let bucket = resolution_bucket(&source)?;
                         if bucket.len() != 1 || !Arc::ptr_eq(resolution, &bucket[0]) {
-                            panic!(
-                                "ValueError: Failed application requires exact Shape resolution roots."
-                            );
+                            return Err(value_error(
+                                "Failed application requires exact Shape resolution roots.",
+                            ));
                         }
                     }
                     if let Some(facts) = &subject.source_semantic {
                         let bucket = semantic_facts.find_owner(&source);
                         if bucket.len() != 1 || !Arc::ptr_eq(facts, &bucket[0]) {
-                            panic!("ValueError: Failed application requires exact semantic roots.");
+                            return Err(value_error(
+                                "Failed application requires exact semantic roots.",
+                            ));
                         }
                     }
                     continue;
@@ -1100,10 +1205,12 @@ impl ProjectRowKeySet {
             if !(declaration_by_identity.get(&subject.declaration.identity))
                 .is_some_and(|retained| Arc::ptr_eq(retained, &subject.declaration))
             {
-                panic!("ValueError: Evidence requires a retained UNIQUE declaration.");
+                return Err(value_error(
+                    "Evidence requires a retained UNIQUE declaration.",
+                ));
             }
             if !concrete_identities.insert(&subject.identity) {
-                panic!("ValueError: Evidence applications must remain distinct.");
+                return Err(value_error("Evidence applications must remain distinct."));
             }
             let target = &subject
                 .source_shape_resolution
@@ -1113,9 +1220,9 @@ impl ProjectRowKeySet {
                 source.definition,
                 OccDef::Definition(Definition::SourceDef(_))
             ) {
-                panic!("ValueError: Evidence source root must retain a SourceDef.");
+                return Err(value_error("Evidence source root must retain a SourceDef."));
             }
-            let bucket = resolution_bucket(&source);
+            let bucket = resolution_bucket(&source)?;
             let semantic_bucket = semantic_facts.find_owner(&source);
             if bucket.len() != 1
                 || !Arc::ptr_eq(&subject.source_shape_resolution, &bucket[0])
@@ -1123,17 +1230,19 @@ impl ProjectRowKeySet {
                 || semantic_bucket.len() != 1
                 || !Arc::ptr_eq(&subject.source_semantic, &semantic_bucket[0])
             {
-                panic!("ValueError: Evidence must retain exact Project root authority.");
+                return Err(value_error(
+                    "Evidence must retain exact Project root authority.",
+                ));
             }
             for determinant in &subject.determinants {
                 let origins =
                     attribution.find_source_field_origin(&determinant.source_field_identity());
                 if origins.len() != 1 || !Arc::ptr_eq(&determinant.source_origin, &origins[0]) {
-                    panic!("ValueError: Determinants require exact attribution roots.");
+                    return Err(value_error("Determinants require exact attribution roots."));
                 }
             }
         }
-        let expected = _candidate_frontier(&self.evidence());
+        let expected = _candidate_frontier(&self.evidence())?;
         if self.candidate_keys.len() != expected.len()
             || self
                 .candidate_keys
@@ -1146,8 +1255,11 @@ impl ProjectRowKeySet {
                             .any(|(actual, expected)| !Arc::ptr_eq(actual, expected))
                 })
         {
-            panic!("ValueError: Candidate keys must be the complete direct frontier.");
+            return Err(value_error(
+                "Candidate keys must be the complete direct frontier.",
+            ));
         }
+        Ok(())
     }
 
     /// py: line 940
@@ -1231,16 +1343,18 @@ pub fn _source_resolution_issues(
     ast: &Ast,
     source: &Arc<ProjectDeclarationOccurrence>,
     resolutions: &Arc<ProjectTypeSourceResolutionSet>,
-) -> Vec<Arc<ProjectTypeSourceResolutionIssue>> {
+) -> Result<Vec<Arc<ProjectTypeSourceResolutionIssue>>, PyError> {
     let OccDef::Definition(Definition::SourceDef(definition)) = source.definition else {
-        panic!("AssertionError");
+        return Err(value_error(
+            "Row key resolution requires a Source definition.",
+        ));
     };
     let shape_name = ast
         .get(definition)
         .shape_name
         .as_deref()
-        .expect("AssertionError");
-    resolutions
+        .ok_or_else(|| value_error("Source resolution requires a Shape name."))?;
+    Ok(resolutions
         .issues
         .iter()
         .filter(|issue| {
@@ -1257,15 +1371,15 @@ pub fn _source_resolution_issues(
                             .is_none_or(|name| name == shape_name)))
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// py: `_project/project_row_keys.py:1012`
 pub fn _unresolved_source_terminal(
     source: &Arc<ProjectDeclarationOccurrence>,
     issues: Vec<Arc<ProjectTypeSourceResolutionIssue>>,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
-    let (state, reason) = _source_resolution_outcome(&issues);
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
+    let (state, reason) = _source_resolution_outcome(&issues)?;
     _non_concrete(ProjectNonConcreteRowUniquenessSubject {
         source: source.clone(),
         state,
@@ -1281,9 +1395,9 @@ pub fn _unresolved_source_terminal(
 
 fn _non_concrete(
     value: ProjectNonConcreteRowUniquenessSubject,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
-    value.__post_init__();
-    Arc::new(value)
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
+    value.__post_init__()?;
+    Ok(Arc::new(value))
 }
 
 /// One resolved application's failure (`_source_state_terminal`, `_invalid_unique_terminal`,
@@ -1295,7 +1409,7 @@ fn _application_failure(
     semantic: Option<&Arc<ProjectModuleRelationSemanticFacts>>,
     (state, reason): (ProjectRowKeyConstructionState, ProjectRowKeyFailureReason),
     diagnostics: Vec<Arc<Diagnostic>>,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
     _non_concrete(ProjectNonConcreteRowUniquenessSubject {
         source: source.clone(),
         state,
@@ -1303,7 +1417,7 @@ fn _application_failure(
         identity: Some(ProjectRowUniquenessEvidenceIdentity::new(
             declaration,
             source,
-        )),
+        )?),
         declaration: Some(declaration.clone()),
         source_shape_resolution: Some(resolution.clone()),
         source_semantic: semantic.cloned(),
@@ -1318,13 +1432,13 @@ pub fn _source_state_terminal(
     declaration: &Arc<ProjectUniqueDeclarationOccurrence>,
     resolution: &Arc<ProjectResolvedModuleSourceShapeReference>,
     semantic: &Arc<ProjectModuleRelationSemanticFacts>,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
     _application_failure(
         source,
         declaration,
         resolution,
         Some(semantic),
-        _source_row_outcome(semantic.state.status),
+        _source_row_outcome(semantic.state.status)?,
         Vec::new(),
     )
 }
@@ -1334,7 +1448,7 @@ pub fn _invalid_unique_terminal(
     source: &Arc<ProjectDeclarationOccurrence>,
     declaration: &Arc<ProjectUniqueDeclarationOccurrence>,
     resolution: &Arc<ProjectResolvedModuleSourceShapeReference>,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
     _application_failure(
         source,
         declaration,
@@ -1354,7 +1468,7 @@ pub fn _source_semantic_failure(
     declaration: &Arc<ProjectUniqueDeclarationOccurrence>,
     resolution: &Arc<ProjectResolvedModuleSourceShapeReference>,
     ambiguous: bool,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
     let outcome = if ambiguous {
         (
             ProjectRowKeyConstructionState::Ambiguous,
@@ -1376,7 +1490,7 @@ pub fn _determinant_failure(
     resolution: &Arc<ProjectResolvedModuleSourceShapeReference>,
     semantic: &Arc<ProjectModuleRelationSemanticFacts>,
     ambiguous: bool,
-) -> Arc<ProjectNonConcreteRowUniquenessSubject> {
+) -> Result<Arc<ProjectNonConcreteRowUniquenessSubject>, PyError> {
     let outcome = if ambiguous {
         (
             ProjectRowKeyConstructionState::Ambiguous,
@@ -1406,32 +1520,29 @@ pub fn _evidence_application(
     resolution: &Arc<ProjectResolvedModuleSourceShapeReference>,
     semantic: &Arc<ProjectModuleRelationSemanticFacts>,
     attribution: &Arc<ProjectModuleAttributionFactSet>,
-) -> ProjectRowUniquenessSubject {
+) -> Result<ProjectRowUniquenessSubject, PyError> {
     use ProjectRowUniquenessSubject as Subject;
     if !declaration.admitted() {
-        panic!("ValueError: Concrete evidence builder requires admitted UNIQUE.");
-    }
-    if semantic.state.status != ProjectRelationRowSchemaStatus::Concrete {
-        return Subject::ProjectNonConcreteRowUniquenessSubject(_source_state_terminal(
-            source,
-            declaration,
-            resolution,
-            semantic,
+        return Err(value_error(
+            "Concrete evidence builder requires admitted UNIQUE.",
         ));
     }
+    if semantic.state.status != ProjectRelationRowSchemaStatus::Concrete {
+        return _source_state_terminal(source, declaration, resolution, semantic)
+            .map(Subject::ProjectNonConcreteRowUniquenessSubject);
+    }
     let failure = |ambiguous| {
-        Subject::ProjectNonConcreteRowUniquenessSubject(_determinant_failure(
-            source,
-            declaration,
-            resolution,
-            semantic,
-            ambiguous,
-        ))
+        _determinant_failure(source, declaration, resolution, semantic, ambiguous)
+            .map(Subject::ProjectNonConcreteRowUniquenessSubject)
     };
-    let schema = semantic.state.schema.as_ref().expect("AssertionError");
+    let schema = semantic
+        .state
+        .schema
+        .as_ref()
+        .ok_or_else(|| value_error("A concrete source requires its row schema."))?;
     let OccDef::Definition(Definition::ShapeDef(shape)) = declaration.shape_occurrence.definition
     else {
-        panic!("AssertionError");
+        return Err(value_error("Row key evidence requires its exact Shape."));
     };
     let shape_fields = ast.get(shape).fields();
     let source_identity = _declaration_identity(source);
@@ -1440,7 +1551,7 @@ pub fn _evidence_application(
         declaration: declaration.identity.clone(),
         source: source_identity.clone(),
     });
-    identity.__post_init__();
+    identity.__post_init__()?;
     let lineage_bucket = attribution.find_row_lineage(&source_identity);
     if lineage_bucket.len() != 1 {
         return failure(!lineage_bucket.is_empty());
@@ -1480,7 +1591,7 @@ pub fn _evidence_application(
             source_origin: origin_bucket[0].clone(),
             semantic_field: semantic_field.clone(),
         };
-        determinant.__post_init__(ast);
+        determinant.__post_init__(ast)?;
         determinants.push(Arc::new(determinant));
     }
     let strength = if determinants
@@ -1496,7 +1607,7 @@ pub fn _evidence_application(
         owner: source_identity,
         relation: semantic.clone(),
     };
-    scope.__post_init__();
+    scope.__post_init__()?;
     let evidence = ProjectRowUniquenessEvidence {
         identity,
         declaration: declaration.clone(),
@@ -1510,20 +1621,20 @@ pub fn _evidence_application(
         trust: ProjectConstraintEvidenceTrust::Trusted,
         enforcement: ProjectConstraintEnforcementPosture::ModelContract,
     };
-    evidence.__post_init__(ast);
-    Subject::ProjectRowUniquenessEvidence(Arc::new(evidence))
+    evidence.__post_init__(ast)?;
+    Ok(Subject::ProjectRowUniquenessEvidence(Arc::new(evidence)))
 }
 
 /// py: `_project/project_row_keys.py:1253`
 pub fn _normalized_determinants(
     evidence: &Arc<ProjectRowUniquenessEvidence>,
-) -> Vec<Arc<ProjectModuleRowFieldIdentity>> {
+) -> Result<Vec<Arc<ProjectModuleRowFieldIdentity>>, PyError> {
     let schema = evidence
         .source_semantic
         .state
         .schema
         .as_ref()
-        .expect("AssertionError");
+        .ok_or_else(|| value_error("A concrete source requires its row schema."))?;
     let determinant_by_name: HashMap<&str, &Arc<ProjectModuleRowFieldIdentity>> = evidence
         .determinants
         .iter()
@@ -1532,7 +1643,7 @@ pub fn _normalized_determinants(
             (field.name.as_str(), field)
         })
         .collect();
-    schema
+    Ok(schema
         .fields
         .keys()
         .filter_map(|name| {
@@ -1540,7 +1651,7 @@ pub fn _normalized_determinants(
                 .get(name.as_str())
                 .map(|field| (*field).clone())
         })
-        .collect()
+        .collect())
 }
 
 /// py: `_project/project_row_keys.py:1269`
@@ -1564,7 +1675,7 @@ pub fn _dominates(
 /// py: `_project/project_row_keys.py:1290`
 pub fn _candidate_frontier(
     evidence: &[Arc<ProjectRowUniquenessEvidence>],
-) -> Vec<Arc<ProjectCandidateKeyFact>> {
+) -> Result<Vec<Arc<ProjectCandidateKeyFact>>, PyError> {
     type GroupKey = (
         Arc<ProjectDeclarationOccurrenceIdentity>,
         BTreeSet<Arc<ProjectModuleRowFieldIdentity>>,
@@ -1573,25 +1684,25 @@ pub fn _candidate_frontier(
     let mut groups: IndexMap<GroupKey, (Arc<ProjectCandidateKeyIdentity>, Vec<_>)> =
         IndexMap::new();
     for item in evidence {
-        let determinants = _normalized_determinants(item);
+        let determinants = _normalized_determinants(item)?;
         let key = (
             item.identity.source.clone(),
             determinants.iter().cloned().collect(),
             item.strength,
         );
-        groups
-            .entry(key)
-            .or_insert_with(|| {
+        let group = match groups.entry(key) {
+            indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
+            indexmap::map::Entry::Vacant(entry) => {
                 let identity = ProjectCandidateKeyIdentity {
                     owner: item.identity.source.clone(),
                     determinants,
                     strength: item.strength,
                 };
-                identity.__post_init__();
-                (Arc::new(identity), Vec::new())
-            })
-            .1
-            .push(item.clone());
+                identity.__post_init__()?;
+                entry.insert((Arc::new(identity), Vec::new()))
+            }
+        };
+        group.1.push(item.clone());
     }
     let mut frontier = Vec::new();
     for (position, ((owner, fields, strength), (identity, supports))) in groups.iter().enumerate() {
@@ -1607,20 +1718,22 @@ pub fn _candidate_frontier(
             identity: identity.clone(),
             supports: supports.clone(),
         };
-        fact.__post_init__();
+        fact.__post_init__()?;
         frontier.push(Arc::new(fact));
     }
-    frontier
+    Ok(frontier)
 }
 
 /// py: `_project/project_row_keys.py:1350`
 pub fn build_project_row_keys(
     ast: &Ast,
     semantic_result: &Arc<ProjectSemanticResult>,
-) -> Arc<ProjectRowKeySet> {
+) -> Result<Arc<ProjectRowKeySet>, PyError> {
     use ProjectRowUniquenessSubject as Subject;
     if semantic_result.compilation_mode != ProjectCompilationMode::ExplicitModules {
-        panic!("TypeError: Project row-key construction requires explicit modules.");
+        return Err(type_error(
+            "Project row-key construction requires explicit modules.",
+        ));
     }
     let (Some(catalogs), Some(resolutions), Some(semantic_facts), Some(attribution)) = (
         &semantic_result.module_catalogs,
@@ -1628,13 +1741,18 @@ pub fn build_project_row_keys(
         &semantic_result.module_semantic_facts,
         &semantic_result.module_attribution_facts,
     ) else {
-        panic!("ValueError: Project row keys require exact existing sidecars.");
+        return Err(value_error(
+            "Project row keys require exact existing sidecars.",
+        ));
     };
 
     let mut diagnostics_by_path: HashMap<&pyvalue::PyStr, Vec<Arc<Diagnostic>>> = HashMap::new();
     let mut shape_diagnostics = Vec::new();
     for module in &semantic_result.modules {
-        let parsed = module.parsed_input.as_ref().expect("AssertionError");
+        let parsed = module
+            .parsed_input
+            .as_ref()
+            .ok_or_else(|| value_error("Row keys require every parsed module."))?;
         let diagnostics = check_shape_structures(ast, parsed.script);
         shape_diagnostics.extend(diagnostics.iter().cloned());
         diagnostics_by_path.insert(&module.path, diagnostics);
@@ -1646,7 +1764,9 @@ pub fn build_project_row_keys(
         Vec<Arc<ProjectUniqueDeclarationOccurrence>>,
     > = HashMap::new();
     for catalog in &catalogs.catalogs {
-        let module_diagnostics = &diagnostics_by_path[&catalog.module_path()];
+        let module_diagnostics = diagnostics_by_path
+            .get(&catalog.module_path())
+            .ok_or_else(|| value_error("Row key catalog requires its own module diagnostics."))?;
         for occurrence in &catalog.occurrences {
             let OccDef::Definition(Definition::ShapeDef(shape)) = occurrence.definition else {
                 continue;
@@ -1660,14 +1780,14 @@ pub fn build_project_row_keys(
                     shape: shape_identity.clone(),
                     shape_item_position: item_position as i64,
                 };
-                identity.__post_init__();
+                identity.__post_init__()?;
                 let declaration = ProjectUniqueDeclarationOccurrence {
                     identity: Arc::new(identity),
                     shape_occurrence: occurrence.clone(),
                     unique,
                     diagnostics: _unique_diagnostics(ast, shape, unique, module_diagnostics),
                 };
-                declaration.__post_init__(ast);
+                declaration.__post_init__(ast)?;
                 let declaration = Arc::new(declaration);
                 declarations.push(declaration.clone());
                 declarations_by_shape
@@ -1693,9 +1813,9 @@ pub fn build_project_row_keys(
                 .map(|environment| environment.find_source(ast, definition))
                 .unwrap_or_default();
             if resolution_bucket.len() != 1 {
-                let issues = _source_resolution_issues(ast, source, resolutions);
+                let issues = _source_resolution_issues(ast, source, resolutions)?;
                 subjects.push(Subject::ProjectNonConcreteRowUniquenessSubject(
-                    _unresolved_source_terminal(source, issues),
+                    _unresolved_source_terminal(source, issues)?,
                 ));
                 continue;
             }
@@ -1710,7 +1830,7 @@ pub fn build_project_row_keys(
             for declaration in shape_declarations {
                 if !declaration.admitted() {
                     subjects.push(Subject::ProjectNonConcreteRowUniquenessSubject(
-                        _invalid_unique_terminal(source, declaration, resolution),
+                        _invalid_unique_terminal(source, declaration, resolution)?,
                     ));
                     continue;
                 }
@@ -1721,7 +1841,7 @@ pub fn build_project_row_keys(
                             declaration,
                             resolution,
                             semantic_bucket.len() > 1,
-                        ),
+                        )?,
                     ));
                     continue;
                 }
@@ -1732,7 +1852,7 @@ pub fn build_project_row_keys(
                     resolution,
                     &semantic_bucket[0],
                     attribution,
-                ));
+                )?);
             }
         }
     }
@@ -1743,7 +1863,7 @@ pub fn build_project_row_keys(
         subjects,
         candidate_keys: Vec::new(),
     };
-    result.candidate_keys = _candidate_frontier(&result.evidence());
-    result.__post_init__(ast);
-    Arc::new(result)
+    result.candidate_keys = _candidate_frontier(&result.evidence())?;
+    result.__post_init__(ast)?;
+    Ok(Arc::new(result))
 }

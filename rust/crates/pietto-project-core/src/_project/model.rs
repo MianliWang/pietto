@@ -29,7 +29,14 @@ pub const _PROJECT_BUILTIN_TYPE_NAMES: &[&str] = &[
 // py: `_project/model.py:140` and `:162`: `_KNOWN_EXPRESSIONS` and `_KNOWN_DEFINITIONS` are the
 // matches in `_iter_project_type_expressions`.
 
-fn value_error(message: &str) -> pyvalue::PyError {
+pub(super) fn type_error(message: &str) -> pyvalue::PyError {
+    pyvalue::PyError {
+        kind: pyvalue::PyErrorKind::TypeError,
+        message: message.to_owned(),
+    }
+}
+
+pub(super) fn value_error(message: &str) -> pyvalue::PyError {
     pyvalue::PyError {
         kind: pyvalue::PyErrorKind::ValueError,
         message: message.to_owned(),

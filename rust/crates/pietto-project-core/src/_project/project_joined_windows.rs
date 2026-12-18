@@ -405,37 +405,42 @@ impl ProjectJoinedWindowInputNamespace {
         ast: &Ast,
         aggregation: &Arc<ProjectConcreteJoinedAggregation>,
         bindings: Vec<Arc<ProjectJoinedWindowInputBinding>>,
-    ) -> Arc<Self> {
-        assert!(
-            bindings
-                .iter()
-                .all(|binding| Arc::ptr_eq(&binding.aggregation, aggregation)),
-            "ValueError: Window input namespace requires exact Slice-9 bindings."
-        );
+    ) -> Result<Arc<Self>, pyvalue::PyError> {
+        if !(bindings
+            .iter()
+            .all(|binding| Arc::ptr_eq(&binding.aggregation, aggregation)))
+        {
+            return Err(crate::_project::model::value_error(
+                "Window input namespace requires exact Slice-9 bindings.",
+            ));
+        }
         let unique: BTreeSet<_> = bindings.iter().map(Arc::as_ptr).collect();
-        assert!(
-            unique.len() == bindings.len(),
-            "ValueError: Window input namespace cannot repeat one occurrence."
-        );
-        let expected = _window_input_bindings(ast, aggregation);
-        assert!(
-            bindings.len() == expected.len()
-                && bindings.iter().zip(&expected).all(|(actual, retained)| {
-                    actual.kind == retained.kind
-                        && actual.name == retained.name
-                        && actual.qualifier == retained.qualifier
-                        && Arc::ptr_eq(&actual.value_type, &retained.value_type)
-                        && same(&actual.joined_field, &retained.joined_field)
-                        && same(&actual.let_value, &retained.let_value)
-                        && same(&actual.stage_output, &retained.stage_output)
-                }),
-            "ValueError: Window input namespace must be complete and ordered."
-        );
-        Arc::new(Self {
+        if !(unique.len() == bindings.len()) {
+            return Err(crate::_project::model::value_error(
+                "Window input namespace cannot repeat one occurrence.",
+            ));
+        }
+        let expected = _window_input_bindings(ast, aggregation)?;
+        if !(bindings.len() == expected.len()
+            && bindings.iter().zip(&expected).all(|(actual, retained)| {
+                actual.kind == retained.kind
+                    && actual.name == retained.name
+                    && actual.qualifier == retained.qualifier
+                    && Arc::ptr_eq(&actual.value_type, &retained.value_type)
+                    && same(&actual.joined_field, &retained.joined_field)
+                    && same(&actual.let_value, &retained.let_value)
+                    && same(&actual.stage_output, &retained.stage_output)
+            }))
+        {
+            return Err(crate::_project::model::value_error(
+                "Window input namespace must be complete and ordered.",
+            ));
+        }
+        Ok(Arc::new(Self {
             aggregation: Arc::clone(aggregation),
             bindings,
             post_aggregate: Arc::clone(&aggregation.post_aggregate),
-        })
+        }))
     }
     /// py: line 275 — the complete exact lookup bucket without a winner fallback.
     pub fn candidates(
@@ -595,13 +600,20 @@ pub fn _field_backed_let(
         crate::_project::project_joined_aggregation::ProjectConcreteJoinedAggregation,
     >,
     value: &std::sync::Arc<crate::_project::project_scalar_namespaces::ProjectJoinedLetValue>,
-) -> Option<
-    std::sync::Arc<crate::_project::project_joined_row_semantics::ProjectJoinedRowFieldSemantics>,
+) -> Result<
+    Option<
+        std::sync::Arc<
+            crate::_project::project_joined_row_semantics::ProjectJoinedRowFieldSemantics,
+        >,
+    >,
+    pyvalue::PyError,
 > {
-    let leaf = direct_leaf(value.occurrence.expression)?;
+    let Some(leaf) = direct_leaf(value.occurrence.expression) else {
+        return Ok(None);
+    };
     let (_, field_semantics, computed) =
-        aggregation::_direct_field_resolution(ast, &result.input_filter, &leaf, true);
-    if computed { None } else { field_semantics }
+        aggregation::_direct_field_resolution(ast, &result.input_filter, &leaf, true)?;
+    Ok(if computed { None } else { field_semantics })
 }
 
 /// py: `_project/project_joined_windows.py:384`
@@ -610,7 +622,10 @@ pub fn _window_input_bindings(
     result: &std::sync::Arc<
         crate::_project::project_joined_aggregation::ProjectConcreteJoinedAggregation,
     >,
-) -> Vec<std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowInputBinding>> {
+) -> Result<
+    Vec<std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowInputBinding>>,
+    pyvalue::PyError,
+> {
     use ProjectJoinedWindowInputBindingKind as K;
     let binding =
         |name: String,
@@ -638,7 +653,7 @@ pub fn _window_input_bindings(
     if result.mode == ProjectJoinedAggregationMode::Absent {
         for scalar_field in namespace.visible_fields() {
             let field_semantics =
-                aggregation::_field_semantics(&result.input_filter, &scalar_field);
+                aggregation::_field_semantics(&result.input_filter, &scalar_field)?;
             bindings.push(binding(
                 scalar_field.evidence.name.clone(),
                 Some(_visible_field_qualifier(result, &field_semantics)),
@@ -650,7 +665,7 @@ pub fn _window_input_bindings(
             ));
         }
         for value in &namespace.let_values {
-            if let Some(field_semantics) = _field_backed_let(ast, result, value) {
+            if let Some(field_semantics) = _field_backed_let(ast, result, value)? {
                 bindings.push(binding(
                     let_name(ast, value),
                     None,
@@ -687,7 +702,7 @@ pub fn _window_input_bindings(
             .filter(|output| output.role == ProjectJoinedStageOutputRole::GroupKey)
             .collect();
         for value in &namespace.let_values {
-            let field_semantics = _field_backed_let(ast, result, value);
+            let field_semantics = _field_backed_let(ast, result, value)?;
             let matches: Vec<_> = group_outputs
                 .iter()
                 .filter(|output| match (&output.group_key, &field_semantics) {
@@ -711,7 +726,7 @@ pub fn _window_input_bindings(
             }
         }
     }
-    bindings
+    Ok(bindings)
 }
 
 /// py: `_project/project_joined_windows.py:465` — the exact pre-window namespace without a
@@ -721,8 +736,11 @@ pub fn build_project_joined_window_input_namespace(
     result: &std::sync::Arc<
         crate::_project::project_joined_aggregation::ProjectConcreteJoinedAggregation,
     >,
-) -> std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowInputNamespace> {
-    ProjectJoinedWindowInputNamespace::new(ast, result, _window_input_bindings(ast, result))
+) -> Result<
+    std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowInputNamespace>,
+    pyvalue::PyError,
+> {
+    ProjectJoinedWindowInputNamespace::new(ast, result, _window_input_bindings(ast, result)?)
 }
 
 /// py: `_project/project_joined_windows.py:478`
@@ -2230,17 +2248,20 @@ pub fn build_project_joined_window_stage(
         crate::_project::project_joined_aggregation::ProjectJoinedAggregationSet,
     >,
     input_aggregation: &crate::_project::project_joined_aggregation::ProjectJoinedAggregationResult,
-) -> crate::_project::project_joined_windows::ProjectJoinedWindowStageResult {
+) -> Result<crate::_project::project_joined_windows::ProjectJoinedWindowStageResult, pyvalue::PyError>
+{
     use ProjectJoinedWindowStageNonConcreteReason as R;
-    assert!(
-        aggregation_set
-            .results
-            .iter()
-            .any(|item| item == input_aggregation),
-        "ValueError: Joined windows require exact Slice-9 membership."
-    );
+    if !(aggregation_set
+        .results
+        .iter()
+        .any(|item| item == input_aggregation))
+    {
+        return Err(crate::_project::model::value_error(
+            "Joined windows require exact Slice-9 membership.",
+        ));
+    }
     let terminal =
-        |stage| ProjectJoinedWindowStageResult::ProjectNonConcreteJoinedWindowStage(stage);
+        |stage| Ok(ProjectJoinedWindowStageResult::ProjectNonConcreteJoinedWindowStage(stage));
     let ProjectJoinedAggregationResult::ProjectConcreteJoinedAggregation(concrete) =
         input_aggregation
     else {
@@ -2256,7 +2277,7 @@ pub fn build_project_joined_window_stage(
     };
 
     let definition = _definition(concrete);
-    let pre_window = build_project_joined_window_input_namespace(ast, concrete);
+    let pre_window = build_project_joined_window_input_namespace(ast, concrete)?;
     let named = match pietto_semantic::semantic::window_semantics::resolve_named_window_namespace_for_query_block(
         ast,
         &semantic_definition(&definition),
@@ -2363,7 +2384,7 @@ pub fn build_project_joined_window_stage(
         diagnostics,
     };
     stage.__post_init__(ast);
-    ProjectJoinedWindowStageResult::ProjectConcreteJoinedWindowStage(Arc::new(stage))
+    Ok(ProjectJoinedWindowStageResult::ProjectConcreteJoinedWindowStage(Arc::new(stage)))
 }
 
 /// py: `_project/project_joined_windows.py:1605`
@@ -2407,17 +2428,20 @@ pub fn build_project_joined_window_stages(
     aggregation_set: &std::sync::Arc<
         crate::_project::project_joined_aggregation::ProjectJoinedAggregationSet,
     >,
-) -> std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowStageSet> {
+) -> Result<
+    std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowStageSet>,
+    pyvalue::PyError,
+> {
     let set = ProjectJoinedWindowStageSet {
         aggregation_set: Arc::clone(aggregation_set),
         results: aggregation_set
             .results
             .iter()
             .map(|result| build_project_joined_window_stage(ast, aggregation_set, result))
-            .collect(),
+            .collect::<Result<_, _>>()?,
     };
     set.__post_init__();
-    Arc::new(set)
+    Ok(Arc::new(set))
 }
 
 /// py: `_project/project_joined_windows.py:1652`

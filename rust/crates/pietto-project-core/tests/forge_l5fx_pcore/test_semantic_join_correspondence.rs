@@ -25,7 +25,7 @@ fn test_source_unique_scope_rejects_nonunconditional_kind() {
     .parse();
     assert!(stages.parsed.ok(), "{:?}", stages.parsed.diagnostics);
     let semantic = stages.semantic().expect("semantic");
-    let keys = build_project_row_keys(&stages.ast, &semantic);
+    let keys = build_project_row_keys(&stages.ast, &semantic).expect("bind row keys");
     let [ProjectRowUniquenessSubject::ProjectRowUniquenessEvidence(evidence)] = &keys.subjects[..]
     else {
         panic!("one evidence subject")

@@ -1,4 +1,5 @@
 //! Mirror of `pietto._project.project_joined_aggregation` (`src/pietto/_project/project_joined_aggregation.py`, 5926 lines; Pietto 191f0eed).
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -175,28 +176,36 @@ impl Ord for ProjectJoinedGroupKeyIssueKind {
 }
 
 /// py: `_project/project_joined_aggregation.py:141`
-pub fn _definition(input_filter: &Arc<ProjectConcreteJoinedRowFilter>) -> TableDefOrQueryDef {
-    match &input_filter.entry.owner.definition {
+pub fn _definition(
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+) -> Checked<TableDefOrQueryDef> {
+    Ok(match &input_filter.entry.owner.definition {
         OccDef::Definition(Definition::TableDef(id)) => TableDefOrQueryDef::TableDef(*id),
         OccDef::Definition(Definition::QueryDef(id)) => TableDefOrQueryDef::QueryDef(*id),
-        _ => panic!("TypeError: Joined aggregation requires a table or query owner."),
-    }
+        _ => {
+            return Err(type_error(
+                "Joined aggregation requires a table or query owner.",
+            ));
+        }
+    })
 }
 
 /// py: `_project/project_joined_aggregation.py:150`
 pub fn _field_semantics(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     scalar_field: &Arc<ProjectScalarEnvironmentField>,
-) -> Arc<ProjectJoinedRowFieldSemantics> {
+) -> Checked<Arc<ProjectJoinedRowFieldSemantics>> {
     let matches: Vec<_> = input_filter
         .fields
         .iter()
         .filter(|field| Arc::ptr_eq(&field.scalar_field, scalar_field))
         .collect();
     if matches.len() != 1 {
-        panic!("ValueError: Joined scalar field requires one exact Slice-6 occurrence.");
+        return Err(value_error(
+            "Joined scalar field requires one exact Slice-6 occurrence.",
+        ));
     }
-    matches[0].clone()
+    Ok(matches[0].clone())
 }
 
 fn _key(key: NameOrDotted) -> NameExprOrDottedNameExpr {
@@ -241,13 +250,14 @@ fn _is_group_item(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     ordinal: i64,
     item: Id<GroupByItem>,
-) -> bool {
-    _group_by_clause(ast, &_definition(input_filter)).is_some_and(|clause| {
+) -> Checked<bool> {
+    let definition = _definition(input_filter)?;
+    Ok(_group_by_clause(ast, &definition).is_some_and(|clause| {
         usize::try_from(ordinal)
             .ok()
             .and_then(|ordinal| ast.get(clause).items.get(ordinal))
             .is_some_and(|found| *found == item)
-    })
+    }))
 }
 
 /// `definition.select_items[ordinal] is item` with `0 <= ordinal < len(select_items)`.
@@ -256,15 +266,12 @@ fn _is_select_item(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     ordinal: i64,
     item: Id<SelectItem>,
-) -> bool {
-    usize::try_from(ordinal)
+) -> Checked<bool> {
+    let definition = _definition(input_filter)?;
+    Ok(usize::try_from(ordinal)
         .ok()
-        .and_then(|ordinal| {
-            _select_items(ast, &_definition(input_filter))
-                .get(ordinal)
-                .copied()
-        })
-        .is_some_and(|found| found == item)
+        .and_then(|ordinal| _select_items(ast, &definition).get(ordinal).copied())
+        .is_some_and(|found| found == item))
 }
 
 /// `resolve_project_joined_namespace_reference(namespace, ProjectScalarReferenceOccurrence(..))`.
@@ -289,11 +296,11 @@ pub fn _direct_field_resolution(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     expression: &NameExprOrDottedNameExpr,
     expand_let: bool,
-) -> (
+) -> Checked<(
     Vec<ProjectJoinedNamespaceReferenceResolution>,
     Option<Arc<ProjectJoinedRowFieldSemantics>>,
     bool,
-) {
+)> {
     let mut namespace = input_filter.namespace.clone();
     let mut current = expression.clone();
     let mut resolutions = Vec::new();
@@ -306,23 +313,26 @@ pub fn _direct_field_resolution(
                 let field = item
                     .target
                     .as_ref()
-                    .map(|target| _field_semantics(input_filter, target));
-                return (resolutions, field, false);
+                    .map(|target| _field_semantics(input_filter, target))
+                    .transpose()?;
+                return Ok((resolutions, field, false));
             }
             ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
                 item,
             ) => item.target.clone(),
         };
         if !expand_let {
-            return (resolutions, None, true);
+            return Ok((resolutions, None, true));
         }
         if !seen_lets.insert(Arc::as_ptr(&target)) {
-            panic!("ValueError: Exact LET prefixes cannot contain a dependency cycle.");
+            return Err(value_error(
+                "Exact LET prefixes cannot contain a dependency cycle.",
+            ));
         }
         current = match target.occurrence.expression {
             Expr::NameExpr(id) => NameExprOrDottedNameExpr::NameExpr(id),
             Expr::DottedNameExpr(id) => NameExprOrDottedNameExpr::DottedNameExpr(id),
-            _ => return (resolutions, None, true),
+            _ => return Ok((resolutions, None, true)),
         };
         namespace = target.namespace.clone();
     }
@@ -371,9 +381,10 @@ pub fn _nested_field_reads(
     ast: &Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     expression: Expr,
-) -> Vec<Arc<Diagnostic>> {
+) -> Checked<Vec<Arc<Diagnostic>>> {
     let namespace = &input_filter.namespace;
-    scalar_field_reference_leaves(ast, expression)
+    let definition = _definition(input_filter)?;
+    Ok(scalar_field_reference_leaves(ast, expression)
         .into_iter()
         .filter(|leaf| match _resolve(ast, namespace, leaf) {
             ProjectJoinedNamespaceReferenceResolution::ProjectScalarReferenceResolution(item) => {
@@ -389,12 +400,12 @@ pub fn _nested_field_reads(
             nested_reference_diagnostic(
                 ast,
                 _name_expr(&leaf),
-                &_definition(input_filter),
+                &definition,
                 Some(expression),
                 false,
             )
         })
-        .collect()
+        .collect())
 }
 
 /// py: `_project/project_joined_aggregation.py:252` (`eq=False`: identity)
@@ -423,7 +434,7 @@ impl std::hash::Hash for ProjectJoinedGroupKeyOccurrence {
 }
 impl ProjectJoinedGroupKeyOccurrence {
     /// py: line 275
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         let exact_target = match self.resolutions.last() {
             Some(ProjectJoinedNamespaceReferenceResolution::ProjectScalarReferenceResolution(
                 last,
@@ -435,7 +446,7 @@ impl ProjectJoinedGroupKeyOccurrence {
             }
             _ => false,
         };
-        if !_is_group_item(ast, &self.input_filter, self.source_ordinal, self.item)
+        if !_is_group_item(ast, &self.input_filter, self.source_ordinal, self.item)?
             || _key(ast.get(self.item).key) != self.resolutions[0].reference().expression
             || !exact_target
             || !Arc::ptr_eq(
@@ -443,8 +454,11 @@ impl ProjectJoinedGroupKeyOccurrence {
                 &self.field_semantics.scalar_field.value_type,
             )
         {
-            panic!("ValueError: Group key must retain exact authored and field authority.");
+            return Err(value_error(
+                "Group key must retain exact authored and field authority.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -477,9 +491,9 @@ impl std::hash::Hash for ProjectJoinedComputedGroupKeyOccurrence {
 }
 impl ProjectJoinedComputedGroupKeyOccurrence {
     /// py: line 327
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         let value = self.let_value();
-        if !_is_group_item(ast, &self.input_filter, self.source_ordinal, self.item)
+        if !_is_group_item(ast, &self.input_filter, self.source_ordinal, self.item)?
             || _key(ast.get(self.item).key) != self.resolutions.0.reference.expression
             || matches!(
                 value.occurrence.expression,
@@ -489,11 +503,14 @@ impl ProjectJoinedComputedGroupKeyOccurrence {
             || self.value_type.resolved_type.kind != TypeKind::Builtin
             || !_same_objects(
                 &self.field_dependencies,
-                &_let_field_dependencies(ast, &self.input_filter, &value),
+                &_let_field_dependencies(ast, &self.input_filter, &value)?,
             )
         {
-            panic!("ValueError: Computed group key must retain its exact LET authority.");
+            return Err(value_error(
+                "Computed group key must retain its exact LET authority.",
+            ));
         }
+        Ok(())
     }
     /// py: line 352
     ///
@@ -520,17 +537,17 @@ pub fn _let_field_dependencies(
     ast: &Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     value: &Arc<ProjectJoinedLetValue>,
-) -> Vec<Arc<ProjectJoinedRowFieldSemantics>> {
-    _resolved_field_dependencies(
+) -> Checked<Vec<Arc<ProjectJoinedRowFieldSemantics>>> {
+    Ok(_resolved_field_dependencies(
         ast,
         input_filter,
         &value.namespace,
         value.normalized_expression(),
         &value.existence_values,
-    )
+    )?
     .into_iter()
     .map(|(_, _, _, field_semantics)| field_semantics)
-    .collect()
+    .collect())
 }
 
 /// py: `_project/project_joined_aggregation.py:387` (`eq=False`: identity)
@@ -559,19 +576,26 @@ impl std::hash::Hash for ProjectJoinedGroupKeyIssue {
 }
 impl ProjectJoinedGroupKeyIssue {
     /// py: line 412
-    pub fn __post_init__(&self, ast: &Ast) {
-        if !_is_group_item(ast, &self.input_filter, self.source_ordinal, self.item)
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        if !_is_group_item(ast, &self.input_filter, self.source_ordinal, self.item)?
             || self.diagnostics.is_empty()
         {
-            panic!("ValueError: Group-key issue requires exact authored evidence.");
+            return Err(value_error(
+                "Group-key issue requires exact authored evidence.",
+            ));
         }
         if self.kind == ProjectJoinedGroupKeyIssueKind::DuplicateEffectiveField {
             if self.duplicate_of.is_none() {
-                panic!("ValueError: Duplicate group key requires its earlier occurrence.");
+                return Err(value_error(
+                    "Duplicate group key requires its earlier occurrence.",
+                ));
             }
         } else if self.duplicate_of.is_some() {
-            panic!("ValueError: Non-duplicate group-key issue cannot retain a winner.");
+            return Err(value_error(
+                "Non-duplicate group-key issue cannot retain a winner.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -675,21 +699,24 @@ impl std::hash::Hash for ProjectJoinedAggregateFieldDependency {
 }
 impl ProjectJoinedAggregateFieldDependency {
     /// py: line 485
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         if !_is_select_item(
             ast,
             &self.input_filter,
             self.selected_output_ordinal,
             self.item,
-        ) || !Arc::ptr_eq(&self.resolution.reference, &self.reference)
+        )? || !Arc::ptr_eq(&self.resolution.reference, &self.reference)
             || !self
                 .resolution
                 .target
                 .as_ref()
                 .is_some_and(|target| Arc::ptr_eq(target, &self.field_semantics.scalar_field))
         {
-            panic!("ValueError: Aggregate dependency requires exact joined-field evidence.");
+            return Err(value_error(
+                "Aggregate dependency requires exact joined-field evidence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -721,12 +748,9 @@ impl std::hash::Hash for ProjectJoinedAggregateOccurrence {
         std::ptr::hash(self, state)
     }
 }
-fn value_error(message: &str) -> pyvalue::PyError {
-    pyvalue::PyError {
-        kind: pyvalue::PyErrorKind::ValueError,
-        message: message.to_owned(),
-    }
-}
+use crate::_project::model::{type_error, value_error};
+
+type Checked<T> = Result<T, pyvalue::PyError>;
 
 fn extra_types(
     analysis: &ProjectJoinedNamespaceExpressionResult,
@@ -750,7 +774,7 @@ impl ProjectJoinedAggregateOccurrence {
             &self.input_filter,
             self.selected_output_ordinal,
             self.item,
-        ) || !semantic_aggregates::aggregate_composition_leaves(ast, item.expression)
+        )? || !semantic_aggregates::aggregate_composition_leaves(ast, item.expression)
             .is_some_and(|parts| parts.contains(&Expr::CallExpr(self.call)))
             || item.alias.is_none()
             || semantic_aggregates::semantic_aggregate_call_name(ast, Expr::CallExpr(self.call))
@@ -861,7 +885,7 @@ impl ProjectJoinedAggregateOccurrence {
         Ok(())
     }
 
-    fn checked(self, ast: &Ast) -> ProjectJoinedAggregateResult {
+    fn checked(self, ast: &Ast) -> Checked<ProjectJoinedAggregateResult> {
         if self.__post_init__(ast).is_err() {
             return _aggregate_issue(
                 ast,
@@ -876,7 +900,7 @@ impl ProjectJoinedAggregateOccurrence {
                 )],
             );
         }
-        ProjectJoinedAggregateResult::ProjectJoinedAggregateOccurrence(Arc::new(self))
+        Ok(ProjectJoinedAggregateResult::ProjectJoinedAggregateOccurrence(Arc::new(self)))
     }
 }
 
@@ -915,17 +939,20 @@ impl std::hash::Hash for ProjectJoinedAggregateIssue {
 }
 impl ProjectJoinedAggregateIssue {
     /// py: line 634
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         if !_is_select_item(
             ast,
             &self.input_filter,
             self.selected_output_ordinal,
             self.item,
-        ) || (self.diagnostics.is_empty()
+        )? || (self.diagnostics.is_empty()
             && !_reads_refused(ast, self.argument_analysis.as_ref()))
         {
-            panic!("ValueError: Aggregate issue requires exact selected evidence.");
+            return Err(value_error(
+                "Aggregate issue requires exact selected evidence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -958,7 +985,7 @@ fn _group_key_issue(
     resolutions: Vec<ProjectJoinedNamespaceReferenceResolution>,
     duplicate_of: Option<ProjectJoinedAnyGroupKey>,
     diagnostic: Arc<Diagnostic>,
-) -> ProjectJoinedGroupKeyResult {
+) -> Checked<ProjectJoinedGroupKeyResult> {
     let issue = ProjectJoinedGroupKeyIssue {
         input_filter: input_filter.clone(),
         source_ordinal,
@@ -968,18 +995,20 @@ fn _group_key_issue(
         duplicate_of,
         diagnostics: vec![diagnostic],
     };
-    issue.__post_init__(ast);
-    ProjectJoinedGroupKeyResult::ProjectJoinedGroupKeyIssue(Arc::new(issue))
+    issue.__post_init__(ast)?;
+    Ok(ProjectJoinedGroupKeyResult::ProjectJoinedGroupKeyIssue(
+        Arc::new(issue),
+    ))
 }
 
 /// py: `_project/project_joined_aggregation.py:652`
 pub fn _build_group_keys(
     ast: &Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
-) -> Vec<ProjectJoinedGroupKeyResult> {
-    let definition = _definition(input_filter);
+) -> Checked<Vec<ProjectJoinedGroupKeyResult>> {
+    let definition = _definition(input_filter)?;
     let Some(clause) = _group_by_clause(ast, &definition) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut built = Vec::new();
     // `id(let value)` or `id(field semantics)`: both are Arc identities.
@@ -988,9 +1017,9 @@ pub fn _build_group_keys(
         let source_ordinal = source_ordinal as i64;
         let key = _key(ast.get(item).key);
         let (resolutions, field_semantics, computed) =
-            _direct_field_resolution(ast, input_filter, &key, true);
+            _direct_field_resolution(ast, input_filter, &key, true)?;
         let computed_key = if computed {
-            _computed_group_key(ast, input_filter, source_ordinal, item, &resolutions)
+            _computed_group_key(ast, input_filter, source_ordinal, item, &resolutions)?
         } else {
             None
         };
@@ -1007,7 +1036,7 @@ pub fn _build_group_keys(
                     resolutions,
                     Some(duplicate.clone()),
                     semantic_group_by::_duplicate_group_key_diagnostic(ast, &_semantic_name(&key)),
-                ));
+                )?);
                 continue;
             }
             retained_by_field.insert(
@@ -1048,7 +1077,7 @@ pub fn _build_group_keys(
                 resolutions,
                 None,
                 diagnostic,
-            ));
+            )?);
             continue;
         };
         if is_nested_relation_field(Some(&field_semantics.scalar_field.evidence)) {
@@ -1064,7 +1093,7 @@ pub fn _build_group_keys(
                 resolutions,
                 None,
                 diagnostic,
-            ));
+            )?);
             continue;
         }
         let identity = Arc::as_ptr(&field_semantics) as *const ();
@@ -1078,14 +1107,16 @@ pub fn _build_group_keys(
                 resolutions,
                 Some(duplicate.clone()),
                 semantic_group_by::_duplicate_group_key_diagnostic(ast, &_semantic_name(&key)),
-            ));
+            )?);
             continue;
         }
         let occurrence = ProjectJoinedGroupKeyOccurrence {
             input_filter: input_filter.clone(),
             source_ordinal,
             item,
-            effective_expression: resolutions[resolutions.len() - 1]
+            effective_expression: resolutions
+                .last()
+                .ok_or_else(|| value_error("Missing group key resolution."))?
                 .reference()
                 .expression
                 .clone(),
@@ -1093,7 +1124,7 @@ pub fn _build_group_keys(
             value_type: field_semantics.scalar_field.value_type.clone(),
             field_semantics,
         };
-        occurrence.__post_init__(ast);
+        occurrence.__post_init__(ast)?;
         let occurrence = Arc::new(occurrence);
         retained_by_field.insert(
             identity,
@@ -1101,7 +1132,7 @@ pub fn _build_group_keys(
         );
         built.push(ProjectJoinedGroupKeyResult::ProjectJoinedGroupKeyOccurrence(occurrence));
     }
-    built
+    Ok(built)
 }
 
 /// py: `_project/project_joined_aggregation.py:758`
@@ -1113,27 +1144,27 @@ pub fn _computed_group_key(
     source_ordinal: i64,
     item: Id<GroupByItem>,
     resolutions: &[ProjectJoinedNamespaceReferenceResolution],
-) -> Option<Arc<ProjectJoinedComputedGroupKeyOccurrence>> {
+) -> Checked<Option<Arc<ProjectJoinedComputedGroupKeyOccurrence>>> {
     let [
         ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(resolution),
     ] = resolutions
     else {
-        return None;
+        return Ok(None);
     };
     let value = &resolution.target;
     if value.value_type.resolved_type.kind != TypeKind::Builtin {
-        return None;
+        return Ok(None);
     }
     let key = ProjectJoinedComputedGroupKeyOccurrence {
         input_filter: input_filter.clone(),
         source_ordinal,
         item,
         resolutions: (resolution.clone(),),
-        field_dependencies: _let_field_dependencies(ast, input_filter, value),
+        field_dependencies: _let_field_dependencies(ast, input_filter, value)?,
         value_type: value.value_type.clone(),
     };
-    key.__post_init__(ast);
-    Some(Arc::new(key))
+    key.__post_init__(ast)?;
+    Ok(Some(Arc::new(key)))
 }
 
 /// py: `_project/project_joined_aggregation.py:784`
@@ -1162,14 +1193,14 @@ pub fn _aggregate_dependencies(
     item: Id<SelectItem>,
     expression: Expr,
     existence_values: &[Arc<ProjectAnyValue>],
-) -> Vec<Arc<ProjectJoinedAggregateFieldDependency>> {
+) -> Checked<Vec<Arc<ProjectJoinedAggregateFieldDependency>>> {
     _resolved_field_dependencies(
         ast,
         input_filter,
         &input_filter.namespace,
         expression,
         existence_values,
-    )
+    )?
     .into_iter()
     .map(|(reference, resolution, let_path, field_semantics)| {
         let dependency = ProjectJoinedAggregateFieldDependency {
@@ -1181,8 +1212,8 @@ pub fn _aggregate_dependencies(
             let_path,
             field_semantics,
         };
-        dependency.__post_init__(ast);
-        Arc::new(dependency)
+        dependency.__post_init__(ast)?;
+        Ok(Arc::new(dependency))
     })
     .collect()
 }
@@ -1209,16 +1240,16 @@ impl _FieldDependencies<'_> {
         leaf: &NameExprOrDottedNameExpr,
         let_path: &[Arc<ProjectJoinedLetValue>],
         expected: Option<&Arc<ProjectScalarEnvironmentField>>,
-    ) {
+    ) -> Checked<()> {
         match _resolve(self.ast, namespace, leaf) {
             ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
                 resolution,
             ) => {
                 let target = &resolution.target;
                 if expected.is_some() || let_path.iter().any(|value| Arc::ptr_eq(value, target)) {
-                    panic!(
-                        "ValueError: Exact LET prefixes cannot change capture identity or contain a cycle."
-                    );
+                    return Err(value_error(
+                        "Exact LET prefixes cannot change capture identity or contain a cycle.",
+                    ));
                 }
                 let mut path = let_path.to_vec();
                 path.push(target.clone());
@@ -1227,7 +1258,7 @@ impl _FieldDependencies<'_> {
                     target.normalized_expression(),
                     &path,
                     &target.existence_values,
-                );
+                )?;
             }
             ProjectJoinedNamespaceReferenceResolution::ProjectScalarReferenceResolution(
                 resolution,
@@ -1237,16 +1268,19 @@ impl _FieldDependencies<'_> {
                     .as_ref()
                     .filter(|target| expected.is_none_or(|expected| Arc::ptr_eq(target, expected)))
                 else {
-                    panic!("ValueError: Valid aggregate lost a concrete field dependency.");
+                    return Err(value_error(
+                        "Valid aggregate lost a concrete field dependency.",
+                    ));
                 };
                 self.dependencies.push((
                     resolution.reference.clone(),
                     resolution.clone(),
                     let_path.to_vec(),
-                    _field_semantics(self.input_filter, target),
+                    _field_semantics(self.input_filter, target)?,
                 ));
             }
         }
+        Ok(())
     }
 
     fn visit_any(
@@ -1254,7 +1288,7 @@ impl _FieldDependencies<'_> {
         value: &Arc<ProjectAnyValue>,
         namespace: &Arc<ProjectJoinedScalarNamespace>,
         let_path: &[Arc<ProjectJoinedLetValue>],
-    ) {
+    ) -> Checked<()> {
         let ast = self.ast;
         let references: HashMap<NodeId, &Arc<ProjectAnyReference>> = value
             .references
@@ -1271,28 +1305,31 @@ impl _FieldDependencies<'_> {
             match node {
                 Expr::AnyExpr(_) => {
                     let Some(child) = nested.get(&node.raw()) else {
-                        panic!("ValueError: ANY dependency lost its checked nested occurrence.");
+                        return Err(value_error(
+                            "ANY dependency lost its checked nested occurrence.",
+                        ));
                     };
-                    self.visit_any(child, namespace, let_path);
+                    self.visit_any(child, namespace, let_path)?;
                 }
                 Expr::NameExpr(_) | Expr::DottedNameExpr(_) => {
-                    let leaf = _name_of(node).expect("a name read");
+                    let leaf = _name_of(node)
+                        .ok_or_else(|| value_error("A field dependency requires a name read."))?;
                     match references.get(&node.raw()).and_then(|item| item.target()) {
                         Some(ProjectAnyFieldOrProjectAnyLetValue::ProjectAnyField(target)) => {
                             if let ProjectRowFieldOrProjectJoinConditionFieldEtc1f7dc7::ProjectScalarEnvironmentField(source) =
                                 &target.source_field
                             {
-                                self.add_field(namespace, &leaf, let_path, Some(source));
+                                self.add_field(namespace, &leaf, let_path, Some(source))?;
                             }
                         }
                         Some(ProjectAnyFieldOrProjectAnyLetValue::ProjectAnyLetValue(target)) => {
                             let ProjectJoinedLetValueOrProjectRelationLetScopeFacts::ProjectJoinedLetValue(authority) =
                                 &target.authority
                             else {
-                                panic!("ValueError: ANY LET dependency requires its exact joined prefix.");
+                                return Err(value_error("ANY LET dependency requires its exact joined prefix."));
                             };
                             if let_path.iter().any(|item| Arc::ptr_eq(item, authority)) {
-                                panic!("ValueError: ANY LET dependency requires its exact joined prefix.");
+                                return Err(value_error("ANY LET dependency requires its exact joined prefix."));
                             }
                             let mut path = let_path.to_vec();
                             path.push(authority.clone());
@@ -1301,11 +1338,9 @@ impl _FieldDependencies<'_> {
                                 target.expression,
                                 &path,
                                 &target.existence_values(),
-                            );
+                            )?;
                         }
-                        None => panic!(
-                            "ValueError: ANY dependency requires a checked field or LET capture."
-                        ),
+                        None => return Err(value_error("ANY dependency requires a checked field or LET capture.")),
                     }
                 }
                 _ => pending.extend(
@@ -1315,6 +1350,7 @@ impl _FieldDependencies<'_> {
                 ),
             }
         }
+        Ok(())
     }
 
     fn visit(
@@ -1323,7 +1359,7 @@ impl _FieldDependencies<'_> {
         root: Expr,
         let_path: &[Arc<ProjectJoinedLetValue>],
         values: &[Arc<ProjectAnyValue>],
-    ) {
+    ) -> Checked<()> {
         let by_expression: HashMap<NodeId, &Arc<ProjectAnyValue>> = values
             .iter()
             .map(|value| (value.expression.raw(), value))
@@ -1333,13 +1369,16 @@ impl _FieldDependencies<'_> {
             match node {
                 Expr::AnyExpr(_) => {
                     let Some(value) = by_expression.get(&node.raw()) else {
-                        panic!("ValueError: ANY dependency requires its exact checked value.");
+                        return Err(value_error(
+                            "ANY dependency requires its exact checked value.",
+                        ));
                     };
-                    self.visit_any(value, namespace, let_path);
+                    self.visit_any(value, namespace, let_path)?;
                 }
                 Expr::NameExpr(_) | Expr::DottedNameExpr(_) => {
-                    let leaf = _name_of(node).expect("a name read");
-                    self.add_field(namespace, &leaf, let_path, None);
+                    let leaf = _name_of(node)
+                        .ok_or_else(|| value_error("A field dependency requires a name read."))?;
+                    self.add_field(namespace, &leaf, let_path, None)?;
                 }
                 _ => pending.extend(
                     semantic_aggregates::child_expressions(self.ast, node)
@@ -1348,6 +1387,7 @@ impl _FieldDependencies<'_> {
                 ),
             }
         }
+        Ok(())
     }
 }
 
@@ -1358,14 +1398,14 @@ pub fn _resolved_field_dependencies(
     namespace: &Arc<ProjectJoinedScalarNamespace>,
     expression: Expr,
     existence_values: &[Arc<ProjectAnyValue>],
-) -> Vec<_ResolvedFieldDependency> {
+) -> Checked<Vec<_ResolvedFieldDependency>> {
     let mut walk = _FieldDependencies {
         ast,
         input_filter,
         dependencies: Vec::new(),
     };
-    walk.visit(namespace, expression, &[], existence_values);
-    walk.dependencies
+    walk.visit(namespace, expression, &[], existence_values)?;
+    Ok(walk.dependencies)
 }
 
 /// py: `_project/project_joined_aggregation.py:951`
@@ -1413,7 +1453,7 @@ fn _aggregate_issue(
     kind: ProjectJoinedAggregateIssueKind,
     argument_analysis: Option<ProjectJoinedNamespaceExpressionResult>,
     diagnostics: Vec<Arc<Diagnostic>>,
-) -> ProjectJoinedAggregateResult {
+) -> Checked<ProjectJoinedAggregateResult> {
     let issue = ProjectJoinedAggregateIssue {
         input_filter: input_filter.clone(),
         selected_output_ordinal,
@@ -1422,8 +1462,10 @@ fn _aggregate_issue(
         argument_analysis,
         diagnostics,
     };
-    issue.__post_init__(ast);
-    ProjectJoinedAggregateResult::ProjectJoinedAggregateIssue(Arc::new(issue))
+    issue.__post_init__(ast)?;
+    Ok(ProjectJoinedAggregateResult::ProjectJoinedAggregateIssue(
+        Arc::new(issue),
+    ))
 }
 
 fn _is_extremum_name(function_name: &str) -> bool {
@@ -1440,7 +1482,7 @@ fn string_input_issue(
     call: Id<CallExpr>,
     first: &ProjectJoinedNamespaceExpressionResult,
     rest: &[ProjectJoinedNamespaceExpressionResult],
-) -> Option<ProjectJoinedAggregateResult> {
+) -> Checked<Option<ProjectJoinedAggregateResult>> {
     use ProjectJoinedAggregateIssueKind as Kind;
     use ProjectJoinedNamespaceExpressionResult as Analysis;
     // Diagnose both Text arguments once without hiding any independent
@@ -1497,7 +1539,7 @@ fn string_input_issue(
         } else {
             Kind::ArgumentNonConcrete
         };
-        return Some(_aggregate_issue(
+        return Ok(Some(_aggregate_issue(
             ast,
             input_filter,
             ordinal,
@@ -1505,9 +1547,9 @@ fn string_input_issue(
             kind,
             Some(blocker.clone()),
             diagnostics,
-        ));
+        )?));
     }
-    None
+    Ok(None)
 }
 
 /// py: `_project/project_joined_aggregation.py:962`
@@ -1518,7 +1560,7 @@ pub fn _aggregate_attempt(
     selected_output_ordinal: i64,
     item: Id<SelectItem>,
     expression: Option<Expr>,
-) -> ProjectJoinedAggregateResult {
+) -> Checked<ProjectJoinedAggregateResult> {
     use ProjectJoinedAggregateIssueKind as Kind;
     use ProjectJoinedNamespaceExpressionResult as Analysis;
     let expression = expression.unwrap_or(ast.get(item).expression);
@@ -1597,8 +1639,8 @@ pub fn _aggregate_attempt(
                 call,
                 &first,
                 &extra_argument_analyses,
-            ) {
-                return blocker;
+            )? {
+                return Ok(blocker);
             }
         }
         let mut analysis = match first {
@@ -1737,7 +1779,7 @@ pub fn _aggregate_attempt(
             item,
             analysis.normalized_expression(),
             &analysis.existence_values,
-        );
+        )?;
     }
     for key in order_keys {
         // An internal order key reads the joined row as the argument does, and
@@ -1842,7 +1884,7 @@ pub fn _tuple_aggregate_attempt(
     selected_output_ordinal: i64,
     item: Id<SelectItem>,
     expression: Id<CallExpr>,
-) -> ProjectJoinedAggregateResult {
+) -> Checked<ProjectJoinedAggregateResult> {
     use ProjectJoinedNamespaceExpressionResult as Analysis;
     let issue = |ast: &Ast, kind, analysis, diagnostics| {
         _aggregate_issue(
@@ -1934,19 +1976,17 @@ pub fn _tuple_aggregate_attempt(
                 .map(|(node, value)| (*node, value.clone()))
         })
         .collect();
-    let field_dependencies = concrete
-        .iter()
-        .flat_map(|analysis| {
-            _aggregate_dependencies(
-                ast,
-                input_filter,
-                selected_output_ordinal,
-                item,
-                analysis.normalized_expression(),
-                &analysis.existence_values,
-            )
-        })
-        .collect();
+    let mut field_dependencies = Vec::new();
+    for analysis in &concrete {
+        field_dependencies.extend(_aggregate_dependencies(
+            ast,
+            input_filter,
+            selected_output_ordinal,
+            item,
+            analysis.normalized_expression(),
+            &analysis.existence_values,
+        )?);
+    }
     let occurrence = ProjectJoinedAggregateOccurrence {
         input_filter: input_filter.clone(),
         selected_output_ordinal,
@@ -2032,8 +2072,8 @@ pub fn _is_let_extremum(
 pub fn _build_aggregate_results(
     ast: &mut Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
-) -> Vec<ProjectJoinedAggregateResult> {
-    let definition = _definition(input_filter);
+) -> Checked<Vec<ProjectJoinedAggregateResult>> {
+    let definition = _definition(input_filter)?;
     let mut results = Vec::new();
     for (ordinal, item) in _select_items(ast, &definition)
         .to_vec()
@@ -2061,10 +2101,10 @@ pub fn _build_aggregate_results(
                 ordinal as i64,
                 item,
                 Some(call),
-            ));
+            )?);
         }
     }
-    results
+    Ok(results)
 }
 
 /// py: `_project/project_joined_aggregation.py:1386`
@@ -2129,13 +2169,13 @@ impl ProjectJoinedStageOutputOccurrence {
     /// # Errors
     /// Reject an output whose selected item, leaves or types do not match.
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
-        let definition = _definition(&self.input_filter);
+        let definition = _definition(&self.input_filter)?;
         if !_is_select_item(
             ast,
             &self.input_filter,
             self.selected_output_ordinal,
             self.item,
-        ) || self.output_name.is_empty()
+        )? || self.output_name.is_empty()
             || Some(&self.output_name) != _projection_output_name(ast, self.item).as_ref()
         {
             return Err(value_error(
@@ -2171,26 +2211,33 @@ impl ProjectJoinedStageOutputOccurrence {
                             && Arc::ptr_eq(&leaf.result_value_type, &occurrence.result_value_type)
                             && belongs(occurrence)
                     });
-            let keys_exact = parts.as_ref().is_some_and(|parts| {
+            let mut keys_exact = parts.as_ref().is_some_and(|parts| {
                 self.composition_group_keys.keys().eq(parts
                     .iter()
                     .filter(|part| matches!(part, Expr::NameExpr(_) | Expr::DottedNameExpr(_))))
-            }) && self.composition_group_keys.iter().all(|(part, key)| {
-                let (input_filter, value_type) = _any_key_parts(key);
-                Arc::ptr_eq(input_filter, &self.input_filter)
-                    && _group_key_expression(
-                        ast,
-                        &self.input_filter,
-                        *part,
-                        std::slice::from_ref(key),
-                    )
-                    .as_ref()
-                        == Some(key)
-                    && composition
-                        .expression_value_types
-                        .get(part)
-                        .is_some_and(|found| Arc::ptr_eq(found, value_type))
             });
+            if keys_exact {
+                for (part, key) in &self.composition_group_keys {
+                    let (input_filter, value_type) = _any_key_parts(key);
+                    if !Arc::ptr_eq(input_filter, &self.input_filter)
+                        || _group_key_expression(
+                            ast,
+                            &self.input_filter,
+                            *part,
+                            std::slice::from_ref(key),
+                        )?
+                        .as_ref()
+                            != Some(key)
+                        || !composition
+                            .expression_value_types
+                            .get(part)
+                            .is_some_and(|found| Arc::ptr_eq(found, value_type))
+                    {
+                        keys_exact = false;
+                        break;
+                    }
+                }
+            }
             if self.role != ProjectJoinedStageOutputRole::AggregateResult
                 || self.aggregate.is_some()
                 || self.group_key.is_some()
@@ -2247,15 +2294,17 @@ impl ProjectJoinedStageOutputOccurrence {
             ));
         }
         if self.role == ProjectJoinedStageOutputRole::GroupKey {
-            if !self.group_key.as_ref().is_some_and(|key| {
+            let exact = if let Some(key) = &self.group_key {
                 let (input, ty) = _any_key_parts(key);
                 Arc::ptr_eq(input, &self.input_filter)
                     && Arc::ptr_eq(ty, &self.value_type)
-                    && _group_key_expression(ast, input, expression, std::slice::from_ref(key))
+                    && _group_key_expression(ast, input, expression, std::slice::from_ref(key))?
                         .as_ref()
                         == Some(key)
-            }) || self.aggregate.is_some()
-            {
+            } else {
+                false
+            };
+            if !exact || self.aggregate.is_some() {
                 return Err(value_error(
                     "Group output requires one exact group-key occurrence.",
                 ));
@@ -2402,7 +2451,7 @@ impl std::hash::Hash for ProjectJoinedSelectedOutputIssue {
 }
 impl ProjectJoinedSelectedOutputIssue {
     /// py: line 1588
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         use ProjectJoinedSelectedOutputIssueKind as Kind;
         // Only a `let:` read leaves its PIE-S2333 to the relation, and a
         // Collect read its own PIE-S2803.
@@ -2412,19 +2461,23 @@ impl ProjectJoinedSelectedOutputIssue {
                 Kind::LetReadProjection | Kind::CollectReadProjection
             )
         {
-            panic!("ValueError: Selected-output issue requires an exact diagnostic.");
+            return Err(value_error(
+                "Selected-output issue requires an exact diagnostic.",
+            ));
         }
         if self.kind == Kind::PureGrouping {
             if self.selected_output_ordinal.is_some() || self.item.is_some() {
-                panic!("ValueError: Pure grouping issue belongs to the GROUP BY clause.");
+                return Err(value_error(
+                    "Pure grouping issue belongs to the GROUP BY clause.",
+                ));
             }
-        } else if !self
-            .selected_output_ordinal
-            .zip(self.item)
-            .is_some_and(|(ordinal, item)| _is_select_item(ast, &self.input_filter, ordinal, item))
+        } else if !matches!(self.selected_output_ordinal.zip(self.item), Some((ordinal, item)) if _is_select_item(ast, &self.input_filter, ordinal, item)?)
         {
-            panic!("ValueError: Selected-output issue lost its exact source ordinal.");
+            return Err(value_error(
+                "Selected-output issue lost its exact source ordinal.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -2439,7 +2492,7 @@ pub fn _group_key_projection(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     item: Id<SelectItem>,
     group_keys: &[ProjectJoinedAnyGroupKey],
-) -> Option<ProjectJoinedAnyGroupKey> {
+) -> Checked<Option<ProjectJoinedAnyGroupKey>> {
     _group_key_expression(ast, input_filter, ast.get(item).expression, group_keys)
 }
 
@@ -2449,10 +2502,12 @@ pub fn _group_key_expression(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     expression: Expr,
     group_keys: &[ProjectJoinedAnyGroupKey],
-) -> Option<ProjectJoinedAnyGroupKey> {
-    let reference = _name_of(expression)?;
+) -> Checked<Option<ProjectJoinedAnyGroupKey>> {
+    let Some(reference) = _name_of(expression) else {
+        return Ok(None);
+    };
     let (resolutions, mut field_semantics, _) =
-        _direct_field_resolution(ast, input_filter, &reference, false);
+        _direct_field_resolution(ast, input_filter, &reference, false)?;
     if field_semantics.is_none() {
         // Only the exact LET value of a computed determinant selects that key.
         if let Some(
@@ -2469,14 +2524,16 @@ pub fn _group_key_expression(
                 )
             });
             if let Some(first) = computed.next() {
-                return computed.next().is_none().then(|| first.clone());
+                return Ok(computed.next().is_none().then(|| first.clone()));
             }
         }
         // A `let:` name that only renames a field selects that field's key, as
         // the field does.
-        field_semantics = _direct_field_resolution(ast, input_filter, &reference, true).1;
+        field_semantics = _direct_field_resolution(ast, input_filter, &reference, true)?.1;
     }
-    let field_semantics = field_semantics?;
+    let Some(field_semantics) = field_semantics else {
+        return Ok(None);
+    };
     let mut matches = group_keys.iter().filter(|key| {
         matches!(
             key,
@@ -2484,8 +2541,10 @@ pub fn _group_key_expression(
                 if Arc::ptr_eq(&key.field_semantics, &field_semantics)
         )
     });
-    let first = matches.next()?;
-    matches.next().is_none().then(|| first.clone())
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    Ok(matches.next().is_none().then(|| first.clone()))
 }
 
 /// py: `_project/project_joined_aggregation.py:1671`
@@ -2497,7 +2556,7 @@ pub fn _composition_output(
     item: Id<SelectItem>,
     group_keys: &[ProjectJoinedAnyGroupKey],
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
-) -> crate::py::ProjectJoinedStageOutputOccurrenceOrList {
+) -> Checked<crate::py::ProjectJoinedStageOutputOccurrenceOrList> {
     use crate::py::ProjectJoinedStageOutputOccurrenceOrList as Composed;
     let expression = ast.get(item).expression;
     let invalid = || {
@@ -2509,7 +2568,7 @@ pub fn _composition_output(
         semantic_aggregates::aggregate_composition_leaves(ast, expression),
         ast.get(item).alias.as_ref(),
     ) else {
-        return invalid();
+        return Ok(invalid());
     };
     let calls: Vec<Expr> = parts
         .iter()
@@ -2520,14 +2579,14 @@ pub fn _composition_output(
         .iter()
         .map(|aggregate| Expr::CallExpr(aggregate.call)))
     {
-        return Composed::List(Vec::new());
+        return Ok(Composed::List(Vec::new()));
     }
-    let definition = _definition(input_filter);
+    let definition = _definition(input_filter)?;
     let grouped = _group_by_clause(ast, &definition).is_some();
     // Without GROUP BY an output with no aggregate is a row projection
     // (PIE-S2312), as in a single file.
     if calls.is_empty() && !grouped {
-        return Composed::List(Vec::new());
+        return Ok(Composed::List(Vec::new()));
     }
     let mut keys: IndexMap<Expr, ProjectJoinedAnyGroupKey> = IndexMap::new();
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
@@ -2543,13 +2602,13 @@ pub fn _composition_output(
     for &part in &parts {
         match part {
             Expr::NameExpr(_) | Expr::DottedNameExpr(_) => {
-                match _group_key_expression(ast, input_filter, part, group_keys) {
+                match _group_key_expression(ast, input_filter, part, group_keys)? {
                     None => {
                         let Some(reference) = _name_of(part) else {
-                            return invalid();
+                            return Ok(invalid());
                         };
                         let (resolutions, input_field, reads_let) =
-                            _direct_field_resolution(ast, input_filter, &reference, false);
+                            _direct_field_resolution(ast, input_filter, &reference, false)?;
                         diagnostics.push(if input_field.is_none() && !reads_let {
                             _direct_read_diagnostic(ast, input_filter, &reference, &resolutions, "")
                         } else {
@@ -2567,22 +2626,22 @@ pub fn _composition_output(
             }
             // SELECT parameters remain owned by the existing PIE-S2355 gate.
             Expr::ParameterRefExpr(_) => {
-                return invalid();
+                return Ok(invalid());
             }
             _ => {}
         }
     }
     if !diagnostics.is_empty() {
-        return Composed::List(diagnostics);
+        return Ok(Composed::List(diagnostics));
     }
     let result_type = _infer_composition(ast, expression, &mut values, &mut diagnostics);
     if !diagnostics.is_empty() {
-        return Composed::List(diagnostics);
+        return Ok(Composed::List(diagnostics));
     }
     if result_type.kind != ValueTypeKind::Known
         || result_type.resolved_type.kind != TypeKind::Builtin
     {
-        return invalid();
+        return Ok(invalid());
     }
     let leaves = aggregates
         .iter()
@@ -2621,9 +2680,11 @@ pub fn _composition_output(
         composition_group_keys: keys,
     };
     if occurrence.__post_init__(ast).is_err() {
-        return invalid();
+        return Ok(invalid());
     }
-    Composed::ProjectJoinedStageOutputOccurrence(Arc::new(occurrence))
+    Ok(Composed::ProjectJoinedStageOutputOccurrence(Arc::new(
+        occurrence,
+    )))
 }
 
 /// py: `_project/project_joined_aggregation.py:1764`
@@ -2634,10 +2695,10 @@ pub fn _build_stage_outputs(
     group_keys: &[ProjectJoinedAnyGroupKey],
     aggregate_results: &[ProjectJoinedAggregateResult],
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
-) -> (
+) -> Checked<(
     Vec<Arc<ProjectJoinedStageOutputOccurrence>>,
     Vec<Arc<ProjectJoinedSelectedOutputIssue>>,
-) {
+)> {
     let mut scalar = Vec::new();
     let (outputs, mut issues) = _stage_outputs(
         ast,
@@ -2647,7 +2708,7 @@ pub fn _build_stage_outputs(
         aggregate_results,
         aggregates,
         &mut scalar,
-    );
+    )?;
     // A grouped scalar item's PIE-S2319 stands beside the item's own errors,
     // in single-file order (its analysis needs the arena mutably).
     let facts = input_filter
@@ -2675,10 +2736,10 @@ pub fn _build_stage_outputs(
             kind: found.kind,
             diagnostics,
         };
-        issue.__post_init__(ast);
+        issue.__post_init__(ast)?;
         issues[index] = Arc::new(issue);
     }
-    (outputs, issues)
+    Ok((outputs, issues))
 }
 
 /// `_build_stage_outputs` before its grouped scalar items' own errors, whose
@@ -2691,14 +2752,14 @@ fn _stage_outputs(
     aggregate_results: &[ProjectJoinedAggregateResult],
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
     scalar: &mut Vec<(usize, Id<SelectItem>)>,
-) -> (
+) -> Checked<(
     Vec<Arc<ProjectJoinedStageOutputOccurrence>>,
     Vec<Arc<ProjectJoinedSelectedOutputIssue>>,
-) {
+)> {
     use ProjectJoinedSelectedOutputIssueKind as Kind;
-    let definition = _definition(input_filter);
+    let definition = _definition(input_filter)?;
     if mode == ProjectJoinedAggregationMode::Absent {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut outputs: Vec<Arc<ProjectJoinedStageOutputOccurrence>> = Vec::new();
     let mut issues: Vec<Arc<ProjectJoinedSelectedOutputIssue>> = Vec::new();
@@ -2710,8 +2771,8 @@ fn _stage_outputs(
             kind,
             diagnostics,
         };
-        issue.__post_init__(ast);
-        Arc::new(issue)
+        issue.__post_init__(ast)?;
+        Ok(Arc::new(issue))
     };
     let output = |ordinal: i64,
                   item: Id<SelectItem>,
@@ -2765,7 +2826,7 @@ fn _stage_outputs(
                         item,
                         output_name,
                     )],
-                ));
+                )?);
                 continue;
             }
             seen_names.insert(output_name.clone());
@@ -2794,17 +2855,17 @@ fn _stage_outputs(
                     Some(aggregate.clone()),
                 ) {
                     Ok(value) => outputs.push(value),
-                    Err(blocker) => issues.push(blocker),
+                    Err(blocker) => issues.push(blocker?),
                 }
             }
             continue;
         }
-        let key = _group_key_projection(ast, input_filter, item, group_keys);
+        let key = _group_key_projection(ast, input_filter, item, group_keys)?;
         if output_name.is_some()
             && key.is_none()
             && semantic_aggregates::aggregate_composition_leaves(ast, expression).is_some()
         {
-            match _composition_output(ast, input_filter, ordinal, item, group_keys, &item_aggregates)
+            match _composition_output(ast, input_filter, ordinal, item, group_keys, &item_aggregates)?
             {
                 crate::py::ProjectJoinedStageOutputOccurrenceOrList::ProjectJoinedStageOutputOccurrence(composed) => {
                     outputs.push(composed);
@@ -2818,7 +2879,7 @@ fn _stage_outputs(
                                 Some(item),
                                 Kind::GroupedScalarProjection,
                                 composed,
-                            ));
+                            )?);
                         }
                         continue;
                     }
@@ -2834,17 +2895,17 @@ fn _stage_outputs(
                 Some(item),
                 Kind::CollectReadProjection,
                 Vec::new(),
-            ));
+            )?);
             continue;
         }
-        let nested = _nested_field_reads(ast, input_filter, expression);
+        let nested = _nested_field_reads(ast, input_filter, expression)?;
         if !nested.is_empty() {
             issues.push(issue(
                 Some(ordinal),
                 Some(item),
                 Kind::NestedFieldProjection,
                 nested,
-            ));
+            )?);
             continue;
         }
         non_aggregate_items.push((ordinal, item));
@@ -2862,7 +2923,7 @@ fn _stage_outputs(
                     Some(item),
                     Kind::DefArgumentMismatch,
                     unfit,
-                ));
+                )?);
                 continue;
             }
             match output(
@@ -2875,14 +2936,14 @@ fn _stage_outputs(
                 None,
             ) {
                 Ok(value) => outputs.push(value),
-                Err(blocker) => issues.push(blocker),
+                Err(blocker) => issues.push(blocker?),
             }
             continue;
         }
         let (issue_kind, diagnostic) = match _name_of(expression) {
             Some(reference) => {
                 let (resolutions, field_semantics, reads_let) =
-                    _direct_field_resolution(ast, input_filter, &reference, false);
+                    _direct_field_resolution(ast, input_filter, &reference, false)?;
                 if reads_let {
                     (Kind::LetReadProjection, None)
                 } else if field_semantics.is_none() {
@@ -2936,7 +2997,7 @@ fn _stage_outputs(
             Some(item),
             issue_kind,
             diagnostic.into_iter().collect(),
-        ));
+        )?);
     }
 
     if mode == ProjectJoinedAggregationMode::Global
@@ -2952,7 +3013,7 @@ fn _stage_outputs(
                 ast,
                 Expr::CallExpr(first.call),
             )],
-        ));
+        )?);
     }
     if mode == ProjectJoinedAggregationMode::Grouped
         && aggregate_results.is_empty()
@@ -2966,16 +3027,16 @@ fn _stage_outputs(
             vec![semantic_group_by::_pure_grouped_output_deferred_diagnostic(
                 ast, &relation,
             )],
-        ));
+        )?);
     }
-    (outputs, issues)
+    Ok((outputs, issues))
 }
 
 /// py: `_project/project_joined_aggregation.py:1991`
 pub fn _value_class_for_input_field(
     properties: &Arc<ProjectIROutputRelationalProperties>,
     field_semantics: &Arc<ProjectJoinedRowFieldSemantics>,
-) -> Arc<ProjectIROutputValueClass> {
+) -> Checked<Arc<ProjectIROutputValueClass>> {
     let matches: Vec<_> = properties
         .value_classes
         .iter()
@@ -2987,9 +3048,11 @@ pub fn _value_class_for_input_field(
         })
         .collect();
     if matches.len() != 1 {
-        panic!("ValueError: Group field requires one exact input value class.");
+        return Err(value_error(
+            "Group field requires one exact input value class.",
+        ));
     }
-    matches[0].clone()
+    Ok(matches[0].clone())
 }
 
 /// py: `_project/project_joined_aggregation.py:2005`
@@ -3037,7 +3100,7 @@ impl std::hash::Hash for ProjectJoinedGroupProtection {
 }
 impl ProjectJoinedGroupProtection {
     /// py: line 2042
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
         let reads_root = |read: &Arc<ProjectJoinedRowFieldSemantics>| {
             Arc::ptr_eq(&read.input_properties, &self.input_properties)
                 && Arc::ptr_eq(&read.introduction_use(), &self.introduction_use)
@@ -3075,7 +3138,9 @@ impl ProjectJoinedGroupProtection {
                         || !determinants.iter().all(|d| requested.iter().any(|c| Arc::ptr_eq(c, d)))
                 })
         {
-            panic!("ValueError: Group protection requires complete exact key evidence.");
+            return Err(value_error(
+                "Group protection requires complete exact key evidence.",
+            ));
         }
         let proven = self.determinations.iter().any(|determination| {
             determination.status == ProjectIROutputDeterminationStatus::Proven
@@ -3091,7 +3156,7 @@ impl ProjectJoinedGroupProtection {
                     .final_properties
                     .relational
                     .grain,
-            )
+            )?
         } else {
             Vec::new()
         };
@@ -3100,8 +3165,11 @@ impl ProjectJoinedGroupProtection {
                 || !Arc::ptr_eq(&determination.seed, &self.seed)
         }) || self.protected_factors != expected_protected
         {
-            panic!("ValueError: Protected factors require a proven STRICT key.");
+            return Err(value_error(
+                "Protected factors require a proven STRICT key.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -3181,7 +3249,7 @@ pub fn _protection_members(
 pub fn _build_group_protections(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     group_keys: &[ProjectJoinedAnyGroupKey],
-) -> Vec<Arc<ProjectJoinedGroupProtection>> {
+) -> Checked<Vec<Arc<ProjectJoinedGroupProtection>>> {
     let region = input_filter.joined_semantics.multifact_region();
     let final_grain = &region.final_properties.relational.grain;
     _protection_members(group_keys)
@@ -3191,13 +3259,13 @@ pub fn _build_group_protections(
                 let classes: Vec<_> = local_keys
                     .iter()
                     .map(|key| _value_class_for_input_field(&properties, &key.field_semantics))
-                    .collect();
+                    .collect::<Checked<_>>()?;
                 let (seed, strict_keys, determinations, protected) = resolved_group_protection(
                     &properties,
                     &IntroductionUse::ProjectIRJoinInputUseOccurrence(introduction_use.clone()),
                     final_grain,
                     &classes,
-                );
+                )?;
                 let protection = ProjectJoinedGroupProtection {
                     input_filter: input_filter.clone(),
                     input_properties: properties,
@@ -3209,8 +3277,8 @@ pub fn _build_group_protections(
                     determinations,
                     protected_factors: protected,
                 };
-                protection.__post_init__();
-                Arc::new(protection)
+                protection.__post_init__()?;
+                Ok(Arc::new(protection))
             },
         )
         .collect()
@@ -3221,7 +3289,7 @@ pub fn _build_group_protections(
 pub fn _ordered_factors(
     final_factors: &[ProjectGrainFactorIdentity],
     values: &[ProjectGrainFactorIdentity],
-) -> Vec<ProjectGrainFactorIdentity> {
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
     let selected: HashSet<_> = values.iter().collect();
     let ordered: Vec<_> = final_factors
         .iter()
@@ -3229,16 +3297,18 @@ pub fn _ordered_factors(
         .cloned()
         .collect();
     if ordered.len() != selected.len() {
-        panic!("ValueError: Contextual factors require the exact final grain universe.");
+        return Err(value_error(
+            "Contextual factors require the exact final grain universe.",
+        ));
     }
-    ordered
+    Ok(ordered)
 }
 
 /// py: `_project/project_joined_aggregation.py:2207`
 pub fn _argument_factors(
     ast: &Ast,
     aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
-) -> Vec<ProjectGrainFactorIdentity> {
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
     let final_grain = aggregate
         .input_filter
         .joined_semantics
@@ -3401,8 +3471,8 @@ pub fn never_true(values: &Values) -> bool {
 }
 
 /// py: `_project/project_joined_aggregation.py:2261`
-pub fn _compared(operator: &str, left: &Atom, right: &Atom) -> Vec<Atom> {
-    match (left, right) {
+pub fn _compared(operator: &str, left: &Atom, right: &Atom) -> Checked<Vec<Atom>> {
+    Ok(match (left, right) {
         (Atom::Null, _) | (_, Atom::Null) => vec![Atom::Null],
         (Atom::Int(a), Atom::Int(b)) => vec![Atom::Bool(match operator {
             "==" => a == b,
@@ -3411,20 +3481,24 @@ pub fn _compared(operator: &str, left: &Atom, right: &Atom) -> Vec<Atom> {
             "<=" => a <= b,
             ">" => a > b,
             ">=" => a >= b,
-            _ => panic!("KeyError: {operator}"),
+            _ => return Err(value_error("Invalid comparison operator.")),
         })],
         (Atom::Bool(a), Atom::Bool(b)) if matches!(operator, "==" | "!=") => {
             vec![Atom::Bool((a == b) == (operator == "=="))]
         }
         _ => vec![Atom::Bool(true), Atom::Bool(false)],
-    }
+    })
 }
 
 /// py: `_project/project_joined_aggregation.py:2281`
-pub fn _comparison(operator: &str, left: &Values, right: &Values) -> Values {
-    left.iter()
-        .flat_map(|a| right.iter().flat_map(move |b| _compared(operator, a, b)))
-        .collect()
+pub fn _comparison(operator: &str, left: &Values, right: &Values) -> Checked<Values> {
+    let mut values = Values::new();
+    for a in left {
+        for b in right {
+            values.extend(_compared(operator, a, b)?);
+        }
+    }
+    Ok(values)
 }
 
 /// py: `_project/project_joined_aggregation.py:2287`
@@ -3465,19 +3539,33 @@ pub fn _constant(values: &Values) -> Option<IntConst> {
 /// or both read the same field (`same_reads`); a sign, arithmetic, a cast and another
 /// builtin are NULL with an operand that is, and else may be NULL (a quotient or remainder
 /// also with operands that are not); anything else may be anything.
-pub fn operation_values(role: &str, token: &str, operands: &[Values], same_reads: bool) -> Values {
+pub fn operation_values(
+    role: &str,
+    token: &str,
+    operands: &[Values],
+    same_reads: bool,
+) -> Checked<Values> {
+    let valid = match role {
+        "not" | "unary" | "null_test" | "cast" => operands.len() == 1,
+        "binary" | "comparison" => operands.len() == 2,
+        "membership" => !operands.is_empty(),
+        _ => true,
+    };
+    if !valid {
+        return Err(value_error("Invalid operand count in aggregate evidence."));
+    }
     let nulled = operands.iter().any(always_null);
     if role == "not" {
-        return _truths(&operands[0])
+        return Ok(_truths(&operands[0])
             .into_iter()
             .map(|truth| match truth {
                 Atom::Bool(value) => Atom::Bool(!value),
                 other => other,
             })
-            .collect();
+            .collect());
     }
     if role == "binary" && matches!(token, "and" | "or") {
-        return _logical(token, &operands[0], &operands[1]);
+        return Ok(_logical(token, &operands[0], &operands[1]));
     }
     if role == "null_test" {
         let value = &operands[0];
@@ -3488,33 +3576,33 @@ pub fn operation_values(role: &str, token: &str, operands: &[Values], same_reads
         if value.iter().any(|atom| *atom != Atom::Null) {
             nulls.insert(Atom::Bool(token != "is_null"));
         }
-        return nulls;
+        return Ok(nulls);
     }
     if role == "comparison" && _COMPARISONS.contains(&token) {
         return _comparison(token, &operands[0], &operands[1]);
     }
     if role == "between" {
         let [value, lower, upper] = operands else {
-            panic!("ValueError: between requires three operands");
+            return Err(value_error("between requires three operands"));
         };
-        return _logical(
+        return Ok(_logical(
             "and",
-            &_comparison(">=", value, lower),
-            &_comparison("<=", value, upper),
-        );
+            &_comparison(">=", value, lower)?,
+            &_comparison("<=", value, upper)?,
+        ));
     }
     if role == "membership" {
         if operands.len() == 1 {
-            return _bools(&[token == "not_in"]);
+            return Ok(_bools(&[token == "not_in"]));
         }
         let (value, options) = (&operands[0], &operands[1..]);
         if always_null(value) {
-            return _only_null();
+            return Ok(_only_null());
         }
         let found = _constant(value);
         let listed: Vec<_> = options.iter().map(_constant).collect();
         if let Some(found) = found.filter(|_| listed.iter().all(Option::is_some)) {
-            return _bools(&[listed.contains(&Some(found)) == (token == "in")]);
+            return Ok(_bools(&[listed.contains(&Some(found)) == (token == "in")]));
         }
         let maybe = value.contains(&Atom::Null)
             || options.iter().any(|option| option.contains(&Atom::Null));
@@ -3522,11 +3610,11 @@ pub fn operation_values(role: &str, token: &str, operands: &[Values], same_reads
         if maybe {
             out.insert(Atom::Null);
         }
-        return out;
+        return Ok(out);
     }
     if role == "conditional" {
         let [when_true, condition, when_false] = operands else {
-            panic!("ValueError: a conditional has three operands");
+            return Err(value_error("a conditional has three operands"));
         };
         let truths = _truths(condition);
         let mut out = if truths.contains(&Atom::Bool(true)) {
@@ -3537,35 +3625,35 @@ pub fn operation_values(role: &str, token: &str, operands: &[Values], same_reads
         if truths.iter().any(|truth| *truth != Atom::Bool(true)) {
             out.extend(when_false.iter().cloned());
         }
-        return out;
+        return Ok(out);
     }
     if role == "scalar_call" && token == "coalesce" && !operands.is_empty() {
         let mut out = Values::new();
         for operand in operands {
             out.extend(operand.iter().filter(|atom| **atom != Atom::Null).cloned());
             if !operand.contains(&Atom::Null) {
-                return out;
+                return Ok(out);
             }
         }
         out.insert(Atom::Null);
-        return out;
+        return Ok(out);
     }
     if role == "scalar_call" && token == "nullif" && operands.len() == 2 {
         let (first, second) = (&operands[0], &operands[1]);
-        let compared = _comparison("==", first, second);
+        let compared = _comparison("==", first, second)?;
         if always_null(first) || same_reads || compared == _bools(&[true]) {
-            return _only_null();
+            return Ok(_only_null());
         }
         if compared == _bools(&[false]) {
-            return first.clone();
+            return Ok(first.clone());
         }
         let mut out = first.clone();
         out.insert(Atom::Null);
-        return out;
+        return Ok(out);
     }
     let operator_role = matches!(role, "unary" | "binary" | "comparison" | "cast");
     if nulled && (operator_role || (role == "scalar_call" && _null_propagating_call(token))) {
-        return _only_null();
+        return Ok(_only_null());
     }
     if role == "unary"
         && matches!(token, "-" | "+")
@@ -3576,7 +3664,7 @@ pub fn operation_values(role: &str, token: &str, operands: &[Values], same_reads
         } else {
             constant
         };
-        return BTreeSet::from([Atom::Int(value)]);
+        return Ok(BTreeSet::from([Atom::Int(value)]));
     }
     if operator_role {
         let maybe = matches!(token, "/" | "%")
@@ -3585,12 +3673,12 @@ pub fn operation_values(role: &str, token: &str, operands: &[Values], same_reads
         if maybe {
             out.insert(Atom::Null);
         }
-        return out;
+        return Ok(out);
     }
     if role == "scalar_call" && _null_propagating_call(token) {
-        return BTreeSet::from([Atom::Value, Atom::Null]);
+        return Ok(BTreeSet::from([Atom::Value, Atom::Null]));
     }
-    _unknown()
+    Ok(_unknown())
 }
 
 /// A field's kept interval: `(lo, lo_open, hi, hi_open)`.
@@ -3599,15 +3687,15 @@ pub type Bound = (Option<IntConst>, bool, Option<IntConst>, bool);
 /// py: `_project/project_joined_aggregation.py:2389`
 ///
 /// The interval of a field that `field operator constant` keeps.
-pub fn _bound(operator: &str, constant: IntConst) -> Bound {
-    match operator {
+pub fn _bound(operator: &str, constant: IntConst) -> Checked<Bound> {
+    Ok(match operator {
         ">" => (Some(constant), true, None, false),
         ">=" => (Some(constant), false, None, false),
         "<" => (None, false, Some(constant), true),
         "<=" => (None, false, Some(constant), false),
         "==" => (Some(constant.clone()), false, Some(constant), false),
-        _ => panic!("KeyError: {operator}"),
-    }
+        _ => return Err(value_error("Invalid comparison operator.")),
+    })
 }
 
 /// py: `_project/project_joined_aggregation.py:2401`
@@ -3714,29 +3802,42 @@ pub enum Shape<K> {
 /// for the caller.
 pub fn expression_values<K: Clone + Eq + std::hash::Hash>(
     root: &K,
-    describe: &mut dyn FnMut(&K) -> Shape<K>,
+    describe: &mut dyn FnMut(&K) -> Checked<Shape<K>>,
     memo: &mut HashMap<K, Answer>,
-) -> Values {
-    let mut pending = vec![(root.clone(), false)];
-    while let Some((node, ready)) = pending.pop() {
+) -> Checked<Values> {
+    let mut active = HashSet::new();
+    let mut pending = vec![(root.clone(), None)];
+    while let Some((node, expanded)) = pending.pop() {
         if memo.contains_key(&node) {
             continue;
         }
-        let shape = describe(&node);
-        let children: Vec<K> = match &shape {
-            Shape::Pass(child) => vec![child.clone()],
+        let ready = expanded.is_some();
+        // Only a previously unseen node is described. Shared descendants
+        // hit memo above and cycles fail before spending another visit.
+        if !ready && !active.insert(node.clone()) {
+            return Err(value_error("Cyclic aggregate expression evidence."));
+        }
+        let shape = match expanded {
+            Some(shape) => shape,
+            None => describe(&node)?,
+        };
+        let children: &[K] = match &shape {
+            Shape::Pass(child) => std::slice::from_ref(child),
             Shape::Operation(role, _, operands)
                 if !(*role == "membership" && operands.len() == 1) =>
             {
-                operands.clone()
+                operands
             }
-            _ => Vec::new(),
+            _ => &[],
         };
         if !children.is_empty() && !ready {
-            pending.push((node, true));
-            pending.extend(children.iter().rev().map(|child| (child.clone(), false)));
+            // Keep the original shape for evaluation, without cloning the operand table.
+            let parent = pending.len();
+            pending.extend(children.iter().rev().map(|child| (child.clone(), None)));
+            pending.insert(parent, (node, Some(shape)));
             continue;
         }
+        active.remove(&node);
         let answer = match shape {
             Shape::Leaf(values, key) => (values, key, None),
             Shape::Literal(value) => {
@@ -3748,29 +3849,44 @@ pub fn expression_values<K: Clone + Eq + std::hash::Hash>(
                 };
                 (values, None, None)
             }
-            Shape::Pass(child) => memo[&child].clone(),
-            Shape::Operation(role, token, _) => {
-                let mut answers: Vec<Answer> =
-                    children.iter().map(|child| memo[child].clone()).collect();
-                if answers.is_empty() {
+            Shape::Pass(child) => memo
+                .get(&child)
+                .cloned()
+                .ok_or_else(|| value_error("Missing aggregate pass-through value."))?,
+            Shape::Operation(role, ref token, ref nodes) => {
+                let token = token.as_str();
+                let mut answers: Vec<Answer> = children
+                    .iter()
+                    .map(|child| {
+                        memo.get(child)
+                            .cloned()
+                            .ok_or_else(|| value_error("Missing aggregate operand."))
+                    })
+                    .collect::<Checked<_>>()?;
+                // Empty membership ignores its operand. A zero-argument scalar
+                // call has the value algebra's one empty input (including coalesce).
+                if (role == "membership" && nodes.len() == 1)
+                    || (role == "scalar_call" && nodes.is_empty())
+                {
                     answers.push((Values::new(), None, None));
                 }
                 let keys: Vec<_> = answers.iter().map(|answer| answer.1).collect();
                 let operands: Vec<Values> = answers.iter().map(|answer| answer.0.clone()).collect();
                 let same_reads = keys.len() == 2 && keys[0].is_some() && keys[0] == keys[1];
-                let mut values = operation_values(role, &token, &operands, same_reads);
+                let mut values = operation_values(role, token, &operands, same_reads)?;
                 let mut bounds = None;
-                if role == "comparison" && _flipped(&token).is_some() {
+                if role == "comparison"
+                    && let Some(flipped) = _flipped(token)
+                {
                     let ((left, left_key, _), (right, right_key, _)) = (&answers[0], &answers[1]);
                     if let (Some(key), Some(constant)) = (left_key, _constant(right)) {
-                        bounds = Some(Bounds::from([(*key, _bound(&token, constant))]));
+                        bounds = Some(Bounds::from([(*key, _bound(token, constant)?)]));
                     } else if let (Some(key), Some(constant)) = (right_key, _constant(left)) {
-                        let flipped = _flipped(&token).expect("checked above");
-                        bounds = Some(Bounds::from([(*key, _bound(flipped, constant))]));
+                        bounds = Some(Bounds::from([(*key, _bound(flipped, constant)?)]));
                     }
                 } else if role == "membership" && token == "in" && answers.len() == 2 {
                     if let (Some(key), Some(constant)) = (answers[0].1, _constant(&answers[1].0)) {
-                        bounds = Some(Bounds::from([(key, _bound("==", constant))]));
+                        bounds = Some(Bounds::from([(key, _bound("==", constant)?)]));
                     }
                 } else if role == "binary" && token == "and" {
                     let mut merged = answers[0].2.clone().unwrap_or_default();
@@ -3786,26 +3902,28 @@ pub fn expression_values<K: Clone + Eq + std::hash::Hash>(
         };
         memo.insert(node, answer);
     }
-    memo[root].0.clone()
+    memo.get(root)
+        .map(|item| item.0.clone())
+        .ok_or_else(|| value_error("Missing root aggregate value."))
 }
 
 /// A field read's values and the field it reads (`leaf(name)`).
-pub type Leaf<'a> = dyn FnMut(NameExprOrDottedNameExpr) -> (Values, Option<LeafKey>) + 'a;
+pub type Leaf<'a> = dyn FnMut(NameExprOrDottedNameExpr) -> Checked<(Values, Option<LeafKey>)> + 'a;
 
 /// py: `_project/project_joined_aggregation.py:2521`
 ///
 /// `expression_values` shape of one written expression.
-pub fn _syntax(ast: &Ast, node: Expr, leaf: &mut Leaf<'_>) -> Shape<Expr> {
+pub fn _syntax(ast: &Ast, node: Expr, leaf: &mut Leaf<'_>) -> Checked<Shape<Expr>> {
     let operation = |role: &'static str, token: &str, operands: Vec<Expr>| {
         Shape::Operation(role, token.to_owned(), operands)
     };
-    match node {
+    Ok(match node {
         Expr::NameExpr(id) => {
-            let (values, key) = leaf(NameExprOrDottedNameExpr::NameExpr(id));
+            let (values, key) = leaf(NameExprOrDottedNameExpr::NameExpr(id))?;
             Shape::Leaf(values, key)
         }
         Expr::DottedNameExpr(id) => {
-            let (values, key) = leaf(NameExprOrDottedNameExpr::DottedNameExpr(id));
+            let (values, key) = leaf(NameExprOrDottedNameExpr::DottedNameExpr(id))?;
             Shape::Leaf(values, key)
         }
         Expr::LiteralExpr(id) => Shape::Literal(match &ast.get(id).value {
@@ -3877,28 +3995,29 @@ pub fn _syntax(ast: &Ast, node: Expr, leaf: &mut Leaf<'_>) -> Shape<Expr> {
             NameOrDotted::DottedNameExpr(_) => Shape::Unknown,
         },
         _ => Shape::Unknown,
-    }
+    })
 }
 
 /// py: `_project/project_joined_aggregation.py:2558`
 ///
 /// The `expression_values` answer of a written expression: what it can be, the field it
 /// reads and the bounds it keeps; `leaf(name)` gives a name's values and the field it reads.
-pub fn written_answer(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Answer {
+pub fn written_answer(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Checked<Answer> {
     let mut memo = HashMap::new();
     expression_values(
         &expression,
         &mut |node: &Expr| _syntax(ast, *node, leaf),
         &mut memo,
-    );
-    memo.remove(&expression).expect("the root is answered")
+    )?;
+    memo.remove(&expression)
+        .ok_or_else(|| value_error("Missing root aggregate value."))
 }
 
 /// py: `_project/project_joined_aggregation.py:2579`
 ///
 /// What a written expression can be (`written_answer`).
-pub fn written_values(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Values {
-    written_answer(ast, expression, leaf).0
+pub fn written_values(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Checked<Values> {
+    Ok(written_answer(ast, expression, leaf)?.0)
 }
 
 /// LET answers of `_namespace_leaf`, by `(id(value), nulls, maybe)`.
@@ -3933,7 +4052,7 @@ impl _NamespaceLeaf<'_> {
         ast: &Ast,
         known: &mut _KnownLetAnswers,
         expression: NameExprOrDottedNameExpr,
-    ) -> (Values, Option<LeafKey>) {
+    ) -> Checked<(Values, Option<LeafKey>)> {
         let reference = Arc::new(ProjectScalarReferenceOccurrence::new(
             self.namespace
                 .binding_environment
@@ -3948,64 +4067,74 @@ impl _NamespaceLeaf<'_> {
                 self.maybe.clone(),
             )
         };
-        match resolve_project_joined_namespace_reference(ast, &self.namespace, &reference) {
-            ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
-                resolution,
-            ) => {
-                let target = &resolution.target;
-                if !known.contains_key(&key(target)) {
-                    let mut read = HashSet::from([Arc::as_ptr(target)]);
-                    let mut pending = vec![target.clone()];
-                    while let Some(item) = pending.pop() {
-                        for resolution in &item.resolutions {
-                            if let ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(resolution) = resolution
+        Ok(
+            match resolve_project_joined_namespace_reference(ast, &self.namespace, &reference) {
+                ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
+                    resolution,
+                ) => {
+                    let target = &resolution.target;
+                    if !known.contains_key(&key(target)) {
+                        let mut read = HashSet::from([Arc::as_ptr(target)]);
+                        let mut pending = vec![target.clone()];
+                        while let Some(item) = pending.pop() {
+                            for resolution in &item.resolutions {
+                                if let ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(resolution) = resolution
                                 && read.insert(Arc::as_ptr(&resolution.target)) {
                                     pending.push(resolution.target.clone());
                                 }
+                            }
+                        }
+                        for value in target.namespace.let_values.iter().chain([target]) {
+                            if !read.contains(&Arc::as_ptr(value))
+                                || known.contains_key(&key(value))
+                            {
+                                continue;
+                            }
+                            let inner = _NamespaceLeaf {
+                                input_filter: self.input_filter,
+                                namespace: value.namespace.clone(),
+                                nulls: self.nulls,
+                                maybe: self.maybe,
+                            };
+                            let written = value.occurrence.expression;
+                            let answer = match _name_of(written) {
+                                Some(name) => inner.leaf(ast, known, name)?,
+                                None => (
+                                    written_values(ast, written, &mut |name| {
+                                        inner.leaf(ast, known, name)
+                                    })?,
+                                    None,
+                                ),
+                            };
+                            known.insert(key(value), answer);
                         }
                     }
-                    for value in target.namespace.let_values.iter().chain([target]) {
-                        if !read.contains(&Arc::as_ptr(value)) || known.contains_key(&key(value)) {
-                            continue;
-                        }
-                        let inner = _NamespaceLeaf {
-                            input_filter: self.input_filter,
-                            namespace: value.namespace.clone(),
-                            nulls: self.nulls,
-                            maybe: self.maybe,
-                        };
-                        let written = value.occurrence.expression;
-                        let answer = match _name_of(written) {
-                            Some(name) => inner.leaf(ast, known, name),
-                            None => (
-                                written_values(ast, written, &mut |name| {
-                                    inner.leaf(ast, known, name)
-                                }),
-                                None,
-                            ),
-                        };
-                        known.insert(key(value), answer);
+                    known
+                        .get(&key(target))
+                        .cloned()
+                        .ok_or_else(|| value_error("Missing LET evidence."))?
+                }
+                ProjectJoinedNamespaceReferenceResolution::ProjectScalarReferenceResolution(
+                    resolution,
+                ) if resolution.target.is_some() => {
+                    let target = resolution
+                        .target
+                        .as_ref()
+                        .ok_or_else(|| value_error("Missing scalar target."))?;
+                    let field_semantics = _field_semantics(self.input_filter, target)?;
+                    let use_ = Arc::as_ptr(&field_semantics.introduction_use()) as usize;
+                    let key = (use_, field_semantics.input_field.field_position);
+                    if self.nulls.contains(&use_) {
+                        return Ok((_only_null(), Some(key)));
                     }
+                    (
+                        _field_values(&field_semantics.input_field, use_, self.maybe),
+                        Some(key),
+                    )
                 }
-                known[&key(target)].clone()
-            }
-            ProjectJoinedNamespaceReferenceResolution::ProjectScalarReferenceResolution(
-                resolution,
-            ) if resolution.target.is_some() => {
-                let target = resolution.target.as_ref().expect("checked above");
-                let field_semantics = _field_semantics(self.input_filter, target);
-                let use_ = Arc::as_ptr(&field_semantics.introduction_use()) as usize;
-                let key = (use_, field_semantics.input_field.field_position);
-                if self.nulls.contains(&use_) {
-                    return (_only_null(), Some(key));
-                }
-                (
-                    _field_values(&field_semantics.input_field, use_, self.maybe),
-                    Some(key),
-                )
-            }
-            _ => (_unknown(), None),
-        }
+                _ => (_unknown(), None),
+            },
+        )
     }
 }
 
@@ -4049,7 +4178,7 @@ pub struct CurrentUnread {
 }
 impl CurrentUnread {
     /// `unread(nulls, maybe)`.
-    pub fn unread(&mut self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> bool {
+    pub fn unread(&mut self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> Checked<bool> {
         let leaf = _NamespaceLeaf {
             input_filter: &self.input_filter,
             namespace: self.input_filter.namespace.clone(),
@@ -4059,16 +4188,17 @@ impl CurrentUnread {
         let answers = &mut self.answers;
         if always_null(&written_values(ast, self.argument, &mut |name| {
             leaf.leaf(ast, answers, name)
-        })) {
-            return true;
+        })?) {
+            return Ok(true);
         }
-        _where(&self.input_filter).is_some_and(|clause| {
-            never_true(&written_values(
-                ast,
-                ast.get(clause).expression,
-                &mut |name| leaf.leaf(ast, answers, name),
-            ))
-        })
+        let Some(clause) = _where(&self.input_filter) else {
+            return Ok(false);
+        };
+        Ok(never_true(&written_values(
+            ast,
+            ast.get(clause).expression,
+            &mut |name| leaf.leaf(ast, answers, name),
+        )?))
     }
 }
 
@@ -4094,9 +4224,9 @@ pub struct CurrentHeld {
 }
 impl CurrentHeld {
     /// `held(nulls, maybe)`.
-    pub fn held(&mut self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> HashSet<LeafKey> {
+    pub fn held(&mut self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> Checked<HashSet<LeafKey>> {
         let Some(clause) = _where(&self.input_filter) else {
-            return HashSet::new();
+            return Ok(HashSet::new());
         };
         let leaf = _NamespaceLeaf {
             input_filter: &self.input_filter,
@@ -4105,11 +4235,11 @@ impl CurrentHeld {
             maybe,
         };
         let answers = &mut self.answers;
-        _held(&[written_answer(
+        Ok(_held(&[written_answer(
             ast,
             ast.get(clause).expression,
             &mut |name| leaf.leaf(ast, answers, name),
-        )])
+        )?]))
     }
 }
 
@@ -4175,7 +4305,7 @@ pub struct _RegionJoin<'a> {
     pub right: (Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse),
     pub left_inputs: UseSet,
     pub target: UseKey,
-    pub rejects: Box<dyn Fn(&UseSet, &UseSet) -> bool + 'a>,
+    pub rejects: Box<dyn Fn(&UseSet, &UseSet) -> Checked<bool> + 'a>,
     pub pins: UseSet,
     /// Introducing use, exact source domains, complete field pairs, and no extra ON.
     pub source_match: Option<_SourceMatch>,
@@ -4200,26 +4330,26 @@ fn _union(set: &UseSet, more: impl IntoIterator<Item = UseKey>) -> UseSet {
 pub fn resolved_orphan_free_dependencies(
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     joins: &[_RegionJoin<'_>],
-    unread: &mut dyn FnMut(&UseSet, &UseSet) -> bool,
-    grouped_holder: &mut dyn FnMut(UseKey) -> bool,
-    mut held: Option<&mut dyn FnMut(&UseSet, &UseSet) -> HashSet<LeafKey>>,
-) -> Vec<Arc<ProjectGrainDependencyFact>> {
+    unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
+    grouped_holder: &mut dyn FnMut(UseKey) -> Checked<bool>,
+    mut held: Option<&mut dyn FnMut(&UseSet, &UseSet) -> Checked<HashSet<LeafKey>>>,
+) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
     let factors = |side: &(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)| {
         _localized_input_factors(&side.0, &side.1, final_grain)
     };
     let extensible = _extensible(joins);
     let last = extensible
         .last()
-        .expect("one entry per JOIN and one after")
+        .ok_or_else(|| value_error("Missing final null-extension state."))?
         .clone();
     // Orphans of JOIN `position`, those with JOIN `holder`'s input NULL; `bounded` also
     // accepts orphans of one right row (RIGHT and FULL).
-    let mut unread_orphans = |unread: &mut dyn FnMut(&UseSet, &UseSet) -> bool,
+    let mut unread_orphans = |unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
                               position: usize,
                               nulls: &UseSet,
                               holder: Option<usize>,
                               bounded: bool|
-     -> bool {
+     -> Checked<bool> {
         let mut nulls = nulls.clone();
         for (index, join) in joins.iter().enumerate().skip(position + 1) {
             let (first_match, later_match) = (&joins[position].source_match, &join.source_match);
@@ -4239,32 +4369,32 @@ pub fn resolved_orphan_free_dependencies(
                     && pairs == reversed
                 {
                     // A reversed match in the same source cannot exist on its orphan.
-                    return true;
+                    return Ok(true);
                 }
             }
             if Some(index) == holder {
                 if matches!(join.kind, "inner" | "right") {
-                    return true;
+                    return Ok(true);
                 }
                 nulls.insert(join.target);
-            } else if (join.rejects)(&nulls, &extensible[index]) {
+            } else if (join.rejects)(&nulls, &extensible[index])? {
                 if matches!(join.kind, "inner" | "semi" | "right") {
-                    return true;
+                    return Ok(true);
                 }
                 if matches!(join.kind, "left" | "full") {
                     nulls.insert(join.target);
                 }
             }
         }
-        if unread(&nulls, &last) {
-            return true;
+        if unread(&nulls, &last)? {
+            return Ok(true);
         }
         // WHERE holds a key of the right input to one value: one orphan at most.
-        bounded
+        Ok(bounded
             && match (held.as_mut(), &joins[position].holds_one) {
-                (Some(held), Some(holds_one)) => holds_one(&held(&nulls, &last)),
+                (Some(held), Some(holds_one)) => holds_one(&held(&nulls, &last)?),
                 _ => false,
-            }
+            })
     };
     let mut dependencies = Vec::new();
     let fact = |determinants: Vec<ProjectGrainFactorIdentity>,
@@ -4282,35 +4412,38 @@ pub fn resolved_orphan_free_dependencies(
             .iter()
             .map(|join| (join.target, &join.right))
             .collect();
-    if let Some(first) = joins.first().filter(|join| join.left_inputs.len() == 1) {
-        sides.insert(
-            *first.left_inputs.iter().next().expect("one input"),
-            &first.left,
-        );
+    if let Some(first) = joins.first()
+        && first.left_inputs.len() == 1
+        && let Some(input) = first.left_inputs.iter().next()
+    {
+        sides.insert(*input, &first.left);
     }
     for (position, join) in joins.iter().enumerate() {
         if join.grouped_one {
-            let (left, right) = (factors(&join.left), factors(&join.right));
+            let (left, right) = (factors(&join.left)?, factors(&join.right)?);
             if !left.is_empty() && !right.is_empty() {
                 dependencies.push(fact(left, right));
             }
         }
         if join.kind == "left" {
-            let right = factors(&join.right);
+            let right = factors(&join.right)?;
             if !right.is_empty()
-                && unread_orphans(unread, position, &UseSet::from([join.target]), None, false)
+                && unread_orphans(unread, position, &UseSet::from([join.target]), None, false)?
             {
                 for pin in &join.pins {
-                    let pinned = sides.get(pin).map(|side| factors(side)).unwrap_or_default();
+                    let Some(side) = sides.get(pin) else {
+                        continue;
+                    };
+                    let pinned = factors(side)?;
                     if !pinned.is_empty() {
                         dependencies.push(fact(right.clone(), pinned));
                     }
                 }
             }
-            let left = factors(&join.left);
+            let left = factors(&join.left)?;
             let mut maybe = last.clone();
             maybe.remove(&join.target);
-            if !right.is_empty() && !left.is_empty() && unread(&UseSet::new(), &maybe) {
+            if !right.is_empty() && !left.is_empty() && unread(&UseSet::new(), &maybe)? {
                 dependencies.push(fact(left, right));
             }
             continue;
@@ -4318,11 +4451,11 @@ pub fn resolved_orphan_free_dependencies(
         if !matches!(join.kind, "right" | "full") || !join.forward_one {
             continue;
         }
-        let (determinants, dependents) = (factors(&join.left), factors(&join.right));
+        let (determinants, dependents) = (factors(&join.left)?, factors(&join.right)?);
         if determinants.is_empty() || dependents.is_empty() {
             continue;
         }
-        if unread_orphans(unread, position, &join.left_inputs, None, true) {
+        if unread_orphans(unread, position, &join.left_inputs, None, true)? {
             dependencies.push(fact(determinants, dependents));
             continue;
         }
@@ -4334,22 +4467,22 @@ pub fn resolved_orphan_free_dependencies(
                 continue;
             }
             reached.insert(later.target);
-            let holder = factors(&later.right);
+            let holder = factors(&later.right)?;
             if !holder.is_empty()
-                && unread_orphans(unread, position, &join.left_inputs, Some(index), true)
+                && unread_orphans(unread, position, &join.left_inputs, Some(index), true)?
             {
-                let determinants = if grouped_holder(later.target) {
+                let determinants = if grouped_holder(later.target)? {
                     determinants.clone()
                 } else {
                     let mut combined = determinants.clone();
                     combined.extend(holder);
-                    _ordered_factors(&final_grain.active, &combined)
+                    _ordered_factors(&final_grain.active, &combined)?
                 };
                 dependencies.push(fact(determinants, dependents.clone()));
             }
         }
     }
-    dependencies
+    Ok(dependencies)
 }
 
 /// py: `_project/project_joined_aggregation.py:2912`
@@ -4391,7 +4524,7 @@ fn _use_key(use_: &Arc<ProjectIRJoinInputUseOccurrence>) -> UseKey {
 pub fn _predicate_source_match(
     region: &Arc<ProjectCurrentJoinRegion>,
     condition: &Arc<ProjectJoinCondition>,
-) -> Option<_SourceMatch> {
+) -> Checked<Option<_SourceMatch>> {
     let equalities = &condition.mandatory_equalities;
     let distinct: HashSet<_> = equalities.iter().map(|item| item.comparison).collect();
     if condition.mode != "M3"
@@ -4400,11 +4533,11 @@ pub fn _predicate_source_match(
         || distinct.len() != equalities.len()
         || equalities.iter().any(|item| {
             !Arc::ptr_eq(&item.condition(), condition)
-                || Expr::ComparisonExpr(item.comparison)
-                    != condition.conjuncts[item.conjunct_position as usize]
+                || condition.conjuncts.get(item.conjunct_position as usize)
+                    != Some(&Expr::ComparisonExpr(item.comparison))
         })
     {
-        return None;
+        return Ok(None);
     }
     let target = &condition.r#use.target_binding;
     let mut source = &equalities[0].left.binding;
@@ -4413,11 +4546,15 @@ pub fn _predicate_source_match(
     }
     let position = condition.r#use.identity.join_position as usize;
     if Arc::ptr_eq(source, target)
-        || !condition.ledger.bindings[..=position]
+        || !condition
+            .ledger
+            .bindings
+            .get(..=position)
+            .ok_or_else(|| value_error("Missing JOIN binding."))?
             .iter()
             .any(|binding| Arc::ptr_eq(source, binding))
     {
-        return None;
+        return Ok(None);
     }
     for binding in [source, target] {
         let source_def = binding.target.as_ref().is_some_and(|item| {
@@ -4427,7 +4564,7 @@ pub fn _predicate_source_match(
             )
         });
         if !source_def || binding.output.is_none() {
-            return None;
+            return Ok(None);
         }
     }
     let mut pairs = Vec::new();
@@ -4437,10 +4574,14 @@ pub fn _predicate_source_match(
             std::mem::swap(&mut first, &mut second);
         }
         if !Arc::ptr_eq(&second.binding, target) || !Arc::ptr_eq(&first.binding, source) {
-            return None;
+            return Ok(None);
         }
         for matched in [first, second] {
-            let retained = matched.binding.output.as_ref().expect("checked above");
+            let retained = matched
+                .binding
+                .output
+                .as_ref()
+                .ok_or_else(|| value_error("Missing JOIN output."))?;
             let found = match &matched.input_field {
                 ProjectCurrentSourceField::ProjectIROutputFieldOccurrence(field) => {
                     retained.fields.iter().any(|item| Arc::ptr_eq(item, field))
@@ -4448,7 +4589,7 @@ pub fn _predicate_source_match(
                 ProjectCurrentSourceField::ProjectCurrentInputField(_) => false,
             };
             if !found {
-                return None;
+                return Ok(None);
             }
         }
         pairs.push((
@@ -4457,25 +4598,23 @@ pub fn _predicate_source_match(
         ));
     }
     let occurrence = |binding: &Arc<ProjectRelationBindingOccurrence>| {
-        Arc::as_ptr(
-            &binding
-                .target
-                .as_ref()
-                .expect("checked above")
-                .target_occurrence,
-        ) as usize
+        binding
+            .target
+            .as_ref()
+            .map(|target| Arc::as_ptr(&target.target_occurrence) as usize)
+            .ok_or_else(|| value_error("Missing JOIN target."))
     };
-    Some((
-        _use_key(&region.introduction(source)),
-        occurrence(source),
-        occurrence(target),
+    Ok(Some((
+        _use_key(&region.introduction(source)?),
+        occurrence(source)?,
+        occurrence(target)?,
         pairs,
         equalities.len() == condition.conjuncts.len()
             && equalities
                 .iter()
                 .zip(&condition.conjuncts)
                 .all(|(item, conjunct)| Expr::ComparisonExpr(item.comparison) == *conjunct),
-    ))
+    )))
 }
 
 /// py: `_project/project_joined_aggregation.py:2994`
@@ -4485,11 +4624,13 @@ pub fn _region_join<'a>(
     ast: &'a Ast,
     region: &'a Arc<ProjectCurrentJoinRegion>,
     join: &'a Arc<ProjectCurrentBinaryJoin>,
-) -> _RegionJoin<'a> {
-    let target = &join.input_uses[1];
+) -> Checked<_RegionJoin<'a>> {
+    let [source, target] = join.input_uses.as_slice() else {
+        return Err(value_error("Current region requires both JOIN inputs."));
+    };
     let left = (
         join.left_input.grain.clone(),
-        IntroductionUse::ProjectIRJoinInputUseOccurrence(join.input_uses[0].clone()),
+        IntroductionUse::ProjectIRJoinInputUseOccurrence(source.clone()),
     );
     let right = (
         join.right_input.grain.clone(),
@@ -4507,26 +4648,30 @@ pub fn _region_join<'a>(
         })
         .collect();
     let read_fields = references;
-    let rejects = move |nulls: &UseSet, maybe: &UseSet| -> bool {
+    let rejects = move |nulls: &UseSet, maybe: &UseSet| -> Checked<bool> {
         let mut leaf = |expression: NameExprOrDottedNameExpr| {
             // A field as this JOIN reads it, before it adds NULLs.
             let Some(field) = read_fields.get(&expression) else {
-                return (_unknown(), None);
+                return Ok((_unknown(), None));
             };
-            let use_ = _use_key(&region.introduction(&field.binding));
+            let use_ = _use_key(&region.introduction(&field.binding)?);
             let key = Some((Arc::as_ptr(field) as usize, 0));
             if nulls.contains(&use_) {
-                return (_only_null(), key);
+                return Ok((_only_null(), key));
             }
-            (_field_values_of(&field.input_field, use_, maybe), key)
+            Ok((_field_values_of(&field.input_field, use_, maybe), key))
         };
-        condition.mandatory_equalities.iter().any(|equality| {
-            [&equality.left, &equality.right]
-                .iter()
-                .any(|field| nulls.contains(&_use_key(&region.introduction(&field.binding))))
-        }) || condition
-            .expression
-            .is_some_and(|expression| never_true(&written_values(ast, expression, &mut leaf)))
+        for equality in &condition.mandatory_equalities {
+            for field in [&equality.left, &equality.right] {
+                if nulls.contains(&_use_key(&region.introduction(&field.binding)?)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(match condition.expression {
+            Some(expression) => never_true(&written_values(ast, expression, &mut leaf)?),
+            None => false,
+        })
     };
     let target_binding = &condition.r#use.target_binding;
     let mut equated: Vec<(
@@ -4569,40 +4714,43 @@ pub fn _region_join<'a>(
                 .cloned()
                 .collect();
             if _holds_key(properties, &matched) {
-                pins.insert(_use_key(&region.introduction(binding)));
+                pins.insert(_use_key(&region.introduction(binding)?));
             }
         }
     }
     // Every independently proven prior input key remains an exact pin.
-    pins.extend(
-        condition
-            .key_matches
-            .iter()
-            .filter(|proof| !Arc::ptr_eq(&proof.binding, target_binding))
-            .map(|proof| _use_key(&region.introduction(&proof.binding))),
-    );
+    for proof in &condition.key_matches {
+        if !Arc::ptr_eq(&proof.binding, target_binding) {
+            pins.insert(_use_key(&region.introduction(&proof.binding)?));
+        }
+    }
     let target_output = condition.r#use.target_binding.output.clone();
     let target_key = _use_key(target);
     let left_count = join.left_input.fields.len();
-    _RegionJoin {
+    Ok(_RegionJoin {
         kind: join.kind.value(),
         forward_one: current_forward_at_most_one(condition),
         left,
         right,
-        left_inputs: join.output.row_shape.fields[..left_count]
+        left_inputs: join
+            .output
+            .row_shape
+            .fields
+            .get(..left_count)
+            .ok_or_else(|| value_error("Current JOIN lost its left fields."))?
             .iter()
             .map(|field| _use_key(&field.introduction_use))
             .collect(),
         target: target_key,
         rejects: Box::new(rejects),
         pins,
-        source_match: _predicate_source_match(region, condition),
+        source_match: _predicate_source_match(region, condition)?,
         holds_one: Some(Box::new(move |held: &HashSet<LeafKey>| {
             _held_key(target_output.as_ref(), target_key, held)
         })),
         grouped_one: matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
             && current_grouped_key_match(join),
-    }
+    })
 }
 
 /// `_field_values` of a JOIN condition's field (`field.input_field`).
@@ -4623,45 +4771,52 @@ fn _field_values_of(
 pub fn orphan_free_dependencies(
     ast: &Ast,
     aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
-) -> Vec<Arc<ProjectGrainDependencyFact>> {
+) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
     let input_filter = &aggregate.input_filter;
     let region = input_filter.joined_semantics.multifact_region();
     let arguments = &ast.get(aggregate.call).arguments;
     if arguments.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut groups: Option<Vec<ProjectJoinedProtectionMember>> = None;
-    let mut grouped_holder = |target: UseKey| -> bool {
-        let groups = groups.get_or_insert_with(|| {
-            let keys: Vec<_> = _build_group_keys(ast, input_filter)
-                .into_iter()
-                .filter_map(|key| match key {
-                    ProjectJoinedGroupKeyResult::ProjectJoinedGroupKeyOccurrence(key) => Some(
-                        ProjectJoinedAnyGroupKey::ProjectJoinedGroupKeyOccurrence(key),
-                    ),
-                    _ => None,
-                })
-                .collect();
-            _protection_members(&keys)
-        });
-        groups.iter().any(|(properties, use_, keys, _)| {
-            _use_key(use_) == target
+    let mut grouped_holder = |target: UseKey| -> Checked<bool> {
+        let groups = match &groups {
+            Some(groups) => groups,
+            None => {
+                let keys: Vec<_> = _build_group_keys(ast, input_filter)?
+                    .into_iter()
+                    .filter_map(|key| match key {
+                        ProjectJoinedGroupKeyResult::ProjectJoinedGroupKeyOccurrence(key) => Some(
+                            ProjectJoinedAnyGroupKey::ProjectJoinedGroupKeyOccurrence(key),
+                        ),
+                        _ => None,
+                    })
+                    .collect();
+                groups.insert(_protection_members(&keys))
+            }
+        };
+        for (properties, use_, keys, _) in groups {
+            if _use_key(use_) == target
                 && _grouped_nullable_key(
                     properties,
                     &keys
                         .iter()
                         .map(|key| _value_class_for_input_field(properties, &key.field_semantics))
-                        .collect::<Vec<_>>(),
+                        .collect::<Checked<Vec<_>>>()?,
                     &_current_non_null_classes(input_filter, properties, use_),
                 )
-        })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     };
     let joins: Vec<_> = region
         .region
         .joins
         .iter()
         .map(|join| _region_join(ast, &region.region, join))
-        .collect();
+        .collect::<Checked<_>>()?;
     let mut unread = current_unread(input_filter, arguments[0]);
     let mut held = current_held(input_filter);
     resolved_orphan_free_dependencies(
@@ -4681,33 +4836,32 @@ pub fn orphan_free_dependencies(
 pub fn unmatched_only_joins(
     ast: &Ast,
     aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
-) -> BTreeSet<usize> {
+) -> Checked<BTreeSet<usize>> {
     let input_filter = &aggregate.input_filter;
     let region = input_filter.joined_semantics.multifact_region();
     let arguments = &ast.get(aggregate.call).arguments;
     if arguments.is_empty() {
-        return BTreeSet::new();
+        return Ok(BTreeSet::new());
     }
     let joins: Vec<_> = region
         .region
         .joins
         .iter()
         .map(|join| _region_join(ast, &region.region, join))
-        .collect();
+        .collect::<Checked<_>>()?;
     let mut unread = current_unread(input_filter, arguments[0]);
     let maybe = _extensible(&joins)
         .pop()
-        .expect("one entry after the JOINs");
-    joins
-        .iter()
-        .enumerate()
-        .filter(|(_, join)| {
-            let mut without = maybe.clone();
-            without.remove(&join.target);
-            join.kind == "left" && unread.unread(ast, &UseSet::new(), &without)
-        })
-        .map(|(position, _)| position)
-        .collect()
+        .ok_or_else(|| value_error("Missing final null-extension state."))?;
+    let mut unmatched = BTreeSet::new();
+    for (position, join) in joins.iter().enumerate() {
+        let mut without = maybe.clone();
+        without.remove(&join.target);
+        if join.kind == "left" && unread.unread(ast, &UseSet::new(), &without)? {
+            unmatched.insert(position);
+        }
+    }
+    Ok(unmatched)
 }
 
 /// py: `_project/project_joined_aggregation.py:3173`
@@ -4723,15 +4877,15 @@ pub fn aggregate_closure(
     dependencies: &[Arc<ProjectGrainDependencyFact>],
     seed: &Arc<ProjectGrainFactorSet>,
     active: &[ProjectGrainFactorIdentity],
-) -> Arc<ProjectGrainFactorSet> {
+) -> Checked<Arc<ProjectGrainFactorSet>> {
     let index = if dependencies.is_empty() {
         index.clone()
     } else {
         let mut facts = index.facts.clone();
         facts.extend(dependencies.iter().cloned());
-        _compile_grain_dependency_index(&index.universe, &facts)
+        _compile_grain_dependency_index(&index.universe, &facts)?
     };
-    let closure = grain_dependency_closure(&index, seed);
+    let closure = grain_dependency_closure(&index, seed)?;
     ProjectGrainFactorSet::new(
         &closure.universe,
         closure
@@ -4756,16 +4910,14 @@ pub fn resolved_argument_factors(
     function: &str,
     has_arguments: bool,
     dependencies: &[(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)],
-) -> Vec<ProjectGrainFactorIdentity> {
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
     if !has_arguments || SET_INSENSITIVE_AGGREGATES.contains(&function) {
-        return final_grain.active.clone();
+        return Ok(final_grain.active.clone());
     }
-    let factors: Vec<_> = dependencies
-        .iter()
-        .flat_map(|(grain, introduction)| {
-            _localized_input_factors(grain, introduction, final_grain)
-        })
-        .collect();
+    let mut factors = Vec::new();
+    for (grain, introduction) in dependencies {
+        factors.extend(_localized_input_factors(grain, introduction, final_grain)?);
+    }
     _ordered_factors(&final_grain.active, &factors)
 }
 
@@ -4773,7 +4925,7 @@ pub fn resolved_argument_factors(
 pub fn _multiplicity_exposures(
     aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
     comparison: &Arc<ProjectFactGrainComparison>,
-) -> Vec<Arc<ProjectCurrentMultiplicityExposure>> {
+) -> Checked<Vec<Arc<ProjectCurrentMultiplicityExposure>>> {
     let region = aggregate
         .input_filter
         .joined_semantics
@@ -4793,24 +4945,26 @@ pub fn _multiplicity_exposures(
             )
         })
         .collect();
-    resolved_multiplicity_exposures(comparison, &joins)
+    resolved_multiplicity_exposures(comparison, &joins)?
         .into_iter()
         .map(|(join, additions)| {
             let additions = additions
                 .into_iter()
                 .map(|factor| match factor {
-                    ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(factor) => factor,
-                    _ => panic!(
-                        "ValueError: Source aggregate exposure requires source JOIN factors."
-                    ),
+                    ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(factor) => {
+                        Ok(factor)
+                    }
+                    _ => Err(value_error(
+                        "Source aggregate exposure requires source JOIN factors.",
+                    )),
                 })
-                .collect();
+                .collect::<Checked<_>>()?;
             let exposure = ProjectCurrentMultiplicityExposure {
                 join,
                 factor_additions: additions,
             };
-            exposure.__post_init__();
-            Arc::new(exposure)
+            exposure.__post_init__()?;
+            Ok(Arc::new(exposure))
         })
         .collect()
 }
@@ -4822,9 +4976,9 @@ pub fn _multiplicity_exposures(
 pub fn resolved_multiplicity_exposures<J: Clone>(
     comparison: &ProjectFactGrainComparison,
     joins: &[(J, Vec<JoinUseRef>)],
-) -> Vec<(J, Vec<ProjectGrainFactorIdentity>)> {
+) -> Checked<Vec<(J, Vec<ProjectGrainFactorIdentity>)>> {
     if comparison.status != ProjectIRGrainComparisonStatus::RightFiner {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let closure = &comparison.left_to_right.closure.factors;
     let unresolved: Vec<_> = comparison
@@ -4848,9 +5002,11 @@ pub fn resolved_multiplicity_exposures<J: Clone>(
         }
     }
     if covered != unresolved.iter().cloned().collect::<HashSet<_>>() {
-        panic!("ValueError: Aggregate fanout evidence must cover every finer factor.");
+        return Err(value_error(
+            "Aggregate fanout evidence must cover every finer factor.",
+        ));
     }
-    result
+    Ok(result)
 }
 
 /// py: `_project/project_joined_aggregation.py:3240` (`eq=False`: identity)
@@ -4911,17 +5067,17 @@ fn _risks_and_requirements(
 impl ProjectJoinedAggregateGrainLinkage {
     /// py: line 3262
     #[allow(clippy::mutable_key_type)] // identities hash by value; no lock is read
-    pub fn __post_init__(&self, ast: &Ast) {
-        let expected_argument = _argument_factors(ast, &self.aggregate);
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        let expected_argument = _argument_factors(ast, &self.aggregate)?;
         let mut combined = self.argument_factors.clone();
         combined.extend(self.group_protection_factors.iter().cloned());
-        let expected_combined = _ordered_factors(&self.final_grain.active, &combined);
+        let expected_combined = _ordered_factors(&self.final_grain.active, &combined)?;
         let expected_closure = aggregate_closure(
-            &self.multifact_region.grain_index,
-            &orphan_free_dependencies(ast, &self.aggregate),
+            &self.multifact_region.evidence()?.grain_index,
+            &orphan_free_dependencies(ast, &self.aggregate)?,
             &self.combined_seed,
             &self.final_grain.active,
-        );
+        )?;
         if !Arc::ptr_eq(
             &self.multifact_region,
             &self
@@ -4934,7 +5090,7 @@ impl ProjectJoinedAggregateGrainLinkage {
             &self.multifact_region.final_properties.relational.grain,
         ) || !Arc::ptr_eq(
             &self.combined_seed.universe,
-            &self.multifact_region.grain_index.universe,
+            &self.multifact_region.evidence()?.grain_index.universe,
         ) || !Arc::ptr_eq(&self.closure.universe, &self.combined_seed.universe)
             || !Arc::ptr_eq(&self.contextual_grain.authority, &self.final_grain)
             || self.contextual_grain.factors != self.closure.factors
@@ -4942,11 +5098,13 @@ impl ProjectJoinedAggregateGrainLinkage {
             || !Arc::ptr_eq(&self.final_comparison.right.authority, &self.final_grain)
             || self.argument_factors != expected_argument
             || self.computed_key_factors
-                != _ordered_factors(&self.final_grain.active, &self.computed_key_factors)
+                != _ordered_factors(&self.final_grain.active, &self.computed_key_factors)?
             || self.combined_seed.factors != expected_combined
             || self.closure.factors != expected_closure.factors
         {
-            panic!("ValueError: Aggregate grain linkage requires exact Phase-62 roots.");
+            return Err(value_error(
+                "Aggregate grain linkage requires exact Phase-62 roots.",
+            ));
         }
         let has_risk = !self.multiplicity_exposures.is_empty();
         let closure = &self.final_comparison.left_to_right.closure.factors;
@@ -4974,8 +5132,11 @@ impl ProjectJoinedAggregateGrainLinkage {
             || retained_set.len() != retained.len()
             || retained_set != unresolved
         {
-            panic!("ValueError: Aggregate risk must derive from exact finer grain.");
+            return Err(value_error(
+                "Aggregate risk must derive from exact finer grain.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -4985,7 +5146,7 @@ impl ProjectJoinedAggregateGrainLinkage {
 pub fn _computed_key_factors(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     group_keys: &[ProjectJoinedAnyGroupKey],
-) -> Vec<ProjectGrainFactorIdentity> {
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
     let final_grain = input_filter
         .joined_semantics
         .multifact_region()
@@ -5016,13 +5177,11 @@ pub fn _computed_key_factors(
 pub fn computed_key_factors(
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     reads: &[(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)],
-) -> Vec<ProjectGrainFactorIdentity> {
-    let factors: Vec<_> = reads
-        .iter()
-        .flat_map(|(grain, introduction)| {
-            _localized_input_factors(grain, introduction, final_grain)
-        })
-        .collect();
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
+    let mut factors = Vec::new();
+    for (grain, introduction) in reads {
+        factors.extend(_localized_input_factors(grain, introduction, final_grain)?);
+    }
     _ordered_factors(&final_grain.active, &factors)
 }
 
@@ -5033,41 +5192,41 @@ pub fn _build_grain_linkages(
     group_keys: &[ProjectJoinedAnyGroupKey],
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
     protections: &[Arc<ProjectJoinedGroupProtection>],
-) -> Vec<Arc<ProjectJoinedAggregateGrainLinkage>> {
+) -> Checked<Vec<Arc<ProjectJoinedAggregateGrainLinkage>>> {
     let region = input_filter.joined_semantics.multifact_region();
     let final_grain = region.final_properties.relational.grain.clone();
     // An UNKNOWN grain has no contextual factors; only a result that already has a
     // group-key, aggregate or output issue reaches here with one.
     if aggregates.is_empty() || final_grain.state == ProjectGrainBasisState::Unknown {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let index = &region.grain_index;
+    let index = &region.evidence()?.grain_index;
     let protected: Vec<_> = protections
         .iter()
         .flat_map(|protection| protection.protected_factors.iter().cloned())
         .collect();
-    let protection_factors = _ordered_factors(&final_grain.active, &protected);
-    let computed_factors = _computed_key_factors(input_filter, group_keys);
+    let protection_factors = _ordered_factors(&final_grain.active, &protected)?;
+    let computed_factors = _computed_key_factors(input_filter, group_keys)?;
     let full = ProjectFactContextualGrain::new(
         final_grain.clone(),
         final_grain.state,
         final_grain.active.clone(),
         region.final_properties.clone(),
-    );
+    )?;
     aggregates
         .iter()
         .map(|aggregate| {
-            let argument_factors = _argument_factors(ast, aggregate);
+            let argument_factors = _argument_factors(ast, aggregate)?;
             let mut combined = argument_factors.clone();
             combined.extend(protection_factors.iter().cloned());
-            let combined = _ordered_factors(&final_grain.active, &combined);
-            let seed = _factor_set(index, &combined);
+            let combined = _ordered_factors(&final_grain.active, &combined)?;
+            let seed = _factor_set(index, &combined)?;
             let closure = aggregate_closure(
                 index,
-                &orphan_free_dependencies(ast, aggregate),
+                &orphan_free_dependencies(ast, aggregate)?,
                 &seed,
                 &final_grain.active,
-            );
+            )?;
             let contextual = ProjectFactContextualGrain::new(
                 final_grain.clone(),
                 if closure.factors.is_empty() {
@@ -5077,9 +5236,9 @@ pub fn _build_grain_linkages(
                 },
                 closure.factors.clone(),
                 aggregate.clone(),
-            );
-            let comparison = _compare_grains(index, &contextual, &full);
-            let exposures = _multiplicity_exposures(aggregate, &comparison);
+            )?;
+            let comparison = _compare_grains(index, &contextual, &full)?;
+            let exposures = _multiplicity_exposures(aggregate, &comparison)?;
             let (risks, requirements) =
                 _risks_and_requirements(!exposures.is_empty(), false, false);
             let linkage = ProjectJoinedAggregateGrainLinkage {
@@ -5097,8 +5256,8 @@ pub fn _build_grain_linkages(
                 multiplicity_risks: risks,
                 requirements,
             };
-            linkage.__post_init__(ast);
-            Arc::new(linkage)
+            linkage.__post_init__(ast)?;
+            Ok(Arc::new(linkage))
         })
         .collect()
 }
@@ -5201,7 +5360,7 @@ impl std::hash::Hash for ProjectJoinedAggregatePairLinkage {
 }
 impl ProjectJoinedAggregatePairLinkage {
     /// py: line 3530
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
         if Arc::ptr_eq(&self.left, &self.right)
             || !Arc::ptr_eq(&self.left.multifact_region, &self.right.multifact_region)
             || !Arc::ptr_eq(&self.grain_comparison.left, &self.left.contextual_grain)
@@ -5214,7 +5373,9 @@ impl ProjectJoinedAggregatePairLinkage {
                     .any(|retained| Arc::ptr_eq(candidate, retained))
             })
         {
-            panic!("ValueError: Aggregate pair linkage requires exact shared authority.");
+            return Err(value_error(
+                "Aggregate pair linkage requires exact shared authority.",
+            ));
         }
         let (expected_structural, expected_finer, expected_chasms) = _pair_shape(
             &self.left,
@@ -5239,8 +5400,11 @@ impl ProjectJoinedAggregatePairLinkage {
             || self.multiplicity_risks != expected_risks
             || self.requirements != expected_requirements
         {
-            panic!("ValueError: Aggregate pair risks must replay exact grain evidence.");
+            return Err(value_error(
+                "Aggregate pair risks must replay exact grain evidence.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -5248,22 +5412,24 @@ impl ProjectJoinedAggregatePairLinkage {
 pub fn _build_pair_linkage(
     left: &Arc<ProjectJoinedAggregateGrainLinkage>,
     right: &Arc<ProjectJoinedAggregateGrainLinkage>,
-) -> Arc<ProjectJoinedAggregatePairLinkage> {
+) -> Checked<Arc<ProjectJoinedAggregatePairLinkage>> {
     let region = &left.multifact_region;
     if !Arc::ptr_eq(&right.multifact_region, region) {
-        panic!("ValueError: Aggregate pair requires one exact multi-fact region.");
+        return Err(value_error(
+            "Aggregate pair requires one exact multi-fact region.",
+        ));
     }
     let comparison = _compare_grains(
-        &region.grain_index,
+        &region.evidence()?.grain_index,
         &left.contextual_grain,
         &right.contextual_grain,
-    );
+    )?;
     let common = _common_grain(
-        &region.grain_index,
+        &region.evidence()?.grain_index,
         &left.contextual_grain,
         &right.contextual_grain,
-        &region.actual_candidates,
-    );
+        &region.evidence()?.actual_candidates,
+    )?;
     let (structural, finer, chasm_candidates) = _pair_shape(left, right, &comparison, &common);
     let (risks, requirements) = _risks_and_requirements(
         !left.multiplicity_exposures.is_empty() || !right.multiplicity_exposures.is_empty(),
@@ -5281,14 +5447,14 @@ pub fn _build_pair_linkage(
         multiplicity_risks: risks,
         requirements,
     };
-    pair.__post_init__();
-    Arc::new(pair)
+    pair.__post_init__()?;
+    Ok(Arc::new(pair))
 }
 
 /// py: `_project/project_joined_aggregation.py:3633`
 pub fn _build_pair_linkages(
     linkages: &[Arc<ProjectJoinedAggregateGrainLinkage>],
-) -> Vec<Arc<ProjectJoinedAggregatePairLinkage>> {
+) -> Checked<Vec<Arc<ProjectJoinedAggregatePairLinkage>>> {
     (0..linkages.len())
         .flat_map(|left| ((left + 1)..linkages.len()).map(move |right| (left, right)))
         .map(|(left, right)| _build_pair_linkage(&linkages[left], &linkages[right]))
@@ -5316,10 +5482,13 @@ impl std::hash::Hash for ProjectJoinedSatisfyingOutputReference {
 }
 impl ProjectJoinedSatisfyingOutputReference {
     /// py: line 3650
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         if ast.get(self.expression).name != self.output.output_name {
-            panic!("ValueError: Satisfying output reference requires exact name lookup.");
+            return Err(value_error(
+                "Satisfying output reference requires exact name lookup.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -5344,13 +5513,16 @@ impl std::hash::Hash for ProjectJoinedSatisfyingAggregateReference {
 }
 impl ProjectJoinedSatisfyingAggregateReference {
     /// py: line 3664
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         if semantic_aggregates::semantic_aggregate_call_name(ast, Expr::CallExpr(self.expression))
             .as_deref()
             != Some(self.aggregate.function_name.as_str())
         {
-            panic!("ValueError: Satisfying aggregate reference requires an exact call.");
+            return Err(value_error(
+                "Satisfying aggregate reference requires an exact call.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -5430,10 +5602,12 @@ fn _derived_relation(definition: &TableDefOrQueryDef) -> semantic_group_by::Deri
 }
 
 /// Python's `==` of two expressions: frozen dataclasses compare by value, span included.
-fn _same_expression(ast: &Ast, left: Expr, right: Expr) -> bool {
-    left == right
-        || encode_document(ast, Some(left.raw())).ok()
-            == encode_document(ast, Some(right.raw())).ok()
+fn _same_expression(ast: &Ast, left: Expr, right: Expr) -> Checked<bool> {
+    let encode = |expression: Expr| {
+        encode_document(ast, Some(expression.raw()))
+            .map_err(|_| value_error("Cannot compare aggregate expressions."))
+    };
+    Ok(left == right || encode(left)? == encode(right)?)
 }
 
 /// py: `_project/project_joined_aggregation.py:3701` (`eq=False`: identity)
@@ -5468,8 +5642,8 @@ impl std::hash::Hash for ProjectJoinedSatisfyingAnalysis {
 }
 impl ProjectJoinedSatisfyingAnalysis {
     /// py: line 3734
-    pub fn __post_init__(&self, ast: &Ast) {
-        let clause = _satisfying_clause(ast, &_definition(&self.input_filter));
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
+        let clause = _satisfying_clause(ast, &_definition(&self.input_filter)?);
         if !clause.is_some_and(|clause| {
             self.value_types
                 .get(&ast.get(clause).expression)
@@ -5483,7 +5657,9 @@ impl ProjectJoinedSatisfyingAnalysis {
                 .iter()
                 .any(|aggregate| !Arc::ptr_eq(&aggregate.input_filter, &self.input_filter))
         {
-            panic!("ValueError: Satisfying analysis requires exact grouped-stage roots.");
+            return Err(value_error(
+                "Satisfying analysis requires exact grouped-stage roots.",
+            ));
         }
         if self.status == ProjectJoinedSatisfyingStatus::Concrete {
             if self.mode != ProjectJoinedAggregationMode::Grouped
@@ -5496,7 +5672,9 @@ impl ProjectJoinedSatisfyingAnalysis {
                 || !self.unfit_outputs.is_empty()
                 || self.retention_effects != *_SATISFYING_RETENTION_EFFECTS
             {
-                panic!("ValueError: Concrete satisfying requires one known Bool result.");
+                return Err(value_error(
+                    "Concrete satisfying requires one known Bool result.",
+                ));
             }
         } else if (self.diagnostics.is_empty()
             && self.unfit_outputs.is_empty()
@@ -5505,8 +5683,11 @@ impl ProjectJoinedSatisfyingAnalysis {
         {
             // A predicate of unknown type with no error of its own blocks
             // alone; the relation then fails closed with PIE-S2333.
-            panic!("ValueError: Non-concrete satisfying requires exact blockers only.");
+            return Err(value_error(
+                "Non-concrete satisfying requires exact blockers only.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -5515,16 +5696,16 @@ pub fn _authored_unsupported_output_names(
     ast: &Ast,
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     outputs: &[Arc<ProjectJoinedStageOutputOccurrence>],
-) -> BTreeSet<String> {
+) -> Checked<BTreeSet<String>> {
     let supported: HashSet<&str> = outputs
         .iter()
         .map(|output| output.output_name.as_str())
         .collect();
-    _select_items(ast, &_definition(input_filter))
+    Ok(_select_items(ast, &_definition(input_filter)?)
         .iter()
         .filter_map(|item| _projection_output_name(ast, *item))
         .filter(|name| !supported.contains(name.as_str()))
-        .collect()
+        .collect())
 }
 
 /// py: `_project/project_joined_aggregation.py:3804`
@@ -5533,14 +5714,14 @@ pub fn _matching_aggregate_reference(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
     expression: Id<CallExpr>,
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
-) -> Vec<Arc<ProjectJoinedAggregateOccurrence>> {
+) -> Checked<Vec<Arc<ProjectJoinedAggregateOccurrence>>> {
     let Some(function_name) =
         semantic_aggregates::semantic_aggregate_call_name(ast, Expr::CallExpr(expression))
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let [argument] = ast.get(expression).arguments[..] else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let let_expansions = _let_expansions(ast, input_filter);
     if !semantic_aggregates::aggregate_argument_can_use_let_scope(
@@ -5549,10 +5730,12 @@ pub fn _matching_aggregate_reference(
         argument,
         Some(&let_expansions),
     ) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Expr::NameExpr(name) = argument else {
-        panic!("AssertionError: approved aggregate LET reference lost its name root");
+        return Err(value_error(
+            "Approved aggregate LET reference lost its name root.",
+        ));
     };
     if !matches!(
         _resolve(
@@ -5562,7 +5745,7 @@ pub fn _matching_aggregate_reference(
         ),
         ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(_)
     ) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let effective = semantic_aggregates::effective_semantic_aggregate_argument_expression(
         ast,
@@ -5571,7 +5754,7 @@ pub fn _matching_aggregate_reference(
         Some(&let_expansions),
     );
     let satisfying_fields: Vec<Arc<ProjectJoinedRowFieldSemantics>> =
-        _resolved_field_dependencies(ast, input_filter, &input_filter.namespace, argument, &[])
+        _resolved_field_dependencies(ast, input_filter, &input_filter.namespace, argument, &[])?
             .into_iter()
             .map(|(_, _, _, field_semantics)| field_semantics)
             .collect();
@@ -5590,7 +5773,7 @@ pub fn _matching_aggregate_reference(
                 aggregate_argument,
                 Some(&let_expansions),
             );
-        if _same_expression(ast, aggregate_effective, effective)
+        if _same_expression(ast, aggregate_effective, effective)?
             && aggregate.field_dependencies.len() == satisfying_fields.len()
             && aggregate
                 .field_dependencies
@@ -5603,7 +5786,7 @@ pub fn _matching_aggregate_reference(
             found.push(aggregate.clone());
         }
     }
-    found
+    Ok(found)
 }
 
 /// The read-only inputs of `_infer_satisfying_value` and `_infer_satisfying_predicate`.
@@ -5626,14 +5809,14 @@ fn _checks_inlined_arguments(
         &mut Ast,
         &mut Vec<Arc<Diagnostic>>,
         &mut IndexMap<Expr, Arc<ValueType>>,
-    ) -> Arc<ValueType>,
-) -> Arc<ValueType> {
+    ) -> Checked<Arc<ValueType>>,
+) -> Checked<Arc<ValueType>> {
     let reported = diagnostics.len();
-    let inferred = infer(ast, diagnostics, value_types);
+    let inferred = infer(ast, diagnostics, value_types)?;
     let value_type =
         _check_inlined_argument(ast, expression, inferred, diagnostics, None, Some(reported));
     value_types.insert(expression, value_type.clone());
-    value_type
+    Ok(value_type)
 }
 
 /// py: `_project/project_joined_aggregation.py:3868` (`@checks_inlined_arguments`)
@@ -5644,7 +5827,7 @@ pub fn _infer_satisfying_value(
     diagnostics: &mut Vec<Arc<Diagnostic>>,
     value_types: &mut IndexMap<Expr, Arc<ValueType>>,
     references: &mut Vec<ProjectJoinedSatisfyingReference>,
-) -> Arc<ValueType> {
+) -> Checked<Arc<ValueType>> {
     _checks_inlined_arguments(
         ast,
         expression,
@@ -5652,9 +5835,9 @@ pub fn _infer_satisfying_value(
         value_types,
         |ast, diagnostics, value_types| {
             let value_type =
-                _satisfying_value_body(ast, expression, scope, diagnostics, references);
+                _satisfying_value_body(ast, expression, scope, diagnostics, references)?;
             value_types.insert(expression, value_type.clone());
-            value_type
+            Ok(value_type)
         },
     )
 }
@@ -5665,9 +5848,9 @@ fn _satisfying_value_body(
     scope: &_SatisfyingScope<'_>,
     diagnostics: &mut Vec<Arc<Diagnostic>>,
     references: &mut Vec<ProjectJoinedSatisfyingReference>,
-) -> Arc<ValueType> {
+) -> Checked<Arc<ValueType>> {
     let unknown = || semantic_satisfying::_UNKNOWN_VALUE_TYPE.clone();
-    match expression {
+    Ok(match expression {
         Expr::LiteralExpr(id) => semantic_satisfying::_literal_value_type(ast, id),
         Expr::ParameterRefExpr(id) => {
             let parameter = ast.get(id);
@@ -5686,7 +5869,7 @@ fn _satisfying_value_body(
                         expression: id,
                         output: Arc::clone(output),
                     };
-                    reference.__post_init__(ast);
+                    reference.__post_init__(ast)?;
                     references.push(
                         ProjectJoinedSatisfyingReference::ProjectJoinedSatisfyingOutputReference(
                             Arc::new(reference),
@@ -5694,7 +5877,11 @@ fn _satisfying_value_body(
                     );
                     output.value_type.clone()
                 }
-                [_, _, ..] => panic!("ValueError: Concrete stage output names must remain unique."),
+                [_, _, ..] => {
+                    return Err(value_error(
+                        "Concrete stage output names must remain unique.",
+                    ));
+                }
                 // The output's def argument does not fit (PIE-S2395), so it is
                 // Unknown here, as in a single file.
                 [] if scope.mismatched_names.contains(&name) => unknown(),
@@ -5722,23 +5909,23 @@ fn _satisfying_value_body(
                 diagnostics.push(semantic_satisfying::_unsupported_expression_diagnostic(
                     ast, expression, None,
                 ));
-                return unknown();
+                return Ok(unknown());
             }
             let matches =
-                _matching_aggregate_reference(ast, scope.input_filter, id, scope.aggregates);
+                _matching_aggregate_reference(ast, scope.input_filter, id, scope.aggregates)?;
             let [aggregate] = &matches[..] else {
                 diagnostics.push(semantic_aggregates::invalid_context_diagnostic(
                     ast,
                     expression,
                     "having clause",
                 ));
-                return unknown();
+                return Ok(unknown());
             };
             let reference = ProjectJoinedSatisfyingAggregateReference {
                 expression: id,
                 aggregate: aggregate.clone(),
             };
-            reference.__post_init__(ast);
+            reference.__post_init__(ast)?;
             references.push(
                 ProjectJoinedSatisfyingReference::ProjectJoinedSatisfyingAggregateReference(
                     Arc::new(reference),
@@ -5746,9 +5933,13 @@ fn _satisfying_value_body(
             );
             // The `let:` name must fit each `def` parameter it is the
             // argument of, as wherever it is typed.
-            let argument = ast.get(id).arguments[0];
+            let argument = *ast.get(id).arguments.first().ok_or_else(|| {
+                value_error("Approved aggregate LET reference lost its argument.")
+            })?;
             let Expr::NameExpr(argument_name) = argument else {
-                panic!("AssertionError: approved aggregate LET reference lost its name root");
+                return Err(value_error(
+                    "Approved aggregate LET reference lost its name root.",
+                ));
             };
             let argument_name = ast.get(argument_name).name.clone();
             for value in &scope.input_filter.namespace.let_values {
@@ -5779,7 +5970,7 @@ fn _satisfying_value_body(
             ));
             unknown()
         }
-    }
+    })
 }
 
 /// py: `_project/project_joined_aggregation.py:3977` (`@checks_inlined_arguments`)
@@ -5790,7 +5981,7 @@ pub fn _infer_satisfying_predicate(
     diagnostics: &mut Vec<Arc<Diagnostic>>,
     value_types: &mut IndexMap<Expr, Arc<ValueType>>,
     references: &mut Vec<ProjectJoinedSatisfyingReference>,
-) -> Arc<ValueType> {
+) -> Checked<Arc<ValueType>> {
     _checks_inlined_arguments(
         ast,
         expression,
@@ -5809,7 +6000,7 @@ fn _satisfying_predicate_body(
     diagnostics: &mut Vec<Arc<Diagnostic>>,
     value_types: &mut IndexMap<Expr, Arc<ValueType>>,
     references: &mut Vec<ProjectJoinedSatisfyingReference>,
-) -> Arc<ValueType> {
+) -> Checked<Arc<ValueType>> {
     let unknown = || semantic_satisfying::_UNKNOWN_VALUE_TYPE.clone();
     let value_type = match expression {
         Expr::NameExpr(_)
@@ -5843,7 +6034,7 @@ fn _satisfying_predicate_body(
                     diagnostics,
                     value_types,
                     references,
-                );
+                )?;
                 let right = _infer_satisfying_value(
                     ast,
                     node.right,
@@ -5851,7 +6042,7 @@ fn _satisfying_predicate_body(
                     diagnostics,
                     value_types,
                     references,
-                );
+                )?;
                 if left.kind == ValueTypeKind::Unknown || right.kind == ValueTypeKind::Unknown {
                     unknown()
                 } else {
@@ -5885,7 +6076,7 @@ fn _satisfying_predicate_body(
                 diagnostics,
                 value_types,
                 references,
-            );
+            )?;
             let right = _infer_satisfying_predicate(
                 ast,
                 node.right,
@@ -5893,7 +6084,7 @@ fn _satisfying_predicate_body(
                 diagnostics,
                 value_types,
                 references,
-            );
+            )?;
             if left.kind == ValueTypeKind::Unknown || right.kind == ValueTypeKind::Unknown {
                 unknown()
             } else if semantic_satisfying::_is_bool(ast, &left, None)
@@ -5918,7 +6109,7 @@ fn _satisfying_predicate_body(
         }
     };
     value_types.insert(expression, value_type.clone());
-    value_type
+    Ok(value_type)
 }
 
 /// py: `_project/project_joined_aggregation.py:4094`
@@ -5929,9 +6120,11 @@ pub fn _build_satisfying_analysis(
     outputs: &[Arc<ProjectJoinedStageOutputOccurrence>],
     aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
     mismatched_names: &BTreeSet<String>,
-) -> Option<Arc<ProjectJoinedSatisfyingAnalysis>> {
-    let definition = _definition(input_filter);
-    let clause = _satisfying_clause(ast, &definition)?;
+) -> Checked<Option<Arc<ProjectJoinedSatisfyingAnalysis>>> {
+    let definition = _definition(input_filter)?;
+    let Some(clause) = _satisfying_clause(ast, &definition) else {
+        return Ok(None);
+    };
     let predicate = ast.get(clause).expression;
     let analysis = |ast: &Ast,
                     status,
@@ -5954,8 +6147,8 @@ pub fn _build_satisfying_analysis(
             diagnostics,
             retention_effects,
         };
-        analysis.__post_init__(ast);
-        Some(Arc::new(analysis))
+        analysis.__post_init__(ast)?;
+        Ok(Some(Arc::new(analysis)))
     };
     if let Some(diagnostic) =
         semantic_satisfying::no_group_satisfying_diagnostic(ast, _semantic_relation(&definition))
@@ -5977,7 +6170,7 @@ pub fn _build_satisfying_analysis(
     let mut diagnostics = Vec::new();
     let mut value_types = IndexMap::new();
     let mut references = Vec::new();
-    let unsupported_names = _authored_unsupported_output_names(ast, input_filter, outputs);
+    let unsupported_names = _authored_unsupported_output_names(ast, input_filter, outputs)?;
     let scope = _SatisfyingScope {
         input_filter,
         outputs,
@@ -5992,7 +6185,7 @@ pub fn _build_satisfying_analysis(
         &mut diagnostics,
         &mut value_types,
         &mut references,
-    );
+    )?;
     if diagnostics.is_empty() {
         if let Some(bool_diagnostic) =
             semantic_satisfying::_bool_predicate_diagnostic(ast, predicate, &value_type, None)
@@ -6063,8 +6256,8 @@ pub fn _require_stage_evidence(
     group_protections: &[Arc<ProjectJoinedGroupProtection>],
     grain_linkages: &[Arc<ProjectJoinedAggregateGrainLinkage>],
     pair_linkages: &[Arc<ProjectJoinedAggregatePairLinkage>],
-) {
-    let definition = _definition(input_filter);
+) -> Checked<()> {
+    let definition = _definition(input_filter)?;
     let select_items = _select_items(ast, &definition);
     let expected_aggregate_items: Vec<(Id<SelectItem>, Expr)> = select_items
         .iter()
@@ -6100,10 +6293,6 @@ pub fn _require_stage_evidence(
             None => output.composition_aggregates.clone(),
         })
         .collect();
-    let protected: Vec<ProjectGrainFactorIdentity> = group_protections
-        .iter()
-        .flat_map(|protection| protection.protected_factors.iter().cloned())
-        .collect();
     if group_keys
         .iter()
         .any(|key| !Arc::ptr_eq(_any_key_parts(key).0, input_filter))
@@ -6138,15 +6327,28 @@ pub fn _require_stage_evidence(
         || grain_linkages
             .iter()
             .zip(aggregates)
-            .any(|(linkage, aggregate)| {
-                !Arc::ptr_eq(&linkage.aggregate, aggregate)
-                    || linkage.computed_key_factors
-                        != _computed_key_factors(input_filter, group_keys)
-                    || linkage.group_protection_factors
-                        != _ordered_factors(&final_grain.active, &protected)
-            })
+            .any(|(linkage, aggregate)| !Arc::ptr_eq(&linkage.aggregate, aggregate))
     {
-        panic!("ValueError: Joined aggregation evidence lost exact source order.");
+        return Err(value_error(
+            "Joined aggregation evidence lost exact source order.",
+        ));
+    }
+    // A plain projection has no aggregate witnesses. Keep its JOIN grain deferred.
+    if !grain_linkages.is_empty() {
+        let protected: Vec<ProjectGrainFactorIdentity> = group_protections
+            .iter()
+            .flat_map(|protection| protection.protected_factors.iter().cloned())
+            .collect();
+        let expected_computed = _computed_key_factors(input_filter, group_keys)?;
+        let expected_protected = _ordered_factors(&final_grain.active, &protected)?;
+        if grain_linkages.iter().any(|linkage| {
+            linkage.computed_key_factors != expected_computed
+                || linkage.group_protection_factors != expected_protected
+        }) {
+            return Err(value_error(
+                "Joined aggregation evidence lost exact source order.",
+            ));
+        }
     }
     let expected_pairs: Vec<(usize, usize)> = (0..grain_linkages.len())
         .flat_map(|left| ((left + 1)..grain_linkages.len()).map(move |right| (left, right)))
@@ -6160,7 +6362,9 @@ pub fn _require_stage_evidence(
                     || !Arc::ptr_eq(&pair.right, &grain_linkages[*right])
             })
     {
-        panic!("ValueError: Aggregate pairs must retain deterministic i < j order.");
+        return Err(value_error(
+            "Aggregate pairs must retain deterministic i < j order.",
+        ));
     }
     if mode == ProjectJoinedAggregationMode::Grouped {
         let clause = _group_by_clause(ast, &definition);
@@ -6185,11 +6389,16 @@ pub fn _require_stage_evidence(
                 },
             )
         {
-            panic!("ValueError: Concrete grouped evidence must cover every group key.");
+            return Err(value_error(
+                "Concrete grouped evidence must cover every group key.",
+            ));
         }
     } else if !group_keys.is_empty() || !group_protections.is_empty() {
-        panic!("ValueError: Non-grouped modes cannot retain group authority.");
+        return Err(value_error(
+            "Non-grouped modes cannot retain group authority.",
+        ));
     }
+    Ok(())
 }
 
 /// py: `_project/project_joined_aggregation.py:4331` (`eq=False`: identity)
@@ -6219,37 +6428,43 @@ impl ProjectJoinedPostAggregateNamespace {
         input_filter: Arc<ProjectConcreteJoinedRowFilter>,
         mode: ProjectJoinedAggregationMode,
         outputs: Vec<Arc<ProjectJoinedStageOutputOccurrence>>,
-    ) -> Self {
+    ) -> Checked<Self> {
         if outputs
             .iter()
             .any(|output| !Arc::ptr_eq(&output.input_filter, &input_filter))
         {
-            panic!("ValueError: Post-aggregate namespace requires exact stage outputs.");
+            return Err(value_error(
+                "Post-aggregate namespace requires exact stage outputs.",
+            ));
         }
         let names: HashSet<&str> = outputs
             .iter()
             .map(|output| output.output_name.as_str())
             .collect();
         if names.len() != outputs.len() {
-            panic!("ValueError: Post-aggregate output names must be unique.");
+            return Err(value_error("Post-aggregate output names must be unique."));
         }
         let input_namespace = if mode == ProjectJoinedAggregationMode::Absent {
             if !outputs.is_empty() {
-                panic!("ValueError: Absent aggregation has no stage output occurrence.");
+                return Err(value_error(
+                    "Absent aggregation has no stage output occurrence.",
+                ));
             }
             Some(input_filter.namespace.clone())
         } else {
             if outputs.is_empty() {
-                panic!("ValueError: Aggregate namespace requires selected stage outputs.");
+                return Err(value_error(
+                    "Aggregate namespace requires selected stage outputs.",
+                ));
             }
             None
         };
-        Self {
+        Ok(Self {
             input_filter,
             mode,
             outputs,
             input_namespace,
-        }
+        })
     }
     /// py: line 4363
     pub fn find_output(&self, name: &str) -> Vec<Arc<ProjectJoinedStageOutputOccurrence>> {
@@ -6292,7 +6507,7 @@ impl std::hash::Hash for ProjectConcreteJoinedAggregation {
 }
 impl ProjectConcreteJoinedAggregation {
     /// py: line 4397
-    pub fn __post_init__(&self, ast: &Ast) {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         _require_stage_evidence(
             ast,
             &self.input_filter,
@@ -6303,7 +6518,7 @@ impl ProjectConcreteJoinedAggregation {
             &self.group_protections,
             &self.grain_linkages,
             &self.pair_linkages,
-        );
+        )?;
         let retained =
             ProjectJoinedRowFilterResult::ProjectConcreteJoinedRowFilter(self.input_filter.clone());
         if !self.filter_set.results.contains(&retained)
@@ -6326,7 +6541,9 @@ impl ProjectConcreteJoinedAggregation {
                 satisfying.status != ProjectJoinedSatisfyingStatus::Concrete
             })
         {
-            panic!("ValueError: Concrete joined aggregation requires closed exact authority.");
+            return Err(value_error(
+                "Concrete joined aggregation requires closed exact authority.",
+            ));
         }
         match self.mode {
             ProjectJoinedAggregationMode::Absent => {
@@ -6338,12 +6555,16 @@ impl ProjectConcreteJoinedAggregation {
                     || !self.pair_linkages.is_empty()
                     || self.satisfying.is_some()
                 {
-                    panic!("ValueError: Absent aggregation cannot manufacture a stage.");
+                    return Err(value_error(
+                        "Absent aggregation cannot manufacture a stage.",
+                    ));
                 }
             }
             ProjectJoinedAggregationMode::Grouped => {
                 if self.group_keys.is_empty() || self.aggregates.is_empty() {
-                    panic!("ValueError: Concrete GROUPED mode requires keys and aggregates.");
+                    return Err(value_error(
+                        "Concrete GROUPED mode requires keys and aggregates.",
+                    ));
                 }
             }
             ProjectJoinedAggregationMode::Global => {
@@ -6351,10 +6572,13 @@ impl ProjectConcreteJoinedAggregation {
                     || self.aggregates.is_empty()
                     || !self.group_protections.is_empty()
                 {
-                    panic!("ValueError: Concrete GLOBAL mode requires only aggregate authority.");
+                    return Err(value_error(
+                        "Concrete GLOBAL mode requires only aggregate authority.",
+                    ));
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -6470,10 +6694,12 @@ impl ProjectNonConcreteJoinedAggregation {
     }
 
     /// py: line 4493
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
         use ProjectJoinedAggregationNonConcreteReason as Reason;
         if !self.filter_set.results.contains(&self.input_filter) {
-            panic!("ValueError: Joined aggregation terminal requires exact filter roots.");
+            return Err(value_error(
+                "Joined aggregation terminal requires exact filter roots.",
+            ));
         }
         if self.reason == Reason::UpstreamFilterNonConcrete {
             if !matches!(
@@ -6491,17 +6717,23 @@ impl ProjectNonConcreteJoinedAggregation {
                 || self.satisfying.is_some()
                 || !self.diagnostics.is_empty()
             {
-                panic!("ValueError: Upstream filter terminal cannot publish partial stage.");
+                return Err(value_error(
+                    "Upstream filter terminal cannot publish partial stage.",
+                ));
             }
-            return;
+            return Ok(());
         }
         let ProjectJoinedRowFilterResult::ProjectConcreteJoinedRowFilter(input_filter) =
             &self.input_filter
         else {
-            panic!("ValueError: Local aggregation blocker requires concrete filtered rows.");
+            return Err(value_error(
+                "Local aggregation blocker requires concrete filtered rows.",
+            ));
         };
         let Some(mode) = self.mode else {
-            panic!("ValueError: Local aggregation blocker requires concrete filtered rows.");
+            return Err(value_error(
+                "Local aggregation blocker requires concrete filtered rows.",
+            ));
         };
         let has_group_issue = self.group_key_results.iter().any(|item| {
             matches!(
@@ -6538,12 +6770,16 @@ impl ProjectNonConcreteJoinedAggregation {
                 || self.satisfying.is_some()
                 || !self.diagnostics.is_empty()
             {
-                panic!("ValueError: Unknown-grain terminal requires its exact aggregate blocker.");
+                return Err(value_error(
+                    "Unknown-grain terminal requires its exact aggregate blocker.",
+                ));
             }
-            return;
+            return Ok(());
         }
         if self.grain_blocker.is_some() {
-            panic!("ValueError: Other aggregate terminals cannot borrow a grain blocker.");
+            return Err(value_error(
+                "Other aggregate terminals cannot borrow a grain blocker.",
+            ));
         }
         let has_output_issue = !self.selected_output_issues.is_empty();
         let has_risk = self
@@ -6570,8 +6806,11 @@ impl ProjectNonConcreteJoinedAggregation {
                 || has_risk
                 || has_satisfying_issue)
         {
-            panic!("ValueError: Joined aggregation terminal reason lost its root cause.");
+            return Err(value_error(
+                "Joined aggregation terminal reason lost its root cause.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -6670,14 +6909,16 @@ pub fn build_project_joined_aggregation(
     ast: &mut Ast,
     filter_set: &Arc<ProjectJoinedRowFilterSet>,
     input_filter: &ProjectJoinedRowFilterResult,
-) -> ProjectJoinedAggregationResult {
+) -> Checked<ProjectJoinedAggregationResult> {
     use ProjectJoinedAggregationNonConcreteReason as Reason;
     let terminal = |terminal: ProjectNonConcreteJoinedAggregation| {
-        terminal.__post_init__();
-        ProjectJoinedAggregationResult::ProjectNonConcreteJoinedAggregation(Arc::new(terminal))
+        terminal.__post_init__()?;
+        Ok(ProjectJoinedAggregationResult::ProjectNonConcreteJoinedAggregation(Arc::new(terminal)))
     };
     if !filter_set.results.contains(input_filter) {
-        panic!("ValueError: Joined aggregation requires exact Slice-8 membership.");
+        return Err(value_error(
+            "Joined aggregation requires exact Slice-8 membership.",
+        ));
     }
     let input_filter = match input_filter {
         ProjectJoinedRowFilterResult::ProjectNonConcreteJoinedRowFilter(_) => {
@@ -6692,9 +6933,9 @@ pub fn build_project_joined_aggregation(
     };
     let retained =
         ProjectJoinedRowFilterResult::ProjectConcreteJoinedRowFilter(input_filter.clone());
-    let definition = _definition(input_filter);
+    let definition = _definition(input_filter)?;
     let mode = _mode(ast, &definition);
-    let group_key_results = _build_group_keys(ast, input_filter);
+    let group_key_results = _build_group_keys(ast, input_filter)?;
     let group_keys: Vec<ProjectJoinedAnyGroupKey> = group_key_results
         .iter()
         .filter_map(|item| match item {
@@ -6707,7 +6948,7 @@ pub fn build_project_joined_aggregation(
             ProjectJoinedGroupKeyResult::ProjectJoinedGroupKeyIssue(_) => None,
         })
         .collect();
-    let aggregate_results = _build_aggregate_results(ast, input_filter);
+    let aggregate_results = _build_aggregate_results(ast, input_filter)?;
     let aggregates: Vec<Arc<ProjectJoinedAggregateOccurrence>> = aggregate_results
         .iter()
         .filter_map(|item| match item {
@@ -6724,11 +6965,11 @@ pub fn build_project_joined_aggregation(
         &group_keys,
         &aggregate_results,
         &aggregates,
-    );
+    )?;
     let has_group_issue = group_keys.len() != group_key_results.len();
     let has_aggregate_issue = aggregates.len() != aggregate_results.len();
     let group_protections = if mode == ProjectJoinedAggregationMode::Grouped && !has_group_issue {
-        _build_group_protections(input_filter, &group_keys)
+        _build_group_protections(input_filter, &group_keys)?
     } else {
         Vec::new()
     };
@@ -6766,8 +7007,8 @@ pub fn build_project_joined_aggregation(
         &group_keys,
         &aggregates,
         &group_protections,
-    );
-    let pair_linkages = _build_pair_linkages(&grain_linkages);
+    )?;
+    let pair_linkages = _build_pair_linkages(&grain_linkages)?;
     // Outputs whose def argument does not fit (PIE-S2395).
     let mismatched_items = aggregate_results
         .iter()
@@ -6796,7 +7037,7 @@ pub fn build_project_joined_aggregation(
         &stage_outputs,
         &aggregates,
         &mismatched_names,
-    );
+    )?;
     let diagnostics = _ordered_diagnostics(
         &group_key_results,
         &aggregate_results,
@@ -6841,7 +7082,7 @@ pub fn build_project_joined_aggregation(
         input_filter.clone(),
         mode,
         stage_outputs.clone(),
-    ));
+    )?);
     let concrete = ProjectConcreteJoinedAggregation {
         filter_set: filter_set.clone(),
         input_filter: input_filter.clone(),
@@ -6856,8 +7097,8 @@ pub fn build_project_joined_aggregation(
         post_aggregate,
         diagnostics,
     };
-    concrete.__post_init__(ast);
-    ProjectJoinedAggregationResult::ProjectConcreteJoinedAggregation(Arc::new(concrete))
+    concrete.__post_init__(ast)?;
+    Ok(ProjectJoinedAggregationResult::ProjectConcreteJoinedAggregation(Arc::new(concrete)))
 }
 
 /// py: `_project/project_joined_aggregation.py:4843` (`eq=False`: identity)
@@ -6881,7 +7122,7 @@ impl std::hash::Hash for ProjectJoinedAggregationSet {
 }
 impl ProjectJoinedAggregationSet {
     /// py: line 4853
-    pub fn __post_init__(&self) {
+    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
         let exact = |result: &ProjectJoinedAggregationResult,
                      input_filter: &ProjectJoinedRowFilterResult| match result {
             ProjectJoinedAggregationResult::ProjectConcreteJoinedAggregation(result) => {
@@ -6903,8 +7144,11 @@ impl ProjectJoinedAggregationSet {
                 .zip(&self.filter_set.results)
                 .any(|(result, input_filter)| !exact(result, input_filter))
         {
-            panic!("ValueError: Joined aggregation set must retain canonical Slice-8 order.");
+            return Err(value_error(
+                "Joined aggregation set must retain canonical Slice-8 order.",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -6914,18 +7158,18 @@ impl ProjectJoinedAggregationSet {
 pub fn build_project_joined_aggregations(
     ast: &mut Ast,
     filter_set: &Arc<ProjectJoinedRowFilterSet>,
-) -> Arc<ProjectJoinedAggregationSet> {
+) -> Checked<Arc<ProjectJoinedAggregationSet>> {
     let results = filter_set
         .results
         .iter()
         .map(|input_filter| build_project_joined_aggregation(ast, filter_set, input_filter))
-        .collect();
+        .collect::<Checked<_>>()?;
     let set = ProjectJoinedAggregationSet {
         filter_set: filter_set.clone(),
         results,
     };
-    set.__post_init__();
-    Arc::new(set)
+    set.__post_init__()?;
+    Ok(Arc::new(set))
 }
 
 /// py: `_project/project_joined_aggregation.py:4893`
@@ -7011,7 +7255,7 @@ pub fn resolved_group_protection(
     introduction_use: &IntroductionUse,
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     classes: &[Arc<ProjectIROutputValueClass>],
-) -> ProjectResolvedGroupProtection {
+) -> Checked<ProjectResolvedGroupProtection> {
     let seed = _value_class_set(properties, classes);
     let strict_keys: Vec<_> = properties
         .keys
@@ -7033,11 +7277,11 @@ pub fn resolved_group_protection(
         .iter()
         .any(|determination| determination.status == ProjectIROutputDeterminationStatus::Proven)
     {
-        _localized_input_factors(&properties.grain, introduction_use, final_grain)
+        _localized_input_factors(&properties.grain, introduction_use, final_grain)?
     } else {
         Vec::new()
     };
-    (seed, strict_keys, determinations, protected)
+    Ok((seed, strict_keys, determinations, protected))
 }
 
 /// `ir.completed.root.records` (records are identities: `Arc`s by address).
@@ -7059,66 +7303,77 @@ fn _schema_records(records: &_RootRecords) -> Records {
         .collect()
 }
 
+fn compiled_evidence_error(error: pyvalue::PyError) -> CompiledError {
+    match error.message.as_str() {
+        "COMPILED_AGGREGATE_DEPENDENCY"
+        | "COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"
+        | "COMPILED_GROUP_KEY_CLASS"
+        | "COMPILED_MULTIPLICITY_EXPOSURE" => CompiledError::new(&error.message),
+        _ => CompiledError::new("COMPILED_AGGREGATE_EVIDENCE"),
+    }
+}
+
+fn invalid_dependency() -> pyvalue::PyError {
+    value_error("COMPILED_AGGREGATE_DEPENDENCY")
+}
+
 /// `record.get(name)`: a schema field the record kind must have.
-fn _field<'a>(record: &'a Record, name: &str) -> &'a Value {
-    record
-        .get(name)
-        .unwrap_or_else(|error| panic!("{error:?}: {name}"))
+fn _field<'a>(record: &'a Record, name: &str) -> Checked<&'a Value> {
+    record.get(name).map_err(|_| invalid_dependency())
 }
 
 /// `record.get(name)` read as an address.
-fn _field_address<'a>(record: &'a Record, name: &str) -> &'a Address {
-    _field(record, name)
+fn _field_address<'a>(record: &'a Record, name: &str) -> Checked<&'a Address> {
+    _field(record, name)?
         .address()
-        .unwrap_or_else(|| panic!("KeyError: {name}"))
+        .ok_or_else(invalid_dependency)
 }
 
 /// `record.get(name)` read as a tuple of addresses.
-fn _field_addresses(record: &Record, name: &str) -> Vec<Address> {
-    _field(record, name)
+fn _field_addresses(record: &Record, name: &str) -> Checked<Vec<Address>> {
+    _field(record, name)?
         .tuple()
-        .unwrap_or_else(|| panic!("TypeError: {name} is a tuple"))
+        .ok_or_else(invalid_dependency)?
         .iter()
-        .map(|item| item.address().expect("an address").clone())
+        .map(|item| item.address().cloned().ok_or_else(invalid_dependency))
         .collect()
 }
 
 /// `record.get(name)` read as an int.
-fn _field_int(record: &Record, name: &str) -> i64 {
-    match _field(record, name) {
-        Value::Int(value) => *value,
-        Value::Bool(value) => i64::from(*value),
-        _ => panic!("TypeError: {name} is an int"),
+fn _field_int(record: &Record, name: &str) -> Checked<i64> {
+    match _field(record, name)? {
+        Value::Int(value) => Ok(*value),
+        Value::Bool(value) => Ok(i64::from(*value)),
+        _ => Err(invalid_dependency()),
     }
 }
 
-fn _field_str<'a>(record: &'a Record, name: &str) -> &'a str {
-    match _field(record, name) {
-        Value::Str(value) => value,
-        _ => panic!("TypeError: {name} is a str"),
+fn _field_str<'a>(record: &'a Record, name: &str) -> Checked<&'a str> {
+    match _field(record, name)? {
+        Value::Str(value) => Ok(value),
+        _ => Err(invalid_dependency()),
     }
 }
 
 /// `records[address]`.
-fn _at<'a>(records: &'a _RootRecords, address: &Address) -> &'a Record {
+fn _at<'a>(records: &'a _RootRecords, address: &Address) -> Checked<&'a Record> {
     records
         .get(address)
-        .unwrap_or_else(|| panic!("KeyError: {address:?}"))
+        .map(AsRef::as_ref)
+        .ok_or_else(invalid_dependency)
 }
 
 /// `records[address]` over the schema helpers' records.
-fn _at_schema<'a>(records: &'a Records, address: &Address) -> &'a Record {
-    records
-        .get(address)
-        .unwrap_or_else(|| panic!("KeyError: {address:?}"))
+fn _at_schema<'a>(records: &'a Records, address: &Address) -> Checked<&'a Record> {
+    records.get(address).ok_or_else(invalid_dependency)
 }
 
 /// `ir.references[address]`.
-fn _compiled_ref(ir: &dyn CompiledIrBlock, address: &Address) -> Arc<CompiledIRReference> {
+fn _compiled_ref(ir: &dyn CompiledIrBlock, address: &Address) -> Checked<Arc<CompiledIRReference>> {
     ir.references()
         .get(address)
         .cloned()
-        .unwrap_or_else(|| panic!("KeyError: {address:?}"))
+        .ok_or_else(invalid_dependency)
 }
 
 /// Whether the producer of use `address` is not one of `joins` (`records[use].get("producer") not in joins`).
@@ -7126,10 +7381,10 @@ fn _not_join_produced(
     records: &_RootRecords,
     address: &Address,
     joins: &HashSet<&Address>,
-) -> bool {
-    _field(_at(records, address), "producer")
+) -> Checked<bool> {
+    Ok(_field(_at(records, address)?, "producer")?
         .address()
-        .is_none_or(|producer| !joins.contains(producer))
+        .is_none_or(|producer| !joins.contains(producer)))
 }
 
 /// py: `_project/project_joined_aggregation.py:4961` (`eq=False`: identity)
@@ -7322,7 +7577,7 @@ pub fn compiled_field_dependencies(
     ir: &dyn CompiledIrBlock,
     region: &CompiledMultiFactRegion,
     arguments: &[Address],
-) -> Vec<CompiledFieldDependencyParts> {
+) -> Checked<Vec<CompiledFieldDependencyParts>> {
     let records = _records(ir);
     let joins: HashSet<&Address> = region
         .joins
@@ -7332,49 +7587,57 @@ pub fn compiled_field_dependencies(
     let mut retained = Vec::new();
     let mut visits = 0usize;
     for argument in arguments {
-        let mut pending: Vec<(Address, Vec<Address>)> = vec![(argument.clone(), Vec::new())];
-        while let Some((address, mut path)) = pending.pop() {
+        // Keep one ordered ancestry per DFS path. Siblings may revisit the same read.
+        let mut path = IndexSet::new();
+        let mut pending = vec![(argument.clone(), 0)];
+        while let Some((address, depth)) = pending.pop() {
             visits += 1;
-            if visits > MAX_RECORDS || path.contains(&address) {
-                panic!("ValueError: COMPILED_AGGREGATE_DEPENDENCY_EXPANSION");
+            path.truncate(depth);
+            if visits > MAX_RECORDS || !path.insert(address.clone()) {
+                return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"));
             }
-            let record = _at(records, &address);
-            path.push(address.clone());
+            let record = _at(records, &address)?;
             match address.kind.as_str() {
                 "read" => {
-                    if let Some(use_address) = _field(record, "use").address()
+                    if let Some(use_address) = _field(record, "use")?.address()
                         && let Some(use_) = region.uses.get(use_address)
-                        && _not_join_produced(records, use_address, &joins)
+                        && _not_join_produced(records, use_address, &joins)?
                     {
                         let properties = use_.producer.relational().clone();
-                        let port = _at(records, _field_address(record, "port"));
-                        let ordinal =
-                            usize::try_from(_field_int(port, "ordinal")).expect("a port ordinal");
+                        let port = _at(records, _field_address(record, "port")?)?;
+                        let ordinal = usize::try_from(_field_int(port, "ordinal")?)
+                            .map_err(|_| invalid_dependency())?;
                         retained.push((
-                            _compiled_ref(ir, &address),
-                            path.iter().map(|item| _compiled_ref(ir, item)).collect(),
+                            _compiled_ref(ir, &address)?,
+                            path.iter()
+                                .map(|item| _compiled_ref(ir, item))
+                                .collect::<Checked<_>>()?,
                             properties.clone(),
                             use_.clone(),
-                            properties.fields[ordinal].clone(),
+                            properties
+                                .fields
+                                .get(ordinal)
+                                .cloned()
+                                .ok_or_else(invalid_dependency)?,
                         ));
                         continue;
                     }
-                    pending.push((_field_address(record, "port").clone(), path));
+                    pending.push((_field_address(record, "port")?.clone(), depth + 1));
                 }
-                "port" => pending.push((_field_address(record, "source").clone(), path)),
-                "join_value" => pending.push((_field_address(record, "input").clone(), path)),
+                "port" => pending.push((_field_address(record, "source")?.clone(), depth + 1)),
+                "join_value" => pending.push((_field_address(record, "input")?.clone(), depth + 1)),
                 "operation" => pending.extend(
-                    _field_addresses(record, "operands")
+                    _field_addresses(record, "operands")?
                         .into_iter()
                         .rev()
-                        .map(|operand| (operand, path.clone())),
+                        .map(|operand| (operand, depth + 1)),
                 ),
                 "literal" | "null_literal" => {}
-                _ => panic!("ValueError: COMPILED_AGGREGATE_DEPENDENCY"),
+                _ => return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY")),
             }
         }
     }
-    retained
+    Ok(retained)
 }
 
 /// The introducing input and field ordinal one compiled read takes (`origin`).
@@ -7390,28 +7653,31 @@ pub type _CompiledSourceMatch = (Address, Address, Address, Vec<(i64, i64)>, boo
 pub fn _compiled_predicate_source_match(
     records: &Records,
     join: &Record,
-    origin: &dyn Fn(&Address) -> Option<_CompiledOrigin>,
+    origin: &dyn Fn(&Address) -> Checked<Option<_CompiledOrigin>>,
     earlier: &HashSet<Address>,
-) -> Option<_CompiledSourceMatch> {
-    let predicate = _field(join, "predicate");
-    if *_field(join, "law") != Value::str("current")
-        || _field(join, "equalities")
+) -> Checked<Option<_CompiledSourceMatch>> {
+    let predicate = _field(join, "predicate")?;
+    if *_field(join, "law")? != Value::str("current")
+        || _field(join, "equalities")?
             .tuple()
             .is_some_and(|items| !items.is_empty())
         || predicate.is_none()
     {
-        return None;
+        return Ok(None);
     }
     let authorized: HashSet<Address> = predicate_equalities(records, join)
-        .unwrap_or_else(|error| panic!("{error:?}"))
+        .map_err(|_| invalid_dependency())?
         .into_iter()
         .map(|item| item.address.clone())
         .collect();
     if authorized.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let right = _field_addresses(join, "inputs")[1].clone();
-    let mut pending = vec![predicate.address().expect("a predicate address").clone()];
+    let right = _field_addresses(join, "inputs")?
+        .get(1)
+        .cloned()
+        .ok_or_else(invalid_dependency)?;
+    let mut pending = vec![predicate.address().ok_or_else(invalid_dependency)?.clone()];
     let mut seen: HashSet<Address> = HashSet::new();
     let mut pairs: Vec<(_CompiledOrigin, _CompiledOrigin)> = Vec::new();
     let mut matched: HashSet<Address> = HashSet::new();
@@ -7420,16 +7686,16 @@ pub fn _compiled_predicate_source_match(
         // Shared expression addresses have no separate occurrence authority in
         // predicate_equalities; never silently collapse their multiplicity.
         if seen.contains(&address) || seen.len() >= MAX_RECORDS {
-            return None;
+            return Ok(None);
         }
         seen.insert(address.clone());
         if address.kind != "operation" {
             unconditional = false;
             continue;
         }
-        let record = _at_schema(records, &address);
-        let operands = _field_addresses(record, "operands");
-        if _field(record, "operator").is_pair("binary", "and") {
+        let record = _at_schema(records, &address)?;
+        let operands = _field_addresses(record, "operands")?;
+        if _field(record, "operator")?.is_pair("binary", "and") {
             pending.extend(operands.into_iter().rev());
             continue;
         }
@@ -7438,17 +7704,17 @@ pub fn _compiled_predicate_source_match(
             continue;
         }
         let [first, second] = &operands[..] else {
-            return None;
+            return Ok(None);
         };
         matched.insert(address.clone());
-        let (Some(mut first), Some(mut second)) = (origin(first), origin(second)) else {
-            return None;
+        let (Some(mut first), Some(mut second)) = (origin(first)?, origin(second)?) else {
+            return Ok(None);
         };
         if first.0 == right {
             std::mem::swap(&mut first, &mut second);
         }
         if !earlier.contains(&first.0) || second.0 != right {
-            return None;
+            return Ok(None);
         }
         pairs.push((first, second));
     }
@@ -7456,44 +7722,38 @@ pub fn _compiled_predicate_source_match(
         || pairs.is_empty()
         || pairs.iter().any(|(first, _)| first.0 != pairs[0].0.0)
     {
-        return None;
+        return Ok(None);
     }
     let source = pairs[0].0.0.clone();
-    let producers: Vec<&Record> = [&source, &right]
-        .iter()
-        .map(|use_| {
-            _at_schema(
-                records,
-                _field_address(_at_schema(records, use_), "producer"),
-            )
-        })
-        .collect();
-    if producers
-        .iter()
-        .any(|producer| producer.address.kind != "source")
-        || pairs.iter().any(|(first, second)| {
-            [(first, producers[0]), (second, producers[1])].iter().any(
-                |((_, ordinal), producer)| {
-                    let count = _field(producer, "fields").tuple().map_or(0, <[Value]>::len);
-                    !(0 <= *ordinal && (*ordinal as usize) < count)
-                },
-            )
-        })
-    {
-        return None;
+    let mut declarations = Vec::with_capacity(2);
+    for (position, use_) in [&source, &right].into_iter().enumerate() {
+        let producer = _at_schema(
+            records,
+            _field_address(_at_schema(records, use_)?, "producer")?,
+        )?;
+        if producer.address.kind != "source" {
+            return Ok(None);
+        }
+        let count = _field(producer, "fields")?
+            .tuple()
+            .ok_or_else(invalid_dependency)?
+            .len();
+        if pairs.iter().any(|(first, second)| {
+            let ordinal = if position == 0 { first.1 } else { second.1 };
+            ordinal < 0 || ordinal as usize >= count
+        }) {
+            return Ok(None);
+        }
+        let declaration = _at_schema(records, _field_address(producer, "declaration")?)?;
+        if *_field(declaration, "namespace")? != Value::str("relation")
+            || *_field(declaration, "kind")? != Value::str("source")
+            || !_field(declaration, "let")?.is_none()
+        {
+            return Ok(None);
+        }
+        declarations.push(declaration);
     }
-    let declarations: Vec<&Record> = producers
-        .iter()
-        .map(|producer| _at_schema(records, _field_address(producer, "declaration")))
-        .collect();
-    if declarations.iter().any(|declaration| {
-        *_field(declaration, "namespace") != Value::str("relation")
-            || *_field(declaration, "kind") != Value::str("source")
-            || !_field(declaration, "let").is_none()
-    }) {
-        return None;
-    }
-    Some((
+    Ok(Some((
         source,
         declarations[0].address.clone(),
         declarations[1].address.clone(),
@@ -7502,7 +7762,7 @@ pub fn _compiled_predicate_source_match(
             .map(|(first, second)| (first.1, second.1))
             .collect(),
         unconditional,
-    ))
+    )))
 }
 
 /// `_RegionJoin.kind` as a static string (the kinds the orphan law tests).
@@ -7530,6 +7790,7 @@ fn _static_role(role: &str) -> &'static str {
         "not" => "not",
         "null_test" => "null_test",
         "scalar_call" => "scalar_call",
+        "cast" => "cast",
         "unary" => "unary",
         _ => "other",
     }
@@ -7541,90 +7802,94 @@ struct _CompiledAnswers<'a> {
     region: &'a CompiledMultiFactRegion,
     joins: HashSet<&'a Address>,
     memos: RefCell<HashMap<(UseSet, UseSet), HashMap<Address, Answer>>>,
-    counted: RefCell<HashMap<(UseSet, UseSet), HashSet<Address>>>,
     visits: Cell<usize>,
 }
 
 impl _CompiledAnswers<'_> {
     /// The identity key of a region use (its position in `region.uses`).
-    fn key(&self, address: &Address) -> UseKey {
+    fn key(&self, address: &Address) -> Checked<UseKey> {
         self.region
             .uses
             .get_index_of(address)
-            .unwrap_or_else(|| panic!("KeyError: {address:?}"))
+            .ok_or_else(invalid_dependency)
     }
 
     /// `origin(address)`: the introducing input and its field ordinal one read takes.
-    fn origin(&self, address: &Address) -> Option<_CompiledOrigin> {
-        let record = _at(self.records, address);
-        match address.kind.as_str() {
-            "read" => {
-                if let Some(use_) = _field(record, "use").address()
-                    && self.region.uses.contains_key(use_)
-                    && _not_join_produced(self.records, use_, &self.joins)
-                {
-                    let port = _at(self.records, _field_address(record, "port"));
-                    return Some((use_.clone(), _field_int(port, "ordinal")));
+    fn origin(&self, address: &Address) -> Checked<Option<_CompiledOrigin>> {
+        // A read can pass through a chain of ports and JOIN values. Reject a
+        // repeated address before following an invalid producer indefinitely.
+        let mut current = address;
+        for _ in 0..=self.records.len() {
+            let record = _at(self.records, current)?;
+            current = match current.kind.as_str() {
+                "read" => {
+                    let port = _field_address(record, "port")?;
+                    if let Some(use_) = _field(record, "use")?.address()
+                        && self.region.uses.contains_key(use_)
+                        && _not_join_produced(self.records, use_, &self.joins)?
+                    {
+                        let ordinal = _field_int(_at(self.records, port)?, "ordinal")?;
+                        return Ok(Some((use_.clone(), ordinal)));
+                    }
+                    port
                 }
-                self.origin(_field_address(record, "port"))
-            }
-            "port" => self.origin(_field_address(record, "source")),
-            "join_value" => self.origin(_field_address(record, "input")),
-            _ => None,
+                "port" => _field_address(record, "source")?,
+                "join_value" => _field_address(record, "input")?,
+                _ => return Ok(None),
+            };
         }
+        Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"))
     }
 
-    fn describe(&self, node: &Address, nulls: &UseSet, maybe: &UseSet) -> Shape<Address> {
-        let fresh = self
-            .counted
-            .borrow_mut()
-            .entry((nulls.clone(), maybe.clone()))
-            .or_default()
-            .insert(node.clone());
-        if fresh {
-            self.visits.set(self.visits.get() + 1);
-            if self.visits.get() > MAX_RECORDS {
-                panic!("ValueError: COMPILED_AGGREGATE_DEPENDENCY_EXPANSION");
-            }
+    fn describe(&self, node: &Address, nulls: &UseSet, maybe: &UseSet) -> Checked<Shape<Address>> {
+        // expression_values calls describe once per address per (nulls, maybe)
+        // memo. The visit budget is shared by all such states of this analysis.
+        if self.visits.get() >= MAX_RECORDS {
+            return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"));
         }
-        let record = _at(self.records, node);
-        match node.kind.as_str() {
+        self.visits.set(self.visits.get() + 1);
+        let record = _at(self.records, node)?;
+        Ok(match node.kind.as_str() {
             "read" => {
-                if let Some(use_) = _field(record, "use").address()
+                if let Some(use_) = _field(record, "use")?.address()
                     && let Some(grain_use) = self.region.uses.get(use_)
-                    && _not_join_produced(self.records, use_, &self.joins)
+                    && _not_join_produced(self.records, use_, &self.joins)?
                 {
-                    let ordinal =
-                        _field_int(_at(self.records, _field_address(record, "port")), "ordinal");
-                    let key = self.key(use_);
+                    let ordinal = _field_int(
+                        _at(self.records, _field_address(record, "port")?)?,
+                        "ordinal",
+                    )?;
+                    let key = self.key(use_)?;
                     if nulls.contains(&key) {
-                        return Shape::Leaf(_only_null(), Some((key, ordinal)));
+                        return Ok(Shape::Leaf(_only_null(), Some((key, ordinal))));
                     }
                     let relational = grain_use.producer.relational();
-                    let input_field =
-                        &relational.fields[usize::try_from(ordinal).expect("a field ordinal")];
-                    return Shape::Leaf(
+                    let input_field = relational
+                        .fields
+                        .get(usize::try_from(ordinal).map_err(|_| invalid_dependency())?)
+                        .ok_or_else(invalid_dependency)?;
+                    return Ok(Shape::Leaf(
                         _field_values(input_field, key, maybe),
                         Some((key, ordinal)),
-                    );
+                    ));
                 }
-                Shape::Pass(_field_address(record, "port").clone())
+                Shape::Pass(_field_address(record, "port")?.clone())
             }
-            "port" => Shape::Pass(_field_address(record, "source").clone()),
-            "join_value" => Shape::Pass(_field_address(record, "input").clone()),
+            "port" => Shape::Pass(_field_address(record, "source")?.clone()),
+            "join_value" => Shape::Pass(_field_address(record, "input")?.clone()),
             "operation" => {
                 let Some([Value::Str(role), Value::Str(token)]) =
-                    _field(record, "operator").tuple()
+                    _field(record, "operator")?.tuple()
                 else {
-                    panic!("TypeError: an operator is a (role, token) pair");
+                    return Err(invalid_dependency());
                 };
                 Shape::Operation(
                     _static_role(role),
                     token.clone(),
-                    _field_addresses(record, "operands"),
+                    _field_addresses(record, "operands")?,
                 )
             }
-            "literal" => Shape::Literal(match _field(record, "value") {
+            "literal" => Shape::Literal(match _field(record, "value")? {
                 Value::Scalar(scalar) => match &scalar.value {
                     ScalarValue::Bool(value) => Literal::Bool(*value),
                     ScalarValue::Int(value) => {
@@ -7632,30 +7897,30 @@ impl _CompiledAnswers<'_> {
                     }
                     ScalarValue::Float(_) | ScalarValue::Str(_) => Literal::Other,
                 },
-                _ => panic!("TypeError: a literal holds a scalar"),
+                _ => return Err(invalid_dependency()),
             }),
             "null_literal" => Shape::Literal(Literal::None),
             _ => Shape::Unknown,
-        }
+        })
     }
 
     /// `answer(address, nulls, maybe)`.
-    fn answer(&self, address: &Address, nulls: &UseSet, maybe: &UseSet) -> Answer {
+    fn answer(&self, address: &Address, nulls: &UseSet, maybe: &UseSet) -> Checked<Answer> {
         let state = (nulls.clone(), maybe.clone());
         let mut memo = self.memos.borrow_mut().remove(&state).unwrap_or_default();
         expression_values(
             address,
             &mut |node: &Address| self.describe(node, nulls, maybe),
             &mut memo,
-        );
-        let answer = memo[address].clone();
+        )?;
+        let answer = memo.get(address).cloned().ok_or_else(invalid_dependency)?;
         self.memos.borrow_mut().insert(state, memo);
-        answer
+        Ok(answer)
     }
 
     /// `values(address, nulls, maybe)`.
-    fn values(&self, address: &Address, nulls: &UseSet, maybe: &UseSet) -> Values {
-        self.answer(address, nulls, maybe).0
+    fn values(&self, address: &Address, nulls: &UseSet, maybe: &UseSet) -> Checked<Values> {
+        Ok(self.answer(address, nulls, maybe)?.0)
     }
 }
 
@@ -7669,7 +7934,7 @@ pub fn compiled_orphan_free_dependencies(
     region: &CompiledMultiFactRegion,
     stage: &Arc<dyn CompiledIrOperator>,
     arguments: &[Address],
-) -> Vec<Arc<ProjectGrainDependencyFact>> {
+) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
     let records = _records(ir);
     let join_by_address: HashMap<&Address, &Arc<dyn CompiledIrOperator>> = region
         .joins
@@ -7681,68 +7946,93 @@ pub fn compiled_orphan_free_dependencies(
         region,
         joins: join_by_address.keys().copied().collect(),
         memos: RefCell::new(HashMap::new()),
-        counted: RefCell::new(HashMap::new()),
         visits: Cell::new(0),
     };
     fn introductions(
         records: &_RootRecords,
         joins: &HashMap<&Address, &Arc<dyn CompiledIrOperator>>,
         use_: &Address,
-    ) -> HashSet<Address> {
-        let producer = _field(_at(records, use_), "producer").address();
-        let Some(join) = producer.and_then(|producer| joins.get(producer)) else {
-            return HashSet::from([use_.clone()]);
-        };
-        let mut inputs = _field_addresses(join.record(), "inputs");
-        if matches!(_field_str(join.record(), "kind"), "semi" | "anti") {
-            inputs.truncate(1);
+    ) -> Checked<HashSet<Address>> {
+        let mut result = HashSet::new();
+        let mut pending = vec![use_.clone()];
+        let mut visited = HashSet::new();
+        while let Some(input) = pending.pop() {
+            if !visited.insert(input.clone()) {
+                return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"));
+            }
+            let producer = _field(_at(records, &input)?, "producer")?.address();
+            let Some(join) = producer.and_then(|producer| joins.get(producer)) else {
+                result.insert(input);
+                continue;
+            };
+            let mut inputs = _field_addresses(join.record(), "inputs")?;
+            if matches!(_field_str(join.record(), "kind")?, "semi" | "anti") {
+                inputs.truncate(1);
+            }
+            pending.extend(inputs);
         }
-        inputs
-            .iter()
-            .flat_map(|input| introductions(records, joins, input))
-            .collect()
+        Ok(result)
     }
     if arguments.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let schema_records = _schema_records(records);
     // Only an outer JOIN, or an INNER or LEFT JOIN onto a grouped input
     // (`grouped_one`), gives an aggregate a dependency back.
-    if !region.joins.iter().any(|join| {
+    let mut relevant = false;
+    for join in &region.joins {
         let record = join.record();
-        match _field_str(record, "kind") {
+        relevant = match _field_str(record, "kind")? {
             "left" | "right" | "full" => true,
-            "inner" => {
-                compiled_grouped_input(&schema_records, &_field_addresses(record, "inputs")[1])
-                    .is_some()
-            }
+            "inner" => compiled_grouped_input(
+                &schema_records,
+                _field_addresses(record, "inputs")?
+                    .get(1)
+                    .ok_or_else(invalid_dependency)?,
+            )
+            .map_err(|_| invalid_dependency())?
+            .is_some(),
             _ => false,
+        };
+        if relevant {
+            break;
         }
-    }) {
-        return Vec::new();
+    }
+    if !relevant {
+        return Ok(Vec::new());
     }
     let answers = &answers;
     let mut declarations: IndexSet<Address> = IndexSet::new();
     let mut entries: Vec<_RegionJoin<'_>> = Vec::new();
     for join in &region.joins {
         let record = join.record();
-        let kind = _field_str(record, "kind");
-        let inputs = _field_addresses(record, "inputs");
-        let (left_address, right_address) = (inputs[0].clone(), inputs[1].clone());
-        let (left, right) = (&region.uses[&left_address], &region.uses[&right_address]);
+        let kind = _field_str(record, "kind")?;
+        let inputs = _field_addresses(record, "inputs")?;
+        let [left_address, right_address]: [Address; 2] =
+            inputs.try_into().map_err(|_| invalid_dependency())?;
+        let (left, right) = (
+            region
+                .uses
+                .get(&left_address)
+                .ok_or_else(invalid_dependency)?,
+            region
+                .uses
+                .get(&right_address)
+                .ok_or_else(invalid_dependency)?,
+        );
         let right_properties = right.producer.relational().clone();
-        let equality_addresses = _field_addresses(record, "equalities");
+        let equality_addresses = _field_addresses(record, "equalities")?;
         let equalities: Vec<Address> = equality_addresses
             .iter()
-            .map(|address| _field_address(_at(records, address), "left").clone())
-            .collect();
-        let predicate = _field(record, "predicate").address().cloned();
+            .map(|address| Ok(_field_address(_at(records, address)?, "left")?.clone()))
+            .collect::<Checked<_>>()?;
+        let predicate = _field(record, "predicate")?.address().cloned();
         // The fields each other input's equalities with the right input match.
         let mut equated: IndexMap<Address, HashSet<i64>> = IndexMap::new();
         let reads: Vec<_CompiledOrigin> = equalities
             .iter()
-            .filter_map(|address| answers.origin(address))
-            .collect();
+            .filter_map(|address| answers.origin(address).transpose())
+            .collect::<Checked<_>>()?;
         if reads.len() == equalities.len()
             && reads
                 .iter()
@@ -7757,13 +8047,16 @@ pub fn compiled_orphan_free_dependencies(
             );
         }
         // Only an equality that keeps a key's distinctions pins (PL.134).
-        for equality in predicate_equalities(&schema_records, record)
-            .unwrap_or_else(|error| panic!("{error:?}: predicate_equalities"))
+        for equality in
+            predicate_equalities(&schema_records, record).map_err(|_| invalid_dependency())?
         {
-            let sides: Vec<Option<_CompiledOrigin>> = _field_addresses(equality, "operands")
+            let sides: Vec<Option<_CompiledOrigin>> = _field_addresses(equality, "operands")?
                 .iter()
                 .map(|operand| answers.origin(operand))
-                .collect();
+                .collect::<Checked<_>>()?;
+            if sides.len() != 2 {
+                return Err(invalid_dependency());
+            }
             for (own, other) in [(&sides[0], &sides[1]), (&sides[1], &sides[0])] {
                 if let (Some(own), Some(other)) = (own, other)
                     && own.0 == right_address
@@ -7775,7 +8068,12 @@ pub fn compiled_orphan_free_dependencies(
         }
         let mut pins = UseSet::new();
         for (use_, ordinals) in &equated {
-            let properties = region.uses[use_].producer.relational();
+            let properties = region
+                .uses
+                .get(use_)
+                .ok_or_else(invalid_dependency)?
+                .producer
+                .relational();
             let matched: Vec<_> = properties
                 .value_classes
                 .iter()
@@ -7788,7 +8086,7 @@ pub fn compiled_orphan_free_dependencies(
                 .cloned()
                 .collect();
             if _holds_key(properties, &matched) {
-                pins.insert(answers.key(use_));
+                pins.insert(answers.key(use_)?);
             }
         }
         let mut source_match: Option<_CompiledSourceMatch> = None;
@@ -7796,13 +8094,13 @@ pub fn compiled_orphan_free_dependencies(
             equality_addresses
                 .iter()
                 .map(|address| {
-                    let equality = _at(records, address);
-                    (
-                        answers.origin(_field_address(equality, "left")),
-                        answers.origin(_field_address(equality, "right")),
-                    )
+                    let equality = _at(records, address)?;
+                    Ok((
+                        answers.origin(_field_address(equality, "left")?)?,
+                        answers.origin(_field_address(equality, "right")?)?,
+                    ))
                 })
-                .collect();
+                .collect::<Checked<_>>()?;
         let pairs: Vec<(&_CompiledOrigin, &_CompiledOrigin)> = correspondence
             .iter()
             .filter_map(|(a, b)| a.as_ref().zip(b.as_ref()))
@@ -7820,53 +8118,59 @@ pub fn compiled_orphan_free_dependencies(
             let source_use = pairs[0].0.0.clone();
             let producers: Vec<&Record> = [&source_use, &right_address]
                 .iter()
-                .map(|use_| _at(records, _field_address(_at(records, use_), "producer")))
-                .collect();
+                .map(|use_| _at(records, _field_address(_at(records, use_)?, "producer")?))
+                .collect::<Checked<_>>()?;
             if producers
                 .iter()
                 .all(|producer| producer.address.kind == "source")
             {
                 source_match = Some((
                     source_use,
-                    _field_address(producers[0], "declaration").clone(),
-                    _field_address(producers[1], "declaration").clone(),
+                    _field_address(producers[0], "declaration")?.clone(),
+                    _field_address(producers[1], "declaration")?.clone(),
                     pairs.iter().map(|(a, b)| (a.1, b.1)).collect(),
                     predicate.is_none(),
                 ));
             }
         }
-        let earlier = introductions(records, &join_by_address, &left_address);
+        let earlier = introductions(records, &join_by_address, &left_address)?;
         if source_match.is_none() {
             source_match = _compiled_predicate_source_match(
                 &schema_records,
                 record,
                 &|address: &Address| answers.origin(address),
                 &earlier,
-            );
+            )?;
         }
-        let source_match = source_match.map(|(use_, first, second, fields, unconditional)| {
-            (
-                answers.key(&use_),
-                declarations.insert_full(first).0,
-                declarations.insert_full(second).0,
-                fields,
-                unconditional,
-            )
-        });
-        let target = answers.key(&right_address);
+        let source_match = source_match
+            .map(|(use_, first, second, fields, unconditional)| {
+                Ok((
+                    answers.key(&use_)?,
+                    declarations.insert_full(first).0,
+                    declarations.insert_full(second).0,
+                    fields,
+                    unconditional,
+                ))
+            })
+            .transpose()?;
+        let target = answers.key(&right_address)?;
         let held_properties = right_properties.clone();
         let rejects = move |nulls: &UseSet, maybe: &UseSet| {
-            equalities
-                .iter()
-                .any(|address| always_null(&answers.values(address, nulls, maybe)))
-                || predicate
-                    .as_ref()
-                    .is_some_and(|predicate| never_true(&answers.values(predicate, nulls, maybe)))
+            for address in &equalities {
+                if always_null(&answers.values(address, nulls, maybe)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(match &predicate {
+                Some(predicate) => never_true(&answers.values(predicate, nulls, maybe)?),
+                None => false,
+            })
         };
         entries.push(_RegionJoin {
             kind: _static_kind(kind),
             forward_one: matches!(kind, "right" | "full")
-                && compiled_forward_at_most_one(&schema_records, record, &right_properties),
+                && compiled_forward_at_most_one(&schema_records, record, &right_properties)
+                    .map_err(|_| invalid_dependency())?,
             left: (
                 left.producer.relational().grain.clone(),
                 IntroductionUse::CompiledGrainUse(left.clone()),
@@ -7875,7 +8179,10 @@ pub fn compiled_orphan_free_dependencies(
                 right_properties.grain.clone(),
                 IntroductionUse::CompiledGrainUse(right.clone()),
             ),
-            left_inputs: earlier.iter().map(|use_| answers.key(use_)).collect(),
+            left_inputs: earlier
+                .iter()
+                .map(|use_| answers.key(use_))
+                .collect::<Checked<_>>()?,
             target,
             rejects: Box::new(rejects),
             pins,
@@ -7884,44 +8191,57 @@ pub fn compiled_orphan_free_dependencies(
                 _held_key(Some(&held_properties), target, held)
             })),
             grouped_one: matches!(kind, "inner" | "left")
-                && compiled_grouped_key_match(&schema_records, record, &right_properties),
+                && compiled_grouped_key_match(&schema_records, record, &right_properties)
+                    .map_err(|_| invalid_dependency())?,
         });
     }
     let mut predicates: Vec<Address> = Vec::new();
-    let owner = _field(stage.record(), "owner");
-    let mut producer = _field_address(stage.record(), "input").clone();
-    while producer.kind == "row" && _field(_at(records, &producer), "owner") == owner {
-        let row = _at(records, &producer);
-        if let Some(predicate) = _field(row, "predicate").address() {
+    let owner = _field(stage.record(), "owner")?;
+    let mut producer = _field_address(stage.record(), "input")?.clone();
+    let mut remaining = records.len();
+    while producer.kind == "row" && _field(_at(records, &producer)?, "owner")? == owner {
+        remaining = remaining.checked_sub(1).ok_or_else(invalid_dependency)?;
+        let row = _at(records, &producer)?;
+        if let Some(predicate) = _field(row, "predicate")?.address() {
             predicates.push(predicate.clone());
         }
-        producer = _field_address(row, "input").clone();
+        producer = _field_address(row, "input")?.clone();
     }
     let mut groups: Option<Vec<CompiledProtectionGroup>> = None;
     let mut grouped_holder = |target: UseKey| {
-        let groups = groups.get_or_insert_with(|| _compiled_protection_inputs(ir, stage, region).0);
-        let (_, target_use) = region.uses.get_index(target).expect("a region use");
-        groups.iter().any(|(properties, use_, keys, classes, _)| {
-            Arc::ptr_eq(use_, target_use)
+        let groups = match &groups {
+            Some(groups) => groups,
+            None => groups.insert(_compiled_protection_inputs(ir, stage, region)?.0),
+        };
+        let (_, target_use) = region
+            .uses
+            .get_index(target)
+            .ok_or_else(invalid_dependency)?;
+        for (properties, use_, keys, classes, _) in groups {
+            if Arc::ptr_eq(use_, target_use)
                 && !keys.is_empty()
                 && _grouped_nullable_key(
                     properties,
                     classes,
-                    &_compiled_non_null_classes(ir, region, properties, use_),
+                    &_compiled_non_null_classes(ir, region, properties, use_)?,
                 )
-        })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     };
-    let predicate_answers = |nulls: &UseSet, maybe: &UseSet| -> Vec<Answer> {
+    let predicate_answers = |nulls: &UseSet, maybe: &UseSet| -> Checked<Vec<Answer>> {
         predicates
             .iter()
             .map(|predicate| answers.answer(predicate, nulls, maybe))
             .collect()
     };
     let mut unread = |nulls: &UseSet, maybe: &UseSet| {
-        always_null(&answers.values(&arguments[0], nulls, maybe))
-            || _never_all(&predicate_answers(nulls, maybe))
+        Ok(always_null(&answers.values(&arguments[0], nulls, maybe)?)
+            || _never_all(&predicate_answers(nulls, maybe)?))
     };
-    let mut held = |nulls: &UseSet, maybe: &UseSet| _held(&predicate_answers(nulls, maybe));
+    let mut held = |nulls: &UseSet, maybe: &UseSet| Ok(_held(&predicate_answers(nulls, maybe)?));
     resolved_orphan_free_dependencies(
         &region.final_properties.grain,
         &entries,
@@ -7953,23 +8273,23 @@ pub fn _compiled_non_null_classes(
     region: &CompiledMultiFactRegion,
     properties: &Arc<ProjectIROutputRelationalProperties>,
     use_: &Arc<CompiledGrainUse>,
-) -> Vec<Arc<ProjectIROutputValueClass>> {
+) -> Checked<Vec<Arc<ProjectIROutputValueClass>>> {
     let mut fields: Vec<Arc<ProjectIROutputFieldOccurrence>> = Vec::new();
-    let last = region.joins.last().expect("a compiled region has a JOIN");
+    let last = region.joins.last().ok_or_else(invalid_dependency)?;
     for (reference, nullability) in last.fields() {
         if nullability != ProjectRowFieldNullability::NonNull {
             continue;
         }
         let address = Address::new(&reference.kind, reference.position);
         for (_, _, incoming, introduction, original) in
-            compiled_field_dependencies(ir, region, &[address])
+            compiled_field_dependencies(ir, region, &[address])?
         {
             if Arc::ptr_eq(&incoming, properties) && Arc::ptr_eq(&introduction, use_) {
                 fields.push(original);
             }
         }
     }
-    properties
+    Ok(properties
         .value_classes
         .iter()
         .filter(|value_class| {
@@ -7979,7 +8299,7 @@ pub fn _compiled_non_null_classes(
                 .any(|member| fields.contains(member))
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// One JOIN-side root of `_compiled_protection_inputs`: its properties and use, its direct
@@ -8002,10 +8322,10 @@ pub fn _compiled_protection_inputs(
     ir: &dyn CompiledIrBlock,
     stage: &Arc<dyn CompiledIrOperator>,
     region: &CompiledMultiFactRegion,
-) -> (
+) -> Checked<(
     Vec<CompiledProtectionGroup>,
     Vec<(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)>,
-) {
+)> {
     let mut groups: Vec<CompiledProtectionGroup> = Vec::new();
     let mut computed_reads = Vec::new();
     fn root<'a>(
@@ -8028,9 +8348,9 @@ pub fn _compiled_protection_inputs(
             });
         &mut groups[position]
     }
-    for key in _field_addresses(stage.record(), "keys") {
-        let reference = _compiled_ref(ir, &key);
-        let dependencies = compiled_field_dependencies(ir, region, std::slice::from_ref(&key));
+    for key in _field_addresses(stage.record(), "keys")? {
+        let reference = _compiled_ref(ir, &key)?;
+        let dependencies = compiled_field_dependencies(ir, region, std::slice::from_ref(&key))?;
         if let [(_, path, properties, use_, field)] = &dependencies[..]
             && !path.iter().any(|step| step.kind == "operation")
         {
@@ -8046,7 +8366,7 @@ pub fn _compiled_protection_inputs(
                 .cloned()
                 .collect();
             let [matched] = &matches[..] else {
-                panic!("ValueError: COMPILED_GROUP_KEY_CLASS");
+                return Err(value_error("COMPILED_GROUP_KEY_CLASS"));
             };
             let existing = root(&mut groups, properties, use_);
             existing.2.push(reference);
@@ -8064,7 +8384,7 @@ pub fn _compiled_protection_inputs(
             ));
         }
     }
-    (groups, computed_reads)
+    Ok((groups, computed_reads))
 }
 
 /// `_compiled_pair_values`' result: comparison, common grain, chasm candidates, structural
@@ -8083,19 +8403,19 @@ pub type CompiledPairValues = (
 pub fn _compiled_pair_values(
     left: &Arc<CompiledAggregateGrainLinkage>,
     right: &Arc<CompiledAggregateGrainLinkage>,
-) -> CompiledPairValues {
+) -> Checked<CompiledPairValues> {
     let region = &left.multifact_region;
     let comparison = _compare_grains(
         &region.grain_index,
         &left.contextual_grain,
         &right.contextual_grain,
-    );
+    )?;
     let common = _common_grain(
         &region.grain_index,
         &left.contextual_grain,
         &right.contextual_grain,
         &region.actual_candidates,
-    );
+    )?;
     let (structural, finer, chasms) = resolved_pair_shape(
         &left.contextual_grain,
         &right.contextual_grain,
@@ -8114,7 +8434,7 @@ pub fn _compiled_pair_values(
             right.clone()
         }
     });
-    (
+    Ok((
         comparison,
         common,
         chasms,
@@ -8122,63 +8442,62 @@ pub fn _compiled_pair_values(
         finer,
         risks,
         requirements,
-    )
+    ))
 }
 
 /// The compiled factor identities of `resolved_multiplicity_exposures` additions.
 fn _compiled_factors(
     factors: Vec<ProjectGrainFactorIdentity>,
-) -> Vec<Arc<CompiledGrainFactorIdentity>> {
+) -> Checked<Vec<Arc<CompiledGrainFactorIdentity>>> {
     factors
         .into_iter()
         .map(|factor| match factor {
-            ProjectGrainFactorIdentity::CompiledGrainFactorIdentity(factor) => factor,
-            _ => panic!("ValueError: COMPILED_MULTIPLICITY_EXPOSURE"),
+            ProjectGrainFactorIdentity::CompiledGrainFactorIdentity(factor) => Ok(factor),
+            _ => Err(value_error("COMPILED_MULTIPLICITY_EXPOSURE")),
         })
         .collect()
 }
 
 /// The aggregate stages that carry a risk law.
-fn _risk_stages(ir: &Arc<dyn CompiledIrBlock>) -> Vec<Arc<dyn CompiledIrOperator>> {
-    ir.operators()
-        .into_iter()
-        .filter(|operator| {
-            operator.kind() == "aggregate" && !_field(operator.record(), "risk_law").is_none()
-        })
-        .collect()
+fn _risk_stages(ir: &Arc<dyn CompiledIrBlock>) -> Checked<Vec<Arc<dyn CompiledIrOperator>>> {
+    let mut stages = Vec::new();
+    for operator in ir.operators() {
+        if operator.kind() == "aggregate" && !_field(operator.record(), "risk_law")?.is_none() {
+            stages.push(operator);
+        }
+    }
+    Ok(stages)
 }
 
 /// `(join, refs of its inputs)` for `resolved_multiplicity_exposures`.
 fn _join_inputs(
     ir: &dyn CompiledIrBlock,
     region: &CompiledMultiFactRegion,
-) -> Vec<(Arc<dyn CompiledIrOperator>, Vec<JoinUseRef>)> {
-    region
-        .joins
-        .iter()
-        .map(|join| {
-            (
-                join.clone(),
-                _field_addresses(join.record(), "inputs")
-                    .iter()
-                    .map(|address| JoinUseRef::Compiled(_compiled_ref(ir, address)))
-                    .collect(),
-            )
-        })
-        .collect()
+) -> Checked<Vec<(Arc<dyn CompiledIrOperator>, Vec<JoinUseRef>)>> {
+    let mut inputs = Vec::new();
+    for join in &region.joins {
+        let mut references = Vec::new();
+        for address in _field_addresses(join.record(), "inputs")? {
+            references.push(JoinUseRef::Compiled(_compiled_ref(ir, &address)?));
+        }
+        inputs.push((join.clone(), references));
+    }
+    Ok(inputs)
 }
 
 /// py: `_project/project_joined_aggregation.py:5498`
 pub fn build_compiled_aggregate_evidence(
     ir: &Arc<dyn CompiledIrBlock>,
-) -> Vec<Arc<CompiledAggregateEvidence>> {
+) -> Result<Vec<Arc<CompiledAggregateEvidence>>, CompiledError> {
     let records = _records(&**ir);
     let mut result = Vec::new();
-    for stage in _risk_stages(ir) {
-        let region = build_compiled_region(ir, &stage);
+    for stage in _risk_stages(ir).map_err(compiled_evidence_error)? {
+        let region = build_compiled_region(ir, &stage)?;
         let (grain, index) = (&region.final_properties.grain, &region.grain_index);
-        let (groups, computed_reads) = _compiled_protection_inputs(&**ir, &stage, &region);
-        let computed_factors = computed_key_factors(grain, &computed_reads);
+        let (groups, computed_reads) =
+            _compiled_protection_inputs(&**ir, &stage, &region).map_err(compiled_evidence_error)?;
+        let computed_factors =
+            computed_key_factors(grain, &computed_reads).map_err(compiled_evidence_error)?;
         let protections: Vec<Arc<CompiledGroupProtection>> = groups
             .into_iter()
             .map(|(properties, use_, keys, classes, computed)| {
@@ -8187,8 +8506,9 @@ pub fn build_compiled_aggregate_evidence(
                     &IntroductionUse::CompiledGrainUse(use_.clone()),
                     grain,
                     &classes,
-                );
-                Arc::new(CompiledGroupProtection {
+                )
+                .map_err(compiled_evidence_error)?;
+                Ok(Arc::new(CompiledGroupProtection {
                     stage: stage.clone(),
                     input_properties: properties,
                     introduction_use: use_,
@@ -8198,16 +8518,17 @@ pub fn build_compiled_aggregate_evidence(
                     strict_keys,
                     determinations,
                     protected_factors: factors,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_, CompiledError>>()?;
         let protected = _ordered_factors(
             &grain.active,
             &protections
                 .iter()
                 .flat_map(|protection| protection.protected_factors.iter().cloned())
                 .collect::<Vec<_>>(),
-        );
+        )
+        .map_err(compiled_evidence_error)?;
         let mut aggregates = Vec::new();
         let mut linkages: Vec<Arc<CompiledAggregateGrainLinkage>> = Vec::new();
         let full = ProjectFactContextualGrain::new(
@@ -8215,13 +8536,20 @@ pub fn build_compiled_aggregate_evidence(
             grain.state,
             grain.active.clone(),
             region.final_properties.clone(),
-        );
-        for address in _field_addresses(stage.record(), "values") {
-            let record = _at(records, &address);
-            let arguments = _field_addresses(record, "arguments");
-            let function = _field_str(record, "function").to_owned();
+        )
+        .map_err(compiled_evidence_error)?;
+        for address in
+            _field_addresses(stage.record(), "values").map_err(compiled_evidence_error)?
+        {
+            let record = _at(records, &address).map_err(compiled_evidence_error)?;
+            let arguments =
+                _field_addresses(record, "arguments").map_err(compiled_evidence_error)?;
+            let function = _field_str(record, "function")
+                .map_err(compiled_evidence_error)?
+                .to_owned();
             let dependencies: Vec<Arc<CompiledAggregateFieldDependency>> =
                 compiled_field_dependencies(&**ir, &region, &arguments)
+                    .map_err(compiled_evidence_error)?
                     .into_iter()
                     .map(
                         |(expression, path, input_properties, introduction_use, input_field)| {
@@ -8237,12 +8565,13 @@ pub fn build_compiled_aggregate_evidence(
                     .collect();
             let aggregate = Arc::new(CompiledAggregateOccurrence {
                 stage: stage.clone(),
-                r#ref: _compiled_ref(&**ir, &address),
+                r#ref: _compiled_ref(&**ir, &address).map_err(compiled_evidence_error)?,
                 function: function.clone(),
                 arguments: arguments
                     .iter()
                     .map(|argument| _compiled_ref(&**ir, argument))
-                    .collect(),
+                    .collect::<Checked<_>>()
+                    .map_err(compiled_evidence_error)?,
                 field_dependencies: dependencies.clone(),
             });
             aggregates.push(aggregate.clone());
@@ -8259,17 +8588,21 @@ pub fn build_compiled_aggregate_evidence(
                         )
                     })
                     .collect::<Vec<_>>(),
-            );
+            )
+            .map_err(compiled_evidence_error)?;
             let mut combined = argument_factors.clone();
             combined.extend(protected.iter().cloned());
-            let combined = _ordered_factors(&grain.active, &combined);
-            let seed = _factor_set(index, &combined);
+            let combined =
+                _ordered_factors(&grain.active, &combined).map_err(compiled_evidence_error)?;
+            let seed = _factor_set(index, &combined).map_err(compiled_evidence_error)?;
             let closure = aggregate_closure(
                 index,
-                &compiled_orphan_free_dependencies(&**ir, &region, &stage, &arguments),
+                &compiled_orphan_free_dependencies(&**ir, &region, &stage, &arguments)
+                    .map_err(compiled_evidence_error)?,
                 &seed,
                 &grain.active,
-            );
+            )
+            .map_err(compiled_evidence_error)?;
             let contextual = ProjectFactContextualGrain::new(
                 grain.clone(),
                 if closure.factors.is_empty() {
@@ -8279,20 +8612,27 @@ pub fn build_compiled_aggregate_evidence(
                 },
                 closure.factors.clone(),
                 aggregate.clone(),
-            );
-            let comparison = _compare_grains(index, &contextual, &full);
+            )
+            .map_err(compiled_evidence_error)?;
+            let comparison =
+                _compare_grains(index, &contextual, &full).map_err(compiled_evidence_error)?;
             let exposures: Vec<Arc<CompiledMultiplicityExposure>> =
-                resolved_multiplicity_exposures(&comparison, &_join_inputs(&**ir, &region))
-                    .into_iter()
-                    .map(|(join, factors)| {
-                        let exposure = CompiledMultiplicityExposure {
-                            join,
-                            factor_additions: _compiled_factors(factors),
-                        };
-                        exposure.__post_init__();
-                        Arc::new(exposure)
-                    })
-                    .collect();
+                resolved_multiplicity_exposures(
+                    &comparison,
+                    &_join_inputs(&**ir, &region).map_err(compiled_evidence_error)?,
+                )
+                .map_err(compiled_evidence_error)?
+                .into_iter()
+                .map(|(join, factors)| {
+                    let exposure = CompiledMultiplicityExposure {
+                        join,
+                        factor_additions: _compiled_factors(factors)
+                            .map_err(compiled_evidence_error)?,
+                    };
+                    exposure.__post_init__()?;
+                    Ok(Arc::new(exposure))
+                })
+                .collect::<Result<_, CompiledError>>()?;
             let (risks, requirements) =
                 _risks_and_requirements(!exposures.is_empty(), false, false);
             linkages.push(Arc::new(CompiledAggregateGrainLinkage {
@@ -8323,8 +8663,8 @@ pub fn build_compiled_aggregate_evidence(
                     finer,
                     multiplicity_risks,
                     requirements,
-                ) = _compiled_pair_values(left, right);
-                Arc::new(CompiledAggregatePairLinkage {
+                ) = _compiled_pair_values(left, right).map_err(compiled_evidence_error)?;
+                Ok(Arc::new(CompiledAggregatePairLinkage {
                     left: left.clone(),
                     right: right.clone(),
                     grain_comparison,
@@ -8334,9 +8674,9 @@ pub fn build_compiled_aggregate_evidence(
                     finer,
                     multiplicity_risks,
                     requirements,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_, CompiledError>>()?;
         result.push(Arc::new(CompiledAggregateEvidence {
             stage,
             region,
@@ -8346,7 +8686,7 @@ pub fn build_compiled_aggregate_evidence(
             pair_linkages: pairs,
         }));
     }
-    result
+    Ok(result)
 }
 
 /// `ProjectCommonGrainResult.__eq__` (a value dataclass).
@@ -8379,7 +8719,7 @@ pub fn verify_compiled_aggregate_evidence(
     ir: &Arc<dyn CompiledIrBlock>,
     supplied: &[Arc<CompiledAggregateEvidence>],
 ) -> Result<(), CompiledError> {
-    let stages = _risk_stages(ir);
+    let stages = _risk_stages(ir).map_err(compiled_evidence_error)?;
     let records = _records(&**ir);
     need(
         supplied.len() == stages.len(),
@@ -8393,8 +8733,10 @@ pub fn verify_compiled_aggregate_evidence(
         let region = &evidence.region;
         verify_compiled_region(region, ir, stage)?;
         let (grain, index) = (&region.final_properties.grain, &region.grain_index);
-        let (groups, computed_reads) = _compiled_protection_inputs(&**ir, stage, region);
-        let computed_factors = computed_key_factors(grain, &computed_reads);
+        let (groups, computed_reads) =
+            _compiled_protection_inputs(&**ir, stage, region).map_err(compiled_evidence_error)?;
+        let computed_factors =
+            computed_key_factors(grain, &computed_reads).map_err(compiled_evidence_error)?;
         need(
             evidence.group_protections.len() == groups.len(),
             "GROUP_PROTECTION_INVENTORY",
@@ -8468,6 +8810,7 @@ pub fn verify_compiled_aggregate_evidence(
                     &IntroductionUse::CompiledGrainUse(use_.clone()),
                     grain,
                 )
+                .map_err(compiled_evidence_error)?
             } else {
                 Vec::new()
             };
@@ -8476,7 +8819,7 @@ pub fn verify_compiled_aggregate_evidence(
                 "GROUP_PROTECTION_FACTORS",
             )?;
         }
-        let values = _field_addresses(stage.record(), "values");
+        let values = _field_addresses(stage.record(), "values").map_err(compiled_evidence_error)?;
         need(
             evidence.aggregates.len() == values.len()
                 && values.len() == evidence.grain_linkages.len(),
@@ -8489,24 +8832,31 @@ pub fn verify_compiled_aggregate_evidence(
                 .iter()
                 .flat_map(|protection| protection.protected_factors.iter().cloned())
                 .collect::<Vec<_>>(),
-        );
+        )
+        .map_err(compiled_evidence_error)?;
         for ((aggregate, linkage), address) in evidence
             .aggregates
             .iter()
             .zip(&evidence.grain_linkages)
             .zip(&values)
         {
-            let record = _at(records, address);
-            let arguments = _field_addresses(record, "arguments");
-            let function = _field_str(record, "function");
-            let parts = compiled_field_dependencies(&**ir, region, &arguments);
+            let record = _at(records, address).map_err(compiled_evidence_error)?;
+            let arguments =
+                _field_addresses(record, "arguments").map_err(compiled_evidence_error)?;
+            let function = _field_str(record, "function").map_err(compiled_evidence_error)?;
+            let parts = compiled_field_dependencies(&**ir, region, &arguments)
+                .map_err(compiled_evidence_error)?;
             let argument_refs: Vec<_> = arguments
                 .iter()
                 .map(|argument| _compiled_ref(&**ir, argument))
-                .collect();
+                .collect::<Checked<_>>()
+                .map_err(compiled_evidence_error)?;
             need(
                 _same_stage(&aggregate.stage, stage)
-                    && Arc::ptr_eq(&aggregate.r#ref, &_compiled_ref(&**ir, address))
+                    && Arc::ptr_eq(
+                        &aggregate.r#ref,
+                        &_compiled_ref(&**ir, address).map_err(compiled_evidence_error)?,
+                    )
                     && aggregate.function == function
                     && _same_arcs(&aggregate.arguments, &argument_refs)
                     && aggregate.field_dependencies.len() == parts.len(),
@@ -8537,10 +8887,12 @@ pub fn verify_compiled_aggregate_evidence(
                         )
                     })
                     .collect::<Vec<_>>(),
-            );
+            )
+            .map_err(compiled_evidence_error)?;
             let mut combined = argument_factors.clone();
             combined.extend(protected.iter().cloned());
-            let combined = _ordered_factors(&grain.active, &combined);
+            let combined =
+                _ordered_factors(&grain.active, &combined).map_err(compiled_evidence_error)?;
             need(
                 Arc::ptr_eq(&linkage.aggregate, aggregate)
                     && Arc::ptr_eq(&linkage.multifact_region, region)
@@ -8554,10 +8906,12 @@ pub fn verify_compiled_aggregate_evidence(
             )?;
             let closure = aggregate_closure(
                 index,
-                &compiled_orphan_free_dependencies(&**ir, region, stage, &arguments),
+                &compiled_orphan_free_dependencies(&**ir, region, stage, &arguments)
+                    .map_err(compiled_evidence_error)?,
                 &linkage.combined_seed,
                 &grain.active,
-            );
+            )
+            .map_err(compiled_evidence_error)?;
             let evidence_is_aggregate = std::ptr::addr_eq(
                 Arc::as_ptr(&linkage.contextual_grain.evidence),
                 Arc::as_ptr(aggregate),
@@ -8587,8 +8941,11 @@ pub fn verify_compiled_aggregate_evidence(
                 &linkage.contextual_grain,
                 &comparison.right,
             )?;
-            let additions =
-                resolved_multiplicity_exposures(comparison, &_join_inputs(&**ir, region));
+            let additions = resolved_multiplicity_exposures(
+                comparison,
+                &_join_inputs(&**ir, region).map_err(compiled_evidence_error)?,
+            )
+            .map_err(compiled_evidence_error)?;
             need(
                 linkage.multiplicity_exposures.len() == additions.len(),
                 "AGGREGATE_EXPOSURE_INVENTORY",
@@ -8599,7 +8956,7 @@ pub fn verify_compiled_aggregate_evidence(
                     _same_stage(&exposure.join, join)
                         && _same_arcs(
                             &exposure.factor_additions,
-                            &_compiled_factors(factors.clone()),
+                            &_compiled_factors(factors.clone()).map_err(compiled_evidence_error)?,
                         ),
                     "AGGREGATE_EXPOSURE",
                 )?;
@@ -8646,7 +9003,8 @@ pub fn verify_compiled_aggregate_evidence(
                 &left.contextual_grain,
                 &right.contextual_grain,
                 &region.actual_candidates,
-            );
+            )
+            .map_err(compiled_evidence_error)?;
             need(
                 _same_common_grain(&pair.common_grain, &expected_common),
                 "AGGREGATE_COMMON_GRAIN",
@@ -8687,22 +9045,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn never_all_reads_truth_and_kept_bounds() {
+    fn never_all_reads_truth_and_kept_bounds() -> Checked<()> {
         let one = IntConst::from_decimal("1");
         let two = IntConst::from_decimal("2");
-        let at = |constant: &IntConst| -> Answer {
-            (
+        let at = |constant: &IntConst| -> Checked<Answer> {
+            Ok((
                 BTreeSet::from([Atom::Bool(true), Atom::Bool(false)]),
                 None,
-                Some(Bounds::from([((7, 0), _bound("==", constant.clone()))])),
-            )
+                Some(Bounds::from([((7, 0), _bound("==", constant.clone())?)])),
+            ))
         };
         // `x == 1` and `x == 2` are never TRUE together; `x == 1` twice can be.
-        assert!(_never_all(&[at(&one), at(&two)]));
-        assert!(!_never_all(&[at(&one), at(&one)]));
+        assert!(_never_all(&[at(&one)?, at(&two)?]));
+        assert!(!_never_all(&[at(&one)?, at(&one)?]));
         // A condition that is never TRUE decides alone.
         assert!(_never_all(&[(BTreeSet::from([Atom::Null]), None, None)]));
         assert!(!_never_all(&[]));
+        Ok(())
     }
 
     #[test]

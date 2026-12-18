@@ -32,7 +32,8 @@ fn test_a_window_result_that_no_project_column_carries_fails_closed() {
         .lock()
         .expect("the hook") = Some(false);
     let (mut stages, semantic) = project.semantic();
-    let completed = build_project_completed_semantic_result(&mut stages.ast, &semantic);
+    let completed = build_project_completed_semantic_result(&mut stages.ast, &semantic)
+        .expect("complete project");
     *forge_hooks::WINDOW_FACT_MATCHES_SOURCE
         .lock()
         .expect("the hook") = None;

@@ -199,6 +199,7 @@ impl Project {
         let (mut stages, semantic) = self.semantic();
         let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
             build_project_completed_semantic_result(&mut stages.ast, &semantic)
+                .expect("complete project")
         else {
             panic!("not concrete")
         };

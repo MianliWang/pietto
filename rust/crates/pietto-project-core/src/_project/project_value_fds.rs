@@ -22,7 +22,7 @@ use indexmap::IndexMap;
 
 use crate::_project::model::{
     ProjectDeclarationOccurrenceIdentity, ProjectModuleRowFieldIdentity, ProjectModuleRowFieldKind,
-    ProjectRelationRowSchemaStatus,
+    ProjectRelationRowSchemaStatus, value_error,
 };
 use crate::_project::module_attribution::_declaration_identity;
 use crate::_project::module_semantic_fact_preservation::ProjectModuleRelationSemanticFacts;
@@ -575,20 +575,26 @@ pub struct ProjectValueFDBasis {
 }
 
 /// py: `_project/project_value_fds.py:480`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _concrete_source_rows(
     row_keys: &ProjectRowKeySet,
-) -> Vec<(
-    Arc<ProjectDeclarationOccurrenceIdentity>,
-    Arc<ProjectModuleRelationSemanticFacts>,
-    Vec<Arc<ProjectModuleRowFieldIdentity>>,
-)> {
+) -> Result<
+    Vec<(
+        Arc<ProjectDeclarationOccurrenceIdentity>,
+        Arc<ProjectModuleRelationSemanticFacts>,
+        Vec<Arc<ProjectModuleRowFieldIdentity>>,
+    )>,
+    pyvalue::PyError,
+> {
     let semantic_result = &row_keys.semantic_result;
     let (Some(catalogs), Some(semantic_facts), Some(attribution)) = (
         &semantic_result.module_catalogs,
         &semantic_result.module_semantic_facts,
         &semantic_result.module_attribution_facts,
     ) else {
-        panic!("ValueError: Value FDs require exact existing Project sidecars.");
+        return Err(value_error(
+            "Value FDs require exact existing Project sidecars.",
+        ));
     };
     let mut rows = Vec::new();
     for catalog in &catalogs.catalogs {
@@ -609,7 +615,9 @@ pub fn _concrete_source_rows(
             let owner = _declaration_identity(occurrence);
             let lineage_bucket = attribution.find_row_lineage(&owner);
             if lineage_bucket.len() != 1 {
-                panic!("ValueError: Concrete source requires exact row-field authority.");
+                return Err(value_error(
+                    "Concrete source requires exact row-field authority.",
+                ));
             }
             let lineage = &lineage_bucket[0];
             let fields: Vec<_> = lineage
@@ -617,57 +625,71 @@ pub fn _concrete_source_rows(
                 .iter()
                 .map(|item| item.field.clone())
                 .collect();
-            let schema = semantic.state.schema.as_ref().expect("AssertionError");
+            let schema = semantic
+                .state
+                .schema
+                .as_ref()
+                .ok_or_else(|| value_error("A concrete source requires its row schema."))?;
             if lineage.status != ProjectRelationRowSchemaStatus::Concrete
                 || !fields
                     .iter()
                     .map(|field| &field.name)
                     .eq(schema.fields.keys())
             {
-                panic!("ValueError: Concrete source field authority must be complete.");
+                return Err(value_error(
+                    "Concrete source field authority must be complete.",
+                ));
             }
             rows.push((owner, semantic, fields));
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// py: `_project/project_value_fds.py:534`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _source_scope(
     owner: &Arc<ProjectDeclarationOccurrenceIdentity>,
     semantic: &Arc<ProjectModuleRelationSemanticFacts>,
     candidates: &[&Arc<ProjectCandidateKeyFact>],
-) -> Arc<ProjectExactRowOutputConstraintScope> {
+) -> Result<Arc<ProjectExactRowOutputConstraintScope>, pyvalue::PyError> {
     if let Some(candidate) = candidates.first() {
-        let scope = &candidate.supports[0].scope;
+        let scope = &candidate
+            .supports
+            .first()
+            .ok_or_else(|| value_error("Candidate key requires supporting UNIQUE evidence."))?
+            .scope;
         if scope.owner != *owner || !Arc::ptr_eq(&scope.relation, semantic) {
-            panic!("ValueError: Candidate key scope must match its exact source output.");
+            return Err(value_error(
+                "Candidate key scope must match its exact source output.",
+            ));
         }
-        return scope.clone();
+        return Ok(scope.clone());
     }
     let scope = ProjectExactRowOutputConstraintScope {
         kind: ProjectRelationshipConstraintScopeKind::UnconditionalOnExactRowOutput,
         owner: owner.clone(),
         relation: semantic.clone(),
     };
-    scope.__post_init__();
-    Arc::new(scope)
+    scope.__post_init__()?;
+    Ok(Arc::new(scope))
 }
 
 /// py: `_project/project_value_fds.py:551`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _basis_for_source(
     row_keys: &ProjectRowKeySet,
     owner: &Arc<ProjectDeclarationOccurrenceIdentity>,
     semantic: &Arc<ProjectModuleRelationSemanticFacts>,
     fields: Vec<Arc<ProjectModuleRowFieldIdentity>>,
-) -> Arc<ProjectValueFDBasis> {
+) -> Result<Arc<ProjectValueFDBasis>, pyvalue::PyError> {
     let candidates: Vec<_> = row_keys
         .candidate_keys
         .iter()
         .filter(|candidate| candidate.identity.owner == *owner)
         .collect();
     let universe = ProjectValueFDFieldUniverse {
-        scope: _source_scope(owner, semantic, &candidates),
+        scope: _source_scope(owner, semantic, &candidates)?,
         fields,
     };
     universe.__post_init__();
@@ -703,11 +725,11 @@ pub fn _basis_for_source(
         facts.push(Arc::new(fact));
     }
     let index = _compile_project_value_fd_index(&universe, &facts);
-    Arc::new(ProjectValueFDBasis {
+    Ok(Arc::new(ProjectValueFDBasis {
         universe,
         facts,
         index,
-    })
+    }))
 }
 
 /// py: `_project/project_value_fds.py:596`
@@ -722,6 +744,7 @@ impl ProjectValueFDBasisSet {
     // the same bases from the same row keys is not repeated (a defect if it differs).
 
     /// py: line 649
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
     pub fn find_owner(
         &self,
         owner: &Arc<ProjectDeclarationOccurrenceIdentity>,
@@ -735,15 +758,18 @@ impl ProjectValueFDBasisSet {
 }
 
 /// py: `_project/project_value_fds.py:660`
-pub fn build_project_value_fds(row_keys: &Arc<ProjectRowKeySet>) -> Arc<ProjectValueFDBasisSet> {
-    let bases = _concrete_source_rows(row_keys)
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub fn build_project_value_fds(
+    row_keys: &Arc<ProjectRowKeySet>,
+) -> Result<Arc<ProjectValueFDBasisSet>, pyvalue::PyError> {
+    let bases = _concrete_source_rows(row_keys)?
         .into_iter()
         .map(|(owner, semantic, fields)| _basis_for_source(row_keys, &owner, &semantic, fields))
-        .collect();
-    Arc::new(ProjectValueFDBasisSet {
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(ProjectValueFDBasisSet {
         row_keys: row_keys.clone(),
         bases,
-    })
+    }))
 }
 
 fn _fields_of(

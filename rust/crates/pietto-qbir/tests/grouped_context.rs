@@ -158,7 +158,7 @@ fn grouped_context_answers_through_dyn_as_inherent() {
     let (mut ast, parsed) = parse_result(&case);
     let semantic = build_empty_project_semantic_result(&mut ast, &parsed).expect("semantics");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         panic!("concrete completed semantics")
     };

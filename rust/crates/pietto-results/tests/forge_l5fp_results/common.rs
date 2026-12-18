@@ -328,7 +328,7 @@ pub fn build_files(
     )
     .expect("semantic");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        build_project_completed_semantic_result(&mut ast, &semantic)
+        build_project_completed_semantic_result(&mut ast, &semantic).expect("complete project")
     else {
         panic!("{name}: not concrete")
     };

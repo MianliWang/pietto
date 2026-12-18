@@ -1231,7 +1231,7 @@ mod left_join_pin {
     use pietto_project_core::_project::model::CompiledProjectInput;
     use pietto_project_core::_project::project_completed_semantics::CompiledCompletedSemanticResult;
     use pietto_project_core::_project::project_joined_aggregation::{
-        compiled_orphan_free_dependencies, orphan_free_dependencies,
+        compiled_field_dependencies, compiled_orphan_free_dependencies, orphan_free_dependencies,
     };
     use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
     use pietto_project_core::ports::{CompiledIrBlock, CompiledIrOperator};
@@ -1257,6 +1257,47 @@ mod left_join_pin {
         }
     }
 
+    /// Use the operation records emitted by a real projection. This exercises
+    /// the replay value algebra independently of aggregate syntax admission.
+    fn projected_casts() -> Vec<Record> {
+        use crate::forge_l5fp_plan1::lane::{cases, original, replay};
+        let mut case =
+            cases("test_sound_joined_aggregates_replay_and_bind_their_live_template").remove(0);
+        let (_, source) = case
+            .files
+            .iter_mut()
+            .find(|(path, _)| path == "main.pietto")
+            .expect("main");
+        let (declarations, _) = source.split_once("query result:").expect("result");
+        *source = format!(
+            "{declarations}query result:\n    from lhs\n    left join rhs on rhs.key == lhs.id\n    select:\n        num = Float(rhs.id)\n        txt = Text(rhs.id)\n"
+        );
+        let outcome = original(&case);
+        let artifact = outcome
+            .artifact
+            .as_ref()
+            .and_then(|a| a.base())
+            .expect("projection");
+        let candidate = replay(artifact);
+        let plan = candidate.request.plan();
+        let records = &plan.ir.completed.root.records;
+        ["int_to_float", "int_to_text"]
+            .into_iter()
+            .map(|token| {
+                let cast = records
+                    .values()
+                    .find(|record| {
+                        record.address.kind == "operation"
+                            && record
+                                .get("operator")
+                                .is_ok_and(|operator| operator.is_pair("cast", token))
+                    })
+                    .expect("compiled projection cast");
+                (**cast).clone()
+            })
+            .collect()
+    }
+
     /// tests/test_execution_compiled_families.py::test_a_replayed_left_join_pins_an_earlier_key_only_where_it_keeps_distinctions
     ///
     /// The live joined aggregate keeps one orphan-free dependency; the replay, its JOIN's one
@@ -1276,6 +1317,12 @@ mod left_join_pin {
         let at = (fields_of("port").expect("port fields").iter())
             .position(|f| *f == "logical")
             .expect("logical");
+        let casts = projected_casts();
+        let operand_slot = fields_of("operation")
+            .expect("operation")
+            .iter()
+            .position(|name| *name == "operands")
+            .expect("operands");
         // Each case emits `_compare`'s candidate (its return value), then `_compare_refinement`'s.
         for ((candidate, source), params) in (counts.emitted.iter().step_by(2))
             .zip(&counts.sources)
@@ -1303,7 +1350,9 @@ mod left_join_pin {
                 panic!("{params:?}: one occurrence")
             };
             assert_eq!(
-                orphan_free_dependencies(&base.arena, occurrence).len(),
+                orphan_free_dependencies(&base.arena, occurrence)
+                    .expect("checked aggregate dependencies")
+                    .len(),
                 1,
                 "{params:?}"
             );
@@ -1356,6 +1405,26 @@ mod left_join_pin {
                     }),
                 );
             }
+            let arguments = match records[value.address().expect("a value")].get("arguments") {
+                Ok(Value::Tuple(items)) => (items.iter())
+                    .map(|a| a.address().expect("an argument").clone())
+                    .collect::<Vec<_>>(),
+                other => panic!("arguments {other:?}"),
+            };
+            // Rebind only the operand to this view's read. A cast still reads
+            // no value on the NULL-extended side of an unmatched LEFT JOIN.
+            let mut wrapped = Vec::new();
+            for mut cast in casts.clone() {
+                cast.address = Address::new("operation", i64::try_from(records.len()).unwrap());
+                cast.values[operand_slot] =
+                    Value::Tuple(arguments.iter().cloned().map(Value::Address).collect());
+                wrapped.push(cast.address.clone());
+                assert!(
+                    records
+                        .insert(Arc::new(cast.address.clone()), Arc::new(cast))
+                        .is_none()
+                );
+            }
             let completed = &plan.ir.completed;
             let view = Retagged {
                 ir: plan.ir.clone(),
@@ -1376,21 +1445,54 @@ mod left_join_pin {
                     parameters: completed.parameters.clone(),
                 }),
             };
-            let arguments = match view.completed.root.records[value.address().expect("a value")]
-                .get("arguments")
+            // Each repeated argument retains its full, ordered path to the same introduction.
+            let expected = &evidence.aggregates[0].field_dependencies;
+            assert!(!expected.is_empty());
+            let doubled = [arguments.as_slice(), arguments.as_slice()].concat();
+            let reads = compiled_field_dependencies(&view, &evidence.region, &doubled)
+                .expect("repeated reads");
+            assert_eq!(reads.len(), 2 * expected.len());
+            for ((expression, path, properties, introduction, field), source) in
+                reads.iter().zip(expected.iter().cycle())
             {
-                Ok(Value::Tuple(items)) => (items.iter())
-                    .map(|a| a.address().expect("an argument").clone())
-                    .collect::<Vec<_>>(),
-                other => panic!("arguments {other:?}"),
-            };
+                assert!(Arc::ptr_eq(expression, &source.expression));
+                assert_eq!(path.len(), source.path.len());
+                assert!(
+                    path.iter()
+                        .zip(&source.path)
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+                );
+                assert!(Arc::ptr_eq(properties, &source.input_properties));
+                assert!(Arc::ptr_eq(introduction, &source.introduction_use));
+                assert!(Arc::ptr_eq(field, &source.input_field));
+            }
+            let missing = compiled_field_dependencies(
+                &view,
+                &evidence.region,
+                &[Address::new("read", i64::MAX)],
+            )
+            .err()
+            .expect("missing read record");
+            assert_eq!(missing.kind, pyvalue::PyErrorKind::ValueError);
+            assert_eq!(missing.message, "COMPILED_AGGREGATE_DEPENDENCY");
             let replayed = compiled_orphan_free_dependencies(
                 &view,
                 &evidence.region,
                 &evidence.stage,
                 &arguments,
-            );
+            )
+            .expect("checked aggregate dependencies");
             assert_eq!(replayed.len(), usize::from(pinned), "{params:?}");
+            for cast in wrapped {
+                let dependencies = compiled_orphan_free_dependencies(
+                    &view,
+                    &evidence.region,
+                    &evidence.stage,
+                    &[cast],
+                )
+                .expect("cast over nullable JOIN read");
+                assert_eq!(dependencies.len(), replayed.len(), "{params:?}");
+            }
         }
     }
 }

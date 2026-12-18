@@ -1599,7 +1599,7 @@ pub fn _joined_completion(
     ast: &mut Ast,
     verification: &Arc<ProjectPhase62VerificationResult>,
     fragment: &Arc<ProjectIRNonConcreteSingleRelationFragment>,
-) -> ProjectJoinedCompletionReadiness {
+) -> Result<ProjectJoinedCompletionReadiness, pyvalue::PyError> {
     let owner = fragment.semantic_facts().owner.clone();
     let regions: Vec<_> = verification
         .root
@@ -1609,7 +1609,9 @@ pub fn _joined_completion(
         .filter(|region| Arc::ptr_eq(&region.ledger.owner, &owner))
         .collect();
     if regions.len() != 1 {
-        panic!("ValueError: JOIN completion requires one exact Phase-62 region.");
+        return Err(crate::_project::model::value_error(
+            "JOIN completion requires one exact Phase-62 region.",
+        ));
     }
     let query_block = build_project_query_block_from_join_region(
         ast,
@@ -1632,19 +1634,23 @@ pub fn build_project_joined_completion(
     ast: &mut Ast,
     query_block: &ProjectQueryBlockConstructionResult,
     attribution: &Arc<ProjectModuleAttributionFactSet>,
-) -> ProjectJoinedCompletionReadiness {
+) -> Result<ProjectJoinedCompletionReadiness, pyvalue::PyError> {
     if let ProjectQueryBlockConstructionResult::ProjectNonConcreteQueryBlock(block) = query_block {
-        return ProjectJoinedCompletionReadiness::ProjectNonConcreteQueryBlock(block.clone());
+        return Ok(ProjectJoinedCompletionReadiness::ProjectNonConcreteQueryBlock(block.clone()));
     }
     let ProjectScalarEnvironment::ProjectConcreteScalarEnvironment(scalar_environment) =
         build_project_scalar_environment(query_block)
     else {
-        panic!("AssertionError: Concrete JOIN lost its scalar environment");
+        return Err(crate::_project::model::value_error(
+            "Concrete JOIN lost its scalar environment",
+        ));
     };
-    let binding_environment = build_project_joined_scalar_binding_environment(&scalar_environment);
+    let binding_environment = build_project_joined_scalar_binding_environment(&scalar_environment)?;
     let namespaces = build_project_joined_let_namespaces(ast, &binding_environment);
-    ProjectJoinedCompletionReadiness::ProjectJoinedRowSemanticsResult(
-        build_project_joined_row_semantics(&namespaces, attribution),
+    Ok(
+        ProjectJoinedCompletionReadiness::ProjectJoinedRowSemanticsResult(
+            build_project_joined_row_semantics(&namespaces, attribution),
+        ),
     )
 }
 
@@ -1655,12 +1661,14 @@ pub fn _terminal_entry(
     fragment: &Arc<ProjectIRNonConcreteSingleRelationFragment>,
     dependencies: &[Dependency],
     upstream_entries: &[ProjectEffectiveOutputEntry],
-) -> Arc<ProjectEffectiveOutputTerminal> {
+) -> Result<Arc<ProjectEffectiveOutputTerminal>, pyvalue::PyError> {
     use ProjectEffectiveOutputTerminalReason as R;
     let semantic = fragment.semantic_facts();
     let owner = semantic.owner.clone();
     if dependencies.len() != upstream_entries.len() {
-        panic!("ValueError: zip() arguments have different lengths");
+        return Err(crate::_project::model::value_error(
+            "zip() arguments have different lengths",
+        ));
     }
     let (pending_dependencies, pending_entries): (Vec<_>, Vec<_>) = dependencies
         .iter()
@@ -1687,7 +1695,7 @@ pub fn _terminal_entry(
             terminal.pending_dependencies = pending_dependencies;
             terminal.pending_entries = pending_entries;
         } else {
-            let completion = _joined_completion(ast, verification, fragment);
+            let completion = _joined_completion(ast, verification, fragment)?;
             terminal.reason = if matches!(
                 completion,
                 ProjectJoinedCompletionReadiness::ProjectJoinedRowSemanticsResult(
@@ -1713,7 +1721,7 @@ pub fn _terminal_entry(
         terminal.pending_entries = pending_entries;
     }
     terminal.__post_init__(ast);
-    Arc::new(terminal)
+    Ok(Arc::new(terminal))
 }
 
 /// py: `_project/project_completion.py:1365`
@@ -1722,10 +1730,12 @@ pub fn _terminal_entry(
 pub fn build_project_completion(
     ast: &mut Ast,
     verification: &Arc<ProjectPhase62VerificationResult>,
-) -> Arc<ProjectCompletion> {
+) -> Result<Arc<ProjectCompletion>, pyvalue::PyError> {
     use ProjectEffectiveOutputTerminalReason as R;
     if !verification.verified() {
-        panic!("ValueError: Completion requires an exact VERIFIED Phase-62 root.");
+        return Err(crate::_project::model::value_error(
+            "Completion requires an exact VERIFIED Phase-62 root.",
+        ));
     }
     let plan = verification.root.evaluation.project_plan.clone();
     let topology = Arc::new(ProjectCompletionTopology::new(ast, verification.clone()));
@@ -1755,7 +1765,9 @@ pub fn build_project_completion(
         let ProjectIRSingleRelationFragment::ProjectIRNonConcreteSingleRelationFragment(fragment) =
             fragments[&_id(owner)]
         else {
-            panic!("ValueError: Cyclic dependency cannot have a concrete historical root.");
+            return Err(crate::_project::model::value_error(
+                "Cyclic dependency cannot have a concrete historical root.",
+            ));
         };
         let blocker = ProjectCompletionCycleBlocker::new(topology.clone(), owner.clone());
         let mut terminal = ProjectEffectiveOutputTerminal::base(
@@ -1797,7 +1809,7 @@ pub fn build_project_completion(
                 fragment,
                 owner_dependencies,
                 &upstream_entries,
-            )),
+            )?),
         };
         built_by_owner.insert(_id(owner), entry);
     }
@@ -1815,5 +1827,5 @@ pub fn build_project_completion(
         topology,
     };
     completion.__post_init__(ast);
-    Arc::new(completion)
+    Ok(Arc::new(completion))
 }

@@ -152,7 +152,7 @@ fn fixture(ast: &mut Ast, name: &str) -> Fixture {
     assert!(parsed.ok());
     let semantic = build_empty_project_semantic_result(ast, &parsed).expect("semantics");
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
-        build_project_completed_semantic_result(ast, &semantic)
+        build_project_completed_semantic_result(ast, &semantic).expect("complete project")
     else {
         panic!("the project completes concretely");
     };

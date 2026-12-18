@@ -84,6 +84,7 @@ fn built(name: &str) -> Built {
     let pipeline_status = verify_project_ir_stage(&stages.ast, &stage).status;
     let ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(completed) =
         build_project_completed_semantic_result(&mut stages.ast, &semantic)
+            .expect("complete project")
     else {
         panic!("not concrete")
     };
