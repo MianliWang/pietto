@@ -729,10 +729,8 @@ def verify_emission_generation(value, target, expected, members):
                     "from_last": "PIE-B1003",
                     "offset_range_keys": "PIE-B1003",
                     "exclude": "PIE-B1003",
-                    # Slice10: R20 keeps the hidden STRICT-FD ORDER pending and
-                    # a computed ORDER key needs an established port.
+                    # A hidden STRICT-FD ordering key remains unproved.
                     "hidden_strict_fd": "PIE-B1003",
-                    "order_expression": "PIE-B1003",
                     # Slice11: R22 refuses a physical representation mismatch
                     # at emission (arity and logical type mismatches stay
                     # upstream semantic rejections). Phase72: MySQL refuses a

@@ -1453,6 +1453,7 @@ def test_data_only_receipt_controls_have_nonempty_positive_denominators(
         "sql",
         "parameters",
         "fixture_parameters",
+        "computed_order",
         "begin",
         "identity",
         "metadata",
@@ -1499,6 +1500,19 @@ def test_receipt_corruption_is_rejected_without_any_resource(
         }
     elif mutation == "fixture_parameters":
         receipt["setup"][5]["parameters"][1]["value"] = "9007199254740992"
+    elif mutation == "computed_order":
+        case = next(c for c in receipt["cases"] if c["id"] == "V_result_blocked")
+        submitted = [
+            v["variant"]
+            for v in case["variants"]
+            if v["submission_after"] != v["submission_before"]
+        ]
+        observation = case["observations"][submitted.index("order_expression")]
+        rows = observation["rows"]
+        # Preserve the whole bag, including the tied large integers.
+        rows[0], rows[1] = rows[1], rows[0]
+        if target == "mysql":
+            native_data(observation, session=41)
     elif mutation == "begin":
         del receipt["cases"][4]["begin"]
     elif mutation == "identity":
@@ -1550,10 +1564,12 @@ def test_receipt_corruption_is_rejected_without_any_resource(
         receipt["cases"][5]["privilege_observations"][0]["rows"] = []
     else:
         receipt["unexpected"] = True
-    with pytest.raises(ValueError, match="invalid target receipt"):
+    with pytest.raises(ValueError, match="invalid target receipt") as error:
         facility.verify_receipt(
             receipt, target, pins, pins_digest, expected, "1" * 40, "synthetic", 1
         )
+    if mutation == "computed_order":
+        assert str(error.value.__cause__) == "result boundary ordered row mismatch"
 
 
 @pytest.mark.parametrize("status", ["failure", "cancelled", "skipped", "", None])

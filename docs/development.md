@@ -88,7 +88,7 @@ it into an isolated locked environment. It runs the same Pyright checks
 for the package and tests as full validation, with both projects pointed
 at that isolated environment even when a local editor environment exists.
 The Python tests cover compiled query replay, the conformance register
-and CI sample, scalar SQL, grouping,
+and CI sample, synthetic PostgreSQL and MySQL receipts, scalar SQL, grouping,
 examples, capability claims, links, release notes, dependency inventories,
 static rules and native packaging. Add focused
 coverage for the affected rows above, including real database checks where
@@ -1127,9 +1127,16 @@ row 10 states where the premise holds.
 
 After the Phase66 Slice2 infrastructure publication, applicable acceptance needs
 both the existing compiler gates and successful PostgreSQL/MySQL conformance.
-Since Slice11 the target denominator is 60 cases and 181 public documents per
-target, including the admitted window families, the DISTINCT/ORDER/LIMIT result
-boundaries, the six SET forms and their exact non-support boundaries.
+The [case manifest](../tests/_pietto_target_conformance_cases.py) covers 75
+cases per target. The [emission fixtures](../tests/_pietto_sql_emission.py)
+define 277 API documents and six console witnesses per target. Read
+`expected_status` with the target supplied. A fixture's original name can
+still include `blocked` after its SQL becomes supported. For example, both
+targets now return the original IDs, including ties, for
+`V_result_blocked/order_expression` ordered by `id + 1`.
+
+Use the receipt for the commit under review for the outcome counts.
+The earlier slice counts below apply only to their original manifests.
 Default pytest remains offline; it runs the fixture/observer/config/receipt unit
 checks without Docker or database discovery. Real execution is explicit and
 installs the given maturin wheel of the checkout (CI passes its run's own) into
@@ -1362,9 +1369,9 @@ both sides, and both targets emit and execute all three. Its oracle states the
 matched NULL pair, the null-extended rows and the public nullability, which
 `same_value` narrows under no kind. With MC E4B's two `Float` fields as a whole
 SELECT item, `V_row_blocked/float_arithmetic` (`ratio + ratio`) also emits on
-MySQL. The current full denominator is 75 cases and 283 public documents per
-target (277 API-generated and 6 console): PostgreSQL 259 VERIFIED, 15 BLOCKED
-and 3 INPUT_REJECTED; MySQL 201 VERIFIED, 73 BLOCKED and 3 INPUT_REJECTED.
+MySQL. The manifest at that point had 75 cases and 283 public documents per
+target. Of the 277 API documents, PostgreSQL had 259 VERIFIED, 15 BLOCKED
+and 3 INPUT_REJECTED. MySQL had 201 VERIFIED, 73 BLOCKED and 3 INPUT_REJECTED.
 
 The execution-API native family additionally exercises all eight child types,
 source-free retained siblings, and a grouped child producer expanded and filtered

@@ -1804,6 +1804,9 @@ def result_expectation(target, case, variant):
     i = _int_type(target)
     if (case, variant) == ("O_named_later", "order_ordinary"):
         return [[zero], [one], [big], [big]], ["Key"], [i], ["Int"], True
+    if (case, variant) == ("V_result_blocked", "order_expression"):
+        # id + 1 fits even for BIG_TEXT. Return the original id, including ties.
+        return [[zero], [one], [big], [big]], ["record_id"], [i], ["Int"], True
     if (case, variant) == ("O_named_later", "order_rebound"):
         # The upstream keeps row_number <= 3 and w <= 2: ids 0 and 1; LIMIT 1
         # after ORDER BY id keeps 0.

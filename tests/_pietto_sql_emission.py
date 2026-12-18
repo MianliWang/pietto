@@ -5578,14 +5578,13 @@ def source_files(source):
     return {"main.pietto": source} if type(source) is str else source
 
 
-# Inputs whose only blocker was the not-yet-implemented WHERE family. Slice6
-# implements that family, so each one now emits an independently checked query.
-# The retained source purpose and the historical outcome are unchanged history;
-# the variant name is not status authority.
+# These retained inputs now emit independently checked queries. Their
+# historical names describe the original fixture, not the expected outcome.
 MIGRATED_TO_SUCCESS = (
     # Phase77 S07: the GROUP BY of one Float field is a cell.
     ("V_aggregate_blocked", "float_key"),
     ("V_result_blocked", "float_distinct"),
+    ("V_result_blocked", "order_expression"),
     ("L_emission_blocked", "where_later"),
     # Q1 admits the exact qualified Timestamp and UUID source carriers.
     ("L_emission_blocked", "timestamp_meaning"),

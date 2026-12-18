@@ -23,6 +23,8 @@ CHECKS = (
     "tests/test_execution_compiled_families.py",
     "tests/test_harness_conformance.py::test_the_register_is_well_formed_and_pinned",
     "tests/test_harness_conformance.py::test_the_ci_subset_is_equal_outside_the_register",
+    "tests/test_harness_target_conformance.py::"
+    "test_data_only_receipt_controls_have_nonempty_positive_denominators",
     "tests/test_release_installation.py",
     "tests/test_sql_project_scalar_expressions.py",
     "tests/test_sql_sqlite_project_emission.py",
