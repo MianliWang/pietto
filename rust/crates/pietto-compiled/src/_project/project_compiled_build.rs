@@ -2611,7 +2611,14 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 if let Some(order) = &u.order {
                     for item in &order.items {
                         let read = self.read(&item.read, &producer, &r#use)?;
-                        ordering.push(tuple(vec![at(read), s(&item.direction)]));
+                        use pietto_emit::_project::project_sql_emission_results::IntKey;
+                        let mut fields = vec![at(read), s(&item.direction)];
+                        match item.integer_key {
+                            None => (),
+                            Some(IntKey::Negate) => fields.push(s("negate")),
+                            Some(IntKey::Binary(op, n)) => fields.extend([s(op), Value::Int(n)]),
+                        }
+                        ordering.push(tuple(fields));
                     }
                 }
                 let (limit, limit_literal) = match &u.limit {

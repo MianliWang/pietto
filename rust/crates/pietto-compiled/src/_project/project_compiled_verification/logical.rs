@@ -1239,7 +1239,11 @@ impl<'a> Logical<'a> {
             "RETAINED_ORDER_INVENTORY",
         )?;
         for (pair, item) in ordering.iter().zip(&order_items) {
-            let [address, direction] = &*items(pair)? else {
+            use pietto_emit::_project::project_sql_emission_results::{
+                bound_int_key, compiled_order_key,
+            };
+            let operation = compiled_order_key(pair)?;
+            let [address, direction, ..] = &*items(pair)? else {
                 return raise("ValueError");
             };
             let ordered = (plan.order_expressions.iter())
@@ -1251,7 +1255,18 @@ impl<'a> Logical<'a> {
                 .cloned()
                 .ok_or(SchemaError::Python("StopIteration"))?;
             let authored = s(item.source.direction.value());
-            if let Some(input) = &ordered.r#use {
+            if let Some(operation) = operation {
+                let Some((expected, usage)) = bound_int_key(ast, plan, item) else {
+                    return super::fail("COMPILED_RETAINED_ORDER");
+                };
+                need(
+                    expected == operation
+                        && *direction == authored
+                        && Arc::ptr_eq(&usage.scope, &order.boundary),
+                    "RETAINED_ORDER",
+                )?;
+                self.read(address, Some(&usage.ports[0]), &input_uses)?;
+            } else if let Some(input) = &ordered.r#use {
                 let original_use = (plan.order_uses.iter())
                     .find(|u| Arc::ptr_eq(&u.r#ref, input))
                     .cloned()

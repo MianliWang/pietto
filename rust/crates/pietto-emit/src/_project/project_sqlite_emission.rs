@@ -73,6 +73,7 @@ use crate::_project::project_sql_emission::{diagnostic_value, failure_value, obj
 use crate::_project::project_sql_emission_contract::{
     self as contract, Blocker, BlockerSubject, CODES, InputError, PremiseScope, ResourceLimits,
 };
+use crate::_project::project_sql_emission_results::{IntKey, bound_int_key};
 use crate::_project::project_sql_emission_scopes::reference_source_ports;
 use crate::_project::project_sql_emission_suggestions::blocker_suggestion;
 use crate::_project::project_sqlite_contract::{
@@ -733,6 +734,7 @@ enum Counted {
     Expression(ProjectSQLExpression),
     Aggregate(Arc<ProjectSQLAggregate>),
     Window(Arc<ProjectSQLWindow>),
+    Key(IntKey),
     Leaf,
 }
 
@@ -1523,6 +1525,22 @@ impl<'a> _View<'a> {
     // QUALIFY runs outside the projection. No hidden column or alias can
     // stand in for an input field that has several output occurrences.
     fn ordered_position(&self, item: &ProjectSQLOrderItem) -> Option<usize> {
+        if let pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource::ProjectModuleSelectFact(f) =
+            &item.source.source
+        {
+            let i = usize::try_from(f.selected_output_ordinal).ok()?;
+            let export = self.plan.exports.get(i)?;
+            let projection = self.projections.get(&export.r#ref)?;
+            let [usage] = item.uses.as_slice() else {
+                return None;
+            };
+            let [port] = self.order_uses.get(usage)?.ports.as_slice() else {
+                return None;
+            };
+            return (Arc::ptr_eq(self.origin(port), &projection.r#ref)
+                && self.arithmetic(self.expression(&projection.expression)).is_some())
+                .then_some(i);
+        }
         self.window_position(item).or_else(|| {
             self.filter("qualify")?;
             let End::Field(port) = self.key(item).ok()?? else {
@@ -1541,6 +1559,12 @@ impl<'a> _View<'a> {
             let position = hits.next()?;
             hits.next().is_none().then_some(position)
         })
+    }
+
+    fn math_key(&self, item: &ProjectSQLOrderItem) -> Option<(IntKey, usize)> {
+        let (op, read) = bound_int_key(self.ast, self.plan, item)?;
+        let field = self.field(read.ports.first()?)?;
+        (_type_name(&self.ports[field]).as_deref() == Some("Int")).then_some((op, field))
     }
 
     pub fn key(&self, item: &ProjectSQLOrderItem) -> Got<Option<End>> {
@@ -1850,7 +1874,11 @@ impl<'a> _View<'a> {
         }
         found.extend(plan.group_keys.iter().map(|_| Counted::Leaf));
         for item in &plan.order_items {
-            found.push(counted(self.key(item)?));
+            found.push(if let Some((op, _)) = self.math_key(item) {
+                Counted::Key(op)
+            } else {
+                counted(self.key(item)?)
+            });
         }
         Ok(found)
     }
@@ -1923,6 +1951,8 @@ impl<'a> _View<'a> {
                 Counted::Expression(e) => (self.children(e).into_iter())
                     .map(|child| Counted::Expression(child.clone()))
                     .collect(),
+                Counted::Key(IntKey::Negate) => vec![Counted::Leaf],
+                Counted::Key(IntKey::Binary(..)) => vec![Counted::Leaf, Counted::Leaf],
                 Counted::Leaf => Vec::new(),
             };
             pending.extend(children.into_iter().map(|child| (child, level + 1)));
@@ -2699,6 +2729,22 @@ impl Checker<'_> {
                 sites.push((&**node.r#ref(), expression_span(self.ast, node)));
             }
         }
+        for item in &self.plan.order_items {
+            if let Some((op, i)) = self.view.math_key(item) {
+                let bounds = self.field_bounds(i).map(|b| match op {
+                    IntKey::Negate => ranges::combine("-", &[b]),
+                    IntKey::Binary(operator, n) => {
+                        ranges::combine(operator, &[b, (i128::from(n), i128::from(n))])
+                    }
+                });
+                if bounds.is_none_or(|b| !ranges::inside(&b)) {
+                    sites.push((
+                        &*item.r#ref,
+                        span_of(self.ast, item.source.expression.raw()),
+                    ));
+                }
+            }
+        }
         self.first(
             9.2,
             "PIE-B1004",
@@ -2904,7 +2950,8 @@ impl Checker<'_> {
         let mut orders = Vec::new();
         for item in &plan.order_items {
             if view.key(item).expect("Python raises here").is_none()
-                && view.window_position(item).is_none()
+                && view.ordered_position(item).is_none()
+                && view.math_key(item).is_none()
             {
                 let order = &plan.order_expressions
                     [usize::try_from(item.expression.position).expect("a position")];
@@ -3959,6 +4006,29 @@ pub fn _expected_ast(
                 descending: Some(descending),
                 subject,
             }));
+            continue;
+        }
+        if let Some((op, i)) = view.math_key(item) {
+            let subject = builder.number(&item.r#ref);
+            let source = SQLiteExpression::SQLiteColumn(view.column(i, subject));
+            let value = match op {
+                IntKey::Negate => SQLiteExpression::SQLiteNegative(Arc::new(SQLiteNegative {
+                    operand: source,
+                    subject,
+                })),
+                IntKey::Binary(op, n) => {
+                    SQLiteExpression::SQLiteArithmetic(Arc::new(SQLiteArithmetic {
+                        operator: op.to_owned(),
+                        left: source,
+                        right: SQLiteExpression::SQLiteLiteral(Arc::new(SQLiteLiteral {
+                            value: LiteralValue::Int(PyInt::from(n)),
+                            subject,
+                        })),
+                        subject,
+                    }))
+                }
+            };
+            order_by.push(builder.key(value, Some(descending), subject)?);
             continue;
         }
         let found = view.key(item)?;

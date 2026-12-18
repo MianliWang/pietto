@@ -1523,9 +1523,73 @@ impl Ord for ProjectRelationOrderDirection {
     }
 }
 
+/// One operation on a single field. The type checker, plan and target still
+/// have to establish its identity, Int type and overflow behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectIntKey {
+    Negate,
+    Binary(&'static str, i64),
+}
+impl ProjectIntKey {
+    #[must_use]
+    pub fn parse(ast: &Ast, expr: Expr) -> Option<(Self, Expr)> {
+        let (operation, read) = match expr {
+            Expr::UnaryExpr(u) if ast.get(u).operator == "-" => {
+                Some((Self::Negate, ast.get(u).operand))
+            }
+            Expr::BinaryExpr(b) => {
+                let node = ast.get(b);
+                let operator = match node.operator.as_str() {
+                    "+" => "+",
+                    "-" => "-",
+                    "*" => "*",
+                    _ => return None,
+                };
+                let Expr::LiteralExpr(literal) = node.right else {
+                    return None;
+                };
+                let LiteralValue::Int(n) = &ast.get(literal).value else {
+                    return None;
+                };
+                Some((
+                    Self::Binary(operator, n.decimal_unlimited().parse().ok()?),
+                    node.left,
+                ))
+            }
+            _ => None,
+        }?;
+        matches!(read, Expr::NameExpr(_) | Expr::DottedNameExpr(_)).then_some((operation, read))
+    }
+
+    /// A whole ORDER key can name one already checked output. This never
+    /// resolves a reference inside another expression through a SELECT name.
+    #[must_use]
+    pub fn projected_type(
+        ast: &Ast,
+        selection: &crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact,
+    ) -> Option<Arc<ValueType>> {
+        let expression = ast.get(selection.item).expression;
+        if selection.aggregate_result_fact.is_some()
+            || (!matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+                && Self::parse(ast, expression).is_none())
+        {
+            return None;
+        }
+        let field = selection.field.as_ref()?;
+        let ty = project_row_field_to_semantic_value_type(field, field.nullability, false);
+        (ty.kind == ValueTypeKind::Known
+            && ty.resolved_type.kind == pietto_semantic::semantic::model::TypeKind::Builtin
+            && ty.resolved_type.name == "Int")
+            .then_some(ty)
+    }
+}
+
 /// py: `_project/project_final_outputs.py:1278`
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectRelationOrderSource {
+    ProjectModuleSelectFact(
+        std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>,
+    ),
     ProjectConcreteJoinedNamespaceExpression(
         std::sync::Arc<
             crate::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression,
@@ -4544,6 +4608,13 @@ pub fn _validate_relation_order_source(
         _ => None,
     };
     let valid = match &output.source {
+        Source::ProjectModuleSelectFact(source) => {
+            Arc::ptr_eq(&source.owner, owner)
+                && name.is_some()
+                && source.output_name.as_deref() == name
+                && ProjectIntKey::projected_type(ast, source)
+                    .is_some_and(|t| *t == *output.value_type)
+        }
         Source::ProjectConcreteJoinedNamespaceExpression(source) => {
             Arc::ptr_eq(&source.namespace.binding_environment.ledger.owner, owner)
                 && source.expression == output.expression
@@ -4653,6 +4724,7 @@ pub fn collect_read_ordering(
         crate::_project::project_joined_aggregation::_mode(ast, &_table_or_query(&definition)),
         &target.clause_dependencies,
         &target.window_outputs,
+        &[],
         nested,
     );
     match &ordering {
@@ -6750,6 +6822,13 @@ pub fn _prepare_relation_order_inputs(
                 Arc::clone(&item.value_type),
             ));
         }
+        Source::ProjectModuleSelectFact(source) => values.push((
+            item.expression,
+            Resolution::ProjectModuleSelectFact(Arc::clone(source)),
+            Target::SelectItem(source.item),
+            Target::SelectItem(source.item),
+            Arc::clone(&item.value_type),
+        )),
         Source::ProjectJoinedWindowInputBinding(source) => values.push((
             item.expression,
             Resolution::ProjectJoinedWindowInputBinding(Arc::clone(source)),
@@ -8723,6 +8802,9 @@ pub fn _no_join_relation_ordering(
     window_outputs: &[std::sync::Arc<
         crate::_project::module_semantic_fact_preservation::ProjectModuleWindowOutputFact,
     >],
+    projections: &[Arc<
+        crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact,
+    >],
     nested: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
 ) -> crate::_project::project_final_outputs::ProjectRelationOrderingResult {
     use crate::_project::module_semantic_fact_preservation::{
@@ -8945,9 +9027,34 @@ pub fn _no_join_relation_ordering(
                             .collect()
                     })
                     .unwrap_or_default();
+                if let Some(name) = fallback
+                    && let_scope.bindings.is_empty()
+                    && window_outputs.is_empty()
+                    && nested.is_empty()
+                {
+                    let mut candidates = projections
+                        .iter()
+                        .filter(|f| f.output_name.as_deref() == Some(name));
+                    if let Some(selection) = candidates.next()
+                        && candidates.next().is_none()
+                        && let Some(ty) = ProjectIntKey::projected_type(ast, selection)
+                    {
+                        ordered.push(ProjectRelationOrderItem::new(
+                            ast,
+                            Arc::clone(owner),
+                            clause,
+                            ordinal,
+                            item,
+                            expression,
+                            _order_direction(ast, item),
+                            ty,
+                            ProjectRelationOrderSource::ProjectModuleSelectFact(selection.clone()),
+                        ));
+                        continue;
+                    }
+                }
                 if selected.len() != 1 {
-                    // As with JOIN inputs, a completed relation's SQL has no
-                    // ordering by a SELECT output other than a window result.
+                    // Do not manufacture an input for an unresolved SELECT alias.
                     let mut analysis = analysis;
                     if let (Some(name), Expr::NameExpr(id)) = (fallback, expression)
                         && derived!(ast, &definition, select_items)
@@ -9603,6 +9710,7 @@ pub fn _distinct_source_targets(
             .stage_output
             .as_ref()
             .map(|output| vec![Target::StageOutput(Arc::clone(output))]),
+        _DistinctSource::Order(Order::ProjectModuleSelectFact(_)) => None,
         _DistinctSource::Order(Order::ProjectModuleClauseDependencyFact(source)) => Some(
             source
                 .target_occurrences
@@ -11139,6 +11247,7 @@ pub fn _complete_no_join_output(
         mode,
         &clause_dependencies,
         &window_outputs,
+        &[],
         &nested.order,
     );
     if let ProjectRelationLimitResult::ProjectNonConcreteRelationLimit(limit) = &limit {

@@ -642,6 +642,15 @@ check), and `variance_result_logical_type_or_argument_drift`,
 `pvariance_result_logical_type_or_argument_drift` and
 `pstdev_result_logical_type_or_argument_drift` (PIE-B1002, internal).
 
+In a PostgreSQL or MySQL final `order_item`, a supported sign or calculation
+on a visible `Int` adds the syntax ranges `order_math_open` and
+`order_math_close` around the qualified order column. In a binary operation
+`order_math_operator` and the literal range `order_math_value` precede the
+close. The subject of each added range is the order item. The R19
+`value_port` identifies the read and `expression` identifies the complete
+key. An order key that names a selected calculation uses its result port
+directly and adds no arithmetic ranges.
+
 After `0.1.10`, a generated R05 `arithmetic` requirement's `evidence` may also
 end with `{"overflow": "target_checked_binary64_overflow"}`. It marks a
 PostgreSQL `Float` `+`, `-` or `*` whose operands are not both `Float`

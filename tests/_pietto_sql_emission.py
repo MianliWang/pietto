@@ -14203,6 +14203,11 @@ def _decode_fixed_public(document, limits):
                 if order_items:
                     separator, _ = take("syntax", "order_separator", ", ")
                 start = lexical[cursor][0]["start"]
+                operation = (
+                    take("syntax", "order_math_open")
+                    if peek() == "order_math_open"
+                    else None
+                )
                 scope_token, scope_alias = take("identifier", "order_scope")
                 port = scope_token["subject"]
                 _need(
@@ -14253,6 +14258,33 @@ def _decode_fixed_public(document, limits):
                     distinct is None or not read["helper"],
                     "DISTINCT ORDER keys are visible quotient columns",
                 )
+                if operation is not None:
+                    token, opening = operation
+                    _need(
+                        final
+                        and distinct is None
+                        and token["subject"] == item
+                        and read["realization"]["tag"] == "Int"
+                        and opening in ("(CAST(", "(-CAST("),
+                        "computed ORDER input",
+                    )
+                    order_width = "BIGINT" if family == "postgres" else "SIGNED"
+                    if opening == "(CAST(":
+                        _, operator = take(
+                            "syntax", "order_math_operator", subject=item
+                        )
+                        _need(
+                            operator
+                            in {f" AS {order_width}) {op} CAST(" for op in "+-*"},
+                            "computed ORDER operator",
+                        )
+                        _, text = take("literal", "order_math_value", subject=item)
+                        _need(
+                            re.fullmatch(r"0|[1-9][0-9]{0,18}", text) is not None
+                            and int(text) < 2**63,
+                            "computed ORDER literal",
+                        )
+                    take("syntax", "order_math_close", f" AS {order_width}))", item)
                 direction_token, direction = take("syntax", "order_direction")
                 _need(
                     direction in {" ASC", " DESC"}

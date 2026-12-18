@@ -1586,7 +1586,11 @@ impl<'a> Check<'a> {
             need(ordering.len() == expected.len(), "EXPORT_ORDER")?;
             for (described, item) in ordering.iter().zip(&expected) {
                 need(
-                    nth(described, 1)? == s(&item.direction) && item.nulls.is_none(),
+                    nth(described, 1)? == s(&item.direction)
+                        && item.nulls.is_none()
+                        && pietto_emit::_project::project_sql_emission_results::compiled_order_key(
+                            described,
+                        )? == item.integer_key,
                     "EXPORT_ORDER_ITEM",
                 )?;
                 self.check_read(

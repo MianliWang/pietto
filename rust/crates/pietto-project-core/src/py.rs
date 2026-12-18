@@ -475,6 +475,9 @@ pub enum ProjectModuleNestedCarryFactOrSelectItem {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b {
+    ProjectModuleSelectFact(
+        std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>,
+    ),
     ProjectModuleOrderReferenceFact(
         std::sync::Arc<
             crate::_project::module_semantic_fact_preservation::ProjectModuleOrderReferenceFact,

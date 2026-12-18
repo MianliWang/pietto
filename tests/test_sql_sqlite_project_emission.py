@@ -1916,3 +1916,25 @@ def test_a_statement_joins_at_most_64_inputs(tmp_path: Path, joins: int) -> None
         assert status == "VERIFIED"
     else:
         assert details(document) == [("PIE-B1007", "generated_structure_limit")]
+
+
+@pytest.mark.parametrize(
+    ("selection", "key", "sql"),
+    [
+        ("amount", "-amount", "-`s0`.`amount`"),
+        ("amount", "amount + 1", "`s0`.`amount` + 1"),
+        ("fee = amount * 2", "fee", "2"),
+    ],
+)
+def test_integer_order_requires_an_exact_sqlite_range(
+    tmp_path: Path, selection: str, key: str, sql: str
+) -> None:
+    body = f"query result:\n    from orders\n    select id, {selection}\n    order by {key} desc, id\n"
+    status, document = emit(tmp_path / "bounded", body, _ranges(amount=(-10, 10)))
+    assert status == "VERIFIED", document
+    assert document["sql"].endswith(
+        f" ORDER BY {sql} DESC NULLS FIRST, `s0`.`id` ASC NULLS LAST"
+    )
+    status, document = emit(tmp_path / "wide", body)
+    assert status == "BLOCKED" and "sql" not in document
+    assert details(document) == [("PIE-B1004", "int_arithmetic_range_proof_missing")]

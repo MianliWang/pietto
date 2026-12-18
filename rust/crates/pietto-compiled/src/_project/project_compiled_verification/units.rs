@@ -324,6 +324,8 @@ pub fn verify_compiled_result_unit(
             "RESULT_ORDER",
         )?;
         for (position, (item, described)) in order.items.iter().zip(ordering.iter()).enumerate() {
+            let integer_key =
+                pietto_emit::_project::project_sql_emission_results::compiled_order_key(described)?;
             let described = items(described)?;
             let read = cx.rec(get(&described, 0)?)?;
             let port = cx.port(addr(read.get("port")?)?)?;
@@ -340,6 +342,7 @@ pub fn verify_compiled_result_unit(
                     && port_is(&item.port, port)
                     && ref_is(&item.read.terminal, &port.r#ref)
                     && item.read.name == column_name(i)?
+                    && item.integer_key == integer_key
                     && str_is(get(&described, 1)?, &item.direction)
                     && item.nulls.is_none(),
                 "RESULT_ORDER_ITEM",

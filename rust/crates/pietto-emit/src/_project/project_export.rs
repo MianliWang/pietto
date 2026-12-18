@@ -190,6 +190,10 @@ pub fn order_keys(artifact: &EmissionArtifactBase) -> (Option<Vec<(String, Strin
     let stage = &body.scan.body;
     let mut keys = Vec::new();
     for key in &order.items {
+        // A computed key's read names the operand, not the value used to sort.
+        if key.integer_key.is_some() {
+            return (None, limit);
+        }
         let found: Vec<&str> = (body.columns.iter())
             .filter_map(|column| match column {
                 R::ResultColumn(c) => same_value(stage, &c.read, &key.read).then_some(&*c.label),

@@ -363,8 +363,8 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "duckdb_order_not_admitted",
-        "order by source fields or selected outputs, such as order by total desc; computed keys \
-         are not available on DuckDB",
+        "order by a source field or selected output. For a simple Int key, \
+         select amount and use order by -amount",
     ),
     (
         "duckdb_text_literal_nul_not_admitted",

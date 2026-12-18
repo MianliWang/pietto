@@ -1683,8 +1683,9 @@ pub fn ast_rules_hold(
                 return false;
             };
             let E::SQLiteWindow(w) = &result.value else {
-                return ast.qualify.is_some()
-                    && matches!(result.value, E::SQLiteColumn(_))
+                return ((ast.qualify.is_some() && matches!(result.value, E::SQLiteColumn(_)))
+                    || (ast.qualify.is_none()
+                        && matches!(result.value, E::SQLiteArithmetic(_) | E::SQLiteNegative(_))))
                     && k.descending.is_some()
                     && k.collate == text(&result.value);
             };

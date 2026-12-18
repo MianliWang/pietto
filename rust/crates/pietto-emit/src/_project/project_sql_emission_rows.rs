@@ -3485,6 +3485,9 @@ impl<'a> CellWalk<'a> {
         };
         let mut keys: Vec<Option<&Value>> = vec![];
         for entry in ordering {
+            if super::project_sql_emission_results::compiled_order_key(entry)?.is_some() {
+                return Ok(false);
+            }
             let [item, _] = items(entry)? else {
                 return Err(SchemaError::Python("ValueError"));
             };
@@ -5128,6 +5131,9 @@ pub fn mysql_compiled_float_statement(
         }
     }
     for entry in order {
+        if super::project_sql_emission_results::compiled_order_key(entry)?.is_some() {
+            return empty();
+        }
         let [key, _] = items(entry)? else {
             return Err(SchemaError::Python("ValueError"));
         };
@@ -7278,6 +7284,9 @@ pub fn _mysql_s03_compiled(
         let mut order = vec![];
         let mut ordered = vec![];
         for entry in items(result.get("ordering")?)? {
+            if super::project_sql_emission_results::compiled_order_key(entry)?.is_some() {
+                return empty();
+            }
             let [item, way] = items(entry)? else {
                 return Err(SchemaError::Python("ValueError"));
             };

@@ -2541,6 +2541,12 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
                 w.syntax(", ", "order_separator", &reference)?;
             }
             let start = w.offset;
+            let operation = item
+                .integer_key
+                .map(|op| resulting::key_tokens(op, w.family()));
+            if let Some((before, _, _)) = &operation {
+                w.syntax(before, "order_math_open", &reference)?;
+            }
             w.identifier(alias, "order_scope", &Subject::from(&item.port.plan_ref()))?;
             w.syntax(".", "order_qualifier", &reference)?;
             w.identifier(
@@ -2548,6 +2554,18 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &RowResultBody) -> Raises<()> {
                 "order_column",
                 &Subject::from(&item.read.terminal),
             )?;
+            if let Some((_, literal, after)) = operation {
+                if let Some((operator, amount)) = literal {
+                    w.syntax(&operator, "order_math_operator", &reference)?;
+                    w.emit(
+                        &amount.to_string(),
+                        "literal",
+                        "order_math_value",
+                        &reference,
+                    )?;
+                }
+                w.syntax(&after, "order_math_close", &reference)?;
+            }
             w.syntax(
                 &format!(" {}", direction(&item.direction)?),
                 "order_direction",

@@ -602,6 +602,7 @@ pub fn order_with_first_direction(order: &ResultOrder, direction: &str) -> Arc<R
     let mut items = order.items.clone();
     let first = &items[0];
     items[0] = Arc::new(ResultOrderItem {
+        integer_key: first.integer_key,
         position: first.position,
         item: first.item.clone(),
         expression: first.expression.clone(),
@@ -1253,7 +1254,7 @@ graftable! {
     pietto_emit::_project::project_sql_emission_ast::RowBody { definition, block, index, scan, columns, terminals, predicate, r#final, symbol, cte_columns, aggregation, window, laterals }
     pietto_emit::_project::project_sql_emission_results::ResultDistinct { distinct, boundary, fields }
     pietto_emit::_project::project_sql_emission_results::ResultOrder { order, boundary, carrier, items }
-    pietto_emit::_project::project_sql_emission_results::ResultOrderItem { position, item, expression, r#use, port, read, direction, nulls, carrier }
+    pietto_emit::_project::project_sql_emission_results::ResultOrderItem { position, item, expression, r#use, port, read, direction, nulls, carrier, integer_key }
     pietto_emit::_project::project_sql_emission_results::ResultLimit { limit, boundary, value }
     pietto_emit::_project::project_sql_emission_results::RowResultUse { body, boundary, symbol }
     pietto_emit::_project::project_sql_emission_results::RowResultBody { definition, boundaries, index, scan, columns, terminals, distinct, order, limit, r#final, symbol, cte_columns, predicate, aggregation, window, ordinal }

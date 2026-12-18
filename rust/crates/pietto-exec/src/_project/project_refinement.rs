@@ -446,6 +446,24 @@ pub fn _live_shape(
     if _computed_group_key(artifact)? {
         return Err(Raised::value_error("PUBLIC_R2_COMPUTED_GROUP_KEY"));
     }
+    // R2 carries a projected column as the order coordinate. Substituting
+    // its input for an operation such as -id would change the page order.
+    for (address, record) in records {
+        if address.kind == "result" {
+            let ordering = record.get("ordering").map_err(schema_raised)?;
+            let entries = ordering
+                .tuple()
+                .ok_or_else(|| Raised::value_error("COMPILED_RESULT_ORDER"))?;
+            for entry in entries {
+                if pietto_emit::_project::project_sql_emission_results::compiled_order_key(entry)
+                    .map_err(schema_raised)?
+                    .is_some()
+                {
+                    return Err(Raised::value_error("PUBLIC_R2_UNQUALIFIED_FORM"));
+                }
+            }
+        }
+    }
     if records.keys().any(|address| address.kind == "values") {
         // A fixed VALUES row has no source position or token column, so no recovery coordinate
         // can identify it, even beside a physical source.

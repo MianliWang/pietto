@@ -420,6 +420,9 @@ pub struct ResultOrderItem {
     pub direction: String,
     pub nulls: Option<String>,
     pub carrier: String,
+    /// A direct operation on the carried Int. Reading a computed projection
+    /// already gives its final value, so that case has no operation here.
+    pub integer_key: Option<IntKey>,
 }
 impl ResultOrderItem {
     /// py: line 274
@@ -877,6 +880,132 @@ pub fn _same_order_expression(
     }
 }
 
+pub use pietto_project_core::_project::project_final_outputs::ProjectIntKey as IntKey;
+
+/// Preserve the original two-field record for a plain port. The only
+/// additional fields are structural operators and unsigned Int literals.
+/// No source text or new bind slot is needed to replay the order.
+pub fn compiled_order_key(entry: &Value) -> _Compiled<Option<IntKey>> {
+    use pietto_project_base::_project::project_compiled_schema::CompiledError;
+    let reject = || SchemaError::Compiled(CompiledError::new("COMPILED_RESULT_ORDER"));
+    match entry.tuple() {
+        Some([_, _]) => Ok(None),
+        Some([_, _, Value::Str(op)]) if op == "negate" => Ok(Some(IntKey::Negate)),
+        Some([_, _, Value::Str(op), Value::Int(n)]) if *n >= 0 => {
+            let token = match op.as_str() {
+                "+" => "+",
+                "-" => "-",
+                "*" => "*",
+                _ => return Err(reject()),
+            };
+            Ok(Some(IntKey::Binary(token, *n)))
+        }
+        _ => Err(reject()),
+    }
+}
+
+pub(super) fn key_tokens(
+    op: IntKey,
+    family: &str,
+) -> (&'static str, Option<(String, i64)>, String) {
+    let ty = if family == "postgres" {
+        "BIGINT"
+    } else {
+        "SIGNED"
+    };
+    let close = format!(" AS {ty}))");
+    match op {
+        IntKey::Negate => ("(-CAST(", None, close),
+        IntKey::Binary(op, n) => ("(CAST(", Some((format!(" AS {ty}) {op} CAST("), n)), close),
+    }
+}
+
+/// Locate the unique typed leaf of the authored key. Its port must have
+/// survived the projection. A missing or duplicate binding is not evidence.
+pub fn bound_int_key<'a>(
+    ast: &pietto_ast::ast_nodes::Ast,
+    plan: &'a ProjectSQLPlan,
+    item: &ProjectSQLOrderItem,
+) -> Option<(IntKey, &'a Arc<ProjectSQLOrderUse>)> {
+    use pietto_ast::ast_nodes::Expr;
+    use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
+    let [input] = item.uses.as_slice() else {
+        return None;
+    };
+    let (op, read) = IntKey::parse(ast, item.source.expression)?;
+    if !plan.let_values.is_empty()
+        || !plan.expression_block_uses.is_empty()
+        || plan.sources.len() != 1
+        || !plan.joins.is_empty()
+        || !plan.aggregations.is_empty()
+        || !plan.distincts.is_empty()
+        || !plan.windows.is_empty()
+        || !plan.collects.is_empty()
+        || !plan.captures.is_empty()
+        || !plan.set_bodies.is_empty()
+        || !plan.values_bodies.is_empty()
+        || !Arc::ptr_eq(&item.value, &item.expression)
+    {
+        return None;
+    }
+    let same = |a: &Arc<Ref>, b: &Arc<Ref>| Arc::ptr_eq(a, b);
+    let node = |r: &Arc<Ref>| {
+        plan.order_expressions
+            .get(usize::try_from(r.position).ok()?)
+            .filter(|e| {
+                same(&e.r#ref, r)
+                    && same(&e.item, &item.r#ref)
+                    && e.value_type.kind == ValueTypeKind::Known
+                    && e.value_type.resolved_type.kind == TypeKind::Builtin
+                    && e.value_type.resolved_type.name == "Int"
+            })
+    };
+    let root = node(&item.expression)?;
+    if root.r#use.is_some() || root.expression != item.source.expression {
+        return None;
+    }
+    let first = node(root.operands.first()?)?;
+    if !first.operands.is_empty() || first.expression != read || !same(first.r#use.as_ref()?, input)
+    {
+        return None;
+    }
+    match (root.operands.as_slice(), op, item.source.expression) {
+        ([_], IntKey::Negate, _) => (),
+        ([_, r], IntKey::Binary(..), Expr::BinaryExpr(b)) => {
+            let literal = node(r)?;
+            if !literal.operands.is_empty()
+                || literal.r#use.is_some()
+                || literal.expression != ast.get(b).right
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let usage = plan.order_uses.get(usize::try_from(input.position).ok()?)?;
+    if !same(&usage.r#ref, input)
+        || !same(&usage.item, &item.r#ref)
+        || usage.source.expression != read
+        || usage.ports.len() != 1
+        || usage.requirement.is_some()
+    {
+        return None;
+    }
+    let visible = plan.projections.iter().any(|p| {
+        let Some(e) = usize::try_from(p.expression.position)
+            .ok()
+            .and_then(|i| plan.expressions.get(i))
+        else {
+            return false;
+        };
+        _same_order_expression(ast, e.expression(), read)
+    });
+    if !visible {
+        return None;
+    }
+    Some((op, usage))
+}
+
 /// py: `_project/project_sql_emission_results.py:569`
 /// Require each computed-key leaf to have a visible result-scope port.
 pub fn _computed_order_inputs_visible(
@@ -929,6 +1058,7 @@ pub fn build_result_body(
 ) -> Result<Arc<RowResultBody>, Arc<crate::_project::project_sql_emission_contract::Blocker>> {
     use crate::_project::project_sql_emission_ast::{RowColumn, problem};
     use crate::_project::project_sql_emission_nested::{self as nested, GroupColumn};
+    use crate::_project::project_sql_emission_rows as rows;
     use crate::_project::project_sql_emission_scopes::Terminal;
     use pietto_ast::ast_nodes::{Definition as D, LiteralValue as V};
     use pietto_plan::_project::project_sql_plan_results::ProjectSQLResultPortKey as Key;
@@ -1258,12 +1388,25 @@ pub fn build_result_body(
                             location,
                         );
                     };
-                    let (r#use, port) = match root
+                    let (r#use, port, integer_key) = match root
                         .r#use
                         .as_ref()
                         .filter(|_| root.operands.is_empty())
                     {
                         Some(use_ref) => {
+                            if !rows::extended_expressions(&request.family)
+                                && matches!(
+                                    item.source.source,
+                                    pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource::ProjectModuleSelectFact(_)
+                                )
+                            {
+                                return problem(
+                                    "PIE-B1003",
+                                    "order_expression_requires_established_port",
+                                    &item.r#ref,
+                                    location,
+                                );
+                            }
                             let Some(r#use) = uses.get(&by_ref(use_ref)).filter(|u| {
                                 Arc::ptr_eq(&u.item, &item.r#ref)
                                     && Arc::ptr_eq(&u.scope, &boundary.r#ref)
@@ -1285,7 +1428,7 @@ pub fn build_result_body(
                                     location,
                                 );
                             };
-                            (Some((*r#use).clone()), port)
+                            (Some((*r#use).clone()), port, None)
                         }
                         None => {
                             let refused = "order_expression_requires_established_port";
@@ -1311,10 +1454,20 @@ pub fn build_result_body(
                                 })
                                 .map(|(position, _)| position)
                                 .collect();
-                            let [only] = matches[..] else {
+                            if let [only] = matches[..] {
+                                (None, inputs[only].clone(), None)
+                            } else if matches.is_empty()
+                                && rows::extended_expressions(&request.family)
+                                && !inline
+                                && r#final
+                                && let Some((operation, usage)) = bound_int_key(ast, &plan, item)
+                                && Arc::ptr_eq(&usage.scope, &boundary.r#ref)
+                                && let Some(port) = bound_port(usage, &inputs)
+                            {
+                                (Some(usage.clone()), port, Some(operation))
+                            } else {
                                 return problem("PIE-B1003", refused, &item.r#ref, location);
-                            };
-                            (None, inputs[only].clone())
+                            }
                         }
                     };
                     let read = origin[&by_ref(&port.r#ref)].1.clone();
@@ -1359,6 +1512,7 @@ pub fn build_result_body(
                         );
                     }
                     realized.push(Arc::new(ResultOrderItem {
+                        integer_key,
                         position: position as i64,
                         item: (*item).clone().into(),
                         expression: (*root).clone().into(),
@@ -1908,6 +2062,11 @@ pub fn build_compiled_result_body(
     {
         return fail("COMPILED_STATIC_LIMIT");
     }
+    let r#final = match item(record.get("layout")?, 3)? {
+        Value::Bool(value) => *value,
+        // shortcut: Python keeps any value as `final`; the verified layout holds a bool.
+        _ => return Err(SchemaError::Python("TypeError")),
+    };
     let ordering = items(record.get("ordering")?)?;
     if order_reads.len() != ordering.len() {
         return fail("COMPILED_ORDER_INVENTORY");
@@ -1982,6 +2141,11 @@ pub fn build_compiled_result_body(
             if !order_admitted(&request.family, realization) {
                 return fail("COMPILED_ORDER_DOMAIN");
             }
+            let integer_key = compiled_order_key(described)?;
+            if integer_key.is_some() && (realization.tag != "Int" || distinct.is_some() || !r#final)
+            {
+                return fail("COMPILED_ORDER_DOMAIN");
+            }
             let order_item = boundary("result_order_item", position, None);
             let record_port = rec(records, item(described, 0)?)?.get("port")?;
             let expression = boundary("result_order_expression", position, None);
@@ -1991,6 +2155,7 @@ pub fn build_compiled_result_body(
                 .and_then(|address| plan.ports.get(address))
                 .ok_or(SchemaError::Python("KeyError"))?;
             ordered.push(Arc::new(ResultOrderItem {
+                integer_key,
                 position,
                 item: OrCompiled::Compiled(order_item),
                 expression: OrCompiled::Compiled(expression),
@@ -2091,11 +2256,6 @@ pub fn build_compiled_result_body(
         // zip(strict=True) raises once the shorter side is exhausted.
         return Err(SchemaError::Python("ValueError"));
     }
-    let r#final = match item(record.get("layout")?, 3)? {
-        Value::Bool(value) => *value,
-        // shortcut: Python keeps any value as `final`; the verified layout holds a bool.
-        _ => return Err(SchemaError::Python("TypeError")),
-    };
     let body = RowResultBody {
         definition: definition.clone(),
         boundaries: boundaries.into_iter().map(OrCompiled::Compiled).collect(),

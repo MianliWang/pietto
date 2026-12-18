@@ -95,6 +95,7 @@ pub fn _completed_order_facts(
                     crate::_project::project_joined_aggregation::_mode(ast, &definition),
                     &facts.clause_dependencies,
                     &facts.window_outputs,
+                    &facts.select_facts,
                     &[],
                 );
                 (

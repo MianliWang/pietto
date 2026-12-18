@@ -371,6 +371,60 @@ struct Refs<'a> {
 }
 
 impl<'a> Refs<'a> {
+    /// Projection and ORDER can carry separate copies of one field. Compare
+    /// the input port of the same row use, never the generated column label.
+    fn order_input(&self, row: &Record, read: &Record) -> R<Option<&'a Address>> {
+        let port = self.one(read.get("port")?, &["port"])?;
+        let value = at(self.records, port.get("source")?)?;
+        if value.address.kind != "read" || value.get("use")? != row.get("use")? {
+            return Ok(None);
+        }
+        Ok(value.get("port")?.address())
+    }
+
+    fn integer_order_inputs(
+        &self,
+        row: &Record,
+        projection: &[&Record],
+    ) -> R<HashSet<&'a Address>> {
+        let mut sources = 0;
+        for record in self.records.values() {
+            match record.address.kind.as_str() {
+                "source" => sources += 1,
+                "result" if truthy(record.get("distinct")?) => {
+                    return fail("COMPILED_RESULT_ORDER");
+                }
+                "row" if is(record.get("stage")?, "let") => return fail("COMPILED_RESULT_ORDER"),
+                "join"
+                | "aggregate"
+                | "window"
+                | "values"
+                | "set"
+                | "expression_block_use"
+                | "capture_use"
+                | "table_function"
+                | "unnest" => return fail("COMPILED_RESULT_ORDER"),
+                "operation"
+                    if record
+                        .get("operator")?
+                        .is_pair(COLLECT_OPERATOR.0, COLLECT_OPERATOR.1) =>
+                {
+                    return fail("COMPILED_RESULT_ORDER");
+                }
+                _ => {}
+            }
+        }
+        let mut inputs = HashSet::new();
+        if sources == 1 {
+            for read in projection {
+                if let Some(input) = self.order_input(row, read)? {
+                    inputs.insert(input);
+                }
+            }
+        }
+        Ok(inputs)
+    }
+
     fn one(&self, item: &Value, kinds: &[&str]) -> R<&'a Record> {
         match item.address() {
             Some(a) if kinds.contains(&a.kind.as_str()) => self
@@ -2206,7 +2260,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         && producer.get("owner")? == get("owner")?,
                     "RESULT_PROJECTION",
                 )?;
-                refs.all(get("projection")?, &["read"])?;
+                let projection = refs.all(get("projection")?, &["read"])?;
                 let outputs = refs.all(get("outputs")?, &["port"])?;
                 let mut sources = Vec::new();
                 for p in &outputs {
@@ -2218,12 +2272,29 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         && get("ordering")?.tuple().is_some(),
                     "RESULT_COLUMNS",
                 )?;
+                let mut visible = None;
                 for item in get("ordering")?.tuple().unwrap_or_default() {
-                    match item.tuple() {
-                        Some([read, direction]) if is_in(direction, &["asc", "desc"]) => {
-                            refs.one(read, &["read"])?;
-                        }
-                        _ => return fail("COMPILED_RESULT_ORDER"),
+                    let Some([read, direction, ..]) = item.tuple() else {
+                        return fail("COMPILED_RESULT_ORDER");
+                    };
+                    need(is_in(direction, &["asc", "desc"]), "RESULT_ORDER")?;
+                    let key =
+                        pietto_emit::_project::project_sql_emission_results::compiled_order_key(
+                            item,
+                        )?;
+                    let read = refs.one(read, &["read"])?;
+                    if key.is_some() {
+                        let inputs = match &visible {
+                            Some(inputs) => inputs,
+                            None => {
+                                visible.insert(refs.integer_order_inputs(producer, &projection)?)
+                            }
+                        };
+                        need(
+                            refs.order_input(producer, read)?
+                                .is_some_and(|input| inputs.contains(input)),
+                            "RESULT_ORDER",
+                        )?;
                     }
                 }
                 let limit = get("limit")?;

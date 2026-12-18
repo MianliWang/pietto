@@ -728,7 +728,10 @@ pub fn composition_order(
     use crate::_project::project_sql_plan_aggregation::composition_fact;
     use crate::_project::project_sql_plan_windows::StageKey as K;
     let Some(aggregate) = aggregate else {
-        return Ok(false);
+        return Ok(matches!(
+            r#use.item.source,
+            pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource::ProjectModuleSelectFact(_)
+        ));
     };
     let key = order_key(r#use, Some(aggregate))?;
     crate::_project::project_sql_plan::strict_zip(&[
@@ -777,6 +780,7 @@ pub fn selected_targets(
                 Some(AnyFact::ProjectAggregateCompositionResultFact(_)) => {
                     vec![T::SelectItem(selection.item)]
                 }
+                None => vec![T::SelectItem(selection.item)],
                 _ => Vec::new(),
             })
             .collect());

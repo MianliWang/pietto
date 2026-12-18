@@ -1046,3 +1046,87 @@ def test_mixed_window_definitions_keep_their_own_origins_and_ports(target, body)
 
 
 WINDOW = {"window": object()}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("key", ["-i", "i + 1", "i - 1", "i * 2"])
+def test_visible_integer_order_key_preserves_the_projection(target, key):
+    body = f"query result:\n    from rows\n    select rid, i\n    order by {key} desc, rid\n"
+    emitted = _build(_widths_item(target, body))
+    sql = _sql(emitted)
+    assert [column["label"] for column in emitted["columns"]] == ["rid", "i"]
+    assert emitted["columns"][1]["nullable"] is True
+    assert (
+        emitted["columns"][1]["representation"]["storage"]["kind"]
+        == WIDTH_KINDS[target, 32]
+    )
+    quote, width = ('"', "BIGINT") if target == "postgres" else ("`", "SIGNED")
+    field = f"{quote}t0{quote}.{quote}c2{quote}"
+    operand = f"CAST({field} AS {width})"
+    expression = (
+        f"(-{operand})"
+        if key == "-i"
+        else f"({operand} {key[2]} CAST({key[-1]} AS {width}))"
+    )
+    assert sql.endswith(
+        f" ORDER BY {expression} DESC, {quote}t0{quote}.{quote}c3{quote} ASC"
+    )
+    probe.decode_public(probe.encoded(emitted))
+    # A width substitution preserves the byte ranges but invalidates the proof.
+    emitted["sql"] = sql.replace(operand, f"CAST({field} AS DOUBLE)")
+    with pytest.raises(ValueError):
+        probe.decode_public(probe.encoded(emitted))
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_projected_order_name_reuses_the_selected_literal_slot(target):
+    body = "query result:\n    from rows\n    select fee = id + 1\n    order by fee\n"
+    document = _build(probe.parameterized_fixture(target, body, "bind_safe_literals"))
+    sql = _sql(document)
+    assert len(document["fixed_values"]) == len(document["parameter_uses"]) == 1
+    assert sql.count("$1" if target == "postgres" else "?") == 1
+    assert sql.split(" ORDER BY ")[1].endswith(" ASC")
+    probe.decode_public(probe.encoded(document))
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("selection", "key", "code"),
+    [
+        ("rid", "i + 1", "PIE-B1003"),
+        ("rid, i", "i + rid", "PIE-B1003"),
+        ("rid, i", "i + 1 + 2", "PIE-B1003"),
+        ("rid, i = -i", "i", "PIE-S2102"),
+        ("rid, fee = i + 1", "-fee", "PIE-S2102"),
+    ],
+)
+def test_computed_order_refuses_missing_or_ambiguous_reads(
+    target, selection, key, code
+):
+    body = f"query result:\n    from rows\n    select {selection}\n    order by {key}\n"
+    document = _build(_widths_item(target, body))
+    assert "sql" not in document and _refusal(document)[0][0] == code
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_order_alias_does_not_rebind_a_computed_let(target):
+    body = (
+        "query result:\n    from rows\n    let cost = i + 1\n"
+        "    select rid, fee = cost + 1\n    order by fee\n"
+    )
+    document = _build(_widths_item(target, body))
+    assert "sql" not in document and _refusal(document)[0][0] == "PIE-B1003"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_structural_order_literal_does_not_claim_a_where_slot(target):
+    body = (
+        "query result:\n    from rows\n    where id > 5\n"
+        "    select id\n    order by id + 1\n"
+    )
+    document = _build(probe.parameterized_fixture(target, body, "bind_safe_literals"))
+    sql = _sql(document)
+    assert len(document["fixed_values"]) == len(document["parameter_uses"]) == 1
+    assert "CAST(1 AS " in sql.split(" ORDER BY ")[1]
+    assert sql.count("$1" if target == "postgres" else "?") == 1
+    probe.decode_public(probe.encoded(document))

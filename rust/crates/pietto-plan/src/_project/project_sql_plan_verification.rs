@@ -7541,6 +7541,43 @@ pub fn _order_input_linkage(
                 }
                 vec![item.expression.raw()]
             }
+            S::ProjectModuleSelectFact(s) => {
+                let Root::ProjectModuleRelationSemanticFacts(facts) = &source_root else {
+                    return Ok(false);
+                };
+                let Some(Rows::ProjectSQLRowAuthority(rows)) = rows else {
+                    return Ok(false);
+                };
+                let Expr::NameExpr(name) = item.expression else {
+                    return Ok(false);
+                };
+                let name = &ast.get(name).name;
+                use pietto_project_core::_project::project_final_outputs::ProjectIntKey;
+                let Some(ty) = ProjectIntKey::projected_type(ast, s) else {
+                    return Ok(false);
+                };
+                let Some(index) = usize::try_from(s.selected_output_ordinal).ok() else {
+                    return Ok(false);
+                };
+                if !Arc::ptr_eq(&s.owner, &owner)
+                    || s.output_name.as_ref() != Some(name)
+                    || !rows
+                        .selections
+                        .get(index)
+                        .is_some_and(|x| Arc::ptr_eq(x, s))
+                    || !facts
+                        .select_facts
+                        .get(index)
+                        .is_some_and(|x| Arc::ptr_eq(x, s))
+                    || rows.input_schema.fields.contains_key(name)
+                    || !rows.let_scope.bindings.is_empty()
+                    || rows.let_scope.value_types.contains_key(name)
+                    || *ty != *item.value_type
+                {
+                    return Ok(false);
+                }
+                vec![item.expression.raw()]
+            }
             S::ProjectModuleClauseDependencyFact(s) => {
                 let dependencies = match &source_root {
                     Root::ProjectConcreteJoinedQualify(_) => return Ok(false),
@@ -7583,6 +7620,18 @@ pub fn _order_input_linkage(
             }
             let resolution = &r#use.resolution;
             match source {
+                S::ProjectModuleSelectFact(s) => {
+                    let Res::ProjectModuleSelectFact(verified) = resolution else {
+                        return Ok(false);
+                    };
+                    if !Arc::ptr_eq(verified, s)
+                        || !r#use.target.is(&T::SelectItem(s.item))
+                        || !r#use.determination_target.is(&T::SelectItem(s.item))
+                        || !Arc::ptr_eq(&r#use.value_type, &item.value_type)
+                    {
+                        return Ok(false);
+                    }
+                }
                 S::ProjectNoJoinScalarExpression(s) => {
                     let Res::ProjectModuleOrderReferenceFact(resolution) = resolution else {
                         return Ok(false);

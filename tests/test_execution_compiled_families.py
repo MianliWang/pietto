@@ -120,7 +120,7 @@ def test_mysql_expressions_ignore_unrelated_source_text(tmp_path, form):
     changed = _paired_compile(directory, kind=_kind(form), policy=policy)
     assert changed.status == "VERIFIED", changed.document
     assert json.loads(changed.document)["sql"] == json.loads(base.document)["sql"]
-    _assert_mysql_replays(directory, _kind(form), "q16", policy)
+    _assert_replays(directory, _kind(form), "q16", policy)
 
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
@@ -132,7 +132,7 @@ def test_mysql_round_replays_signed_literal_operands(tmp_path, policy):
     )
     probe.write_case(tmp_path, source)
     (tmp_path / "contract.json").write_bytes(probe.encoded(contract))
-    _assert_mysql_replays(tmp_path, "query", "result", policy)
+    _assert_replays(tmp_path, "query", "result", policy)
 
 
 @pytest.mark.parametrize(
@@ -145,14 +145,10 @@ def test_mysql_join_frame_and_statistics_replay(tmp_path, variant, policy):
     source, contract = probe.mysql_analytics(variant)
     probe.write_case(tmp_path, source)
     (tmp_path / "contract.json").write_bytes(probe.encoded(contract))
-    _assert_mysql_replays(tmp_path, "query", "result", policy)
+    _assert_replays(tmp_path, "query", "result", policy)
 
 
 def test_mysql_statistics_recheck_the_input_type_on_bundle_load(tmp_path):
-    import hashlib
-
-    from pietto import execution
-
     import _pietto_sql_emission as probe
 
     # Both aggregates would expose a nullable Float. Only AVG accepts this
@@ -168,9 +164,162 @@ def test_mysql_statistics_recheck_the_input_type_on_bundle_load(tmp_path):
     contract = probe.aggregate_fixture("mysql", "X_aggregate_grouped", "hidden")
     probe.write_case(tmp_path, source)
     (tmp_path / "contract.json").write_text(contract["contract"], encoding="utf-8")
-    bundle = _assert_mysql_replays(tmp_path, "query", "result", "preserve")
-    assert bundle.payload.count(b'"avg"') == 1
-    payload = bundle.payload.replace(b'"avg"', b'"stddev"')
+    _, bundle = _assert_replays(tmp_path, "query", "result", "preserve")
+    _reject_change(bundle, b'"avg"', b'"stddev"', "COMPILED_AGGREGATE_ARGUMENT")
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    "projection,key,change",
+    [
+        ("id", "-id", (b'"negate"', b'"abs"')),
+        ("id", "id + 1", (b'"+",1]', b'"+",-1]')),
+        ("id", "id * 0", (b'"*",0]', b'"/",0]')),
+        ("fee = id", "fee", None),
+        ("fee = id + 1", "fee", None),
+    ],
+)
+def test_integer_order_survives_bundle_replay(
+    tmp_path, target, policy, projection, key, change
+):
+    import _pietto_sql_emission as probe
+
+    body = (
+        f"query result:\n    from rows\n    select {projection}\n    order by {key}\n"
+    )
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", policy, target)
+    slots = ("Int",) if projection == "fee = id + 1" and policy == "bind-safe" else ()
+    assert query.slots == slots
+    assert len(json.loads(query.emission)["fixed_values"]) == len(slots)
+    if change:
+        # Dropping the operation would turn the key back into a bare read.
+        # The loader must also reject an invalid operation under a matching pin.
+        _reject_change(bundle, *change, "COMPILED_RESULT_ORDER")
+    elif projection == "fee = id + 1":
+        # A selected calculation is a valid alias, never a direct field
+        # on which a second arithmetic order key can be replayed.
+        _reject_change(
+            bundle, b',"asc"]]', b',"asc","negate"]]', "COMPILED_RESULT_ORDER"
+        )
+    if target == "mysql" or change:
+        source = json.loads(item["contract"])["sources"][0]
+        _assert_order_unqualified(tmp_path, query, bundle, source)
+
+
+def test_integer_order_replay_checks_upstream_distinct(tmp_path):
+    import _pietto_sql_emission as probe
+
+    body = """table deduped:
+    from rows
+    select distinct id
+query result:
+    from deduped
+    select id
+    order by id
+"""
+    item = probe.parameterized_fixture("postgres", body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _, bundle = _assert_replays(tmp_path, "query", "result", "preserve", "postgres")
+    _reject_change(bundle, b',"asc"]]', b',"asc","negate"]]', "COMPILED_RESULT_ORDER")
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_repeated_order_expression_shares_the_selected_slot(tmp_path, target):
+    """A replacement such as -3 must affect both the output and its order."""
+    import _pietto_sql_emission as probe
+
+    body = """query result:
+    from rows
+    select id, fee = id * 0
+    order by id * 0, id desc
+"""
+    item = probe.parameterized_fixture(target, body, "bind_safe_literals")
+    _, emitted = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    query, _ = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
+    assert query.emission == emitted and query.slots == ("Int",)
+    sql = json.loads(emitted)["sql"]
+    projection, order = sql.split(" ORDER BY ")
+    key = order.split(" ASC, ")[0]
+    label = '"fee"' if target == "postgres" else "`fee`"
+    assert f"{key} AS {label}" in projection
+    assert sql.count(" * ") == 1
+    assert sql.count("$1" if target == "postgres" else "?") == 1
+
+
+def _assert_order_unqualified(tmp_path, query, bundle, source):
+    """Both R2 entry points must reject the form before opening the workspace."""
+    from pietto import execution
+
+    namespace = source["relation"]["namespace"]
+    if query.dialect == "mysql":
+        access = execution.MySQLAccess(
+            "mysql.example.test", 3306, namespace, "reader", "pw", "/ca.pem", "reader"
+        )
+        premise = execution.MySQLDeploymentPremise((namespace,))
+    else:
+        access = execution.PostgresAccess(
+            "postgres.example.test", 5432, "db", "reader", "pw"
+        )
+        premise = execution.PostgresDeploymentPremise((namespace, "pg_catalog"))
+    requirement = execution.R2SourceInput(
+        namespace,
+        source["relation"]["name"],
+        "provider",
+        "v1",
+        "r1",
+        namespace,
+        "registry",
+        "SELECT 1",
+        (source["fields"][0]["column"],),
+        "reader",
+        "retained",
+    )
+    workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
+    request = dict(
+        source_requirements=(requirement,),
+        operation=execution.new_operation(),
+        route=query.dialect + "_rows",
+        access=access,
+        premise=premise,
+        limits=execution.ExecutionLimits(),
+    )
+    with pytest.raises(execution.RequestRejected) as save:
+        execution.save_recoverable(workspace, query, **request)
+    with pytest.raises(execution.RequestRejected) as restore:
+        execution.recover(
+            workspace,
+            job="job-" + "1" * 32,
+            generation="gen-" + "2" * 32,
+            checkpoint=None,
+            query=query,
+            expected_pin=bundle.pin,
+            accepted_producer=bundle.producer,
+            accepted_compatibility=bundle.compatibility,
+            purpose="replay",
+            seconds=60,
+            **request,
+        )
+    for refusal in (save, restore):
+        assert (refusal.value.code, refusal.value.detail) == (
+            "PIE-R1004",
+            "PUBLIC_R2_UNQUALIFIED_FORM",
+        )
+
+
+def _reject_change(bundle, old, new, detail):
+    import hashlib
+
+    from pietto import execution
+
+    assert bundle.payload.count(old) == 1
+    payload = bundle.payload.replace(old, new)
     pin = hashlib.sha256(
         b"pietto.compiled-execution.content.v1\0"
         + len(payload).to_bytes(8, "big")
@@ -183,10 +332,10 @@ def test_mysql_statistics_recheck_the_input_type_on_bundle_load(tmp_path):
             accepted_producer=bundle.producer,
             accepted_compatibility=bundle.compatibility,
         )
-    assert error.value.detail == "COMPILED_AGGREGATE_ARGUMENT"
+    assert error.value.detail == detail
 
 
-def _assert_mysql_replays(directory, kind, name, policy):
+def _assert_replays(directory, kind, name, policy, target="mysql"):
     from pietto import execution
 
     query = execution.compile_query(
@@ -194,7 +343,7 @@ def _assert_mysql_replays(directory, kind, name, policy):
         module="main.pietto",
         kind=kind,
         name=name,
-        dialect="mysql",
+        dialect=target,
         emission_contract="contract.json",
         literal_policy=policy,
     )
@@ -205,5 +354,6 @@ def _assert_mysql_replays(directory, kind, name, policy):
         accepted_producer=bundle.producer,
         accepted_compatibility=bundle.compatibility,
     )
+    assert loaded.slots == query.slots
     assert execution.export_bundle(loaded).payload == bundle.payload
-    return bundle
+    return query, bundle

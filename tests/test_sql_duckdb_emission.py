@@ -1442,8 +1442,8 @@ B2_SUGGESTIONS = {
         " amount >= min_amount and note is not None"
     ),
     "duckdb_order_not_admitted": (
-        "order by source fields or selected outputs, such as order by total"
-        " desc; computed keys are not available on DuckDB"
+        "order by a source field or selected output. For a simple Int key,"
+        " select amount and use order by -amount"
     ),
     "duckdb_text_literal_nul_not_admitted": (
         "remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text"
@@ -2569,3 +2569,81 @@ table result:
     assert int(previous["representation"]["domain"]["max"]) >= 5000
     assert lowest["representation"]["domain"] == low["representation"]["domain"]
     assert average["representation"]["storage"]["kind"] == "arrow_float64"
+
+
+@pytest.mark.parametrize(
+    ("predicate", "operator"),
+    [
+        ("-amount > 3", "-"),
+        ("3 < amount + 1", "+"),
+        ("amount - 1 <= 3", "-"),
+        ("amount * 2 >= 3", "*"),
+    ],
+)
+def test_checked_int_filter_and_order_preserve_intermediate_bounds(
+    tmp_path: Path, predicate: str, operator: str
+) -> None:
+    body = (
+        f"query result:\n    from orders\n    where {predicate}\n"
+        "    select id, amount\n    order by -amount desc, id\n"
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    where, order = document["sql"].split(" ORDER BY ")
+    check = where.split(" WHERE ")[1]
+    assert "AS HUGEINT" in check and operator in check and "AS BIGINT)" in check
+    assert order == (
+        'CAST(-CAST("r"."f6" AS HUGEINT) AS BIGINT) DESC NULLS FIRST, '
+        '"r"."f5" ASC NULLS LAST'
+    )
+    assert [c["label"] for c in document["columns"]] == ["id", "amount"]
+
+
+def test_integer_alias_order_reuses_the_typed_duckdb_output(tmp_path: Path) -> None:
+    body = (
+        "query result:\n    from orders\n    select id, fee = amount + 1\n"
+        "    order by fee, id\n"
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    assert document["sql"].count(" + ") == 1
+    assert document["sql"].endswith(
+        ' ORDER BY 2 ASC NULLS LAST, "r"."c0" ASC NULLS LAST'
+    )
+
+
+@pytest.mark.parametrize("key", ["amount + id", "amount * 2 + 1", "price + 1.5"])
+def test_unsupported_duckdb_order_cannot_fall_back_to_the_field(
+    tmp_path: Path, key: str
+) -> None:
+    body = f"query result:\n    from orders\n    select id, amount, price\n    order by {key}\n"
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "BLOCKED"
+    assert blockers(document) == [("PIE-B1003", "duckdb_order_not_admitted")]
+
+
+def test_checked_int_filter_without_sort_retains_the_checked_cast(
+    tmp_path: Path,
+) -> None:
+    body = "query result:\n    from orders\n    where amount + 1 > 3\n    select id\n"
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED"
+    assert (
+        'CAST(CAST("c1" AS HUGEINT) + CAST(1 AS BIGINT) AS BIGINT) > CAST(3 AS BIGINT)'
+        in document["sql"]
+    )
+
+
+@pytest.mark.parametrize(
+    "selector,key", [("amount", "-amount"), ("fee = amount + 1", "fee")]
+)
+def test_computed_order_does_not_widen_where(
+    tmp_path: Path, selector: str, key: str
+) -> None:
+    body = (
+        "query result:\n    from orders\n    where amount + id > 3\n"
+        f"    select id, {selector}\n    order by {key}\n"
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "BLOCKED" and "sql" not in document
+    assert ("PIE-B1003", "duckdb_filter_not_admitted") in blockers(document)

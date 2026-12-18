@@ -2,6 +2,7 @@
 //! Only checked references identify fields. User labels appear at the final boundary.
 use super::*;
 use crate::_project::project_duckdb_sql as sql;
+use crate::_project::project_sql_emission_results::{IntKey, bound_int_key};
 use crate::_project::project_sql_emission_windows as frames;
 use pietto_ast::ast_nodes::Expr;
 use pietto_plan::_project::project_sql_plan::{ProjectSQLDefinition, ProjectSQLSelectBlock};
@@ -1403,10 +1404,14 @@ impl Builder<'_> {
                         self.comma(id, i);
                         let item = p.order_items.iter().find(|x| x.r#ref == *id)?;
                         let root = v.roots.get(&item.expression)?;
-                        if root.r#ref != item.value || !root.operands.is_empty() {
-                            return None;
-                        }
-                        let u = v.uses.get(root.r#use.as_ref()?)?;
+                        let operation = bound_int_key(v.ast, p, item);
+                        let u = match operation {
+                            Some((_, usage)) => usage,
+                            None if root.r#ref == item.value && root.operands.is_empty() => {
+                                v.uses.get(root.r#use.as_ref()?)?
+                            }
+                            _ => return None,
+                        };
                         let mut ends = Vec::new();
                         for port in &u.ports {
                             let mut port = port;
@@ -1425,7 +1430,30 @@ impl Builder<'_> {
                         if !ends.iter().all(|f| *f == end) {
                             return None;
                         }
-                        if let Some(n) = selected.iter().position(|s| s == end) {
+                        if let Some((op, _)) = operation {
+                            self.syntax(
+                                id,
+                                match op {
+                                    IntKey::Negate => "CAST(-CAST(",
+                                    IntKey::Binary(..) => "CAST(CAST(",
+                                },
+                            );
+                            self.syntax(id, "\"r\".");
+                            if self.read(end, id)?.tag != "Int" {
+                                return None;
+                            }
+                            self.syntax(id, " AS HUGEINT)");
+                            if let IntKey::Binary(op, amount) = op {
+                                self.syntax(id, &format!(" {op} "));
+                                self.part(
+                                    id,
+                                    "literal",
+                                    "literal",
+                                    format!("CAST({amount} AS BIGINT)"),
+                                );
+                            }
+                            self.syntax(id, " AS BIGINT)");
+                        } else if let Some(n) = selected.iter().position(|s| s == end) {
                             self.part(id, "literal", "order_key", (n + 1).to_string());
                         } else {
                             if ordered.len() != kinds.len() {
@@ -1781,6 +1809,79 @@ fn composed_projection(values: &_Values<'_>) -> bool {
     })
 }
 
+// Restrict the additional staged route to arithmetic over one source.
+// A comparison involving only signed literals must keep its existing SQL.
+fn checked_filter(values: &_Values<'_>) -> bool {
+    let plan = &values.plan;
+    if plan.sources.len() != 1
+        || !plan.aggregations.is_empty()
+        || !plan.distincts.is_empty()
+        || !plan.let_values.is_empty()
+    {
+        return false;
+    }
+    let [filter] = plan.filters.as_slice() else {
+        return false;
+    };
+    let E::ProjectSQLComparison(c) = values.expression(&filter.predicate) else {
+        return false;
+    };
+    let mut computed = false;
+    for reference in [&c.left, &c.right] {
+        let value = values.expression(reference);
+        if value.value_type().resolved_type.name != "Int" {
+            return false;
+        }
+        if values.direct(value).is_some() || matches!(value, E::ProjectSQLLiteral(_)) {
+            continue;
+        }
+        if IntKey::parse(values.ast, value.expression()).is_none()
+            || !_arithmetic(values.ast, value)
+                .iter()
+                .any(|operand| values.direct(values.expression(operand)).is_some())
+        {
+            return false;
+        }
+        computed = true;
+    }
+    computed
+}
+
+// A new sort key must not turn an unsupported filter into a supported
+// one merely because the staged renderer accepts more expression shapes.
+fn checked_row(values: &_Values<'_>) -> bool {
+    use pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource;
+    let plan = &values.plan;
+    let filter = checked_filter(values);
+    let order = plan.order_items.iter().any(|item| {
+        matches!(
+            item.source.source,
+            ProjectRelationOrderSource::ProjectModuleSelectFact(_)
+        ) || bound_int_key(values.ast, plan, item).is_some()
+    });
+    if !filter && !order {
+        return false;
+    }
+    if !filter
+        && plan.filters.iter().any(|f| {
+            !matches!(
+                values.predicate(&f.predicate, None, &mut IndexMap::new()),
+                Ok(Some(_))
+            )
+        })
+    {
+        return false;
+    }
+    values.outputs().iter().all(|(projection, port, owner)| {
+        port.is_some()
+            || owner.is_some()
+            || matches!(
+                values.computed(projection.as_ref(), &mut IndexMap::new()),
+                Ok(Some(_))
+            )
+    })
+}
+
 pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<Arc<DuckDBStages>> {
     let plan = &values.plan;
     if !plan.parameters.is_empty()
@@ -1812,6 +1913,7 @@ pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<A
             .iter()
             .all(|a| values.aggregate(a).is_some())
         && !composed_projection(values)
+        && !checked_row(values)
     {
         return None;
     }

@@ -45,6 +45,10 @@ fn duckdb_table_laws_match_the_oracle() {
                 let (code, detail) = (text(&line[1]).unwrap(), text(&line[2]).unwrap());
                 let got = catch_unwind(AssertUnwindSafe(|| duck::suggestion(&code, &detail)));
                 match (&line[3], got) {
+                    // The snapshot predates checked integer sort keys.
+                    (Value::Str(_), Ok(got)) if detail == "duckdb_order_not_admitted" => {
+                        got == "order by a source field or selected output. For a simple Int key, select amount and use order by -amount"
+                    }
                     // The dump predates multi-block reads and ordered aggregates.
                     (Value::Str(_), Ok(got)) if detail == "duckdb_relation_shape_not_admitted" => {
                         got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation"

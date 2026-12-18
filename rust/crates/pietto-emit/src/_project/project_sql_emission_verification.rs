@@ -8033,9 +8033,10 @@ pub fn _verify_result_body(
                 for (position_, (item, realized)) in items.iter().zip(&image.items).enumerate() {
                     let at = position_ as i64;
                     let root = expressions.get(&by(&item.expression));
-                    let r#use = root
+                    let mut r#use = root
                         .and_then(|root| root.r#use.as_ref())
                         .and_then(|reference| uses.get(&by(reference)).copied());
+                    let mut operation = None;
                     let mut computed_position = None;
                     if let Some(root) = root
                         && (root.r#use.is_none() || !root.operands.is_empty())
@@ -8058,6 +8059,13 @@ pub fn _verify_result_body(
                         }
                         if let [only] = matches[..] {
                             computed_position = Some(only);
+                        } else if matches.is_empty()
+                            && !inline
+                            && last
+                            && let Some((op, usage)) = resulting::bound_int_key(ast, &plan, item)
+                        {
+                            operation = Some(op);
+                            r#use = Some(usage);
                         }
                     }
                     if let (Some(_), Some(root)) = (computed_position, root)
@@ -8084,7 +8092,8 @@ pub fn _verify_result_body(
                                 Arc::ptr_eq(&u.item, &item.r#ref)
                                     && Arc::ptr_eq(&u.scope, &boundary.r#ref)
                                     && u.requirement.is_none()
-                                    && u.source.expression == root.expression
+                                    && (operation.is_some()
+                                        || u.source.expression == root.expression)
                             })
                         };
                         realized.item.is(item)
@@ -8095,8 +8104,10 @@ pub fn _verify_result_body(
                             && Arc::ptr_eq(&root.item, &item.r#ref)
                             && root.expression == item.source.expression
                             && (computed_position.is_some()
-                                || root.operands.is_empty() && use_ok(r#use.as_ref()))
+                                || (operation.is_some() || root.operands.is_empty())
+                                    && use_ok(r#use.as_ref()))
                             && realized.expression.is(root)
+                            && realized.integer_key == operation
                             && match (&realized.r#use, r#use) {
                                 (Some(a), Some(b)) => a.is(b),
                                 (a, b) => a.is_none() && b.is_none(),
@@ -13894,9 +13905,28 @@ mod row_bytes {
                     let start = self.t.offset;
                     // Every key is a quoted carried column of the stage alias: a bare ordinal
                     // or an output label cannot pass here.
+                    let operation = item.integer_key.map(|op| {
+                        crate::_project::project_sql_emission_results::key_tokens(op, self.family)
+                    });
+                    if let Some((before, _, _)) = &operation {
+                        self.syn("order_math_open", &reference, before)?;
+                    }
                     self.ident("order_scope", &sub(&item.port.plan_ref()), alias)?;
                     self.syn("order_qualifier", &reference, ".")?;
                     self.ident("order_column", &sub(&item.read.terminal), &item.read.name)?;
+                    if let Some((_, literal, after)) = operation {
+                        if let Some((operator, amount)) = literal {
+                            self.syn("order_math_operator", &reference, &operator)?;
+                            self.t.take(
+                                "literal",
+                                "order_math_value",
+                                &reference,
+                                Some(&amount.to_string()),
+                                false,
+                            )?;
+                        }
+                        self.syn("order_math_close", &reference, &after)?;
+                    }
                     if item.nulls.is_some() {
                         return Err("ValueError: NULL posture spelling");
                     }

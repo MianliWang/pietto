@@ -443,11 +443,16 @@ LATERAL by a JOIN other than CROSS, INNER or LEFT, and, in a MySQL bundle, a
 `scalar` or `in` read of a let that ends in ORDER BY or LIMIT: that read is
 PostgreSQL only, and `compile_query` for MySQL refuses it with `PIE-B1003`
 before any connection or workspace. After that source
-check, `save_recoverable` and `recover` refuse five shapes that are not R2
-shapes yet with `PIE-R1004` before any workspace access or connection, in this
-order: first a statement in which the query, or a relation it reads, groups by
+check, `save_recoverable` and `recover` refuse unsupported R2 shapes with
+`PIE-R1004` before any workspace access or connection. They first check
+whether the query, or a relation it reads, groups by
 a value that relation's own `let` computes (detail
-`PUBLIC_R2_COMPUTED_GROUP_KEY`), then a query with a typed VALUES body, even
+`PUBLIC_R2_COMPUTED_GROUP_KEY`). Next, on PostgreSQL and MySQL they reject
+a calculation performed only for ordering, such as `select id` followed
+by `order by -id` (`PUBLIC_R2_UNQUALIFIED_FORM`). Using `id` as the
+recovery coordinate would reverse the page order. MySQL also excludes
+newly supported calculation aliases under its final qualification check.
+The following checks reject a query with a typed VALUES body, even
 one read beside a physical source (`PUBLIC_R2_VALUES_COORDINATE_BASIS`: a
 fixed row has no recovery coordinate), then a query with a table-function
 input, even one read beside a physical source
@@ -1087,6 +1092,12 @@ The values:
 - A slot is one literal. In `where id > -1` the slot holds `1` and the minus
   stays part of the query, so `values=(5,)` means `id > -5`. `LIMIT` counts and
   window frames are part of the query, never slots.
+- On PostgreSQL and MySQL, `select amount` followed by `order by amount + 1`
+  uses a fixed ordering expression. Its `1` adds no slot. If you select
+  `amount, fee = amount + 1`, both `order by fee` and an exact, unique
+  match such as `order by amount + 1` read the selected result. Under
+  `bind-safe`, replacing the one slot in the selection affects both the
+  returned value and the order.
 - The direct lower bound `-9223372036854775808` stays in PostgreSQL and
   MySQL project SQL even under `bind-safe`. Its magnitude would exceed
   the largest `Int` slot value. With only `where id >= -9223372036854775808`,

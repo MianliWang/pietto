@@ -1461,9 +1461,27 @@ A project may also select a `let` name directly in a relation with GROUP BY
 (see Aggregates and grouping). LEGACY_FLAT projects check the ORDER BY rule
 above as a single file does. An EXPLICIT_MODULES project reports the
 ambiguous ORDER BY key above at
-`check --project` (PIE-S2102), but in a relation without GROUP BY its SQL
-does not yet order by a SELECT output other than a selected window result:
-without JOIN inputs
+`check --project` (PIE-S2102). In a simple query over one source, project
+SQL on PostgreSQL, MySQL, DuckDB and SQLite also admits these final keys.
+
+- With an `Int` field in the selection, use one operation on that field,
+  such as `select id, amount` followed by `order by -amount, id` or
+  `order by amount + 1 desc, id`. The field read must match a direct read
+  in the selection. The binary operations are `+`, `-` and `*` with a
+  nonnegative `Int` literal on the right.
+- Give a direct `Int` read or one such calculation a unique name and use
+  that name as the whole key. For example, `select id, fee = amount + 1`
+  followed by `order by fee, id` orders by the selected value. Writing
+  `order by -fee` would instead require an input named `fee`.
+
+Use these forms without a JOIN, grouping, windows, DISTINCT or a scalar
+`let`. On DuckDB use a query without header parameters. SQLite must
+prove that every intermediate fits a signed 64-bit
+integer. On the other three targets, overflow can fail the statement.
+Ascending keys put NULL first on MySQL and last on the other three targets.
+Descending reverses this. For a stable order, end with a unique tie-breaker.
+
+For other SELECT outputs besides selected window results, without JOIN inputs
 `check --project` accepts such a key and `emit-sql --project` blocks the table
 or query with PIE-B1003 `order`, and with JOIN inputs, or without them in a
 relation that a project completes itself, such as one with `any(...)` or
@@ -3567,8 +3585,8 @@ positions:
   (`order by id + cutoff` with `s = id + cutoff` selected); a restated key
   reuses that SELECT value, so a read in an ORDER key renders no placeholder
   of its own, and under `select distinct` a read counts as a constant leaf.
-  Outside a grouped query project SQL does not yet emit a key that names a
-  SELECT output (see Sources and relations);
+  Outside a grouped query, the simple `Int` output keys described under
+  Sources and relations do not take a parameter as an operand;
 - in a grouped query, a SELECT item that names a computed group key or applies
   `count`, `avg`, `min` or `max` to one `let` name, and an ORDER BY key that
   names an output;
