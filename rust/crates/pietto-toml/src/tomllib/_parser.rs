@@ -97,27 +97,38 @@ impl Drop for FlagNode {
 struct Flags {
     flags: HashMap<String, FlagNode>,
     /// `_pending_flags`, a set in Python; order and repeats do not change
-    /// what `finalize_pending` leaves. One entry `(key, from, flag)` stands
-    /// for the flag on every prefix of `key` with `from` parts or more:
-    /// Python adds one tuple per prefix of a dotted key, and a copy of each
-    /// costs memory quadratic in the key's length.
-    pending: Vec<(Key, usize, u8)>,
+    /// what `finalize_pending` leaves. One entry `(key, flag)` stands for
+    /// the flag on every prefix of `key` under the table header that was
+    /// current when it was added. Python adds one tuple per prefix of a
+    /// dotted key, each beginning with the header: a copy of each costs
+    /// memory quadratic in the key's length, and a copy of the header in
+    /// each costs the header's length times the number of keys.
+    pending: Vec<(Key, u8)>,
 }
 
 impl Flags {
-    fn add_pending_prefixes(&mut self, key: Key, from: usize, flag: u8) {
-        self.pending.push((key, from, flag));
+    fn add_pending_prefixes(&mut self, key: Key, flag: u8) {
+        self.pending.push((key, flag));
     }
 
-    fn finalize_pending(&mut self) {
-        for (key, from, flag) in std::mem::take(&mut self.pending) {
-            // `self.set(&key[..parts], flag, false)` for each prefix, in one walk.
-            let mut cont = &mut self.flags;
-            for (index, k) in key.iter().enumerate() {
+    /// `header` is the table header the pending keys were read under: they
+    /// are finalized before the next header replaces it.
+    fn finalize_pending(&mut self, header: &[String]) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return;
+        }
+        // `self.set(&[header, &key[..parts]].concat(), flag, false)` for each prefix: the
+        // header's nodes once, then one walk for each key.
+        let mut base = &mut self.flags;
+        for k in header {
+            base = &mut base.entry(k.clone()).or_default().nested;
+        }
+        for (key, flag) in pending {
+            let mut cont = &mut *base;
+            for k in &key {
                 let node = cont.entry(k.clone()).or_default();
-                if index + 1 >= from {
-                    node.flags |= flag;
-                }
+                node.flags |= flag;
                 cont = &mut node.nested;
             }
         }
@@ -371,7 +382,7 @@ impl Parser {
             } else if char == '[' {
                 let second_char = self.at(pos + 1);
                 self.need(if flags.pending.is_empty() { 1 } else { 2 })?;
-                flags.finalize_pending();
+                flags.finalize_pending(&header);
                 (pos, header) = if second_char == Some('[') {
                     self.create_list_rule(pos, &mut data, &mut flags)?
                 } else {
@@ -525,7 +536,7 @@ impl Parser {
                         ),
                     ));
                 }
-                flags.add_pending_prefixes(abs_key_parent.clone(), from, EXPLICIT_NEST);
+                flags.add_pending_prefixes(key_parent.to_vec(), EXPLICIT_NEST);
             }
             p.need(1)?;
             if flags.is_(&abs_key_parent, FROZEN) {
@@ -901,29 +912,34 @@ mod tests {
         }
     }
 
-    /// One pending entry leaves what `set` of every prefix leaves, repeats included.
+    /// One pending entry leaves what `set` of every prefix under the header leaves, repeats
+    /// included, and no pending entry leaves nothing.
     #[test]
     fn one_pending_entry_sets_every_prefix() {
         let mut random = Lcg(97);
         for _ in 0..2000 {
             let (mut compact, mut one_by_one) = (Flags::default(), Flags::default());
-            for _ in 0..=random.next(3) {
+            let header = match random.next(3) {
+                0 => Vec::new(),
+                _ => random.key(3),
+            };
+            for _ in 0..random.next(4) {
                 let key = random.key(6);
-                let from = 1 + random.next(key.len() as u64) as usize;
-                compact.add_pending_prefixes(key.clone(), from, EXPLICIT_NEST);
-                for parts in from..=key.len() {
-                    one_by_one.set(&key[..parts], EXPLICIT_NEST, false);
+                compact.add_pending_prefixes(key.clone(), EXPLICIT_NEST);
+                for parts in 1..=key.len() {
+                    let prefix = [&header[..], &key[..parts]].concat();
+                    one_by_one.set(&prefix, EXPLICIT_NEST, false);
                 }
             }
             assert!(compact.flags.is_empty());
-            compact.finalize_pending();
+            compact.finalize_pending(&header);
             assert!(compact.pending.is_empty());
             assert_eq!(compact.flags, one_by_one.flags);
         }
     }
 
-    /// A dotted key holds one pending entry of its own length, not one copy of each prefix,
-    /// and a key of one part holds none.
+    /// A dotted key holds one pending entry of its own parts: not one copy of each prefix,
+    /// and no copy of the table header. A key of one part holds none.
     #[test]
     fn a_dotted_key_keeps_one_pending_entry() {
         let parts = 3000;
@@ -933,26 +949,23 @@ mod tests {
             left: 100,
         };
         let (mut data, mut flags) = (Table::new(), Flags::default());
-        let header = ["t".to_owned()];
+        let header = vec!["t".to_owned(); 200];
         let pos = parser
             .key_value_rule(0, &mut data, &mut flags, &header)
             .expect("the dotted key");
-        let stored: Vec<_> = flags
-            .pending
-            .iter()
-            .map(|(key, from, _)| (key.len(), *from))
-            .collect();
-        assert_eq!(stored, [(parts, 2)]);
+        let stored: Vec<_> = flags.pending.iter().map(|(key, _)| key.len()).collect();
+        assert_eq!(stored, [parts - 1]);
         parser
             .key_value_rule(pos + 1, &mut data, &mut flags, &header)
             .expect("the plain key");
         assert_eq!(flags.pending.len(), 1);
         // The second dotted key of the section extends the namespace; a later table cannot.
-        flags.finalize_pending();
-        let mut path = header.to_vec();
+        flags.finalize_pending(&header);
+        let mut path = header.clone();
         path.extend(vec!["a".to_owned(); parts - 1]);
-        assert!(flags.is_(&path, EXPLICIT_NEST) && flags.is_(&path[..2], EXPLICIT_NEST));
-        assert!(!flags.is_(&path[..1], EXPLICIT_NEST));
+        let own = header.len() + 1;
+        assert!(flags.is_(&path, EXPLICIT_NEST) && flags.is_(&path[..own], EXPLICIT_NEST));
+        assert!(!flags.is_(&header, EXPLICIT_NEST));
     }
 
     /// A key of many parts leaves a flag node per part: dropping them takes no stack frame
