@@ -328,6 +328,35 @@ def test_let_inline_expansion_is_bounded_on_read_paths(
     assert (location.line, location.column) == _position(source, select[4:])
 
 
+@pytest.mark.parametrize("count", [61, 62, 63, 64, 127, 200])
+def test_let_inline_expansion_count_does_not_wrap(count: int) -> None:
+    # Each binding reads the one before twice, so the inlined size doubles
+    # and passes 2**63 at the 62nd. A count that wrapped below the limit let
+    # `check` accept the query, and emission then ran out of memory.
+    lets = "".join(
+        f"    let v{k} = v{k - 1} and v{k - 1}\n" for k in range(1, count + 1)
+    )
+    source = (
+        "query chained:\n    from orders\n    let v0 = amount > 0\n"
+        + lets
+        + f"    where v{count}\n    select:\n        id\n"
+    )
+    semantic = _analyze_relation(source)
+
+    assert [(d.code, d.message) for d in semantic.diagnostics] == [
+        (
+            "PIE-S2328",
+            "Expression exceeds the single-file let inline expansion limit of "
+            "100000 expression nodes after inlining the let bindings it reads "
+            "(first at let binding v15)",
+        )
+    ]
+    location = semantic.diagnostics[0].location
+    assert (location.line, location.column) == _position(
+        source, f"v{count}\n    select"
+    )
+
+
 def test_qualify_reads_let_bindings_under_the_existing_expansion_limit() -> None:
     source = (
         "query chained:\n    from orders\n"

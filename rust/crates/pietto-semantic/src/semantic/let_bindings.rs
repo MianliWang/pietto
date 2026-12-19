@@ -350,9 +350,11 @@ fn measure(ast: &Ast, expression: Expr, measured: &Measured) -> (i64, i64, Optio
             }
             Frame::Exit(node, count) => {
                 let parts = results.split_off(results.len() - count);
-                let (mut size, mut levels, mut culprit, mut inlined) = (1, 0, None, false);
+                let (mut size, mut levels, mut culprit, mut inlined) = (1_i64, 0, None, false);
                 for (part_size, part_levels, part_culprit, part_inlined) in parts {
-                    size += part_size;
+                    // Each let that reads the one before twice doubles the count: Python's
+                    // integer grows, and a wrapped i64 would pass the limit.
+                    size = size.saturating_add(part_size);
                     levels = levels.max(part_levels);
                     if culprit.is_none() {
                         culprit = part_culprit;
