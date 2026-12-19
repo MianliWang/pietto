@@ -2467,10 +2467,15 @@ lowercase ASCII letters, digits or underscores.
   separators or leading zeros, `True`, `False`, double-quoted text without
   backslashes or control characters, or `None` for NULL. The text also
   cannot hold a character that a reviewer cannot see or that changes the
-  order in which text is shown: the soft hyphen (U+00AD), U+061C, U+180E,
-  U+200B to U+200F, U+2028 to U+202E, U+2060 to U+2064, U+2066 to U+206F,
-  U+FEFF, U+FFF9 to U+FFFB, U+1D173 to U+1D17A, U+E0001 and U+E0020 to
-  U+E007F. The message names the first one found.
+  order in which text is shown. These are the code points that Unicode 16.0
+  lists as ignorable by default, the line and paragraph separators and the
+  interlinear annotation marks: the soft hyphen (U+00AD), U+034F, U+061C,
+  U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180F, U+200B to U+200F,
+  U+2028 to U+202E, U+2060 to U+206F, U+3164, U+FE00 to U+FE0F, U+FEFF,
+  U+FFA0, U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A and
+  U+E0000 to U+E0FFF. The message names the first one found. An emoji
+  written with a variation selector (U+FE0F) or a zero-width joiner
+  (U+200D) is refused for the same reason; write the base character alone.
 - An update has one or more `set` lines. An update or delete needs one
   `where` comparing a column to a non-NULL literal with `==`, or testing
   `is None` or `is not None`. Use a column declared earlier in this

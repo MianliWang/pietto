@@ -119,7 +119,10 @@ def test_change_project_selects_one_module_and_reports_external_tables(tmp_path:
     "hidden",
     [
         "\u00ad",  # soft hyphen
+        "\u034f",  # combining grapheme joiner
         "\u061c",  # Arabic letter mark
+        "\u3164",  # Hangul filler
+        "\ufe0f",  # variation selector-16
         "\u200b",  # zero width space
         "\u200d",  # zero width joiner
         "\u200f",  # right-to-left mark
@@ -130,6 +133,7 @@ def test_change_project_selects_one_module_and_reports_external_tables(tmp_path:
         "\u2066",  # left-to-right isolate
         "\ufeff",  # zero width no-break space
         "\U000e0041",  # tag Latin capital letter A
+        "\U000e0100",  # variation selector-17
     ],
 )
 def test_change_text_refuses_invisible_and_direction_changing_characters(
@@ -158,7 +162,7 @@ def test_change_text_refuses_invisible_and_direction_changing_characters(
     assert emitted.json["statements"] == []
 
 
-@pytest.mark.parametrize("visible", ["é", "中文", "\u00a0", "🙂", "a\u0301"])
+@pytest.mark.parametrize("visible", ["é", "中文", "\u00a0", "🙂", "\u2764", "a\u0301"])
 def test_change_text_keeps_visible_characters(tmp_path: Path, visible: str):
     source = SOURCE.replace('"O\'Brien"', f'"{visible}"')
     root = cli.project(tmp_path, {"main.pietto": source})

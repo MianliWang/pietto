@@ -12,9 +12,12 @@ the first character found.
 Use change text without invisible or direction-changing characters (found U+202E).
 ```
 
-The refused characters are the soft hyphen, the bidirectional marks,
-embeddings, overrides and isolates, the zero-width and other invisible
-format characters, the line and paragraph separators, the interlinear
-annotation marks and the tag characters. The
-[language page](../language.md#change-blocks) lists their code points.
+The refused characters are the code points that Unicode 16.0 lists as
+ignorable by default, the line and paragraph separators and the
+interlinear annotation marks. The first group holds the soft hyphen, the
+bidirectional marks, embeddings, overrides and isolates, the zero-width
+characters, the fillers, the variation selectors and the tag characters.
+An emoji written with a variation selector (U+FE0F) or a zero-width
+joiner (U+200D) is therefore refused; its base character alone is not.
+The [language page](../language.md#change-blocks) lists the code points.
 Text literals in queries are unchanged.

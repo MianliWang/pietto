@@ -356,3 +356,55 @@ fn recover_bad_literals_and_filters_with_change_specific_guidance() {
             .contains("Use `==` to compare")
     );
 }
+
+/// Each range of hidden characters is refused at both ends, with the code point in the
+/// message, and the code points just outside it are text.
+#[test]
+fn change_text_refuses_each_hidden_range_at_both_ends() {
+    const RANGES: [(u32, u32); 17] = [
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x061C, 0x061C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x2028, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFFB),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    ];
+    let source = |code: u32| {
+        let text = char::from_u32(code).expect("a scalar value");
+        format!(
+            "change c:\n    create table t:\n        note: Text\n    insert into t:\n        note = \"a{text}b\"\n"
+        )
+    };
+    for (first, last) in RANGES {
+        for code in [first, last] {
+            let result = refused(&source(code));
+            let messages: Vec<_> = result
+                .diagnostics
+                .iter()
+                .map(|d| d.message.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                messages,
+                [format!(
+                    "Use change text without invisible or direction-changing characters (found U+{code:04X})."
+                )]
+            );
+        }
+        for code in [first - 1, last + 1] {
+            if !RANGES.iter().any(|&(a, b)| (a..=b).contains(&code)) {
+                accepted(&source(code));
+            }
+        }
+    }
+}

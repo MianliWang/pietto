@@ -130,25 +130,31 @@ fn error(span: &Span, message: &str) -> Diag {
 }
 
 /// A character that a reviewer of the generated SQL cannot see, or that changes the order
-/// in which the text around it is shown: the soft hyphen, the bidirectional marks, embeddings,
-/// overrides and isolates, the zero-width and other invisible format characters, the line and
-/// paragraph separators, the interlinear annotation marks and the tag characters.
+/// in which the text around it is shown: every code point of Unicode 16.0's
+/// `Default_Ignorable_Code_Point`, which holds the bidirectional controls, the zero-width
+/// characters, the fillers, the variation selectors and the tag characters, and beside them
+/// the line and paragraph separators and the interlinear annotation marks.
 /// `char::is_control` covers only category Cc.
 fn hidden(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0001}'
-            | '\u{E0020}'..='\u{E007F}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
