@@ -100,6 +100,9 @@ fn ddl_rejects_mixed_or_incomplete_shapes() {
         ("CREATE TABLE t AS SELECT a FROM old", "draft_ddl"),
         ("CREATE TABLE t (x BIGINT) INHERITS (p)", "draft_ddl"),
         ("CREATE TABLE t (LIKE p)", "draft_ddl"),
+        // The SQL parser reads LIKE after the first item as a column of that name.
+        ("CREATE TABLE t (x BIGINT, LIKE p)", "draft_ddl"),
+        ("CREATE TABLE t (x BIGINT, like TEXT)", "draft_ddl"),
         ("CREATE TEMPORARY TABLE t (x BIGINT)", "draft_ddl"),
         (
             "CREATE TABLE c PARTITION OF t FOR VALUES FROM (0) TO (9)",
@@ -141,6 +144,44 @@ fn ddl_rejects_mixed_or_incomplete_shapes() {
         );
     }
     assert!(check("ddl", "CREATE TABLE {{ customer }} (k INT)", &["postgres"]).is_err());
+    // MySQL copies the columns of `p` for both spellings; the parser sees a column in one.
+    for sql in ["CREATE TABLE t (LIKE p)", "CREATE TABLE t LIKE p"] {
+        assert_eq!(
+            check("ddl", sql, &["mysql"]),
+            Err("draft_ddl".into()),
+            "{sql}"
+        );
+    }
+    // A quoted name is a column on every target, and SQLite has no such clause.
+    for (sql, target) in [
+        ("CREATE TABLE t (x BIGINT, \"like\" TEXT)", "postgres"),
+        ("CREATE TABLE t (x BIGINT, `like` TEXT)", "mysql"),
+        ("CREATE TABLE t (x INTEGER, like TEXT)", "sqlite"),
+    ] {
+        let draft = check("ddl", sql, &[target]).unwrap();
+        let columns: Vec<_> = draft["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["column"].as_str().unwrap())
+            .collect();
+        assert_eq!(columns, ["x", "like"], "{sql}");
+    }
+}
+
+/// The DDL reader keeps the importer's limit of 256 tokens: the guide's 50 plain columns.
+#[test]
+fn ddl_keeps_the_sql_token_limit() {
+    let wide = |columns: usize| {
+        let list: Vec<_> = (0..columns).map(|i| format!("c{i} INT NOT NULL")).collect();
+        check(
+            "ddl",
+            &format!("CREATE TABLE wide ({});", list.join(", ")),
+            &["postgres"],
+        )
+    };
+    assert_eq!(wide(50).unwrap()["fields"].as_array().unwrap().len(), 50);
+    assert_eq!(wide(51), Err("sql_limit".into()));
 }
 
 #[test]

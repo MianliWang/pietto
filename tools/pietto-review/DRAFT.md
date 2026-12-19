@@ -70,7 +70,7 @@ CREATE TABLE app.patients (
 
 | Scope | Parts |
 | --- | --- |
-| Table | `if_not_exists`, `primary_key`, `unique`, `foreign_key`, `check`, `index`, `table_options`, `partition_by`, `strict`, `without_rowid`, `comment` |
+| Table | `if_not_exists`, `primary_key`, `unique`, `foreign_key`, `check`, `index`, `table_options`, `partition_by`, `strict`, `without_rowid` |
 | Column | `primary_key`, `default`, `unique`, `references`, `check`, `comment`, `character_set`, `collation`, `on_update`, `auto_increment` |
 
 A key changes one fact. PostgreSQL and MySQL store no NULL in a primary key
@@ -112,6 +112,8 @@ for `y`.
 
 Inputs use the importer's bounded file reader. Limits are 64 KiB for DDL,
 1 MiB for an Arrow schema and 16 MiB for a manifest. DDL shares the SQL
-token and depth limits. A draft needs 1 through 256 distinct columns,
-also distinct after ASCII case folding. A rejected input returns exit 2,
-a JSON error on stderr and no draft.
+limits of 256 non-whitespace tokens and of nesting. A column written as
+`c INT NOT NULL,` is five tokens, so a table of 50 such columns fits and
+a wider one returns `sql_limit`. A draft needs 1 through 256 distinct
+columns, also distinct after ASCII case folding. A rejected input returns
+exit 2, a JSON error on stderr and no draft.

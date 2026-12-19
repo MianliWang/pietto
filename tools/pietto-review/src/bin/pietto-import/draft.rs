@@ -152,7 +152,6 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
         plain.table_options = table.table_options.clone();
         plain.partition_by = table.partition_by.clone();
         plain.sqlite_table_options = table.sqlite_table_options.clone();
-        plain.comment = table.comment.clone();
         if table.hive_formats == Some(Default::default()) {
             plain.hive_formats = table.hive_formats.clone();
         }
@@ -204,12 +203,18 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
             };
             unread(&mut skipped, None, part);
         }
-        if table.comment.is_some() {
-            unread(&mut skipped, None, "comment");
-        }
         let mut fields = Vec::new();
         let mut declared = BTreeSet::new();
         for (i, c) in table.columns.iter().enumerate() {
+            // PostgreSQL and MySQL read an unquoted LIKE in the column list as the clause
+            // that copies another table's columns. The SQL parser reads a column there,
+            // but for PostgreSQL's first item. SQLite does declare a column of that name.
+            if target != "sqlite"
+                && c.name.quote_style.is_none()
+                && c.name.value.eq_ignore_ascii_case("like")
+            {
+                return Err("draft_ddl");
+            }
             let ty = sql_type(target, &c.data_type);
             let name = name_of(&c.name)?;
             declared.insert(name.to_ascii_lowercase());
