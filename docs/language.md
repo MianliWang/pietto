@@ -225,11 +225,14 @@ cannot replace. `fmt` has no style options.
 `--project ROOT` formats the modules of an explicit-module project
 (`schema_version = 2`), the files `check --project` reads, in module order,
 each exactly as `fmt` formats one file; it needs `--check` or `--write`.
+From `0.2.5` it also formats the root package's modules of a
+[package-root project](project-package.md#compiling-a-package-root-project)
+(`schema_version = 4`) and never writes a dependency's modules.
 `--check` reports `would reformat: PATH`, with the module's project-relative
 path, for each module that would change, and then exits 1. When the project
 cannot be read, `fmt` reports its project errors and each source over the size
 limit (PIE-P1006) as `check --project` reports them, formats no module and
-exits 2; a project of another schema version is refused as `config_schema`.
+exits 2; a `schema_version = 1` or `3` project is refused as `config_schema`.
 When a module has parser errors or cannot be formatted, the diagnostics and
 errors of every module are reported, no file is written and `fmt` exits 1.
 `--write` refuses with exit 2, before writing any file, a module that is a
@@ -2545,7 +2548,9 @@ request fails without guessing a limit.
 Literal walks use the usual local relation rules for single-file PostgreSQL
 and explicit-module PostgreSQL, MySQL, DuckDB and SQLite projects. Table
 walks require the set operations available to the first three project
-targets. Ordinary cyclic bindings, arbitrary recursive functions and
+targets. In a project, grouping or aggregating directly over the walk is
+PIE-S2333 for now, as over a VALUES input. Read the walk through another
+relation `let` first, then group that relation. Ordinary cyclic bindings, arbitrary recursive functions and
 mixed table and literal graphs remain outside this syntax.
 
 ## Relation blocks and relation references
