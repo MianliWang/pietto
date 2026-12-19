@@ -1049,32 +1049,70 @@ pub fn _dependency_first_vertices(
         .iter()
         .filter(|vertex| !cyclic.contains(vertex))
         .collect();
-    let remaining: Vec<_> = valid
+    // Python scans the vertices of `valid` in order, each step, for the first that is not
+    // emitted and whose targets all are: cubic in their number. The heap gives the same order.
+    let failed = || value_error("Acyclic module graph must have a dependency-first order.");
+    let index: HashMap<&Arc<ProjectModuleGraphVertex>, usize> = valid
+        .iter()
+        .enumerate()
+        .map(|(position, vertex)| (*vertex, position))
+        .collect();
+    if index.len() != valid.len() {
+        // Equal vertices: the scan takes one for the other and never emits both.
+        return Err(failed());
+    }
+    let targets: Vec<Vec<usize>> = valid
         .iter()
         .map(|vertex| {
-            let targets = graph
+            graph
                 .outgoing(vertex)
                 .iter()
-                .filter(|edge| valid.contains(&&edge.target))
-                .map(|edge| edge.target.clone())
-                .collect::<Vec<_>>();
-            (*vertex, targets)
+                .filter_map(|edge| index.get(&edge.target).copied())
+                .collect()
         })
         .collect();
-    let mut emitted: Vec<Arc<ProjectModuleGraphVertex>> = Vec::new();
-    while emitted.len() < valid.len() {
-        // `min` by position over the ready vertices, which `valid` lists in position order.
-        let chosen = remaining.iter().find(|(vertex, targets)| {
-            !emitted.contains(vertex) && targets.iter().all(|target| emitted.contains(target))
-        });
-        let Some((chosen, _)) = chosen else {
-            return Err(value_error(
-                "Acyclic module graph must have a dependency-first order.",
-            ));
-        };
-        emitted.push(Arc::clone(chosen));
+    _dependency_first_positions(&targets)
+        .ok_or_else(failed)?
+        .into_iter()
+        .map(|position| {
+            valid
+                .get(position)
+                .map(|vertex| Arc::clone(vertex))
+                .ok_or_else(failed)
+        })
+        .collect()
+}
+
+/// The order of Python's scan in `_dependency_first_vertices`: at each step the lowest position
+/// that is not emitted and whose targets all are. `targets[p]` holds the positions that `p`
+/// waits for, repeats included. `None` when some position never becomes ready.
+fn _dependency_first_positions(targets: &[Vec<usize>]) -> Option<Vec<usize>> {
+    use std::cmp::Reverse;
+    let mut waiting: Vec<usize> = targets.iter().map(Vec::len).collect();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
+    for (position, wanted) in targets.iter().enumerate() {
+        for &target in wanted {
+            dependents.get_mut(target)?.push(position);
+        }
     }
-    Ok(emitted)
+    let mut ready: std::collections::BinaryHeap<Reverse<usize>> = waiting
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count == 0)
+        .map(|(position, _)| Reverse(position))
+        .collect();
+    let mut emitted = Vec::with_capacity(targets.len());
+    while let Some(Reverse(position)) = ready.pop() {
+        emitted.push(position);
+        for &dependent in dependents.get(position)? {
+            let count = waiting.get_mut(dependent)?;
+            *count -= 1;
+            if *count == 0 {
+                ready.push(Reverse(dependent));
+            }
+        }
+    }
+    (emitted.len() == targets.len()).then_some(emitted)
 }
 
 /// py: `_project/module_resolution.py:845`
@@ -2214,3 +2252,67 @@ pub fn _issue_source_key(
 
 // py: `_project/module_resolution.py:1774` `_tuple_mapping` and 1780 `_require_tuple_items`:
 // Rust's lookups already hold `Vec`s, and the `TypeError` is a Rust type; not ported.
+
+#[cfg(test)]
+mod tests {
+    use super::_dependency_first_positions;
+
+    /// Python's scan, the oracle of the order.
+    fn scan(targets: &[Vec<usize>]) -> Option<Vec<usize>> {
+        let mut emitted: Vec<usize> = Vec::new();
+        while emitted.len() < targets.len() {
+            let chosen = (0..targets.len()).find(|position| {
+                !emitted.contains(position)
+                    && targets[*position]
+                        .iter()
+                        .all(|target| emitted.contains(target))
+            })?;
+            emitted.push(chosen);
+        }
+        Some(emitted)
+    }
+
+    /// The heap emits what the scan emits, and refuses what the scan refuses: graphs with
+    /// repeated edges, self edges and cycles included.
+    #[test]
+    fn the_heap_gives_the_order_of_the_scan() {
+        let mut state = 7_u64;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % below as u64) as usize
+        };
+        let (mut ordered, mut refused) = (0, 0);
+        for _ in 0..4000 {
+            let size = next(10);
+            // A hidden order makes most graphs acyclic; one edge in eight ignores it.
+            let mut rank: Vec<usize> = (0..size).collect();
+            for position in (1..size).rev() {
+                rank.swap(position, next(position + 1));
+            }
+            let targets: Vec<Vec<usize>> = (0..size)
+                .map(|position| {
+                    let mut wanted = Vec::new();
+                    for _ in 0..next(4) {
+                        let target = next(size);
+                        if rank[target] < rank[position] || next(8) == 0 {
+                            wanted.push(target);
+                        }
+                    }
+                    wanted
+                })
+                .collect();
+            let order = _dependency_first_positions(&targets);
+            assert_eq!(order, scan(&targets), "{targets:?}");
+            match order {
+                Some(_) => ordered += 1,
+                None => refused += 1,
+            }
+        }
+        assert!(
+            ordered > 1000 && refused > 300,
+            "{ordered} ordered, {refused} refused"
+        );
+    }
+}
