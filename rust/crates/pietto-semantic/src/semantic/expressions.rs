@@ -933,7 +933,8 @@ impl FormWalk<'_> {
         for child in _captured_field_children(ast, node) {
             let (form, changed, null, child_size, child_levels) = self.walk(ast, child, false)?;
             nulls.insert(child.raw(), null);
-            size += child_size;
+            // A let read may already count a saturated expansion.
+            size = size.saturating_add(child_size);
             levels = levels.max(child_levels);
             walked.push((child, form, changed));
         }

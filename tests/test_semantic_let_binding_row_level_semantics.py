@@ -357,6 +357,42 @@ def test_let_inline_expansion_count_does_not_wrap(count: int) -> None:
     )
 
 
+@pytest.mark.parametrize("count", [61, 62, 63, 100])
+@pytest.mark.parametrize("read", ["last", "first"])
+def test_let_inline_expansion_count_does_not_wrap_in_a_def_argument(
+    count: int, read: str
+) -> None:
+    # A def argument is counted by a second walk, which adds its own node to
+    # the count of the binding it reads. That sum wrapped past 2**63 too, also
+    # when the argument read only the first binding of the chain.
+    lets = "".join(
+        f"    let v{k} = v{k - 1} and v{k - 1}\n" for k in range(1, count + 1)
+    )
+    name = f"v{count}" if read == "last" else "v0"
+    source = (
+        "def keep(flag: Bool | None) -> Bool | None:\n    return flag\n\n"
+        "query chained:\n    from orders\n    let v0 = amount > 0\n"
+        + lets
+        + f"    where keep({name})\n    select:\n        id\n"
+    )
+    semantic = _analyze_relation(source)
+
+    found = [(d.code, d.message) for d in semantic.diagnostics]
+    if read == "first":
+        assert found == []
+        return
+    assert found == [
+        (
+            "PIE-S2328",
+            "Expression exceeds the single-file let inline expansion limit of "
+            "100000 expression nodes after inlining the let bindings it reads "
+            "(first at let binding v15)",
+        )
+    ]
+    location = semantic.diagnostics[0].location
+    assert (location.line, location.column) == _position(source, f"{name})\n    select")
+
+
 def test_qualify_reads_let_bindings_under_the_existing_expansion_limit() -> None:
     source = (
         "query chained:\n    from orders\n"
