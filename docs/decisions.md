@@ -2896,3 +2896,29 @@ unchanged. Repeated wins for a grouped count do not establish a benefit
 for filtered queries. Any later rule needs a separate decision on its
 eligible shapes and proof that it keeps unmatched rows, duplicate counts
 and predicate placement.
+
+## Output limit, hidden characters and migration evidence, 2026-12-18
+
+The owner approved local commits and the lead's recommendations on
+2026-12-19 at about 00:03Z. Publication stays withheld until a later
+approval.
+
+- Single-file `emit-sql` takes the 64 MiB output limit of a
+  [project batch](spec/project-cli-json-v2.md#project-invocation). Refuse
+  the relation that passes the limit with `PIE-B1000`, the single-file
+  emitter's one code, and return no artifact. The
+  [JSON v1 kinds](spec/cli-json-v1.md#cli-error-object) stay as they are.
+- Refuse invisible and direction-changing characters in
+  [change text](language.md#change-blocks), whose SQL a reviewer reads
+  before it runs. Text literals in queries can hold such characters as
+  data and stay unchanged. Refusing them there needs its own decision.
+- Add no wide integer type. A `Decimal(19, 0)` field already carries a
+  total beyond signed 64 bits. The importer accepts the
+  [DuckDB sums](../tools/pietto-review/IMPORT.md#duckdb-sums) whose result
+  Pietto reproduces.
+- Keep the text of `PIE-R1005` until another execution text changes. A
+  new text needs register rows for the corpus cells that hold it.
+- Three held-out repositories imported 0 of 58 reports unmodified, and 54
+  had no contract. Extend contract drafts from DDL first, then compare
+  PostgreSQL and MySQL candidates with native results. Unqualified table
+  names, `SELECT *` and bound parameters wait for that evidence.
