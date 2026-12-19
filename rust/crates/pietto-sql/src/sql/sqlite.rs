@@ -9,7 +9,7 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::postgres::definition_facts;
+use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit};
 use crate::sql::sqlite_relations::render_sqlite_relation;
 use crate::sql::sqlite_render::sqlite_error;
 
@@ -89,6 +89,15 @@ pub const QUALIFIED_SQLITE_BUILD: SQLiteBuild = SQLiteBuild {
 /// relation (SQLite single-file SQL reads none yet, D78.01). Every refusal is a
 /// `SqliteRenderError`, so the emission raises nothing.
 pub fn emit_sqlite_sql(script_ir: &ScriptIR, constant: Option<&str>) -> SqlResult {
+    emit_sqlite_sql_within(script_ir, constant, OUTPUT_LIMIT_BYTES)
+}
+
+/// `emit_sqlite_sql` with the output limit `limit` in place of [`OUTPUT_LIMIT_BYTES`].
+pub fn emit_sqlite_sql_within(
+    script_ir: &ScriptIR,
+    constant: Option<&str>,
+    limit: usize,
+) -> SqlResult {
     let mut sources = IndexMap::new();
     for definition in &script_ir.definitions {
         if let DefinitionIR::SourceIR(source) = definition {
@@ -97,6 +106,7 @@ pub fn emit_sqlite_sql(script_ir: &ScriptIR, constant: Option<&str>) -> SqlResul
     }
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut emitted = 0_usize;
     for definition in &script_ir.definitions {
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
@@ -108,11 +118,17 @@ pub fn emit_sqlite_sql(script_ir: &ScriptIR, constant: Option<&str>) -> SqlResul
             None => render_sqlite_relation(relation, &sources),
         };
         match sql {
-            Ok(sql) => artifacts.push(Arc::new(SqlArtifact {
-                name: relation.name.clone(),
-                kind: SqlArtifactKind::Relation,
-                sql,
-            })),
+            Ok(sql) => {
+                emitted = emitted.saturating_add(sql.len());
+                if emitted > limit {
+                    return over_output_limit("SQLite", definition, diagnostics);
+                }
+                artifacts.push(Arc::new(SqlArtifact {
+                    name: relation.name.clone(),
+                    kind: SqlArtifactKind::Relation,
+                    sql,
+                }));
+            }
             Err(error) => diagnostics.push(_unsupported_definition_diagnostic(
                 definition,
                 Some(&error.message),

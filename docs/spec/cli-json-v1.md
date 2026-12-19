@@ -558,6 +558,12 @@ The implemented outcomes are:
 - backend errors do not write, set `output.written` to `false`, leave
   `cli_errors` empty, preserve any artifacts returned by the backend, and exit
   `1`;
+- generated SQL over the output limit is one such backend error without
+  artifacts. The SQL of all artifacts together holds at most 64 MiB
+  (67,108,864 UTF-8 bytes), the limit of a
+  [project batch](project-cli-json-v2.md#project-invocation). Emission
+  stops at the relation that passes the limit and refuses it with
+  `PIE-B1000`, in text mode too;
 - an output path that is a symbolic link, the input file, a hard link to the
   input, or an existing FIFO, socket, or device reports `output_path` (the
   last with the message `output path must be a regular file`), sets

@@ -8,7 +8,7 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_relations::{MySqlEmission, render_mysql_relation};
-use crate::sql::postgres::definition_facts;
+use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit};
 use crate::sql::relations::{Relations, Sources};
 use crate::sql::render::{SqlErrorKind, SqlResultOf};
 
@@ -21,6 +21,15 @@ use crate::sql::render::{SqlErrorKind, SqlResultOf};
 /// error other than `MySqlRenderError` is an exception Python does not catch.
 /// `asof_beside_full` is `joins.ASOF_BESIDE_FULL`, which only `mysql_paired` sets.
 pub fn emit_mysql_sql(script_ir: &ScriptIR, asof_beside_full: bool) -> SqlResultOf<SqlResult> {
+    emit_mysql_sql_within(script_ir, asof_beside_full, OUTPUT_LIMIT_BYTES)
+}
+
+/// `emit_mysql_sql` with the output limit `limit` in place of [`OUTPUT_LIMIT_BYTES`].
+pub fn emit_mysql_sql_within(
+    script_ir: &ScriptIR,
+    asof_beside_full: bool,
+    limit: usize,
+) -> SqlResultOf<SqlResult> {
     let mut sources: Sources = IndexMap::new();
     let mut relations: Relations = IndexMap::new();
     for definition in &script_ir.definitions {
@@ -37,16 +46,23 @@ pub fn emit_mysql_sql(script_ir: &ScriptIR, asof_beside_full: bool) -> SqlResult
     let mut emission = MySqlEmission::new(asof_beside_full);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut emitted = 0_usize;
     for definition in &script_ir.definitions {
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
         match render_mysql_relation(relation, &sources, &relations, &mut emission, true, None) {
-            Ok(sql) => artifacts.push(Arc::new(SqlArtifact {
-                name: relation.name.clone(),
-                kind: SqlArtifactKind::Relation,
-                sql,
-            })),
+            Ok(sql) => {
+                emitted = emitted.saturating_add(sql.len());
+                if emitted > limit {
+                    return Ok(over_output_limit("MySQL", definition, diagnostics));
+                }
+                artifacts.push(Arc::new(SqlArtifact {
+                    name: relation.name.clone(),
+                    kind: SqlArtifactKind::Relation,
+                    sql,
+                }));
+            }
             Err(error) if error.kind == SqlErrorKind::MySqlRenderError => {
                 diagnostics.push(_unsupported_definition_diagnostic(
                     definition,

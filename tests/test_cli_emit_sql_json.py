@@ -590,3 +590,69 @@ def _write(tmp_path: Path, name: str, source: str) -> Path:
     path = tmp_path / name
     path.write_text(source, encoding="utf-8")
     return path
+
+
+OUTPUT_LIMIT = 64 * 1024 * 1024
+
+
+def _fan_out(target: str, readers: int) -> str:
+    """A relation of 6,000 columns and `readers` queries that each read it:
+    every query's SQL repeats the relation's."""
+    columns = "".join(f"        c{i} = id + {i}\n" for i in range(6000))
+    head = (
+        "shape T:\n    id: Int\n"
+        f'source t: T = {target}.table("t")\n'
+        "table wide:\n    from t\n    select:\n" + columns
+    )
+    return head + "".join(
+        f"query q{k}:\n    from wide\n    select c0\n" for k in range(readers)
+    )
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_emit_sql_refuses_sql_past_the_output_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    """The SQL of all artifacts together holds at most 64 MiB. The relation
+    that passes the limit is refused with PIE-B1000, no artifact is returned
+    and an existing output file keeps its bytes, in JSON and in text."""
+
+    def emit(readers: int, *options: str) -> tuple[int, Path]:
+        path = _write(tmp_path, "fan.pietto", _fan_out(target, readers))
+        return cli.main(["emit-sql", str(path), "--dialect", target, *options]), path
+
+    code, _ = emit(2, "--format=json")
+    small = _read_json_document(capsys)
+    assert code == 0
+    wide, reader, other = (
+        len(cast(str, artifact["sql"]).encode())
+        for artifact in cast(list[dict[str, object]], small["artifacts"])
+    )
+    assert reader == other
+    # This many readers still fit beside `wide`; the next one passes the limit.
+    fitting = (OUTPUT_LIMIT - wide) // reader
+    output = tmp_path / "out.sql"
+    output.write_text("kept\n", encoding="utf-8")
+    backend = {"postgres": "PostgreSQL", "mysql": "MySQL"}[target]
+    message = (
+        f"{backend} SQL emission refuses RelationIR: q{fitting}. Emitted SQL "
+        "exceeds the 64 MiB output limit; split the file so that it emits less SQL"
+    )
+
+    code, path = emit(fitting + 2, "--format=json", "--output", str(output))
+    refused = _read_json_document(capsys)
+    assert code == 1
+    assert refused["ok"] is False
+    assert refused["artifacts"] == [] and refused["cli_errors"] == []
+    assert refused["output"] == {"path": str(output), "written": False}
+    assert output.read_text(encoding="utf-8") == "kept\n"
+    [diagnostic] = cast(list[dict[str, object]], refused["diagnostics"])
+    assert (diagnostic["code"], diagnostic["severity"]) == ("PIE-B1000", "error")
+    assert diagnostic["message"] == message
+    line = path.read_text(encoding="utf-8").splitlines().index(f"query q{fitting}:")
+    assert cast(dict[str, object], diagnostic["location"])["line"] == line + 1
+
+    assert cli.main(["emit-sql", str(path), "--dialect", target]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"{path}:{line + 1}:1 PIE-B1000 error: {message}\n"

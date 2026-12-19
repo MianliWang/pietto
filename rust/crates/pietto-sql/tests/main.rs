@@ -28,6 +28,8 @@ mod mysql_render;
 mod oracle_emit;
 #[path = "oracle_expressions.rs"]
 mod oracle_expressions;
+#[path = "output_limit.rs"]
+mod output_limit;
 #[path = "window_runtime.rs"]
 mod window_runtime;
 
