@@ -96,22 +96,203 @@ fn single_table_retains_ordinal_width_and_unknown_types() {
 
 #[test]
 fn ddl_rejects_mixed_or_incomplete_shapes() {
-    for sql in [
-        "CREATE TABLE t AS SELECT a FROM old",
-        "CREATE TABLE t (x BIGINT) INHERITS (p)",
-        "CREATE TABLE t (x BIGINT); DROP TABLE t",
-        "CREATE TABLE IF NOT EXISTS t (x BIGINT)",
-        "CREATE TABLE t (x BIGINT, X TEXT)",
-        "CREATE TABLE t (x BIGINT UNIQUE)",
-        "CREATE TABLE t (x INT NOT NULL NULL)",
-        "CREATE TABLE t (x INTEGER PRIMARY KEY)",
-        "CREATE TABLE t (x INT, CONSTRAINT a CHECK (x>0))",
-        "CREATE TABLE t (x INT DEFAULT 1)",
-        "SELECT 1",
-        "CREATE TABLE {{ customer }} (k INT)",
+    for (sql, reason) in [
+        ("CREATE TABLE t AS SELECT a FROM old", "draft_ddl"),
+        ("CREATE TABLE t (x BIGINT) INHERITS (p)", "draft_ddl"),
+        ("CREATE TABLE t (LIKE p)", "draft_ddl"),
+        ("CREATE TEMPORARY TABLE t (x BIGINT)", "draft_ddl"),
+        (
+            "CREATE TABLE c PARTITION OF t FOR VALUES FROM (0) TO (9)",
+            "draft_ddl",
+        ),
+        ("CREATE TABLE t (x BIGINT); DROP TABLE t", "draft_ddl"),
+        ("CREATE TABLE t (x BIGINT, X TEXT)", "draft_columns"),
+        ("CREATE TABLE t (x INT NOT NULL NULL)", "draft_constraint"),
+        // A key or SERIAL column that also says NULL contradicts itself.
+        (
+            "CREATE TABLE t (x INT NULL PRIMARY KEY)",
+            "draft_constraint",
+        ),
+        (
+            "CREATE TABLE t (x INT NULL, PRIMARY KEY (x))",
+            "draft_constraint",
+        ),
+        ("CREATE TABLE t (x SERIAL NULL)", "draft_constraint"),
+        // A key over a column the table does not declare, or over an expression.
+        (
+            "CREATE TABLE t (x INT, PRIMARY KEY (y))",
+            "draft_constraint",
+        ),
+        // Generated and identity columns hold values the DDL computes.
+        (
+            "CREATE TABLE t (x INT, y INT GENERATED ALWAYS AS (x + 1) STORED)",
+            "draft_constraint",
+        ),
+        (
+            "CREATE TABLE t (x INT GENERATED ALWAYS AS IDENTITY)",
+            "draft_constraint",
+        ),
+        ("SELECT 1", "draft_ddl"),
     ] {
-        assert!(check("ddl", sql, &["postgres"]).is_err(), "{sql}");
+        assert_eq!(
+            check("ddl", sql, &["postgres"]),
+            Err(reason.into()),
+            "{sql}"
+        );
     }
+    assert!(check("ddl", "CREATE TABLE {{ customer }} (k INT)", &["postgres"]).is_err());
+}
+
+#[test]
+fn ddl_reads_past_constraints_and_options_and_reports_each() {
+    let unread = |d: &Value| -> Vec<(String, String)> {
+        d["relation"]["unread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| {
+                assert_eq!(u["scope"] == "column", u.get("column").is_some());
+                (
+                    u["column"].as_str().unwrap_or("").to_owned(),
+                    u["part"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let part = |column: &str, part: &str| (column.to_owned(), part.to_owned());
+    let facts = |d: &Value| -> Vec<(String, Value, Value)> {
+        d["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["column"].as_str().unwrap().to_owned(),
+                    f["nullable"].clone(),
+                    f["suggestion"]["storage"].clone(),
+                )
+            })
+            .collect()
+    };
+    let fact =
+        |column: &str, nullable: Value, storage: Value| (column.to_owned(), nullable, storage);
+
+    // A plain table reads nothing past.
+    let plain = check("ddl", "CREATE TABLE t (x BIGINT)", &["postgres"]).unwrap();
+    assert_eq!(plain["relation"], json!({"table_sql":"t","unread":[]}));
+
+    // PostgreSQL: a table key makes its columns NOT NULL, SERIAL too; types without a
+    // storage kind stay open with their declared nullability.
+    let pg = check(
+        "ddl",
+        "CREATE TABLE IF NOT EXISTS app.patients (row_id INT, subject_id BIGSERIAL, \
+         gender VARCHAR(5) NOT NULL, born TIMESTAMP(0), note TEXT DEFAULT 'x' CHECK (note <> ''), \
+         ward INT REFERENCES wards (id) UNIQUE, \
+         CONSTRAINT pat_pk PRIMARY KEY (row_id), CONSTRAINT pat_u UNIQUE (subject_id), \
+         FOREIGN KEY (ward) REFERENCES wards (id), CHECK (row_id > 0)) WITH (fillfactor = 70)",
+        &["postgres"],
+    )
+    .unwrap();
+    assert_eq!(
+        unread(&pg),
+        [
+            part("", "if_not_exists"),
+            part("", "primary_key"),
+            part("", "unique"),
+            part("", "foreign_key"),
+            part("", "check"),
+            part("", "table_options"),
+            part("note", "default"),
+            part("note", "check"),
+            part("ward", "references"),
+            part("ward", "unique"),
+        ]
+    );
+    assert_eq!(
+        facts(&pg),
+        [
+            fact("row_id", json!(false), json!({"kind":"pg_int4"})),
+            fact("subject_id", json!(false), json!({"kind":"pg_int8"})),
+            fact("gender", json!(false), Value::Null),
+            fact("born", Value::Null, Value::Null),
+            fact("note", json!(true), json!({"kind":"pg_text"})),
+            fact("ward", json!(true), json!({"kind":"pg_int4"})),
+        ]
+    );
+
+    // A partitioned parent declares its columns itself; a partition of it does not.
+    let parent = check(
+        "ddl",
+        "CREATE TABLE t (x BIGINT) PARTITION BY RANGE (x)",
+        &["postgres"],
+    )
+    .unwrap();
+    assert_eq!(unread(&parent), [part("", "partition_by")]);
+
+    // MySQL: display widths, AUTO_INCREMENT, a column key, VARCHAR and DOUBLE.
+    let my = check(
+        "ddl",
+        "CREATE TABLE authors (id BIGINT(20) NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT 'shown', \
+         age INT(11), score DOUBLE, wide VARCHAR(16384), bio TEXT, \
+         KEY by_name (name)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='people'",
+        &["mysql"],
+    )
+    .unwrap();
+    assert_eq!(
+        unread(&my),
+        [
+            part("", "index"),
+            part("", "table_options"),
+            part("id", "auto_increment"),
+            part("id", "primary_key"),
+            part("name", "character_set"),
+            part("name", "collation"),
+            part("name", "comment"),
+        ]
+    );
+    assert_eq!(
+        facts(&my),
+        [
+            fact("id", json!(false), json!({"kind":"my_bigint"})),
+            fact(
+                "name",
+                json!(false),
+                json!({"kind":"my_varchar","length":64})
+            ),
+            fact("age", json!(true), json!({"kind":"my_int"})),
+            fact("score", json!(true), json!({"kind":"my_double"})),
+            fact("wide", Value::Null, Value::Null),
+            fact("bio", Value::Null, Value::Null),
+        ]
+    );
+
+    // SQLite keeps NULL in a key column that is not the rowid: the fact stays open.
+    let lite = check(
+        "ddl",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, k INTEGER, v TEXT NOT NULL, \
+         PRIMARY KEY (k)) STRICT, WITHOUT ROWID",
+        &["sqlite"],
+    )
+    .unwrap();
+    assert_eq!(
+        unread(&lite),
+        [
+            part("", "primary_key"),
+            part("", "strict"),
+            part("", "without_rowid"),
+            part("id", "primary_key"),
+            part("id", "auto_increment"),
+        ]
+    );
+    assert_eq!(
+        facts(&lite),
+        [
+            fact("id", Value::Null, json!({"kind":"sqlite_integer"})),
+            fact("k", Value::Null, json!({"kind":"sqlite_integer"})),
+            fact("v", json!(false), json!({"kind":"sqlite_text"})),
+        ]
+    );
 }
 
 #[test]
@@ -191,7 +372,7 @@ fn refuses_symlinks() {
 fn incomplete_type_evidence_does_not_imply_nullable_or_exact_precision() {
     let result = check(
         "ddl",
-        "CREATE TABLE t(k BIGSERIAL, dt TIMESTAMP, dt2 TIMESTAMP(3))",
+        "CREATE TABLE t(k MONEY, dt TIMESTAMP, dt2 TIMESTAMP(3))",
         &["postgres"],
     )
     .unwrap();

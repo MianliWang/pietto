@@ -29,7 +29,7 @@ read assumptions, value domains, target release and environment.
 
 | Command arguments following `draft` | Input | How to read the result |
 | --- | --- | --- |
-| `ddl FILE postgres`, `ddl FILE mysql`, `ddl FILE sqlite` | One plain `CREATE TABLE` with named columns and optional `NULL` or `NOT NULL`. SQLite permits an omitted column type. | Declared order and spelling under that dialect. SQLite affinity alone cannot establish storage for every row. |
+| `ddl FILE postgres`, `ddl FILE mysql`, `ddl FILE sqlite` | One `CREATE TABLE` with named columns. Constraints, defaults and storage options are [read past and listed](#ddl-parts-the-draft-reads-past). SQLite permits an omitted column type. | Declared order and spelling under that dialect. SQLite affinity alone cannot establish storage for every row. |
 | `arrow FILE` | A standalone [Arrow integration schema](https://arrow.apache.org/docs/format/Integration.html) object with a `fields` array | DuckDB Arrow registration. Check the actual arrays too. Dictionary, extension and nested values need review. |
 | `dbt FILE source.PROJECT.SOURCE.TABLE` | A [manifest v12](https://schemas.getdbt.com/dbt/manifest/v12/index.html) from dbt Core 1.12.8 with the PostgreSQL adapter, selecting one enabled source in that project. The same ID in `disabled` blocks the draft. | Declared columns only. The map can be incomplete. Field order and nullability stay unknown, even for columns with data tests. |
 
@@ -39,11 +39,54 @@ The Arrow input for a single integer column looks like this.
 {"fields":[{"name":"customer_id","nullable":false,"type":{"name":"int","bitWidth":64,"isSigned":true},"children":[]}]}
 ```
 
-For SQL, keep the original file. The reader refuses extra statements, table
-constraints, defaults, generated columns and derived tables. Request a simple
-schema snapshot if needed. DuckDB takes Arrow schemas because the compiler
-expects an Arrow registration. Use the [inventory](IMPORT.md) separately
-for SQL queries and dbt models.
+For SQL, keep the original file. The reader refuses extra statements,
+generated and identity columns, temporary tables and every form that takes
+its columns from elsewhere: `AS SELECT`, `LIKE`, `INHERITS` and
+`PARTITION OF`. Request a simple schema snapshot if needed. DuckDB takes
+Arrow schemas because the compiler expects an Arrow registration. Use the
+[inventory](IMPORT.md) separately for SQL queries and dbt models.
+
+### DDL parts the draft reads past
+
+A schema dump usually declares keys, defaults and storage options beside
+the columns. The draft keeps the declared columns, their order and types,
+and lists every other part under `relation.unread`. Table parts come
+first, then column parts in column order.
+
+```sql
+CREATE TABLE app.patients (
+  row_id INT,
+  gender VARCHAR(5) NOT NULL,
+  note TEXT DEFAULT '',
+  CONSTRAINT patients_pk PRIMARY KEY (row_id)
+) WITH (fillfactor = 70);
+```
+
+```json
+[{"part":"primary_key","scope":"table"},
+ {"part":"table_options","scope":"table"},
+ {"column":"note","part":"default","scope":"column"}]
+```
+
+| Scope | Parts |
+| --- | --- |
+| Table | `if_not_exists`, `primary_key`, `unique`, `foreign_key`, `check`, `index`, `table_options`, `partition_by`, `strict`, `without_rowid`, `comment` |
+| Column | `primary_key`, `default`, `unique`, `references`, `check`, `comment`, `character_set`, `collation`, `on_update`, `auto_increment` |
+
+A key changes one fact. PostgreSQL and MySQL store no NULL in a primary key
+column, so `row_id` above has `nullable: false`. A PostgreSQL `SERIAL`,
+`BIGSERIAL` or `SMALLSERIAL` column is an integer that is NOT NULL too.
+SQLite keeps NULL in a key column that is not the rowid, so the draft
+reports `nullable: null` there. A key or serial column declared `NULL`,
+and a key over an undeclared column, are refused.
+
+`gender` has `suggestion: null`. The compiler has no storage kind for a
+PostgreSQL `VARCHAR(n)`, `CHAR(n)` or `TIMESTAMP(0)`, and the draft does
+not substitute another type. MySQL `VARCHAR(n)` up to 16,383 characters
+becomes `my_varchar` with that `length`. Its character set and collation
+come from the column, the table options or the server, so check them.
+MySQL `DOUBLE` becomes `my_double`, and a display width as in `INT(11)`
+keeps the integer's storage.
 
 For SQLite, `CREATE TABLE t (x, y NOT NULL)` leaves both type suggestions
 unknown. The draft reports `nullable: null` for `x` and `nullable: false`
@@ -54,6 +97,9 @@ for `y`.
 * Check `input.sha256` against the bytes you reviewed. The input may describe
   an earlier schema. Only `ddl` has a rendered SQL table name. Confirm
   identifier folding, catalog, namespace and column mapping on the target.
+* Check every entry of `relation.unread` against the DDL. A default, a
+  check or a foreign key can constrain the values that a report reads, and
+  the draft records only that it was there.
 * Check every field. A null `suggestion` means that the type needs a decision.
   A null `ordinal` or `nullable` means the fact was unavailable. Ordinals start
   at zero. Preserve duplicate rows and investigate keys separately.

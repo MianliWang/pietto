@@ -2,9 +2,11 @@
 use super::{CONTRACT, MANIFEST, R, SQL, dbt, digest, files, frontend, input};
 use serde_json::{Value, json};
 use sqlparser::ast::{
-    ColumnOption, DataType as D, ExactNumberInfo::PrecisionAndScale, Statement, TimezoneInfo,
-    helpers::stmt_create_table::CreateTableBuilder,
+    CharacterLength, ColumnOption, CreateTableOptions, DataType as D, ExactNumberInfo,
+    ExactNumberInfo::PrecisionAndScale, Expr, SqliteTableOption, Statement, TableConstraint,
+    TimezoneInfo, helpers::stmt_create_table::CreateTableBuilder,
 };
+use sqlparser::tokenizer::Token;
 use std::{collections::BTreeSet, path::Path};
 
 fn suggestion(logical: &str, storage: &str) -> Value {
@@ -46,9 +48,28 @@ fn sql_type(target: &str, t: &D) -> Value {
         ("postgres", D::JSON) => suggestion("Json", "pg_json"),
         ("postgres", D::JSONB) => suggestion("Json", "pg_jsonb"),
         ("postgres", D::Bytea) => suggestion("Bytes", "pg_bytea"),
-        ("mysql", D::BigInt(None)) => suggestion("Int", "my_bigint"),
-        ("mysql", D::Int(None) | D::Integer(None)) => suggestion("Int", "my_int"),
-        ("mysql", D::SmallInt(None)) => suggestion("Int", "my_smallint"),
+        // SERIAL columns are integers with a sequence default. PostgreSQL makes them NOT NULL.
+        ("postgres", D::Custom(name, modifiers)) if modifiers.is_empty() => {
+            match serial(name.0.as_slice()) {
+                Some(storage) => suggestion("Int", storage),
+                None => Value::Null,
+            }
+        }
+        // MySQL's display width, as in INT(11), does not change what the column stores.
+        ("mysql", D::BigInt(_)) => suggestion("Int", "my_bigint"),
+        ("mysql", D::Double(ExactNumberInfo::None) | D::DoublePrecision) => {
+            suggestion("Float", "my_double")
+        }
+        // The character set and collation come from the column, table or server.
+        (
+            "mysql",
+            D::Varchar(Some(CharacterLength::IntegerLength {
+                length: length @ 1..=16383,
+                unit: None,
+            })),
+        ) => json!({"logical_type":"Text","storage":{"kind":"my_varchar","length":length}}),
+        ("mysql", D::Int(_) | D::Integer(_)) => suggestion("Int", "my_int"),
+        ("mysql", D::SmallInt(_)) => suggestion("Int", "my_smallint"),
         ("mysql", D::Date) => suggestion("Date", "my_date"),
         ("mysql", D::Datetime(Some(6))) => suggestion("Timestamp", "my_datetime"),
         ("mysql", D::JSON) => suggestion("Json", "my_json"),
@@ -70,6 +91,26 @@ fn sql_type(target: &str, t: &D) -> Value {
         ),
         _ => Value::Null,
     }
+}
+
+fn serial(name: &[sqlparser::ast::ObjectNamePart]) -> Option<&'static str> {
+    let [part] = name else { return None };
+    let id = part.as_ident().filter(|id| id.quote_style.is_none())?;
+    match id.value.to_ascii_lowercase().as_str() {
+        "smallserial" | "serial2" => Some("pg_int2"),
+        "serial" | "serial4" => Some("pg_int4"),
+        "bigserial" | "serial8" => Some("pg_int8"),
+        _ => None,
+    }
+}
+
+/// One part of the DDL that the draft reads past: it changes no declared column, type or
+/// order, and the reviewer still has to see that it was there.
+fn unread(list: &mut Vec<Value>, column: Option<&str>, part: &str) {
+    list.push(match column {
+        Some(column) => json!({"scope":"column","column":column,"part":part}),
+        None => json!({"scope":"table","part":part}),
+    });
 }
 
 fn push(
@@ -100,33 +141,134 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
         let [Statement::CreateTable(table)] = statements.as_slice() else {
             return Err("draft_ddl");
         };
+        // Constraints, storage options, PARTITION BY and IF NOT EXISTS leave the declared
+        // columns as written. Anything else, such as AS SELECT, LIKE, INHERITS or
+        // PARTITION OF, can add, drop or retype columns and stays refused.
         let mut plain = CreateTableBuilder::new(table.name.clone())
             .columns(table.columns.clone())
+            .constraints(table.constraints.clone())
+            .if_not_exists(table.if_not_exists)
             .build();
+        plain.table_options = table.table_options.clone();
+        plain.partition_by = table.partition_by.clone();
+        plain.sqlite_table_options = table.sqlite_table_options.clone();
+        plain.comment = table.comment.clone();
         if table.hive_formats == Some(Default::default()) {
             plain.hive_formats = table.hive_formats.clone();
         }
         if table != &plain || !(1..=2).contains(&table.name.0.len()) {
             return Err("draft_ddl");
         }
-        let mut fields = Vec::new();
-        for (i, c) in table.columns.iter().enumerate() {
-            let ty = sql_type(target, &c.data_type);
-            let nullable = match c.options.as_slice() {
-                [] if ty.is_null() => None,
-                [] => Some(true),
-                [o] if o.option == ColumnOption::NotNull => Some(false),
-                [o] if o.option == ColumnOption::Null => Some(true),
+        let name_of = |id: &sqlparser::ast::Ident| -> R<String> {
+            Ok(if target == "postgres" {
+                frontend::identifier(id)?
+            } else {
+                id.value.clone()
+            })
+        };
+        let mut skipped = Vec::new();
+        if table.if_not_exists {
+            unread(&mut skipped, None, "if_not_exists");
+        }
+        // The key columns of the table, which PostgreSQL and MySQL make NOT NULL.
+        let mut keyed = BTreeSet::new();
+        for constraint in &table.constraints {
+            let part = match constraint {
+                TableConstraint::PrimaryKey(key) => {
+                    for column in &key.columns {
+                        let Expr::Identifier(id) = &column.column.expr else {
+                            return Err("draft_constraint");
+                        };
+                        keyed.insert(name_of(id)?.to_ascii_lowercase());
+                    }
+                    "primary_key"
+                }
+                TableConstraint::Unique(_) => "unique",
+                TableConstraint::ForeignKey(_) => "foreign_key",
+                TableConstraint::Check(_) => "check",
+                TableConstraint::Index(_) => "index",
                 _ => return Err("draft_constraint"),
             };
-            let name = if target == "postgres" {
-                frontend::identifier(&c.name)?
-            } else {
-                c.name.value.clone()
+            unread(&mut skipped, None, part);
+        }
+        if !matches!(table.table_options, CreateTableOptions::None) {
+            unread(&mut skipped, None, "table_options");
+        }
+        if table.partition_by.is_some() {
+            unread(&mut skipped, None, "partition_by");
+        }
+        for option in &table.sqlite_table_options.options {
+            let part = match option {
+                SqliteTableOption::WithoutRowid => "without_rowid",
+                SqliteTableOption::Strict => "strict",
+            };
+            unread(&mut skipped, None, part);
+        }
+        if table.comment.is_some() {
+            unread(&mut skipped, None, "comment");
+        }
+        let mut fields = Vec::new();
+        let mut declared = BTreeSet::new();
+        for (i, c) in table.columns.iter().enumerate() {
+            let ty = sql_type(target, &c.data_type);
+            let name = name_of(&c.name)?;
+            declared.insert(name.to_ascii_lowercase());
+            let serial = matches!(&c.data_type, D::Custom(..)) && !ty.is_null();
+            let (mut explicit, mut key) = (None, keyed.contains(&name.to_ascii_lowercase()));
+            for o in &c.options {
+                let part = match &o.option {
+                    ColumnOption::NotNull | ColumnOption::Null => {
+                        if explicit.is_some() {
+                            return Err("draft_constraint");
+                        }
+                        explicit = Some(o.option == ColumnOption::Null);
+                        continue;
+                    }
+                    ColumnOption::PrimaryKey(_) => {
+                        key = true;
+                        "primary_key"
+                    }
+                    ColumnOption::Default(_) => "default",
+                    ColumnOption::Unique(_) => "unique",
+                    ColumnOption::ForeignKey(_) => "references",
+                    ColumnOption::Check(_) => "check",
+                    ColumnOption::Comment(_) => "comment",
+                    ColumnOption::CharacterSet(_) => "character_set",
+                    ColumnOption::Collation(_) => "collation",
+                    ColumnOption::OnUpdate(_) => "on_update",
+                    ColumnOption::DialectSpecific(tokens) => match tokens.as_slice() {
+                        [Token::Word(w)]
+                            if w.quote_style.is_none()
+                                && (w.value.eq_ignore_ascii_case("auto_increment")
+                                    || w.value.eq_ignore_ascii_case("autoincrement")) =>
+                        {
+                            "auto_increment"
+                        }
+                        _ => return Err("draft_constraint"),
+                    },
+                    // A generated or identity column, and every later option kind.
+                    _ => return Err("draft_constraint"),
+                };
+                unread(&mut skipped, Some(&name), part);
+            }
+            // A key or SERIAL column cannot hold NULL on PostgreSQL or MySQL. SQLite keeps
+            // NULL in a key column that is not the rowid, so the fact stays open there.
+            let nullable = match explicit {
+                Some(true) if key || serial => return Err("draft_constraint"),
+                Some(nullable) => Some(nullable),
+                None if (key || serial) && target != "sqlite" => Some(false),
+                None if key || ty.is_null() => None,
+                None => Some(true),
             };
             push(&mut fields, &name, Some(i), nullable, ty)?;
         }
-        Ok((json!({"table_sql":table.name.to_string()}), fields))
+        if !keyed.is_subset(&declared) {
+            return Err("draft_constraint");
+        }
+        Ok((
+            json!({"table_sql":table.name.to_string(),"unread":skipped}),
+            fields,
+        ))
     })
 }
 
