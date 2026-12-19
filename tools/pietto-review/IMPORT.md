@@ -317,13 +317,42 @@ columns with equality, as in the MySQL example below. Use up to nine
 occurrences. The importer can replace `COUNT(column)` with `count()`
 when the field cannot be NULL after joining. Check both unmatched rows
 and repeated matches when comparing the original and generated SQL.
-Grouped sums of Arrow int64 input remain outside this path. DuckDB can
-return a HUGEINT beyond Pietto's Int range.
+A bare `SUM` of an Arrow int64 column remains outside this path. See
+[DuckDB sums](#duckdb-sums).
 
 A generator may leave a separate final line starting with `-- ` followed
 by ordinary printable ASCII. Keep a single such comment. Embedded carriage
 returns, additional comment markers and templates are refused. Compare
 `original.sql` to inspect the exact text.
+
+### DuckDB sums
+
+DuckDB returns `HUGEINT` for `SUM` of a `BIGINT` column and keeps a total
+beyond signed 64 bits. Pietto's `sum` of an `Int` returns an `Int` and fails
+the statement there. The importer refuses the bare form on an int64 column,
+including inside a `CASE` or `COALESCE` wrapper. Choose one of two rewrites
+and compare results on totals near the 64-bit limits.
+
+| Original | Contract storage | Result | Total beyond signed 64 bits |
+| --- | --- | --- | --- |
+| `CAST(SUM(amount) AS BIGINT) AS total` | `arrow_int64` | nullable `Int` | The statement fails and delivers no row, including groups that fit. |
+| `SUM(amount) AS total` | `arrow_decimal128`, precision 19, scale 0 | nullable `Decimal(38, 0)` | The exact total. |
+
+For the second row, cast the Arrow column to `decimal128(19, 0)` before
+registering it and declare the field as `Decimal(19, 0)`. DuckDB then sums
+it as `DECIMAL(38, 0)`. Arrow shows a `HUGEINT` total as the same
+`decimal128(38, 0)`. Use one source without joins. A decimal sum over
+joined rows fails with `candidate_check`.
+
+Over a decimal column the importer also accepts the guard that PRQL
+writes, `CASE WHEN MAX(amount) IS NULL THEN NULL ELSE COALESCE(SUM(amount), 0) END`.
+Both references must resolve to the same column. It becomes `sum(amount)`
+with the same type.
+
+Both forms return NULL for a group without a non-NULL value. Give each
+sum a label. A sum can be NULL, so it cannot be an `ORDER BY` position on
+this path. The importer refuses `TRY_CAST`, `::BIGINT`, other target types
+and `SUM(DISTINCT ...)`.
 
 ### MySQL joins and totals
 

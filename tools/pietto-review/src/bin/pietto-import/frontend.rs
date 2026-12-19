@@ -797,9 +797,9 @@ impl Scope<'_> {
         Ok(())
     }
 
-    // MAX(x) is NULL exactly when SUM(x) is NULL on these integer inputs.
+    // MAX(x) is NULL exactly when SUM(x) is NULL: both skip NULL inputs.
     // Verify the complete wrapper and both bindings before dropping it.
-    fn guarded_sum(&self, expr: &Expr) -> Result<(String, String, &str, bool), &'static str> {
+    fn guarded_sum<'e>(&self, expr: &'e Expr, dialect: &str) -> Result<&'e Function, &'static str> {
         fn call<'a>(expr: &'a Expr, expected: &str) -> Result<&'a Function, &'static str> {
             let Expr::Function(f) = expr else {
                 return Err("sql_unsupported");
@@ -845,11 +845,11 @@ impl Scope<'_> {
         };
         if !matches!(&when.result, Expr::Value(v) if matches!(v.value, Value::Null))
             || !matches!(&fallback.value, Value::Number(n, false) if n == "0")
-            || self.resolve(max_value)? != self.resolve(sum_value)?
+            || self.resolve_in(max_value, dialect)? != self.resolve_in(sum_value, dialect)?
         {
             return Err("sql_unsupported");
         }
-        self.aggregate(sum, false)
+        Ok(sum)
     }
 
     fn aggregate(
@@ -1136,7 +1136,7 @@ fn block(
             }
             Expr::Case { .. } if alias.is_some() || !columns.is_empty() => {
                 origins.push(None);
-                scope.guarded_sum(expr)?
+                scope.aggregate(scope.guarded_sum(expr, "postgres")?, false)?
             }
             Expr::Cast { .. } if alias.is_some() || !columns.is_empty() => {
                 let Some(Expr::Function(f)) = int8_operand(expr) else {

@@ -32,7 +32,7 @@ the conditions for further work.
 | Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities and SQL compilation. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
 | Phase104 | [Contract comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) in the current checkout. Compares supplied snapshots and optional key dependencies offline. Live drift and reader compatibility remain unverified. |
-| Phase105 | [Offline migration trial](../tools/pietto-review/IMPORT.md) in a separate Linux workspace. All four targets support selected projections and filters. PostgreSQL adds joins, aggregates and closed CTEs, with a separate path for compiled dbt models. MySQL adds integer joins, grouped counts and single decimal totals with an explicit key assumption. The importer stays outside the wheel. |
+| Phase105 | [Offline migration trial](../tools/pietto-review/IMPORT.md) in a separate Linux workspace. All four targets support selected projections and filters. PostgreSQL adds joins, aggregates and closed CTEs, with a separate path for compiled dbt models. MySQL adds integer joins, grouped counts and single decimal totals with an explicit key assumption. DuckDB adds integer joins, grouped counts and [sums with an explicit result width](../tools/pietto-review/IMPORT.md#duckdb-sums). The importer stays outside the wheel. |
 
 ## Publication history
 

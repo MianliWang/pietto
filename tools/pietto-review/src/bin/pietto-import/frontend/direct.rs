@@ -5,8 +5,8 @@ use super::{
 };
 use crate::R;
 use sqlparser::ast::{
-    Expr, Function, FunctionArgExpr, GroupByExpr, Ident, OrderBy, OrderByKind, OrderBySort,
-    SelectItem, Statement,
+    CastKind, DataType, Expr, Function, FunctionArgExpr, GroupByExpr, Ident, OrderBy, OrderByKind,
+    OrderBySort, SelectItem, Statement,
 };
 use std::collections::BTreeSet;
 
@@ -276,13 +276,15 @@ fn duck_order(order: &OrderBy, outputs: &[Option<&str>]) -> R<String> {
     Ok(keys.join(", "))
 }
 
+// The flag tells whether the result can be NULL: only a count cannot.
 fn aggregate(
     dialect: &str,
     scope: &Scope<'_>,
     function: &Function,
     whole_sum: bool,
     unique: Option<&Field>,
-) -> R<String> {
+    checked: bool,
+) -> R<(String, bool)> {
     let [word] = function.name.0.as_slice() else {
         return Err("sql_unsupported");
     };
@@ -295,12 +297,15 @@ fn aggregate(
     if unique.is_some() && name != "sum" {
         return Err("sql_unique");
     }
+    if checked && name != "sum" {
+        return Err("sql_unsupported");
+    }
     let arg = super::aggregate_argument(function)?;
     if name == "count"
         && (matches!(arg, FunctionArgExpr::Wildcard)
             || matches!(arg,FunctionArgExpr::Expr(e) if super::ordinal(e,1)==Some(0)))
     {
-        return Ok("count()".into());
+        return Ok(("count()".into(), false));
     }
     let FunctionArgExpr::Expr(e) = arg else {
         return Err("sql_unsupported");
@@ -308,16 +313,23 @@ fn aggregate(
     let c = resolve(scope, e, dialect)?;
     let field = scope.field(c);
     match name.as_str() {
-        "count" if dialect == "duckdb" && scope.counts_rows(c) => return Ok("count()".into()),
+        "count" if dialect == "duckdb" && scope.counts_rows(c) => {
+            return Ok(("count()".into(), false));
+        }
         "count" => {}
         "sum" if dialect == "mysql" && whole_sum && field.decimal.is_some_and(|(p, _)| p <= 43) => {
             if unique.is_none() {
                 return Err("sql_unique");
             }
         }
+        // DuckDB sums BIGINT as HUGEINT. Only the checked cast back to BIGINT
+        // has the type and the overflow failure of Pietto's Int sum.
+        "sum" if dialect == "duckdb" && checked && field.is_integer(dialect) => {}
+        // DuckDB sums DECIMAL(p, s) as DECIMAL(38, s), which is Pietto's result.
+        "sum" if dialect == "duckdb" && !checked && field.decimal.is_some() => {}
         _ => return Err("sql_unsupported"),
     }
-    Ok(format!("{name}({})", scope.read(c)))
+    Ok((format!("{name}({})", scope.read(c)), name != "count"))
 }
 
 pub(crate) fn translate(
@@ -424,13 +436,29 @@ pub(crate) fn translate(
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(exact(alias, dialect)?)),
                 _ => return Err("sql_unsupported"),
             };
+            let mut count = false;
+            let mut call = |f: &Function, checked: bool| -> R<(String, &str)> {
+                has_aggregate = true;
+                let (value, nullable) = aggregate(dialect, &scope, f, whole_sum, unique, checked)?;
+                count = !nullable;
+                Ok((value, alias.ok_or("sql_output")?))
+            };
             let (value, label) = match expr {
-                Expr::Function(f) if dialect != "sqlite" => {
-                    has_aggregate = true;
-                    (
-                        aggregate(dialect, &scope, f, whole_sum, unique)?,
-                        alias.ok_or("sql_output")?,
-                    )
+                Expr::Function(f) if dialect != "sqlite" => call(f, false)?,
+                Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: inner,
+                    data_type: DataType::BigInt(None),
+                    format: None,
+                } if dialect == "duckdb" => {
+                    let Expr::Function(f) = inner.as_ref() else {
+                        return Err("sql_unsupported");
+                    };
+                    call(f, true)?
+                }
+                // Generated guard of a sum. It keeps a decimal sum's type and NULL.
+                Expr::Case { .. } if dialect == "duckdb" => {
+                    call(scope.guarded_sum(expr, dialect)?, false)?
                 }
                 _ => {
                     let c = resolve(&scope, expr, dialect)?;
@@ -443,7 +471,7 @@ pub(crate) fn translate(
                 return Err("sql_output");
             }
             if q.order_by.is_some() {
-                outputs.push(matches!(expr, Expr::Function(_)).then_some(label));
+                outputs.push(count.then_some(label));
             }
             if value == label {
                 text.extend(["        ", label, "\n"]);
