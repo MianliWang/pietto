@@ -1283,8 +1283,10 @@ impl<'a> Logical<'a> {
                 for projection in &plan.projections {
                     let value = (self.expressions.get(&k(&projection.expression)))
                         .ok_or(SchemaError::Python("KeyError"))?;
-                    if _same_order_expression(ast, value.expression(), ordered.expression) {
-                        matches.push(projection.clone());
+                    match _same_order_expression(ast, value.expression(), ordered.expression) {
+                        Ok(false) => (),
+                        Ok(true) => matches.push(projection.clone()),
+                        Err(_) => need(false, "RETAINED_ORDER")?,
                     }
                 }
                 let boundary: Vec<_> = (plan.result_boundaries.iter())

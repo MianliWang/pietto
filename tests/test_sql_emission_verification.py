@@ -1108,6 +1108,49 @@ def test_computed_order_refuses_missing_or_ambiguous_reads(
     assert "sql" not in document and _refusal(document)[0][0] == code
 
 
+SEEN = "seen = any(r.rid == rows.rid for r in rows)"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("selection", "key"),
+    [
+        (f"rid, i, {SEEN}", "-i"),
+        # The restated key has a matching output, but the any(...) beside it
+        # is of a class the matcher cannot compare.
+        (f"rid, i, fee = i + 1, {SEEN}", "i + 1"),
+        # The same class nested in a call with the key's callee.
+        (
+            "rid, i, seen = coalesce(any(r.rid == rows.rid for r in rows), False)",
+            "coalesce(i, 0)",
+        ),
+    ],
+)
+def test_computed_order_beside_an_uncomparable_projection_is_refused(
+    target, selection, key
+):
+    """The comparison of a computed key with such a projection once unwound
+    the compiler. It is a refusal with the ordinary blocker."""
+    body = f"query result:\n    from rows\n    select {selection}\n    order by {key}, rid\n"
+    document = _build(_widths_item(target, body))
+    assert "sql" not in document
+    assert _refusal(document) == [
+        ("PIE-B1003", "order_expression_requires_established_port")
+    ]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(("binding", "key"), [("", "i"), ("    let k = -i\n", "k")])
+def test_plain_or_let_bound_order_beside_an_any_projection_emits(target, binding, key):
+    body = (
+        f"query result:\n    from rows\n{binding}"
+        f"    select rid, i, {SEEN}\n    order by {key}, rid\n"
+    )
+    document = _build(_widths_item(target, body))
+    assert [column["label"] for column in document["columns"]] == ["rid", "i", "seen"]
+    assert _sql(document).count(" ORDER BY ") == 1
+
+
 @pytest.mark.parametrize("target", TARGETS)
 def test_order_alias_does_not_rebind_a_computed_let(target):
     body = (

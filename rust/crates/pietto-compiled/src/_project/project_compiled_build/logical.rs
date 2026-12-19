@@ -1319,8 +1319,11 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                     for projection in &plan.projections {
                         let value = (self.expressions.get(&k(&projection.expression)))
                             .ok_or_else(key_error)?;
-                        if _same_order_expression(ast, value.expression(), expression.expression) {
-                            matches.push(projection.clone());
+                        match _same_order_expression(ast, value.expression(), expression.expression)
+                        {
+                            Ok(false) => (),
+                            Ok(true) => matches.push(projection.clone()),
+                            Err(_) => return fail("COMPILED_RETAINED_ORDER"),
                         }
                     }
                     let boundary: Vec<_> = (plan.result_boundaries.iter())

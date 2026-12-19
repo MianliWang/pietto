@@ -777,13 +777,14 @@ pub fn bound_port(
 }
 
 /// py: `_project/project_sql_emission_results.py:502`
-/// Match one authored computed ORDER key to one visible projection value (ValueError for an
-/// expression outside `_KNOWN_EXPRESSIONS`).
+/// Match one authored computed ORDER key to one visible projection value. `Err` is the raised
+/// `ValueError` for an expression outside `_KNOWN_EXPRESSIONS`: a projection may hold one,
+/// such as `any(...)`, so every caller refuses instead of unwinding.
 pub fn _same_order_expression(
     ast: &pietto_ast::ast_nodes::Ast,
     left: pietto_ast::ast_nodes::Expr,
     right: pietto_ast::ast_nodes::Expr,
-) -> bool {
+) -> Result<bool, &'static str> {
     use pietto_ast::ast_nodes::Expr as X;
     let known = |e: &X| {
         matches!(
@@ -808,11 +809,21 @@ pub fn _same_order_expression(
         )
     };
     if !known(&left) || !known(&right) {
-        panic!("ValueError: Unknown ORDER expression");
+        return Err("Unknown ORDER expression");
     }
     let same = |a: X, b: X| _same_order_expression(ast, a, b);
-    let all = |a: &[X], b: &[X]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(*a, *b));
-    match (left, right) {
+    let all = |a: &[X], b: &[X]| -> Result<bool, &'static str> {
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (a, b) in a.iter().zip(b) {
+            if !same(*a, *b)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    Ok(match (left, right) {
         (X::NameExpr(l), X::NameExpr(r)) => ast.get(l).name == ast.get(r).name,
         (X::DottedNameExpr(l), X::DottedNameExpr(r)) => ast.get(l).parts == ast.get(r).parts,
         (X::LiteralExpr(l), X::LiteralExpr(r)) => {
@@ -836,23 +847,23 @@ pub fn _same_order_expression(
         }
         (X::UnaryExpr(l), X::UnaryExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            l.operator == r.operator && same(l.operand, r.operand)
+            l.operator == r.operator && same(l.operand, r.operand)?
         }
         (X::BinaryExpr(l), X::BinaryExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            l.operator == r.operator && same(l.left, r.left) && same(l.right, r.right)
+            l.operator == r.operator && same(l.left, r.left)? && same(l.right, r.right)?
         }
         (X::ComparisonExpr(l), X::ComparisonExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            l.operator == r.operator && same(l.left, r.left) && same(l.right, r.right)
+            l.operator == r.operator && same(l.left, r.left)? && same(l.right, r.right)?
         }
         (X::IsNullExpr(l), X::IsNullExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            l.negated == r.negated && same(l.value, r.value)
+            l.negated == r.negated && same(l.value, r.value)?
         }
         (X::BetweenExpr(l), X::BetweenExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            same(l.value, r.value) && same(l.lower, r.lower) && same(l.upper, r.upper)
+            same(l.value, r.value)? && same(l.lower, r.lower)? && same(l.upper, r.upper)?
         }
         (X::CallExpr(l), X::CallExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
@@ -860,24 +871,24 @@ pub fn _same_order_expression(
                 pietto_ast::ast_nodes::NameOrDotted::NameExpr(i) => X::NameExpr(i),
                 pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(i) => X::DottedNameExpr(i),
             };
-            same(callee(l.callee), callee(r.callee)) && all(&l.arguments, &r.arguments)
+            same(callee(l.callee), callee(r.callee))? && all(&l.arguments, &r.arguments)?
         }
         (X::ConditionalExpr(l), X::ConditionalExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            same(l.when_true, r.when_true)
-                && same(l.condition, r.condition)
-                && same(l.when_false, r.when_false)
+            same(l.when_true, r.when_true)?
+                && same(l.condition, r.condition)?
+                && same(l.when_false, r.when_false)?
         }
         (X::MembershipExpr(l), X::MembershipExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            l.negated == r.negated && same(l.value, r.value) && all(&l.options, &r.options)
+            l.negated == r.negated && same(l.value, r.value)? && all(&l.options, &r.options)?
         }
         (X::CastExpr(l), X::CastExpr(r)) => {
             let (l, r) = (ast.get(l), ast.get(r));
-            l.target == r.target && same(l.value, r.value)
+            l.target == r.target && same(l.value, r.value)?
         }
         _ => false,
-    }
+    })
 }
 
 pub use pietto_project_core::_project::project_final_outputs::ProjectIntKey as IntKey;
@@ -991,15 +1002,20 @@ pub fn bound_int_key<'a>(
     {
         return None;
     }
-    let visible = plan.projections.iter().any(|p| {
+    let mut visible = false;
+    for p in &plan.projections {
         let Some(e) = usize::try_from(p.expression.position)
             .ok()
             .and_then(|i| plan.expressions.get(i))
         else {
-            return false;
+            continue;
         };
-        _same_order_expression(ast, e.expression(), read)
-    });
+        // A projection of an unknown class is no evidence either way: refuse.
+        if _same_order_expression(ast, e.expression(), read).ok()? {
+            visible = true;
+            break;
+        }
+    }
     if !visible {
         return None;
     }
@@ -1023,13 +1039,24 @@ pub fn _computed_order_inputs_visible(
             return false;
         };
         if node.r#use.is_some() {
-            let visible = projection.columns.iter().any(|column| {
-                matches!(column, RowColumn::Value(column) if _same_order_expression(
+            let mut visible = false;
+            for column in &projection.columns {
+                let RowColumn::Value(column) = column else {
+                    continue;
+                };
+                match _same_order_expression(
                     ast,
                     plan.expressions[column.expression.position() as usize].expression(),
                     node.expression,
-                ))
-            });
+                ) {
+                    Ok(false) => (),
+                    Ok(true) => {
+                        visible = true;
+                        break;
+                    }
+                    Err(_) => return false,
+                }
+            }
             if !visible {
                 return false;
             }
@@ -1441,19 +1468,29 @@ pub fn build_result_body(
                             ) {
                                 return problem("PIE-B1003", refused, &item.r#ref, location);
                             }
-                            let matches: Vec<usize> = projection
-                                .columns
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, column)| {
-                                    matches!(column, RowColumn::Value(column) if _same_order_expression(
-                                        ast,
-                                        plan.expressions[column.expression.position() as usize].expression(),
-                                        item.source.expression,
-                                    ))
-                                })
-                                .map(|(position, _)| position)
-                                .collect();
+                            let mut matches: Vec<usize> = Vec::new();
+                            for (position, column) in projection.columns.iter().enumerate() {
+                                let RowColumn::Value(column) = column else {
+                                    continue;
+                                };
+                                match _same_order_expression(
+                                    ast,
+                                    plan.expressions[column.expression.position() as usize]
+                                        .expression(),
+                                    item.source.expression,
+                                ) {
+                                    Ok(false) => (),
+                                    Ok(true) => matches.push(position),
+                                    Err(_) => {
+                                        return problem(
+                                            "PIE-B1003",
+                                            refused,
+                                            &item.r#ref,
+                                            location,
+                                        );
+                                    }
+                                }
+                            }
                             if let [only] = matches[..] {
                                 (None, inputs[only].clone(), None)
                             } else if matches.is_empty()

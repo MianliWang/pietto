@@ -97,15 +97,10 @@ fn test_a_membership_right_side_never_short_circuits_the_result_body() {
 #[test]
 fn test_unknown_order_expression_builder_comparison_fails_closed() {
     let (ast, name, unknown) = name_and_unknown();
-    let raised =
-        std::panic::catch_unwind(|| resulting::_same_order_expression(&ast, name, unknown))
-            .expect_err("ValueError");
-    let message = (raised.downcast_ref::<String>().cloned())
-        .or_else(|| raised.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-        .unwrap_or_default();
-    assert!(
-        message.starts_with("ValueError: ") && message.contains("Unknown ORDER expression"),
-        "{message}"
+    // Python raised ValueError. The native builder returns it, so emission refuses.
+    assert_eq!(
+        resulting::_same_order_expression(&ast, name, unknown),
+        Err("Unknown ORDER expression")
     );
 }
 
