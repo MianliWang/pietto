@@ -2465,7 +2465,12 @@ lowercase ASCII letters, digits or underscores.
 - An insert supplies one row. Set each column once and supply all known
   required columns. Values are signed 64-bit decimal integers without
   separators or leading zeros, `True`, `False`, double-quoted text without
-  backslashes or control characters, or `None` for NULL.
+  backslashes or control characters, or `None` for NULL. The text also
+  cannot hold a character that a reviewer cannot see or that changes the
+  order in which text is shown: the soft hyphen (U+00AD), U+061C, U+180E,
+  U+200B to U+200F, U+2028 to U+202E, U+2060 to U+2064, U+2066 to U+206F,
+  U+FEFF, U+FFF9 to U+FFFB, U+1D173 to U+1D17A, U+E0001 and U+E0020 to
+  U+E007F. The message names the first one found.
 - An update has one or more `set` lines. An update or delete needs one
   `where` comparing a column to a non-NULL literal with `==`, or testing
   `is None` or `is not None`. Use a column declared earlier in this

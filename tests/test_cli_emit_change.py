@@ -115,6 +115,58 @@ def test_change_project_selects_one_module_and_reports_external_tables(tmp_path:
         assert result.json["statements"] == result.json["external_tables"] == []
 
 
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "\u00ad",  # soft hyphen
+        "\u061c",  # Arabic letter mark
+        "\u200b",  # zero width space
+        "\u200d",  # zero width joiner
+        "\u200f",  # right-to-left mark
+        "\u2028",  # line separator
+        "\u2029",  # paragraph separator
+        "\u202e",  # right-to-left override
+        "\u2060",  # word joiner
+        "\u2066",  # left-to-right isolate
+        "\ufeff",  # zero width no-break space
+        "\U000e0041",  # tag Latin capital letter A
+    ],
+)
+def test_change_text_refuses_invisible_and_direction_changing_characters(
+    tmp_path: Path, hidden: str
+):
+    """The generated SQL is read by a person. Text that hides a character or
+    reorders what is shown is refused, and the message names the character."""
+    source = SOURCE.replace('"O\'Brien"', f'"safe{hidden};-- shown"')
+    assert source != SOURCE
+    root = cli.project(tmp_path, {"main.pietto": source})
+    message = (
+        "Use change text without invisible or direction-changing characters "
+        f"(found U+{ord(hidden):04X})."
+    )
+    checked = cli.run("check", "main.pietto", "--format", "json", cwd=root)
+    emitted = cli.run("emit-change", *FILE, "--dialect=postgres", cwd=root)
+    for result in (checked, emitted):
+        assert result.code == 1 and result.err == b""
+        assert not result.json["ok"] and result.codes == ["PIE-P1000"]
+        diagnostic = result.json["diagnostics"][0]
+        assert diagnostic["message"] == message
+        assert (diagnostic["location"]["line"], diagnostic["location"]["column"]) == (
+            14,
+            20,
+        )
+    assert emitted.json["statements"] == []
+
+
+@pytest.mark.parametrize("visible", ["é", "中文", "\u00a0", "🙂", "a\u0301"])
+def test_change_text_keeps_visible_characters(tmp_path: Path, visible: str):
+    source = SOURCE.replace('"O\'Brien"', f'"{visible}"')
+    root = cli.project(tmp_path, {"main.pietto": source})
+    result = cli.run("emit-change", *FILE, "--dialect=postgres", cwd=root)
+    assert result.code == 0 and result.json["ok"]
+    assert any(visible in step["sql"] for step in result.json["statements"])
+
+
 @pytest.mark.parametrize("selection", [FILE, PROJECT])
 def test_change_rejects_an_invalid_sibling_before_reporting_sql(
     tmp_path: Path, selection

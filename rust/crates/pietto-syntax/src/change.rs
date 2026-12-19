@@ -129,6 +129,29 @@ fn error(span: &Span, message: &str) -> Diag {
     Diag::err("PIE-P1000", message, span.line, span.column)
 }
 
+/// A character that a reviewer of the generated SQL cannot see, or that changes the order
+/// in which the text around it is shown: the soft hyphen, the bidirectional marks, embeddings,
+/// overrides and isolates, the zero-width and other invisible format characters, the line and
+/// paragraph separators, the interlinear annotation marks and the tag characters.
+/// `char::is_control` covers only category Cc.
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 fn incomplete(c: &Cst<'_>, node: u32) -> Diag {
     let token = c.tk(c.n(node).start);
     Diag::err(
@@ -301,6 +324,15 @@ impl Builder<'_, '_> {
                     return Err(error(
                         &span,
                         "Use double-quoted change text without backslashes or control characters.",
+                    ));
+                }
+                if let Some(found) = raw.chars().find(|c| hidden(*c)) {
+                    return Err(error(
+                        &span,
+                        &format!(
+                            "Use change text without invisible or direction-changing characters (found U+{:04X}).",
+                            u32::from(found)
+                        ),
                     ));
                 }
                 Value::Text(raw[1..raw.len() - 1].to_owned())
