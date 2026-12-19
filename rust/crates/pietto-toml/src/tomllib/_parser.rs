@@ -74,10 +74,22 @@ fn key_repr(key: &[String]) -> String {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct FlagNode {
     flags: u8,
     recursive_flags: u8,
     nested: HashMap<String, FlagNode>,
+}
+
+/// A table header or a dotted key nests one node for each of its parts, so the derived drop
+/// would recurse once per part and overflow the stack on a long key, as `Value`'s would.
+impl Drop for FlagNode {
+    fn drop(&mut self) {
+        let mut pending: Vec<Self> = std::mem::take(&mut self.nested).into_values().collect();
+        while let Some(mut node) = pending.pop() {
+            pending.extend(std::mem::take(&mut node.nested).into_values());
+        }
+    }
 }
 
 /// `Flags`: flags that map to parsed keys/namespaces. Its methods are leaves.
@@ -85,19 +97,54 @@ struct FlagNode {
 struct Flags {
     flags: HashMap<String, FlagNode>,
     /// `_pending_flags`, a set in Python; order and repeats do not change
-    /// what `finalize_pending` leaves.
-    pending: Vec<(Key, u8)>,
+    /// what `finalize_pending` leaves. One entry `(key, from, flag)` stands
+    /// for the flag on every prefix of `key` with `from` parts or more:
+    /// Python adds one tuple per prefix of a dotted key, and a copy of each
+    /// costs memory quadratic in the key's length.
+    pending: Vec<(Key, usize, u8)>,
 }
 
 impl Flags {
-    fn add_pending(&mut self, key: Key, flag: u8) {
-        self.pending.push((key, flag));
+    fn add_pending_prefixes(&mut self, key: Key, from: usize, flag: u8) {
+        self.pending.push((key, from, flag));
     }
 
     fn finalize_pending(&mut self) {
-        for (key, flag) in std::mem::take(&mut self.pending) {
-            self.set(&key, flag, false);
+        for (key, from, flag) in std::mem::take(&mut self.pending) {
+            // `self.set(&key[..parts], flag, false)` for each prefix, in one walk.
+            let mut cont = &mut self.flags;
+            for (index, k) in key.iter().enumerate() {
+                let node = cont.entry(k.clone()).or_default();
+                if index + 1 >= from {
+                    node.flags |= flag;
+                }
+                cont = &mut node.nested;
+            }
         }
+    }
+
+    /// The parts of the shortest prefix of `key`, of `from` parts or more,
+    /// for which `is_` holds: one walk in place of one `is_` per prefix.
+    fn first_flagged_prefix(&self, key: &[String], from: usize, flag: u8) -> Option<usize> {
+        let mut cont = Some(&self.flags);
+        // A shorter prefix's recursive flag, which `is_` returns for every longer key.
+        let mut inherited = false;
+        for (index, k) in key.iter().enumerate() {
+            let node = cont.and_then(|cont| cont.get(k));
+            let own = node.is_some_and(|node| (node.flags | node.recursive_flags) & flag != 0);
+            if index + 1 >= from && (inherited || own) {
+                return Some(index + 1);
+            }
+            match node {
+                Some(node) => {
+                    inherited |= node.recursive_flags & flag != 0;
+                    cont = Some(&node.nested);
+                }
+                None if inherited => cont = None,
+                None => return None,
+            }
+        }
+        None
     }
 
     fn unset_all(&mut self, key: &[String]) {
@@ -463,16 +510,22 @@ impl Parser {
             let abs_key_parent = [header, key_parent].concat();
             // The generator of relative path keys runs at the depth
             // parse_key_value_pair just reached, so its frames always fit.
-            for i in 1..key.len() {
-                let cont_key = [header, &key[..i]].concat();
+            // Its keys are the prefixes of `abs_key_parent` longer than `header`.
+            if !key_parent.is_empty() {
                 p.need(1)?;
-                if flags.is_(&cont_key, EXPLICIT_NEST) {
+                let from = header.len() + 1;
+                if let Some(parts) =
+                    flags.first_flagged_prefix(&abs_key_parent, from, EXPLICIT_NEST)
+                {
                     return Err(p.suffixed_err(
                         pos,
-                        &format!("Cannot redefine namespace {}", key_repr(&cont_key)),
+                        &format!(
+                            "Cannot redefine namespace {}",
+                            key_repr(&abs_key_parent[..parts])
+                        ),
                     ));
                 }
-                flags.add_pending(cont_key, EXPLICIT_NEST);
+                flags.add_pending_prefixes(abs_key_parent.clone(), from, EXPLICIT_NEST);
             }
             p.need(1)?;
             if flags.is_(&abs_key_parent, FROZEN) {
@@ -797,5 +850,156 @@ impl Parser {
             }
             Err(p.suffixed_err(pos, "Invalid value"))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator: the tests need variety, not randomness.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = (self.0)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % below
+        }
+
+        fn key(&mut self, longest: u64) -> Vec<String> {
+            (0..=self.next(longest))
+                .map(|_| ["a", "b"][self.next(2) as usize].to_owned())
+                .collect()
+        }
+    }
+
+    /// `first_flagged_prefix` is the shortest prefix for which `is_` holds, with plain and
+    /// recursive flags on the path, beside it and below a missing part.
+    #[test]
+    fn the_one_walk_finds_the_prefix_that_is_finds_one_by_one() {
+        let mut random = Lcg(79);
+        for _ in 0..4000 {
+            let mut flags = Flags::default();
+            for _ in 0..random.next(5) {
+                let flag = [FROZEN, EXPLICIT_NEST][random.next(2) as usize];
+                flags.set(&random.key(4), flag, random.next(3) == 0);
+            }
+            let key = random.key(6);
+            for flag in [FROZEN, EXPLICIT_NEST] {
+                for from in 1..=key.len() + 1 {
+                    let one_by_one =
+                        (from..=key.len()).find(|&parts| flags.is_(&key[..parts], flag));
+                    assert_eq!(
+                        flags.first_flagged_prefix(&key, from, flag),
+                        one_by_one,
+                        "{key:?} from {from} flag {flag}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One pending entry leaves what `set` of every prefix leaves, repeats included.
+    #[test]
+    fn one_pending_entry_sets_every_prefix() {
+        let mut random = Lcg(97);
+        for _ in 0..2000 {
+            let (mut compact, mut one_by_one) = (Flags::default(), Flags::default());
+            for _ in 0..=random.next(3) {
+                let key = random.key(6);
+                let from = 1 + random.next(key.len() as u64) as usize;
+                compact.add_pending_prefixes(key.clone(), from, EXPLICIT_NEST);
+                for parts in from..=key.len() {
+                    one_by_one.set(&key[..parts], EXPLICIT_NEST, false);
+                }
+            }
+            assert!(compact.flags.is_empty());
+            compact.finalize_pending();
+            assert!(compact.pending.is_empty());
+            assert_eq!(compact.flags, one_by_one.flags);
+        }
+    }
+
+    /// A dotted key holds one pending entry of its own length, not one copy of each prefix,
+    /// and a key of one part holds none.
+    #[test]
+    fn a_dotted_key_keeps_one_pending_entry() {
+        let parts = 3000;
+        let text = format!("{} = 1\nplain = 2\n", vec!["a"; parts].join("."));
+        let mut parser = Parser {
+            src: text.chars().collect(),
+            left: 100,
+        };
+        let (mut data, mut flags) = (Table::new(), Flags::default());
+        let header = ["t".to_owned()];
+        let pos = parser
+            .key_value_rule(0, &mut data, &mut flags, &header)
+            .expect("the dotted key");
+        let stored: Vec<_> = flags
+            .pending
+            .iter()
+            .map(|(key, from, _)| (key.len(), *from))
+            .collect();
+        assert_eq!(stored, [(parts, 2)]);
+        parser
+            .key_value_rule(pos + 1, &mut data, &mut flags, &header)
+            .expect("the plain key");
+        assert_eq!(flags.pending.len(), 1);
+        // The second dotted key of the section extends the namespace; a later table cannot.
+        flags.finalize_pending();
+        let mut path = header.to_vec();
+        path.extend(vec!["a".to_owned(); parts - 1]);
+        assert!(flags.is_(&path, EXPLICIT_NEST) && flags.is_(&path[..2], EXPLICIT_NEST));
+        assert!(!flags.is_(&path[..1], EXPLICIT_NEST));
+    }
+
+    /// A key of many parts leaves a flag node per part: dropping them takes no stack frame
+    /// per part, in a table header or in a dotted key.
+    #[test]
+    fn a_long_key_drops_its_flags_on_a_small_stack() {
+        let key = vec!["a"; 200_000].join(".");
+        for text in [format!("[{key}]\nx = 1\n"), format!("{key} = 1\n")] {
+            let table = loads(&text, 999).expect("parsed");
+            assert_eq!(table.keys().collect::<Vec<_>>(), ["a"]);
+        }
+        let mut flags = Flags::default();
+        flags.set(&vec!["a".to_owned(); 200_000], EXPLICIT_NEST, false);
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || drop(flags))
+            .expect("a thread")
+            .join()
+            .expect("dropped");
+    }
+
+    /// The whole parse of long dotted keys: the nesting, a second key under the same
+    /// namespace, and the refusal of a table that reopens it (messages of CPython 3.13.13).
+    #[test]
+    fn long_dotted_keys_parse_and_keep_their_namespace_rules() {
+        let parts = 5000;
+        let stem = vec!["a"; parts - 1].join(".");
+        let parsed = loads(&format!("{stem}.x = 1\n{stem}.y = 2\n"), 999).expect("parsed");
+        let mut table = &parsed;
+        for _ in 0..parts - 1 {
+            let Some(Value::Table(inner)) = table.get("a") else {
+                panic!("a nested table");
+            };
+            table = inner;
+        }
+        assert_eq!(table.keys().collect::<Vec<_>>(), ["x", "y"]);
+        assert_eq!(
+            loads("a.b.c = 1\n[a.b]\n", 999).unwrap_err(),
+            Error::Decode("Cannot declare ('a', 'b') twice (at line 2, column 5)".into())
+        );
+        assert_eq!(
+            loads("[t]\na.b = 1\n[t.a]\n", 999).unwrap_err(),
+            Error::Decode("Cannot declare ('t', 'a') twice (at line 3, column 5)".into())
+        );
+        assert_eq!(
+            loads("[a.b]\n[a]\nb.c = 1\n", 999).unwrap_err(),
+            Error::Decode("Cannot redefine namespace ('a', 'b') (at line 3, column 8)".into())
+        );
     }
 }
