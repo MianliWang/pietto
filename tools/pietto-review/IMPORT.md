@@ -335,7 +335,7 @@ and compare results on totals near the 64-bit limits.
 
 | Original | Contract storage | Result | Total beyond signed 64 bits |
 | --- | --- | --- | --- |
-| `CAST(SUM(amount) AS BIGINT) AS total` | `arrow_int64` | nullable `Int` | The statement fails and delivers no row, including groups that fit. |
+| `CAST(SUM(amount) AS BIGINT) AS total` | `arrow_int64` | nullable `Int` | The statement fails with `PIE-R3003`, also for the groups that fit. Batches of a large result can arrive before the failure. Treat them as incomplete. |
 | `SUM(amount) AS total` | `arrow_decimal128`, precision 19, scale 0 | nullable `Decimal(38, 0)` | The exact total. |
 
 For the second row, cast the Arrow column to `decimal128(19, 0)` before
