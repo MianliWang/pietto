@@ -144,6 +144,15 @@ fn ddl_rejects_mixed_or_incomplete_shapes() {
         );
     }
     assert!(check("ddl", "CREATE TABLE {{ customer }} (k INT)", &["postgres"]).is_err());
+    // MySQL 8.4 makes an AUTO_INCREMENT column NOT NULL even when it says NULL.
+    assert_eq!(
+        check(
+            "ddl",
+            "CREATE TABLE t (u CHAR(36) PRIMARY KEY, seq BIGINT NULL AUTO_INCREMENT, KEY (seq))",
+            &["mysql"]
+        ),
+        Err("draft_constraint".into())
+    );
     // MySQL copies the columns of `p` for both spellings; the parser sees a column in one.
     for sql in ["CREATE TABLE t (LIKE p)", "CREATE TABLE t LIKE p"] {
         assert_eq!(
@@ -169,19 +178,23 @@ fn ddl_rejects_mixed_or_incomplete_shapes() {
     }
 }
 
-/// The DDL reader keeps the importer's limit of 256 tokens: the guide's 50 plain columns.
+/// The DDL reader keeps the importer's limit of 256 tokens in the whole statement: the
+/// guide's 50 plain columns, and 49 when a schema precedes the table name.
 #[test]
 fn ddl_keeps_the_sql_token_limit() {
-    let wide = |columns: usize| {
+    let wide = |table: &str, columns: usize| {
         let list: Vec<_> = (0..columns).map(|i| format!("c{i} INT NOT NULL")).collect();
         check(
             "ddl",
-            &format!("CREATE TABLE wide ({});", list.join(", ")),
+            &format!("CREATE TABLE {table} ({});", list.join(", ")),
             &["postgres"],
         )
     };
-    assert_eq!(wide(50).unwrap()["fields"].as_array().unwrap().len(), 50);
-    assert_eq!(wide(51), Err("sql_limit".into()));
+    for (table, fits) in [("wide", 50), ("app.wide", 49)] {
+        let draft = wide(table, fits).unwrap();
+        assert_eq!(draft["fields"].as_array().unwrap().len(), fits, "{table}");
+        assert_eq!(wide(table, fits + 1), Err("sql_limit".into()), "{table}");
+    }
 }
 
 #[test]
@@ -258,6 +271,22 @@ fn ddl_reads_past_constraints_and_options_and_reports_each() {
             fact("born", Value::Null, Value::Null),
             fact("note", json!(true), json!({"kind":"pg_text"})),
             fact("ward", json!(true), json!({"kind":"pg_int4"})),
+        ]
+    );
+
+    // MySQL: an AUTO_INCREMENT column outside the primary key is NOT NULL as well.
+    let counted = check(
+        "ddl",
+        "CREATE TABLE t (u CHAR(36) PRIMARY KEY, seq BIGINT AUTO_INCREMENT, n INT, KEY (seq))",
+        &["mysql"],
+    )
+    .unwrap();
+    assert_eq!(
+        facts(&counted),
+        [
+            fact("u", json!(false), Value::Null),
+            fact("seq", json!(false), json!({"kind":"my_bigint"})),
+            fact("n", json!(true), json!({"kind":"my_int"})),
         ]
     );
 

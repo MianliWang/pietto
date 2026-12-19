@@ -218,7 +218,7 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
             let ty = sql_type(target, &c.data_type);
             let name = name_of(&c.name)?;
             declared.insert(name.to_ascii_lowercase());
-            let serial = matches!(&c.data_type, D::Custom(..)) && !ty.is_null();
+            let mut serial = matches!(&c.data_type, D::Custom(..)) && !ty.is_null();
             let (mut explicit, mut key) = (None, keyed.contains(&name.to_ascii_lowercase()));
             for o in &c.options {
                 let part = match &o.option {
@@ -247,6 +247,9 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
                                 && (w.value.eq_ignore_ascii_case("auto_increment")
                                     || w.value.eq_ignore_ascii_case("autoincrement")) =>
                         {
+                            // MySQL makes the column NOT NULL, also outside a primary key
+                            // and also when it says NULL.
+                            serial |= target == "mysql";
                             "auto_increment"
                         }
                         _ => return Err("draft_constraint"),
@@ -256,8 +259,9 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
                 };
                 unread(&mut skipped, Some(&name), part);
             }
-            // A key or SERIAL column cannot hold NULL on PostgreSQL or MySQL. SQLite keeps
-            // NULL in a key column that is not the rowid, so the fact stays open there.
+            // A key, SERIAL or MySQL AUTO_INCREMENT column cannot hold NULL on PostgreSQL or
+            // MySQL. SQLite keeps NULL in a key column that is not the rowid, so the fact
+            // stays open there.
             let nullable = match explicit {
                 Some(true) if key || serial => return Err("draft_constraint"),
                 Some(nullable) => Some(nullable),

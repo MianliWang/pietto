@@ -75,10 +75,11 @@ CREATE TABLE app.patients (
 
 A key changes one fact. PostgreSQL and MySQL store no NULL in a primary key
 column, so `row_id` above has `nullable: false`. A PostgreSQL `SERIAL`,
-`BIGSERIAL` or `SMALLSERIAL` column is an integer that is NOT NULL too.
+`BIGSERIAL` or `SMALLSERIAL` column is an integer that is NOT NULL too, and
+so is a MySQL `AUTO_INCREMENT` column, also outside the primary key.
 SQLite keeps NULL in a key column that is not the rowid, so the draft
-reports `nullable: null` there. A key or serial column declared `NULL`,
-and a key over an undeclared column, are refused.
+reports `nullable: null` there. A key, serial or auto-increment column
+declared `NULL`, and a key over an undeclared column, are refused.
 
 `gender` has `suggestion: null`. The compiler has no storage kind for a
 PostgreSQL `VARCHAR(n)`, `CHAR(n)` or `TIMESTAMP(0)`, and the draft does
@@ -112,8 +113,10 @@ for `y`.
 
 Inputs use the importer's bounded file reader. Limits are 64 KiB for DDL,
 1 MiB for an Arrow schema and 16 MiB for a manifest. DDL shares the SQL
-limits of 256 non-whitespace tokens and of nesting. A column written as
-`c INT NOT NULL,` is five tokens, so a table of 50 such columns fits and
-a wider one returns `sql_limit`. A draft needs 1 through 256 distinct
-columns, also distinct after ASCII case folding. A rejected input returns
-exit 2, a JSON error on stderr and no draft.
+limits of nesting and of 256 non-whitespace tokens in the whole statement.
+`CREATE TABLE t (` and `);` take six tokens, a schema before the table
+name two more, and a column written as `c INT NOT NULL,` five. With the
+final `;`, 50 such columns fit in `t` and 49 in `app.t`, and a wider table
+returns `sql_limit`. A draft needs 1 through 256 distinct columns, also
+distinct after ASCII case folding. A rejected input returns exit 2, a JSON
+error on stderr and no draft.
