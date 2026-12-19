@@ -357,14 +357,13 @@ def test_let_inline_expansion_count_does_not_wrap(count: int) -> None:
     )
 
 
-@pytest.mark.parametrize("count", [61, 62, 63, 100])
 @pytest.mark.parametrize("read", ["last", "first"])
-def test_let_inline_expansion_count_does_not_wrap_in_a_def_argument(
-    count: int, read: str
-) -> None:
-    # A def argument is counted by a second walk, which adds its own node to
-    # the count of the binding it reads. That sum wrapped past 2**63 too, also
-    # when the argument read only the first binding of the chain.
+def test_let_inline_expansion_count_does_not_wrap_in_a_def_argument(read: str) -> None:
+    # When a def argument reads a binding, a second walk writes every binding
+    # and adds up the counts of its reads. That sum passed 2**63 too, also when
+    # the argument read only the first binding of the chain. A build with
+    # overflow checks stopped there; the crate's test holds that case.
+    count = 62
     lets = "".join(
         f"    let v{k} = v{k - 1} and v{k - 1}\n" for k in range(1, count + 1)
     )
@@ -391,6 +390,29 @@ def test_let_inline_expansion_count_does_not_wrap_in_a_def_argument(
     ]
     location = semantic.diagnostics[0].location
     assert (location.line, location.column) == _position(source, f"{name})\n    select")
+
+
+def test_let_inline_expansion_count_of_a_def_argument_does_not_pass_wrapped() -> None:
+    # The second walk's count of v63 is 1 + (2**63 - 1) + (2**63 - 1). Wrapped,
+    # it is below the limit, and the NULL argument was then checked as written:
+    # `PIE-S2395` came after `PIE-S2328`, or alone.
+    lets = "".join(f"    let v{k} = v{k - 1} + v{k - 1}\n" for k in range(1, 64))
+    source = (
+        "def keep(flag: Int) -> Bool:\n    return flag > 0\n\n"
+        "query chained:\n    from orders\n    let v0 = None\n"
+        + lets
+        + "    where keep(v63)\n    select:\n        id\n"
+    )
+    semantic = _analyze_relation(source)
+
+    assert [(d.code, d.message) for d in semantic.diagnostics] == [
+        (
+            "PIE-S2328",
+            "Expression exceeds the single-file let inline expansion limit of "
+            "100000 expression nodes after inlining the let bindings it reads "
+            "(first at let binding v16)",
+        )
+    ]
 
 
 def test_qualify_reads_let_bindings_under_the_existing_expansion_limit() -> None:
