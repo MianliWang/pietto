@@ -1037,7 +1037,10 @@ the last batch. A statement that fails, a refused batch (`PIE-R3003`,
 `PIE-R3004`, `PIE-R3005`), an early close, an exception of the caller's
 code and a cancellation or the deadline before the reader's end leave
 `UNKNOWN`, a close or cancellation right after the last batch included,
-and the batches delivered before stay delivered. A cancellation or the
+and the batches delivered before stay delivered. A failure can arrive
+before any batch, even when the failing row comes late in the input. The
+number of batches that arrive first is not part of the contract. Treat
+rows from a failed attempt as incomplete. A cancellation or the
 deadline interrupts the open statement, whether DuckDB is computing it or
 waiting for the next read, and `cancel_observed` records an interrupt that
 DuckDB raised. Since DuckDB drops an interrupt that reaches the connection

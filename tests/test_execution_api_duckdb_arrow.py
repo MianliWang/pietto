@@ -2285,6 +2285,60 @@ def test_a_float_result_outside_binary64_fails_the_statement(tmp_path: Path) -> 
         assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
 
 
+def test_a_late_failure_keeps_whole_delivered_batches_and_the_route(
+    tmp_path: Path,
+) -> None:
+    """Batches delivered before a statement fails stay delivered: whole
+    batches of rows that precede the failing row, each once. Nothing after
+    it arrives, the attempt ends FAILED and the next attempt is unaffected."""
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    select:\n        id\n        fs = x + y\n"
+    )
+    query, table = _pair(pa, tmp_path, body)
+    # Enough rows before the failing one to pass the engine's result buffer,
+    # so some batches arrive first; how many is not part of the contract.
+    before, after = 1_000_000, 1_000
+    zeros = pa.array([0] * (before + 1 + after), type=pa.int64())
+    values = pa.array([1.0] * before + [sys.float_info.max] + [1.0] * after)
+    data = pa.table(
+        {
+            "id": pa.array(range(before + 1 + after), type=pa.int64()),
+            "a": zeros,
+            "b": zeros,
+            "x": values,
+            "y": values,
+        }
+    )
+    handle = _handle(pa, query, data)
+    ids: list[int] = []
+    sizes: list[int] = []
+    with pytest.raises(execution.AttemptFailed) as failed:
+        with handle as result:
+            for batch in result:
+                delivered = pa.record_batch(batch)
+                assert set(delivered.column("fs").to_pylist()) == {2.0}
+                sizes.append(delivered.num_rows)
+                ids += delivered.column("id").to_pylist()
+    failure = failed.value.failure
+    assert (failure.code, failure.detail, failure.phase) == (
+        "PIE-R3003",
+        "DUCKDB_FLOAT_OVERFLOW",
+        "query",
+    )
+    assert ids and set(sizes) == {256}
+    assert len(set(ids)) == len(ids) and max(ids) < before
+    outcome = handle.outcome
+    assert (outcome.end, outcome.source, outcome.delivery) == (
+        "FAILED",
+        "INCOMPLETE",
+        "FAILED",
+    )
+    assert (outcome.rows, outcome.batches) == (len(ids), len(sizes))
+    rows, again = run(pa, query, table(((1, 0, 0, 1.0, 1.0),)))
+    assert rows == [{"id": 1, "fs": 2.0}] and again.outcome.end == "COMPLETE"
+
+
 # Arithmetic over group keys: a NULL group, a -0.0 group and an Int square
 # at the edge of its proved range; each group's key value is unambiguous.
 GROUPED_PAIR = """table result:
