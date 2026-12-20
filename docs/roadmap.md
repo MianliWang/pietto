@@ -823,7 +823,7 @@ depends on recursion, multiple providers, policies or side effects.
 
 | Tentative phase | Owner |
 | ---: | --- |
-| 91 | Keep [reuse](phases/phase-91/completion-audit.md) local to explicit project batches. Require complete manifest, lock and package evidence before caching package results. Incremental Project IR needs a separate invalidation argument. |
+| 91 | Keep [reuse](phases/phase-91/completion-audit.md) local to explicit project batches. Require complete manifest, pin and package evidence before caching package results. Incremental Project IR needs a separate invalidation argument. |
 | 92 | Extend [recursive lets](phases/phase-92/completion-audit.md) to general table reachability only with target-specific evidence for recursive SQL verification, types, equality and termination. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. |

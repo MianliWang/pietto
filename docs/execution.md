@@ -502,7 +502,10 @@ premise, limits, expected_pin, accepted_producer, accepted_compatibility,
 purpose, seconds, isolation="stable", values=None, parameters=None) ->
 SaveReply` validates the
 recorded checkpoint and trust inputs, requalifies the sources and continues one
-new R2 attempt. Before any workspace access, `recover` requires a non-empty,
+new R2 attempt. It continues a capture whose last attempt recorded its end. An
+attempt whose process died first, for example by SIGKILL, stays open: for that
+job `recover` and a further `save_recoverable` answer `FAILED`, so start a new
+job in the same workspace. Before any workspace access, `recover` requires a non-empty,
 printable `purpose` of at most 256 UTF-8 bytes and integer `seconds` from 1 to
 86400. In both calls `source_requirements` is caller-supplied and in
 the compiled source order, with one declaration for every source, including
@@ -1586,8 +1589,9 @@ against the data each time the following condition holds.
   statement. On `mysql_rows` a check that its own limit ends, with MySQL's
   error 3024 or at the route's 10 second read wait, is `PIE-R3002` too, while
   error 3024 of the statement itself stays `PIE-R3003`. A check's one possible row counts under `max_bytes` with the
-  qualifying reads; there is no row cap. Row-level security applies to the
-  checks as to the statement.
+  qualifying reads; there is no row cap. A PostgreSQL relation with row-level
+  security does not qualify as a source (`PIE-R2007`), with the check or
+  without it.
 - **Locks.** On `mysql_rows` under `serializable`, InnoDB holds a shared
   lock on every row that a check reads until the attempt's transaction ends,
   READ ONLY as it is, so a writer to those rows waits for the attempt, up to
@@ -1697,9 +1701,11 @@ with `PIE-R1004` (`detail` `LIMIT`) while they prepare it, before any
 workspace access or connection; `compile_query`, `export_bundle` and
 `load_bundle` still accept it.
 
-The caller owns a returned batch independently of its handle and attempt. It
-may import the batch through PyArrow without a copy; that imported data remains
-valid after the `ResultBatch` or its handle closes. Exporting a closed
+The caller owns a returned batch independently of its handle and attempt. An
+import through PyArrow shares the batch's buffers, but each export copies a
+column that carries a validity bitmap without a null in it, as a
+`duckdb_arrow` batch does for every column that has no null. The imported data
+remains valid after the `ResultBatch` or its handle closes. Exporting a closed
 `ResultBatch` is refused (`PIE-R4002`). Pietto has no call that materializes a
 whole result in one object.
 

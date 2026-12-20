@@ -804,7 +804,8 @@ once, and it is copied once (D79.19, D79.29).
 6. **Declared keys.** A JOIN with an aggregate, or any aggregate with
    its own `order by`, triggers a check of each source read's keys in the
    verified plan. This includes `first`, `last` and ordered `string_agg`
-   on a single source. For each `unique(...)` key, no two rows may have
+   on a single source, and leaves out an aggregate window such as
+   `sum(x) window(...)`. For each `unique(...)` key, no two rows may have
    equal values in every field of the key under Pietto's `==`,
    where a `Float` `-0.0` equals `0.0` and `Text` compares by code point, and
    a row with a NULL in a field of the key is left out (NULLS_DISTINCT,

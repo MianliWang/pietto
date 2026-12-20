@@ -837,7 +837,8 @@ Q3c (b)) runs step 4 for each source it reads, in the order it first reads
 them, a self-join's source once, all in the one read transaction: the
 object, index, column and integrity checks, the row limit and the value
 check of each source table, after one encoding check of the file. Then,
-when the statement also aggregates (a `group by` or an aggregate), each
+when the statement also aggregates (a `group by` or an aggregate, not an
+aggregate window), each
 unique key that the verified plan keeps for each source is checked before
 the statement runs, with one bounded scan of at most 1,048,576 rows each,
 `` SELECT 1 FROM `main`.`<table>` WHERE (`<column>` IS NOT NULL) AND ...

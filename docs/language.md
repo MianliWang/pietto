@@ -940,7 +940,10 @@ behavior. The data is checked against declared keys only by an execution
 attempt of a statement that joins sources and aggregates: always on
 `sqlite_file` and `duckdb_arrow`, and on `postgres_rows`, `postgres_adbc` and
 `mysql_rows` with the premise's `verify_keys=True`
-([Declared-key verification](execution.md#declared-key-verification)). A
+([Declared-key verification](execution.md#declared-key-verification)). The
+first two also check the keys of a single source under an aggregate with its
+own `order by`, such as `first`; only the last three count an aggregate window
+over the joined rows as an aggregate here. A
 `unique(...)` key over a `Float` field means that
 no two rows are `==` equal, so a source holding both `-0.0` and `0.0` in that
 key violates it.
@@ -2789,8 +2792,10 @@ Project SQL renders it as `EXISTS (SELECT 1 FROM <block> AS e<n>)`.
 `scalar r.c` has the type of the column `c` and is always nullable: a read of
 no row is NULL, a read of one row is that row's value, and a read of more than
 one row is the database's own runtime error, PIE-R3003 with SQLSTATE 21000; no
-LIMIT is added. An ungrouped `count()` always has one row, so its read is never
-NULL at runtime, but the type stays nullable. A set, an authored JOIN, a
+LIMIT is added. The database raises it only when it evaluates the read: MySQL
+skips a read that is compared with a value that is NULL in every row. An
+ungrouped `count()` always has one row, so its read is never NULL at runtime,
+but the type stays nullable. A set, an authored JOIN, a
 relation reading one of them, a typed VALUES body or a table function (directly
 or through a let) and a relation whose own errors leave its columns unknown
 cannot be read by `scalar` yet, because their columns are not known before
@@ -4754,7 +4759,17 @@ when that value is None while Python's `None not in (...)` is: write
 test silences the warning, as a top-level `where status is not None` does for
 every clause of the relation. In a pattern `!` escapes the next
 character, so `!!` matches a literal `!`; a literal pattern, or a `let` name
-bound to one, that ends in an unpaired `!` is PIE-S2105.
+bound to one, that ends in an unpaired `!` is PIE-S2105. A pattern read from a
+field or a parameter is not checked: one that ends in an unpaired `!` fails the
+statement on PostgreSQL and DuckDB only if some text matches up to that `!`, and
+is false without an error for any other text; MySQL takes that `!` as itself.
+
+`lower` and `upper` map letters as the target does. In a PostgreSQL project the
+collation decides: under `C`, which project SQL also writes after a literal or
+a parameter, only ASCII letters change, as on SQLite, so `lower("É")` stays
+`É`; a column with the database's `default` collation follows that collation
+([contract](project-package.md#writing-a-contract-for-an-existing-database)).
+MySQL and DuckDB map other letters too, each by its own table.
 
 `matches(value, pattern)` searches for a match anywhere in the text.
 It uses the target's native regular expressions. PostgreSQL writes
@@ -7532,7 +7547,10 @@ caller asks for a rewrite rule set: `--rewrite-rules v1` in either
   default compile does not verify keeps its default document, and so does a
   statement with no site that a `v1` rule proves, apart from the text line
   above. A site whose premises Pietto does not prove keeps its authored form,
-  with no error. A rewritten statement that would pass the emission
+  with no error, except premise (4) of R1, which Pietto cannot check: keep the
+  option off when a source, such as a view that calls `random()`, may give two
+  reads of one statement different rows. A rewritten statement that would pass
+  the emission
   contract's SQL byte or generated-structure limit keeps the default
   compile's statement, never PIE-B1007. Each rewrite carries a certificate
   that an independent check re-reads, and the emission verifiers check the
@@ -7565,8 +7583,8 @@ Phase64 route lock's semantic laws:
 | LHS | `x not in r` as the default compile writes it in a WHERE: `(x NOT IN (SELECT e.c FROM B AS e))`, `B` being `r`'s CTE or its source |
 | RHS | `(NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c = x) AND NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c IS NULL) AND (x IS NOT NULL OR NOT EXISTS (SELECT 1 FROM B AS e)))`, three reads of the same `B` |
 | Observation domain | the rows the WHERE keeps, with their multiplicities and values, NULLs included, and the errors the statement may raise |
-| Premises | (1) the test is the WHERE's condition or a conjunct of it reached through `and` only, where FALSE and NULL both drop the row; (2) `x` is a field read or a literal written inline, which effect catalog v1 holds deterministic and unable to raise, never a placeholder (a bind-safe literal or a header parameter); (3) `r` is a source, or a chain of single-input projections from a source with only row-level `let` and WHERE stages. Every expression in that chain is a field read or an inline literal in effect catalog v1. No capture, subquery, JOIN, grouping, window, DISTINCT, ORDER BY, LIMIT, set operation or VALUES body occurs in the chain |
-| Evidence | Proven by cases. For a row whose `x` is `v`, the LHS is TRUE exactly when `r` is empty, or `v` is not NULL and no `c` of `r` equals `v` and none is NULL; that is exactly when all three conjuncts of the RHS are TRUE. Where the LHS is FALSE or NULL the RHS is FALSE, and the WHERE drops the row either way, so the kept rows and their multiplicities are equal. The NULL guard may read `r` before any outer row reaches the test. Premise (3) ensures that the expressions it evaluates early cannot raise and that all three reads see the same rows. The comparison uses the same `=` and NULL tests cannot raise. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
+| Premises | (1) the test is the WHERE's condition or a conjunct of it reached through `and` only, where FALSE and NULL both drop the row; (2) `x` is a field read or a literal written inline, which effect catalog v1 holds deterministic and unable to raise, never a placeholder (a bind-safe literal or a header parameter); (3) `r` is a source, or a chain of single-input projections from a source with only row-level `let` and WHERE stages. Every expression in that chain is a field read or an inline literal in effect catalog v1. No capture, subquery, JOIN, grouping, window, DISTINCT, ORDER BY, LIMIT, set operation or VALUES body occurs in the chain; (4) the source gives each read of one statement the same rows. The compiler cannot see whether it does: a table does, a view that calls a volatile function such as `random()` may not |
+| Evidence | Proven by cases. For a row whose `x` is `v`, the LHS is TRUE exactly when `r` is empty, or `v` is not NULL and no `c` of `r` equals `v` and none is NULL; that is exactly when all three conjuncts of the RHS are TRUE. Where the LHS is FALSE or NULL the RHS is FALSE, and the WHERE drops the row either way, so the kept rows and their multiplicities are equal. The NULL guard may read `r` before any outer row reaches the test. Premise (3) ensures that the expressions it evaluates early cannot raise and, with premise (4), that all three reads see the same rows. The comparison uses the same `=` and NULL tests cannot raise. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
 | Counterexamples | Without the NULL guards, `NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c = x)` keeps a row when `r` holds a NULL, or when `x` is NULL and `r` has rows. Without premise (3), `r` ending in `order by k limit 1` over the rows `(k=1, c=5)` and `(k=1, c=NULL)`, with `x = 5`, is FALSE or NULL in every execution of the LHS, while its three reads may see the NULL row, then the 5 row, and keep the row. With an empty outer input and `where id % v == 0` in `r`, the NULL guard could divide by zero where the original test never reads `r` |
 
 For example, with `let y = id % v` and `where y not in r`, an empty `r`
@@ -7588,13 +7606,13 @@ same form:
 | Observation domain | the result rows with their multiplicities and values, NULLs included, and the errors the statement may raise |
 | Premises | the DISTINCT's input carries a key over fields that the DISTINCT compares, unique in every database state with NULLs equal, as DISTINCT compares them: the keys of a GROUP BY, the row of a `select distinct` below, the empty key of an input of at most one row (`limit 0` or `limit 1`), and their images through the operators that keep them, such as a projection that selects the key's fields or an inner JOIN that pairs two such keys. A key that rests on an authored `unique(...)`, which the data may violate, never serves, nor does a key whose origin the compiler cannot trace, a key that the selection drops, or the key that the removed DISTINCT itself gives |
 | Evidence | Proven from the operators. GROUP BY and DISTINCT both compare NULLs as equal, so their keys, and the empty key of at most one row, hold with NULLs equal in every database state; with such a key among the compared fields no two input rows are equal on those fields, so the DISTINCT removes no row and every multiplicity stays. The statement-wide evaluation check also applies. Removing DISTINCT can otherwise let LIMIT skip an expression that the original comparison must evaluate. Each rewrite carries a certificate that cites the key, which an independent check re-reads; the emission verifier admits the plain SELECT only where a checked certificate names its site. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
-| Counterexamples | A declared key: `orders` declares `unique(id)` but holds `(1, 'a')` and `(1, 'b')`, and `by_both` groups it by `id, name` with `n = count()`; `select distinct: id` over `by_both` returns `id = 1` once, where a plain SELECT returns it twice. A key the selection drops: `select distinct: n` over a relation grouped by `name` merges equal counts that a plain SELECT repeats |
+| Counterexamples | A declared key: `orders` declares `unique(id)` but holds `(1, 'a')` and `(1, 'b')`, and `by_both` groups it by `id, name` with `n = count()`; `select distinct id` over `by_both` returns `id = 1` once, where a plain SELECT returns it twice. A key the selection drops: `select distinct n` over a relation grouped by `name` merges equal counts that a plain SELECT repeats |
 
 A DISTINCT that no such key reaches keeps the default compile's form. The JSON
 document of a statement that R3 rewrites differs from the default's only in
 its `sql` and that SQL's `ranges`. In `v1`, a declared key of a GROUP BY's
-input that survives the grouping hides the GROUP BY's own key, so
-`select distinct: id, name` over `by_both` keeps its DISTINCT although the
+input that survives the grouping hides a GROUP BY key of more fields, so
+`select distinct id, name` over `by_both` keeps its DISTINCT although the
 GROUP BY makes it redundant; and a GLOBAL aggregate's one row carries no key
 yet, so a DISTINCT over it keeps its form.
 

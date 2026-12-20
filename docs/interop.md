@@ -310,14 +310,15 @@ Each fix below is a change to the query or a call of another function. The
 query forms compile on a PostgreSQL project. A MySQL project compiles them
 too, except the two aggregate forms, which it can block (`PIE-B1004` for
 `sum(v)` of an `Int`, `PIE-B1003` for `coalesce` of an aggregate). The DuckDB
-route admits direct reads of fields, `group by` keys and the aggregates
-`count`, `sum` of an `Int` field, `min` and `max`. With one source read and
-no joins, `sum` also accepts a direct `Decimal(p, s)` field and returns a
-nullable `decimal128(38, s)` column. The route admits comparisons in
-`where` and `having` and only `Int` and `Float` arithmetic as computed values
-in the final projection. For a `coalesce`, a conditional expression or
-`Float(...)`, filter the rows with `where` if that fits the query, or use
-`to_pandas` or `to_polars`.
+route compiles the forms over a field, such as `coalesce(level, 0.0)`,
+`1 if ok else 0` and `Float(v)`
+([scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)). It
+blocks a call around an aggregate (`PIE-B1003`), so a plain grouped `sum` stays
+nullable there: for an `Int` field `v` write
+`v = sum(r.v for r in group if r.v is not None)`, which is 0 for a group
+without values, or use `to_pandas` or `to_polars`. With one source read and no
+joins, its `sum` also accepts a direct `Decimal(p, s)` field and returns a
+nullable `decimal128(38, s)` column.
 
 | | Refused | Why | What to do instead |
 | --- | --- | --- | --- |
@@ -356,7 +357,9 @@ type or fail to convert them: give each field its own label.
 A `UUID` column holds each value's 16 big-endian bytes unchanged, one `bytes`
 value per row: `uuid.UUID(bytes=b)` restores a value and `u.bytes` gives the
 bytes to compare with. pandas compares, groups, sorts and merges such a
-column, which it cannot do with the UUID extension type itself. A nested
+column. With the UUID extension type itself it raises for grouping, sorting
+and merging, and comparing the column with itself gives `False` in every row.
+A nested
 field keeps its exact type, `list<item: struct<...> not null>[pyarrow]`, with
 each `UUID` child as its 16 bytes too; a missing container, as an outer JOIN
 leaves it, stays `<NA>`, distinct from an empty list.
@@ -562,7 +565,9 @@ directory.
 
 Pietto adds no cache, thread, file, network or database access, and no call
 is asynchronous, so there is nothing to cancel. The space of a call is one
-batch (at most 4,096 rows and 8 MiB) plus the returned object. The libraries
+batch (at most 4,096 rows and 8 MiB), the columns that its
+[export](execution.md#results) copies and the returned
+object. The libraries
 keep their own effects: PyArrow and Polars run thread pools, and Matplotlib
 writes its font cache, `fontlist-v3.11.0.json`, into its configuration
 directory (`MPLCONFIGDIR`, by default `$HOME/.cache/matplotlib` on Linux) as

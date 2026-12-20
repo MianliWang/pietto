@@ -107,8 +107,9 @@ Schema 4 also requires an exact `[capability_environment]` root table, which
 may be empty. Its optional arrays are `[[capability_environment.profiles]]`,
 each with optional `[[capability_environment.profiles.facts]]`, and
 `[[capability_environment.targets]]`, each with optional
-`[[capability_environment.targets.overlays]]`, each written with exactly that
-array-of-tables header. There is no implicit or default profile or target.
+`[[capability_environment.targets.overlays]]`, each written as an
+array-of-tables header of these bare keys, never as an inline array or with a
+quoted key. There is no implicit or default profile or target.
 These are all the keys; an unknown key, a missing required key, a blank
 string or a value outside the listed ones is `config_schema`:
 

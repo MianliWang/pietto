@@ -93,9 +93,9 @@ spelling.
 - Schema v1 preserves the legacy-flat project model.
 - Schema v2 activates explicit logical modules and module-local semantic facts.
 - Schema v3 selects the package-root activation branch.
-- Schema v4 retains the exact package-root activation and requires one explicit
-  project capability environment containing project-owned profiles and an
-  ordered evaluated-target denominator.
+- Schema v4 retains the exact package-root activation and requires a
+  `[capability_environment]` table, which
+  [may be empty](spec/pietto-config-v1.md#capability-environment-table).
 
 Each project command reads only some schema versions:
 
