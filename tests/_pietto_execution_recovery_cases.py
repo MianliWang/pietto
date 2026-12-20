@@ -9,9 +9,10 @@ never substituted here.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +83,7 @@ def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
     """
     from _pietto_sql_emission import CONFIG, source_files
     from _pietto_execution_source_assurance_cases import fixture
-    from pietto.execution import R2SourceInput, compile_query
+    from pietto.execution import R2SourceInput, compile_query, export_bundle
 
     project = Path(directory) / "public-r2"
     if target not in ("postgres", "mysql"):
@@ -107,11 +108,14 @@ def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
         literal_policy="bind-safe",
     )
     by_source = {(item["namespace"], item["name"]): item for item in providers}
-    template = cast(Any, query)._template
-    sources = template.artifact.request.sources
+    assert query.emission is not None  # a compiled query, not a loaded bundle
+    document = json.loads(query.emission)
     if len(by_source) != len(providers):
         raise ValueError("FIXTURE_PROVIDER_DUPLICATE")
-    source_order = tuple((source.namespace, source.name) for source in sources)
+    source_order = tuple(
+        (source["relation"]["namespace"], source["relation"]["name"])
+        for source in document["request"]["contract"]["sources"]
+    )
     root_occurrences = source_text.count("\n    from rows\n")
     joined_occurrences = source_text.count(
         "    let second = rows\n    cross join second\n"
@@ -124,14 +128,12 @@ def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
     ):
         raise ValueError("R2_CROSS_SOURCE_ORDER")
     requirements = []
-    for source in sources:
-        provider = by_source.get((source.namespace, source.name))
-        if provider is None:
-            raise ValueError("FIXTURE_PROVIDER_SOURCE")
+    for namespace, name in source_order:
+        provider = by_source[(namespace, name)]
         requirements.append(
             R2SourceInput(
-                source.namespace,
-                source.name,
+                namespace,
+                name,
                 provider["provider"],
                 provider["version"],
                 provider["revision"],
@@ -144,8 +146,8 @@ def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
                 "domain; version retained until explicit target cleanup.",
             )
         )
-    root = template.artifact.request.verification.completed.root
-    values = tuple(slot.original.site.position.literal.value for slot in template.slots)
+    bundle = export_bundle(query)
+    values = tuple(int(fixed["value"]) for fixed in document["fixed_values"])
     if values != (0, 1):
         raise ValueError("R2_CROSS_VALUES")
     extent = _cross_extent(source_order[0][1])
@@ -155,11 +157,7 @@ def live_r2(directory, providers, *, target: str = "postgres") -> R2Fixture:
         query,
         tuple(requirements),
         values,
-        (
-            root.expected_pin,
-            root.accepted_producer,
-            root.accepted_compatibility[-1],
-        ),
+        (bundle.pin, bundle.producer, bundle.compatibility),
         source_text,
         source_order,
         occurrences,
