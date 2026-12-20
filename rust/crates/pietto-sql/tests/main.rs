@@ -30,6 +30,8 @@ mod oracle_emit;
 mod oracle_expressions;
 #[path = "output_limit.rs"]
 mod output_limit;
+#[path = "statement_ctes.rs"]
+mod statement_ctes;
 #[path = "window_runtime.rs"]
 mod window_runtime;
 

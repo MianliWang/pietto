@@ -413,7 +413,8 @@ pub fn alias_cte_outputs(
             aliased.push(dependency.clone());
             continue;
         }
-        let mut used = names.clone();
+        // Only this CTE's aliases: a copy of `names` for each CTE is quadratic in the CTEs.
+        let mut used = BTreeSet::new();
         let projections = dependency
             .projections
             .iter()
@@ -423,7 +424,9 @@ pub fn alias_cte_outputs(
                 }
                 Arc::new(ProjectionIR {
                     name: Some(generated(
-                        (1..).map(|n| format!("__pietto_column_{n}")),
+                        (1..)
+                            .map(|n| format!("__pietto_column_{n}"))
+                            .filter(|name| !names.contains(&casefold(name))),
                         &mut used,
                     )),
                     ..(**item).clone()
@@ -945,11 +948,8 @@ pub fn hidden_table_read(
     };
     let ctes: HashSet<&Arc<SymbolId>> = dependencies.iter().map(|item| &item.symbol).collect();
     let readers = dependencies.iter().chain(std::iter::once(relation));
-    for (index, reader) in readers.enumerate() {
-        let mut visible: HashMap<String, &str> = HashMap::new();
-        for item in &dependencies[..index] {
-            visible.insert(spelling(&item.name), &item.name);
-        }
+    let mut visible: HashMap<String, &str> = HashMap::new();
+    for reader in readers {
         let mut reads: Vec<TableRead> = std::iter::once(&reader.source.target)
             .chain(reader.inputs.iter().map(|item| &item.target))
             .map(|target| (target.clone(), None))
@@ -977,6 +977,8 @@ pub fn hidden_table_read(
                 return Some(((*cte).to_owned(), name));
             }
         }
+        // One map for every reader: built anew for each, a statement is quadratic in its CTEs.
+        visible.insert(spelling(&reader.name), &reader.name);
     }
     None
 }

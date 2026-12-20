@@ -1117,11 +1117,11 @@ impl _AnyReads {
                     })
                     .collect();
                 let mut aliases = IndexMap::new();
+                // One run of numbers: a name refused once is refused for every later read.
+                let mut names = (1_u64..).map(|number| format!("_pietto_value_{number}"));
                 for any_expression in model.any_values.keys() {
-                    let name = pietto_semantic::_generated_names::generated_name(
-                        (1_u64..).map(|number| format!("_pietto_value_{number}")),
-                        &mut used,
-                    )?;
+                    let name =
+                        pietto_semantic::_generated_names::generated_name(&mut names, &mut used)?;
                     aliases.insert(*any_expression, name);
                 }
                 (Arc::new(aliases), outer)
