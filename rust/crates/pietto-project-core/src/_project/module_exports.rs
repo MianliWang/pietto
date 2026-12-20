@@ -1,7 +1,7 @@
 //! Mirror of `pietto._project.module_exports` (`src/pietto/_project/module_exports.py`, 774 lines; Pietto 191f0eed).
 #![allow(clippy::upper_case_acronyms, clippy::enum_variant_names)] // Python names kept (RS-6)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
@@ -605,8 +605,24 @@ impl ProjectModuleExportSurface {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectModuleExportSurfaceSet {
     pub surfaces: Vec<Arc<ProjectModuleExportSurface>>,
+    // What a scan of `surfaces` finds for each module path, in its order.
+    _surfaces_by_path: BTreeMap<pyvalue::PyStr, Vec<Arc<ProjectModuleExportSurface>>>,
 }
 impl ProjectModuleExportSurfaceSet {
+    /// native: the set of `surfaces`, with the lookup of `find_module_path`.
+    pub fn new(surfaces: Vec<Arc<ProjectModuleExportSurface>>) -> Self {
+        let mut surfaces_by_path: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for surface in &surfaces {
+            surfaces_by_path
+                .entry(surface.module.path.clone())
+                .or_default()
+                .push(surface.clone());
+        }
+        Self {
+            surfaces,
+            _surfaces_by_path: surfaces_by_path,
+        }
+    }
     /// py: line 553
     pub fn __post_init__(&self) -> Result<(), PyError> {
         let mut module_paths = std::collections::HashSet::new();
@@ -630,11 +646,10 @@ impl ProjectModuleExportSurfaceSet {
         if ProjectModuleIdentity::new(module_path).is_err() {
             return Vec::new();
         }
-        self.surfaces
-            .iter()
-            .filter(|s| s.module.path == *module_path)
+        self._surfaces_by_path
+            .get(module_path)
             .cloned()
-            .collect()
+            .unwrap_or_default()
     }
     /// py: line 584
     pub fn find_target_identity(
@@ -657,6 +672,13 @@ pub fn _build_project_module_export_surface_set(
     imported_binding_candidates: &[Arc<ProjectImportedExportCandidate>],
 ) -> Result<Arc<ProjectModuleExportSurfaceSet>, PyError> {
     use ProjectModuleExportIssueStatus as S;
+    let mut candidates_by_name: HashMap<(&pyvalue::PyStr, &str), Vec<_>> = HashMap::new();
+    for candidate in imported_binding_candidates {
+        candidates_by_name
+            .entry((&candidate.owning_module_path, &candidate.local_binding_name))
+            .or_default()
+            .push(candidate);
+    }
     let mut surfaces = Vec::new();
     for catalog in &catalogs.catalogs {
         let module = &catalog.module;
@@ -707,18 +729,17 @@ pub fn _build_project_module_export_surface_set(
             let local_occurrences = catalogs.find_identity(&identity);
             // A module's own def or relationship meets only an import of that kind,
             // as its import bindings do (`_collides`).
-            let same_owner_name: Vec<Arc<ProjectImportedExportCandidate>> =
-                imported_binding_candidates
-                    .iter()
-                    .filter(|c| {
-                        c.owning_module_path == module.path
-                            && c.local_binding_name == request.local_name
-                            && !(!local_occurrences.is_empty()
-                                && namespace == ProjectSymbolNamespace::Callable
-                                && c.namespace != ProjectSymbolNamespace::Callable)
-                    })
-                    .cloned()
-                    .collect();
+            let same_owner_name: Vec<Arc<ProjectImportedExportCandidate>> = candidates_by_name
+                .get(&(&module.path, request.local_name.as_str()))
+                .into_iter()
+                .flatten()
+                .filter(|c| {
+                    local_occurrences.is_empty()
+                        || namespace != ProjectSymbolNamespace::Callable
+                        || c.namespace == ProjectSymbolNamespace::Callable
+                })
+                .map(|c| Arc::clone(c))
+                .collect();
             let exact: Vec<Arc<ProjectImportedExportCandidate>> = same_owner_name
                 .iter()
                 .filter(|c| c.exact(namespace, kind))
@@ -801,7 +822,7 @@ pub fn _build_project_module_export_surface_set(
         surface.__post_init__(ast)?;
         surfaces.push(Arc::new(surface));
     }
-    let set = ProjectModuleExportSurfaceSet { surfaces };
+    let set = ProjectModuleExportSurfaceSet::new(surfaces);
     set.__post_init__()?;
     Ok(Arc::new(set))
 }

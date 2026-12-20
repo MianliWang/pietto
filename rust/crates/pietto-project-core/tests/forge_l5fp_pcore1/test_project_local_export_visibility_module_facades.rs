@@ -11,7 +11,9 @@ use pietto_project_core::_project::model::{
     ProjectInput, ProjectNominalDeclarationIdentity, ProjectParsedInput, ProjectSymbolKind as K,
     ProjectSymbolNamespace as N,
 };
-use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
+use pietto_project_core::_project::module_carrier::{
+    ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
+};
 use pietto_project_core::_project::module_catalog::_build_project_module_catalog_set;
 use pietto_project_core::_project::module_exports::{
     _build_project_module_export_surface_set, ProjectImportedBindingCandidateProof,
@@ -370,4 +372,46 @@ fn test_candidate_seam_never_traverses_facades_import_targets_or_transitive_expo
     assert_eq!(surface.entries[0].target_identity, seam.target_identity);
     let source = include_str!("../../src/_project/module_exports.rs");
     assert!(!source.contains("std::fs") && !source.contains("File::"));
+}
+
+/// native: `find_module_path` returns what a scan of the set returns, the same facades in its
+/// order: repeated paths and a path that is no module identity included.
+#[test]
+fn test_facade_set_lookup_returns_what_a_scan_of_the_set_returns() {
+    const PATHS: [&str; 4] = ["a.pietto", "b.pietto", "d/c.pietto", "plain"];
+    let mut ast = Ast::new();
+    let mut state = 7_u64;
+    let mut next = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) % below as u64) as usize
+    };
+    let mut repeated_paths = 0;
+    for _ in 0..300 {
+        let mut facades = Vec::new();
+        for position in 0..next(6) as i64 {
+            facades.push(Arc::new(ProjectModuleExportSurface {
+                module: module(&mut ast, "type A = Int\n", PATHS[next(4)], position),
+                requests: Vec::new(),
+                entries: Vec::new(),
+                issues: Vec::new(),
+            }));
+        }
+        let mut set = ProjectModuleExportSurfaceSet::new(facades);
+        // The lookup reads its map: a scan of the emptied list finds nothing.
+        let facades = std::mem::take(&mut set.surfaces);
+        for path in PATHS.iter().chain(&["missing.pietto"]) {
+            let path = PyStr::from(*path);
+            let is_module = ProjectModuleIdentity::new(&path).is_ok();
+            let scanned: Vec<_> = (facades.iter())
+                .filter(|facade| is_module && facade.module.path == path)
+                .collect();
+            let found = set.find_module_path(&path);
+            assert_eq!(found.len(), scanned.len());
+            assert!(found.iter().zip(scanned).all(|(a, b)| Arc::ptr_eq(a, b)));
+            repeated_paths += usize::from(found.len() > 1);
+        }
+    }
+    assert!(repeated_paths > 100, "{repeated_paths} repeated paths");
 }

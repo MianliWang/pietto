@@ -6,7 +6,7 @@
 #![allow(clippy::wrong_self_convention)] // Python names kept (RS-6)
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
@@ -1094,8 +1094,34 @@ impl ProjectModuleCatalog {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectModuleCatalogSet {
     pub catalogs: Vec<Arc<ProjectModuleCatalog>>,
+    // What a scan of `catalogs` finds for each module path and each identity, in its order.
+    _catalogs_by_path: BTreeMap<pyvalue::PyStr, Vec<Arc<ProjectModuleCatalog>>>,
+    _occurrences_by_identity:
+        BTreeMap<Arc<ProjectNominalDeclarationIdentity>, Vec<Arc<ProjectDeclarationOccurrence>>>,
 }
 impl ProjectModuleCatalogSet {
+    /// native: the set of `catalogs`, with the lookups of `find_module_path` and `find_identity`.
+    pub fn new(catalogs: Vec<Arc<ProjectModuleCatalog>>) -> Self {
+        let mut catalogs_by_path: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut occurrences_by_identity: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for catalog in &catalogs {
+            catalogs_by_path
+                .entry(catalog.module_path())
+                .or_default()
+                .push(catalog.clone());
+            for occurrence in &catalog.occurrences {
+                occurrences_by_identity
+                    .entry(occurrence.identity.clone())
+                    .or_default()
+                    .push(occurrence.clone());
+            }
+        }
+        Self {
+            catalogs,
+            _catalogs_by_path: catalogs_by_path,
+            _occurrences_by_identity: occurrences_by_identity,
+        }
+    }
     /// py: line 776
     pub fn __post_init__(&self) -> Result<(), PyError> {
         let mut module_paths = HashSet::new();
@@ -1116,23 +1142,20 @@ impl ProjectModuleCatalogSet {
         &self,
         identity: &ProjectNominalDeclarationIdentity,
     ) -> Vec<Arc<ProjectDeclarationOccurrence>> {
-        self.catalogs
-            .iter()
-            .flat_map(|catalog| catalog.occurrences.iter())
-            .filter(|occurrence| *occurrence.identity == *identity)
+        self._occurrences_by_identity
+            .get(identity)
             .cloned()
-            .collect()
+            .unwrap_or_default()
     }
     /// py: line 808
     pub fn find_module_path(&self, module_path: &pyvalue::PyStr) -> Vec<Arc<ProjectModuleCatalog>> {
         if ProjectModuleIdentity::new(module_path).is_err() {
             return Vec::new();
         }
-        self.catalogs
-            .iter()
-            .filter(|catalog| catalog.module_path() == *module_path)
+        self._catalogs_by_path
+            .get(module_path)
             .cloned()
-            .collect()
+            .unwrap_or_default()
     }
 }
 
@@ -1319,7 +1342,7 @@ pub fn _build_project_module_catalog_set(
         catalog._relation_owners = catalog.compute_relation_owners(ast);
         catalogs.push(Arc::new(catalog));
     }
-    let set = ProjectModuleCatalogSet { catalogs };
+    let set = ProjectModuleCatalogSet::new(catalogs);
     set.__post_init__()?;
     Ok(Arc::new(set))
 }

@@ -10,7 +10,9 @@ use pietto_project_core::_project::model::{
     ProjectInput, ProjectNominalDeclarationIdentity, ProjectParsedInput, ProjectSymbolKind,
     ProjectSymbolNamespace,
 };
-use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, ProjectLogicalModule};
+use pietto_project_core::_project::module_carrier::{
+    ProjectCompilationMode, ProjectLogicalModule, ProjectModuleIdentity,
+};
 use pietto_project_core::_project::module_catalog::{
     _build_project_module_catalog_set, ProjectDeclarationOccurrence, ProjectModuleCatalog,
     ProjectModuleCatalogSet,
@@ -141,9 +143,7 @@ fn catalog(
 /// (`&ProjectNominalDeclarationIdentity`).
 #[test]
 fn test_empty_catalog_set_and_lookup_results_are_exact_immutable_empty_tuples() {
-    let catalogs = ProjectModuleCatalogSet {
-        catalogs: Vec::new(),
-    };
+    let catalogs = ProjectModuleCatalogSet::new(Vec::new());
     catalogs.__post_init__().expect("an empty set");
     assert!(
         catalogs
@@ -349,8 +349,69 @@ fn test_project_catalog_set_rejects_duplicate_module_paths_and_noncontiguous_or_
         .expect("an occurrence");
     let second = catalog(&second_module, vec![second_occurrence]);
     second.__post_init__(&ast).expect("a catalog");
-    let set = ProjectModuleCatalogSet {
-        catalogs: vec![first, Arc::new(second)],
-    };
+    let set = ProjectModuleCatalogSet::new(vec![first, Arc::new(second)]);
     assert_py_err!(set.__post_init__(), ValueError);
+}
+
+/// native: `find_module_path` and `find_identity` return what a scan of the set returns, the same
+/// catalogs and occurrences in its order: repeated paths, a path that is no module identity,
+/// repeated identities and an identity under another catalog's path included.
+#[test]
+fn test_catalog_set_lookups_return_what_a_scan_of_the_set_returns() {
+    const PATHS: [&str; 4] = ["a.pietto", "b.pietto", "d/c.pietto", "plain"];
+    let mut ast = Ast::new();
+    let mut state = 7_u64;
+    let mut next = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) % below as u64) as usize
+    };
+    let (mut repeated_paths, mut repeated_identities) = (0, 0);
+    for _ in 0..300 {
+        let mut catalogs = Vec::new();
+        for position in 0..next(6) as i64 {
+            let module = explicit(&mut ast, PATHS[next(4)], position);
+            let script = module.parsed_input.as_ref().expect("parsed").script;
+            let mut occurrences = Vec::new();
+            for declaration in 0..next(4) as i64 {
+                let named = identity(PATHS[next(3)], ["A", "B"][next(2)]).expect("an identity");
+                let definition = first_definition(&ast, script);
+                let found = occurrence(Arc::new(named), position, declaration, definition);
+                occurrences.push(Arc::new(found));
+            }
+            catalogs.push(Arc::new(catalog(&module, occurrences)));
+        }
+        let mut set = ProjectModuleCatalogSet::new(catalogs);
+        // The lookups read their maps: a scan of the emptied list finds nothing.
+        let catalogs = std::mem::take(&mut set.catalogs);
+        for path in PATHS.iter().chain(&["missing.pietto"]) {
+            let path = PyStr::from(*path);
+            let is_module = ProjectModuleIdentity::new(&path).is_ok();
+            let scanned: Vec<_> = (catalogs.iter())
+                .filter(|catalog| is_module && catalog.module.path == path)
+                .collect();
+            let found = set.find_module_path(&path);
+            assert_eq!(found.len(), scanned.len());
+            assert!(found.iter().zip(scanned).all(|(a, b)| Arc::ptr_eq(a, b)));
+            repeated_paths += usize::from(found.len() > 1);
+        }
+        for path in &PATHS[..3] {
+            for name in ["A", "B", "C"] {
+                let wanted = identity(path, name).expect("an identity");
+                let scanned: Vec<_> = (catalogs.iter())
+                    .flat_map(|catalog| &catalog.occurrences)
+                    .filter(|occurrence| *occurrence.identity == wanted)
+                    .collect();
+                let found = set.find_identity(&wanted);
+                assert_eq!(found.len(), scanned.len());
+                assert!(found.iter().zip(scanned).all(|(a, b)| Arc::ptr_eq(a, b)));
+                repeated_identities += usize::from(found.len() > 1);
+            }
+        }
+    }
+    assert!(
+        repeated_paths > 100 && repeated_identities > 100,
+        "{repeated_paths} repeated paths, {repeated_identities} repeated identities"
+    );
 }

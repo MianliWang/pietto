@@ -618,16 +618,13 @@ impl ProjectModuleGraph {
         self._outgoing_by_vertex = self
             .vertices
             .iter()
-            .map(|vertex| {
-                let outgoing = self
-                    .edges
-                    .iter()
-                    .filter(|edge| edge.origin == *vertex)
-                    .cloned()
-                    .collect();
-                (vertex.clone(), outgoing)
-            })
+            .map(|vertex| (vertex.clone(), Vec::new()))
             .collect();
+        for edge in &self.edges {
+            if let Some(outgoing) = self._outgoing_by_vertex.get_mut(&edge.origin) {
+                outgoing.push(edge.clone());
+            }
+        }
         Ok(())
     }
     /// py: line 707
@@ -1276,29 +1273,21 @@ pub fn _strongly_connected_components(
     vertices: &[std::sync::Arc<crate::_project::module_graph::ProjectModuleGraphVertex>],
     edges: &[std::sync::Arc<crate::_project::module_graph::ProjectModuleDependencyEdge>],
 ) -> Vec<std::sync::Arc<crate::_project::module_graph::ProjectModuleStronglyConnectedComponent>> {
-    let adjacency: IndexMap<
+    let mut adjacency: HashMap<
         &Arc<ProjectModuleGraphVertex>,
         Vec<&Arc<ProjectModuleDependencyEdge>>,
-    > = vertices
-        .iter()
-        .map(|vertex| {
-            (
-                vertex,
-                edges.iter().filter(|edge| edge.origin == *vertex).collect(),
-            )
-        })
-        .collect();
-    let reverse_adjacency: IndexMap<
-        &Arc<ProjectModuleGraphVertex>,
-        Vec<&Arc<ProjectModuleDependencyEdge>>,
-    > = vertices
-        .iter()
-        .map(|vertex| {
-            let mut incoming: Vec<_> = edges.iter().filter(|edge| edge.target == *vertex).collect();
-            incoming.sort_by_key(|edge| edge.origin.position);
-            (vertex, incoming)
-        })
-        .collect();
+    > = vertices.iter().map(|vertex| (vertex, Vec::new())).collect();
+    let mut reverse_adjacency = adjacency.clone();
+    for edge in edges {
+        adjacency.entry(&edge.origin).or_default().push(edge);
+        reverse_adjacency
+            .entry(&edge.target)
+            .or_default()
+            .push(edge);
+    }
+    for incoming in reverse_adjacency.values_mut() {
+        incoming.sort_by_key(|edge| edge.origin.position);
+    }
     let mut visited: HashSet<&ProjectModuleGraphVertex> = HashSet::new();
     let mut finish_order: Vec<&Arc<ProjectModuleGraphVertex>> = Vec::new();
     for root in vertices {
@@ -1340,16 +1329,21 @@ pub fn _strongly_connected_components(
         member_sets.push(members);
     }
     member_sets.sort_by_key(|items| items[0].position);
-    member_sets
-        .into_iter()
-        .map(|members| {
-            let internal_edges = edges
-                .iter()
-                .filter(|edge| members.contains(&edge.origin) && members.contains(&edge.target))
-                .cloned()
-                .collect();
+    let component: HashMap<_, _> = (member_sets.iter().enumerate())
+        .flat_map(|(index, members)| members.iter().map(move |member| (member, index)))
+        .collect();
+    let mut internal_edges = vec![Vec::new(); member_sets.len()];
+    for edge in edges {
+        if let Some(&index) = component.get(&edge.origin)
+            && component.get(&edge.target) == Some(&index)
+        {
+            internal_edges[index].push(edge.clone());
+        }
+    }
+    (member_sets.iter().zip(internal_edges))
+        .map(|(members, internal_edges)| {
             Arc::new(ProjectModuleStronglyConnectedComponent {
-                members,
+                members: members.clone(),
                 internal_edges,
             })
         })

@@ -2,7 +2,7 @@
 
 #![allow(clippy::upper_case_acronyms, clippy::enum_variant_names)] // Python names kept (RS-6)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -741,6 +741,8 @@ pub struct ProjectModuleBindingEnvironmentSet {
     /// Native only (PC3): the package compilation every request's target resolved in; the
     /// diagnostics and hints spell targets through it.
     pub package_compilation: Option<Arc<ProjectPackageCompilation>>,
+    // What a scan of `environments`, whose paths are unique, finds for each module path.
+    _environments_by_path: BTreeMap<pyvalue::PyStr, Arc<ProjectModuleBindingEnvironment>>,
 }
 impl ProjectModuleBindingEnvironmentSet {
     /// py: line 733
@@ -784,11 +786,10 @@ impl ProjectModuleBindingEnvironmentSet {
         if ProjectModuleIdentity::new(module_path).is_err() {
             return Vec::new();
         }
-        self.environments
-            .iter()
-            .filter(|e| e.module.path == *module_path)
-            .take(1)
+        self._environments_by_path
+            .get(module_path)
             .cloned()
+            .into_iter()
             .collect()
     }
 }
@@ -1033,6 +1034,10 @@ pub fn _resolve_binding_environments(
         .map(|binding| _export_candidate(ast, binding))
         .collect::<Result<Vec<_>, _>>()?;
     let set = ProjectModuleBindingEnvironmentSet {
+        _environments_by_path: environments
+            .iter()
+            .map(|e| (e.module.path.clone(), e.clone()))
+            .collect(),
         environments,
         imported_export_candidates: candidates,
         package_compilation: compilation.cloned(),
