@@ -365,6 +365,111 @@ fn ddl_reads_past_constraints_and_options_and_reports_each() {
     );
 }
 
+/// The printer does not escape a table or index comment, nor a quote after a backslash.
+#[test]
+fn ddl_reads_strings_with_quotes_and_backslashes() {
+    for (target, sql) in [
+        (
+            "mysql",
+            "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, KEY k (id DESC) COMMENT 'it''s')",
+        ),
+        (
+            "mysql",
+            "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY) COMMENT='Customer\\'s orders'",
+        ),
+        (
+            "postgres",
+            "CREATE TABLE t (y TEXT, CONSTRAINT c CHECK ((y !~ '[\\'']'::text)))",
+        ),
+        (
+            "sqlite",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, y TEXT DEFAULT 'a\\''b')",
+        ),
+    ] {
+        assert!(check("ddl", sql, &[target]).is_ok(), "{target}: {sql}");
+    }
+    let hidden = "CREATE TABLE t (x INT IDENTITY, y INT) COMMENT='the ''identity'' column'";
+    assert_eq!(check("ddl", hidden, &["mysql"]), Err("draft_ddl".into()));
+}
+
+/// The SQL parser reads a column word of another dialect and keeps nothing of it. The
+/// named database rejects the statement, or SQLite takes the word into the type name.
+#[test]
+fn ddl_refuses_a_column_word_that_the_dialect_lacks() {
+    for (word, targets) in [
+        ("AUTO_INCREMENT", "postgres sqlite"),
+        ("AUTOINCREMENT", "postgres mysql"),
+        ("ASC", "postgres mysql"),
+        ("DESC", "postgres mysql"),
+        ("ON UPDATE", "postgres sqlite"),
+        ("AS", "postgres"),
+        ("SRID", "postgres sqlite"),
+        ("IDENTITY", "postgres mysql sqlite"),
+        ("GENERATED", "postgres mysql sqlite"),
+        ("GENERATED ALWAYS AS", "postgres mysql sqlite"),
+    ] {
+        for target in targets.split(' ') {
+            for sql in [
+                format!("CREATE TABLE t (x INT NOT NULL {word}, y INT)"),
+                format!("CREATE TABLE t (y INT, x INT {word})"),
+            ] {
+                let draft = check("ddl", &sql, &[target]);
+                assert_eq!(draft, Err("draft_ddl".into()), "{target}: {sql}");
+            }
+        }
+    }
+    for (sql, code) in [
+        ("CREATE OR ALTER TABLE t (x INT)", "draft_ddl"),
+        ("CREATE ALGORITHM = MERGE TABLE t (x INT)", "draft_ddl"),
+        ("CREATE TABLE t (x INT) END; DROP TABLE t", "sql_syntax"),
+    ] {
+        for target in ["postgres", "mysql", "sqlite"] {
+            assert_eq!(
+                check("ddl", sql, &[target]),
+                Err(code.into()),
+                "{target}: {sql}"
+            );
+        }
+    }
+    // A bracketed name that spells the word does not stand for it.
+    let draft = check(
+        "ddl",
+        "CREATE TABLE t ([identity] INT, x INT IDENTITY)",
+        &["sqlite"],
+    );
+    assert_eq!(draft, Err("draft_ddl".into()));
+    // The dialect's own use of such a word, a name, a string and a comment stay read.
+    let column = |name: &str, part: &str| json!({"scope":"column","column":name,"part":part});
+    for (target, sql, unread) in [
+        (
+            "postgres",
+            "CREATE TABLE t (identity INT, \"asc\" INT REFERENCES p (a) ON UPDATE CASCADE, \
+             note TEXT DEFAULT 'AUTO_INCREMENT' /* IDENTITY */)",
+            json!([column("asc", "references"), column("note", "default")]),
+        ),
+        (
+            "mysql",
+            "CREATE TABLE t (id INT AUTO_INCREMENT, srid TIMESTAMP ON UPDATE CURRENT_TIMESTAMP \
+             COMMENT 'ASC\\\\', PRIMARY KEY (id DESC))",
+            json!([{"scope":"table","part":"primary_key"}, column("id", "auto_increment"),
+                column("srid", "on_update"), column("srid", "comment")]),
+        ),
+        (
+            "sqlite",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, identity, \
+             srid INT DEFAULT (CAST('1' AS INT)))",
+            json!([
+                column("id", "primary_key"),
+                column("id", "auto_increment"),
+                column("srid", "default")
+            ]),
+        ),
+    ] {
+        let draft = check("ddl", sql, &[target]).unwrap();
+        assert_eq!(draft["relation"]["unread"], unread, "{sql}");
+    }
+}
+
 #[test]
 fn arrow_schema_leaves_embedded_semantics_unresolved() {
     let t = json!({"name":"int","bitWidth":64,"isSigned":true});

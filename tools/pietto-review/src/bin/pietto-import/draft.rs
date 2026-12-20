@@ -6,7 +6,8 @@ use sqlparser::ast::{
     ExactNumberInfo::PrecisionAndScale, Expr, SqliteTableOption, Statement, TableConstraint,
     TimezoneInfo, helpers::stmt_create_table::CreateTableBuilder,
 };
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::{dialect::dialect_from_str, keywords::Keyword, parser::Parser};
 use std::{collections::BTreeSet, path::Path};
 
 fn suggestion(logical: &str, storage: &str) -> Value {
@@ -132,12 +133,29 @@ fn push(
     Ok(())
 }
 
+/// Words that the SQL parser reads before it checks the dialect, and then drops.
+const DROPPED: [Keyword; 13] = [
+    Keyword::ALTER,
+    Keyword::ALGORITHM,
+    Keyword::AUTO_INCREMENT,
+    Keyword::AUTOINCREMENT,
+    Keyword::ASC,
+    Keyword::DESC,
+    Keyword::ON,
+    Keyword::UPDATE,
+    Keyword::AS,
+    Keyword::SRID,
+    Keyword::IDENTITY,
+    Keyword::GENERATED,
+    Keyword::ALWAYS,
+];
+
 fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
     if !matches!(target, "postgres" | "mysql" | "sqlite") {
         return Err("draft_dialect");
     }
     frontend::with_parser(sql, target, |parser| {
-        let statements = parser.parse_statements().map_err(frontend::parser_error)?;
+        let statements = frontend::statements(parser)?;
         let [Statement::CreateTable(table)] = statements.as_slice() else {
             return Err("draft_ddl");
         };
@@ -157,6 +175,31 @@ fn ddl(sql: &str, target: &str) -> R<(Value, Vec<Value>)> {
         }
         if table != &plain || !(1..=2).contains(&table.name.0.len()) {
             return Err("draft_ddl");
+        }
+        // The printer does not escape every string. With each string and quoted name cut to one
+        // letter, the parser prints every word that it kept.
+        let mut read: Vec<Token> = (0..parser.index())
+            .map(|i| parser.token_at(i).token.clone())
+            .collect();
+        for token in &mut read {
+            match token {
+                Token::Word(w) if w.quote_style.is_some() => w.value = "x".into(),
+                Token::SingleQuotedString(s)
+                | Token::DoubleQuotedString(s)
+                | Token::NationalStringLiteral(s) => *s = "x".into(),
+                _ => {}
+            }
+        }
+        let dialect = dialect_from_str(target).ok_or("draft_dialect")?;
+        let kept = frontend::statements(&mut Parser::new(&*dialect).with_tokens(read.clone()))?;
+        let printed = Tokenizer::new(&*dialect, &kept.first().ok_or("draft_ddl")?.to_string())
+            .tokenize()
+            .map_err(|_| "draft_ddl")?;
+        for word in DROPPED {
+            let spells = |t: &&Token| matches!(t, Token::Word(w) if w.keyword == word);
+            if read.iter().filter(spells).count() > printed.iter().filter(spells).count() {
+                return Err("draft_ddl");
+            }
         }
         let name_of = |id: &sqlparser::ast::Ident| -> R<String> {
             Ok(if target == "postgres" {

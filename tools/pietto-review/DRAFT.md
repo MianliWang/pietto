@@ -46,6 +46,12 @@ its columns from elsewhere: `AS SELECT`, `LIKE`, `INHERITS` and
 Arrow schemas because the compiler expects an Arrow registration. Use the
 [inventory](IMPORT.md) separately for SQL queries and dbt models.
 
+Name the dialect that wrote the file. After a column's type or constraints
+the reader refuses `AUTO_INCREMENT` under `postgres` or `sqlite`,
+`AUTOINCREMENT` under `postgres` or `mysql` and a bare `IDENTITY` under
+each of the three. The named database would reject the statement or, on
+SQLite, take the word into the type name.
+
 ### DDL parts the draft reads past
 
 A schema dump usually declares keys, defaults and storage options beside

@@ -112,7 +112,7 @@ pub(super) fn parsed<T: Send>(
     consume: impl FnOnce(&[Statement]) -> Result<T, &'static str> + Send,
 ) -> Result<T, &'static str> {
     with_parser(sql, dialect, |parser| {
-        let statements = parser.parse_statements().map_err(parser_error)?;
+        let statements = statements(parser)?;
         if statements.is_empty() {
             return Err("sql_empty");
         }
@@ -121,6 +121,15 @@ pub(super) fn parsed<T: Send>(
         }
         consume(&statements)
     })
+}
+
+/// Every statement of the text: the parser stops, without an error, at an END after one.
+pub(super) fn statements(parser: &mut Parser<'_>) -> Result<Vec<Statement>, &'static str> {
+    let statements = parser.parse_statements().map_err(parser_error)?;
+    match parser.peek_token_ref().token {
+        Token::EOF => Ok(statements),
+        _ => Err("sql_syntax"),
+    }
 }
 
 pub(super) fn parser_error(error: ParserError) -> &'static str {
