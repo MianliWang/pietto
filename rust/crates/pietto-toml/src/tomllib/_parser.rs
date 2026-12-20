@@ -111,21 +111,12 @@ impl Flags {
         self.pending.push((key, flag));
     }
 
-    /// `header` is the table header the pending keys were read under: they
+    /// These are the flags below the table header the pending keys were read under: they
     /// are finalized before the next header replaces it.
-    fn finalize_pending(&mut self, header: &[String]) {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
-            return;
-        }
-        // `self.set(&[header, &key[..parts]].concat(), flag, false)` for each prefix: the
-        // header's nodes once, then one walk for each key.
-        let mut base = &mut self.flags;
-        for k in header {
-            base = &mut base.entry(k.clone()).or_default().nested;
-        }
-        for (key, flag) in pending {
-            let mut cont = &mut *base;
+    fn finalize_pending(&mut self) {
+        // `self.set(&key[..parts], flag, false)` for each prefix: one walk for each key.
+        for (key, flag) in std::mem::take(&mut self.pending) {
+            let mut cont = &mut self.flags;
             for k in &key {
                 let node = cont.entry(k.clone()).or_default();
                 node.flags |= flag;
@@ -134,26 +125,16 @@ impl Flags {
         }
     }
 
-    /// The parts of the shortest prefix of `key`, of `from` parts or more,
-    /// for which `is_` holds: one walk in place of one `is_` per prefix.
-    fn first_flagged_prefix(&self, key: &[String], from: usize, flag: u8) -> Option<usize> {
-        let mut cont = Some(&self.flags);
-        // A shorter prefix's recursive flag, which `is_` returns for every longer key.
-        let mut inherited = false;
+    /// The parts of the shortest prefix of `key` for which `is_` holds: one
+    /// walk in place of one `is_` per prefix.
+    fn first_flagged_prefix(&self, key: &[String], flag: u8) -> Option<usize> {
+        let mut cont = &self.flags;
         for (index, k) in key.iter().enumerate() {
-            let node = cont.and_then(|cont| cont.get(k));
-            let own = node.is_some_and(|node| (node.flags | node.recursive_flags) & flag != 0);
-            if index + 1 >= from && (inherited || own) {
+            let node = cont.get(k)?;
+            if (node.flags | node.recursive_flags) & flag != 0 {
                 return Some(index + 1);
             }
-            match node {
-                Some(node) => {
-                    inherited |= node.recursive_flags & flag != 0;
-                    cont = Some(&node.nested);
-                }
-                None if inherited => cont = None,
-                None => return None,
-            }
+            cont = &node.nested;
         }
         None
     }
@@ -243,6 +224,25 @@ fn append_nest_to_list(data: &mut Table, key: &[String]) -> Option<()> {
             );
         }
     }
+    Some(())
+}
+
+/// `nest` and `nest_flags` change places with the table of the table header `header` and the
+/// flags below it. `None`, a path that does not hold them, cannot occur: the header's rule
+/// made both paths and only a later header changes them.
+fn swap_nest(
+    data: &mut Table,
+    flags: &mut Flags,
+    header: &[String],
+    nest: &mut Table,
+    nest_flags: &mut Flags,
+) -> Option<()> {
+    std::mem::swap(get_or_create_nest(data, header, true)?, nest);
+    let mut cont = &mut flags.flags;
+    for k in header {
+        cont = &mut cont.get_mut(k)?.nested;
+    }
+    std::mem::swap(cont, &mut nest_flags.flags);
     Some(())
 }
 
@@ -368,6 +368,9 @@ impl Parser {
         let mut data = Table::new();
         let mut flags = Flags::default();
         let mut header: Key = Vec::new();
+        // The table of `header` and the flags below it, taken out: a line walks only its key.
+        let mut nest = Table::new();
+        let mut nest_flags = Flags::default();
         let mut pos = 0;
         loop {
             pos = self.skip_chars(pos, toml_ws)?;
@@ -377,17 +380,21 @@ impl Parser {
                 continue;
             }
             if bare_key_char(char) || char == '"' || char == '\'' {
-                pos = self.key_value_rule(pos, &mut data, &mut flags, &header)?;
+                pos = self.key_value_rule(pos, &mut nest, &mut nest_flags, &header)?;
                 pos = self.skip_chars(pos, toml_ws)?;
             } else if char == '[' {
                 let second_char = self.at(pos + 1);
-                self.need(if flags.pending.is_empty() { 1 } else { 2 })?;
-                flags.finalize_pending(&header);
+                self.need(if nest_flags.pending.is_empty() { 1 } else { 2 })?;
+                nest_flags.finalize_pending();
+                swap_nest(&mut data, &mut flags, &header, &mut nest, &mut nest_flags)
+                    .ok_or_else(|| self.suffixed_err(pos, "Cannot overwrite a value"))?;
                 (pos, header) = if second_char == Some('[') {
                     self.create_list_rule(pos, &mut data, &mut flags)?
                 } else {
                     self.create_dict_rule(pos, &mut data, &mut flags)?
                 };
+                swap_nest(&mut data, &mut flags, &header, &mut nest, &mut nest_flags)
+                    .ok_or_else(|| self.suffixed_err(pos, "Cannot overwrite a value"))?;
                 pos = self.skip_chars(pos, toml_ws)?;
             } else if char != '#' {
                 return Err(self.suffixed_err(pos, "Invalid statement"));
@@ -401,6 +408,8 @@ impl Parser {
             }
             pos += 1;
         }
+        swap_nest(&mut data, &mut flags, &header, &mut nest, &mut nest_flags)
+            .ok_or_else(|| self.suffixed_err(pos, "Cannot overwrite a value"))?;
         Ok(data)
     }
 
@@ -508,6 +517,8 @@ impl Parser {
         })
     }
 
+    /// `data` and `flags` are the table of `header` and the flags below it: every key here
+    /// is relative to them, and only a message names the header.
     fn key_value_rule(
         &mut self,
         pos: Pos,
@@ -518,44 +529,40 @@ impl Parser {
         self.frame(|p| {
             let (pos, key, value) = p.parse_key_value_pair(pos)?;
             let (key_stem, key_parent) = key.split_last().expect("a parsed key");
-            let abs_key_parent = [header, key_parent].concat();
             // The generator of relative path keys runs at the depth
             // parse_key_value_pair just reached, so its frames always fit.
-            // Its keys are the prefixes of `abs_key_parent` longer than `header`.
+            // Its keys are the prefixes of `key_parent`, each after `header`.
             if !key_parent.is_empty() {
                 p.need(1)?;
-                let from = header.len() + 1;
-                if let Some(parts) =
-                    flags.first_flagged_prefix(&abs_key_parent, from, EXPLICIT_NEST)
-                {
+                if let Some(parts) = flags.first_flagged_prefix(key_parent, EXPLICIT_NEST) {
                     return Err(p.suffixed_err(
                         pos,
                         &format!(
                             "Cannot redefine namespace {}",
-                            key_repr(&abs_key_parent[..parts])
+                            key_repr(&[header, &key_parent[..parts]].concat())
                         ),
                     ));
                 }
                 flags.add_pending_prefixes(key_parent.to_vec(), EXPLICIT_NEST);
             }
             p.need(1)?;
-            if flags.is_(&abs_key_parent, FROZEN) {
+            if flags.is_(key_parent, FROZEN) {
                 return Err(p.suffixed_err(
                     pos,
                     &format!(
                         "Cannot mutate immutable namespace {}",
-                        key_repr(&abs_key_parent)
+                        key_repr(&[header, key_parent].concat())
                     ),
                 ));
             }
-            let Some(nest) = get_or_create_nest(data, &abs_key_parent, true) else {
+            let Some(nest) = get_or_create_nest(data, key_parent, true) else {
                 return Err(p.suffixed_err(pos, "Cannot overwrite a value"));
             };
             if nest.contains_key(key_stem) {
                 return Err(p.suffixed_err(pos, "Cannot overwrite a value"));
             }
             if matches!(value, Value::Table(_) | Value::Array(_)) {
-                flags.set(&[header, &key].concat(), FROZEN, true);
+                flags.set(&key, FROZEN, true);
             }
             nest.insert(key_stem.clone(), value);
             Ok(pos)
@@ -899,47 +906,40 @@ mod tests {
             }
             let key = random.key(6);
             for flag in [FROZEN, EXPLICIT_NEST] {
-                for from in 1..=key.len() + 1 {
-                    let one_by_one =
-                        (from..=key.len()).find(|&parts| flags.is_(&key[..parts], flag));
-                    assert_eq!(
-                        flags.first_flagged_prefix(&key, from, flag),
-                        one_by_one,
-                        "{key:?} from {from} flag {flag}"
-                    );
-                }
+                let one_by_one = (1..=key.len()).find(|&parts| flags.is_(&key[..parts], flag));
+                assert_eq!(
+                    flags.first_flagged_prefix(&key, flag),
+                    one_by_one,
+                    "{key:?} flag {flag}"
+                );
             }
         }
     }
 
-    /// One pending entry leaves what `set` of every prefix under the header leaves, repeats
-    /// included, and no pending entry leaves nothing.
+    /// One pending entry leaves what `set` of every prefix leaves, repeats included, and no
+    /// pending entry leaves nothing.
     #[test]
     fn one_pending_entry_sets_every_prefix() {
         let mut random = Lcg(97);
         for _ in 0..2000 {
             let (mut compact, mut one_by_one) = (Flags::default(), Flags::default());
-            let header = match random.next(3) {
-                0 => Vec::new(),
-                _ => random.key(3),
-            };
             for _ in 0..random.next(4) {
                 let key = random.key(6);
                 compact.add_pending_prefixes(key.clone(), EXPLICIT_NEST);
                 for parts in 1..=key.len() {
-                    let prefix = [&header[..], &key[..parts]].concat();
-                    one_by_one.set(&prefix, EXPLICIT_NEST, false);
+                    one_by_one.set(&key[..parts], EXPLICIT_NEST, false);
                 }
             }
             assert!(compact.flags.is_empty());
-            compact.finalize_pending(&header);
+            compact.finalize_pending();
             assert!(compact.pending.is_empty());
             assert_eq!(compact.flags, one_by_one.flags);
         }
     }
 
     /// A dotted key holds one pending entry of its own parts: not one copy of each prefix,
-    /// and no copy of the table header. A key of one part holds none.
+    /// and no copy of the table header. A key of one part holds none. A line reads and writes
+    /// the header's own table and flags, which hold none of the header's parts.
     #[test]
     fn a_dotted_key_keeps_one_pending_entry() {
         let parts = 3000;
@@ -959,13 +959,135 @@ mod tests {
             .key_value_rule(pos + 1, &mut data, &mut flags, &header)
             .expect("the plain key");
         assert_eq!(flags.pending.len(), 1);
+        assert_eq!(data.keys().collect::<Vec<_>>(), ["a", "plain"]);
         // The second dotted key of the section extends the namespace; a later table cannot.
-        flags.finalize_pending(&header);
-        let mut path = header.clone();
-        path.extend(vec!["a".to_owned(); parts - 1]);
-        let own = header.len() + 1;
-        assert!(flags.is_(&path, EXPLICIT_NEST) && flags.is_(&path[..own], EXPLICIT_NEST));
-        assert!(!flags.is_(&header, EXPLICIT_NEST));
+        flags.finalize_pending();
+        let path = vec!["a".to_owned(); parts - 1];
+        assert!(flags.is_(&path, EXPLICIT_NEST) && flags.is_(&path[..1], EXPLICIT_NEST));
+        assert_eq!(flags.flags.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    /// Python's rules with every key absolute and every walk from the document root, the
+    /// oracle of reading a header's lines on its own table and flags: the document, or the
+    /// message without its position. A statement is `[key]`, `[[key]]`, `key = true`,
+    /// `key = {}` or `key = []`.
+    fn from_root(statements: &[(u64, Key)]) -> Result<Table, String> {
+        let (mut data, mut flags, mut header) = (Table::new(), Flags::default(), Key::new());
+        let mut pending: Vec<Key> = Vec::new();
+        let overwrite = || "Cannot overwrite a value".to_owned();
+        for (kind, key) in statements {
+            if *kind < 2 {
+                for cont_key in pending.drain(..) {
+                    flags.set(&cont_key, EXPLICIT_NEST, false);
+                }
+                if *kind == 0 {
+                    if flags.is_(key, EXPLICIT_NEST) || flags.is_(key, FROZEN) {
+                        return Err(format!("Cannot declare {} twice", key_repr(key)));
+                    }
+                    flags.set(key, EXPLICIT_NEST, false);
+                    get_or_create_nest(&mut data, key, true).ok_or_else(overwrite)?;
+                } else {
+                    if flags.is_(key, FROZEN) {
+                        return Err(format!(
+                            "Cannot mutate immutable namespace {}",
+                            key_repr(key)
+                        ));
+                    }
+                    flags.unset_all(key);
+                    flags.set(key, EXPLICIT_NEST, false);
+                    append_nest_to_list(&mut data, key).ok_or_else(overwrite)?;
+                }
+                header.clone_from(key);
+                continue;
+            }
+            let abs_key = [&header[..], &key[..]].concat();
+            let (key_stem, abs_key_parent) = abs_key.split_last().expect("a key");
+            for parts in header.len() + 1..abs_key.len() {
+                if flags.is_(&abs_key[..parts], EXPLICIT_NEST) {
+                    return Err(format!(
+                        "Cannot redefine namespace {}",
+                        key_repr(&abs_key[..parts])
+                    ));
+                }
+                pending.push(abs_key[..parts].to_vec());
+            }
+            if flags.is_(abs_key_parent, FROZEN) {
+                return Err(format!(
+                    "Cannot mutate immutable namespace {}",
+                    key_repr(abs_key_parent)
+                ));
+            }
+            let nest = get_or_create_nest(&mut data, abs_key_parent, true).ok_or_else(overwrite)?;
+            if nest.contains_key(key_stem) {
+                return Err(overwrite());
+            }
+            let value = match kind {
+                2 => Value::Bool(true),
+                3 => Value::Table(Table::new()),
+                _ => Value::Array(Vec::new()),
+            };
+            if *kind > 2 {
+                flags.set(&abs_key, FROZEN, true);
+            }
+            nest.insert(key_stem.clone(), value);
+        }
+        Ok(data)
+    }
+
+    /// With each header's table and flags out of the trees while its lines are read, a
+    /// document parses to what the walks from the root give, and is refused with their
+    /// message: headers that reopen a table above or below an earlier one, arrays of tables,
+    /// dotted keys and frozen values, in any order.
+    #[test]
+    fn a_header_s_lines_read_on_its_own_table_as_from_the_root() {
+        let mut random = Lcg(113);
+        let mut outcomes = std::collections::BTreeMap::new();
+        for _ in 0..6000 {
+            // Three statements in eight are `[key]`, and half of the lines end in a name of
+            // their own: a refusal that is not of a repeated key needs earlier statements.
+            let statements: Vec<(u64, Key)> = (0..=random.next(10))
+                .map(|index| {
+                    let kind = [0, 0, 0, 1, 2, 2, 3, 4][random.next(8) as usize];
+                    let mut key = random.key(3);
+                    if kind > 1 && random.next(2) == 0 {
+                        key.push(format!("k{index}"));
+                    }
+                    (kind, key)
+                })
+                .collect();
+            let text: String = statements
+                .iter()
+                .map(|(kind, key)| {
+                    let key = key.join(".");
+                    match kind {
+                        0 => format!("[{key}]\n"),
+                        1 => format!("[[{key}]]\n"),
+                        2 => format!("{key} = true\n"),
+                        3 => format!("{key} = {{}}\n"),
+                        _ => format!("{key} = []\n"),
+                    }
+                })
+                .collect();
+            let got = match loads(&text, 999) {
+                Ok(table) => Ok(format!("{table:?}")),
+                Err(Error::Decode(message)) => {
+                    Err(message.split(" (at ").next().unwrap_or("").to_owned())
+                }
+                Err(other) => panic!("{other:?}"),
+            };
+            let want = from_root(&statements).map(|table| format!("{table:?}"));
+            assert_eq!(got, want, "{text}");
+            // `parsed`, or the message's verb: declare, mutate, overwrite, redefine.
+            let outcome = match &want {
+                Ok(_) => "parsed".to_owned(),
+                Err(message) => message.split(' ').nth(1).unwrap_or("").to_owned(),
+            };
+            *outcomes.entry(outcome).or_insert(0) += 1;
+        }
+        assert!(
+            outcomes.len() == 5 && outcomes.values().all(|count| *count > 100),
+            "{outcomes:?}"
+        );
     }
 
     /// A key of many parts leaves a flag node per part: dropping them takes no stack frame
