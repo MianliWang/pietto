@@ -1055,10 +1055,11 @@ def positive_id_rows(rows):
 def row_result_rows(target, *, empty=False):
     """Independent three-valued oracle for one Slice6 stage pipeline.
 
-    Columns are record_id, next_id, twice, positive, both, missing, same_text over
-    the authored rows that survive `where id > 0`. `both` is `(id > 0) and flag`,
-    so the row whose flag is NULL keeps an unknown result rather than false, and
-    `missing` is a non-null `flag is null`. Stated here, never read back from SQL.
+    Columns are record_id, next_id, twice, positive, both, missing, same_text,
+    ranged_text over the authored rows that survive `where id > 0`. `both` is
+    `(id > 0) and flag`, so the row whose flag is NULL keeps an unknown result
+    rather than false, `missing` is a non-null `flag is null` and `ranged_text` is
+    `"a" <= text <= "b"`. Stated here, never read back from SQL.
     """
     if empty:
         return []
@@ -1080,6 +1081,7 @@ def row_result_rows(target, *, empty=False):
         true,
         false,
         true,
+        false,
     ]
     return [
         duplicate,
@@ -1090,6 +1092,7 @@ def row_result_rows(target, *, empty=False):
             {"kind": "int", "value": "4"},
             true,
             {"kind": "null"},
+            true,
             true,
             true,
         ],
@@ -1163,9 +1166,7 @@ def truth_rows(target):
 
 def row_result_metadata(target):
     """Physical result metadata observed from the fixed targets, not desired tags."""
-    return (
-        [23, 20, 20, 16, 16, 16, 16] if target == "postgres" else [3, 8, 8, 8, 8, 8, 8]
-    )
+    return [23, 20, 20, *[16] * 5] if target == "postgres" else [3, *[8] * 7]
 
 
 def fixed_rows(target, *, named=False, empty=False):

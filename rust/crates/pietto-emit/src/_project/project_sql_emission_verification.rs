@@ -12399,11 +12399,23 @@ mod row_bytes {
                     return Ok(());
                 }
                 "between" => {
+                    // A PostgreSQL Text constant or parameter ends in a COLLATE, which a lower
+                    // bound, a `b_expr`, holds only inside parentheses.
+                    let collated = match at(1)? {
+                        RowValue::SQLAnchor(low) => low.physical_type == "pg_text",
+                        RowValue::SQLParameterRead(low) => low.physical_type == "pg_text",
+                        _ => false,
+                    };
+                    let (operator, separator) = if collated {
+                        (" BETWEEN (", ") AND ")
+                    } else {
+                        (" BETWEEN ", " AND ")
+                    };
                     self.syn("between_open", &reference, "(")?;
                     self.scalar(at(0)?, alias)?;
-                    self.syn("between_operator", &reference, " BETWEEN ")?;
+                    self.syn("between_operator", &reference, operator)?;
                     self.scalar(at(1)?, alias)?;
-                    self.syn("between_separator", &reference, " AND ")?;
+                    self.syn("between_separator", &reference, separator)?;
                     self.scalar(at(2)?, alias)?;
                     self.syn("between_close", &reference, ")")?;
                     self.span("between", &reference, start);

@@ -688,6 +688,29 @@ def test_project_boolean_order_and_one_null_bound_replay(tmp_path, target, polic
     _verify_execution_replay(tmp_path, target, "table", policy)
 
 
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_postgres_text_range_keeps_its_lower_collation_in_parentheses(tmp_path, policy):
+    """PostgreSQL reads the lower bound of a BETWEEN as a b_expr, so a COLLATE there
+    is a syntax error unless it stands in parentheses."""
+    item = probe.parameterized_fixture(
+        "postgres",
+        "query result(low: Text):\n    from rows\n    select:\n"
+        '        literal = "a" <= text <= "b"\n'
+        "        header = low <= text <= low\n"
+        "        column = text <= text <= low\n"
+        '        call = lower("A") <= text <= low\n',
+        policy,
+    )
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    lower = [part.split(" AND ")[0] for part in doc["sql"].split(" BETWEEN ")[1:]]
+    assert [text.startswith("(CAST(") for text in lower] == [True, True, False, False]
+    assert all(text.endswith('COLLATE "C")') for text in lower if "CAST(" in text)
+    assert probe.decode_public(data) == doc
+    _verify_execution_replay(tmp_path, "postgres", "query", policy)
+
+
 @pytest.mark.parametrize("expression", ["None <= id <= None", "False <= id <= True"])
 def test_project_between_requires_a_matching_typed_bound(tmp_path, expression):
     _, data = emit(

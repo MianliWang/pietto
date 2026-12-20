@@ -398,8 +398,9 @@ ROW_LABELS = (
     "both",
     "missing",
     "same_text",
+    "ranged_text",
 )
-ROW_LOGICAL = ("Int", "Int", "Int", "Bool", "Bool", "Bool", "Bool")
+ROW_LOGICAL = ("Int", "Int", "Int", "Bool", "Bool", "Bool", "Bool", "Bool")
 # Every ordered (left, right) pair of TRUE/FALSE/NULL appears once for AND and once
 # for OR across these ten outputs and the authored flag column's three values.
 TRUTH_LABELS = (
@@ -4036,6 +4037,7 @@ ROW_DIRECT_BODY = """    from rows
         both = id > 0 and flag
         missing = flag is None
         same_text = text == text
+        ranged_text = "a" <= text <= "b"
 """
 ROW_PRODUCER = """table first:
     from rows
@@ -4058,6 +4060,7 @@ ROW_CONSUMER = """query result:
         both = kept > 0 and flagged
         missing = flagged is None
         same_text = label == label
+        ranged_text = "a" <= label <= "b"
 """
 ROW_BLOCKED_BODY = {
     "float_arithmetic": "        total = ratio + ratio\n",
@@ -9135,9 +9138,16 @@ def _decode_fixed_public(document, limits):
         if role == "between_open":
             take("syntax", "between_open", "(", original)
             value = row_parse(block, port_kind)
-            take("syntax", "between_operator", " BETWEEN ", original)
+            _, text = take("syntax", "between_operator", subject=original)
             low = row_parse(block, port_kind)
-            take("syntax", "between_separator", " AND ", original)
+            # PostgreSQL's lower bound is a b_expr: no COLLATE outside parentheses.
+            collated = lexical[cursor - 1][1].endswith(' COLLATE "C"')
+            _need(
+                text == (" BETWEEN (" if collated else " BETWEEN "),
+                "between lower bound",
+            )
+            separator = ") AND " if collated else " AND "
+            take("syntax", "between_separator", separator, original)
             high = row_parse(block, port_kind)
             closed, _ = take("syntax", "between_close", ")", original)
             expected_ranges.append(("between", original, start, closed["end"]))
@@ -11133,9 +11143,20 @@ def _decode_fixed_public(document, limits):
                 and item["domain"] in (FINITE_FLOAT, {"kind": "float64"})
                 for item in operands
             )
+            # Text bounds agree as the operands of a comparison do, whatever their length.
+            text_chain = all(
+                item["tag"] == "Text"
+                and all(
+                    item["domain"].get(k) == operands[0]["domain"].get(k) is not None
+                    for k in ("encoding", "collation", "padding")
+                )
+                for item in operands
+                if not item.get("null")
+            )
             _need(
                 (
                     float_chain
+                    or text_chain
                     or all(compatible(operands[0], item) for item in operands[1:])
                 )
                 and (operands[0]["tag"] in COMPARABLE or operands[0]["tag"] == "UUID"),

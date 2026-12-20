@@ -1042,11 +1042,22 @@ impl<'a> _Writer<'a> {
                 return Ok(());
             }
             ("between", [operand, low, high]) => {
+                // PostgreSQL takes a COLLATE in the lower bound only inside parentheses.
+                let collated = match low {
+                    RowValue::SQLAnchor(anchor) => anchor.physical_type == "pg_text",
+                    RowValue::SQLParameterRead(read) => read.physical_type == "pg_text",
+                    _ => false,
+                };
+                let (open, close) = if collated {
+                    (" BETWEEN (", ") AND ")
+                } else {
+                    (" BETWEEN ", " AND ")
+                };
                 self.syntax("(", "between_open", &reference)?;
                 self.scalar(operand, alias)?;
-                self.syntax(" BETWEEN ", "between_operator", &reference)?;
+                self.syntax(open, "between_operator", &reference)?;
                 self.scalar(low, alias)?;
-                self.syntax(" AND ", "between_separator", &reference)?;
+                self.syntax(close, "between_separator", &reference)?;
                 self.scalar(high, alias)?;
                 self.syntax(")", "between_close", &reference)?;
                 self.enclose("between", &reference, start);
