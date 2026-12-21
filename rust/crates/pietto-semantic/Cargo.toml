@@ -19,12 +19,12 @@ workspace = true
 forge-counters = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-ast = { path = "../pietto-ast" }
 pietto-observe = { path = "../pietto-observe" }
 pietto-diag = { path = "../pietto-diag" }
 pyvalue = { path = "../pyvalue" }
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 
 [dev-dependencies]
 flate2 = "=1.1.11"
@@ -32,7 +32,7 @@ ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 pietto-project = { path = "../pietto-project" }
 pietto-project-core = { path = "../pietto-project-core" }
 pietto-syntax = { path = "../pietto-syntax" }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"
