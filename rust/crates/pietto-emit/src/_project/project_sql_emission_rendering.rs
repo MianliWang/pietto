@@ -10,7 +10,7 @@
 #![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
 #![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -57,6 +57,7 @@ use crate::_project::project_sql_emission_windows::{
 use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
 use pietto_project_core::py::BoolOrStr;
+use pietto_sql::sql::server_limits::value_spaces;
 
 /// A raised Python exception (`SQLSizeLimit`, `ValueError`, ...).
 pub type Raises<T> = Result<T, Raised>;
@@ -267,11 +268,9 @@ pub fn render_sql(
         w.syntax(" ", "with_body", &with_body)?;
     }
     body(&mut w, select, &scope)?;
-    Ok(
-        w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLSelect(
-            select.clone(),
-        )),
-    )
+    w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLSelect(
+        select.clone(),
+    ))
 }
 
 /// py: `_project/project_sql_emission_rendering.py:227`
@@ -1648,18 +1647,72 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
+    /// Writes the tokens again with the spaces that keep MySQL from confusing the bound values.
+    fn keep_values_apart(&mut self) -> Raises<()> {
+        let spaces = value_spaces(&self.chunks);
+        if spaces.is_empty() {
+            return Ok(());
+        }
+        let mut spaces = spaces.into_iter().peekable();
+        let plain = std::mem::take(&mut self.chunks);
+        // Where the token that began, or ended, at an offset does so now.
+        let (mut starts, mut ends) = (HashMap::new(), HashMap::new());
+        self.offset = 0;
+        let offset = |at: i64| usize::try_from(at).map_err(|_| unrenderable("token offset"));
+        for event in std::mem::take(&mut self.events) {
+            let (start, end) = (offset(event.start)?, offset(event.end)?);
+            starts.insert(event.start, self.offset);
+            if let Some((_, count)) = spaces.next_if(|(at, _)| *at == start) {
+                self.syntax(&" ".repeat(count), "value_space", &event.subject)?;
+            }
+            let text = (plain.get(start..end))
+                .and_then(|text| std::str::from_utf8(text).ok())
+                .ok_or_else(|| unrenderable("token"))?;
+            self.emit(text, &event.kind, &event.role, &event.subject)?;
+            ends.insert(event.end, self.offset);
+        }
+        if spaces.next().is_some() {
+            return Err(unrenderable("value space"));
+        }
+        for range in &mut self.expression_ranges {
+            let (Some(start), Some(end)) = (starts.get(&range.start), ends.get(&range.end)) else {
+                return Err(unrenderable("expression range"));
+            };
+            *range = Arc::new(RenderingEvent {
+                kind: range.kind.clone(),
+                role: range.role.clone(),
+                subject: range.subject.clone(),
+                start: *start,
+                end: *end,
+                origins: range.origins.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// py: line 1150
     pub fn rendered(
-        self,
+        mut self,
         ast: crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
-    ) -> Arc<RenderedSQL> {
-        Arc::new(RenderedSQL {
+    ) -> Raises<Arc<RenderedSQL>> {
+        if self.family() == "mysql" {
+            self.keep_values_apart()?;
+        }
+        Ok(Arc::new(RenderedSQL {
             ast,
             sql: self.chunks,
             events: self.events,
             expression_ranges: self.expression_ranges,
-        })
+        }))
     }
+}
+
+/// MySQL text with the spaces that keep its bound values apart.
+pub fn spaced(mut sql: Vec<u8>) -> Vec<u8> {
+    for (at, count) in value_spaces(&sql).into_iter().rev() {
+        sql.splice(at..at, std::iter::repeat_n(b' ', count));
+    }
+    sql
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1159`: a MySQL `first` or `last` (Phase77
@@ -3395,12 +3448,12 @@ pub fn render_row_sql(
         Q::SQLRowQuery(query) => {
             let mut w = _Writer::new(ast, &query.request);
             render_units(&mut w, &query.bodies)?;
-            Ok(w.rendered(A::SQLRowQuery(query.clone())))
+            w.rendered(A::SQLRowQuery(query.clone()))
         }
         Q::CompiledSQLQuery(query) => {
             let mut w = _Writer::compiled(ast, &query.request);
             render_units(&mut w, query.bodies())?;
-            Ok(w.rendered(A::CompiledSQLQuery(query.clone())))
+            w.rendered(A::CompiledSQLQuery(query.clone()))
         }
     }
 }
@@ -3739,5 +3792,5 @@ pub fn render_join_sql(
 ) -> Raises<Arc<RenderedSQL>> {
     let mut w = _Writer::new(ast, &query.request);
     render_units(&mut w, &query.units)?;
-    Ok(w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLJoinQuery(query.clone())))
+    w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLJoinQuery(query.clone()))
 }

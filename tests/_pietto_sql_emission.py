@@ -6327,6 +6327,83 @@ def _identifier_token(text, family, role):
     return value
 
 
+def _without_value_spaces(document):
+    """The document as it were if MySQL never confused two bound values.
+
+    MySQL parses a CTE again for each read of it but the first, and a `?` of such a
+    copy has its offset from the `(` of the CTE's body. In a condition that it pushes
+    into a derived table, it takes each `?` for the first value that has the offset of
+    that `?`, or a copy with it. So a `value_space` token moves a `?` on from where an
+    earlier value would be found, by no more than it takes.
+    """
+    sql = document["sql"].encode()
+    ranges = _records(document["ranges"])
+    tokens = [item for item in ranges if item["kind"] != "expression_range"]
+    words = [sql[item["start"] : item["end"]] for item in tokens]
+    body: bytes | None = None
+    bodies, opened, reads = [], {}, []
+    for at, (token, word) in enumerate(zip(tokens, words, strict=True)):
+        if token["role"] == "cte_name":
+            body = word
+        elif token["role"] == "cte_body_open":
+            opened[body] = token["end"] - 1
+        elif token["role"] == "with_body":
+            body = None
+        elif word in opened and (
+            words[at - 1].endswith((b"FROM ", b"JOIN "))
+            or words[at - 1].endswith(b"(")
+            and words[at + 1] == b" AS "
+        ):
+            reads.append((body, word))
+        bodies.append(body)
+    parsed = Counter({None: 1})
+    for reader, name in reversed(reads):
+        if reader != name:
+            parsed[name] += parsed[reader]
+    taken: set[int] = set()
+    spaces = []
+    for before, token, word, body in zip([None, *tokens], tokens, words, bodies):
+        if token["role"] == "value_space":
+            _need(token["kind"] == "syntax" and not word.strip(b" "))
+            spaces.append((token["start"], len(word)))
+        _need(before is None or before["role"] != "value_space" or word == b"?")
+        if token["kind"] != "parameter":
+            continue
+        width = 0
+        if before is not None and before["role"] == "value_space":
+            _need(before["subject"] == token["subject"])
+            width = spaces[-1][1]
+        if parsed[body] > 1:
+            place = token["start"] - opened[body]
+            _need(place not in taken, "one bound value read for another")
+            _need(taken.issuperset(range(place - width, place)), "a needless space")
+            taken.add(place)
+        else:
+            _need(not width, "a needless space")
+        taken.add(token["start"])
+    if not spaces:
+        return document
+
+    def moved(item):
+        start, end = (
+            item[key] - sum(width for at, width in spaces if at < item[key])
+            for key in ("start", "end")
+        )
+        return {**item, "start": start, "end": end}
+
+    for at, width in reversed(spaces):
+        sql = sql[:at] + sql[at + width :]
+    return {
+        **document,
+        "sql": sql.decode(),
+        "ranges": [moved(item) for item in ranges if item["role"] != "value_space"],
+        "parameter_uses": [
+            {**use, "range": moved(use["range"])}
+            for use in _records(document["parameter_uses"])
+        ],
+    }
+
+
 def _scan_definitions(document, occurrences):
     """Pair every emitted scan occurrence with the definition it names.
 
@@ -17933,14 +18010,17 @@ def _validated_public(data: bytes) -> dict[str, Any]:
                 for interval in _records(document["ranges"])
             )
         )
+        plain = (
+            _without_value_spaces(document) if target["family"] == "mysql" else document
+        )
         if parameterized:
-            _decode_parameterized_public(document, limits)
+            _decode_parameterized_public(plain, limits)
             return document
         if any(
             interval.get("kind") in {"literal", "parameter", "expression_range"}
             for interval in _records(document["ranges"])
         ):
-            _decode_fixed_public(document, limits)
+            _decode_fixed_public(plain, limits)
             return document
         _need(document["fixed_values"] == [] and document["parameter_uses"] == [])
         fields = []

@@ -1,7 +1,7 @@
 //! The single-file output limit over the oracle ScriptIRs of `tests/fixtures/ir.jsonl`: an
 //! emission whose artifacts hold exactly the limit is unchanged, and one byte less refuses the
 //! whole file at the relation that passes the limit. Then the limits of the servers, as the
-//! text of a statement has them.
+//! text of a statement has them, and the places at which MySQL confuses its bound values.
 
 use pietto_ir::ir::model::{FileRelationsIR, ScriptIR};
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, lookup, parse};
@@ -9,7 +9,7 @@ use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::{emit_mysql_sql, emit_mysql_sql_within};
 use pietto_sql::sql::postgres::{OUTPUT_LIMIT_BYTES, emit_postgres_file_within, emit_postgres_sql};
 use pietto_sql::sql::server_limits::{
-    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, size,
+    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, size, value_spaces,
 };
 use pietto_sql::sql::sqlite::{emit_sqlite_sql, emit_sqlite_sql_within};
 
@@ -429,4 +429,83 @@ fn each_limit_holds_at_its_number() {
         let postgres = (limit == Excess::Nodes).then_some(limit);
         assert_eq!(excess(past.as_bytes(), false), postgres, "{limit:?}");
     }
+}
+
+/// MySQL parses a CTE again for each read of it but the first, and a `?` of such a copy has its
+/// place counted in bytes from the `(` of the body. Where an earlier value stands at that place in
+/// the statement, or a copy of one at that place in its body, MySQL 8.4.12 can bind the earlier
+/// value there; the spaces move such a `?` past those places, and leave every other text alone.
+#[test]
+fn spaces_move_a_copied_value_past_the_places_of_earlier_values() {
+    let values = |sql: &str| sql.match_indices('?').map(|(at, _)| at).collect::<Vec<_>>();
+    let cast = "CAST(? AS SIGNED)";
+    // `p0`'s `(` at byte 38 and its values 19 bytes apart: the copy's third stands where the
+    // first does in the statement.
+    let key = "k".repeat(14);
+    let chain = |second: &str| {
+        format!(
+            "WITH `p0` (`{key}`, `c1`) AS (SELECT `s`.`id` AS `{key}`, (`s`.`a` IN ({cast}, \
+             {cast}, {cast})) AS `c1` FROM `o` AS `s`), `p1` (`c0`, `c1`) AS (SELECT DISTINCT \
+             `x`.`{key}` AS `c0`, {second}) SELECT `t`.`c0` AS `o0` FROM `p1` AS `t` WHERE `t`.`c1`"
+        )
+    };
+    let twice = chain(&format!(
+        "`y`.`c1` AS `c1` FROM `p0` AS `x` INNER JOIN `p0` AS `y` ON (`y`.`{key}` = `x`.`{key}`)"
+    ));
+    assert_eq!(value_spaces(twice.as_bytes()), [(values(&twice)[2], 1)]);
+    let once = chain("`x`.`c1` AS `c1` FROM `p0` AS `x`");
+    assert!(value_spaces(once.as_bytes()).is_empty());
+    // `m` reads `p0` once, but MySQL parses `m` twice, and `p0` with it.
+    let through = |reads: &str| {
+        let m = format!(
+            ", `m` (`{key}`, `c1`) AS (SELECT `s`.`{key}` AS `{key}`, `s`.`c1` AS `c1` FROM `p0` \
+             AS `s`), `p1` "
+        );
+        (twice.replacen(", `p1` ", &m, 1)).replace("`p0` AS `x` INNER JOIN `p0` AS `y`", reads)
+    };
+    let copy = through("`m` AS `x` INNER JOIN `m` AS `y`");
+    assert_eq!(value_spaces(copy.as_bytes()), [(values(&copy)[2], 1)]);
+    let read_once = through("`m` AS `x` INNER JOIN `o` AS `y`");
+    assert!(value_spaces(read_once.as_bytes()).is_empty());
+    // Two CTEs read twice with a value at the same place of their bodies: the later moves on.
+    let cte = |name: &str| {
+        format!(
+            "`{name}` (`c0`, `c1`) AS (SELECT `s`.`id` AS `c0`, (`s`.`a` > {cast}) AS `c1` FROM \
+             `o` AS `s`)"
+        )
+    };
+    let twins = |reads: &str| {
+        format!(
+            "WITH {}, {}, `r` (`c0`) AS (SELECT `x`.`c0` AS `c0` FROM `p0` AS `x` INNER JOIN `p0` \
+             AS `y` ON (`y`.`c0` = `x`.`c0`){reads}) SELECT `r`.`c0` AS `o0` FROM `r` AS `r`",
+            cte("p0"),
+            cte("q0")
+        )
+    };
+    let join =
+        |alias: &str| format!(" INNER JOIN `q0` AS `{alias}` ON (`{alias}`.`c0` = `x`.`c0`)");
+    let both = twins(&(join("z") + &join("w")));
+    assert_eq!(value_spaces(both.as_bytes()), [(values(&both)[1], 1)]);
+    let one = twins(&join("z"));
+    assert!(value_spaces(one.as_bytes()).is_empty());
+    // A recursive CTE's own read makes no copy; a second read by the main query does.
+    let n = "n".repeat(8);
+    let recursive = |reads: &str| {
+        format!(
+            "WITH RECURSIVE `t` (`{n}`, `v`) AS (SELECT 1 AS `{n}`, {cast} + {cast} + {cast} AS \
+             `v` UNION ALL SELECT `t`.`{n}` + 1 AS `{n}`, `t`.`v` AS `v` FROM `t` AS `t` WHERE \
+             `t`.`{n}` < 3) SELECT `a`.`v` AS `o0` FROM `t` AS `a`{reads}"
+        )
+    };
+    let read = recursive(&format!(
+        " INNER JOIN `t` AS `b` ON (`b`.`{n}` = `a`.`{n}`)"
+    ));
+    assert_eq!(value_spaces(read.as_bytes()), [(values(&read)[2], 1)]);
+    assert!(value_spaces(recursive("").as_bytes()).is_empty());
+    // Values of the main query, and those of a statement without CTEs, are never copies.
+    let main = format!("{twice} AND `t`.`c0` IN ({cast}, {cast})");
+    assert_eq!(value_spaces(main.as_bytes()), [(values(&main)[2], 1)]);
+    let plain =
+        format!("SELECT `s`.`id` AS `o0` FROM `o` AS `s` WHERE `s`.`a` IN ({cast}, {cast})");
+    assert!(value_spaces(plain.as_bytes()).is_empty());
 }

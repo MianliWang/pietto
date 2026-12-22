@@ -632,7 +632,7 @@ impl<'a> _Read<'a> {
             };
             let mut added = false;
             for event in &original.events {
-                if event.start < start || event.end > end {
+                if event.start < start || event.end > end || event.role == "value_space" {
                     continue;
                 }
                 if last
@@ -831,6 +831,10 @@ impl<'a> _Read<'a> {
             self.bytes.position == self.bytes.text.len()
                 && self.bytes.uses.len() == native.uses.len(),
             "NATIVE_COVERAGE",
+        )?;
+        crate::_project::project_refinement_verification::_need(
+            !self.bytes.misspaced,
+            "NATIVE_SQL",
         )?;
         let expected: Vec<&PyValue> = if self.postgres() {
             // `arguments[index] = value`: the last use of an index wins.

@@ -3862,9 +3862,12 @@ placeholder under both literal policies (`CAST($n AS pg_catalog.int8)`,
 every read of a parameter, also across the CTE stages of its lets and inside
 the subqueries and LATERAL derived tables of its lets with `capture` lines,
 MySQL writes one `?` per read in rendering order, and bind-safe literal slots
-share the same numbering. One statement renders at most 65,535 placeholders, every
-read and every slot use counted, also under a larger declared
-`resource_limits` value; more is refused (`PIE-B1007`,
+share the same numbering. On MySQL a `?` inside a let or table that the
+statement reads more than once, also through a relation that reads it, can
+follow extra spaces that keep the server from binding an earlier value in its
+place ([`value_space`](spec/project-cli-json-v2.md)). One statement renders at
+most 65,535 placeholders, every read and every slot use counted, also under a
+larger declared `resource_limits` value; more is refused (`PIE-B1007`,
 `parameter_occurrence_limit`). The SQL never depends on a value. The unbound
 template keeps each parameter's declared carrier; a check that needs the value,
 such as the range of `cutoff + 1` or of a later `next_day + 1`, is listed as a

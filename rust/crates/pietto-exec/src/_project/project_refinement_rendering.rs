@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
-use pietto_emit::_project::project_sql_emission_rendering::{_Writer, _aggregate_value, Subject};
+use pietto_emit::_project::project_sql_emission_rendering::{
+    _Writer, _aggregate_value, SQLSizeLimit, Subject, spaced,
+};
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLOperation, SQLParameterRead};
 use pietto_emit::_project::project_sql_emission_windows::{SPELLING, WindowColumn};
 use pietto_plan::_project::project_sql_emission_parameters::{
@@ -1176,9 +1178,17 @@ pub fn render(
     } else {
         uses.iter().map(|u| u.value.clone()).collect()
     };
+    let sql = if family == "mysql" {
+        spaced(r.w.chunks)
+    } else {
+        r.w.chunks
+    };
+    if sql.len() as i64 > r.w.limit {
+        return Err(Raised::new(SQLSizeLimit::CLASS, "SQL byte limit exceeded."));
+    }
     Ok(NativeStatement {
         statement: statement.clone(),
-        sql: r.w.chunks,
+        sql,
         uses,
         arguments,
     })

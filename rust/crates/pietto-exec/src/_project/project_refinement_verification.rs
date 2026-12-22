@@ -28,6 +28,7 @@ use pietto_emit::_project::project_sql_emission_rows::{
     Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, int_of,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
+use pietto_emit::_project::project_sql_emission_verification::value_spaces;
 use pietto_emit::_project::project_sql_emission_windows::WindowColumn;
 use pietto_emit::py::{
     BoolOrStr, ResultColumnOrResultGroupColumn as ResultCol,
@@ -2001,6 +2002,7 @@ pub struct _Bytes<'a> {
     pub family: &'a str,
     pub controls: &'a [PyValue],
     pub clock: Option<&'a PyValue>,
+    /// On MySQL without the spaces that keep the bound values apart, unless `misspaced`.
     pub text: String,
     /// A byte offset into `text` (Python counts code points; both advance by whole tokens).
     pub position: usize,
@@ -2008,6 +2010,9 @@ pub struct _Bytes<'a> {
     pub base: i64,
     /// `_Read.allocated`: a PostgreSQL guard statement's `(domain, owner)` per placeholder.
     pub allocated: Vec<(String, UseOwnerValue)>,
+    /// MySQL text that binds one value for another or has a needless space, refused once it is
+    /// read, so that a text the reader cannot read is refused for that first.
+    pub misspaced: bool,
     /// The project arena the originals' operators and literals live in (empty when compiled).
     arena: Arc<Ast>,
 }
@@ -2031,8 +2036,12 @@ impl<'a> _Bytes<'a> {
         clock: Option<&'a PyValue>,
     ) -> Result<Self, Raised> {
         let fields = artifact.fields();
-        let text = String::from_utf8(native.sql().to_vec())
+        let mut text = String::from_utf8(native.sql().to_vec())
             .map_err(|_| Raised::new("UnicodeDecodeError", "'utf-8' codec can't decode"))?;
+        let spaces = (fields.family() == "mysql").then(|| value_spaces(&text));
+        if let Some(Some(spaces)) = &spaces {
+            (spaces.iter().rev()).for_each(|range| text.replace_range(range.clone(), ""));
+        }
         let arena = match fields {
             ArtifactFields::Project(a) => a.arena.clone(),
             ArtifactFields::Compiled(_) => Arc::new(Ast::default()),
@@ -2047,6 +2056,7 @@ impl<'a> _Bytes<'a> {
             position: 0,
             uses: Vec::new(),
             allocated: Vec::new(),
+            misspaced: spaces.is_some_and(|spaces| spaces.is_none()),
             base: fields
                 .parameter_uses()
                 .iter()
@@ -2748,6 +2758,7 @@ impl<'a> _Bytes<'a> {
             self.position == self.text.len() && self.uses.len() == native.uses.len(),
             "NATIVE_COVERAGE",
         )?;
+        _need(!self.misspaced, "NATIVE_SQL")?;
         let expected: Vec<PyValue> = if self.family == "mysql" {
             self.uses.iter().map(|u| u.3.clone()).collect()
         } else {

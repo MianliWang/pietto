@@ -299,7 +299,11 @@ pub fn built(key: &str) -> Arc<EmissionOutcome> {
 
 /// [`built`] with the project directory it wrote.
 pub fn built_at(key: &str) -> (std::path::PathBuf, Arc<EmissionOutcome>) {
-    let item = dumped(key);
+    built_from(key, dumped(key))
+}
+
+/// [`built_at`] of `item`, the dumped case `key` as a test has edited it.
+pub fn built_from(key: &str, item: Dumped) -> (std::path::PathBuf, Arc<EmissionOutcome>) {
     let mut files: Vec<(&str, &str)> = (item.files.iter())
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();

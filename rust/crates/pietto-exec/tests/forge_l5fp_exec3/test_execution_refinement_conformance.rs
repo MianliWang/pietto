@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use pietto_emit::_project::project_sql_emission_rendering::spaced;
+use pietto_emit::_project::project_sql_emission_verification::value_spaces;
 use pietto_exec::_project::project_refinement::{
     TieRefinement, UnitRefinement, prepare_refinement,
 };
 use pietto_exec::_project::project_refinement_rendering::{
-    Arg, Expr, ParameterUse, Relation, Select, Source, render,
+    Arg, Expr, NativeStatement, ParameterUse, Relation, Select, Source, render,
 };
 use pietto_exec::_project::project_refinement_verification::{
     page_syntax, verify_native, verify_refinement,
@@ -217,6 +219,80 @@ fn test_actual_native_bytes_and_parameter_occurrences_are_checked() {
             verify_native(&damaged, &query, None, None, None),
             ["ValueError"]
         );
+    }
+}
+
+/// MySQL parses a CTE again for each read but the first and, in a condition that it pushes into a
+/// derived table such as `q`'s DISTINCT, binds a `?` of that copy by its offset in the body. `p`
+/// and `r` are each read twice with their values at one offset, so the refined statement and its
+/// page put one space before `r`'s value; `verify_native` reads it from the bytes and refuses the
+/// statement without it or with one more.
+#[test]
+fn test_mysql_refinement_moves_a_copied_value_off_an_earlier_ones_offset() {
+    let key = "rows/T_row_direct/query_bind/mysql";
+    let mut item = super::common::dumped(key);
+    for (name, text) in &mut item.files {
+        if name == "main.pietto" {
+            let (header, _) = text.split_once("query result:").expect("a query");
+            *text = header.to_owned()
+                + "query result:
+    let p:
+        from rows
+        select:
+            id
+            hit = id > 1
+    let r:
+        from rows
+        select:
+            id
+            hit = id > 2
+    let q:
+        from p
+        let o = p
+        inner join o on o.id == p.id
+        let s = r
+        inner join s on s.id == p.id
+        let t = r
+        inner join t on t.id == p.id
+        select distinct:
+            id = p.id
+            hit = o.hit and t.hit
+    from q
+    where hit
+    select:
+        id
+";
+        }
+    }
+    let artifact = artifact(&super::common::built_from(key, item).1);
+    let tie = Arc::new(TieRefinement::default());
+    let query = prepare_refinement(&artifact, &capabilities(&artifact, 1), &tie, None, None)
+        .expect("prepare_refinement");
+    let (page, controls) = page_syntax(&query, None, 7).expect("page_syntax");
+    let page = render(&Arc::new(page), &query.original, &controls, None, None).expect("render");
+    let whole = render_of(&query.statement, &query.original);
+    for (native, size) in [(whole, None), (page, Some(7))] {
+        let sql = std::str::from_utf8(&native.sql).expect("UTF-8");
+        let spaces = value_spaces(sql);
+        let Some([space]) = spaces.as_deref() else {
+            panic!("one space: {sql}")
+        };
+        let plain = [&native.sql[..space.start], &native.sql[space.end..]].concat();
+        assert_eq!(space.len(), 1);
+        assert_eq!(spaced(plain.clone()), native.sql);
+        verify_native(&native, &query, None, size, None).expect("verify_native");
+        let more = [&native.sql[..space.end], b" ", &native.sql[space.end..]].concat();
+        for sql in [plain, more] {
+            let damaged = NativeStatement {
+                sql,
+                ..copy_native(&native)
+            };
+            assert_py_err!(
+                verify_native(&damaged, &query, None, size, None),
+                ["ValueError"],
+                "^REFINEMENT_NATIVE_SQL$"
+            );
+        }
     }
 }
 

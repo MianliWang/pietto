@@ -47,3 +47,59 @@ def typed_case(root: Path, target: str, body: str) -> None:
             },
         ),
     )
+
+
+# A let read twice whose copy MySQL 8.4 reparses: in the copy the third `?`
+# stands as far from the body's `(` as the first `?` from the statement's
+# start, so the plain text would bind `a` for `c` in the condition that MySQL
+# pushes below the DISTINCT.
+COPIED_VALUES = """query result(a: Int, b: Int, c: Int):
+    let p:
+        from rows
+        select:
+            id
+            ts
+            d
+            hit = id in (a, b, c)
+    let q:
+        from p
+        let o = p
+        inner join o on o.id == p.id
+        select distinct:
+            id = p.id
+            hit = o.hit
+    from q
+    where hit
+    select:
+        id
+"""
+
+
+# The same values in a let that a let read twice reads once: MySQL parses `m`
+# again for its second read, and `p` with it. The last value stands in a stage
+# that MySQL parses once.
+COPIED_COPY = """query result(a: Int, b: Int, c: Int, e: Int):
+    let p:
+        from rows
+        select:
+            id
+            ts
+            d
+            hit = id in (a, b, c)
+    let m:
+        from p
+        select:
+            id = p.id
+            hit = p.hit
+    let q:
+        from m
+        let o = m
+        inner join o on o.id == m.id
+        select distinct:
+            id = m.id
+            hit = o.hit
+    from q
+    where hit and q.id != e
+    select:
+        id
+"""

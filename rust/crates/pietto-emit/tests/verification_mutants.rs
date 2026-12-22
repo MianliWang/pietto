@@ -3,7 +3,8 @@
 //! `verify_row_bytes` of the rendered SQL and of one-byte mutants, and
 //! `verify_row_generated_requirements` of the generated denominator and of one-item mutants
 //! (dropped, duplicated, swapped with the next). Fixture: `tools/emit3/dump_verification_mutants.py`
-//! (oracle 191f0eed), which also holds the mutant positions this file rebuilds.
+//! (oracle 191f0eed), which also holds the mutant positions this file rebuilds. Last, the spaces
+//! that keep MySQL from binding one value for another, against the writer's and mutants.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -594,4 +595,179 @@ fn rewritten_site_role_admits_r1_and_refuses_every_forged_record() {
         );
     }
     assert_eq!(rows, 1, "the rewritten-site rows");
+}
+
+/// The verifier reads from MySQL text exactly the spaces that the writer puts before a `?` of a
+/// copied CTE (pietto-sql's `value_spaces`), also of one that a copied CTE reads, and refuses the
+/// text without them, with one more, or with a space before a value that no copy moves.
+#[test]
+fn value_spaces_are_exactly_those_that_mysql_needs() {
+    use pietto_emit::_project::project_sql_emission_verification::value_spaces as read;
+    use pietto_sql::sql::server_limits::value_spaces as written;
+    let cast = "CAST(? AS SIGNED)";
+    let key = "k".repeat(14);
+    // `p0`'s `(` at byte 38 and its values 19 bytes apart (as pietto-sql's own test).
+    let copied = format!(
+        "WITH `p0` (`{key}`, `c1`) AS (SELECT `s`.`id` AS `{key}`, (`s`.`a` IN ({cast}, {cast}, \
+         {cast})) AS `c1` FROM `o` AS `s`), `p1` (`c0`, `c1`) AS (SELECT DISTINCT `x`.`{key}` AS \
+         `c0`, `y`.`c1` AS `c1` FROM `p0` AS `x` INNER JOIN `p0` AS `y` ON (`y`.`{key}` = \
+         `x`.`{key}`)) SELECT `t`.`c0` AS `o0` FROM `p1` AS `t` WHERE `t`.`c1`"
+    );
+    let once = copied.replace(" INNER JOIN `p0` AS `y`", " INNER JOIN `o` AS `y`");
+    let spaced = |sql: &str, more: &[(usize, usize)]| {
+        let mut text = sql.to_owned();
+        for &(at, count) in more.iter().rev() {
+            text.insert_str(at, &" ".repeat(count));
+        }
+        text
+    };
+    let spaces = written(copied.as_bytes());
+    let [(at, 1)] = spaces[..] else {
+        panic!("{spaces:?}")
+    };
+    let space = at..at + 1;
+    assert_eq!(read(&spaced(&copied, &spaces)), Some(vec![space.clone()]));
+    assert_eq!(read(&copied), None, "the third value taken for the first");
+    assert_eq!(read(&spaced(&copied, &[(at, 2)])), None, "a needless space");
+    let first = copied.find('?').expect("a value");
+    assert_eq!(read(&spaced(&copied, &[(first, 1), (at, 1)])), None);
+    // `m` reads `p0` once, but MySQL parses `m` twice, and `p0` with it.
+    let m = format!(
+        ", `m` (`{key}`, `c1`) AS (SELECT `s`.`{key}` AS `{key}`, `s`.`c1` AS `c1` FROM `p0` AS \
+         `s`), `p1` "
+    );
+    let reads = "`m` AS `x` INNER JOIN `m` AS `y`";
+    let copy =
+        (copied.replacen(", `p1` ", &m, 1)).replace("`p0` AS `x` INNER JOIN `p0` AS `y`", reads);
+    assert_eq!(written(copy.as_bytes()), spaces);
+    assert_eq!(read(&spaced(&copy, &spaces)), Some(vec![space]));
+    assert_eq!(read(&copy), None, "the copy of a copy");
+    assert!(written(once.as_bytes()).is_empty());
+    assert_eq!(read(&once), Some(Vec::new()));
+    let second = once
+        .match_indices('?')
+        .nth(1)
+        .map(|(at, _)| at)
+        .expect("a value");
+    assert_eq!(
+        read(&spaced(&once, &[(second, 1)])),
+        None,
+        "a value of no copy"
+    );
+}
+
+/// `rendered` with `more` spaces (fewer when negative) before the `?` of event `mark`, in its
+/// `value_space` token or a new one, the token dropped when it holds none, each later byte moved.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn respaced(rendered: &RenderedSQL, mark: usize, more: i64) -> RenderedSQL {
+    let events = &rendered.events;
+    let had = events[mark - 1].role == "value_space";
+    let start = events[mark - usize::from(had)].start;
+    let width = events[mark].start - start + more;
+    let at = |offset: i64| offset + if offset > start { more } else { 0 };
+    let with = |like: &RenderingEvent, kind: &str, role: &str, from: i64, to: i64| {
+        Arc::new(RenderingEvent {
+            kind: kind.to_owned(),
+            role: role.to_owned(),
+            subject: like.subject.clone(),
+            start: from,
+            end: to,
+            origins: like.origins.clone(),
+        })
+    };
+    let mut moved = Vec::new();
+    for (index, like) in events.iter().enumerate() {
+        if index == mark && width > 0 {
+            moved.push(with(like, "syntax", "value_space", start, start + width));
+        }
+        let from = if index == mark {
+            start + width
+        } else {
+            at(like.start)
+        };
+        if !had || index + 1 != mark {
+            moved.push(with(like, &like.kind, &like.role, from, at(like.end)));
+        }
+    }
+    let byte = |offset: i64| usize::try_from(offset).expect("offset");
+    let mut sql = rendered.sql[..byte(start)].to_vec();
+    sql.extend(" ".repeat(byte(width)).bytes());
+    sql.extend(&rendered.sql[byte(events[mark].start)..]);
+    RenderedSQL {
+        ast: rendered.ast.clone(),
+        sql,
+        events: moved,
+        expression_ranges: (rendered.expression_ranges.iter())
+            .map(|like| with(like, &like.kind, &like.role, at(like.start), at(like.end)))
+            .collect(),
+    }
+}
+
+/// The row verifier reads from the bytes of a MySQL statement the spaces that keep its bound
+/// values apart. `p` holds the values and `m` reads it once, but MySQL parses `m` twice for `q`'s
+/// self-join, and `p` with it: there the third `?` stands as far from `p`'s `(` as the first from
+/// the start of the statement, so the writer gives it one space. The rendering verifies as
+/// written, and not without that space, with one more, or with one before the value of the last
+/// stage, which MySQL parses once.
+#[test]
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn row_verifier_reads_the_value_spaces_from_the_bytes() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("verification_value_spaces");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("dir");
+    let field = |ordinal: usize, name: &str| {
+        format!(
+            r#"{{"column":"{name}","name":"{name}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":false,"storage":{{"kind":"my_bigint"}}}}}}"#
+        )
+    };
+    let contract = format!(
+        r#"{{"environment":[{{"key":"client_encoding","scope":"statement","value":"utf8mb4"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}},{{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"}},{{"key":"parameter_protocol","scope":"statement","value":"mysql_prepared"}}],"format":"pietto.emission-contract.v1","sources":[{{"fields":[{},{},{}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"rows","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"rows"}}}}],"target":{{"family":"mysql","release":"8.4.12"}}}}"#,
+        field(0, "id"),
+        field(1, "v"),
+        field(2, "w")
+    );
+    let main = "shape Row:\n    id: Int\n    v: Int\n    w: Int\nsource rows: Row = mysql.table(\"rows\")\nquery result(a: Int, b: Int, c: Int, e: Int):\n    let p:\n        from rows\n        select id, v, w, hit = id in (a, b, c)\n    let m:\n        from p\n        select id = p.id, hit = p.hit\n    let q:\n        from m\n        let o = m\n        inner join o on o.id == m.id\n        select distinct id = m.id, hit = o.hit\n    from q\n    where hit and q.id != e\n    select id\n";
+    for (file, text) in [
+        (
+            "pietto.toml",
+            "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
+        ),
+        ("main.pietto", main),
+        ("contract.json", &contract),
+    ] {
+        std::fs::write(root.join(file), text).expect("file");
+    }
+    let context = _prepare_emission_context(&root, &"contract.json".into())
+        .unwrap_or_else(|_| panic!("context"));
+    let owner = (context.owners.iter())
+        .find(|owner| owner.identity.declared_name == "result")
+        .expect("result");
+    let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
+    let Outcome::EmissionOutcome(outcome) = _emit_owner(&context, owner, "mysql", policy, false)
+    else {
+        panic!("not an emission outcome")
+    };
+    let base = (outcome.artifact.as_ref())
+        .and_then(|artifact| artifact.base())
+        .expect("VERIFIED");
+    let (ast, rendered) = (&*base.arena, &base.rendered);
+    let marks: Vec<usize> = (rendered.events.iter().enumerate())
+        .filter(|(_, event)| event.kind == "parameter")
+        .map(|(index, _)| index)
+        .collect();
+    let spaces: Vec<usize> = (rendered.events.iter().enumerate())
+        .filter(|(_, event)| event.role == "value_space")
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!((marks.len(), spaces), (4, vec![marks[2]]));
+    assert!(verify_row_bytes(ast, &base.ast, rendered).expect("verdict"));
+    let again = respaced(rendered, marks[2], 0);
+    assert_eq!(again.sql, rendered.sql);
+    assert!(verify_row_bytes(ast, &base.ast, &again).expect("verdict"));
+    // Without the space, with one more, and with one before a value of no copy.
+    let refused = [(marks[2], -1), (marks[2], 1), (marks[3], 1)].map(|(mark, more)| {
+        let mutant = respaced(rendered, mark, more);
+        !verify_row_bytes(ast, &base.ast, &mutant).expect("verdict")
+    });
+    assert_eq!(refused, [true; 3]);
 }

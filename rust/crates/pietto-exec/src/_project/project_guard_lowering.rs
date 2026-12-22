@@ -75,7 +75,7 @@ pub fn original_fragments(program: &GuardProgram) -> Result<Vec<OriginalFragment
         .map(|(i, (unit, (low, high)))| OriginalFragment {
             unit: unit.clone(),
             events: (rendered.events.iter())
-                .filter(|e| low <= e.start && e.end <= high)
+                .filter(|e| low <= e.start && e.end <= high && e.role != "value_space")
                 .cloned()
                 .collect(),
             position: i as i64,

@@ -26,6 +26,8 @@ import pytest
 
 import _pietto_sql_emission as probe
 from _pietto_sql_query_parameters import (
+    COPIED_COPY,
+    COPIED_VALUES,
     typed_case,
 )
 from pietto import cli
@@ -76,6 +78,89 @@ def test_mysql_uuid_anchors_keep_parameter_order_and_byte_order(tmp_path, policy
         False,
         True,
     ]
+
+
+def _respaced(document: dict[str, Any], at: int, more: int) -> dict[str, Any]:
+    """``document`` with ``more`` spaces before the ``?`` at byte ``at``, in its
+    ``value_space`` range or a new one, the range gone at none, every later
+    range moved by them."""
+    ranges = document["ranges"]
+    (mark,) = [r for r in ranges if r["kind"] == "parameter" and r["start"] == at]
+    spaces = [r for r in ranges if r["role"] == "value_space" and r["end"] == at]
+    start = spaces[0]["start"] if spaces else at
+    width = at - start + more
+
+    def moved(item: dict[str, Any]) -> dict[str, Any]:
+        # The `?` moves past new spaces, and so does its use's range (no kind).
+        parameter = item.get("kind", "parameter") == "parameter"
+        return item | {
+            k: item[k] + more
+            for k in ("start", "end")
+            if item[k] > start or item[k] == at and parameter
+        }
+
+    respaced = []
+    for item in ranges:
+        if item["role"] == "value_space" and item["end"] == at:
+            continue
+        if item is mark and width:
+            space = {"kind": "syntax", "role": "value_space", "start": start}
+            respaced.append(mark | space | {"end": start + width})
+        respaced.append(moved(item))
+    sql = document["sql"].encode()
+    return document | {
+        "sql": (sql[:start] + b" " * width + sql[at:]).decode(),
+        "ranges": respaced,
+        "parameter_uses": [
+            use | {"range": moved(use["range"])} for use in document["parameter_uses"]
+        ],
+    }
+
+
+@pytest.mark.parametrize("program", [COPIED_VALUES, COPIED_COPY], ids=["read", "copy"])
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+def test_mysql_moves_a_copied_value_off_the_place_of_an_earlier_one(
+    tmp_path, policy, program
+):
+    """MySQL parses the second read of ``p`` again (in ``copy`` that of ``m``,
+    and ``p`` with it, as ``m`` reads it) and binds a ``?`` of that copy by its
+    byte offset from the body's ``(``: the third value's offset there is the
+    first value's offset in the statement. One space before the third ``?``
+    keeps them apart, and one before a value of no copy is needless;
+    PostgreSQL numbers its values and has none."""
+    documents = {}
+    for target in ("mysql", "postgres"):
+        typed_case(tmp_path, target, program)
+        documents[target] = probe.decode_public(
+            compile_sql(
+                tmp_path / target,
+                module="main.pietto",
+                kind="query",
+                name="result",
+                dialect=target,
+                emission_contract="contract.json",
+                literal_policy=policy,
+            ).document
+        )
+    mysql, postgres = documents["mysql"], documents["postgres"]
+    assert mysql["status"] == postgres["status"] == "VERIFIED"
+    assert [r for r in postgres["ranges"] if r["role"] == "value_space"] == []
+    (space,) = [r for r in mysql["ranges"] if r["role"] == "value_space"]
+    values = [use["range"]["start"] for use in mysql["parameter_uses"]]
+    body = mysql["sql"].index(") AS (") + len(") AS ")
+    assert (space["kind"], space["start"], space["end"]) == (
+        "syntax",
+        values[2] - 1,
+        values[2],
+    )
+    assert values[2] - 1 - body == values[0]
+    for at, more, refusal in (
+        (values[2], -1, "one bound value read for another"),
+        (values[2], 1, "a needless space"),
+        *((value, 1, "a needless space") for value in values[3:]),
+    ):
+        with pytest.raises(ValueError, match=refusal):
+            probe.decode_public(json.dumps(_respaced(mysql, at, more)).encode())
 
 
 class _Run(NamedTuple):

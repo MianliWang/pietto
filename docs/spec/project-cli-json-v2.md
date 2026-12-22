@@ -881,6 +881,17 @@ row passes ([why](../language.md#relation-blocks-in-projects)). Its additive
 field and another relation ends in the `syntax` role `every_row`
 (` LIMIT 18446744073709551615`), and its JOIN in the same test.
 
+On MySQL a `?` in the body of a CTE that the statement reads more than once,
+also through a CTE that reads it, can follow extra spaces, as in
+`CAST(  ? AS SIGNED)`. MySQL 8.4 parses such a body again for each read but
+the first, a read in such a copy included, and, in a condition that it pushes
+into a derived table, binds a `?` of that copy by its byte offset from the
+body's `(`: a value earlier in the statement at that offset, or at that offset
+in another such copy, would take its place. The spaces move the `?` just past
+each of those offsets. They are one `syntax` range of role `value_space` with
+the subject of the `parameter` range right after it, and they follow from the
+text alone, never from a value.
+
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,
 `NTILE(n)`), as MySQL returns each as `BIGINT UNSIGNED`, which a binary `+`,

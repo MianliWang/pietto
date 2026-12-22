@@ -1,5 +1,5 @@
-//! native: what a PostgreSQL or MySQL server makes of one emitted statement, and the sizes past
-//! which it cannot take the statement.
+//! native: what a PostgreSQL or MySQL server makes of one emitted statement, the sizes past which
+//! it cannot take the statement, and the places at which MySQL confuses its bound values.
 //!
 //! A server does not keep most CTEs apart: it writes a CTE's computed columns into each read of
 //! them, so a value that each of 20 tables reads twice from the one before becomes a million.
@@ -75,16 +75,7 @@ pub struct Size {
 }
 
 pub fn size(sql: &[u8], mysql: bool) -> Size {
-    let mut scan = Scan {
-        sql,
-        tokens: tokens(sql),
-        mysql,
-        ctes: HashMap::new(),
-        scope: Vec::new(),
-        nonnull: usize::MAX,
-        nodes: 0,
-        windows: 0,
-    };
+    let mut scan = Scan::new(sql, mysql);
     let statement = scan.query(0..scan.tokens.len());
     Size {
         nodes: scan.nodes.max(statement.added),
@@ -105,6 +96,71 @@ pub fn excess(sql: &[u8], mysql: bool) -> Option<Excess> {
     } else {
         (size.nodes > MAX_NODES).then_some(Excess::Nodes)
     }
+}
+
+/// The spaces that MySQL needs to keep the bound values of a statement apart: as many more before
+/// the `?` at each offset.
+///
+/// MySQL parses the body of a CTE again for each read of it but the first, and a `?` of such a copy
+/// has its place in the body, counted from the parenthesis. MySQL pushes a condition into a derived
+/// table as text that it parses once more. Each `?` there takes the first value of the statement
+/// that stands where the pushed one does or has a copy that does, which can be an earlier value.
+pub fn value_spaces(sql: &[u8]) -> Vec<(usize, usize)> {
+    let mut spaces = Vec::new();
+    if !sql.contains(&b'?') || !sql.starts_with(b"WITH ") {
+        return spaces;
+    }
+    let scan = Scan::new(sql, true);
+    let end = scan.tokens.len();
+    // The name and the body of each CTE, then the SELECT that reads them.
+    let mut bodies: Vec<(&[u8], Range<usize>)> = Vec::new();
+    let mut at = 1 + usize::from(scan.is(1, b"RECURSIVE"));
+    loop {
+        let open = scan.find(at..end, &[b"AS"]) + 1;
+        bodies.push((scan.text(at), open..scan.after(open)));
+        at = scan.after(open);
+        if scan.kind(at) != Some(Kind::Comma) {
+            break;
+        }
+        at += 1;
+    }
+    bodies.push((b"", at..end));
+    // How often MySQL parses each, where more than once is twice.
+    let mut parsed: HashMap<&[u8], usize> = HashMap::from([(&b""[..], 1)]);
+    for (name, body) in bodies.iter().rev() {
+        let times = parsed.get(name).copied().unwrap_or(0);
+        // A recursive CTE's own read makes no copy.
+        for at in body
+            .clone()
+            .filter(|at| scan.reads(*at) && scan.text(*at) != *name)
+        {
+            let read = parsed.entry(scan.text(at)).or_default();
+            *read = (*read + times).min(2);
+        }
+    }
+    let mut taken = HashSet::new();
+    let mut added = 0;
+    for (name, body) in bodies {
+        let tokens = scan.tokens.get(body).unwrap_or_default();
+        let open = tokens.first().map_or(0, |token| token.start) + added;
+        let copied = parsed.get(name) == Some(&2);
+        for token in tokens.iter().filter(|token| sql[token.start] == b'?') {
+            let place = token.start + added;
+            let mut more = 0;
+            if copied {
+                while taken.contains(&(place - open + more)) {
+                    more += 1;
+                }
+                taken.insert(place - open + more);
+            }
+            taken.insert(place + more);
+            if more > 0 {
+                spaces.push((token.start, more));
+                added += more;
+            }
+        }
+    }
+    spaces
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,6 +397,19 @@ enum Clause {
 }
 
 impl<'a> Scan<'a> {
+    fn new(sql: &'a [u8], mysql: bool) -> Self {
+        Self {
+            sql,
+            tokens: tokens(sql),
+            mysql,
+            ctes: HashMap::new(),
+            scope: Vec::new(),
+            nonnull: usize::MAX,
+            nodes: 0,
+            windows: 0,
+        }
+    }
+
     fn kind(&self, at: usize) -> Option<Kind> {
         self.tokens.get(at).map(|token| token.kind)
     }
@@ -392,6 +461,17 @@ impl<'a> Scan<'a> {
     /// NTH_VALUE(...) FROM FIRST does not.
     fn opens_from(&self, at: usize) -> bool {
         self.is(at, b"FROM") && !self.is(at - 1, b"DISTINCT") && !self.is(at + 1, b"FIRST")
+    }
+
+    /// Whether the name at `at` is a relation without a schema that FROM, JOIN or the `(` of a
+    /// JOIN reads.
+    fn reads(&self, at: usize) -> bool {
+        let before = at.saturating_sub(1);
+        self.kind(at) == Some(Kind::Name)
+            && self.kind(at + 1) != Some(Kind::Dot)
+            && (self.is(before, b"FROM")
+                || self.is(before, b"JOIN")
+                || self.kind(before) == Some(Kind::Open) && self.is(at + 1, b"AS"))
     }
 
     /// A query: its CTEs, then SELECTs under set operators, then an ORDER BY or LIMIT of them all.

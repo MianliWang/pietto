@@ -7,7 +7,7 @@ use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_ast::Producer;
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _join_condition, RenderingEvent, Subject,
+    _Writer, _join_condition, RenderingEvent, Subject, spaced,
 };
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue};
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -572,9 +572,17 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
         } else {
             out.uses.iter().map(|u| u.value.clone()).collect()
         };
+        let sql = if postgres {
+            out.chunks
+        } else {
+            spaced(out.chunks)
+        };
+        if sql.len() as i64 > out.limit {
+            return Err(value_error("GUARD_RESOURCE_LIMIT"));
+        }
         let native = NativeGuardStatement {
             statement: statement.clone(),
-            sql: out.chunks,
+            sql,
             uses: out.uses,
             arguments,
         };

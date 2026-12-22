@@ -1197,6 +1197,8 @@ pub(crate) struct Tokens<'a> {
         Arc<pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLMappedSubject>,
     >,
     quote: char,
+    /// The range of each `value_space` token.
+    spaces: Vec<(i64, i64)>,
     /// `semantic_ranges`: (role, subject, start, end) of each closed expression.
     pub(crate) semantic_ranges: Vec<(&'static str, RenderSubject, i64, i64)>,
 }
@@ -1235,6 +1237,7 @@ impl<'a> Tokens<'a> {
             offset: 0,
             subjects,
             quote: if family == "postgres" { '"' } else { '`' },
+            spaces: Vec::new(),
             semantic_ranges: Vec::new(),
         }
     }
@@ -1270,6 +1273,12 @@ impl<'a> Tokens<'a> {
         expected: Option<&str>,
         identifier: bool,
     ) -> Check<(String, i64, i64)> {
+        if role != "value_space"
+            && (self.events.as_slice().first()).is_some_and(|event| event.role == "value_space")
+        {
+            let (_, start, end) = self.take("syntax", "value_space", subject, None, false)?;
+            self.spaces.push((start, end));
+        }
         let _frame = crate::frames::enter("take");
         let event = self.events.next().ok_or("StopIteration")?;
         let length = i64::try_from(self.data.len()).map_err(|_| "ValueError")?;
@@ -1318,10 +1327,21 @@ impl<'a> Tokens<'a> {
         Ok((token, event.start, event.end))
     }
 
-    /// `next(events, None) is None and offset == len(data)`.
+    /// `next(events, None) is None and offset == len(data)`, and the `value_space` tokens are those
+    /// that MySQL needs.
     pub(crate) fn finished(&mut self) -> bool {
+        let spaces = match self.quote {
+            '`' => std::str::from_utf8(self.data).ok().and_then(value_spaces),
+            _ => Some(Vec::new()),
+        };
         self.events.next().is_none()
             && usize::try_from(self.offset).is_ok_and(|offset| offset == self.data.len())
+            && spaces.is_some_and(|spaces| {
+                (spaces
+                    .iter()
+                    .map(|range| (range.start as i64, range.end as i64)))
+                .eq(self.spaces.iter().copied())
+            })
     }
 
     /// The expression ranges must be exactly `semantic_ranges`, with their origins.
@@ -1439,6 +1459,98 @@ impl<'a> Tokens<'a> {
         }
         Ok(())
     }
+}
+
+/// The extra spaces before each `?` of MySQL text (the plain text has none after `(` and one after
+/// anything else), or None when MySQL would bind one value for another, or a space is needless.
+///
+/// For each read of a CTE but the first, MySQL parses the CTE's text once more, where an offset counts
+/// from the `(` of the body. In a condition that it pushes into a derived table, it knows a `?` by its
+/// offset: it takes the first value that has this offset in the statement or in such a copy.
+pub fn value_spaces(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut spaces = Vec::new();
+    let opening = ["WITH RECURSIVE ", "WITH "]
+        .into_iter()
+        .find(|word| sql.starts_with(word));
+    let Some(opening) = opening.filter(|_| sql.contains('?')) else {
+        return Some(spaces);
+    };
+    // The text with a quote in place of each byte of a quoted one.
+    let mut quote = None;
+    let bare = sql.bytes().map(|byte| match quote {
+        Some(open) => {
+            quote = quote.filter(|_| byte != open);
+            b'"'
+        }
+        None if matches!(byte, b'`' | b'\'') => {
+            quote = Some(byte);
+            b'"'
+        }
+        None => byte,
+    });
+    let bare: Vec<u8> = bare.collect();
+    let find = |from: usize, text: &[u8]| {
+        let found = bare
+            .get(from..)?
+            .windows(text.len())
+            .position(|w| w == text)?;
+        Some(from + found)
+    };
+    // The CTEs by name, and the range of each body from its `(`.
+    let (mut names, mut bodies) = (HashMap::new(), Vec::new());
+    let mut at = opening.len();
+    loop {
+        let name = sql.get(at..find(at, b" (")?)?;
+        let open = find(at, b") AS (")? + 5;
+        let mut depth = 0;
+        let length = bare.get(open..)?.iter().position(|byte| {
+            depth += i32::from(*byte == b'(') - i32::from(*byte == b')');
+            depth == 0
+        })?;
+        names.insert(name, bodies.len());
+        bodies.push(open..open + length);
+        if bare.get(open + length..)?.starts_with(b"), ") {
+            at = open + length + 3;
+        } else {
+            break;
+        }
+    }
+    let body = |at: usize| bodies.iter().position(|body| body.contains(&at));
+    // How often MySQL parses each body, up to twice. The reads of a CTE come after it.
+    let mut parsed = vec![0; bodies.len()];
+    let mut end = bare.len();
+    while let Some(last) = bare.get(..end)?.iter().rposition(|byte| *byte == b'"') {
+        let start = (bare.get(..last)?.iter()).rposition(|byte| *byte != b'"')? + 1;
+        let (before, after) = (sql.get(..start)?, sql.get(last + 1..)?);
+        let read = !after.starts_with('.')
+            && (["FROM ", "JOIN "].iter().any(|word| before.ends_with(word))
+                || before.ends_with('(') && after.starts_with(" AS "));
+        if let Some(cte) = names.get(sql.get(start..=last)?).filter(|_| read) {
+            let reader = body(start);
+            if reader != Some(*cte) {
+                parsed[*cte] = 2.min(parsed[*cte] + reader.map_or(1, |reader| parsed[reader]));
+            }
+        }
+        end = start;
+    }
+    let mut taken = HashSet::new();
+    for (at, _) in bare.iter().enumerate().filter(|(_, byte)| **byte == b'?') {
+        let words = bare.get(..at)?.iter().rposition(|byte| *byte != b' ')? + 1;
+        let from = at.min(words + usize::from(bare.get(words - 1) != Some(&b'(')));
+        let copy = (body(at).filter(|cte| parsed[*cte] > 1)).map(|cte| at - bodies[cte].start);
+        let right = copy.map_or(from == at, |place| {
+            !taken.contains(&place) && (1..=at - from).all(|less| taken.contains(&(place - less)))
+        });
+        if !right {
+            return None;
+        }
+        taken.extend([at]);
+        taken.extend(copy);
+        if from < at {
+            spaces.push(from..at);
+        }
+    }
+    Some(spaces)
 }
 
 /// A literal token's value (Python's per-tag decoding in `scalar`).

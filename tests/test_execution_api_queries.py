@@ -115,6 +115,27 @@ def test_public_compile_and_bundle_accept_a_joined_computed_key(tmp_path):
     assert facts(loaded) == facts(query)
 
 
+def test_a_mysql_bundle_loads_the_spaced_text_it_was_compiled_with(tmp_path):
+    """The spaces that keep MySQL from binding one value for another are part
+    of the compiled text: loading the bundle renders and checks it again."""
+    from _pietto_sql_query_parameters import COPIED_VALUES, typed_case
+
+    typed_case(tmp_path, "mysql", COPIED_VALUES)
+    query = execution.compile_query(
+        tmp_path / "mysql",
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="mysql",
+        emission_contract="contract.json",
+        literal_policy="bind-safe",
+    )
+    assert json.loads(query.emission)["sql"].count("CAST( ? AS SIGNED)") == 1
+    loaded = load(execution.export_bundle(query))
+    assert loaded.origin == "bundle" and facts(loaded) == facts(query)
+    assert loaded.parameters == query.parameters
+
+
 def test_compile_query_takes_duckdb_as_a_dialect_argument(tmp_path):
     """AD78.03: duckdb is a project dialect, so the documented project's
     postgres contract refuses the compile; it is not an argument error
