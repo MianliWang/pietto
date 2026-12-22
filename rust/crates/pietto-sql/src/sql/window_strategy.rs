@@ -18,7 +18,9 @@ use pietto_ir::ir::model::{
     ExpressionIR, NamedWindowDeclarationIR, NamedWindowLocalSpecIR, NamedWindowOccurrenceIR,
     RelationIR, WindowUseKindIR,
 };
+use pietto_semantic::semantic::window_semantics::postgres_misreads_ties;
 
+use crate::sql::expressions::int_value;
 use crate::sql::render::{SqlResultOf, value_error};
 
 /// py: `sql/window_strategy.py:37`
@@ -633,6 +635,10 @@ pub fn _exclusion_is_supported(
     call: &std::sync::Arc<pietto_ir::ir::model::WindowCallIR>,
     dialect: crate::sql::window_strategy::WindowTargetDialect,
 ) -> (bool, String) {
+    use pietto_ir::ir::model::{
+        WindowFrameBoundIR, WindowFrameBoundKindIR as Kind, WindowFrameExclusionIR,
+        WindowFrameUnitIR,
+    };
     let Some(frame) = &call.spec.frame else {
         return (
             true,
@@ -640,12 +646,40 @@ pub fn _exclusion_is_supported(
         );
     };
     if dialect == WindowTargetDialect::Postgresql {
+        // A bound's distance from the current row, None where it is unbounded.
+        let distance = |bound: &WindowFrameBoundIR| {
+            let offset = bound.offset.as_ref().and_then(int_value);
+            match bound.kind {
+                Kind::OffsetPreceding => offset.map(|offset| -offset),
+                Kind::CurrentRow => Some(0),
+                _ => offset,
+            }
+        };
+        let function = &call.identity.name;
+        if frame.unit == WindowFrameUnitIR::Rows
+            && frame.exclusion == WindowFrameExclusionIR::Ties
+            && postgres_misreads_ties(
+                function,
+                call.arguments.get(1).and_then(int_value).unwrap_or(1),
+                distance(&frame.start),
+                distance(&frame.end),
+            )
+        {
+            return (
+                false,
+                format!(
+                    "PostgreSQL misreads {function} with EXCLUDE TIES over a ROWS frame that \
+                     leaves out the current row; write `exclude group`, which keeps the same \
+                     rows over such a frame"
+                ),
+            );
+        }
         return (
             true,
             "effective exclusion is target-representable".to_owned(),
         );
     }
-    let supported = frame.exclusion == pietto_ir::ir::model::WindowFrameExclusionIR::NoOthers;
+    let supported = frame.exclusion == WindowFrameExclusionIR::NoOthers;
     (
         supported,
         if supported {

@@ -128,6 +128,53 @@ def test_inline_window_keys_match_let_values_and_preserve_nullable_order(
     assert "PARTITION BY" in result.text and "DESC" in result.text
 
 
+def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(
+    tmp_path: Path,
+) -> None:
+    """MySQL takes MIN and MAX of their window's own ORDER BY key, under any name that
+    a merged CTE gives it, from the edge of a ROWS frame, NULL included. COALESCE of
+    the argument alone stops that; another frame, and a window without an order key,
+    keep their SQL."""
+    body = (
+        "table shown:\n    from rows\n    select:\n"
+        "        id\n        a = amount\n        b = amount\n"
+        "query result:\n    from shown\n"
+        "    let whole = window(partition by id)\n"
+        "    let ordered = window whole(order by b desc)\n"
+        "    select:\n"
+        "        least = min(a) window(order by b rows unbounded preceding)\n"
+        "        most = max(a) window ordered\n"
+        "        framed = min(a) window ordered(rows current row)\n"
+        "        keyless = max(a) window whole\n"
+        "        everywhere = min(a) window()\n"
+        "        present = count(a) window ordered\n"
+        "    qualify max(b) window(order by b desc rows 1 preceding) > 1\n"
+    )
+    for dialect, connector, argument in (
+        ("postgres", "postgresql", "{}"),
+        ("mysql", "mysql", "COALESCE({})"),
+    ):
+        a, b = ('"a"', '"b"') if dialect == "postgres" else ("`a`", "`b`")
+        run = cli_public.emit_sql(
+            tmp_path, _source_connector(connector) + body, dialect
+        )
+        assert (run.code, run.err) == (0, b"")
+        calls = [
+            line.strip().split(" OVER ")[0]
+            for line in run.text.splitlines()
+            if " OVER " in line
+        ]
+        assert calls == [
+            f"MIN({argument.format(a)})",
+            f"MAX({a})",
+            f"MIN({argument.format(a)})",
+            f"MAX({a})",
+            f"MIN({a})",
+            f"COUNT({a})",
+            f"MAX({argument.format(b)})",
+        ]
+
+
 def test_public_sql_has_no_mysql_emitter_and_package_has_no_version() -> None:
     assert "emit_mysql_sql" not in public_sql.__all__
     assert not hasattr(public_sql, "emit_mysql_sql")

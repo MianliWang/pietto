@@ -511,7 +511,8 @@ from another row.
 Both backends
 refuse unsupported navigation modifiers such as `ignore nulls` and `from last`;
 MySQL also refuses GROUPS frames with an offset bound and EXCLUDE CURRENT ROW,
-GROUP or TIES. MySQL writes an offset-free GROUPS frame as the same RANGE frame
+GROUP or TIES, and PostgreSQL the EXCLUDE TIES frames that it misreads
+([Windows](#windows)). MySQL writes an offset-free GROUPS frame as the same RANGE frame
 and leaves out an authored EXCLUDE NO OTHERS, which excludes nothing. Over a
 Text order the column's collation decides which rows are peers, so under a
 case-insensitive one, such as MySQL 8.4's default, `'a'` and `'A'` are peers
@@ -7184,7 +7185,12 @@ PostgreSQL and MySQL retain the input precision and scale for a Decimal
 window extremum and the finite binary64 representation for a Float extremum.
 An empty frame gives zero for counts and NULL for extrema. MySQL may
 widen a narrow integer extremum through a derived table, so Pietto
-casts window extrema of `SMALLINT` and `INT` to `SIGNED`. A keyless
+casts window extrema of `SMALLINT` and `INT` to `SIGNED`. Over a `rows` frame
+of a window with an `order by`, its own or inherited, MySQL SQL of both modes
+writes `MIN(COALESCE(x))` and `MAX(COALESCE(x))`, which keep the value and type
+of `x`. MySQL 8.4 takes the extremum of the first order key, or of another
+column or expression that it reads as that key, from the edge of such a frame
+alone, and gives NULL where a NULL or no row stands there. A keyless
 `count()` lacks a result anchor (PIE-B1004). For a direct signed `Int` field with an
 in-range integer contract, a MySQL project can use `sum` and `avg` over
 a window. The query computes the exact frame sum once. A second projection
@@ -7347,11 +7353,28 @@ Omitted NULL treatment means `RESPECT NULLS`; omitted `nth_value` direction
 means `FROM FIRST`. Modifiers belong only to the concrete function use and are
 never inherited from a named-window template. `check` accepts these forms, but
 unsupported backend combinations such as PostgreSQL/MySQL `IGNORE NULLS`,
-`FROM LAST`, MySQL GROUPS with an offset bound, or MySQL EXCLUDE CURRENT ROW,
-GROUP or TIES fail closed when SQL is emitted (project MySQL emission keeps
-its own GROUPS and EXCLUDE limits):
+`FROM LAST`, MySQL GROUPS with an offset bound, MySQL EXCLUDE CURRENT ROW,
+GROUP or TIES, or the PostgreSQL EXCLUDE TIES frames below fail closed when SQL
+is emitted (project MySQL emission keeps its own GROUPS and EXCLUDE limits):
 single-file `emit-sql` reports `PIE-B1000`, and project SQL emission reports
 the table or query BLOCKED with `PIE-B1003`.
+
+PostgreSQL 18.6 reads `first_value`, `last_value` and `nth_value` with EXCLUDE
+TIES as if every frame held the current row. Over a ROWS frame that leaves it
+out they can give NULL or a wrong row, or fail with SQLSTATE XX000 (`cannot
+fetch row before WindowObject's mark position`). PostgreSQL emission refuses
+the calls that can go wrong, each over `rows ... exclude ties`:
+
+| Call | Refused frame |
+| --- | --- |
+| `first_value(x)` | starts at `n following`, `n` at least 1, and can hold a row, but for `between 1 following and 1 following` |
+| `nth_value(x, k)` | starts at `n following`, `n` at least 1, and can hold `k` rows; with `k` 1 or a query parameter as for `first_value` |
+| `last_value(x)` | ends at `n preceding`, `n` at least 1, and can hold two rows |
+
+Write `exclude group` instead: such a frame leaves out the current row, so it
+keeps the same rows, and PostgreSQL reads it right. This affects no other
+frame, GROUPS and RANGE ones included, and no aggregate window over the same
+frame, and a DuckDB project emits all of these frames.
 
 Each table or query body may declare query-local named-window templates with
 `let`, among its lets after FROM and every JOIN and before `where`, `group by`

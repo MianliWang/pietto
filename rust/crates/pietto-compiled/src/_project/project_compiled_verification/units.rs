@@ -726,7 +726,14 @@ pub fn verify_compiled_window_stage(
         check.check_spec(&column.specification, value.get("specification")?)?;
         need(
             column.specification.frame.is_none()
-                == windowing::FRAME_INSENSITIVE.contains(&function),
+                == windowing::FRAME_INSENSITIVE.contains(&function)
+                && windowing::excluded_ties_problem(
+                    family,
+                    function,
+                    &column.arguments,
+                    column.specification.frame.as_deref(),
+                )
+                .is_none(),
             "WINDOW_FRAME_APPLICABILITY",
         )?;
         let fact = cx.fact(&port.address)?;

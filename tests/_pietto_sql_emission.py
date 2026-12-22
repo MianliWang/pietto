@@ -11491,14 +11491,20 @@ def _decode_fixed_public(document, limits):
         _need(spelling in WINDOW_SPELLINGS, "window spelling")
         function = WINDOW_SPELLINGS[spelling]
         arguments = []
+        coalesced = False
         while peek() not in {"window_close", None}:
             if peek() == "window_argument_separator":
                 take("syntax", "window_argument_separator", ", ", subject)
+            if peek() == "window_argument_coalesce_open":
+                take("syntax", "window_argument_coalesce_open", "COALESCE(", subject)
+                coalesced = True
             if peek() == "window_argument_scope":
                 _, alias = take("identifier", "window_argument_scope")
                 take("syntax", "window_argument_qualifier", ".", subject)
                 token, name = take("identifier", "window_argument_column")
                 arguments.append({"kind": "port", "alias": alias, "name": name})
+                if coalesced:
+                    take("syntax", "window_argument_coalesce_close", ")", subject)
             else:
                 _, literal = take("literal", "window_argument_literal", subject=subject)
                 arguments.append({"kind": "literal", "value": literal})
@@ -11532,6 +11538,7 @@ def _decode_fixed_public(document, limits):
             "spelling": spelling,
             "result_cast": result_cast,
             "arguments": arguments,
+            "coalesced": coalesced,
             "specification": specification,
         }
 
@@ -13770,6 +13777,18 @@ def _decode_fixed_public(document, limits):
                     )
                     assert resolved is not None
                     specification = resolved
+                # MySQL answers MIN or MAX of its window's ORDER BY key from the edge of a
+                # ROWS frame, NULL included, unless the argument is an expression.
+                _need(
+                    node["coalesced"]
+                    == (
+                        family == "mysql"
+                        and function in {"min", "max"}
+                        and bool(specification["orders"])
+                        and (specification["frame"] or {}).get("unit") == "rows"
+                    ),
+                    "a MySQL extremum over ROWS reads its argument through COALESCE",
+                )
                 operators = [
                     i
                     for i in statements

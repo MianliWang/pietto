@@ -4161,6 +4161,27 @@ pub fn _subtract_position_span(
     .collect()
 }
 
+/// native: whether PostgreSQL 18.6 misreads `function` over a ROWS frame with EXCLUDE TIES. The
+/// bounds are distances from the current row, None where unbounded; `position` is `nth_value`'s,
+/// and 1 also stands for one that only the execution knows. PostgreSQL's value functions count
+/// the current row in every such frame. Over one that leaves it out they give NULL or a wrong
+/// row, or fail (XX000), unless the frame holds too few rows for that to show.
+pub fn postgres_misreads_ties(
+    function: &str,
+    position: i128,
+    start: Option<i128>,
+    end: Option<i128>,
+) -> bool {
+    let (start, end) = (start.unwrap_or(i128::MIN), end.unwrap_or(i128::MAX));
+    match function {
+        "last_value" => end < 0 && start < end,
+        "first_value" | "nth_value" => {
+            start > 0 && position <= end - start + 1 && (position, end) != (1, 1)
+        }
+        _ => false,
+    }
+}
+
 /// py: `semantic/window_semantics.py:3191`
 pub fn range_frame_logical_view(
     ast: &Ast,

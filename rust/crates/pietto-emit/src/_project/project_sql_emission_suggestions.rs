@@ -5,6 +5,7 @@ use pyvalue::json::{Key, Value};
 
 use crate::_project::project_sql_emission_ast::PREMISE_VALUES;
 use crate::_project::project_sql_emission_contract::{CODES, RELEASES};
+use crate::_project::project_sql_emission_windows as windowing;
 
 fn lookup<'a>(table: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
@@ -679,6 +680,15 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
         .any(|target| detail == format!("window_frame_exclusion_approved_non_support_on_{target}"))
     {
         return "Use NO OTHERS or an exclusion reviewed for the requested target, or keep this window in check/plan.".to_owned();
+    }
+    if let Some(function) = detail
+        .strip_prefix("window_")
+        .and_then(|rest| rest.strip_suffix("_exclude_ties_approved_non_support_on_postgres"))
+        .filter(|function| windowing::FRAME_VALUE.contains(function))
+    {
+        return format!(
+            "PostgreSQL misreads {function} with EXCLUDE TIES over a ROWS frame that leaves out the current row. Write `exclude group`, which keeps the same rows over such a frame."
+        );
     }
     panic!("unclassified blocker suggestion: {code}/{detail}");
 }

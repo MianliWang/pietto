@@ -231,6 +231,24 @@ query result:
     _reject_change(bundle, b',"asc"]]', b',"asc","negate"]]', "COMPILED_RESULT_ORDER")
 
 
+def test_postgres_rechecks_an_excluded_frame_on_bundle_load(tmp_path):
+    """The compiler refuses first_value over a frame with EXCLUDE TIES that PostgreSQL
+    misreads, so a bundle that holds one otherwise consistently does not load."""
+    import _pietto_sql_emission as probe
+
+    body = """query result:
+    from rows
+    select:
+        id
+        w = first_value(id) window(order by id rows between 1 following and 2 following exclude group)
+"""
+    item = probe.parameterized_fixture("postgres", body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _, bundle = _assert_replays(tmp_path, "query", "result", "preserve", "postgres")
+    _reject_change(bundle, b'"group"', b'"ties"', "COMPILED_WINDOW_FRAME_POLICY")
+
+
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_repeated_order_expression_shares_the_selected_slot(tmp_path, target):
     """A replacement such as -3 must affect both the output and its order."""

@@ -36,7 +36,7 @@ use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueType
 use pietto_semantic::semantic::window_semantics::{
     NavigationOffsetFact, NthValuePositionFact, ResolvedNamedWindowUse,
     ResolvedWindowFunctionModifiers, WindowFrameExclusion, WindowNthDirection, WindowNullTreatment,
-    WindowOrderFieldBinding, WindowPartitionFieldBinding,
+    WindowOrderFieldBinding, WindowPartitionFieldBinding, postgres_misreads_ties,
 };
 use pyvalue::PyInt;
 
@@ -664,6 +664,44 @@ pub fn frame_problem(frame: Option<&WindowFrameSpec>, target: &str) -> Option<(S
         ),
         Some(_) => None,
     }
+}
+
+/// native: R15: a value function over a ROWS frame with EXCLUDE TIES that PostgreSQL misreads.
+pub fn excluded_ties_problem(
+    target: &str,
+    function: &str,
+    arguments: &[Arc<WindowArgument>],
+    frame: Option<&WindowFrameSpec>,
+) -> Option<(String, String)> {
+    let frame = frame.filter(|frame| {
+        target == "postgres"
+            && frame.unit == "rows"
+            && frame.exclusion == Some(WindowFrameExclusion::Ties)
+    })?;
+    let distance = |(kind, text): &(String, String)| {
+        let offset = || literal_int(text.split(' ').next().unwrap_or_default());
+        match kind.as_str() {
+            "offset_preceding" => Some(-offset()),
+            "current_row" => Some(0),
+            "offset_following" => Some(offset()),
+            _ => None,
+        }
+    };
+    let position = (arguments.iter().find(|item| item.role == "position"))
+        .and_then(|item| item.literal.as_deref())
+        .map_or(1, literal_int);
+    if !postgres_misreads_ties(
+        function,
+        position,
+        distance(&frame.start),
+        distance(&frame.end),
+    ) {
+        return None;
+    }
+    problem(
+        "PIE-B1003",
+        &format!("window_{function}_exclude_ties_approved_non_support_on_{target}"),
+    )
 }
 
 /// py: `_project/project_sql_emission_windows.py:484`: R15: an offset RANGE frame needs its
@@ -1493,6 +1531,11 @@ pub fn build_stage(
         };
         if AGGREGATE.contains(&function.as_str())
             && let Some(problem) = aggregate_argument_problem(target, &function, &realized)
+        {
+            return Err(fail(problem));
+        }
+        if let Some(problem) =
+            excluded_ties_problem(target, &function, &realized, specification.frame.as_deref())
         {
             return Err(fail(problem));
         }
@@ -2738,6 +2781,8 @@ pub fn build_compiled_stage(
             compiled_specification(plan, value.get("specification")?, reads, &definitions)?;
         if FRAME_INSENSITIVE.contains(&function) && specification.frame.is_some()
             || FRAME_VALUE.contains(&function) && specification.frame.is_none()
+            || excluded_ties_problem(family, function, &arguments, specification.frame.as_deref())
+                .is_some()
         {
             return fail("COMPILED_WINDOW_FRAME_POLICY");
         }

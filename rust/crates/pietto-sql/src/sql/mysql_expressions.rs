@@ -549,8 +549,22 @@ pub fn render_mysql_aggregate_window_call(
         arguments: expression.arguments.clone(),
         order_by: Vec::new(),
     });
-    let aggregate_sql = _render_aggregate_call(&aggregate, true)?;
+    let mut aggregate_sql = _render_aggregate_call(&aggregate, true)?;
     let spec = &expression.spec;
+    if matches!(expression.function.as_str(), "min" | "max")
+        && !spec.order_by.is_empty()
+        && (spec.frame.as_ref()).is_some_and(|frame| frame.unit == WindowFrameUnitIR::Rows)
+    {
+        // MySQL takes the MIN or MAX of a window's first ORDER BY key from the edge of a ROWS
+        // frame alone and gives NULL where a NULL or no row stands there. It knows the key
+        // through a merged CTE, under any name. COALESCE of the one argument keeps its type and
+        // stops that.
+        aggregate_sql = format!(
+            "{}(COALESCE({}))",
+            expression.function.to_ascii_uppercase(),
+            _render_mysql_expression(&expression.arguments[0], true)?
+        );
+    }
     let over_sql = match over_sql {
         Some(over_sql) => over_sql.to_owned(),
         None => format!(

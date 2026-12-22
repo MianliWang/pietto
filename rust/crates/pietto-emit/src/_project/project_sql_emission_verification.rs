@@ -5228,6 +5228,8 @@ pub fn _verify_window_column(
                 if (&frame.unit, &frame.start, &frame.end) != (unit, start, end)
                     || frame.exclusion != *exclusion
                     || windowing::frame_problem(Some(frame), family).is_some()
+                    || windowing::excluded_ties_problem(family, function, &expected, Some(frame))
+                        .is_some()
                     || windowing::offset_range_problem(Some(frame), &candidate.orders).is_some()
                     || !_range_thresholds_exact(&frame.unit, &offsets, &candidate.orders)
                 {
@@ -13789,6 +13791,12 @@ mod row_bytes {
             if column.function == "count" && column.arguments.is_empty() {
                 self.syn("window_row_count", &reference, "*")?;
             }
+            // MySQL's MIN or MAX over a ROWS frame reads its argument through COALESCE: its
+            // shortcut for the ORDER BY key gives NULL where a NULL stands at the frame's edge.
+            let coalesced = self.family == "mysql"
+                && ["min", "max"].contains(&column.function.as_str())
+                && !column.specification.orders.is_empty()
+                && (column.specification.frame.iter()).any(|frame| frame.unit == "rows");
             for argument in &column.arguments {
                 if argument.position != 0 {
                     self.syn("window_argument_separator", &reference, ", ")?;
@@ -13797,10 +13805,16 @@ mod row_bytes {
                     if column.argument_cast.is_some() {
                         self.syn("window_argument_cast_open", &reference, "CAST(")?;
                     }
+                    if coalesced {
+                        self.syn("window_argument_coalesce_open", &reference, "COALESCE(")?;
+                    }
                     let terminal = sub(&read.terminal);
                     self.ident("window_argument_scope", &terminal, alias)?;
                     self.syn("window_argument_qualifier", &reference, ".")?;
                     self.ident("window_argument_column", &terminal, &read.name)?;
+                    if coalesced {
+                        self.syn("window_argument_coalesce_close", &reference, ")")?;
+                    }
                     if let Some(cast) = &column.argument_cast {
                         let close = format!(" AS {cast})");
                         self.syn("window_argument_cast_close", &reference, &close)?;

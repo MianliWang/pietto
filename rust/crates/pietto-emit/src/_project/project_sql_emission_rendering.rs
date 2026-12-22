@@ -2085,6 +2085,14 @@ pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) ->
         // count() counts every row of the frame, as COUNT(*) does.
         w.syntax("*", "window_row_count", &reference)?;
     }
+    // MySQL takes the MIN or MAX of a window's first ORDER BY key from the edge of a ROWS frame
+    // alone and gives NULL where a NULL or no row stands there. It knows the key through a merged
+    // CTE, under any name. COALESCE of the one argument keeps its type and stops that.
+    let specification = &column.specification;
+    let coalesced = w.family() == "mysql"
+        && matches!(column.function.as_str(), "min" | "max")
+        && !specification.orders.is_empty()
+        && (specification.frame.as_ref()).is_some_and(|frame| frame.unit == "rows");
     for argument in &column.arguments {
         if argument.position != 0 {
             w.syntax(", ", "window_argument_separator", &reference)?;
@@ -2093,10 +2101,16 @@ pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) ->
             if column.argument_cast.is_some() {
                 w.syntax("CAST(", "window_argument_cast_open", &reference)?;
             }
+            if coalesced {
+                w.syntax("COALESCE(", "window_argument_coalesce_open", &reference)?;
+            }
             let terminal = Subject::from(&read.terminal);
             w.identifier(alias, "window_argument_scope", &terminal)?;
             w.syntax(".", "window_argument_qualifier", &reference)?;
             w.identifier(&read.name, "window_argument_column", &terminal)?;
+            if coalesced {
+                w.syntax(")", "window_argument_coalesce_close", &reference)?;
+            }
             if let Some(cast) = &column.argument_cast {
                 w.syntax(
                     &format!(" AS {cast})"),

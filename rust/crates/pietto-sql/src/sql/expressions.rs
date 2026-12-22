@@ -145,7 +145,7 @@ pub fn lookup<V: Copy>(table: &[(&str, V)], key: &str) -> Option<V> {
         .map(|(_, value)| *value)
 }
 
-fn int_value(expression: &ExpressionIR) -> Option<i128> {
+pub(crate) fn int_value(expression: &ExpressionIR) -> Option<i128> {
     match expression {
         ExpressionIR::LiteralIR(literal) => match literal.value {
             StaticValue::Int(value) => Some(value),

@@ -7,6 +7,7 @@ renderer is called to decide whether a public document is acceptable.
 """
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -805,6 +806,40 @@ def test_numeric_window_extrema_and_counts_preserve_the_field(tmp_path, target):
         "precision": 9,
         "scale": 2,
     }
+
+
+def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(tmp_path):
+    """MySQL takes MIN and MAX of their window's own ORDER BY key from the edge of a
+    ROWS frame, NULL included. The replay wants COALESCE exactly where the window has
+    an order key, its own or inherited, and a ROWS frame, and refuses another function
+    in its place."""
+    body = """query result:
+    from agg
+    let whole = window(partition by label)
+    let ordered = window whole(order by amount desc)
+    select:
+        least = min(amount) window(order by amount rows unbounded preceding)
+        most = max(ratio) window ordered
+        framed = min(ratio) window ordered(rows current row)
+        keyless = max(amount) window whole
+        present = count(amount) window ordered
+"""
+    result = public(emit_source(tmp_path / "mysql", "mysql", body))
+    assert result["status"] == "VERIFIED", result
+    calls = re.findall(r"(\w+\(\w*\(?)`s0`", result["sql"].partition(" FROM ")[0])
+    assert calls == [
+        "MIN(COALESCE(",
+        "MAX(",
+        "MIN(COALESCE(",
+        "MAX(",
+        "COUNT(",
+    ]
+    postgres = public(emit_source(tmp_path / "postgres", "postgres", body))
+    assert "COALESCE" not in postgres["sql"]
+    # Equal length, so that every published range still fits.
+    result["sql"] = result["sql"].replace("COALESCE(", "GREATEST(", 1)
+    with pytest.raises(ValueError):
+        public(probe.encoded(result))
 
 
 def test_postgres_numeric_window_sum_uses_the_grouped_result_type(tmp_path):

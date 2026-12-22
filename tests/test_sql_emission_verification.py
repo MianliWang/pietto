@@ -350,6 +350,62 @@ def test_groups_share_the_count_domain_only_where_admitted():
         ]
 
 
+@pytest.mark.parametrize(
+    "call,frame,misread",
+    (
+        ("first_value(id)", "1 following and 2 following", True),
+        ("first_value(id)", "2 following and 2 following", True),
+        ("first_value(id)", "1 following and 1 following", False),
+        ("first_value(id)", "2 following and 1 following", False),
+        ("first_value(id)", "0 following and unbounded following", False),
+        ("first_value(id)", "unbounded preceding and 1 preceding", False),
+        ("nth_value(id, 2)", "1 following and 2 following", True),
+        ("nth_value(id, 3)", "1 following and 2 following", False),
+        ("nth_value(id, 3)", f"1 following and {I64_MAX} following", True),
+        ("nth_value(id, n)", "1 following and 2 following", True),
+        ("nth_value(id, n)", "1 following and 1 following", False),
+        ("last_value(id)", f"{I64_MAX} preceding and 1 preceding", True),
+        ("last_value(id)", "2 preceding and 2 preceding", False),
+        ("last_value(id)", "unbounded preceding and 0 preceding", False),
+        ("last_value(id)", "1 following and unbounded following", False),
+        ("min(id)", "1 following and unbounded following", False),
+    ),
+)
+def test_postgres_refuses_the_exclude_ties_frames_it_misreads(call, frame, misread):
+    """`test_sql_window_value_navigation.py` holds the measured set; a project
+    refuses by the same law, also through a named window and for a position
+    that only the execution knows."""
+    function = call.partition("(")[0]
+    ties = f"rows between {frame} exclude ties"
+
+    def build(frame, named=False):
+        body = _window(call, frame).replace("result:", "result(n: Int):")
+        if named:
+            over = f"window(order by id {frame})"
+            body = body.replace(over, "window w").replace(
+                "    select:", f"    let w = {over}\n    select:"
+            )
+        return _build(probe.parameterized_fixture("postgres", body))
+
+    for outcome in (build(ties), build(ties, named=True)):
+        if not misread:
+            assert " EXCLUDE TIES" in _sql(outcome)
+            continue
+        assert outcome["status"] == "BLOCKED" and outcome["artifact"] is None
+        assert _refusal(outcome) == [
+            (
+                "PIE-B1003",
+                f"window_{function}_exclude_ties_approved_non_support_on_postgres",
+            )
+        ]
+        assert outcome["blockers"][0]["suggestion"] == (
+            f"PostgreSQL misreads {function} with EXCLUDE TIES over a ROWS frame that "
+            "leaves out the current row. Write `exclude group`, which keeps the same rows "
+            "over such a frame."
+        )
+    assert " EXCLUDE GROUP" in _sql(build(ties.replace("ties", "group")))
+
+
 # -- G1 + G4 target witness ------------------------------------------------------
 
 

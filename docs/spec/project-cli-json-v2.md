@@ -828,7 +828,11 @@ or `max` with `OVER`) has `window_origin.function` `sum`, `count`, `avg`,
 argument cast of `sum`, the `float8` one of `avg`), `window_result_cast_open`
 and `window_result_cast_close` (the `int8` result cast of `sum`) and
 `window_row_count` (the `*` of `count()`, written `COUNT(*)`). MySQL accepts `count`, `min` and
-`max` on their supported inputs. For signed integer inputs, `avg` casts
+`max` on their supported inputs. In a MySQL window with an order key and a
+`ROWS` frame, the
+`syntax` roles `window_argument_coalesce_open` (`COALESCE(`) and
+`window_argument_coalesce_close` (`)`) enclose the argument of `min` and `max`,
+which has no `argument_cast` ([why](../language.md#windows)). For signed integer inputs, `avg` casts
 the argument to DOUBLE. A `sum` window computes the exact frame sum in
 an inner SELECT. The outer SELECT checks both bounds before returning
 a signed result. Its guard uses `frame_guard_open`, `frame_guard_high`,
