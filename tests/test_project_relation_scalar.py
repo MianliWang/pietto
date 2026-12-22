@@ -210,7 +210,8 @@ REFUSED = {
         [
             (
                 "PIE-S2105",
-                "Invalid operands for operator >: expected comparable operands",
+                "Invalid operands for operator >: expected comparable operands, got "
+                "Int and Text; compare a number with a number, such as an unquoted literal",
                 8,
                 11,
             )
@@ -249,7 +250,8 @@ REFUSED = {
         [
             (
                 "PIE-S2105",
-                "Invalid operands for operator >: expected comparable operands",
+                "Invalid operands for operator >: expected comparable operands, got "
+                "Int and Text; compare a number with a number, such as an unquoted literal",
                 10,
                 15,
             ),

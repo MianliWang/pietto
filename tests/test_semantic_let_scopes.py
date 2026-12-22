@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+import _pietto_cli_public as cli_public
 from _pietto_semantic_expressions import analysis, diagnostics, error_codes
 import pietto.cli as cli
 
@@ -576,8 +577,7 @@ def test_existing_aggregate_and_kernel_diagnostics_are_retained(tmp_path: Path) 
         [
             (
                 "PIE-S2308",
-                "Aggregate sum() is not allowed in let binding; use it only as a "
-                "direct aliased select projection",
+                "Aggregate sum() is not allowed in let binding; use it only as a direct aliased select projection",
                 5,
                 17,
             )
@@ -866,7 +866,7 @@ def test_a_joined_read_of_a_null_binding_is_typed_where_it_stands(
         ),
         (
             "PIE-S2105",
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got Int and Text; compare a number with a number, such as an unquoted literal",
             23,
             11,
         ),
@@ -1088,3 +1088,25 @@ def test_pie_s2328_is_not_emitted_for_supported_row_level_let_relations() -> Non
     )
 
     assert codes.count("PIE-S2328") == 0
+
+
+def test_a_let_named_after_the_function_it_calls_asks_for_another_name(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape Order:\n    id: Int\n    day: Date\n"
+        'source orders: Order = postgres.table("orders")\n'
+        "query q:\n    from orders\n    let year = year(day)\n    select id, y = year\n"
+    )
+    hint = (
+        "year is also the function this binding calls, which the binding's name "
+        "hides: give the binding another name, such as `year_value`"
+    )
+    found = cli_public.check(tmp_path, source).json["diagnostics"]
+    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
+        ("PIE-S2330", f"Let binding cannot reference itself: year; {hint}", hint)
+    ]
+    renamed = source.replace("let year =", "let year_value =").replace(
+        "y = year", "y = year_value"
+    )
+    assert cli_public.check(tmp_path, renamed).json["diagnostics"] == []

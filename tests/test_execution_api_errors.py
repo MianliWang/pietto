@@ -42,6 +42,23 @@ def test_error_vocabulary_matches_the_documented_categories():
         errors.failure("unknown")
 
 
+def test_a_sqlite_build_refusal_names_the_measured_build_not_a_driver():
+    """PIE-R2002 `SQLITE_BUILD` is the wheel's own SQLite: the text names the
+    measured build and leaves the driver and PyArrow out; another detail of
+    the code keeps its explanation."""
+    text = str(errors.failure("PIE-R2002", "SQLITE_BUILD"))
+    assert text.startswith("PIE-R2002 DRIVER_PROFILE: the SQLite built into this")
+    assert "SQLite 3.53.1 compiled by gcc-14.2.1 20250110" in text
+    assert "the driver and PyArrow are not involved" in text
+    assert text.endswith("(detail=SQLITE_BUILD)")
+    other = str(errors.failure("PIE-R2002", "ARROW_DEPENDENCY_VERSION"))
+    assert other == (
+        "PIE-R2002 DRIVER_PROFILE: "
+        + errors.CODES["PIE-R2002"][1]
+        + " (detail=ARROW_DEPENDENCY_VERSION)"
+    )
+
+
 def test_access_never_shows_or_duplicates_the_password():
     access = execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD)
     for text in (repr(access), str(access), format(access)):

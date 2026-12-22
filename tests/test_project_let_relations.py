@@ -545,6 +545,18 @@ def test_an_existence_read_is_a_scoped_relation_read(tmp_path: Path, case: str) 
 
 # Phase70 S10: a let starting with capture lines reads the current row of one
 # FROM or JOIN input of its declaration body, by qualified names only.
+KNOWN_COLUMNS = (
+    " Read a source there, or a relation over sources without an authored JOIN, set "
+    "operation, typed VALUES body or table function, whose columns are known before "
+    "completion; a JOIN that only filters such a relation's rows can become `any(...)` "
+    "in its WHERE."
+)
+ROUTE = (
+    "; two-level route: group a first query by a unique key of each input the "
+    "aggregate reads and by every other field that query selects, select an "
+    "aggregate such as `count()` in it too, then aggregate in a second query that "
+    "reads `from` it"
+)
 CAPTURE = (
     "query q:\n    let m:\n        capture lhs\n        from rhs\n"
     "        where rhs.key == lhs.key\n        select:\n            id\n"
@@ -882,14 +894,14 @@ CAPTURE_DIAGNOSTICS = {
             (
                 "PIE-S2369",
                 "Captured field codes.nope is not yet available: the columns of "
-                "codes are not known before completion.",
+                "codes are not known before completion." + KNOWN_COLUMNS,
                 14,
                 15,
             ),
             (
                 "PIE-S2369",
                 "Captured field codes.id is not yet available: the columns of "
-                "codes are not known before completion.",
+                "codes are not known before completion." + KNOWN_COLUMNS,
                 14,
                 41,
             ),
@@ -907,7 +919,7 @@ CAPTURE_DIAGNOSTICS = {
             (
                 "PIE-S2369",
                 "Captured field codes.key is not yet available: the columns of "
-                "codes are not known before completion.",
+                "codes are not known before completion." + KNOWN_COLUMNS,
                 13,
                 26,
             ),
@@ -923,7 +935,7 @@ CAPTURE_DIAGNOSTICS = {
             (
                 "PIE-S2369",
                 "Captured field e.key is not yet available: the columns of e are "
-                "not known before completion.",
+                "not known before completion. Read a source there, or a relation over sources without an authored JOIN, set operation, typed VALUES body or table function, whose columns are known before completion; a JOIN that only filters such a relation's rows can become `any(...)` in its WHERE.",
                 15,
                 26,
             ),
@@ -960,7 +972,7 @@ CAPTURE_DIAGNOSTICS = {
             (
                 "PIE-S2369",
                 "Captured field pairs.key is not yet available: the columns of "
-                "pairs are not known before completion.",
+                "pairs are not known before completion." + KNOWN_COLUMNS,
                 17,
                 26,
             ),
@@ -974,7 +986,7 @@ CAPTURE_DIAGNOSTICS = {
             (
                 "PIE-S2369",
                 "Captured field keyed.key is not yet available: the columns of "
-                "keyed are not known before completion.",
+                "keyed are not known before completion. Read a source there, or a relation over sources without an authored JOIN, set operation, typed VALUES body or table function, whose columns are known before completion; a JOIN that only filters such a relation's rows can become `any(...)` in its WHERE.",
                 19,
                 26,
             ),
@@ -998,7 +1010,7 @@ CAPTURE_DIAGNOSTICS = {
             (
                 "PIE-S2369",
                 "Captured field pairs.key is not yet available: the columns of "
-                "pairs are not known before completion.",
+                "pairs are not known before completion." + KNOWN_COLUMNS,
                 17,
                 26,
             ),
@@ -1062,14 +1074,14 @@ CAPTURE_DIAGNOSTICS |= {
             (
                 "PIE-S2369",
                 "Captured field s.key is not yet available: the columns of s are "
-                "not known before completion.",
+                "not known before completion." + KNOWN_COLUMNS,
                 15,
                 26,
             ),
             (
                 "PIE-S2369",
                 "Captured field s.id is not yet available: the columns of s are "
-                "not known before completion.",
+                "not known before completion." + KNOWN_COLUMNS,
                 15,
                 45,
             ),
@@ -1741,7 +1753,7 @@ LATERAL_DIAGNOSTICS = {
                 (
                     "PIE-S2333",
                     "Project relation semantic completion is unavailable: q (an "
-                    "aggregate may read rows repeated by JOIN x)",
+                    "aggregate may read rows repeated by JOIN x" + ROUTE + ")",
                     6,
                     1,
                 )
@@ -1768,7 +1780,7 @@ LATERAL_DIAGNOSTICS = {
             (
                 "PIE-S2333",
                 "Project relation semantic completion is unavailable: q (an "
-                "aggregate may read rows repeated by JOIN x)",
+                "aggregate may read rows repeated by JOIN x" + ROUTE + ")",
                 6,
                 1,
             )
@@ -2329,4 +2341,56 @@ def test_a_from_alias_source_name_is_refused_as_any_unknown_project_name(
             (code, message.replace("lhs.", "nosuch."), line, column)
             for code, message, line, column in project
         ],
+    )
+
+
+TWO_LAYERS = """query inner:
+    let kids:
+        capture lhs
+        from rhs
+        where rhs.key == lhs.id
+        select id
+        order by id
+    from lhs
+    select id, key, kids = collect kids
+query outer:
+    let mids:
+        capture rhs
+        from inner
+        where inner.key == rhs.id
+        select id, kids
+        order by id
+    from rhs
+    select id, mids = collect mids
+"""
+
+
+def test_a_second_collection_layer_names_the_one_layer_per_query(
+    tmp_path: Path,
+) -> None:
+    assert _check(tmp_path, TWO_LAYERS) == (
+        1,
+        [
+            (
+                "PIE-S2805",
+                "Nested relation field kids cannot be selected in a relation let: "
+                "select it in the table or query itself.",
+                20,
+                20,
+            ),
+            (
+                "PIE-S2803",
+                "Collect relation read mids is not available: field kids of mids is "
+                "itself a collected relation, and only one collection layer is "
+                "supported. Collect one layer per query: here collect mids without "
+                "kids, and read kids from the query that collects it.",
+                23,
+                23,
+            ),
+        ],
+    )
+    # The way it names: each query collects one layer.
+    assert _check(tmp_path, TWO_LAYERS.replace("select id, kids\n", "select id\n")) == (
+        0,
+        [],
     )

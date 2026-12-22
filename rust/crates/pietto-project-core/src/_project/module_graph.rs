@@ -2452,11 +2452,13 @@ pub fn import_hints(
         else {
             continue;
         };
-        if diagnostic.message.contains(&PyStr::from(";")) {
+        // An import hint takes the place of a near-name guess.
+        let message = pietto_semantic::semantic::expressions::without_near_name_hint(diagnostic)
+            .unwrap_or_else(|| diagnostic.message.clone());
+        if message.contains(&PyStr::from(";")) {
             continue;
         }
-        let name = diagnostic
-            .message
+        let name = message
             .split_once(": ")
             .map_or_else(PyStr::new, |(_, rest)| rest);
         // The called name is source text (the message holds no hint yet).
@@ -2472,7 +2474,7 @@ pub fn import_hints(
             .collect();
         let with_hint = |hint: PyStr| {
             let mut new = (**diagnostic).clone();
-            new.message = pycat!(diagnostic.message, "; ", hint);
+            new.message = pycat!(message, "; ", hint);
             new.suggestion = Some(hint);
             Arc::new(new)
         };

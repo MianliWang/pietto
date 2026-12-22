@@ -672,6 +672,14 @@ impl Failure {
     /// (only a caller-built `Failure` can hold one).
     pub fn __str__(&self) -> Option<String> {
         let explanation = code_entry(&self.code)?[1];
+        let sqlite_build;
+        let explanation =
+            if self.code == "PIE-R2002" && self.detail.as_deref() == Some("SQLITE_BUILD") {
+                sqlite_build = sqlite_build_explanation();
+                sqlite_build.as_str()
+            } else {
+                explanation
+            };
         let context: Vec<String> = [
             ("detail", &self.detail),
             ("phase", &self.phase),
@@ -688,6 +696,22 @@ impl Failure {
             format!("{text} ({})", context.join(", "))
         })
     }
+}
+
+/// PIE-R2002's explanation for `SQLITE_BUILD`: the SQLite built into the wheel, which no driver
+/// or PyArrow version changes.
+fn sqlite_build_explanation() -> String {
+    let build = pietto_sql::sql::sqlite::QUALIFIED_SQLITE_BUILD;
+    let compiler = build
+        .compile_options
+        .iter()
+        .find_map(|option| option.strip_prefix("COMPILER="))
+        .unwrap_or("the measured compiler");
+    format!(
+        "the SQLite built into this Pietto wheel is not the measured build, SQLite {} compiled by {compiler} \
+         for Linux x86-64, which a wheel of the release recipe carries; the driver and PyArrow are not involved",
+        build.release
+    )
 }
 
 fn code_entry(code: &str) -> Option<&'static [&'static str]> {

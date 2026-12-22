@@ -1145,11 +1145,23 @@ pub fn _single_file_grouping_diagnostics(
         .collect();
     while let Some(node) = nodes.pop() {
         nodes.extend(agg::child_expressions(ast, node));
+        // The field is the first argument, also of `quantile(price, 0.5)`.
         let arguments = call_arguments(ast, node);
-        if !matches!(node, Expr::CallExpr(_)) || arguments.len() != 1 {
+        if !matches!(node, Expr::CallExpr(_)) || arguments.is_empty() {
             continue;
         }
-        let name = match arguments[0] {
+        // A `let` name reads as its value, so `let x = price` with `median(x)` names the alias
+        // of `price`, as a single file does; at most one read per binding, as a binding that
+        // reads itself is reported where it is bound.
+        let mut argument = arguments[0];
+        for _ in 0..lets.len() {
+            let Expr::NameExpr(id) = argument else { break };
+            let Some(value) = lets.get(&ast.get(id).name) else {
+                break;
+            };
+            argument = *value;
+        }
+        let name = match argument {
             Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
             Expr::DottedNameExpr(id) if ast.get(id).parts.len() == 2 => {
                 ast.get(id).parts.last().cloned()
@@ -1171,12 +1183,13 @@ pub fn _single_file_grouping_diagnostics(
     }
     retained
         .iter()
-        .map(|item| _declared_type_name(item, &declared))
+        .map(|item| _declared_type_name(ast, item, &declared))
         .collect()
 }
 
 /// py: `_project/aggregate_grouped_clause_facts.py:809`
 pub fn _declared_type_name(
+    ast: &Ast,
     diagnostic: &Arc<Diagnostic>,
     declared: &IndexMap<SpanKey, (String, String)>,
 ) -> Arc<Diagnostic> {
@@ -1190,10 +1203,36 @@ pub fn _declared_type_name(
     let Some(head) = diagnostic.message.strip_suffix(suffix.as_str()) else {
         return Arc::clone(diagnostic);
     };
+    // The written alias, with the type it stands for as its definition writes it, such as
+    // `Decimal(15, 2)`, as a single file names it; the resolved name where that is not one text.
     Arc::new(Diagnostic {
-        message: pyvalue::pycat!(head, "got ", written),
+        message: pyvalue::pycat!(
+            head,
+            "got ",
+            written,
+            " (",
+            alias_base_text(ast, written).unwrap_or_else(|| resolved.clone()),
+            ")"
+        ),
         ..(**diagnostic).clone()
     })
+}
+
+/// The one base type text of the type aliases named `name` in the project, if they agree.
+pub(crate) fn alias_base_text(ast: &Ast, name: &str) -> Option<String> {
+    use pietto_ast::ast_nodes::TypeDef;
+    let texts: BTreeSet<String> = ast
+        .ids()
+        .filter_map(|raw| ast.cast::<TypeDef>(raw))
+        .filter(|id| ast.get(*id).name == name)
+        .map(|id| {
+            pietto_semantic::semantic::expressions::_type_expression_text(ast, ast.get(id).base)
+        })
+        .collect();
+    match texts.len() {
+        1 => texts.into_iter().next(),
+        _ => None,
+    }
 }
 
 /// py: `_project/aggregate_grouped_clause_facts.py:825`

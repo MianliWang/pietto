@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
+use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind, LiteralValue, Span};
 use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef as Ref};
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
@@ -34,12 +34,16 @@ use crate::_project::project_sql_emission_rows::{
     self as rows, PlanRef, Realization, RowValue, StageColumn,
 };
 use crate::_project::project_sql_emission_sets as setting;
+use crate::_project::project_sql_emission_suggestions::{MYSQL_CONDITIONAL_SUM, named_way};
 use crate::_project::project_sql_emission_unnest as unnesting;
 use crate::_project::project_sql_emission_windows as windowing;
 use crate::py::BoolOrStr;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
 use pietto_project_base::_project::project_compiled_schema::{Address, SchemaError, Value};
-use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
+use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_project_core::_project::project_completed_semantics::{
+    _Compiled, _CompiledRecords, SINGLE_FILE,
+};
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
 /// py: `_project/project_sql_emission_joins.py:28`
@@ -457,6 +461,377 @@ pub fn compiled_joined_sited(
     Ok(false)
 }
 
+/// Whether a statement with a JOIN refuses `expression` where it stands: a call, list, chain,
+/// conditional or cast that `sited_admitted` does not admit there (`admitted_join_shape`).
+pub fn joined_expression_refused(
+    expression: &ProjectSQLExpression,
+    family: &str,
+    nullsafe: &HashSet<Arc<Ref>>,
+) -> bool {
+    !matches!(
+        expression,
+        E::ProjectSQLLiteral(_)
+            | E::ProjectSQLBoundLiteral(_)
+            | E::ProjectSQLParameterRead(_)
+            | E::ProjectSQLReference(_)
+            | E::ProjectSQLJoinedReference(_)
+            | E::ProjectSQLMatchReference(_)
+            | E::ProjectSQLUnary(_)
+            | E::ProjectSQLBinary(_)
+            | E::ProjectSQLComparison(_)
+            | E::ProjectSQLIsNull(_)
+            | E::ProjectSQLRelationExists(_)
+            | E::ProjectSQLAny(_)
+            | E::ProjectSQLAnyReference(_)
+            | E::ProjectSQLRelationScalar(_)
+            | E::ProjectSQLRelationMembership(_)
+            | E::ProjectSQLCapturedField(_)
+            | E::ProjectSQLListOperation(_)
+            | E::ProjectSQLElementReference(_)
+            | E::ProjectSQLResultReference(_)
+            | E::ProjectSQLWindowReference(_)
+    ) && !sited_admitted(expression, family)
+        && !nullsafe.contains(expression.r#ref())
+}
+
+/// The way past the form `expression` that `joined_expression_refused` refuses, by where it stands;
+/// `refused` holds every such form of the statement. Each way keeps the rows of the source as
+/// written, and docs/project-package.md shows it. PostgreSQL and MySQL only.
+pub fn refused_form_way(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    expression: &ProjectSQLExpression,
+    refused: &[(Span, &ProjectSQLExpression)],
+    family: &str,
+) -> Option<String> {
+    use pietto_plan::_project::project_sql_plan_expressions::{
+        ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
+    };
+    if !matches!(family, "postgres" | "mysql") {
+        return None;
+    }
+    const PAGE: &str = "docs/project-package.md#a-form-beside-a-join";
+    let site = expression.site();
+    let here = |e: &ProjectSQLExpression| Arc::ptr_eq(e.site().r#ref(), site.r#ref());
+    // The operands of a form that comparisons replace where it stands.
+    let read: HashMap<_, _> = plan.expressions.iter().map(|e| (e.r#ref(), e)).collect();
+    let operands = |form: &ProjectSQLExpression| -> Vec<&ProjectSQLExpression> {
+        let refs: Vec<&Arc<Ref>> = match form {
+            E::ProjectSQLBetween(chain) => vec![&chain.value, &chain.lower, &chain.upper],
+            E::ProjectSQLMembership(list) if !list.options.is_empty() => {
+                std::iter::once(&list.value).chain(&list.options).collect()
+            }
+            E::ProjectSQLScalarCall(call) if call.callee_symbol.name == "same_value" => {
+                call.arguments.iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        refs.iter().filter_map(|r| read.get(r).copied()).collect()
+    };
+    let is_none = |e: &&ProjectSQLExpression| {
+        matches!(e, E::ProjectSQLLiteral(read)
+            if matches!(ast.get(read.expression).value, LiteralValue::None))
+    };
+    let values = operands(expression);
+    let mut types = (values.iter())
+        .filter(|e| !is_none(e))
+        .map(|e| e.value_type().resolved_type.name.as_str());
+    let first = types.next();
+    // Its comparisons, and the form in any other query, are refused for their types.
+    let typed = types.any(|name| Some(name) != first)
+        || family == "mysql"
+            && first == Some("Float")
+            && !matches!(expression, E::ProjectSQLBetween(_))
+            && (values.iter())
+                .filter(|e| !matches!(e, E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)))
+                .count()
+                > 1;
+    let join = match &site {
+        Site::ProjectSQLMatchSite(on) => plan
+            .joins
+            .iter()
+            .find(|join| join.site.as_ref().is_some_and(|s| Arc::ptr_eq(s, on))),
+        _ => None,
+    };
+    if let Some(join) = join.filter(|join| join.kind == AuthoredJoinKind::Full) {
+        let way = refused_full_way(ast, plan, join, family, typed);
+        return Some(if typed {
+            way
+        } else {
+            format!(
+                "{way} If a project refuses the test there too, {SINGLE_FILE}; that section shows its FULL \
+                 JOIN."
+            )
+        });
+    }
+    if typed {
+        return named_way("PIE-B1003", "comparison_type_pair_not_admitted", family);
+    }
+    // The comparisons write an operand twice, which a relation read does not allow
+    // (`mysql_stored_relation_read_twice`, PIE-S2370).
+    let mut below: HashMap<&Arc<Ref>, Vec<&Arc<Ref>>> = HashMap::new();
+    for operand in &plan.operands {
+        below
+            .entry(&operand.parent)
+            .or_default()
+            .push(&operand.child);
+    }
+    let reads_relation = |operand: &ProjectSQLExpression| {
+        let mut pending = vec![operand.r#ref()];
+        while let Some(parent) = pending.pop() {
+            if matches!(
+                read.get(parent),
+                Some(
+                    E::ProjectSQLRelationScalar(_)
+                        | E::ProjectSQLRelationExists(_)
+                        | E::ProjectSQLRelationMembership(_)
+                )
+            ) {
+                return true;
+            }
+            pending.extend(below.get(parent).into_iter().flatten());
+        }
+        false
+    };
+    // Comparisons pass in every other place, so such a form without another beside it needs no other
+    // query. `None` is no operand of a comparison. A list nests one `or` per item, and an
+    // expression nests at most 450 levels (PIE-S2006).
+    const LONG: usize = 100;
+    let in_place = |e: &ProjectSQLExpression| {
+        let values = operands(e);
+        !values.is_empty()
+            && values.len() <= LONG
+            && !values.iter().any(&is_none)
+            && !values.iter().any(|value| reads_relation(value))
+    };
+    if refused.iter().all(|(_, e)| !here(e) || in_place(e)) {
+        let (form, tests) = match expression {
+            E::ProjectSQLBetween(_) => (
+                "this chained comparison",
+                "`a <= b <= c` as `(a <= b and b <= c)`",
+            ),
+            E::ProjectSQLScalarCall(_) => (
+                "`same_value`",
+                "`same_value(a, b)` as `(a is None and b is None or a is not None and b is not None \
+                 and a == b)`",
+            ),
+            _ => (
+                "this in-list",
+                "`x in (1, 2)` as `(x == 1 or x == 2)` and `x not in (1, 2)` as `(x != 1 and \
+                 x != 2)`",
+            ),
+        };
+        // `resolved_comparison_realization`: PIE-B1005 `decimal_comparison_parameter_conflict`.
+        let scales = if first == Some("Decimal") {
+            format!(
+                " No project compares Decimals of two precisions or scales: there, {SINGLE_FILE}."
+            )
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "A project statement with a JOIN does not admit {form} here: write {tests}, which gives the \
+             same rows.{scales}"
+        ));
+    }
+    let form = match expression {
+        E::ProjectSQLBetween(_) => "this chained comparison",
+        E::ProjectSQLMembership(_) => "this in-list",
+        E::ProjectSQLConditional(_) => "this conditional",
+        E::ProjectSQLCast(_) => "this cast",
+        _ => "this scalar call",
+    };
+    // A `let` with `capture` lines reads an input of the query itself, over rows that no JOIN made,
+    // and the LEFT JOIN that brings this input back is a JOIN beside the later clauses.
+    let captured = (plan.captures.iter()).any(|c| Arc::ptr_eq(&c.edge.capture.outer, site.owner()));
+    let back = if captured {
+        " Where that replaces the input that a `capture` line names, `left join` this input back by \
+         its unique key."
+    } else {
+        ""
+    };
+    const JOINED: &str = "select the joined rows, with it as a column such as `ok = lower(name) == \
+         \"x\"`, in one query or `let` block, then write every later clause in a query that reads that one \
+         with `from`.";
+    let mut rewritten: Option<&ProjectSQLJoin> = None;
+    let way = match &site {
+        Site::ProjectSQLMatchSite(_) => {
+            let join = join?;
+            // No earlier query computes a form over a header parameter.
+            let filter = if MEMBERSHIP(join.kind).is_some()
+                && (plan.expressions.iter())
+                    .any(|e| here(e) && matches!(e, E::ProjectSQLParameterRead(_)))
+            {
+                rewritten = Some(join);
+                format!(" {}", parameter_filter_way(join))
+            } else {
+                String::new()
+            };
+            format!(
+                "A project statement with a JOIN does not admit {form} in a JOIN `on` or a filter before a \
+                 JOIN: select it as a column, such as `low = lower(name)`, in a query or `let` block that \
+                 this one reads in place of its input, and match the column.{back} {PAGE} shows a form over \
+                 both sides or over earlier JOINs.{filter}"
+            )
+        }
+        Site::ProjectSQLJoinedSite(on) if matches!(on.role, Role::Where | Role::Let) => {
+            const PLACE: &str = "only directly in a SELECT item, not in its `where` or `let`";
+            if captured {
+                format!(
+                    "A project query with a JOIN admits {form} {PLACE}: {JOINED}{back} {PAGE} shows it."
+                )
+            } else {
+                format!(
+                    "A project query with a JOIN admits {form} {PLACE}: select the joined rows and the \
+                     columns it reads in one query or `let` block, then write it and every later clause in \
+                     a query that reads that one with `from`."
+                )
+            }
+        }
+        Site::ProjectSQLAggregateSite(_) => format!(
+            "A project statement with a JOIN admits {form} inside an aggregate only as a column: select it \
+             under a name in one query or `let` block, such as `hi = v in (1, 2)`, then aggregate the \
+             column in a query that reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
+        ),
+        Site::ProjectSQLQualifySite(_) if !captured => format!(
+            "A project statement with a JOIN does not admit {form} in `qualify`: select the window and the \
+             columns the form reads in one query or `let` block, then write the form as a `where`, and any \
+             `distinct`, order and limit, in a query that reads that one with `from`."
+        ),
+        Site::ProjectSQLQualifySite(_) => format!(
+            "A project statement with a JOIN does not admit {form} in `qualify`: {JOINED}{back} {PAGE} \
+             shows a form over a window."
+        ),
+        // `sited_admitted` admits them everywhere else.
+        _ => return None,
+    };
+    let beside = beside_any(plan, site.owner(), rewritten);
+    let sums = staged_sum(ast, plan, family);
+    // Such as `coalesce` over Dates, a conditional over Decimals of two scales or MySQL's `Text(qty)`.
+    Some(format!(
+        "{way}{beside}{sums} If it is refused there too, {SINGLE_FILE}."
+    ))
+}
+
+/// The rows of a refused FULL JOIN from the queries that a project emits.
+pub fn full_as_union(ast: &Ast, plan: &ProjectSQLPlan, join: &ProjectSQLJoin) -> String {
+    let name = &ast.get(join.source.source.r#use.clause).target_binding_name;
+    let beside = (join.site.as_ref()).map_or("", |on| beside_any(plan, &on.owner, None));
+    format!(
+        "as a `union all` of a `left join` on its condition and of the rows of `{name}` without a match; \
+         docs/project-package.md#a-full-join-as-a-union-all shows it.{beside}"
+    )
+}
+
+/// The rule of a FULL JOIN `on` that `join` breaks (`full_admissible`), and the way past it; `typed`
+/// where the `on` compares values that no query of a project compares.
+pub fn refused_full_way(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    join: &ProjectSQLJoin,
+    family: &str,
+    typed: bool,
+) -> String {
+    // MySQL admits no conditional over a Date (`conditional_realization_not_admitted`).
+    let (fields, key) = if family == "mysql" {
+        (
+            "fields of its two sides that have one type other than Float",
+            "the key of that side, unless it is a Date",
+        )
+    } else {
+        (
+            "Int or Float fields of its two sides that have one stored type",
+            "the key of that side",
+        )
+    };
+    let rest = if !typed {
+        format!(
+            "Write any other FULL JOIN {}{}",
+            full_as_union(ast, plan, join),
+            staged_sum(ast, plan, family)
+        )
+    } else {
+        let parameter = if family == "mysql" {
+            ""
+        } else {
+            " in place of a literal beside a Date or Decimal field, read a header parameter of the field's \
+             type in the key; otherwise,"
+        };
+        format!(
+            "No project compares these types:{parameter} {SINGLE_FILE}; \
+             docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
+        )
+    };
+    format!(
+        "A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a test over one \
+         side in {key}, in a query or `let` block that the JOIN reads, such as `k = id if region == 3 \
+         else None`. {rest}"
+    )
+}
+
+/// The way past a filter before a JOIN, an `any(...)` or `not any(...)`, that reads a header
+/// parameter: the JOIN on its test, which reads the rows once.
+pub fn parameter_filter_way(filter: &ProjectSQLJoin) -> String {
+    let join = if filter.kind == AuthoredJoinKind::Anti {
+        "a `left join` on the same test that keeps the rows without a match"
+    } else {
+        "an `inner join` on the same test with `select distinct`"
+    };
+    format!(
+        "A header parameter is available only in this query and its `let` blocks, beside which \
+         `any(...)` is not available: write the filter, with any JOIN before it, in a `let` block that \
+         this query reads with `from`, as {join}. \
+         docs/project-package.md#a-filter-that-reads-a-header-parameter shows it."
+    )
+}
+
+/// What a way through a `let` block, which only a header parameter needs, asks of the query of `owner`
+/// where this has an `any(...)` or an asof JOIN, whose `on` holds a `not any(...)`, beside the filter
+/// that the way has `rewritten`: no `let` block stands beside either (PIE-S2334, PIE-S2336).
+pub fn beside_any(
+    plan: &ProjectSQLPlan,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+    rewritten: Option<&ProjectSQLJoin>,
+) -> &'static str {
+    if plan.parameters.is_empty() {
+        return "";
+    }
+    let filters = plan.joins.iter().any(|join| {
+        MEMBERSHIP(join.kind).is_some()
+            && rewritten.is_none_or(|own| !std::ptr::eq(own, join.as_ref()))
+            && (join.site.as_ref()).is_some_and(|on| Arc::ptr_eq(&on.owner, owner))
+    });
+    let tests = (plan.expressions.iter())
+        .any(|e| matches!(e, E::ProjectSQLAny(_)) && Arc::ptr_eq(e.site().owner(), owner));
+    if filters || tests {
+        " A `let` block stands beside neither `any(...)` nor an asof JOIN: where a header parameter needs \
+         one, first write these in an earlier query, and an `any(...)` that depends on a parameter as \
+         docs/project-package.md#a-filter-that-reads-a-header-parameter shows."
+    } else {
+        ""
+    }
+}
+
+/// How the Int totals of a query that a way changes keep emitting on MySQL, which has no range proof
+/// for the column of an earlier query.
+pub fn staged_sum(ast: &Ast, plan: &ProjectSQLPlan, family: &str) -> String {
+    let has = |function: &str| {
+        family == "mysql"
+            && plan.aggregates.iter().any(|a| {
+                grouping::function_name(ast, &a.source).is_some_and(|name| name == function)
+            })
+    };
+    let mut text = String::new();
+    if has("sum") {
+        text +=
+            " On MySQL a `sum(qty)` that then reads an earlier query is written `sum(qty * 1)`.";
+    }
+    if has("filtered_sum") {
+        text += &format!(" On MySQL write {MYSQL_CONDITIONAL_SUM}.");
+    }
+    text
+}
+
 /// Ordered JOIN chains over admitted inputs with the existing row tail.
 /// `nullsafe` holds the refs of the JOIN `on` `same_value` calls a cell
 /// admits (rows.nullsafe_join_calls); every other call keeps its limits.
@@ -472,32 +847,11 @@ pub fn admitted_join_shape(
     if !setting::bodies_admitted(plan) {
         return false;
     }
-    if plan.expressions.iter().any(|expression| {
-        !matches!(
-            expression,
-            E::ProjectSQLLiteral(_)
-                | E::ProjectSQLBoundLiteral(_)
-                | E::ProjectSQLParameterRead(_)
-                | E::ProjectSQLReference(_)
-                | E::ProjectSQLJoinedReference(_)
-                | E::ProjectSQLMatchReference(_)
-                | E::ProjectSQLUnary(_)
-                | E::ProjectSQLBinary(_)
-                | E::ProjectSQLComparison(_)
-                | E::ProjectSQLIsNull(_)
-                | E::ProjectSQLRelationExists(_)
-                | E::ProjectSQLAny(_)
-                | E::ProjectSQLAnyReference(_)
-                | E::ProjectSQLRelationScalar(_)
-                | E::ProjectSQLRelationMembership(_)
-                | E::ProjectSQLCapturedField(_)
-                | E::ProjectSQLListOperation(_)
-                | E::ProjectSQLElementReference(_)
-                | E::ProjectSQLResultReference(_)
-                | E::ProjectSQLWindowReference(_)
-        ) && !sited_admitted(expression, family)
-            && !nullsafe.contains(expression.r#ref())
-    }) {
+    if plan
+        .expressions
+        .iter()
+        .any(|expression| joined_expression_refused(expression, family, nullsafe))
+    {
         return false;
     }
     if !grouping::blocks_admitted(plan, false) || !windowing::blocks_admitted(ast, plan, false) {
@@ -758,7 +1112,7 @@ pub fn resolved_port_realization(
     if outer
         && *nullable != BoolOrStr::Bool(true)
         && *nullable != carrier.nullable
-        && !(*nullable == BoolOrStr::Bool(false) && carrier.nullable_true() && proved)
+        && !(*nullable == BoolOrStr::Bool(false) && proved)
     {
         return Err(("PIE-B1002", "join_output_nullability_drift"));
     }

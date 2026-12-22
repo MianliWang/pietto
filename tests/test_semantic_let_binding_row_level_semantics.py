@@ -580,7 +580,7 @@ def test_a_let_name_bound_through_null_is_typed_as_its_value_written_there() -> 
             "PIE-S2105",
             15,
             13,
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got Text and Int; compare a Text with a Text, such as a quoted literal",
         ),
         # `q` divides two Int values, so it warns that it truncates.
         (

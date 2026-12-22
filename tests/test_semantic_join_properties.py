@@ -723,7 +723,7 @@ ENUM_JOINED_READS = {
         [
             (
                 "PIE-S2105",
-                "Invalid operands for operator >=: expected comparable operands",
+                "Invalid operands for operator >=: expected comparable operands, got Status and Text; write the literal in the other operand's type",
                 'c.status >= "b"',
             )
         ],
@@ -770,7 +770,8 @@ ENUM_JOINED_READS = {
         [
             (
                 "PIE-S2105",
-                "Invalid operands for operator between: expected comparable operands",
+                "Invalid operands for operator between: expected comparable operands, "
+                "got Status and Text; write the literal in the other operand's type",
                 '"a" <= c.status <= "z"',
             )
         ],

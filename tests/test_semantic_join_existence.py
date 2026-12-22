@@ -436,7 +436,7 @@ def test_existing_left_fanout_remains_an_aggregate_risk(
             "Project relation semantic completion is unavailable: result (an aggregate "
             "may read rows repeated by JOIN r; match a unique key of r in `on`, "
             "use `any(...)` for an input that only filters rows, or aggregate in a "
-            "separate query first)",
+            "separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             9,
             1,
         )

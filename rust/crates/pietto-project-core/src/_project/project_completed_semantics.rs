@@ -1374,11 +1374,16 @@ pub fn _bare_fallback_beside(
         })
 }
 
-/// py: `_project/project_completed_semantics.py:1064`
+/// py: `_project/project_completed_semantics.py:1064`. Also whether the fallback names no cause
+/// of its own (it may still name a form a project leaves without a type, `_untyped_form`).
 pub fn _fallback_diagnostic(
     ast: &Ast,
     entry: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry,
-) -> Result<std::sync::Arc<pietto_diag::errors::Diagnostic>, pyvalue::PyError> {
+    read_types: Option<
+        &IndexMap<pietto_ast::ast_nodes::Expr, Arc<pietto_semantic::semantic::model::ValueType>>,
+    >,
+    input: Option<&crate::_project::model::ProjectRowSchema>,
+) -> Result<(std::sync::Arc<pietto_diag::errors::Diagnostic>, bool), pyvalue::PyError> {
     use crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as E;
     use DefinitionOrValuesRelationDefEtcab6652 as Occ;
     if !matches!(
@@ -1410,19 +1415,159 @@ pub fn _fallback_diagnostic(
         ),
         _ => _fanout_cause(ast, entry)?,
     };
-    Ok(Arc::new(Diagnostic::new(
-        "PIE-S2333",
-        Severity::Error,
-        format!("{_BARE_FALLBACK}{name}{cause}"),
-        Arc::new(SourceLocation::new(
-            span.path.as_deref().cloned(),
-            span.line.into(),
-            span.column.into(),
-            Some(span.end_line.into()),
-            Some(span.end_column.into()),
+    let bare = cause.is_empty();
+    // No parenthesis: `_bare_fallback_beside` still reads such a fallback as bare.
+    let untyped = match (&owner.definition, bare) {
+        (Occ::Definition(Definition::TableDef(id)), true) => _untyped_form(
+            ast,
+            &ast.get(*id).select_items,
+            ast.get(*id).let_clause,
+            read_types,
+            input,
+        ),
+        (Occ::Definition(Definition::QueryDef(id)), true) => _untyped_form(
+            ast,
+            &ast.get(*id).select_items,
+            ast.get(*id).let_clause,
+            read_types,
+            input,
+        ),
+        _ => None,
+    }
+    .map_or_else(String::new, |form| format!("; {form}"));
+    Ok((
+        Arc::new(Diagnostic::new(
+            "PIE-S2333",
+            Severity::Error,
+            format!("{_BARE_FALLBACK}{name}{cause}{untyped}"),
+            Arc::new(SourceLocation::new(
+                span.path.as_deref().cloned(),
+                span.line.into(),
+                span.column.into(),
+                Some(span.end_line.into()),
+                Some(span.end_column.into()),
+            )),
+            None,
         )),
-        None,
-    )))
+        bare,
+    ))
+}
+
+/// The way past a refusal that only a project makes, in every message that names it: a single
+/// file refuses the forms that only a project has (docs/language.md, Single files and projects),
+/// so the way is there only for a source without them.
+pub const SINGLE_FILE: &str = "emit from a single file, unless the source uses a form that it \
+     refuses, such as an imported name, a header parameter or a set operation";
+
+/// The form of a relation's SELECT or `let` values that a project leaves without a result type,
+/// so that its completion fails without an error of its own: a `/` that reads a Decimal, or a
+/// `None` output. `read_types` types the relation's field reads.
+fn _untyped_form(
+    ast: &Ast,
+    select_items: &[pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::SelectItem>],
+    let_clause: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LetClause>>,
+    read_types: Option<
+        &IndexMap<pietto_ast::ast_nodes::Expr, Arc<pietto_semantic::semantic::model::ValueType>>,
+    >,
+    input: Option<&crate::_project::model::ProjectRowSchema>,
+) -> Option<String> {
+    use pietto_ast::ast_nodes::{Expr, LiteralValue};
+    use pietto_semantic::semantic::aggregates::{child_expressions, contains_semantic_aggregate};
+    let lets: Vec<(String, Expr)> = let_clause
+        .map(|clause| {
+            ast.get(clause)
+                .bindings
+                .iter()
+                .map(|binding| (ast.get(*binding).name.clone(), ast.get(*binding).expression))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_none = |expression: Expr| matches!(expression, Expr::LiteralExpr(id) if matches!(ast.get(id).value, LiteralValue::None));
+    let decimal = |value_type: &pietto_semantic::semantic::model::ValueType| match value_type
+        .resolved_type
+        .kind
+    {
+        pietto_semantic::semantic::model::TypeKind::Builtin => {
+            value_type.resolved_type.name == "Decimal"
+        }
+        pietto_semantic::semantic::model::TypeKind::TypeAlias => value_type
+            .resolved_type
+            .definition
+            .and_then(|definition| ast.cast::<pietto_ast::ast_nodes::TypeDef>(definition))
+            .is_some_and(|definition| ast.get(ast.get(definition).base).name == "Decimal"),
+        _ => false,
+    };
+    // A field of the input row: its type is canonical there, as `Decimal`.
+    let input_decimal = |node: Expr| {
+        let name = match node {
+            Expr::NameExpr(id) => ast.get(id).name.clone(),
+            Expr::DottedNameExpr(id) => ast.get(id).parts.join("."),
+            _ => return false,
+        };
+        input.is_some_and(|schema| {
+            schema
+                .fields
+                .get(&name)
+                .or_else(|| {
+                    name.rsplit_once('.')
+                        .and_then(|(_, field)| schema.fields.get(field))
+                })
+                .is_some_and(|field| field.resolved_type.name == "Decimal")
+        })
+    };
+    let reads_decimal = |root: Expr| {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if input_decimal(node)
+                || read_types
+                    .and_then(|types| types.get(&node))
+                    .is_some_and(|value_type| decimal(value_type))
+            {
+                return true;
+            }
+            pending.extend(child_expressions(ast, node));
+        }
+        false
+    };
+    let mut pending: Vec<Expr> = select_items
+        .iter()
+        .map(|item| ast.get(*item).expression)
+        .chain(lets.iter().map(|(_, value)| *value))
+        .collect();
+    let outputs: Vec<Expr> = select_items
+        .iter()
+        .map(|item| ast.get(*item).expression)
+        .collect();
+    if outputs.iter().any(|output| {
+        is_none(*output)
+            || matches!(output, Expr::NameExpr(id)
+                if lets.iter().any(|(name, value)| name == &ast.get(*id).name && is_none(*value)))
+    }) {
+        return Some(
+            "a None output has no type in a project: select a typed value that may be None \
+             instead, such as `x if test else None` with a typed `x`, or a field of a typed VALUES let"
+                .to_owned(),
+        );
+    }
+    while let Some(node) = pending.pop() {
+        if let Expr::BinaryExpr(id) = node
+            && ast.get(id).operator == "/"
+            && (reads_decimal(ast.get(id).left) || reads_decimal(ast.get(id).right))
+        {
+            // A single file emits no quotient of two aggregates in one SELECT item.
+            let staged = if contains_semantic_aggregate(ast, node) {
+                "select the aggregates in one query, divide them in another that reads it, and "
+            } else {
+                ""
+            };
+            return Some(format!(
+                "a `/` that reads a Decimal has no result type in a project; for the target's own \
+                 division, {staged}{SINGLE_FILE}"
+            ));
+        }
+        pending.extend(child_expressions(ast, node));
+    }
+    None
 }
 
 /// py: `_project/project_completed_semantics.py:1103`. Name what each JOIN without `on`
@@ -1613,11 +1758,15 @@ pub fn _fanout_cause(
     } else {
         _fanout_clause(ast, &risky)?
     };
-    // PIE-S2333 names a cause only when it names a JOIN or a remedy.
+    // PIE-S2333 names a cause only when it names a JOIN or a remedy, then the route that a
+    // single file's PIE-S2381 gives.
     Ok(if clause == _REPEATED_ROWS {
         String::new()
     } else {
-        format!(" ({clause})")
+        format!(
+            " ({clause}{})",
+            pietto_semantic::semantic::join_fanout::TWO_LEVEL_ROUTE
+        )
     })
 }
 
@@ -2116,9 +2265,18 @@ pub fn _fanout_clause(
             if source.is_empty() || target.is_empty() {
                 continue;
             }
+            // An INNER or LEFT JOIN whose `on` matches a unique key of its target joins each
+            // row it reads at most once: it repeats none of the rows the aggregate reads on its
+            // earlier side. A RIGHT or FULL JOIN also keeps target rows without a match.
+            let at_most_one = matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
+                && crate::_project::project_current_joins::current_forward_at_most_one(
+                    &join.condition,
+                );
             for (seed, own) in &seeds {
                 let reached = closure(seed, own)?;
-                if source.is_subset(&reached) != target.is_subset(&reached) {
+                let (read_source, read_target) =
+                    (source.is_subset(&reached), target.is_subset(&reached));
+                if read_source != read_target && !(read_source && at_most_one) {
                     repeating.push(join);
                     break 'edges;
                 }
@@ -2959,6 +3117,29 @@ pub fn _final_diagnostics(
         .iter()
         .map(|entry| (at(&entry.owner()), entry))
         .collect();
+    // The input row of a relation with JOINs: a field of a binding is read as `d.cost` or `cost`.
+    let joined_row = |owner: &Arc<Occurrence>| {
+        use crate::py::ProjectJoinConditionSetOrProjectJoinConditionCompletion as Conditions;
+        let uses = match conditions? {
+            Conditions::ProjectJoinConditionSet(set) => &set.uses,
+            Conditions::ProjectJoinConditionCompletion(set) => &set.historical.uses,
+        };
+        let ledger = (uses.ledgers.iter()).find(|ledger| Arc::ptr_eq(&ledger.owner, owner))?;
+        let mut fields = IndexMap::new();
+        for binding in &ledger.bindings {
+            let target = binding.target.as_ref()?;
+            let producer = (final_entries.get(&at(&target.target_occurrence))?).concrete()?;
+            let row = crate::_project::project_final_outputs::_entry_schema(&producer);
+            for (name, field) in &row.fields {
+                fields.insert(format!("{}.{name}", binding.name), Arc::clone(field));
+                fields.insert(name.clone(), Arc::clone(field));
+            }
+        }
+        Some(Arc::new(crate::_project::model::ProjectRowSchema {
+            fields,
+            is_unknown: false,
+        }))
+    };
     // An Unnest whose producer's row only completion builds checks its field against that
     // completed row; a producer that does not complete has its own error (D-S05-5).
     let unnest_field_diagnostics = |ast: &Ast,
@@ -3095,7 +3276,16 @@ pub fn _final_diagnostics(
             && owner.unnest.is_none()
             && !unnest_owners.contains(&at(&owner))
         {
-            let fallback = _fallback_diagnostic(ast, entry)?;
+            let input = match &owner_facts[..] {
+                [facts] => facts
+                    .input_state
+                    .as_ref()
+                    .and_then(|state| state.schema.clone()),
+                _ => None,
+            }
+            .or_else(|| joined_row(&owner));
+            let (fallback, bare) =
+                _fallback_diagnostic(ast, entry, read_types.as_ref(), input.as_deref())?;
             // A fallback without a cause adds nothing beside an error that an earlier stage
             // already reports inside the relation.
             let span = ast
@@ -3105,7 +3295,7 @@ pub fn _final_diagnostics(
                 .span()
                 .expect("a definition has a span")
                 .clone();
-            if fallback.message != format!("{_BARE_FALLBACK}{}", owner.identity.declared_name)
+            if !bare
                 || !reported_values.iter().any(|diagnostic| {
                     pietto_semantic::semantic::analyzer::_within(
                         ast,
@@ -3208,7 +3398,11 @@ pub fn _selected_unknown_group_keys(
                     unknown
                         .iter()
                         .filter(|diagnostic| {
-                            diagnostic.message == message
+                            (diagnostic.message == message
+                                || pietto_semantic::semantic::expressions::without_near_name_hint(
+                                    diagnostic,
+                                )
+                                .is_some_and(|bare| bare.as_str() == Some(message.as_str())))
                                 && _within(ast, &diagnostic.location, name.span.clone())
                         })
                         .map(|diagnostic| Arc::as_ptr(diagnostic) as usize),

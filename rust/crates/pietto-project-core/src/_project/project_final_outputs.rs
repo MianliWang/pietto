@@ -8753,11 +8753,14 @@ pub fn _no_join_order_key_diagnostics(
                     // fields; a `let:` name with an error of its own reports it there.
                     || (diagnostic.code == "PIE-S2102"
                         && !input_schema.is_unknown
-                        && !diagnostic.message.as_str().is_some_and(|message| {
-                            let_names.contains(
-                                message.strip_prefix("Unknown field: ").unwrap_or(message),
-                            )
-                        })))
+                        && !pietto_semantic::semantic::expressions::without_near_name_hint(diagnostic)
+                            .unwrap_or_else(|| diagnostic.message.clone())
+                            .as_str()
+                            .is_some_and(|message| {
+                                let_names.contains(
+                                    message.strip_prefix("Unknown field: ").unwrap_or(message),
+                                )
+                            })))
         })
         .collect();
     if !unknown.is_empty() {
@@ -10234,12 +10237,21 @@ pub fn _complete_set_output(
             if !crate::_project::project_row_equivalence::compatible_row_types(first, other) {
                 blockers.push(Blocker::Field(Arc::clone(first)));
                 blockers.push(Blocker::Field(Arc::clone(other)));
+                let shown = if operand == 0 {
+                    format!("its field is {}", set_field_type_text(first))
+                } else {
+                    format!(
+                        "operand 1 has {}, and this one {}",
+                        set_field_type_text(first),
+                        set_field_type_text(other)
+                    )
+                };
                 diagnostics.push(set_diagnostic(
                     ast,
                     &scope,
                     "PIE-S2343",
                     &format!(
-                        "Set operand {}, field {} requires exact compatible types and validated identical Decimal precision/scale.",
+                        "Set operand {}, field {} requires exact compatible types and validated identical Decimal precision/scale; {shown}.",
                         operand + 1,
                         position + 1
                     ),
@@ -13044,6 +13056,31 @@ pub fn completed_set_admission_diagnostics(
 // Union accessors: the attribute reads Python makes on these unions by duck
 // typing (`entry.owner`, `entry.base_entry`, `entry.dependencies`). Enum
 // `==` already compares the variant's object by identity (`is`).
+/// A set operand field as PIE-S2343 names it: its name and type, a Decimal with its precision and
+/// scale or the reason it has none.
+fn set_field_type_text(
+    field: &crate::_project::project_row_equivalence::ProjectRowEquivalenceField,
+) -> String {
+    use crate::_project::project_row_equivalence::{
+        ProjectRowEquivalenceReason as Reason, selected_field,
+    };
+    let row = selected_field(&field.selected);
+    let kind = match (&field.decimal, field.reason) {
+        (Some(decimal), _) => format!("Decimal({}, {})", decimal.precision, decimal.scale),
+        (None, Some(Reason::DecimalParametersMissing)) => {
+            "a Decimal without a known precision and scale".to_owned()
+        }
+        (None, Some(Reason::DecimalParametersInvalid)) => {
+            "a Decimal without a valid precision and scale".to_owned()
+        }
+        (None, Some(Reason::UnknownType | Reason::TypeEvidenceMismatch)) => {
+            "of no known type".to_owned()
+        }
+        _ => row.resolved_type.name.clone(),
+    };
+    format!("`{}`, {kind}", row.name)
+}
+
 use crate::_project::module_catalog::ProjectDeclarationOccurrence;
 use crate::_project::project_completion::{
     ProjectCompletionDependency, ProjectEffectiveOutputEntry,

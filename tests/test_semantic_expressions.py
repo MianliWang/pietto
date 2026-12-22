@@ -221,7 +221,8 @@ def test_a_case_coalesce_or_nullif_of_only_nulls_takes_the_type_beside_it() -> N
         ("PIE-S2105", numeric, 17, 13),
         (
             "PIE-S2105",
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, "
+            "got Text and Int; compare a Text with a Text, such as a quoted literal",
             18,
             13,
         ),
@@ -383,7 +384,8 @@ def test_null_context_preserves_known_types_beside_child_errors() -> None:
         ("PIE-S2102", "Unknown field: absent", 8, 29),
         (
             "PIE-S2105",
-            "Invalid operands for operator conditional: expected same canonical branch types",
+            "Invalid operands for operator conditional: expected same canonical branch "
+            "types, got Bool and Int",
             9,
             27,
         ),
@@ -585,8 +587,7 @@ def test_let_bound_null_cast_is_refused_like_the_null_literal(body: str) -> None
     ] == [
         (
             "PIE-S2105",
-            "Invalid cast from null to Float: "
-            "only Int-to-Float conversion is supported; write Float(expression)",
+            "Invalid cast from null to Float: only Int-to-Float conversion is supported",
         )
     ]
 
@@ -623,15 +624,14 @@ def test_invalid_cast_echoes_the_attempted_pair(
     ] == [
         (
             "PIE-S2105",
-            f"Invalid cast from {attempted}: "
-            "only Int-to-Float conversion is supported; write Float(expression)",
+            f"Invalid cast from {attempted}: only Int-to-Float conversion is supported",
             17,
         )
     ]
 
 
 _WINDOW_HINT = "in a SELECT item)"
-_CAST_HINT = "only Int-to-Float conversion is supported; write Float(expression)"
+_CAST_HINT = "only Int-to-Float conversion is supported"
 _SUBSTR_BOUNDS_MESSAGE = (
     "Invalid arguments for function substr: start must be a positive Int literal "
     "and count must be a non-negative Int literal"
@@ -975,52 +975,59 @@ COMPARISON_SOURCE = (
 COMPARISON_WHERE_LINE = COMPARISON_SOURCE.count("\n") + 1
 
 
+# The PIE-S2105 comparison hints: a literal takes the other operand's type; two reads need one type.
+LIT = "write the literal in the other operand's type"
+TWO = "compare two values of one type; in a JOIN `on`, match keys of one type"
+NUM = "compare a number with a number, such as an unquoted literal"
+
+
 @pytest.mark.parametrize(
-    ("predicate", "operator", "column"),
+    ("predicate", "operator", "column", "got"),
     [
-        ('count == "x"', "==", 11),
-        ("active == 1", "==", 11),
-        ('active != "true"', "!=", 11),
-        ("token == 1", "==", 11),
-        ("created_at == 5", "==", 11),
-        ("born < 5", "<", 11),
-        ("ratio > active", ">", 11),
-        ("amount <= created_at", "<=", 11),
-        ("token >= born", ">=", 11),
-        ('email is None or count == "x"', "==", 28),
-        ('1 <= count <= "z"', "between", 11),
+        ('count == "x"', "==", 11, ", got Int and Text; " + NUM),
+        ("active == 1", "==", 11, ", got Bool and Int; " + LIT),
+        ('active != "true"', "!=", 11, ", got Bool and Text; " + LIT),
+        ("token == 1", "==", 11, ", got UUID and Int; " + LIT),
+        ("created_at == 5", "==", 11, ", got Timestamp and Int; " + LIT),
+        ("born < 5", "<", 11, ", got Date and Int; " + LIT),
+        ("ratio > active", ">", 11, ", got Float and Bool; " + TWO),
+        ("amount <= created_at", "<=", 11, ", got Decimal and Timestamp; " + TWO),
+        ("token >= born", ">=", 11, ", got UUID and Date; " + TWO),
+        ('email is None or count == "x"', "==", 28, ", got Int and Text; " + NUM),
+        ('1 <= count <= "z"', "between", 11, ", got Int and Text; " + NUM),
         # One null bound leaves the other to check (before: not checked).
-        ('None <= count <= "z"', "between", 11),
-        ('"z" <= count <= None', "between", 11),
+        ('None <= count <= "z"', "between", 11, ", got Int and Text; " + NUM),
+        ('"z" <= count <= None', "between", 11, ", got Int and Text; " + NUM),
         # Before: an enum, a shape, `Bytes` or `Json` operand was not
         # checked, and PostgreSQL rejected `"status" = 1` (operator does not
         # exist: status = integer). An enum compares with its own enum and
         # its labels, and a shape with its shape.
-        ("status == 1", "==", 11),
-        ("count != status", "!=", 11),
-        ("stage < 1", "<", 11),
-        ("status == phase", "==", 11),
-        ('status == "done"', "==", 11),
-        ("status == name", "==", 11),
-        ('"active" <= status <= 1', "between", 11),
-        ("home == 1", "==", 11),
-        ('home == "x"', "==", 11),
-        ("blob == 1", "==", 11),
-        ("payload > count", ">", 11),
+        ("status == 1", "==", 11, ", got Status and Int; " + LIT),
+        ("count != status", "!=", 11, ", got Int and Status; " + TWO),
+        ("stage < 1", "<", 11, ", got Status and Int; " + LIT),
+        ("status == phase", "==", 11, ", got Status and Phase; " + TWO),
+        ('status == "done"', "==", 11, ", got Status and Text; " + LIT),
+        ("status == name", "==", 11, ", got Status and Text; " + TWO),
+        ('"active" <= status <= 1', "between", 11, ", got Status and Int; " + LIT),
+        ("home == 1", "==", 11, ", got Point and Int; " + TWO),
+        ('home == "x"', "==", 11, ", got Point and Text; " + TWO),
+        ("blob == 1", "==", 11, ", got Bytes and Int; " + LIT),
+        ("payload > count", ">", 11, ", got Json and Int; " + TWO),
         # Before: any Text operand, not only a literal, was accepted against
         # a type whose only constant form is a Text literal, and PostgreSQL
         # rejected `"born" = "name"` (operator does not exist: date = text).
-        ("born == name", "==", 11),
-        ("created_at >= lower(name)", ">=", 11),
-        ("token == email", "==", 11),
-        ("blob == name", "==", 11),
-        ("payload == name", "==", 11),
+        ("born == name", "==", 11, ", got Date and Text; " + TWO),
+        ("created_at >= lower(name)", ">=", 11, ", got Timestamp and Text; " + TWO),
+        ("token == email", "==", 11, ", got UUID and Text; " + TWO),
+        ("blob == name", "==", 11, ", got Bytes and Text; " + TWO),
+        ("payload == name", "==", 11, ", got Json and Text; " + TWO),
     ],
 )
 def test_comparison_operands_of_different_families_report_s2105(
     predicate: str,
     operator: str,
     column: int,
+    got: str,
 ) -> None:
     for mode in _MODES:
         result = check(
@@ -1041,7 +1048,7 @@ def test_comparison_operands_of_different_families_report_s2105(
                 "PIE-S2105",
                 "error",
                 f"Invalid operands for operator {operator}: "
-                "expected comparable operands",
+                f"expected comparable operands{got}",
                 COMPARISON_WHERE_LINE,
                 column,
             )
@@ -1202,7 +1209,7 @@ def test_a_between_with_one_null_bound_is_a_bool_where_it_is_used(
         (
             "PIE-S2105",
             "Invalid operands for operator conditional: expected same canonical "
-            "branch types",
+            "branch types, got Int and Bool",
             COMPARISON_WHERE_LINE,
             11,
         )
@@ -1243,16 +1250,31 @@ ALIAS_COMPARISON_SOURCE = (
 
 
 @pytest.mark.parametrize(
-    ("named_check", "clauses", "operator", "line", "column"),
+    ("named_check", "clauses", "operator", "line", "column", "got"),
     [
-        ("", '    where years == "x"\n    select:\n        id\n', "==", 12, 11),
-        ("", '    select:\n        id\n        flag = age == "x"\n', "==", 14, 16),
+        (
+            "",
+            '    where years == "x"\n    select:\n        id\n',
+            "==",
+            12,
+            11,
+            ", got Int and Text; " + NUM,
+        ),
+        (
+            "",
+            '    select:\n        id\n        flag = age == "x"\n',
+            "==",
+            14,
+            16,
+            ", got Int and Text; " + NUM,
+        ),
         (
             "",
             "\n    let bad = tag > 5\n    where bad\n    select:\n        id\n",
             ">",
             13,
             15,
+            ", got Text and Int; compare a Text with a Text, such as a quoted literal",
         ),
         (
             '    named = check(\n        age == "x")\n',
@@ -1260,6 +1282,7 @@ ALIAS_COMPARISON_SOURCE = (
             "==",
             10,
             9,
+            ", got Int and Text; " + NUM,
         ),
         (
             "",
@@ -1267,6 +1290,7 @@ ALIAS_COMPARISON_SOURCE = (
             "==",
             15,
             9,
+            ", got Int and Text; " + NUM,
         ),
         (
             "",
@@ -1274,6 +1298,7 @@ ALIAS_COMPARISON_SOURCE = (
             "between",
             12,
             11,
+            ", got Int and Text; " + NUM,
         ),
     ],
 )
@@ -1283,6 +1308,7 @@ def test_alias_operands_are_compared_as_their_expansion(
     operator: str,
     line: int,
     column: int,
+    got: str,
 ) -> None:
     result = check(ALIAS_COMPARISON_SOURCE.format(check=named_check, clauses=clauses))
 
@@ -1297,7 +1323,7 @@ def test_alias_operands_are_compared_as_their_expansion(
     ] == [
         (
             "PIE-S2105",
-            f"Invalid operands for operator {operator}: expected comparable operands",
+            f"Invalid operands for operator {operator}: expected comparable operands{got}",
             line,
             column,
         )
@@ -1365,7 +1391,8 @@ def test_alias_group_keys_in_satisfying_are_compared_as_their_expansion() -> Non
     ] == [
         (
             "PIE-S2105",
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got Int "
+            "and Text; " + NUM,
             18,
             9,
         )
@@ -1685,7 +1712,9 @@ def test_float_constructor_retains_existing_conversion_boundary(operand: str) ->
         f"        value = Float({operand})\n"
     )
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2105"]
-    assert "write Float(expression)" in result.diagnostics[0].message
+    assert result.diagnostics[0].message.endswith(
+        ": only Int-to-Float conversion is supported"
+    )
     assert result.diagnostics[0].location.column == 17
 
 
@@ -1878,3 +1907,221 @@ def test_single_file_negation_uses_the_overridden_constant(tmp_path: Path) -> No
     )
     restored = source.replace("Int = 1", "Int = -9223372036854775808")
     assert check(restored, "main.pietto", "--set", "cutoff=-1").diagnostics == ()
+
+
+LINES = (
+    "type Money = Decimal(15, 2)\n"
+    "shape Line:\n"
+    "    id: Int\n"
+    "    price: Money\n"
+    "    qty: Int\n"
+    "    flag: Text\n"
+    "    note: Text\n"
+    "    shipped: Date\n"
+    "    seen: Timestamp\n"
+    'source lines: Line = postgres.table("lines")\n'
+    "query q:\n"
+    "    from lines\n"
+)
+TIMESTAMP_PARTS = (
+    "read its parts with year, month, day, hour, minute, date_trunc or date_of"
+)
+TEXT_WITH_TEXT = "compare a Text with a Text, such as a quoted literal"
+NO_DECIMAL_LITERAL = (
+    "there is no Decimal literal: rewrite the algebra with Int numbers, such as "
+    "`x * 10000 > y` for `x > y * 0.0001`"
+)
+NO_DECIMAL_FLOAT = (
+    "no form mixes a Decimal with a Float today, and neither converts to the other"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "    select id, v = price * 1.5\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator *: a Decimal does not mix with a Float "
+                "in `+`, `-` or `*`, here Decimal and Float; " + NO_DECIMAL_LITERAL,
+                NO_DECIMAL_LITERAL,
+            ),
+        ),
+        # Beside a Float that is no literal, no Int rewrite exists.
+        (
+            "    let rate = Float(qty)\n    select id, v = price * rate\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator *: a Decimal does not mix with a Float "
+                "in `+`, `-` or `*`, here Decimal and Float; " + NO_DECIMAL_FLOAT,
+                NO_DECIMAL_FLOAT,
+            ),
+        ),
+        (
+            "    let rate = 1.5\n    select id, v = price * rate\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator *: a Decimal does not mix with a Float "
+                "in `+`, `-` or `*`, here Decimal and Float; " + NO_DECIMAL_LITERAL,
+                NO_DECIMAL_LITERAL,
+            ),
+        ),
+        (
+            "    select id, v = price if qty > 1 else 0\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator conditional: expected same canonical "
+                "branch types, got Decimal and Int",
+                None,
+            ),
+        ),
+        (
+            "    select id, v = Float(price)\n",
+            (
+                "PIE-S2105",
+                "Invalid cast from Decimal to Float: no conversion from Decimal exists",
+                None,
+            ),
+        ),
+        (
+            "    select id, d = seen - seen\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator -: a Timestamp takes no arithmetic, and "
+                "no Timestamp difference or interval exists; " + TIMESTAMP_PARTS,
+                TIMESTAMP_PARTS,
+            ),
+        ),
+        (
+            "    where flag == 1\n    select id\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator ==: expected comparable operands, got "
+                "Text and Int; " + TEXT_WITH_TEXT,
+                TEXT_WITH_TEXT,
+            ),
+        ),
+        (
+            "    select id, v = lowr(note)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: lowr; did you mean `lower`?",
+                "did you mean `lower`?",
+            ),
+        ),
+        (
+            "    select id, s = second(seen)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: second; year, month, day, hour, minute, date_trunc "
+                "and date_of read a Timestamp's parts, and no Timestamp difference or "
+                "interval exists",
+                None,
+            ),
+        ),
+        (
+            "    where qtty > 1\n    select id\n",
+            (
+                "PIE-S2102",
+                "Unknown field: qtty; did you mean `qty`?",
+                "did you mean `qty`?",
+            ),
+        ),
+        # A window function is a candidate: `lags` means `lag`.
+        (
+            "    select id, v = lags(qty)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: lags; did you mean `lag`?",
+                "did you mean `lag`?",
+            ),
+        ),
+        # A SQL name Pietto lacks is no misspelling of a near Pietto name: its own
+        # hint where Pietto has a spelling, none otherwise.
+        (
+            '    select id, v = rpad(note, 5, "x")\n',
+            ("PIE-S2103", "Unknown function: rpad", None),
+        ),
+        (
+            "    select id, v = power(qty, 2)\n",
+            ("PIE-S2103", "Unknown function: power", None),
+        ),
+        # The names of the engines' catalogues near a Pietto name of another meaning.
+        *(
+            (
+                f"    select id, v = {name}(qty)\n",
+                ("PIE-S2103", f"Unknown function: {name}", None),
+            )
+            for name in ("bin", "mad", "map", "row", "sem", "wavg", "date_eq", "loread")
+        ),
+        # A catalogue name of the same meaning keeps its guess.
+        (
+            "    select id, v = fsum(qty)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: fsum; did you mean `sum`?",
+                "did you mean `sum`?",
+            ),
+        ),
+        (
+            "    select id, v = cast(qty)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: cast; Pietto has no cast: `Float(n)` and `Text(n)` "
+                "convert an Int, and `date_of(ts)` gives a Timestamp's Date",
+                None,
+            ),
+        ),
+        (
+            "    select id, v = mid(note, 1, 2)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: mid; write `substr(s, start, count)`, which counts "
+                "from 1",
+                None,
+            ),
+        ),
+        (
+            "    select id, v = btrim(note)\n",
+            (
+                "PIE-S2103",
+                "Unknown function: btrim; write `trim(s)`, which trims both ends",
+                None,
+            ),
+        ),
+    ],
+)
+def test_an_operand_refusal_names_the_types_and_the_way(
+    tmp_path: Path, body: str, expected: tuple[str, str, str | None]
+) -> None:
+    found = cli_public.check(tmp_path, LINES + body).json["diagnostics"]
+    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("defs", "call", "expected"),
+    [
+        # The file's def is as near as a builtin: no guess between them.
+        ("def lowx(s: Text) -> Text: return trim(s)\n", "lowe(note)", None),
+        # The def alone is near.
+        ("def tidy(s: Text) -> Text: return trim(s)\n", "tidi(note)", "tidy"),
+        # Inside its own body a def is no candidate: it cannot call itself.
+        (
+            "def tidy(s: Text) -> Text: return tidi(s)\n",
+            "tidy(note)",
+            None,
+        ),
+    ],
+)
+def test_a_near_name_counts_the_files_defs(
+    tmp_path: Path, defs: str, call: str, expected: str | None
+) -> None:
+    source = (
+        LINES.replace("query q:", defs + "query q:") + f"    select id, v = {call}\n"
+    )
+    found = cli_public.check(tmp_path, source).json["diagnostics"]
+    unknown = [d for d in found if d["code"] == "PIE-S2103"]
+    assert [d["suggestion"] for d in unknown] == [
+        None if expected is None else f"did you mean `{expected}`?"
+    ]

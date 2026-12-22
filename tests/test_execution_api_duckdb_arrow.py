@@ -2356,8 +2356,8 @@ def test_staged_float_quotients_and_products_follow_postgres_float8(
         both = x is not None and y is not None
         return {
             "id": id_,
-            "q": x / y if both else None,
-            "m": (x - y) * x if both else None,
+            "q": x / y if both else None,  # pyright: ignore[reportOptionalOperand]
+            "m": (x - y) * x if both else None,  # pyright: ignore[reportOptionalOperand]
             "t": None if a is None or a <= 0 else x,
             "c": (-1 if a is None else a) * 2,
         }

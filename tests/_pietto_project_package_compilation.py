@@ -536,10 +536,17 @@ def contract(
     """The emission contract on ``dialect`` of the two sources of the model
     mounted at ``model`` and of ``root``'s sources, declared in
     queries.pietto of the root at ``.``."""
-    selected = [
+    return sources_contract(
+        dialect,
         *((f"{model}/shop.pietto", name, fields) for name, fields in _FIELDS.items()),
         *(("queries.pietto", name, fields) for name, fields in (root or {}).items()),
-    ]
+    )
+
+
+def sources_contract(
+    dialect: str, *selected: tuple[str, str, tuple[tuple[str, str, bool], ...]]
+) -> str:
+    """The emission contract on ``dialect`` of sources by module, name and fields."""
     if dialect in ("duckdb", "sqlite"):
         helper = duckdb if dialect == "duckdb" else sqlite
         document = helper.contract()

@@ -112,7 +112,7 @@ def test_unary_numeric_semantics_remain_unchanged(
         ),
         (
             "order_date - amount",
-            "Invalid operands for operator -: expected numeric operands",
+            "Invalid operands for operator -: a Date takes no arithmetic, and no Date difference or interval exists; read its parts with year, month, day or date_trunc, or move it by months with add_months",
         ),
     ],
 )
@@ -167,8 +167,7 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
             "value = sum(1 + 2)",
             (
                 "PIE-S2315",
-                "Aggregate function sum requires a direct field argument; "
-                "expression arguments are not supported yet",
+                "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; select the expression under a name in one query and `sum` that name in another that reads it with `from`",
             ),
         ),
         (
@@ -222,8 +221,7 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
     assert _errors(source) == [
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
         )
     ]
 

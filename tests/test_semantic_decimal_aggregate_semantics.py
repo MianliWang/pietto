@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from _pietto_semantic_public import Checked, checked, output_types, relation
+from _pietto_semantic_messages import aggregate_argument, decimal_division, staging
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -96,15 +97,16 @@ def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
 
 
 @pytest.mark.parametrize(
-    "projection",
+    ("projection", "way"),
     [
-        "value = avg(amount / amount)",
-        "value = min(amount + 1)",
-        "value = max(amount + 1)",
+        # A `/` that reads a Decimal has no type: no way exists yet.
+        ("value = avg(amount / amount)", decimal_division("avg")),
+        ("value = min(amount + 1)", None),
+        ("value = max(amount + 1)", None),
     ],
 )
 def test_decimal_aggregate_expression_arguments_remain_deferred(
-    projection: str,
+    projection: str, way: str | None
 ) -> None:
     result = checked(
         SOURCE_PREFIX + "table decimal_order_stats:\n"
@@ -114,13 +116,7 @@ def test_decimal_aggregate_expression_arguments_remain_deferred(
     )
 
     function_name = projection.split("(", maxsplit=1)[0].removeprefix("value = ")
-    assert _errors(result) == [
-        (
-            "PIE-S2315",
-            f"Aggregate function {function_name} requires a direct field argument; "
-            "expression arguments are not supported yet",
-        )
-    ]
+    assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
 def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
@@ -137,18 +133,20 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
 
 
 @pytest.mark.parametrize(
-    ("projection", "function_name"),
+    ("projection", "function_name", "way"),
     [
-        ("value = sum(1 + 2)", "sum"),
-        ("value = avg(1.5 * 2)", "avg"),
-        ("value = min(quantity % quantity)", "min"),
-        ("value = max(score / score)", "max"),
-        ("value = count_distinct(len(status))", "count_distinct"),
+        # Literals without a field are staged: fields alone cannot write them.
+        ("value = sum(1 + 2)", "sum", staging("sum")),
+        ("value = avg(1.5 * 2)", "avg", staging("avg")),
+        ("value = min(quantity % quantity)", "min", None),
+        ("value = max(score / score)", "max", None),
+        ("value = count_distinct(len(status))", "count_distinct", None),
     ],
 )
 def test_existing_aggregate_expression_argument_diagnostics_remain_deferred(
     projection: str,
     function_name: str,
+    way: str | None,
 ) -> None:
     result = checked(
         SOURCE_PREFIX + "table aggregate_stats:\n"
@@ -157,13 +155,7 @@ def test_existing_aggregate_expression_argument_diagnostics_remain_deferred(
         f"        {projection}\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2315",
-            f"Aggregate function {function_name} requires a direct field argument; "
-            "expression arguments are not supported yet",
-        )
-    ]
+    assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
 @pytest.mark.parametrize(
@@ -236,8 +228,7 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
             "status\n        value = sum(amount)",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
             ),
         ),
         # A quotient of a Decimal aggregate has no type and is an aggregate projection.
@@ -245,16 +236,14 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
             "status\n        value = sum(amount) / 2",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
             ),
         ),
         (
             "value = sum(amount) / 2\n        place = rank() window(order by status)",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
             ),
         ),
     ],
@@ -285,8 +274,7 @@ def test_decimal_aggregate_in_invalid_context_remains_rejected() -> None:
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in where clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in where clause; use it only as a direct aliased select projection; to test each group, select it under a name after `group by`, such as `total = sum(x)`, and write `having total > 0`",
         )
     ]
 

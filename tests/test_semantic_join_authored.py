@@ -758,8 +758,7 @@ _MIXED_AGGREGATE_ORDER = (
             [
                 (
                     "PIE-S2312",
-                    "Aggregate projections cannot be mixed with non-aggregate "
-                    "projections without GROUP BY",
+                    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
                     24,
                     13,
                 ),
@@ -1426,8 +1425,7 @@ def test_a_joined_mixed_aggregate_with_order_by_reports_the_mixed_projection() -
     assert _located(source) == [
         (
             "PIE-S2312",
-            "Aggregate projections cannot be mixed with non-aggregate projections "
-            "without GROUP BY",
+            "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
             24,
             13,
         ),

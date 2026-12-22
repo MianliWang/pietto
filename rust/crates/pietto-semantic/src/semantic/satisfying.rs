@@ -621,11 +621,14 @@ fn predicate_body(
                 Some(&literals),
             );
             if let Some(expected) = expected {
-                diagnostics.push(_invalid_operands_diagnostic(
+                diagnostics.push(comparison_operands_diagnostic(
                     ast,
                     expression,
                     &node.operator,
                     expected,
+                    [&left_type, &right_type],
+                    &literals,
+                    scope.type_expansions,
                 ));
             }
             value_type
@@ -1065,6 +1068,33 @@ pub fn _invalid_operands_diagnostic(
         "PIE-S2105",
         format!("Invalid operands for operator {operator}: expected {expected}"),
     )
+}
+
+/// PIE-S2105 for two operands that do not compare, with both types and the way
+/// (`comparison_refusal`), also as its suggestion.
+pub fn comparison_operands_diagnostic(
+    ast: &Ast,
+    expression: Expr,
+    operator: &str,
+    problem: &str,
+    operands: [&Arc<ValueType>; 2],
+    literals: &[Option<LiteralValue>; 2],
+    type_expansions: Option<&TypeExpansions>,
+) -> Arc<Diagnostic> {
+    let (rule, hint) = crate::semantic::expressions::comparison_refusal(
+        ast,
+        problem,
+        operands,
+        literals,
+        type_expansions,
+    );
+    Arc::new(crate::py::diagnostic(
+        crate::py::span(ast, expression.raw()),
+        "PIE-S2105",
+        Severity::Error,
+        format!("Invalid operands for operator {operator}: {rule}; {hint}"),
+        Some(hint.to_owned()),
+    ))
 }
 
 /// py: `semantic/satisfying.py:871`

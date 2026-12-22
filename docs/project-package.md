@@ -1578,13 +1578,27 @@ PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` comparison and of Python
 (`PIE-S2314`), and a Timestamp never compares with a Date.
 [MySQL project FULL JOINs](language.md#mysql-project-full-join) accept
 direct equality keys of type Date, Timestamp and UUID.
-A PostgreSQL FULL JOIN or either target's CROSS JOIN carries a Timestamp or UUID field that the
-relation never reads through it, unchanged and never output. A relation that
-reads a Timestamp, Date or UUID field through such a JOIN while an input has
-a Timestamp or UUID field is BLOCKED (`PIE-B1003`
-`scalar_meaning_requires_field_projection`). Q1 conditionals
-retain SQL `CASE` order for parameter occurrences (condition, true branch,
-false branch); a bind-safe artifact therefore requires its exact
+A PostgreSQL FULL JOIN or either target's CROSS JOIN carries a Timestamp or UUID field,
+unchanged and never output, in a statement that reads no Timestamp, Date or
+UUID field. A statement with such a JOIN (on PostgreSQL not the CROSS JOIN of
+an `unnest` let), or with a `where any(...)` or `not any(...)` filter before a
+JOIN (a SEMI or ANTI JOIN), that reads a Timestamp, Date or UUID field of any
+input through any of its JOINs, while a source it reads, directly or through a
+query it reads, has a Timestamp or UUID field, is BLOCKED (`PIE-B1003`
+`scalar_meaning_requires_field_projection`, at the first such JOIN or filter),
+and its hint names the way that keeps the rows:
+
+- `cross join x` is written `inner join x on True`. Under `--literal-policy
+  bind-safe` that literal needs `parameter_protocol` in the contract.
+- The filter goes to the `where` after the last JOIN. Where a RIGHT or FULL
+  JOIN follows, whose unmatched rows it never tested, it goes with the JOINs
+  before it to an earlier query, which this one reads with `from`.
+- [A filter that reads a header parameter](#a-filter-that-reads-a-header-parameter)
+  becomes a JOIN in a `let` block.
+- [A PostgreSQL FULL JOIN](#a-full-join-as-a-union-all) becomes a `union all`.
+
+Q1 conditionals retain SQL `CASE` order for parameter occurrences (condition,
+true branch, false branch); a bind-safe artifact therefore requires its exact
 `fixed_values` and `parameter_uses`, rather than SQL text alone. A computed
 relation ORDER item must reuse a visible established selected expression, with
 its authored direction and target NULL/collation behavior; hidden-input reuse
@@ -1776,9 +1790,8 @@ with `count(-t)`, whose `let` the project keeps as a column of its row
 stage. Over JOIN rows both PostgreSQL and MySQL emit an
 aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
 (`count(lower(r.label))`), while a joined `let t = lower(r.label)` with
-`count(t)` stays BLOCKED with `operator_not_implemented_in_slice6` and
-`join_shape_not_admitted_in_slice7`: a joined `let` admits such a call only
-directly in a SELECT item. MySQL
+`count(t)` stays BLOCKED with `join_shape_not_admitted_in_slice7` at the
+call: a joined `let` admits such a call only directly in a SELECT item. MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and row expression arguments such as `count(lower(label))`
@@ -2014,6 +2027,301 @@ as the retired `semi join` and `anti join` did. This does not
 broaden source representations, Bool aggregate emission or another project
 schema's capabilities. See [Boolean existence](language.md#boolean-existence-with-any)
 for the source and scope rules.
+
+### Queries for what a project refuses
+
+The hint of a blocker names the way past a refused JOIN or form. This section
+writes these ways out. Each keeps the rows of the query as it was written, with
+their duplicates, and emits on PostgreSQL and on MySQL unless it says
+otherwise. In a query with header parameters the helper queries are `let`
+blocks, since no table or other query reads its parameters. No `let` block
+stands beside `any(...)` or an asof JOIN. These then go into an earlier query,
+which the `let` blocks read, and an `any(...)` that reads a parameter, or a
+column of a JOIN on one, becomes
+[a JOIN](#a-filter-that-reads-a-header-parameter). Only an asof JOIN that
+matches columns of both sides of a JOIN on a parameter has no way. On MySQL a
+`sum(qty)` that then reads an earlier query is written
+[`sum(qty * 1)`](language.md#mysql-project-sumint-forms).
+
+#### A FULL JOIN as a union all
+
+A FULL JOIN gives the rows of the LEFT JOIN on its condition and the rows of the
+joined side that have no match. A `union all` takes no Date or UUID column, so
+these queries pair the unique keys of the two sides and then join each side
+back:
+
+```pietto PIE-S2334 PIE-S2334
+shape Order:
+    id: Int
+    customer_id: Int | None
+    placed: Timestamp
+    order_key = unique(id)
+
+shape Customer:
+    id: Int
+    joined: Timestamp
+    customer_key = unique(id)
+
+source orders: Order = postgres.table("shop.orders")
+
+source customers: Customer = postgres.table("shop.customers")
+
+table matched:
+    from orders
+    let c = customers
+    left join c on orders.customer_id == c.id
+    select order_id = orders.id, customer_id = c.id
+
+table unmatched:
+    from customers
+    let o = orders
+    left join o on o.customer_id == customers.id
+    where o.id is None
+    select order_id = o.id, customer_id = customers.id
+
+table pairs:
+    union all matched, unmatched
+
+# The rows of `from orders` with `full join c on orders.customer_id == c.id`.
+query orders_and_customers:
+    from pairs
+    let o = orders
+    let c = customers
+    left join o on pairs.order_id == o.id
+    left join c on pairs.customer_id == c.id
+    select placed = o.placed, joined = c.joined
+```
+
+- Where the statement reads no Date or UUID column, `matched` and `unmatched`
+  can select the columns themselves, and nothing is joined back.
+- `where o.id is None` needs a column that is never `None` in a match. A side
+  without one takes a constant, such as `one = 1`, from an earlier query.
+- A side that is joined back needs a unique key that is no Date or UUID. For
+  another side, an earlier query numbers the rows, with `row_number()` ordered
+  by all its columns. MySQL reads such a query only once, so there such a side
+  cannot be joined back.
+- An aggregate reads the joined rows from one more query. So does a second FULL
+  JOIN, for which that query numbers them.
+- A scalar call, list, chain, conditional or cast in the condition goes into the
+  LEFT JOINs [as below](#a-form-beside-a-join).
+- A test over one side needs no `union all`: with `k = id if region == 3 else
+  None` in a query over that side, `full join` matches `k`. On MySQL that key is
+  no Date. On PostgreSQL that FULL JOIN is refused in turn where the statement
+  reads a Date, Timestamp or UUID column through a JOIN.
+- No query of a project compares two types, Decimals of two precisions or
+  scales, such as `amount > 1.5`, or, on MySQL, two Float fields. On PostgreSQL a
+  header parameter of the field's type can stand for that literal in `k`.
+  Otherwise emit from a single file. It takes a FULL JOIN on Int fields of its two
+  sides, such as `k`, and no `union all`. For a test over both sides, a query
+  pairs their unique keys first, as `pairs` does here:
+
+```pietto
+shape Order:
+    id: Int
+    amount: Decimal(10, 2)
+    order_key = unique(id)
+
+shape Customer:
+    id: Int
+    credit: Decimal(12, 4)
+    customer_key = unique(id)
+
+source orders: Order = postgres.table("shop.orders")
+
+source customers: Customer = postgres.table("shop.customers")
+
+table pairs:
+    from orders
+    let c = customers
+    inner join c on orders.amount > c.credit
+    select order_id = orders.id, customer_id = c.id
+
+# In a single file, the rows of `from orders` with
+# `full join c on orders.amount > c.credit`.
+query orders_over_credit:
+    from orders
+    let p = pairs
+    let c = customers
+    left join p on p.order_id == orders.id
+    full join c on p.customer_id == c.id
+    select amount = orders.amount, credit = c.credit
+```
+
+#### A filter that reads a header parameter
+
+After the last JOIN `any(...)` reads no header parameter, no earlier query has
+the parameter, and a query with a `let` block takes no `any(...)`. The filter
+becomes a JOIN in a `let` block, and so does a filter that reads a column of a
+JOIN on a parameter:
+
+```pietto PIE-S2346 PIE-S2345 PIE-S2346 PIE-S2345
+shape Order:
+    id: Int
+    customer_id: Int | None
+    placed: Timestamp
+    order_key = unique(id)
+
+shape Customer:
+    id: Int
+    joined: Timestamp
+    customer_key = unique(id)
+
+shape Visit:
+    customer_id: Int
+    score: Int
+
+source orders: Order = postgres.table("shop.orders")
+
+source customers: Customer = postgres.table("shop.customers")
+
+source visits: Visit = postgres.table("shop.visits")
+
+# The rows of `from orders` with
+# `where any(v.customer_id == orders.customer_id and v.score > low for v in visits)`
+# before `left join c on orders.customer_id == c.id`.
+query visited_orders(low: Int):
+    let kept:
+        from orders
+        let v = visits
+        inner join v on v.customer_id == orders.customer_id and v.score > low
+        select distinct id = orders.id, customer_id = orders.customer_id, placed = orders.placed
+    from kept
+    let c = customers
+    left join c on kept.customer_id == c.id
+    select placed = kept.placed, joined = c.joined
+
+# The same with `not any(...)`.
+query unvisited_orders(low: Int):
+    let kept:
+        from orders
+        let v = visits
+        left join v on v.customer_id == orders.customer_id and v.score > low
+        where v.customer_id is None
+        select customer_id = orders.customer_id, placed = orders.placed
+    from kept
+    let c = customers
+    left join c on kept.customer_id == c.id
+    select placed = kept.placed, joined = c.joined
+```
+
+- The block holds the JOINs before the filter as well, and selects each column
+  that the query reads.
+- `distinct` keeps one row for each unique key, so the block selects that key.
+  Rows without one are numbered first, as above, but not on MySQL before a FULL
+  JOIN, which reads each side twice.
+- MySQL takes no Float column in `distinct`. There
+  `qualify row_number() window(partition by id order by id) == 1` stands in its
+  place.
+- For `not any(...)` the test for `None` needs a column that is never `None` in
+  a match, as above.
+
+#### A form beside a JOIN
+
+A project statement with a JOIN admits a scalar call, an in-list, a chained
+comparison, a conditional or a cast directly in a SELECT item. In another place:
+
+- Outside a FULL JOIN `on`, comparisons in parentheses can replace three forms
+  where they stand. `a <= b <= c` is `(a <= b and b <= c)`. `x in (1, 2)` is
+  `(x == 1 or x == 2)`, and `x not in (1, 2)` is `(x != 1 and x != 2)`.
+  `same_value(a, b)` is `(a is None and b is None or a is not None and b is not
+  None and a == b)`. The ways below serve the other forms, a list with a `None`
+  item or with 100 items or more, and a form that reads a relation, such as
+  `scalar one.h`, which the comparisons would read twice.
+- In a JOIN `on` or a filter before a JOIN, the form becomes a column of a query
+  that is read in place of its input. For a form over the rows of earlier JOINs
+  that query makes those JOINs, and this one reads it with `from`.
+- A form over both sides of a LEFT JOIN becomes a column of their INNER JOIN on
+  the rest of the condition, such as `hits` below, with the unique key of the
+  left side. For a RIGHT JOIN exchange the sides. For an INNER JOIN, test the
+  column in the `where` of a query that reads the joined rows. A filter becomes
+  a JOIN with the distinct keys of the rows of `hits` whose column is true.
+- For a form in a `where` or a row `let`, an earlier query selects the joined
+  rows and the columns that the form reads. The query that reads it has the form
+  and every later clause. For `qualify` the earlier query selects the window
+  too, and the form stands in the `where` of the later one.
+- An aggregate takes a scalar call. Another form there becomes a column of an
+  earlier query.
+- A `let` with `capture` lines reads an input of the query itself, so beside one
+  the form is a column of the joined rows, such as `ok` in `named` below. Where
+  an earlier query replaces the captured input, it selects the unique key too,
+  and a LEFT JOIN brings the input back, such as `o` below. Where such a `let`
+  filters the rows of a window that a form reads, write it as a `let` block
+  without `capture` lines, which the block with the window reads with `in`.
+- On MySQL a captured input without a unique key cannot come back. There a form
+  over its columns alone goes into a query that is read in its place and that
+  the `let` captures. For another form, the read of the `let` becomes a column,
+  such as `found = exists seen`, of an earlier query over that input. Where
+  `seen` reads a header parameter, only a test with `==` has a way: a JOIN with
+  the `distinct` keys of the rows of `seen`.
+- A `let` with `capture` lines that reads a header parameter stands in no `let`
+  block. A form over what it gives, such as `coalesce(l.score, 0)`, becomes a
+  column of that `let`. Such a column is `None` in a row without a match, which
+  a constant column beside it, such as `found = 1`, tells apart. Comparisons that
+  read `scalar one.h` twice need a second `let` with the same lines.
+- Some types pass in no query of a project: Decimals of two precisions or scales
+  in one form, Dates in `coalesce`, `nullif` or a list with a `None` item, and on
+  MySQL Dates in a conditional and `Text(qty)` of an Int. A single file emits
+  them, unless the source uses a form that it refuses, such as an imported name,
+  a header parameter or a set operation.
+
+```pietto PIE-S2346 PIE-S2345 PIE-S2345 PIE-S2351 PIE-S2349
+shape Order:
+    id: Int
+    customer_id: Int | None
+    qty: Int
+    bonus: Int | None
+    placed: Timestamp
+    order_key = unique(id)
+
+shape Customer:
+    id: Int
+    name: Text
+    vip: Bool
+    customer_key = unique(id)
+
+shape Visit:
+    customer_id: Int
+    score: Int
+
+source orders: Order = postgres.table("shop.orders")
+
+source customers: Customer = postgres.table("shop.customers")
+
+source visits: Visit = postgres.table("shop.visits")
+
+table hits:
+    from orders
+    let c = customers
+    inner join c on orders.customer_id == c.id
+    select order_id = orders.id, name = c.name, ok = (orders.qty if c.vip else orders.bonus) == 3
+
+# The rows of `from orders` with `left join c on orders.customer_id == c.id
+# and (orders.qty if c.vip else orders.bonus) == 3`.
+query orders_with_hits:
+    from orders
+    let h = hits
+    left join h on h.order_id == orders.id and h.ok
+    select placed = orders.placed, name = h.name
+
+# The rows of `from orders` with `left join c on orders.customer_id == c.id`
+# and `where lower(c.name) == "ann" and exists seen`, `seen` capturing `orders`.
+query seen_orders(low: Int):
+    let named:
+        from orders
+        let c = customers
+        left join c on orders.customer_id == c.id
+        select order_id = orders.id, name = c.name, ok = lower(c.name) == "ann"
+    let seen:
+        capture o
+        from visits
+        where customer_id == o.customer_id and score > low
+        select score
+    from named
+    let o = orders
+    left join o on o.id == named.order_id
+    where named.ok and exists seen
+    select placed = o.placed, name = named.name
+```
 
 ## Installing a release
 

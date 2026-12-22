@@ -53,22 +53,43 @@ def test_decimal_arithmetic_inside_decimal_comparison_shape_is_locked() -> None:
     assert output_types(result.source) == {"price": ("Decimal", "non_null")}
 
 
-_DECIMAL_FLOAT = "a Decimal does not mix with a Float in `+`, `-` or `*`"
+_DECIMAL_FLOAT = (
+    "a Decimal does not mix with a Float in `+`, `-` or `*`, here {} and {}"
+)
+_NO_DECIMAL_LITERAL = (
+    "there is no Decimal literal: rewrite the algebra with Int numbers, such as "
+    "`x * 10000 > y` for `x > y * 0.0001`"
+)
+_NO_FORM = (
+    "no form mixes a Decimal with a Float today, and neither converts to the other"
+)
 
 
 @pytest.mark.parametrize(
-    ("expression_source", "operator", "rule"),
+    ("expression_source", "operator", "rule", "way"),
     [
-        ("score + price", "+", _DECIMAL_FLOAT),
-        ("price + score", "+", _DECIMAL_FLOAT),
-        ("price - 1.5", "-", _DECIMAL_FLOAT),
-        ("price * 2.00", "*", _DECIMAL_FLOAT),
+        # Only a Float literal has the Int rewrite.
+        ("score + price", "+", _DECIMAL_FLOAT.format("Float", "Decimal"), _NO_FORM),
+        ("price + score", "+", _DECIMAL_FLOAT.format("Decimal", "Float"), _NO_FORM),
+        (
+            "price - 1.5",
+            "-",
+            _DECIMAL_FLOAT.format("Decimal", "Float"),
+            _NO_DECIMAL_LITERAL,
+        ),
+        (
+            "price * 2.00",
+            "*",
+            _DECIMAL_FLOAT.format("Decimal", "Float"),
+            _NO_DECIMAL_LITERAL,
+        ),
     ],
 )
 def test_invalid_decimal_arithmetic_forms_reuse_s2105(
     expression_source: str,
     operator: str,
     rule: str,
+    way: str,
 ) -> None:
     result = checked(
         SOURCE_PREFIX + "table projected:\n"
@@ -77,9 +98,9 @@ def test_invalid_decimal_arithmetic_forms_reuse_s2105(
         f"        value = {expression_source}\n"
     )
 
-    # A Decimal is a number: the message names its rule, which is the suggestion.
+    # A Decimal is a number: the message names its rule and the way, the suggestion.
     assert [(d.code, d.message, d.suggestion) for d in result.diagnostics] == [
-        ("PIE-S2105", f"Invalid operands for operator {operator}: {rule}", rule)
+        ("PIE-S2105", f"Invalid operands for operator {operator}: {rule}; {way}", way)
     ]
 
 
@@ -114,7 +135,7 @@ def test_decimal_rule_reaches_json_suggestion_in_file_and_project(
         "        negated = -money\n        kept = +money\n",
         encoding="utf-8",
     )
-    rules = [("-", 10, _DECIMAL_FLOAT)]
+    rules = [("-", 10, _DECIMAL_FLOAT.format("Float", "Decimal"))]
 
     for argv in (
         ["check", str(tmp_path / "main.pietto")],
@@ -122,12 +143,17 @@ def test_decimal_rule_reaches_json_suggestion_in_file_and_project(
     ):
         assert cli.main([*argv, "--format", "json"]) == 1
         diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
-        # The alias expands to Decimal, and the JSON suggestion carries the rule.
+        # The alias expands to Decimal, and the JSON suggestion carries the way.
         assert [
             (d["code"], d["location"]["line"], d["message"], d["suggestion"])
             for d in diagnostics
         ] == [
-            ("PIE-S2105", line, f"Invalid operands for operator {op}: {rule}", rule)
+            (
+                "PIE-S2105",
+                line,
+                f"Invalid operands for operator {op}: {rule}; {_NO_FORM}",
+                _NO_FORM,
+            )
             for op, line, rule in rules
         ]
 
@@ -210,8 +236,7 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
         )
     ]
 

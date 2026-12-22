@@ -87,6 +87,17 @@ _REPRESENTATION = {
         ),
         "Bool": ({"kind": "pg_bool"}, {"kind": "bool01"}),
         "Date": ({"kind": "pg_date"}, {"kind": "date"}),
+        "Timestamp": (
+            {"kind": "pg_timestamp", "fractional_seconds": 6},
+            {"kind": "timestamp"},
+        ),
+        **{
+            f"Decimal({p}, {s})": (
+                {"kind": "pg_numeric", "precision": p, "scale": s},
+                {"kind": "decimal", "precision": p, "scale": s},
+            )
+            for p, s in ((9, 2), (12, 3))
+        },
     },
     "mysql": {
         "Int": ({"kind": "my_bigint"}, _INT_DOMAIN),
@@ -97,6 +108,17 @@ _REPRESENTATION = {
         ),
         "Bool": ({"kind": "my_bool01"}, {"kind": "bool01"}),
         "Date": ({"kind": "my_date"}, {"kind": "date"}),
+        "Timestamp": (
+            {"kind": "my_datetime", "fractional_seconds": 6},
+            {"kind": "timestamp"},
+        ),
+        **{
+            f"Decimal({p}, {s})": (
+                {"kind": "my_decimal", "precision": p, "scale": s},
+                {"kind": "decimal", "precision": p, "scale": s},
+            )
+            for p, s in ((9, 2), (12, 3))
+        },
     },
 }
 _ENVIRONMENT = {

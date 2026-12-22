@@ -471,9 +471,9 @@ fn test_the_capture_limits_count_rows_per_input_and_bytes_once_in_all() {
 ///
 /// Retired with its refusal (ALPHA-COMPAT 5, lane l5depsdrop): the engine is compiled in, so no
 /// duckdb distribution or `_duckdb` module is checked, found or imported. A shell whose answer
-/// refuses every `_duckdb` origin (a child process: `PIN_CHECK` is set once per process) is
-/// never asked about one: the attempt runs, or without the engine refuses as Python without the
-/// duckdb package.
+/// refuses every `duckdb` pin (absent, another version) and `_duckdb` origin (a child process:
+/// `PIN_CHECK` is set once per process) is never asked about one: the attempt runs, or without
+/// the engine refuses as Python without the duckdb package.
 #[test]
 fn test_a_shadowed_or_unowned_duckdb_module_changes_nothing() {
     const PATH: &str = "test_execution_api_duckdb_arrow::\
@@ -487,8 +487,10 @@ fn test_a_shadowed_or_unowned_duckdb_module_changes_nothing() {
         );
         return;
     }
-    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, word, origins| {
-        if origins.iter().any(|(_, _, module)| *module == "_duckdb") {
+    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|pins, word, origins| {
+        if pins.iter().any(|(name, _, _)| *name == "duckdb")
+            || origins.iter().any(|(_, _, module)| *module == "_duckdb")
+        {
             return Err(pietto_exec::_project::project_execution::ExecutionError::new(word).into());
         }
         Ok(())

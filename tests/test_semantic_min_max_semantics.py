@@ -444,8 +444,7 @@ def test_min_max_in_invalid_context_is_rejected() -> None:
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate min() is not allowed in where clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate min() is not allowed in where clause; use it only as a direct aliased select projection; to test each group, select it under a name after `group by`, such as `total = min(x)`, and write `having total > 0`",
         )
     ]
 

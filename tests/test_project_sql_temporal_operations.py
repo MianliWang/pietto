@@ -1,16 +1,24 @@
 """Q3 physical admission for temporal/UUID equality, ordering, grouping and DISTINCT."""
 
+from itertools import product
 import json
+import re
 import uuid
 
 import _pietto_sql_emission as probe
 import pytest
 
 
-def _emitted(tmp_path, target, body, entry="table result:"):
+def _emitted(tmp_path, target, body, entry="table result:", **project):
     """The public emission document of `pietto.compiler.compile_sql`."""
-    _, data = probe.temporal_case(tmp_path, target, body, entry=entry)
+    _, data = probe.temporal_case(tmp_path, target, body, entry=entry, **project)
     return probe.decode_public(data)
+
+
+def _file_emits(tmp_path, target):
+    """Whether the main.pietto of an `_emitted` project emits as a single file."""
+    source = (tmp_path / "main.pietto").read_text(encoding="utf-8")
+    return probe.file_emits(source, target)
 
 
 def _blockers(document):
@@ -42,6 +50,36 @@ def test_temporal_filters_compare_one_carrier_and_refuse_the_rest(tmp_path, targ
         public = _emitted(tmp_path / name, target, body)
         assert public["status"] == "BLOCKED"
         assert _blockers(public) == [("PIE-B1003", "comparison_type_pair_not_admitted")]
+
+
+# The declaration that a query with header parameters needs.
+PARAMETERS = {
+    target: ({"key": "parameter_protocol", "scope": "statement", "value": protocol},)
+    for target, protocol in (
+        ("postgres", "postgres_extended"),
+        ("mysql", "mysql_prepared"),
+    )
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_date_beside_a_literal_gets_a_parameter_or_the_single_file(tmp_path, target):
+    """Both ways that the refusal of the literal names emit the comparison."""
+    body = "    from rows\n    where d >= {}\n    select id\n"
+    literal = tmp_path / "literal"
+    public = _emitted(literal, target, body.format('"2024-05-06"'), "query result:")
+    assert _blockers(public) == [("PIE-B1003", "comparison_type_pair_not_admitted")]
+    hint = public["blockers"][0]["suggestion"]
+    assert hint.endswith(f"; otherwise, {probe.SINGLE_FILE}.")
+    assert _file_emits(literal, target)
+    public = _emitted(
+        tmp_path / "parameter",
+        target,
+        body.format("since"),
+        "query result(since: Date):",
+        environment=PARAMETERS[target],
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
 
 
 # Q3: the 16 bytes compared as unsigned big-endian values. A signed first
@@ -197,7 +235,101 @@ JOIN_READS = {
         "    select:\n        a = rows.id\n"
         "        n = row_number() window(partition by r.ts order by rows.id)\n",
     ),
+    # The rule holds per statement: a FROM input's column, or one an INNER JOIN reads, is
+    # refused beside a CROSS JOIN that reads none.
+    "from_side_timestamp": ("cross join r", "    select:\n        b = rows.ts\n"),
+    "inner_beside_cross": (
+        "inner join r on rows.id == r.id\n    cross join s",
+        "    select:\n        b = r.ts\n        c = s.id\n",
+    ),
+    # A `where any(...)` or `not any(...)` filter before a JOIN is a SEMI or ANTI JOIN,
+    # which the rule refuses as it does a CROSS JOIN, at the filter.
+    "any_before_inner": (
+        "where any(o.id == rows.id for o in r)\n    inner join r on rows.id == r.id",
+        "    select:\n        b = r.ts\n",
+    ),
+    "not_any_before_left": (
+        "where not any(o.id == rows.id for o in r)\n    left join r on rows.id == r.id",
+        "    select:\n        b = rows.ts\n        c = r.id\n",
+    ),
+    # A filter between two JOINs that reads both inputs.
+    "not_any_between": (
+        "left join r on rows.id == r.id\n"
+        "    where not any(o.id == rows.id and o.ts == r.ts for o in s)\n"
+        "    right join s on rows.id == s.id",
+        "    select:\n        b = rows.ts\n        c = s.id\n",
+    ),
 }
+LETS = "    let r = rows\n    let s = rows\n"
+REFUSED_JOIN = (
+    "This {} is refused because the statement reads a Date, Timestamp or UUID column"
+    " through a JOIN. {}"
+)
+WRITE_LAST = "Write it in the `where` after the last JOIN, which gives the same rows."
+MOVE_EARLIER = (
+    "Move it, with any JOIN before it, to an earlier query that this one reads with"
+    " `from`."
+)
+AS_UNION = (
+    "Write it as a `union all` of a `left join` on its condition and of the rows of `r`"
+    " without a match; docs/project-package.md#a-full-join-as-a-union-all shows it."
+)
+FIELDS = tuple(name for name, _, _ in probe.TEMPORAL_FIELDS)
+
+
+def _union(left, right, on, read=("id", "ts"), right_read=None):
+    """The FULL JOIN of `left` and `right` on `on`, whose sides have no unique key, as the
+    project page writes it: the tables that number the rows and pair the numbers, and the
+    body that joins the sides back as `l` and `r`."""
+    numbered = "".join(
+        f"table {name}:\n    from {side}\n    select:\n"
+        + "".join(f"        {field}\n" for field in fields)
+        + f"        i = row_number() window(order by {', '.join(fields)})\n"
+        for name, side, fields in (
+            ("lefts", left, read),
+            ("rights", right, right_read or read),
+        )
+    )
+    return (
+        f"{numbered}table matched:\n    from lefts\n    let r = rights\n"
+        f"    left join r on {on.format('lefts', 'r')}\n    select a = lefts.i, b = r.i\n"
+        "table unmatched:\n    from rights\n    let l = lefts\n"
+        f"    left join l on {on.format('l', 'rights')}\n    where l.i is None\n"
+        "    select a = l.i, b = rights.i\n"
+        "table pairs:\n    union all matched, unmatched\n",
+        "    from pairs\n    let l = lefts\n    let r = rights\n"
+        "    left join l on pairs.a == l.i\n    left join r on pairs.b == r.i\n",
+    )
+
+
+def _hinted(join, tail, suggestion):
+    """The refused JOIN's hint, checked word for word, and the source that it asks for."""
+    head = f"    from rows\n{LETS}"
+    if "any(" in join:
+        *before, test, last = join.split("\n    ")
+        if "right join" not in last:
+            way = WRITE_LAST
+            entry, body = "query result:", f"{head}    {last}\n    {test}\n{tail}"
+        else:
+            way = MOVE_EARLIER
+            kept = "\n    ".join((*before, test))
+            entry = f"table kept:\n{head}    {kept}\n    select id = rows.id, ts = rows.ts\n"
+            entry += "query result:"
+            body = f"{head}    {last}\n{tail}".replace("from rows", "from kept")
+            body = body.replace("rows.", "kept.")
+        refused = "filter before a JOIN"
+    elif join.startswith("full"):
+        refused, way = "FULL JOIN", AS_UNION
+        entry, body = _union("rows", "rows", "{}.id == {}.id", FIELDS)
+        entry, body = entry + "query result:", body + tail.replace("rows.", "l.")
+    else:
+        (new,) = re.findall(r"`(inner join (?:r|s) on True)`", suggestion)
+        old = new.replace("inner", "cross").removesuffix(" on True")
+        assert old in join
+        refused, way = "CROSS JOIN", f"Write `{new}`, which gives the same rows."
+        entry, body = "query result:", f"{head}    {join.replace(old, new)}\n{tail}"
+    assert suggestion == REFUSED_JOIN.format(refused, way)
+    return entry, body
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -233,7 +365,7 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
         public = _emitted(
             tmp_path / name,
             target,
-            f"    from rows\n    let r = rows\n    {join}\n" + tail,
+            f"    from rows\n{LETS}    {join}\n" + tail,
             entry="query result:",
         )
         if target == "mysql" and join.startswith("full"):
@@ -243,6 +375,380 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             continue
         assert public["status"] == "BLOCKED", name
         assert _blockers(public) == refused, name
+        # At the JOIN or the filter, with the way past it, which the project emits.
+        (blocker,) = public["blockers"]
+        assert blocker["location"]["column"] == (11 if "any(" in join else 5), name
+        entry, body = _hinted(join, tail, blocker["suggestion"])
+        way = _emitted(tmp_path / f"{name}_way", target, body, entry=entry)
+        assert way["status"] == "VERIFIED", (name, way["blockers"])
+    # The same filter after the last JOIN is no JOIN of the statement.
+    public = _emitted(
+        tmp_path / "any_after_inner",
+        target,
+        "    from rows\n    let r = rows\n    inner join r on rows.id == r.id\n"
+        "    where any(o.id == rows.id for o in r)\n    select:\n        b = r.ts\n",
+        entry="query result:",
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
+
+
+TWICE = "table few:\n    from rows\n    select id, ts\ntable both:\n    union all few, few\n"
+
+
+@pytest.mark.parametrize(
+    "tables, left, on",
+    (
+        ("", "rows", "{0}.d == {1}.d"),
+        ("", "rows", "{0}.u == {1}.u"),
+        ("", "rows", "{0}.ts < {1}.ts or {0}.id == {1}.id"),
+        (TWICE, "both", "{0}.id == {1}.id"),
+    ),
+    ids=("date key", "uuid key", "another condition", "set operation"),
+)
+def test_a_refused_full_join_emits_as_a_union(tmp_path, tables, left, on):
+    """No side has a unique key, so the pairs hold numbers; nor would a set operation, which
+    has no Date or UUID column, take such a key itself."""
+    select = "    select a = {}.ts, b = r.ts\n"
+    public = _emitted(
+        tmp_path / "full",
+        "postgres",
+        f"    from {left}\n    let r = rows\n    full join r on {on.format(left, 'r')}\n"
+        + select.format(left),
+        f"{tables}query result:",
+    )
+    (blocker,) = public["blockers"]
+    assert blocker["suggestion"] == REFUSED_JOIN.format("FULL JOIN", AS_UNION)
+    read = ("id", "ts") if tables else FIELDS
+    entry, body = _union(left, "rows", on, read)
+    public = _emitted(
+        tmp_path / "union",
+        "postgres",
+        body + select.format("l"),
+        f"{tables}{entry}query result:",
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
+
+
+def test_a_second_full_join_reads_the_first_as_numbered_rows(tmp_path):
+    """Beside a header parameter the helper queries of both are `let` blocks."""
+    first, second = "{0}.id == {1}.id and {1}.id > low", "{0}.other == {1}.id"
+    entry = "query result(low: Int):"
+    own = {"environment": PARAMETERS["postgres"]}
+    # Beside an `any(...)` no `let` block stands, so this goes into a query before them.
+    test = "any(o.d == rows.d for o in s)"
+    public = _emitted(
+        tmp_path / "any",
+        "postgres",
+        f"    from rows\n{LETS}    full join r on {first.format('rows', 'r')}\n"
+        f"    where {test}\n    select a = rows.ts, b = r.ts\n",
+        entry,
+        **own,
+    )
+    assert public["blockers"][0]["suggestion"] == (
+        REFUSED_JOIN.format("FULL JOIN", AS_UNION) + probe.BESIDE_ANY
+    )
+    tables, body = _union("seen", "rows", first, ("id", "ts", "ok"), ("id", "ts"))
+    blocks = re.sub(r"(?m)^", "    ", tables).replace("    table ", "    let ")
+    public = _emitted(
+        tmp_path / "any way",
+        "postgres",
+        f"{body}    where l.ok\n    select a = l.ts, b = r.ts\n",
+        f"table seen:\n    from rows\n    let s = rows\n    select id, ts, ok = {test}\n"
+        f"{entry}\n{blocks.rstrip()}",
+        **own,
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
+    public = _emitted(
+        tmp_path / "full",
+        "postgres",
+        f"    from rows\n{LETS}    full join r on {first.format('rows', 'r')}\n"
+        "    full join s on r.id == s.id\n    select a = rows.ts, b = s.ts\n",
+        entry,
+        **own,
+    )
+    (blocker,) = public["blockers"]
+    assert blocker["suggestion"] == REFUSED_JOIN.format("FULL JOIN", AS_UNION)
+    tables, body = _union("rows", "rows", first)
+    tables = re.sub(r"\b(lefts|rights|matched|unmatched|pairs)\b", r"\1_1", tables)
+    body = re.sub(r"\b(lefts|rights|pairs)\b", r"\1_1", body)
+    tables += f"table both:\n{body}    select ts = l.ts, other = r.id\n"
+    more, body = _union("both", "rows", second, ("ts", "other"), ("id", "ts"))
+    blocks = re.sub(r"(?m)^", "    ", tables + more).replace("    table ", "    let ")
+    public = _emitted(
+        tmp_path / "union",
+        "postgres",
+        f"{body}    select a = l.ts, b = r.ts\n",
+        f"{entry}\n{blocks.rstrip()}",
+        **own,
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
+
+
+def test_an_aggregate_over_a_refused_full_join_goes_to_a_later_query(tmp_path):
+    """The pairs have no unique key, so `check` admits no count of a side beside them."""
+    sides = (
+        "table sides:\n    from rows\n    group by id\n"
+        "    select id, day = max(d), at = max(ts)\n"
+    )
+    tail = (
+        "    group by {0}.day\n"
+        "    select day = {0}.day, n = count({0}.id), latest = max(r.at)\n"
+    )
+
+    def emitted(name, body, entry):
+        return _emitted(tmp_path / name, "postgres", body, sides + entry)
+
+    body = "    from sides\n    let r = sides\n    full join r on sides.id == r.id\n"
+    public = emitted("full", body + tail.format("sides"), "query result:")
+    (blocker,) = public["blockers"]
+    assert blocker["suggestion"] == REFUSED_JOIN.format("FULL JOIN", AS_UNION)
+    entry, body = _union("sides", "sides", "{}.id == {}.id", ("id", "day", "at"))
+    public = emitted("beside", body + tail.format("l"), f"{entry}query result:")
+    assert [d["code"] for d in public["diagnostics"]] == ["PIE-S2333"]
+    public = emitted(
+        "later",
+        "    from joined\n    group by day\n"
+        "    select day, n = count(id), latest = max(at)\n",
+        f"{entry}table joined:\n{body}    select day = l.day, id = l.id, at = r.at\n"
+        "query result:",
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
+
+
+# Forms that only a project has, beside a refused JOIN: the lines before the body, what `r`
+# reads, a test in `where`, the SELECT and the project's own parts.
+PROJECT_ONLY = {
+    "imported name": (
+        'from "defs.pietto" import def twice\nquery result:',
+        "rows",
+        "",
+        "select a = twice(rows.id), b = r.ts",
+        {
+            "modules": {
+                "defs.pietto": "export def twice\n"
+                "def twice(x: Int | None) -> Int | None: return x + x\n"
+            }
+        },
+    ),
+    "header parameter": (
+        "query result(low: Int):",
+        "rows",
+        "rows.id > low",
+        "select b = r.ts",
+        {},
+    ),
+    "set operation": (
+        "table few:\n    from rows\n    select id, ts\n"
+        "table both:\n    union all few, few\nquery result:",
+        "both",
+        "",
+        "select b = r.ts",
+        {},
+    ),
+    "capture": (
+        "table later:\n    from rows\n    select id, ts\nquery result:\n"
+        "    let recent:\n        capture rows\n        from later\n"
+        "        where later.id == rows.id\n        select ts",
+        "recent",
+        "",
+        "select b = r.ts",
+        {},
+    ),
+    "relation read": (
+        "query result:\n    let counted:\n        from rows\n        select n = count()",
+        "rows",
+        "rows.id < scalar counted.n",
+        "select b = r.ts",
+        {},
+    ),
+    "distinct": ("query result:", "rows", "", "select distinct:\n        b = r.ts", {}),
+    "table function": (
+        "table days:\n    from generate_series(1, 3, 1) as n\n    select k = n\n"
+        "query result:",
+        "days",
+        "",
+        "select a = rows.ts, b = r.k",
+        {},
+    ),
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
+    tmp_path, target
+):
+    """No single file takes the source, so the hint must not send its reader there."""
+    test = "any(o.id == rows.id for o in s)"
+    refusals = {
+        "cross": (
+            "cross join r",
+            "CROSS JOIN",
+            "Write `inner join r on True`, which gives the same rows.",
+            "",
+        ),
+        "filter": (
+            f"where {test}\n    inner join r on True",
+            "filter before a JOIN",
+            WRITE_LAST,
+            test,
+        ),
+    }
+    if target == "postgres":
+        refusals["full"] = ("full join r on rows.id == r.{}", "FULL JOIN", AS_UNION, "")
+    for name, (entry, r, where, select, own) in PROJECT_ONLY.items():
+        if (target, name) == ("mysql", "table function"):
+            continue
+        if name == "header parameter":
+            own = {"environment": PARAMETERS[target]}
+        for kind, (join, refused, way, moved) in refusals.items():
+            # A query with a `let` block takes no `any(...)`, and a `let` with `capture`
+            # lines no FULL JOIN.
+            if moved and "    let " in entry or (name, kind) == ("capture", "full"):
+                continue
+            root = tmp_path / f"{name}_{kind}".replace(" ", "_")
+            key, read = ("k", ("k",)) if r == "days" else ("id", ("id", "ts"))
+            join = join.format(key)
+
+            def emitted(directory, join, *tests):
+                tests = " and ".join(filter(None, tests))
+                body = f"    from rows\n    let r = {r}\n    let s = rows\n    {join}\n"
+                body += f"    where {tests}\n" if tests else ""
+                return _emitted(
+                    directory, target, f"{body}    {select}\n", entry, **own
+                )
+
+            public = emitted(root, join, where)
+            assert _blockers(public) == [
+                ("PIE-B1003", "scalar_meaning_requires_field_projection")
+            ], (name, kind)
+            assert public["blockers"][0]["suggestion"] == REFUSED_JOIN.format(
+                refused, way
+            ), (name, kind)
+            assert not _file_emits(root, target), (name, kind)
+            if kind == "full":
+                tables, body = _union("rows", r, "{}.id == {}." + key, right_read=read)
+                tail = f"    where {where}\n" if where else ""
+                tail = f"{tail}    {select}\n".replace("rows.", "l.")
+                passed = _emitted(
+                    root / "way", target, body + tail, tables + entry, **own
+                )
+            else:
+                passed = emitted(root / "way", "inner join r on True", moved, where)
+            assert passed["status"] == "VERIFIED", (name, kind, passed["blockers"])
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_refused_filter_that_reads_a_header_parameter_becomes_a_join(
+    tmp_path, target
+):
+    """After the JOINs `any(...)` reads no header parameter, an earlier query takes none and
+    a query with a `let` block takes no `any(...)`, so the filter is a JOIN in a block: over
+    a source, a set operation and the rows of an earlier JOIN alike."""
+    own = {"environment": PARAMETERS[target]}
+    entry = "query result(low: Int):"
+    test = "o.id == {0}.id and o.id > low"
+    way = (
+        "A header parameter is available only in this query and its `let` blocks, beside"
+        " which `any(...)` is not available: write the filter, with any JOIN before it, in a"
+        " `let` block that this query reads with `from`, as {}."
+        " docs/project-package.md#a-filter-that-reads-a-header-parameter shows it."
+    )
+    ways = {
+        "": way.format("an `inner join` on the same test with `select distinct`"),
+        "not ": way.format(
+            "a `left join` on the same test that keeps the rows without a match"
+        ),
+    }
+
+    def hint(name, tables, body):
+        public = _emitted(tmp_path / name, target, body, tables + entry, **own)
+        (blocker,) = public["blockers"]
+        return blocker["suggestion"].split("through a JOIN. ")[1]
+
+    joined = "    let t = rows\n    left join t on rows.id == t.id\n"
+    for name, tables, side, before in (
+        ("source", "", "rows", ""),
+        ("set operation", TWICE, "both", ""),
+        ("earlier JOIN", "", "rows", joined),
+    ):
+        # The rows have no unique key, so an earlier query numbers them.
+        numbered = (
+            f"{tables}table numbered:\n    from {side}\n{before}    select:\n"
+            f"        id = {side}.id\n        ts = {side}.ts\n"
+            f"        i = row_number() window(order by {side}.id, {side}.ts)\n"
+        )
+        for negated, kind in product(ways, ("left", "right")):
+            root = f"{name} {negated}{kind}"
+            on = "    {1} join r on {0}.id == r.id\n    select a = {0}.ts, b = r.id\n"
+            assert (
+                hint(
+                    root,
+                    tables,
+                    f"    from {side}\n{LETS}{before}"
+                    f"    where {negated}any({test.format(side)} for o in s)\n"
+                    + on.format(side, kind),
+                )
+                == ways[negated]
+            ), root
+            join, rows, distinct = (
+                ("left", "        where o.id is None\n", "")
+                if negated
+                else ("inner", "", "distinct i = numbered.i, ")
+            )
+            public = _emitted(
+                tmp_path / f"{root} way",
+                target,
+                "    from kept\n    let r = rows\n" + on.format("kept", kind),
+                f"{numbered}{entry}\n    let kept:\n        from numbered\n"
+                f"        let o = rows\n        {join} join o on {test.format('numbered')}\n"
+                f"{rows}        select {distinct}id = numbered.id, ts = numbered.ts",
+                **own,
+            )
+            assert public["status"] == "VERIFIED", (root, public["blockers"])
+    head, on = f"    from rows\n{LETS}", "join r on rows.id == r.id"
+    tail = "    select a = rows.ts, b = r.id\n"
+    # A JOIN before the filter moves with it, so a header parameter of its `on` counts too.
+    assert (
+        hint(
+            "before",
+            "",
+            f"{head}    left {on} and r.id > low\n"
+            "    where any(o.id == rows.id for o in s)\n"
+            f"    right join s on rows.id == s.id\n{tail}",
+        )
+        == ways[""]
+    )
+    # A second filter, which reads no parameter, stands beside no `let` block.
+    seen = "any(o.d == rows.d for o in r)"
+    assert hint(
+        "two filters",
+        "",
+        f"{head}    where any({test.format('rows')} for o in s) and {seen}\n"
+        f"    left {on}\n{tail}",
+    ) == (ways[""] + probe.BESIDE_ANY)
+    public = _emitted(
+        tmp_path / "two filters way",
+        target,
+        "    from kept\n    let r = rows\n    left join r on kept.id == r.id\n"
+        "    select a = kept.ts, b = r.id\n",
+        f"table numbered:\n    from rows\n    let r = rows\n    where {seen}\n"
+        "    select:\n        id\n        ts\n"
+        "        i = row_number() window(order by rows.id, rows.ts)\n"
+        f"{entry}\n    let kept:\n        from numbered\n        let o = rows\n"
+        f"        inner join o on {test.format('numbered')}\n"
+        "        select distinct i = numbered.i, id = numbered.id, ts = numbered.ts",
+        **own,
+    )
+    assert public["status"] == "VERIFIED", public["blockers"]
+    # What the hints say of `any(...)`.
+    block = f"{entry}\n    let few:\n        from rows\n        where id > low\n        select id"
+    for name, declared, where, code in (
+        ("after", entry, f"any({test.format('rows')} for o in s)", "PIE-S2355"),
+        ("beside", block, "any(o.id == rows.id for o in s)", "PIE-S2334"),
+    ):
+        body = f"{head}    left {on}\n    where {where}\n{tail}"
+        public = _emitted(tmp_path / name, target, body, declared, **own)
+        assert code in [d["code"] for d in public["diagnostics"]], name
 
 
 @pytest.mark.parametrize("target", ["postgres", "mysql"])

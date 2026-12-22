@@ -999,7 +999,8 @@ input names are checked against the contract's relation names right after
 [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md#execute-api). On
 `sqlite_file` the path (`PIE-R1002` `EXECUTION_ACCESS`), `isolation` and
 `limits` are checked after the binding, and then the platform and SQLite
-build (`PIE-R2002` `SQLITE_BUILD`); `execute()` opens no file
+build (`PIE-R2002` `SQLITE_BUILD`, whose text names the measured build and
+says that the driver and PyArrow are not involved); `execute()` opens no file
 ([SQLite project mode](spec/sqlite-project-v1.md#request)). Neither of these
 two routes refuses a result for its width: `PIE-R1004` `LIMIT` for a result
 wider than one batch covers only the PostgreSQL and MySQL routes.
@@ -1220,7 +1221,12 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
 - `values` and `parameters` are independent: a `bind-safe` query takes both.
 - Every route binds them the same way: `postgres_rows` and `postgres_adbc`
   send one `$n` per parameter, `mysql_rows` one `?` per read, in the order the
-  artifact's `parameter_uses` give.
+  artifact's `parameter_uses` give. PostgreSQL project SQL numbers each `$n`
+  in the order the SQL first writes the parameter (its `server_index` in
+  `parameter_uses`), not in header order: for `query q(d0: Date, d1: Date):`
+  with `where day < d1 and day >= d0`, `$1` is `d1`. `execute()` binds by name, so this
+  matters only to a caller that runs the emitted SQL with its own driver,
+  who binds by `server_index`.
 
 All of these checks run in `execute()`, before any connection.
 

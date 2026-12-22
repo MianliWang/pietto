@@ -878,7 +878,7 @@ def test_an_unnest_field_that_is_no_typed_collect_output_reports_once(
                     "PIE-S2333",
                     10,
                     1,
-                    "Project relation semantic completion is unavailable: parent",
+                    "Project relation semantic completion is unavailable: parent; a None output has no type in a project: select a typed value that may be None instead, such as `x if test else None` with a typed `x`, or a field of a typed VALUES let",
                 )
             ],
         ),

@@ -3233,9 +3233,11 @@ pub fn build_stage(
         "project_sql_emission_aggregation.value_column",
     );
     let _frame = crate::frames::enter("build_stage");
-    use crate::_project::project_sql_emission_ast::{RowColumn, problem};
+    use crate::_project::project_sql_emission_ast::{RowColumn, hinted_problem, problem};
     use crate::_project::project_sql_emission_contract::Blocker;
+    use crate::_project::project_sql_emission_joins::beside_any;
     use crate::_project::project_sql_emission_results::PortObject;
+    use crate::_project::project_sql_emission_suggestions::named_way;
     use crate::py::StageColumnOrNestedRead as Read;
     let plan = request
         .plan()
@@ -3410,8 +3412,18 @@ pub fn build_stage(
         let location = Some(ast.get(item).span.clone());
         let refused =
             |(code, detail): (&str, &str)| problem(code, detail, &value.r#ref, location.clone());
-        let fail =
-            |code: &str, detail: &str| Err(problem(code, detail, &value.r#ref, location.clone()));
+        let fail = |code: &str, detail: &str| {
+            // A total's own way, where it goes through a `let` block.
+            let way = named_way(code, detail, family)
+                .filter(|way| way.contains("`let` block"))
+                .zip(value.arguments.first())
+                .map(|(way, argument)| {
+                    let at = usize::try_from(argument.position).expect("a position");
+                    way + beside_any(&plan, plan.expressions[at].site().owner(), None)
+                });
+            let place = location.clone();
+            Err(hinted_problem(code, detail, &value.r#ref, place, way))
+        };
         let arguments = plan_aggregation::arguments(ast, &value.source)
             .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
         if function.as_deref() == Some("count_distinct") && arguments.len() > 1 {

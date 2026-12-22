@@ -411,6 +411,10 @@ single-file command reports each one as a PIE-S2708 WARNING (`Module import
 is resolved only by check --project ROOT, in a schema_version = 2 project`),
 so an editor can check one module file alone, and a LEGACY_FLAT project check
 reports each one as a PIE-S2708 ERROR that asks for `schema_version = 2`.
+In a single file a name that only an import gives is unknown, such as PIE-S2301
+for a relation. A project message that says to emit from a single file
+therefore says what a single file refuses: a source that reads an imported
+name, or has one of the project-only forms above, has no such way.
 
 A single-file table or query can use `select distinct` on direct columns
 of one typed source. PostgreSQL, MySQL and SQLite admit `Int`, `Bool` and
@@ -1660,7 +1664,13 @@ Use these forms without a JOIN, grouping, windows, DISTINCT or a scalar
 prove that every intermediate fits a signed 64-bit
 integer. On the other three targets, overflow can fail the statement.
 Ascending keys put NULL first on MySQL and last on the other three targets.
-Descending reverses this. For a stable order, end with a unique tie-breaker.
+Descending reverses this. To put NULL last on MySQL, order by the test
+first: `order by x is None, x` in a single file, or in a project
+`let missing = x is None` with `order by missing, x` (a project refuses the
+test written as the key with PIE-B1003 `order_expression_requires_established_port`).
+A grouped query takes neither form (PIE-S2321): order its rows in a query
+that reads it with `from`. For a stable order, end with a unique
+tie-breaker.
 
 For other SELECT outputs besides selected window results, without JOIN inputs
 `check --project` accepts such a key and `emit-sql --project` blocks the table
@@ -2600,9 +2610,10 @@ lost rows or failed with error 1030 even in memory. A project writes a FULL
 JOIN as a set operation of its own
 ([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
 relation with a `sum` window in a derived table that MySQL computes for each
-read, and counts every relation with an output that reads another relation as
-stored. A single file writes a FULL JOIN as a derived table inside the SQL of
-its relation, which MySQL merges unless it has one of the forms above; to MySQL
+read, and counts as stored every relation with an `any(...)` or another
+subquery in an output, over a source or a relation. A single file writes a
+FULL JOIN as a derived table inside the SQL of its relation, which MySQL
+merges unless it has one of the forms above; to MySQL
 no column of that derived table is a constant, also one that holds a constant
 ([Relations of a file on MySQL](#relations-of-a-file-on-mysql)). On MySQL, a
 statement that reads a stored relation twice, as both arms of a FULL JOIN do or
@@ -4176,7 +4187,7 @@ as that enum or shape where operands need one type or family (a comparison,
 inclusive comparison chains, an `in` list, `coalesce`, `nullif` and a conditional's branches),
 and an alias of an enum as the enum for an aggregate argument too: with
 `type Phase = Status`, `count` of a `Phase` field is PIE-S2314 as
-`count` of a `Status` field is (`got Phase`), and a `Phase` field compares
+`count` of a `Status` field is (`got Phase (Status)`), and a `Phase` field compares
 with a `Status` field.
 
 A `Decimal` multiplied by an `Int`, in either order, keeps the Decimal's
@@ -4306,7 +4317,13 @@ not specified here. Single-file MySQL emits `Int / 1` as `DIV 1` and fails
 the smallest `Int` `DIV 1` with error 1690, where PostgreSQL returns the
 value. Division with a `Decimal` operand is not specified yet: it
 has no result type and emits a bare `/`, so each target applies its own
-numeric division. The quotient is still a number, as are arithmetic over it
+numeric division (on MySQL with `div_precision_increment` more decimal
+places than the dividend, 4 by default; see `avg` under
+[Aggregates](#aggregates-and-grouping)). A project gives such a quotient
+no type, so its relation is PIE-S2333, whose message names the division and
+the way to it: a single file emits it, but a quotient that reads an aggregate,
+such as `sum(a) / sum(b)`, only in a query that reads the aggregates from an
+earlier one. The quotient is still a number, as are arithmetic over it
 and numbers, `abs` of it and a `coalesce`, `nullif` or conditional of such
 numbers, where a `None` takes their type, also through a `let` name (a
 column of another relation that holds one is of unknown type there), so a use
@@ -4590,9 +4607,8 @@ relation's aggregate blockers. A set operation's own deduplication
 column) is not refused; it was not run on a database. MySQL returns
 `<=>` grouped or deduplicated as a 4-byte `INT`, not the declared
 `my_signed_bool`. PostgreSQL emits both. A WHERE after a JOIN
-admits no built-in call yet, so there `same_value` is PIE-B1003, as
-`contains` is, with `scalar_projection_requires_later_slice` and
-`join_shape_not_admitted_in_slice7`.
+admits no built-in call yet, so there `same_value` is PIE-B1003
+`join_shape_not_admitted_in_slice7` at the call, as `contains` is.
 
 In a JOIN `on`, a project emits `same_value` (since `0.1.12`,
 [its note](release-notes-archive.md#null-safe-same_value-in-a-project-join-on)) only in the
@@ -4647,12 +4663,13 @@ neighbours (D77.77).
 `same_value` there admits one field of each side only, an exception to
 `same_value` being admitted where `==` is. Every other `same_value` in an
 `on` keeps its `0.1.11` refusal, PIE-B1003 `match_condition_not_in_row_domain`
-beside `scalar_projection_requires_later_slice` and
-`join_shape_not_admitted_in_slice7`: a FULL JOIN, `any(...)` before a later
+beside `join_shape_not_admitted_in_slice7` at the call: a FULL JOIN, `any(...)` before a later
 JOIN, a literal, computed or same-side operand, a `Bool`, an operand
 declared non-null, another width, precision or type on either side, a
 source with another field or a declared key, any other SELECT, and every
-other clause, JOIN or query beside it. A statement of the emitted forms
+other clause, JOIN or query beside it. Outside a FULL JOIN, tests for `None`
+[stand in for the call there](project-package.md#a-form-beside-a-join). A
+statement of the emitted forms
 that emission refuses for another reason, such as an output label past 256
 characters, an identifier too long for the target or a resource limit,
 reports the whole list `0.1.11` reports for it too (rule two, D77.37),
@@ -4977,8 +4994,9 @@ be `now()` (PIE-S2387, the generic text).
 
 In a single file the existing SELECT limits stand: a grouped query cannot
 select a computed expression, so `t = now()` beside `group by k` is PIE-S2319
-(`Grouped scalar projection expressions are not supported yet`), and an
-aggregate takes a direct field, so `max(now())` is PIE-S2315.
+(`Grouped scalar projection expressions are not supported yet; ...`, which
+names a later query without `group by`), and an aggregate takes a direct
+field, so `max(now())` is PIE-S2315.
 
 `coalesce` requires at least two same-canonical-type arguments. D-12 permits
 an always-null numeric argument of another numeric type;
@@ -5001,8 +5019,8 @@ of another type, including `Float`, and the null literal are PIE-S2105. An
 operand of unknown type stays unknown; an error in that operand is reported
 without an additional conversion error. An unsupported `Float` conversion
 reports `Invalid cast from SOURCE to Float: only Int-to-Float conversion is
-supported; write Float(expression)`; an unsupported `Text` conversion reports
-the corresponding Int-to-Text and `Text(expression)` wording. No other
+supported`, and one of a `Decimal` `no conversion from Decimal exists`; an
+unsupported `Text` conversion reports the corresponding Int-to-Text wording. No other
 primitive conversion is introduced. A constructor call with other than one
 argument is PIE-S2104 (`Invalid arguments for constructor Float: expected 1,
 got N` or `Invalid arguments for constructor Text: expected 1, got N`). A local
@@ -6558,6 +6576,50 @@ counts the non-null results of the call. A joined `let t = lower(r.label)`
 with `count(t)` still fails the site check. MySQL checks signed integer
 operations inside the aggregate by the same rules as row arithmetic.
 
+The argument of `sum` and `avg`, once `let` names and `def` calls are
+written in place, is a field, or fields joined by `+`, `-`, `*` and unary
+signs, of an `Int`, `Float` or `Decimal` type; a number literal (or an `Int`
+or `Float` parameter) may join them only where the result is `Int` or
+`Float`. Outside a window, every other argument of a numeric type is
+PIE-S2315, whose message states this rule; an argument of another type, such
+as `sum(day)` or `sum(lower(name))`, is PIE-S2314, and an aggregate window
+keeps its own argument rules: `sum(p * 2) window(...)` of a `Decimal` `p` is
+PIE-S2104, in a single file and a project, and a project's window aggregate
+takes only a direct field, so there `sum(qty * 2) window(...)` of an `Int`
+`qty` is PIE-S2103.
+So with `Decimal` fields `p` and `d`, `sum(p * (1 - d))` is PIE-S2315, and
+each of these passes `check` instead: the same algebra over fields alone,
+`sum(p - p * d)`; a `def` over the fields, `def net(p: Decimal, d: Decimal)
+-> Decimal: return p - p * d` with `sum(net(p, d))`; or `rev = p * (1 - d)`
+selected in one query and `sum(rev)` in another that reads it with `from`.
+Single files emit all three; PostgreSQL projects emit the third and refuse
+the first two with PIE-B1004 `decimal_aggregate_range_proof_missing`, and
+MySQL projects refuse all three with PIE-B1003
+`decimal_direct_source_operands_required`. The message names the first two
+ways only for such algebra; for another argument with a type, such as
+`sum(qty / 2)` or `sum(len(name) * 2)`, it names the staged column alone,
+and it reads a `let` name in the argument as its value, so `let t = price /
+qty` with `avg(t)` gets the message of `avg(price / qty)`. An argument whose
+`/` reads a `Decimal` has no result type, so neither it nor a column that
+stages it can be summed or averaged yet, and its PIE-S2315 says so. Another
+argument without a type, such as `sum(f / 2 * p)` of a `Float` `f` and a
+`Decimal` `p`, or `sum(p if flag else 0)`, whose branches are `Decimal` and
+`Int`, gets the cause that PIE-S2105 names outside an aggregate, and the
+message says that no sum of it exists yet. A
+generator's conditional sum adds an `Int` field (PIE-S2314 otherwise); for a
+`Float` or `Decimal` one, select `v = x if test else None` in one query and
+`sum(v)` in another that reads it, which skips the None rows. PIE-S2315
+names that staged column for `sum(x if test else None)` of any type, also
+over a source without a shape, where a generator reads no field
+(PIE-S2334), since a MySQL single file emits no generator sum of a field
+(`sum(o.v for o in group if ...)`; a conditional count, `sum(1 for o in
+group if ...)`, it emits); a conditional with another `else`, such as
+`sum(qty if test else 0)` of an `Int` `qty`, stages as written, since a sum of
+only zeros is 0 where a sum of only None rows is None. A `Float` or `Decimal`
+`x if test else 0` has no type, since its branches differ, so it has no way
+past PIE-S2315 as written; a `Float` one written `x if test else 0.0` has a
+type and stages.
+
 Single-file `emit-sql` renders `sum` without a cast except for PostgreSQL
 `sum(Int)`, which emits the checked `int8` input and result casts above. Its
 result is a nullable signed-64-bit `Int`; a sum outside that range, including
@@ -6566,7 +6628,13 @@ returning an exact out-of-range `numeric`. PostgreSQL may raise that error
 while planning or execution; Pietto makes no error-timing guarantee. `sum`
 over `Float` or `Decimal` remains target-native, and MySQL `sum(Int)` remains
 its target-native DECIMAL form. `avg` remains without a cast except over
-`Int`. `avg(Int)` is a `Float` average on both
+`Int`. A MySQL `avg` of a `Decimal`, like a MySQL division with a `Decimal`
+operand, keeps `div_precision_increment` more decimal places than its
+argument: 4 by default, so the average of `0.01`, `0.01` and `0.02` is
+`0.013333` where PostgreSQL gives `0.01333333333333333333`.
+`SET SESSION div_precision_increment = 30`, its largest value, gives at least
+PostgreSQL's 20 places here. The `mysql_rows` route sets only the session's
+time zone and transaction, so it runs with the server's setting. `avg(Int)` is a `Float` average on both
 targets: as in project SQL, its argument is cast before averaging (PostgreSQL
 `AVG(CAST(x AS double precision))`, MySQL `AVG(CAST(x AS DOUBLE))`), so the
 target returns a binary64 average instead of its own decimal one.

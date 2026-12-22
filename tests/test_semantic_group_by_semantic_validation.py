@@ -116,7 +116,44 @@ def test_non_grouped_plain_projection_is_rejected_with_unknown_schema_field() ->
     result = check(source)
 
     assert _errors(result) == [
-        ("PIE-S2318", "Grouped projection is not a GROUP BY key: customer_id"),
+        (
+            "PIE-S2318",
+            "Grouped projection is not a GROUP BY key: customer_id; add customer_id to `group by`",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "hint"),
+    [
+        # `max` takes a number, a Date or a Timestamp: the hint names it only then.
+        (
+            "amount",
+            "add amount to `group by`, or select an aggregate of it, such as `max(amount)`",
+        ),
+        (
+            "price",
+            "add price to `group by`, or select an aggregate of it, such as `max(price)`",
+        ),
+        ("customer_id", "add customer_id to `group by`"),
+        ("region", "add region to `group by`"),
+    ],
+)
+def test_non_grouped_field_hint_names_max_only_for_a_type_max_takes(
+    field: str, hint: str
+) -> None:
+    source = (
+        SOURCE_PREFIX + "table grouped_orders:\n"
+        "    from orders\n"
+        "    group by:\n"
+        "        status\n"
+        "    select:\n"
+        f"        {field}\n"
+        "        total = count()\n"
+    )
+
+    assert _errors(check(source)) == [
+        ("PIE-S2318", f"Grouped projection is not a GROUP BY key: {field}; {hint}")
     ]
 
 
@@ -200,13 +237,18 @@ def test_unsupported_grouped_order_by_items_emit_s2321(order_item: str) -> None:
     [
         (
             "    select:\n        kind\n        name\n        n = count()\n",
-            ("PIE-S2318", "Grouped projection is not a GROUP BY key: name", 7, 9),
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: name; add name to `group by`",
+                7,
+                9,
+            ),
         ),
         (
             "    select:\n        kind\n        u = lower(name)\n        n = count()\n",
             (
                 "PIE-S2319",
-                "Grouped scalar projection expressions are not supported yet",
+                "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
                 7,
                 13,
             ),
@@ -331,8 +373,7 @@ def test_duplicate_group_key_over_a_source_without_a_shape_is_refused() -> None:
             "revenue = sum(1)",
             (
                 "PIE-S2315",
-                "Aggregate function sum requires a direct field argument; "
-                "expression arguments are not supported yet",
+                "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; select the expression under a name in one query and `sum` that name in another that reads it with `from`",
             ),
         ),
         (

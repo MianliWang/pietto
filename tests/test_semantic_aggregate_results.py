@@ -520,21 +520,21 @@ def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
         (
             "PIE-S2314",
             "Aggregate function count expects concrete non-Any field argument, "
-            "got Whatever",
+            "got Whatever (Any)",
             12,
             21,
         ),
         (
             "PIE-S2314",
             "Aggregate function count_distinct expects Bool, Int, Float, Decimal, "
-            "Text, Date, Timestamp, or UUID field argument, got Blob",
+            "Text, Date, Timestamp, or UUID field argument, got Blob (Bytes)",
             15,
             22,
         ),
         (
             "PIE-S2314",
             "Aggregate function max expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Doc",
+            "Timestamp field argument, got Doc (Json)",
             16,
             23,
         ),

@@ -518,11 +518,11 @@ def test_count_of_an_enum_alias_is_refused_as_count_of_the_enum(
         "Text, Date, Timestamp, or UUID field argument, got "
     )
     assert facts(aliased=True) == (
-        ("PIE-S2314", count + "Phase", 15, 13),
-        ("PIE-S2314", count + "Stage", 22, 13),
-        ("PIE-S2314", count_distinct + "Phase", 23, 13),
-        ("PIE-S2314", count + "Stage", 28, 13),
-        ("PIE-S2314", count + "Phase", 37, 13),
+        ("PIE-S2314", count + "Phase (Status)", 15, 13),
+        ("PIE-S2314", count + "Stage (Phase)", 22, 13),
+        ("PIE-S2314", count_distinct + "Phase (Status)", 23, 13),
+        ("PIE-S2314", count + "Stage (Phase)", 28, 13),
+        ("PIE-S2314", count + "Phase (Status)", 37, 13),
     )
     assert facts(aliased=False) == (
         ("PIE-S2314", count + "Status", 15, 13),

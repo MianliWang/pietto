@@ -72,9 +72,10 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
     assert diagnostics == ()
 
     for expression, operator, detail in (
-        ("score + price", "+", _DECIMAL_FLOAT),
-        ("price - score", "-", _DECIMAL_FLOAT),
-        ("price * score", "*", _DECIMAL_FLOAT),
+        # Beside a Float that is no literal, no Int rewrite exists.
+        ("score + price", "+", _DECIMAL_FLOAT_VALUE.format("Float", "Decimal")),
+        ("price - score", "-", _DECIMAL_FLOAT_VALUE.format("Decimal", "Float")),
+        ("price * score", "*", _DECIMAL_FLOAT_VALUE.format("Decimal", "Float")),
         (
             "status + status",
             "+",
@@ -138,7 +139,15 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
                 )
 
 
-_DECIMAL_FLOAT = "a Decimal does not mix with a Float in `+`, `-` or `*`"
+_DECIMAL_FLOAT = (
+    "a Decimal does not mix with a Float in `+`, `-` or `*`, here {} and {}; there is "
+    "no Decimal literal: rewrite the algebra with Int numbers, such as "
+    "`x * 10000 > y` for `x > y * 0.0001`"
+)
+_DECIMAL_FLOAT_VALUE = (
+    "a Decimal does not mix with a Float in `+`, `-` or `*`, here {} and {}; no form "
+    "mixes a Decimal with a Float today, and neither converts to the other"
+)
 _INT_DIVISION = (
     "PIE-S2106",
     "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
@@ -198,18 +207,29 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
         assert value.nullability == "unknown"
         assert diagnostics == ()
 
-    for expression, operator in (
-        ('amount == "x"', "=="),
-        ("active < amount", "<"),
-        ("created_at != 1", "!="),
-        ('1 <= amount <= "z"', "between"),
+    number = "compare a number with a number, such as an unquoted literal"
+    for expression, operator, got in (
+        ('amount == "x"', "==", f"Int and Text; {number}"),
+        (
+            "active < amount",
+            "<",
+            "Bool and Int; compare two values of one type; in a JOIN `on`, match "
+            "keys of one type",
+        ),
+        (
+            "created_at != 1",
+            "!=",
+            "Timestamp and Int; write the literal in the other operand's type",
+        ),
+        ('1 <= amount <= "z"', "between", f"Int and Text; {number}"),
     ):
         value, diagnostics = expression_facts(expression)
         assert value.kind == "unknown"
         assert diagnostics == (
             (
                 "PIE-S2105",
-                f"Invalid operands for operator {operator}: expected comparable operands",
+                f"Invalid operands for operator {operator}: expected comparable "
+                f"operands, got {got}",
             ),
         )
 
@@ -288,7 +308,13 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
             "numeric operands; use `concat(...)` to join Text values",
         ),
         ("None - active", "-", "numeric operands"),
-        ("order_date * None", "*", "numeric operands"),
+        (
+            "order_date * None",
+            "*",
+            "a Date takes no arithmetic, and no Date difference or interval exists; "
+            "read its parts with year, month, day or date_trunc, or move it by months "
+            "with add_months",
+        ),
         ("None / status", "/", "numeric operands"),
     ):
         value, diagnostics = expression_facts(expression)
@@ -296,7 +322,12 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         assert diagnostics == (
             (
                 "PIE-S2105",
-                f"Invalid operands for operator {operator}: expected {expected}",
+                f"Invalid operands for operator {operator}: "
+                + (
+                    expected
+                    if expected.startswith("a Date")
+                    else f"expected {expected}"
+                ),
             ),
         ), expression
 
@@ -628,7 +659,7 @@ def test_type_alias_operands_read_as_their_base_type() -> None:
     refused = ("unknown", "<unknown>", unknown)
     for expression, operator, detail in (
         ("amount % 2", "%", "expected Int operands"),
-        ("1.0 + amount", "+", _DECIMAL_FLOAT),
+        ("1.0 + amount", "+", _DECIMAL_FLOAT.format("Float", "Decimal")),
         ("doc + 1", "+", "expected numeric operands"),
         ("flag + 1", "+", "expected numeric operands"),
         ("age and flag", "and", "expected Bool operands"),

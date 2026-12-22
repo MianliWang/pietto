@@ -725,7 +725,7 @@ def test_fanout_messages_are_the_project_cause_clause(
     names = tuple(query for query, _, _ in _SAME_REMEDY)
     assert tuple(clauses) == names
     for query, joins, remedy in _SAME_REMEDY:
-        message = _clause(joins, remedy)
+        message = _repeated(joins, remedy)
         assert clauses[query] == "a" + message[1:]
         single = _repeated(joins, _SINGLE_REMEDY.get(query, remedy))
         assert {item.message for item in fanout.fanout(query)} == {single}
@@ -893,7 +893,7 @@ def _unmatched_key(join: str, binding: str) -> str:
 
     return (
         "Project relation semantic completion is unavailable: q "
-        f"(a{_clause(join, _match(binding))[1:]})"
+        f"(a{_repeated(join, _match(binding))[1:]})"
     )
 
 

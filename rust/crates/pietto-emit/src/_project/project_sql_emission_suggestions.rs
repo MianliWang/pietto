@@ -6,6 +6,7 @@ use pyvalue::json::{Key, Value};
 use crate::_project::project_sql_emission_ast::PREMISE_VALUES;
 use crate::_project::project_sql_emission_contract::{CODES, RELEASES};
 use crate::_project::project_sql_emission_windows as windowing;
+use pietto_project_core::_project::project_completed_semantics::SINGLE_FILE;
 
 fn lookup<'a>(table: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
@@ -629,6 +630,63 @@ pub const _ACTIONS: &[(&str, &str)] = &[
 /// py: `_project/project_sql_emission_suggestions.py:506`
 pub const _MYSQL_SUM_INT: &str = "On MySQL, the project sum(Int) forms that emit are listed in docs/language.md#mysql-project-sumint-forms.";
 
+/// The conditional sum that MySQL has no range proof for, in the queries that it checks at run time.
+pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in three queries or `let` blocks: select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`";
+
+/// The way past a B1003, B1004 or B1005 refusal of a project, in user words. Another code with these
+/// details keeps its general action.
+pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String> {
+    let owner = match detail {
+        "decimal_aggregate_range_proof_missing" | "sum_int_aggregate_range_proof_missing" => {
+            "PIE-B1004"
+        }
+        "decimal_comparison_parameter_conflict" => "PIE-B1005",
+        _ => "PIE-B1003",
+    };
+    if code != owner {
+        return None;
+    }
+    let one_source = if family == "mysql" {
+        " and in a query that reads one source with no clause but `where`"
+    } else {
+        ""
+    };
+    let way = match detail {
+        "comparison_type_pair_not_admitted" => format!(
+            "Compare two values of one type and carrier. In place of a Text or number literal beside a Date \
+             or Decimal field, read a header parameter of the field's type, such as `query q(since: \
+             Date):` with `where shipped >= since`, outside `any(...)`{one_source}; otherwise, \
+             {SINGLE_FILE}."
+        ),
+        "decimal_comparison_parameter_conflict" => format!(
+            "A project compares only Decimals of one precision and scale. Declare a header parameter with \
+             those of its field; otherwise, {SINGLE_FILE}."
+        ),
+        "decimal_aggregate_range_proof_missing" if family == "mysql" => format!(
+            "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \
+             with a non-null unique Int key and no `where`, `group by` or JOIN, where it can prove that the \
+             total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. Do not invent a range in the \
+             contract."
+        ),
+        // `decimal_sum_parameters` adds 19 digits to the field's own, within 65.
+        "decimal_aggregate_range_proof_missing" => format!(
+            "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
+             most 46, and no Decimal avg. Select a computed argument as a column of an earlier query or \
+             `let` block and sum that column where its precision is at most 46; otherwise, {SINGLE_FILE}. \
+             Do not invent a range in the contract."
+        ),
+        // PostgreSQL emits every Int sum, and a MySQL single file no conditional one.
+        "sum_int_aggregate_range_proof_missing" if family == "mysql" => format!(
+            "The compiler cannot prove that this Int total fits a signed 64-bit result. Write `sum(qty)` as \
+             `sum(qty * 1)`, which MySQL checks at run time, and {MYSQL_CONDITIONAL_SUM}. The test may \
+             read a header parameter; a summed value such as `qty + low` may not. Do not invent a range \
+             in the contract. {_MYSQL_SUM_INT}"
+        ),
+        _ => return None,
+    };
+    Some(way)
+}
+
 /// py: `_project/project_sql_emission_suggestions.py:512`
 pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> String {
     if lookup(CODES, code).is_none() || !matches!(family, None | Some("postgres" | "mysql")) {
@@ -639,7 +697,13 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
         None => &["postgres", "mysql"],
         Some(family) => &[family],
     };
-    let hints: Vec<Option<String>> = families.iter().map(|t| _specific_hint(detail, t)).collect();
+    let hints: Vec<Option<String>> = families
+        .iter()
+        .map(|t| {
+            // A refusal without a family (a DuckDB or SQLite fallback) keeps the shared action.
+            _specific_hint(detail, t).or_else(|| family.and_then(|_| named_way(code, detail, t)))
+        })
+        .collect();
     if hints.iter().all(Option::is_some) {
         let hints: Vec<String> = hints.into_iter().flatten().collect();
         if hints.iter().all(|hint| *hint == hints[0]) {

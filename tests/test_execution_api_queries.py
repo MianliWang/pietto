@@ -130,7 +130,7 @@ def test_a_mysql_bundle_loads_the_spaced_text_it_was_compiled_with(tmp_path):
         emission_contract="contract.json",
         literal_policy="bind-safe",
     )
-    assert json.loads(query.emission)["sql"].count("CAST( ? AS SIGNED)") == 1
+    assert json.loads(query.emission)["sql"].count("CAST( ? AS SIGNED)") == 1  # pyright: ignore[reportArgumentType]
     loaded = load(execution.export_bundle(query))
     assert loaded.origin == "bundle" and facts(loaded) == facts(query)
     assert loaded.parameters == query.parameters

@@ -166,7 +166,8 @@ def test_emit_sql_rejects_comparison_between_type_families(
     assert captured.out == ""
     assert captured.err == (
         f"{path}:8:11 PIE-S2105 error: Invalid operands for operator ==: "
-        "expected comparable operands\n"
+        "expected comparable operands, got Bool and Int; write the literal in the "
+        "other operand's type\n"
     )
 
 

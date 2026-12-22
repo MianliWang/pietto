@@ -955,7 +955,8 @@ DECLARATION_DIAGNOSTICS = {
             "a.pietto",
             18,
             12,
-            "Invalid operands for operator >: expected comparable operands",
+            "Invalid operands for operator >: expected comparable operands, got Text "
+            "and Int; compare a Text with a Text, such as a quoted literal",
         ),
         (
             "PIE-S2402",

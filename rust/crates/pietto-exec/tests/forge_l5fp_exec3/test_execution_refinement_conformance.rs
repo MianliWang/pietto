@@ -15,6 +15,7 @@ use pietto_exec::_project::project_refinement_verification::{
 };
 use pietto_exec::py::SelectOrSetQuery;
 use pietto_results::_project::project_result_output::{Column, source_read_columns};
+use pyvalue::hashlib::sha256_hexdigest;
 
 use super::common::{
     copy_native, copy_query, copy_unit, keys, refined_of, render_of, rewrite_cte, select_of,
@@ -385,6 +386,44 @@ fn test_mysql_nullable_join_input_retains_bijective_materialization() {
         assert!(select_of(cte).expect("a Select").distinct);
         let damaged = rewrite_cte(&query, position, with_select(cte, |s| s.distinct = false));
         assert_py_err!(verify_refinement(&damaged), ["ValueError"]);
+    }
+}
+
+/// The refined statement of a MySQL DISTINCT set whose column may be NULL, against 0.2.3's by its
+/// SHA-256 (RG-P49-2): a UNION is a UNION ALL, an INTERSECT or EXCEPT reads the column through
+/// `CASE WHEN (TRUE)`, and the set's one reader takes DISTINCT.
+#[test]
+fn test_mysql_distinct_sets_with_a_nullable_column_beside_0_2_3() {
+    let (bare, through) = (
+        "SELECT `s`.`k` AS `k` ",
+        "SELECT CASE WHEN (TRUE) THEN `s`.`k` ELSE NULL END AS `k` ",
+    );
+    for (case, older, now, digest) in [
+        (
+            "union_distinct",
+            " UNION DISTINCT ",
+            " UNION ALL ",
+            "2cab5abd6ca506f5dee6f69e40dff05cd1140f8f08b90fae861c7c48470231fb",
+        ),
+        (
+            "intersect_distinct",
+            bare,
+            through,
+            "762f5710e42978aebb3ac0acca94b4eecd1c9c1ee608a125a76096dbfaaaa40f",
+        ),
+        (
+            "except_distinct",
+            bare,
+            through,
+            "c85333f794425362fd482312783fb77e17db536d8e400b5e95c966b1d9f65266",
+        ),
+    ] {
+        let (artifact, query) = refined_of(&format!("rows/S_set_forms/{case}/mysql"), 1);
+        let sql = String::from_utf8(render_of(&query.statement, &artifact).sql).expect("UTF-8");
+        assert!(sql.contains(now), "{sql}");
+        assert_eq!(sql.matches("SELECT DISTINCT ").count(), 1, "{sql}");
+        let undone = (sql.replace(now, older)).replace("SELECT DISTINCT ", "SELECT ");
+        assert_eq!(sha256_hexdigest(undone.as_bytes()), digest, "{sql}");
     }
 }
 

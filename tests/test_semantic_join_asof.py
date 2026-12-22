@@ -310,7 +310,9 @@ _REFUSED = {
     "cross_family": (
         "asof left join price on {KEY} and orders.region >= price.valid_from",
         "PIE-S2105",
-        "Invalid operands for operator >=: expected comparable operands",
+        "Invalid operands for operator >=: expected comparable operands, got Text "
+        "and Timestamp; compare two values of one type; in a JOIN `on`, match keys "
+        "of one type",
     ),
     "unknown_earlier": (
         "asof left join price on orders.nope == price.product_id and {TIME}",
@@ -731,7 +733,11 @@ _VALUES_TYPE = (
     "VALUES column type must be Bool, Int, Float or Text, optionally followed by "
     "'| None'.",
 )
-_CROSS = ("PIE-S2105", "Invalid operands for operator {}: expected comparable operands")
+_CROSS = (
+    "PIE-S2105",
+    "Invalid operands for operator {}: expected comparable operands, got Int and "
+    "Timestamp; compare two values of one type; in a JOIN `on`, match keys of one type",
+)
 
 
 @pytest.mark.parametrize(
@@ -846,7 +852,7 @@ def test_a_project_refuses_an_aggregate_over_an_asof_join(tmp_path: Path) -> Non
             "PIE-S2333",
             "Project relation semantic completion is unavailable: q (an aggregate "
             "may read rows repeated by JOIN price; use `any(...)` for an input that "
-            "only filters rows, or aggregate in a separate query first)",
+            "only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 

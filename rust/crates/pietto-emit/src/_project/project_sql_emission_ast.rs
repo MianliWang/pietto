@@ -282,7 +282,18 @@ pub fn canonical_is(terminal: &Terminal, export: &Arc<ProjectSQLPort>) -> bool {
 /// A unit builder's refusal, `(code, detail, subject, location)`, as the blocker the caller
 /// records (`add(*problem)`).
 pub fn problem(code: &str, detail: &str, subject: &Ref, location: Option<Span>) -> Arc<Blocker> {
-    Arc::new(Blocker::new(
+    hinted_problem(code, detail, subject, location, None)
+}
+
+/// `problem` with the suggestion that the refused node's place decides, if it does.
+pub(super) fn hinted_problem(
+    code: &str,
+    detail: &str,
+    subject: &Ref,
+    location: Option<Span>,
+    suggestion: Option<String>,
+) -> Arc<Blocker> {
+    let mut blocker = Blocker::new(
         code,
         detail,
         BlockerSubject::Positioned {
@@ -290,7 +301,9 @@ pub fn problem(code: &str, detail: &str, subject: &Ref, location: Option<Span>) 
             position: subject.position,
         },
         location,
-    ))
+    );
+    blocker.suggestion = suggestion;
+    Arc::new(blocker)
 }
 
 /// `problem` over either path's reference (a compiled record's kind is its own text).
@@ -1708,10 +1721,18 @@ pub fn _emission_blockers(
         && nested.is_empty()
         && !crate::_project::project_scalar_meaning::operations_admitted(meaning, family)
     {
-        result.push(plan_blocker(
+        // At the JOIN that the rule refuses, with the way past it.
+        let join = crate::_project::project_scalar_meaning::refused_join_of(meaning, family);
+        let mut blocker = Blocker::new(
             "PIE-B1003",
             "scalar_meaning_requires_field_projection",
-        ));
+            BlockerSubject::Other,
+            join.map(|join| ast.get(join.source.source.r#use.clause).span.clone()),
+        );
+        blocker.suggestion = join.map(|join| {
+            crate::_project::project_scalar_meaning::refused_join_way(ast, &plan, join, family)
+        });
+        result.push(Arc::new(blocker));
         return result;
     }
     let add = |result: &mut Vec<Arc<Blocker>>,
@@ -1809,7 +1830,30 @@ pub fn _emission_blockers(
         realization = Some(realized);
     } else if !admitted && !refused {
         let shape_start = result.len();
-        for block in &plan.blocks {
+        // A call, list, chain, conditional or cast that a statement with a JOIN refuses where
+        // it stands is the cause: the JOIN blocker names its place, and the operator and
+        // projection blockers that only follow from it are left out.
+        let mut refused: Vec<(Span, &ProjectSQLExpression)> = if plan.joins.is_empty() {
+            Vec::new()
+        } else {
+            let nullsafe = rows::nullsafe_join_calls(ast, request);
+            plan.expressions
+                .iter()
+                .filter(|e| joining::joined_expression_refused(e, family, &nullsafe))
+                .filter_map(|e| Some((ast.node(e.node()).span().cloned()?, e)))
+                .collect()
+        };
+        refused.sort_by_cached_key(|(span, _)| {
+            let (path, line, column) = source_order(span);
+            (
+                path,
+                line,
+                column,
+                std::cmp::Reverse((span.end_line, span.end_column)),
+            )
+        });
+        let cause = refused.first();
+        for block in plan.blocks.iter().filter(|_| cause.is_none()) {
             for operator in &block.operators {
                 if !matches!(
                     grouping::operator_kind(operator),
@@ -1827,7 +1871,7 @@ pub fn _emission_blockers(
         }
         let expressions: HashMap<&Arc<Ref>, &ProjectSQLExpression> =
             plan.expressions.iter().map(|e| (e.r#ref(), e)).collect();
-        for projection in &plan.projections {
+        for projection in plan.projections.iter().filter(|_| cause.is_none()) {
             if !expressions
                 .get(&projection.expression)
                 .is_some_and(|e| ADMITTED_EXPRESSIONS(e))
@@ -1848,18 +1892,47 @@ pub fn _emission_blockers(
                 );
             }
         }
-        // A retained MATCH exercises the same scalar domain; no JOIN SQL exists.
-        for (code, detail, subject, location) in rows::match_applicability(ast, request) {
-            add(&mut result, code, detail, &subject, Some(location));
+        let way = |form| joining::refused_form_way(ast, &plan, form, &refused, family);
+        // Each blocker of an `on` has the way past the first such form of that `on`.
+        let mut ways = HashMap::new();
+        for (_, form) in &refused {
+            if let ProjectSQLSite::ProjectSQLMatchSite(on) = form.site() {
+                let on = &ast.get(on.occurrence).span;
+                ways.entry(on).or_insert_with(|| way(form));
+            }
         }
-        for join in &plan.joins {
-            add(
-                &mut result,
-                "PIE-B1003",
-                "join_shape_not_admitted_in_slice7",
-                &join.r#ref,
-                None,
-            );
+        // A retained MATCH exercises the same scalar domain; no JOIN SQL exists. An `on` without
+        // such a form holds no operation that the JOIN itself would refuse.
+        for (code, detail, subject, location) in rows::match_applicability(ast, request) {
+            let way = ways.get(&location);
+            if way.is_some()
+                || !matches!(
+                    detail,
+                    "match_condition_not_in_row_domain" | "match_binary_operator_not_admitted"
+                )
+            {
+                let way = way.cloned().flatten();
+                result.push(hinted_problem(code, detail, &subject, Some(location), way));
+            }
+        }
+        match cause {
+            Some((span, form)) => {
+                let detail = "join_shape_not_admitted_in_slice7";
+                let subject = &plan.joins[0].r#ref;
+                let (place, way) = (Some(span.clone()), way(form));
+                result.push(hinted_problem("PIE-B1003", detail, subject, place, way));
+            }
+            None => {
+                for join in &plan.joins {
+                    add(
+                        &mut result,
+                        "PIE-B1003",
+                        "join_shape_not_admitted_in_slice7",
+                        &join.r#ref,
+                        None,
+                    );
+                }
+            }
         }
         if result.len() == shape_start {
             result.push(plan_blocker(
@@ -3852,7 +3925,16 @@ pub fn _join_body(
             rows::ReferenceNode::Match,
             &rows::PlanCells::new(),
         )
-        .map_err(|(code, detail)| problem(code, detail, on, site_span()))?;
+        .map_err(|(code, detail)| {
+            // No query of a project compares them, and a single file keeps the FULL JOIN rule.
+            let typed = join.kind == AuthoredJoinKind::Full
+                && matches!(
+                    detail,
+                    "comparison_type_pair_not_admitted" | "decimal_comparison_parameter_conflict"
+                );
+            let way = typed.then(|| joining::refused_full_way(ast, &plan, join, family, true));
+            hinted_problem(code, detail, on, site_span(), way)
+        })?;
         let realization = rows::realization_of(ast, &value, family);
         if realization.tag != "Bool"
             || !realization
@@ -3882,7 +3964,14 @@ pub fn _join_body(
             joining::full_admissible(ast, &matches, predicate.as_ref(), family)
     {
         // Every FULL JOIN rule refusal is about its ON clause.
-        return Err(problem(code, detail, &join.r#ref, site_span()));
+        let way = joining::refused_full_way(ast, &plan, join, family, false);
+        return Err(hinted_problem(
+            code,
+            detail,
+            &join.r#ref,
+            site_span(),
+            Some(way),
+        ));
     }
     let membership = joining::MEMBERSHIP(join.kind);
     if membership.is_some() && predicate.is_none() && matches.is_empty() {

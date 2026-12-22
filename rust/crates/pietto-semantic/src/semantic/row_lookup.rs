@@ -67,3 +67,34 @@ pub fn qualified_field(
         .get(&format!("{}.{}", parts[0], parts[1]))
         .cloned()
 }
+
+/// The read that a misspelled `parts` (`name` or `binding.name`) may mean: the one field of the
+/// row whose name `near_name` finds for its last part, qualified as `parts` is. A bare name in a
+/// joined row gets none when two inputs have the field.
+pub fn near_read(schema: &RowSchema, parts: &[String], qualifier: &str) -> Option<String> {
+    use crate::semantic::expressions::near_name;
+    if schema.is_unknown {
+        return None;
+    }
+    let keys = schema.fields.keys().map(String::as_str);
+    match parts {
+        [name] if !schema.joined => near_name(name, keys).map(str::to_owned),
+        [name] => {
+            let tails: Vec<&str> = keys.map(after_dot).collect();
+            let near = near_name(name, tails.iter().copied())?;
+            (tails.iter().filter(|tail| **tail == near).count() == 1).then(|| near.to_owned())
+        }
+        [binding, name] if !schema.joined && binding == qualifier => {
+            near_name(name, keys).map(|near| format!("{binding}.{near}"))
+        }
+        [binding, name] if schema.joined => {
+            let prefix = format!("{binding}.");
+            near_name(
+                name,
+                keys.filter_map(|key| key.strip_prefix(prefix.as_str())),
+            )
+            .map(|near| format!("{binding}.{near}"))
+        }
+        _ => None,
+    }
+}

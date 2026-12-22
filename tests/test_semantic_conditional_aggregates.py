@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 from _pietto_semantic_public import Checked, checked, output_types
+from _pietto_semantic_messages import aggregate_argument, staging
 
 
 PREFIX = """type Cents = Int
@@ -380,7 +381,8 @@ def test_generators_outside_a_group_select_item_are_refused(
             "sum(o.price for o in group if o.paid)",
             "Aggregate function sum of a generator adds an Int field of o; a "
             "Float or Decimal sum is not available yet",
-            None,
+            "select `price = price if <test> else None` in one query, then "
+            "`sum(price)` in another that reads it with `from`",
         ),
     ],
 )
@@ -650,6 +652,12 @@ def test_a_group_test_body_that_is_no_bool_suggests_a_test(
     ]
 
 
+_STAGED = (
+    "select the GROUP BY keys and aggregates by name here, then compute or add the "
+    "column in another query that reads this one with `from` and has no `group by`"
+)
+
+
 @pytest.mark.parametrize(
     ("call", "hint"),
     [
@@ -674,8 +682,8 @@ def test_a_group_test_habit_names_the_generator(call: str, hint: str) -> None:
             "error",
             LINE,
             29,
-            "Grouped scalar projection expressions are not supported yet",
-            None,
+            f"Grouped scalar projection expressions are not supported yet; {_STAGED}",
+            _STAGED,
         ),
     ]
 
@@ -977,7 +985,8 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
 
     first = PREFIX.count("\n") + 6
     hints = [
-        "write `sum(o.v for o in group if ...)`",
+        # `else 0` stages as written: a sum of zeros is 0, not None.
+        staging("sum"),
         "write `sum(1 for o in group if ...)`",
         "count with `sum(1 for o in group if o.paid)`",
         "write `sum(1 for o in group if ...)` or `sum(o.v for o in group if ...)`",
@@ -990,8 +999,7 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
             "PIE-S2315",
             0,
             13,
-            "Aggregate function sum requires a direct field argument; expression "
-            f"arguments are not supported yet; {hints[0]}",
+            aggregate_argument("sum", hints[0]),
             hints[0],
         ),
         (
@@ -1015,8 +1023,8 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
             "PIE-S2319",
             3,
             13,
-            "Grouped scalar projection expressions are not supported yet",
-            None,
+            f"Grouped scalar projection expressions are not supported yet; {_STAGED}",
+            _STAGED,
         ),
     ]
 

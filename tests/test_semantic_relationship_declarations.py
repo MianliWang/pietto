@@ -645,8 +645,8 @@ query q:
     assert _located(result.diagnostics) == [
         (
             "PIE-S2315",
-            "Aggregate function sum requires a direct field argument; "
-            "expression arguments are not supported yet",
+            # A failed relationship call has no type: no way, as the message says.
+            "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; the argument has no type, and no sum of it exists yet",
             9,
             17,
         ),

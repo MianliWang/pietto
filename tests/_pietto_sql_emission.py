@@ -20,6 +20,18 @@ from uuid import UUID
 
 
 CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+# How a hint names the single file as a way past what a project refuses.
+SINGLE_FILE = (
+    "emit from a single file, unless the source uses a form that it refuses, such as"
+    " an imported name, a header parameter or a set operation"
+)
+# What a hint adds for a query with header parameters beside `any(...)` or an asof JOIN.
+BESIDE_ANY = (
+    " A `let` block stands beside neither `any(...)` nor an asof JOIN: where a header"
+    " parameter needs one, first write these in an earlier query, and an `any(...)` that"
+    " depends on a parameter as"
+    " docs/project-package.md#a-filter-that-reads-a-header-parameter shows."
+)
 COLLECT_VARIANTS = (
     "closed",
     "captured",
@@ -2805,7 +2817,7 @@ query result:
 """
     elif variant == "computed_bound":
         # A bound text has no width, so MySQL holds the DISTINCT rows as TEXT.
-        body = """    let label = text if id > 2 else "雪"
+        body = """    let label = text if id > 2 else "\u96ea"
     where not (id > 5)
     select distinct:
         label
@@ -6380,7 +6392,7 @@ def _without_value_spaces(document):
         ):
             reads.append((body, word))
         bodies.append(body)
-    parsed = Counter({None: 1})
+    parsed: Counter[bytes | None] = Counter({None: 1})
     for reader, name in reversed(reads):
         if reader != name:
             parsed[name] += parsed[reader]
@@ -9862,7 +9874,7 @@ def _decode_fixed_public(document, limits):
             take("literal", "exists_sentinel", "1", original)
             take("syntax", "exists_from", " FROM ", original)
             producer = lexical[cursor][0]["subject"]
-            inline = scan = None
+            inline = scan = name = copied = None
             if peek() == "inline_open":
                 # Phase70 S10: a let with capture lines is the derived relation
                 # of its own read; its obligations follow the read's own.
@@ -9961,7 +9973,7 @@ def _decode_fixed_public(document, limits):
             _, column = take("identifier", "scalar_column", subject=original)
             take("syntax", "scalar_from", " FROM ", original)
             producer = lexical[cursor][0]["subject"]
-            inline = None
+            inline = name = copied = None
             if peek() == "inline_open":
                 # Phase70 S14: a let with capture lines read by `scalar` is
                 # the derived relation of its own read, like an EXISTS read.
@@ -10017,7 +10029,7 @@ def _decode_fixed_public(document, limits):
             column_token, column = take("identifier", "in_column")
             take("syntax", "in_from", " FROM ", original)
             producer = lexical[cursor][0]["subject"]
-            inline = None
+            inline = name = copied = None
             if peek() == "inline_open":
                 # Phase70 S14: a let with capture lines read by `in`.
                 source_body, inline = inline_read(producer)
@@ -13314,6 +13326,7 @@ def _decode_fixed_public(document, limits):
         )
         producer = from_token["subject"]
         scan: dict[str, Any] = {}
+        name = copied = None
         if peek() == "namespace":
             item, scan_index = bind_scan(producer)
             take("identifier", "namespace", item["relation"]["namespace"], producer)
@@ -14573,6 +14586,7 @@ def _decode_fixed_public(document, limits):
         producer = from_token["subject"]
         _need(producer["kind"] == "select_block", "result producer kind")
         inline_source = peek() == "inline_open"
+        name = copied = None
         if inline_source:
             _need(inline)
             take("syntax", "inline_open", "(", producer)
@@ -15364,6 +15378,7 @@ def _decode_fixed_public(document, limits):
             numbers = numbered_by(reference)
             take("syntax", "from", " FROM ", reference)
             reads = []
+            copied = None
             if peek() == "set_namespace":
                 relation = lexical[cursor][0]["subject"]
                 item, index = bind_scan(relation)
@@ -16531,6 +16546,7 @@ def _decode_fixed_public(document, limits):
                 "Unnest must be the right input",
             )
             return unnest_relation(lateral_frame)
+        name = copied = None
         if role == "join_namespace":
             relation = lexical[cursor][0]["subject"]
             item, index = bind_scan(relation)
@@ -16885,7 +16901,7 @@ def _decode_fixed_public(document, limits):
                 if peek() != "separator":
                     break
                 continue
-            marker = None
+            marker = extended = None
             if peek() == "null_extension_open":
                 opened, _ = take("syntax", "null_extension_open", "IF(")
                 extended = opened["subject"]
@@ -18797,6 +18813,16 @@ def compile_case(directory, source, contract, policy="preserve_literals"):
         }[policy],
     )
     return None, emission.document
+
+
+def file_emits(source, target):
+    """Whether `emit-sql` emits the definition named `result` of one module as a
+    single file, whose source string must name a table."""
+    from _pietto_semantic_public import run
+
+    source = source.replace(".locator.not.sql", ".rows")
+    _, document = run("emit-sql", source, "--dialect", target)
+    return "result" in {artifact["name"] for artifact in document["artifacts"]}
 
 
 def installed_origins():

@@ -54,18 +54,9 @@ class Failure:
     key_fields: tuple[str, ...] | None = field(default=None, kw_only=True, repr=False)
 
     def __str__(self) -> str:
-        context = ", ".join(
-            name + "=" + value
-            for name, value in (
-                ("detail", self.detail),
-                ("phase", self.phase),
-                ("sqlstate", self.sqlstate),
-                ("cause", self.cause),
-            )
-            if value is not None
+        return _native._execution_failure_text(
+            self.code, self.category, self.detail, self.phase, self.sqlstate, self.cause
         )
-        text = self.code + " " + self.category + ": " + CODES[self.code][1]
-        return text + (" (" + context + ")" if context else "")
 
 
 def failure(

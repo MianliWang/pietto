@@ -275,8 +275,7 @@ def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate count_distinct() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate count_distinct() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count_distinct(x)`",
         )
     ]
 

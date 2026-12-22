@@ -240,6 +240,22 @@ fn mysql_aggregate_expected(
             && value.domain.get("kind") == Some(&s("bool01"))
     };
     match law {
+        // The old oracle refused a field of unknown nullability, such as a computed test, in a
+        // JOIN whose condition admits none of its NULLs.
+        "resolved_port_realization"
+            if args[1] == Value::Bool(false)
+                && args[3] == Value::Bool(true)
+                && args[4] == Value::Bool(true)
+                && items(old)[1]
+                    == Value::Array(vec![s("PIE-B1002"), s("join_output_nullability_drift")]) =>
+        {
+            let carrier = get(&args[2])?;
+            let (storage, domain) = (carrier.storage.clone(), carrier.domain.clone());
+            let nullable = BoolOrStr::Bool(false);
+            let proven = carrier.proven_int_range;
+            let output = Realization::new(&carrier.tag, storage, nullable, domain, proven);
+            Some(Value::Array(vec![encode(Some(&output)), Value::Null]))
+        }
         "window_aggregate_argument_problem"
             if args[0] == s("postgres")
                 && matches!(

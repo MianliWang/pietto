@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from _pietto_cli_public import Run, check, emit_sql, run
+from _pietto_semantic_messages import aggregate_argument
 
 SOURCE = """shape Row:
     id: Int
@@ -231,12 +232,18 @@ _UNADMITTED = (
         ("count(sum(n)) window()", 6, "PIE-S2311", _NESTED.format("sum")),
         ("avg(sum(n)) window()", 4, "PIE-S2311", _NESTED.format("sum")),
         ("sum(n + sum(n)) window(order by id)", 8, "PIE-S2311", _NESTED.format("sum")),
-        ("sum(None) window(order by id)", 0, "PIE-S2315", _UNADMITTED.format("sum")),
+        (
+            "sum(None) window(order by id)",
+            0,
+            "PIE-S2315",
+            aggregate_argument("sum", ""),
+        ),
         ("count(None) window()", 0, "PIE-S2315", _UNADMITTED.format("count")),
         ("max(None) window(partition by g)", 0, "PIE-S2315", _UNADMITTED.format("max")),
         ("min(None) window()", 0, "PIE-S2315", _UNADMITTED.format("min")),
-        ("avg(None) window()", 0, "PIE-S2315", _UNADMITTED.format("avg")),
-        ("sum(nz) window(order by id)", 0, "PIE-S2315", _UNADMITTED.format("sum")),
+        ("avg(None) window()", 0, "PIE-S2315", aggregate_argument("avg", "")),
+        # A name bound to None reads as `None`: no way, as for `sum(None)`.
+        ("sum(nz) window(order by id)", 0, "PIE-S2315", aggregate_argument("sum", "")),
         ("count(nz) window()", 0, "PIE-S2315", _UNADMITTED.format("count")),
         # A `let:` name whose value is a bare literal is no window key.
         (
@@ -549,8 +556,44 @@ def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
                 ("PIE-S2103", hidden.format("sum"), 26, 9),
                 ("PIE-S2104", "Invalid arguments for function count", 31, 13),
                 ("PIE-S2311", "Nested aggregate count() is not supported", 36, 17),
-                ("PIE-S2315", _UNADMITTED.format("sum"), 41, 13),
+                ("PIE-S2315", aggregate_argument("sum", ""), 41, 13),
                 ("PIE-S2311", "Nested aggregate sum() is not supported", 48, 32),
             ],
         )
     )
+
+
+def test_a_window_partition_by_a_computed_let_key_names_the_staged_form(tmp_path):
+    source = (
+        "shape Line:\n    flag: Text\n    qty: Int\n    shipped: Date\n"
+        'source lines: Line = postgres.table("lines")\n'
+        "query q:\n    from lines\n    let yr = year(shipped)\n    group by yr, flag\n"
+        "    select:\n        yr\n        flag\n        total = sum(qty)\n"
+        "        yr_total = sum(total) window(partition by yr)\n"
+    )
+    hint = (
+        "yr is a computed `let` GROUP BY key, and a window over the grouped rows "
+        "partitions only by GROUP BY key fields: select yr in one query, then group "
+        "and partition by that field in another that reads it with `from`"
+    )
+    found = check(tmp_path, source).json["diagnostics"]
+    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
+        ("PIE-S2102", f"Unknown field: yr; {hint}", hint)
+    ]
+    staged = (
+        "shape Line:\n    flag: Text\n    qty: Int\n    shipped: Date\n"
+        'source lines: Line = postgres.table("lines")\n'
+        "query staged:\n    from lines\n    select yr = year(shipped), flag, qty\n"
+        "query q:\n    from staged\n    group by yr, flag\n"
+        "    select:\n        yr\n        flag\n        total = sum(qty)\n"
+        "        yr_total = sum(total) window(partition by yr)\n"
+    )
+    assert check(tmp_path, staged).json["diagnostics"] == []
+    # A computed `let` that is no GROUP BY key keeps the bare message.
+    unkeyed = source.replace("group by yr, flag", "group by flag").replace(
+        "        yr\n", ""
+    )
+    found = check(tmp_path, unkeyed).json["diagnostics"]
+    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
+        ("PIE-S2102", "Unknown field: yr", None)
+    ]

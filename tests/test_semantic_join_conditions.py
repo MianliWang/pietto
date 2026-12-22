@@ -487,7 +487,9 @@ def test_single_file_join_on_reads_are_typed_from_their_own_row() -> None:
             'orders.id == "x"',
             (
                 "PIE-S2105",
-                "Invalid operands for operator ==: expected comparable operands",
+                "Invalid operands for operator ==: expected comparable operands, got "
+                "Int and Text; compare a number with a number, such as an unquoted "
+                "literal",
             ),
             id="operands_once",
         ),
@@ -534,7 +536,9 @@ _UNAVAILABLE = (
             [
                 (
                     "PIE-S2105",
-                    "Invalid operands for operator ==: expected comparable operands",
+                    "Invalid operands for operator ==: expected comparable operands, "
+                    "got Int and Text; compare a number with a number, such as an "
+                    "unquoted literal",
                     21,
                     42,
                 )
@@ -763,7 +767,7 @@ def _project_located(root: Path, files: dict[str, str], capsys) -> list:
     ("on", "name"),
     (
         ("order_customer(orders, c)", "order_customer"),
-        ("lowr(orders) == c.name", "lowr"),
+        ("lowr(orders) == c.name", "lowr; did you mean `lower`?"),
         ("nosuch(orders, c, 1)", "nosuch"),
     ),
 )
@@ -772,7 +776,8 @@ def test_an_unknown_call_in_on_reports_the_call_not_its_rows(
 ) -> None:
     """A bare JOIN input passed to an unknown function, as to a relationship
     the file does not declare, is a row, not an unknown ON reference: the
-    call alone is reported (PIE-S2103), in a single file and in a project."""
+    call alone is reported (PIE-S2103), in a single file and in a project,
+    with the one builtin a misspelled name is close to."""
 
     source = _UNKNOWN_ON_CALL.format(on=on)
     assert parse_source(source).diagnostics == ()

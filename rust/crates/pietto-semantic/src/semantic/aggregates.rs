@@ -1380,14 +1380,40 @@ fn first_aggregate_name(ast: &Ast, expression: Expr) -> String {
 /// py: `semantic/aggregates.py:1303` — an aggregate used outside direct aliased select projection.
 pub fn invalid_context_diagnostic(ast: &Ast, expression: Expr, context: &str) -> Arc<Diagnostic> {
     let name = first_aggregate_name(ast, expression);
-    _diagnostic(
-        ast,
-        expression,
-        "PIE-S2308",
-        &format!(
-            "Aggregate {name}() is not allowed in {context}; use it only as a direct aliased select projection"
+    let message = invalid_context_message(ast, expression, context);
+    match context {
+        // `where` tests rows before they are grouped; `having` tests the groups.
+        "where clause" => _diagnostic(
+            ast,
+            expression,
+            "PIE-S2308",
+            &message,
+            Some(&format!(
+                "to test each group, select it under a name after `group by`, such as `total = {name}(x)`, and \
+                 write `having total > 0`"
+            )),
         ),
-        None,
+        // A having item reads the aggregate by its output name; a matching output, when
+        // there is one, is still named as the suggestion (`suggest_grouped_outputs`).
+        "having clause" => _diagnostic(
+            ast,
+            expression,
+            "PIE-S2308",
+            &format!(
+                "{message}; `having` reads it by the name its select item gives it in a query with `group by`, \
+                 such as `having total > 0` after `total = {name}(x)`"
+            ),
+            None,
+        ),
+        _ => _diagnostic(ast, expression, "PIE-S2308", &message, None),
+    }
+}
+
+/// PIE-S2308's message without a hint, which a group generator follows with its own.
+pub fn invalid_context_message(ast: &Ast, expression: Expr, context: &str) -> String {
+    let name = first_aggregate_name(ast, expression);
+    format!(
+        "Aggregate {name}() is not allowed in {context}; use it only as a direct aliased select projection"
     )
 }
 
@@ -1457,7 +1483,10 @@ pub fn mixed_projection_diagnostic(ast: &Ast, expression: Expr) -> Arc<Diagnosti
         expression,
         "PIE-S2312",
         "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY",
-        None,
+        Some(
+            "group by the other fields, or select only aggregates here and add the other columns, such as a \
+             constant, in another query that reads this one with `from`",
+        ),
     )
 }
 
@@ -1566,11 +1595,31 @@ pub fn wrong_argument_type_diagnostic(
     )
 }
 
+/// What PIE-S2315 knows of the argument it refuses, which decides the way it names: a value
+/// staged in another query keeps the argument's type, so that way needs one.
+#[derive(Clone, Copy, Debug)]
+pub enum RefusedArgument<'a> {
+    /// The argument has this canonical type.
+    Typed(&'a ValueType),
+    /// The argument has no result type, such as a `/` that reads a Decimal; the types of its
+    /// parts, where known, with the expansions of the aliases they name, tell why.
+    Untyped(
+        Option<&'a IndexMap<Expr, Arc<ValueType>>>,
+        Option<&'a crate::semantic::expressions::TypeExpansions>,
+    ),
+    /// The argument reads a row of unknown type, whose staged columns are of unknown type too.
+    OfUnknownRow,
+}
+
 /// py: `semantic/aggregates.py:1490` — an aggregate argument expression deferred beyond the MVP.
+/// `lets` are the query's `let` values, which a `sum` or `avg` argument reads in place of their
+/// names (PL.48 (1)), so that the way it names is the same for every spelling.
 pub fn deferred_argument_expression_diagnostic(
     ast: &Ast,
     expression: Id<CallExpr>,
     hint: bool,
+    argument: RefusedArgument<'_>,
+    lets: Option<&IndexMap<String, Expr>>,
 ) -> Arc<Diagnostic> {
     let name = callee_name(ast, expression);
     let call = Expr::CallExpr(expression);
@@ -1591,6 +1640,13 @@ pub fn deferred_argument_expression_diagnostic(
                 _group_test_body_hint(ast, generator, None),
             );
         }
+        // The body's field, such as `price` of `o.price`, names the staged column.
+        let field = match node.body {
+            Expr::DottedNameExpr(id) => ast.get(id).parts.last().cloned(),
+            Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| "v".to_owned());
         return _diagnostic(
             ast,
             call,
@@ -1600,30 +1656,240 @@ pub fn deferred_argument_expression_diagnostic(
                  available yet",
                 node.binding_name
             ),
-            None,
+            Some(&format!(
+                "select `{field} = {field} if <test> else None` in one query, then `{name}({field})` in another that \
+                 reads it with `from`"
+            )),
         );
     }
     let arguments = &ast.get(expression).arguments;
-    let suggestion = (hint
-        && [SUM_AGGREGATE_NAME, COUNT_AGGREGATE_NAME].contains(&name.as_str())
-        && arguments.len() == 1
-        && matches!(arguments[0], Expr::ConditionalExpr(_)))
-    .then(|| {
-        if name == COUNT_AGGREGATE_NAME {
-            "write `sum(1 for o in group if ...)`"
-        } else {
-            "write `sum(o.v for o in group if ...)`"
+    let conditional = arguments.len() == 1 && matches!(arguments[0], Expr::ConditionalExpr(_));
+    let mut suggestion = (hint && conditional && name == COUNT_AGGREGATE_NAME)
+        .then(|| "write `sum(1 for o in group if ...)`".to_owned());
+    let message = if [SUM_AGGREGATE_NAME, AVG_AGGREGATE_NAME].contains(&name.as_str()) {
+        // The rule of `_is_supported_sum_avg_numeric_expression_shape`, as written, and the
+        // ways past it that the argument can take: fields alone (also in a def) only for
+        // fields joined by `+`, `-` and `*`, a staged column only for a typed value. A
+        // generator sums only an Int field, and a MySQL single file no field, so a conditional
+        // is staged too, and the sum of its staged `x if test else None` skips the None rows;
+        // a None alone has no way.
+        let hops = lets.map_or(0, IndexMap::len);
+        if let [value] = arguments.as_slice()
+            && !is_null_literal(ast, _let_read(ast, *value, lets, hops).0)
+        {
+            let staged = format!(
+                "select the expression under a name in one query and `{name}` that name in another that reads \
+                 it with `from`"
+            );
+            suggestion = match argument {
+                RefusedArgument::Typed(value_type) if value_type.kind != ValueTypeKind::Known => {
+                    None
+                }
+                RefusedArgument::Typed(_) | RefusedArgument::OfUnknownRow => {
+                    Some(match _let_read(ast, *value, lets, hops).0 {
+                        // Only `else None` skips the rows; `else 0` stages as written.
+                        Expr::ConditionalExpr(id)
+                            if is_null_literal(
+                                ast,
+                                _let_read(ast, ast.get(id).when_false, lets, hops).0,
+                            ) =>
+                        {
+                            format!(
+                                "select `v = x if test else None` in one query, then `{name}(v)` in another \
+                                 that reads it with `from`, which skips the None rows"
+                            )
+                        }
+                        _ if _fields_joined(ast, *value, lets, hops) == (true, true) => format!(
+                            "write it as fields joined by `+`, `-` and `*` alone, such as `{name}(p - p * d)` \
+                             for `{name}(p * (1 - d))`, also in a def over the fields, or {staged}"
+                        ),
+                        _ => staged,
+                    })
+                }
+                RefusedArgument::Untyped(types, type_expansions) => {
+                    let cause = types.and_then(|types| {
+                        _untyped_cause(ast, *value, types, type_expansions, lets, hops)
+                    });
+                    Some(format!(
+                        "{}, and no {name} of it exists yet",
+                        cause.as_deref().unwrap_or("the argument has no type")
+                    ))
+                }
+            };
         }
-    });
-    _diagnostic(
-        ast,
-        call,
-        "PIE-S2315",
-        &format!(
+        format!(
+            "Aggregate function {name} takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal \
+             type; a number literal may join them only in an Int or Float result"
+        )
+    } else {
+        format!(
             "Aggregate function {name} requires a direct field argument; expression arguments are not supported yet"
+        )
+    };
+    _diagnostic(ast, call, "PIE-S2315", &message, suggestion.as_deref())
+}
+
+/// `expression`, a `let` name read as its value, `hops` reads deep at most (a binding that reads
+/// itself is reported where it is bound), with the reads left.
+fn _let_read(
+    ast: &Ast,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+    hops: usize,
+) -> (Expr, usize) {
+    match expression {
+        Expr::NameExpr(id) if hops > 0 => lets
+            .and_then(|lets| lets.get(&ast.get(id).name))
+            .map_or((expression, hops), |value| {
+                _let_read(ast, *value, lets, hops - 1)
+            }),
+        _ => (expression, hops),
+    }
+}
+
+/// Whether `expression` is fields joined by `+`, `-`, `*` and signs with number literals, each
+/// `let` name read as its value (`_numeric_literal_argument_shape`): whether it is, and whether
+/// it reads a field.
+fn _fields_joined(
+    ast: &Ast,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+    hops: usize,
+) -> (bool, bool) {
+    let (expression, hops) = _let_read(ast, expression, lets, hops);
+    match expression {
+        Expr::NameExpr(_) | Expr::DottedNameExpr(_) => (true, true),
+        Expr::LiteralExpr(id) => (
+            matches!(
+                ast.get(id).value,
+                LiteralValue::Int(_) | LiteralValue::Float(_)
+            ),
+            false,
         ),
-        suggestion,
-    )
+        Expr::ParameterRefExpr(id) => (
+            matches!(ast.get(id).type_name.as_str(), "Int" | "Float"),
+            false,
+        ),
+        Expr::UnaryExpr(id) if matches!(ast.get(id).operator.as_str(), "+" | "-") => {
+            _fields_joined(ast, ast.get(id).operand, lets, hops)
+        }
+        Expr::BinaryExpr(id) if matches!(ast.get(id).operator.as_str(), "+" | "-" | "*") => {
+            let node = ast.get(id);
+            let (left, right) = (
+                _fields_joined(ast, node.left, lets, hops),
+                _fields_joined(ast, node.right, lets, hops),
+            );
+            (left.0 && right.0, left.1 || right.1)
+        }
+        _ => (false, false),
+    }
+}
+
+/// Why an argument without a type has none, as PIE-S2105 says it outside an aggregate: the
+/// first part without a type whose operands have types that do not join, each `let` name
+/// without a type read as its value.
+fn _untyped_cause(
+    ast: &Ast,
+    expression: Expr,
+    types: &IndexMap<Expr, Arc<ValueType>>,
+    type_expansions: Option<&crate::semantic::expressions::TypeExpansions>,
+    lets: Option<&IndexMap<String, Expr>>,
+    hops: usize,
+) -> Option<String> {
+    let typed = |part: Expr| {
+        types
+            .get(&part)
+            .filter(|value_type| value_type.kind == ValueTypeKind::Known)
+            .map(|value_type| {
+                crate::semantic::expressions::_canonical_value_type(
+                    ast,
+                    value_type,
+                    type_expansions,
+                    true,
+                )
+                .resolved_type
+                .name
+                .clone()
+            })
+    };
+    if typed(expression).is_some() {
+        return None;
+    }
+    if let Expr::NameExpr(id) = expression
+        && hops > 0
+        && let Some(value) = lets.and_then(|lets| lets.get(&ast.get(id).name))
+    {
+        return _untyped_cause(ast, *value, types, type_expansions, lets, hops - 1);
+    }
+    if let Some(cause) = child_expressions(ast, expression)
+        .into_iter()
+        .find_map(|child| _untyped_cause(ast, child, types, type_expansions, lets, hops))
+    {
+        return Some(cause);
+    }
+    match expression {
+        Expr::BinaryExpr(id) => {
+            let node = ast.get(id);
+            let (left, right) = (typed(node.left)?, typed(node.right)?);
+            let pair = [left.as_str(), right.as_str()];
+            let temporal = pair
+                .into_iter()
+                .find(|name| matches!(*name, "Date" | "Timestamp"));
+            Some(if node.operator == "/" && pair.contains(&"Decimal") {
+                "a `/` that reads a Decimal has no result type".to_owned()
+            } else if matches!(node.operator.as_str(), "+" | "-" | "*")
+                && pair.contains(&"Decimal")
+                && pair.contains(&"Float")
+            {
+                // The rule of `+`, `-` and `*`; `%`, `and` and `or` have rules of their own.
+                format!(
+                    "{}, here {left} and {right}",
+                    crate::semantic::expressions::_DECIMAL_FLOAT
+                )
+            } else if let Some(temporal) =
+                temporal.filter(|_| matches!(node.operator.as_str(), "+" | "-" | "*" | "/" | "%"))
+            {
+                format!(
+                    "a {temporal} takes no arithmetic (no {temporal} difference or interval exists)"
+                )
+            } else {
+                format!("`{}` of {left} and {right} has no type", node.operator)
+            })
+        }
+        Expr::UnaryExpr(id) => {
+            let node = ast.get(id);
+            Some(format!(
+                "`{}` of {} has no type",
+                node.operator,
+                typed(node.operand)?
+            ))
+        }
+        Expr::ComparisonExpr(id) => {
+            let node = ast.get(id);
+            let (left, right) = (typed(node.left)?, typed(node.right)?);
+            (left != right)
+                .then(|| format!("`{}` does not compare {left} and {right}", node.operator))
+        }
+        Expr::ConditionalExpr(id) => {
+            let node = ast.get(id);
+            let test = typed(node.condition)?;
+            if test != "Bool" {
+                return Some(format!("the test of a conditional is {test}, not Bool"));
+            }
+            let (left, right) = (typed(node.when_true)?, typed(node.when_false)?);
+            (left != right)
+                .then(|| format!("the branches of a conditional differ, here {left} and {right}"))
+        }
+        Expr::CastExpr(id) => {
+            let node = ast.get(id);
+            let source = typed(node.value)?;
+            Some(format!(
+                "no conversion from {source} to {} exists",
+                ast.get(node.target).name
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// py: `semantic/aggregates.py:1541` — PIE-S2334 for a generator over an input row whose fields are not known.

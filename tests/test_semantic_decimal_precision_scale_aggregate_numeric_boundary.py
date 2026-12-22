@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from _pietto_semantic_public import Checked, checked, output_types, relation, run, sql
+from _pietto_semantic_messages import aggregate_argument, decimal_division, staging
 
 _FORBIDDEN_PUBLIC_OUTPUT_TOKENS = ("DECIMAL(", "NUMERIC(", "precision", "scale")
 
@@ -153,17 +154,19 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
 
 
 @pytest.mark.parametrize(
-    ("projection", "function_name"),
+    ("projection", "function_name", "way"),
     [
-        ("value = sum(amount / tax)", "sum"),
-        ("value = sum(amount + 1)", "sum"),
-        ("value = sum(1.23)", "sum"),
-        ("value = count(1)", "count"),
+        # A `/` that reads a Decimal has no type; a literal alone is staged.
+        ("value = sum(amount / tax)", "sum", decimal_division("sum")),
+        ("value = sum(amount + 1)", "sum", None),
+        ("value = sum(1.23)", "sum", staging("sum")),
+        ("value = count(1)", "count", None),
     ],
 )
 def test_deferred_decimal_numeric_aggregate_boundaries_remain_s2315(
     projection: str,
     function_name: str,
+    way: str | None,
 ) -> None:
     result = checked(
         _source(
@@ -175,13 +178,7 @@ def test_deferred_decimal_numeric_aggregate_boundaries_remain_s2315(
         )
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2315",
-            f"Aggregate function {function_name} requires a direct field "
-            "argument; expression arguments are not supported yet",
-        )
-    ]
+    assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
 @pytest.mark.parametrize(

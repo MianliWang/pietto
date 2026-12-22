@@ -756,3 +756,31 @@ mod runs {
         keyed(outcome(&a), s)
     }
 }
+
+/// PIE-R2002 `SQLITE_BUILD` names the wheel's SQLite build, not a driver or PyArrow.
+#[test]
+fn a_sqlite_build_refusal_names_the_measured_build() {
+    use pietto_execution::execution::_errors::failure;
+    assert_eq!(
+        failure("PIE-R2002", Some("SQLITE_BUILD"), None, None, None)
+            .__str__()
+            .unwrap(),
+        "PIE-R2002 DRIVER_PROFILE: the SQLite built into this Pietto wheel is not the measured \
+         build, SQLite 3.53.1 compiled by gcc-14.2.1 20250110 (Red Hat 14.2.1-11) for Linux x86-64, \
+         which a wheel of the release recipe carries; the driver and PyArrow are not involved \
+         (detail=SQLITE_BUILD)"
+    );
+    // Another detail keeps the code's explanation.
+    assert!(
+        failure(
+            "PIE-R2002",
+            Some("ARROW_DEPENDENCY_VERSION"),
+            None,
+            None,
+            None
+        )
+        .__str__()
+        .unwrap()
+        .contains("the importable driver or PyArrow")
+    );
+}

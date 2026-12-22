@@ -12,7 +12,11 @@ from _pietto_sql_emission import _declared_source, fixture as emission_fixture
 from pietto import cli
 from pietto.parser_api import parse_source
 
-_INVALID_EQUALITY = "Invalid operands for operator ==: expected comparable operands"
+_INVALID_EQUALITY = (
+    "Invalid operands for operator ==: expected comparable operands, got Text and "
+    "Int; compare two values of one type; in a JOIN `on`, match keys of one type"
+)
+_INVALID_EQUALITY_INT_TEXT = _INVALID_EQUALITY.replace("Text and Int", "Int and Text")
 
 
 def _write(root: Path, files: dict[str, str]) -> None:
@@ -464,7 +468,7 @@ query chained_customer:
     select key = orders.order_key
 """
     errors = tuple(
-        _at(source, text, "PIE-S2105", _INVALID_EQUALITY)
+        _at(source, text, "PIE-S2105", _INVALID_EQUALITY_INT_TEXT)
         for text in (
             "renamed.key == c.name",
             "passed.key == c.name",
@@ -509,7 +513,7 @@ query pair:
             files["main.pietto"],
             "lefts.status == r.status",
             "PIE-S2105",
-            _INVALID_EQUALITY,
+            _INVALID_EQUALITY.replace("Text and Int", "Status and Status"),
         ),
     )
 

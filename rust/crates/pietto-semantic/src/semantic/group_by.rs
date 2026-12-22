@@ -527,7 +527,8 @@ pub fn project_grouped_schema(
     let mut fields: IndexMap<String, Arc<RowField>> = IndexMap::new();
     let mut outputs: IndexMap<String, Arc<_GroupedOrderOutput>> = IndexMap::new();
     let mut seen_names: HashSet<String> = HashSet::new();
-    let mut duplicate_output_names: BTreeSet<String> = BTreeSet::new();
+    // Outputs whose ORDER BY items add nothing: a duplicate's, or one an S2315 refused.
+    let mut quiet_order_names: BTreeSet<String> = BTreeSet::new();
     let mut saw_valid_aggregate = false;
     let mut saw_invalid_projection = false;
     let items = select_items(ast, *definition);
@@ -542,7 +543,7 @@ pub fn project_grouped_schema(
             if seen_names.contains(name) {
                 diagnostics.push(_duplicate_projection_diagnostic(ast, item, name));
                 saw_invalid_projection = true;
-                duplicate_output_names.insert(name.clone());
+                quiet_order_names.insert(name.clone());
                 outputs.shift_remove(name);
                 continue;
             }
@@ -594,6 +595,11 @@ pub fn project_grouped_schema(
                 reported_errors,
                 None,
             );
+            if let Some(name) = &output_name
+                && aggregate_diagnostics.iter().any(|d| d.code == "PIE-S2315")
+            {
+                quiet_order_names.insert(name.clone());
+            }
             diagnostics.extend(aggregate_diagnostics);
             if let Some(field) = aggregate_field {
                 fields.insert(field.name.clone(), field);
@@ -656,21 +662,28 @@ pub fn project_grouped_schema(
         }
 
         if let Some(field) = as_field(expression) {
-            if _resolve_input_field(ast, definition, expression, &input_schema).is_none() {
-                if let Field::NameExpr(id) = field
-                    && !rejected_lets.contains(&ast.get(id).name)
-                {
-                    let hint = grouped_let_select_hint(
+            if let Some(read) = _resolve_input_field(ast, definition, expression, &input_schema) {
+                let value_type = crate::semantic::joins::_field_value_type(&read);
+                let extremum = crate::semantic::aggregates::is_supported_extrema_argument(
+                    &crate::semantic::expressions::_canonical_value_type(
                         ast,
-                        definition,
-                        &ast.get(id).name,
-                        &input_schema,
-                        let_expansions,
-                    );
-                    diagnostics.push(_unknown_field_diagnostic(ast, &field, &hint));
-                }
-            } else {
-                diagnostics.push(_non_grouped_projection_diagnostic(ast, &field));
+                        &value_type,
+                        type_expansions,
+                        true,
+                    ),
+                );
+                diagnostics.push(_non_grouped_projection_diagnostic(ast, &field, extremum));
+            } else if let Field::NameExpr(id) = field
+                && !rejected_lets.contains(&ast.get(id).name)
+            {
+                let hint = grouped_let_select_hint(
+                    ast,
+                    definition,
+                    &ast.get(id).name,
+                    &input_schema,
+                    let_expansions,
+                );
+                diagnostics.push(_unknown_field_diagnostic(ast, &field, &hint));
             }
             if let Some(name) = &output_name {
                 fields.insert(name.clone(), _unknown_row_field(name));
@@ -716,7 +729,7 @@ pub fn project_grouped_schema(
         (!unknown).then_some(&outputs),
         Some(&input_schema),
         let_expansions,
-        Some(&duplicate_output_names),
+        Some(&quiet_order_names),
         order_output_ports,
     ));
     if !saw_valid_aggregate && !saw_invalid_projection {
@@ -897,13 +910,13 @@ pub fn _aggregate_output_field(
     aggregate_expression: Option<Id<CallExpr>>,
 ) -> (Option<Arc<RowField>>, Vec<Arc<Diagnostic>>, bool) {
     use crate::semantic::aggregates::{
-        COUNT_VALUE_TYPE, accepts_projection_argument, aggregate_alias_required_diagnostic,
-        deferred_argument_expression_diagnostic, extremum_refuses_let, is_count_distinct_tuple,
-        is_semantic_aggregate_call, is_supported_semantic_aggregate_argument,
-        is_supported_semantic_aggregate_arity, nested_aggregate_diagnostic,
-        nested_semantic_aggregate, quantile_fraction_diagnostic, semantic_aggregate_call_name,
-        semantic_projection_aggregate_result_value_type, unknown_row_generator_diagnostic,
-        wrong_argument_type_diagnostic, wrong_arity_diagnostic,
+        COUNT_VALUE_TYPE, RefusedArgument, accepts_projection_argument,
+        aggregate_alias_required_diagnostic, deferred_argument_expression_diagnostic,
+        extremum_refuses_let, is_count_distinct_tuple, is_semantic_aggregate_call,
+        is_supported_semantic_aggregate_argument, is_supported_semantic_aggregate_arity,
+        nested_aggregate_diagnostic, nested_semantic_aggregate, quantile_fraction_diagnostic,
+        semantic_aggregate_call_name, semantic_projection_aggregate_result_value_type,
+        unknown_row_generator_diagnostic, wrong_argument_type_diagnostic, wrong_arity_diagnostic,
     };
     use crate::semantic::expressions::_canonical_value_type;
 
@@ -1031,7 +1044,7 @@ pub fn _aggregate_output_field(
                 diagnostics.push(wrong_argument_type_diagnostic(
                     ast,
                     call,
-                    &authored_type.resolved_type.name,
+                    &crate::semantic::expressions::shown_type_name(ast, authored_type),
                     true,
                 ));
             }
@@ -1069,7 +1082,13 @@ pub fn _aggregate_output_field(
                 reported_errors,
                 false,
             ) {
-                diagnostics.push(deferred_argument_expression_diagnostic(ast, call, true));
+                diagnostics.push(deferred_argument_expression_diagnostic(
+                    ast,
+                    call,
+                    true,
+                    RefusedArgument::Untyped(expression_value_types, type_expansions),
+                    let_expansions,
+                ));
             }
             return refused(diagnostics);
         };
@@ -1079,7 +1098,7 @@ pub fn _aggregate_output_field(
             diagnostics.push(wrong_argument_type_diagnostic(
                 ast,
                 call,
-                &authored_type.resolved_type.name,
+                &crate::semantic::expressions::shown_type_name(ast, authored_type),
                 true,
             ));
             return refused(diagnostics);
@@ -1095,7 +1114,13 @@ pub fn _aggregate_output_field(
                 !input_schema.is_unknown && !input_schema.joined,
             )
         {
-            diagnostics.push(deferred_argument_expression_diagnostic(ast, call, true));
+            diagnostics.push(deferred_argument_expression_diagnostic(
+                ast,
+                call,
+                true,
+                RefusedArgument::Typed(&canonical),
+                let_expansions,
+            ));
             return refused(diagnostics);
         }
         if let Some((false, errors)) = checked {
@@ -1734,7 +1759,7 @@ pub fn unknown_row_aggregate(
     reported_errors: Option<&Reported>,
 ) -> Option<(bool, Vec<Arc<Diagnostic>>)> {
     use crate::semantic::aggregates::{
-        accepts_argument_form, aggregate_argument_can_use_let_scope,
+        RefusedArgument, accepts_argument_form, aggregate_argument_can_use_let_scope,
         deferred_argument_expression_diagnostic, effective_semantic_aggregate_argument_expression,
         is_supported_semantic_aggregate_argument_expression,
     };
@@ -1817,7 +1842,11 @@ pub fn unknown_row_aggregate(
     Some((
         false,
         vec![deferred_argument_expression_diagnostic(
-            ast, expression, true,
+            ast,
+            expression,
+            true,
+            RefusedArgument::OfUnknownRow,
+            let_expansions,
         )],
     ))
 }
@@ -2361,26 +2390,37 @@ pub fn _duplicate_group_key_diagnostic(ast: &Ast, expression: &Field) -> Arc<Dia
     )
 }
 
-/// py: `semantic/group_by.py:1833`
-pub fn _non_grouped_projection_diagnostic(ast: &Ast, expression: &Field) -> Arc<Diagnostic> {
-    _diagnostic(
+/// py: `semantic/group_by.py:1833`; `extremum`: whether `max` takes the field's type, so that
+/// the hint may name it.
+pub fn _non_grouped_projection_diagnostic(
+    ast: &Ast,
+    expression: &Field,
+    extremum: bool,
+) -> Arc<Diagnostic> {
+    let field = _field_text(ast, expression);
+    let hint = if extremum {
+        format!("add {field} to `group by`, or select an aggregate of it, such as `max({field})`")
+    } else {
+        format!("add {field} to `group by`")
+    };
+    _hinted_diagnostic(
         ast,
         field_raw(expression),
         "PIE-S2318",
-        &format!(
-            "Grouped projection is not a GROUP BY key: {}",
-            _field_text(ast, expression)
-        ),
+        &format!("Grouped projection is not a GROUP BY key: {field}"),
+        &hint,
     )
 }
 
 /// py: `semantic/group_by.py:1843`
 pub fn _scalar_grouped_projection_diagnostic(ast: &Ast, expression: Expr) -> Arc<Diagnostic> {
-    _diagnostic(
+    _hinted_diagnostic(
         ast,
         expression.raw(),
         "PIE-S2319",
         "Grouped scalar projection expressions are not supported yet",
+        "select the GROUP BY keys and aggregates by name here, then compute or add the column in another \
+         query that reads this one with `from` and has no `group by`",
     )
 }
 
@@ -2425,5 +2465,22 @@ pub fn _diagnostic(ast: &Ast, expression: NodeId, code: &str, message: &str) -> 
         Severity::Error,
         message,
         None,
+    ))
+}
+
+/// `_diagnostic` whose `hint` follows the message after `; ` and is the JSON suggestion.
+pub fn _hinted_diagnostic(
+    ast: &Ast,
+    expression: NodeId,
+    code: &str,
+    message: &str,
+    hint: &str,
+) -> Arc<Diagnostic> {
+    Arc::new(crate::py::diagnostic(
+        crate::py::span(ast, expression),
+        code,
+        Severity::Error,
+        format!("{message}; {hint}"),
+        Some(hint.to_owned()),
     ))
 }

@@ -328,7 +328,8 @@ pub fn analyze_window_expression(
 ) -> ExpressionOutcome {
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::hit("semantic.window_analysis.analyze_window_expression");
-    _analyze_recognized_window_expression(
+    let reported = diagnostics.len();
+    let outcome = _analyze_recognized_window_expression(
         ast,
         definition,
         item,
@@ -346,7 +347,67 @@ pub fn analyze_window_expression(
         allow_hidden,
         allow_aggregate_windows,
         direct_aggregate_arguments,
-    )
+    );
+    explain_computed_partition_keys(ast, definition, item, &mut diagnostics[reported..]);
+    outcome
+}
+
+/// A window over a grouped query's rows partitions by GROUP BY key fields: its PIE-S2102 for a
+/// key that is a computed `let` of the query says so, and how to write it.
+fn explain_computed_partition_keys(
+    ast: &Ast,
+    definition: &TableDefOrQueryDef,
+    item: Id<SelectItem>,
+    diagnostics: &mut [Arc<Diagnostic>],
+) {
+    let (group_by, let_clause) = match definition {
+        TableDefOrQueryDef::TableDef(id) => (ast.get(*id).group_by_clause, ast.get(*id).let_clause),
+        TableDefOrQueryDef::QueryDef(id) => (ast.get(*id).group_by_clause, ast.get(*id).let_clause),
+    };
+    let Expr::WindowExpr(window) = ast.get(item).expression else {
+        return;
+    };
+    let Some(group_by) = group_by.filter(|_| !diagnostics.is_empty()) else {
+        return;
+    };
+    // A `let` the query groups by, not one it only computes.
+    let computed = |name: &str| {
+        ast.get(group_by).items.iter().any(|key| {
+            matches!(ast.get(*key).key, NameOrDotted::NameExpr(id) if ast.get(id).name == name)
+        }) && let_clause.is_some_and(|clause| {
+            ast.get(clause).bindings.iter().any(|binding| {
+                ast.get(*binding).name == name
+                    && !matches!(
+                        ast.get(*binding).expression,
+                        Expr::NameExpr(_) | Expr::DottedNameExpr(_)
+                    )
+            })
+        })
+    };
+    for &key in &ast.get(ast.get(window).spec).partition_by {
+        let Expr::NameExpr(id) = key else {
+            continue;
+        };
+        let name = &ast.get(id).name;
+        if !computed(name) {
+            continue;
+        }
+        let location = crate::py::location(crate::py::span(ast, id.raw()));
+        for diagnostic in diagnostics.iter_mut() {
+            if diagnostic.code == "PIE-S2102" && diagnostic.location == location {
+                let hint = format!(
+                    "{name} is a computed `let` GROUP BY key, and a window over the grouped rows \
+                     partitions only by GROUP BY key fields: select {name} in one query, then group and \
+                     partition by that field in another that reads it with `from`"
+                );
+                *diagnostic = Arc::new(Diagnostic {
+                    message: pyvalue::PyStr::from(format!("Unknown field: {name}; {hint}")),
+                    suggestion: Some(pyvalue::PyStr::from(hint)),
+                    ..(**diagnostic).clone()
+                });
+            }
+        }
+    }
 }
 
 /// py: `semantic/window_analysis.py:410`: each bare name the window reads, in source order.
@@ -1061,7 +1122,16 @@ pub fn _analyze_aggregate_window_computation(
                 None,
             ));
         } else {
-            diagnostics.push(deferred_argument_expression_diagnostic(ast, call, false));
+            diagnostics.push(deferred_argument_expression_diagnostic(
+                ast,
+                call,
+                false,
+                crate::semantic::aggregates::RefusedArgument::Untyped(
+                    Some(&*value_types),
+                    type_expansions,
+                ),
+                Some(lets),
+            ));
             return refuse(computation_unsupported(
                 ast,
                 expression,

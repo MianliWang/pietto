@@ -8,7 +8,9 @@ from typing import cast
 
 import pytest
 
+import _pietto_semantic_public as single_file
 from _pietto_semantic_relationship_rows import MODULES, ROWS
+from _pietto_sql_emission import SINGLE_FILE
 
 import pietto.cli as cli
 
@@ -96,7 +98,8 @@ def test_explicit_project_cli_shares_the_comparison_family_check(
     assert text.out == ""
     assert text.err == (
         "main.pietto:6:11 PIE-S2105 error: Invalid operands for operator ==: "
-        "expected comparable operands\n"
+        "expected comparable operands, got Int and Text; compare a number with a "
+        "number, such as an unquoted literal\n"
     )
 
 
@@ -135,7 +138,7 @@ def test_explicit_project_cli_shares_the_comparison_family_check(
         (
             "    select:\n        id\n        c = Float(None)\n",
             "main.pietto:9:13 PIE-S2105 error: Invalid cast from null to Float: "
-            "only Int-to-Float conversion is supported; write Float(expression)\n",
+            "only Int-to-Float conversion is supported\n",
         ),
     ],
     ids=(
@@ -175,7 +178,9 @@ _LIKE_PATTERN = (
 )
 _UNAVAILABLE = (
     "main.pietto:5:1 PIE-S2333 error: Project relation semantic completion is "
-    "unavailable: result\n"
+    "unavailable: result; a None output has no type in a project: select a typed "
+    "value that may be None instead, such as `x if test else None` with a typed "
+    "`x`, or a field of a typed VALUES let\n"
 )
 
 
@@ -211,7 +216,7 @@ _UNAVAILABLE = (
             "        id\n"
             "        cc = c\n",
             "main.pietto:9:13 PIE-S2105 error: Invalid cast from null to Float: "
-            "only Int-to-Float conversion is supported; write Float(expression)\n",
+            "only Int-to-Float conversion is supported\n",
         ),
         (
             "\n"
@@ -608,11 +613,13 @@ def test_project_and_single_file_checks_agree_on_alias_comparison_operands(
     project = facts(_read_json(capsys))
     assert cli.main(["check", str(root / "main.pietto"), "--format", "json"]) == 1
     single_file = facts(_read_json(capsys))
-    message = "Invalid operands for operator {}: expected comparable operands"
+    message = "Invalid operands for operator {}: expected comparable operands, got {}"
+    number = "Int and Text; compare a number with a number, such as an unquoted literal"
+    text = "Text and Int; compare a Text with a Text, such as a quoted literal"
     expected = [
-        ("PIE-S2105", "error", message.format("=="), 12, 11),
-        ("PIE-S2105", "error", message.format("=="), 19, 16),
-        ("PIE-S2105", "error", message.format(">"), 23, 15),
+        ("PIE-S2105", "error", message.format("==", number), 12, 11),
+        ("PIE-S2105", "error", message.format("==", number), 19, 16),
+        ("PIE-S2105", "error", message.format(">", text), 23, 15),
     ]
     assert project == expected
     assert single_file == expected
@@ -621,7 +628,7 @@ def test_project_and_single_file_checks_agree_on_alias_comparison_operands(
 _NO_GROUP = "`having` requires GROUP BY"
 _COUNT_IN_SATISFYING = (
     "Aggregate count() is not allowed in having clause; "
-    "use it only as a direct aliased select projection"
+    "use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`"
 )
 
 
@@ -1268,7 +1275,7 @@ def test_table_and_query_row_arguments_check_as_in_a_single_file(
         assert lines == [
             "main.pietto:31:1 PIE-S2333 error: Project relation semantic "
             "completion is unavailable: result (an aggregate may read rows "
-            "repeated by JOIN s)"
+            "repeated by JOIN s; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)"
         ]
     else:
         assert lines == [
@@ -1295,4 +1302,87 @@ def test_table_and_query_rows_bind_across_modules(
     assert capsys.readouterr().err.splitlines() == [
         f"main.pietto:{line}:{column} {code} error: {message}"
         for code, message, line, column in expected
+    ]
+
+
+def test_a_project_names_a_decimal_quotient_that_leaves_its_relation_untyped(
+    tmp_path: Path,
+) -> None:
+    """The way that the message names emits the target's own division as a single file:
+    the same source, or the quotient of aggregates written in a later query."""
+    head = (
+        "shape Row:\n"
+        "    id: Int\n"
+        "    a: Decimal(10, 2)\n"
+        "    b: Decimal(10, 2)\n"
+        'source rows: Row = postgres.table("app.rows")\n'
+    )
+    fields = "query ratio:\n    from rows\n    select id, r = a / b\n"
+    grouped = "    from rows\n    group by id\n    select id, "
+    quotient = f"query ratio:\n{grouped}r = sum(a) / sum(b)\n"
+    staged = (
+        f"query sums:\n{grouped}s = sum(a), t = sum(b)\n"
+        "query ratio:\n    from sums\n    select id, r = s / t\n"
+    )
+    # Over JOIN rows a field is read through its input or by its name alone.
+    joined = (
+        "query other:\n    from rows\n    select other_id = id, c = b\n"
+        "query ratio:\n    from rows\n    let o = other\n"
+        "    left join o on rows.id == o.other_id\n    select id = rows.id, r = {}\n"
+    )
+    through, alone = joined.format("rows.a / o.c"), joined.format("a / c")
+    step = (
+        "select the aggregates in one query, divide them in another that reads it, and "
+    )
+    for number, (source, first, way, division) in enumerate(
+        (
+            (fields, "", fields, '"a" / "b"'),
+            (quotient, step, staged, '"s" / "t"'),
+            (through, "", through, '"rows"."a" / "o"."c"'),
+            (alone, "", alone, '"rows"."a" / "o"."c"'),
+        )
+    ):
+        root = _project(tmp_path / f"decimal-division{number}", head + source)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
+        assert [
+            (d["code"], d["message"]) for d in json.loads(out.getvalue())["diagnostics"]
+        ] == [
+            (
+                "PIE-S2333",
+                "Project relation semantic completion is unavailable: ratio; a `/` that "
+                "reads a Decimal has no result type in a project; for the target's own "
+                f"division, {first}{SINGLE_FILE}",
+            )
+        ]
+        assert division in single_file.sql(head + way)["ratio"]
+    # A single file refuses the quotient of two aggregates in one item too.
+    assert single_file.run("emit-sql", head + quotient, "--dialect", "postgres")[0] == 1
+
+
+def test_a_set_operand_type_refusal_names_both_types(tmp_path: Path) -> None:
+    root = _project(
+        tmp_path / "set-decimals",
+        "shape Row:\n"
+        "    id: Int\n"
+        "    a: Decimal(10, 2)\n"
+        "    c: Decimal(12, 2)\n"
+        'source rows: Row = postgres.table("app.rows")\n'
+        "query left:\n    from rows\n    select id, v = a\n"
+        "query right:\n    from rows\n    select id, v = c\n"
+        "query both:\n    union all left, right\n",
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
+    assert [
+        (d["code"], d["message"]) for d in json.loads(out.getvalue())["diagnostics"]
+    ] == [
+        (
+            "PIE-S2343",
+            "Set operand 2, field 2 requires exact compatible types and validated "
+            "identical Decimal precision/scale; operand 1 has `v`, Decimal(10, 2), "
+            "and this one `v`, Decimal(12, 2).",
+        )
     ]

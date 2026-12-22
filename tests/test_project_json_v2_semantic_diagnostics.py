@@ -216,7 +216,7 @@ def test_a_legacy_flat_check_reports_each_expression_error_as_a_single_file_does
             "PIE-S2105",
             (path, line + 1, 13, line + 1, 21),
             "Invalid cast from Text to Float: "
-            "only Int-to-Float conversion is supported; write Float(expression)",
+            "only Int-to-Float conversion is supported",
         ),
         ("PIE-S2102", (path, line + 2, 13, line + 2, 19), "Unknown field: nosuch"),
         (
@@ -1046,7 +1046,7 @@ _LEGACY_FLAT_REFUSAL_HEAD = (
                 (
                     "PIE-S2105",
                     (8, 24, 8, 35),
-                    "Invalid operands for operator ==: expected comparable operands",
+                    "Invalid operands for operator ==: expected comparable operands, got Int and Text; compare a number with a number, such as an unquoted literal",
                 )
             ],
         ),

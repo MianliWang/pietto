@@ -356,8 +356,7 @@ def test_predicate_consumer_accepts_bool_and_rejects_only_known_non_bool(
     assert row_errors["where_aggregate"] == (
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in where clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in where clause; use it only as a direct aliased select projection; to test each group, select it under a name after `group by`, such as `total = sum(x)`, and write `having total > 0`",
         ),
     )
 

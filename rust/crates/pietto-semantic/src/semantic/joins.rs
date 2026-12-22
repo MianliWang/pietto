@@ -898,6 +898,7 @@ fn fail(
     leaf: NameOrDotted,
     code: &str,
     message: String,
+    suggestion: Option<String>,
 ) {
     *clean = false;
     let location = _location(crate::py::span(ast, leaf.raw()));
@@ -907,7 +908,7 @@ fn fail(
             Severity::Error,
             message,
             location,
-            None,
+            suggestion.map(pyvalue::PyStr::from),
         ))
     });
 }
@@ -951,7 +952,7 @@ pub fn _relation_joins(
                     _text(ast, leaf),
                     _or_list(&candidates, inputs)
                 );
-                fail(ast, reads, &mut clean, leaf, "PIE-S2335", message);
+                fail(ast, reads, &mut clean, leaf, "PIE-S2335", message, None);
             }
             _ => {
                 let NameOrDotted::DottedNameExpr(dotted) = leaf else {
@@ -964,8 +965,10 @@ pub fn _relation_joins(
                 } else {
                     (String::new(), String::new())
                 };
-                match inputs.iter().find(|item| item.binding == qualifier) {
-                    Some(bound) if !bound.visible => {
+                let mut suggestion = None;
+                let bound = inputs.iter().position(|item| item.binding == qualifier);
+                match bound.map(|position| (position, &inputs[position])) {
+                    Some((_, bound)) if !bound.visible => {
                         let clause = bound
                             .clause
                             .expect("AssertionError: a hidden input is a JOIN target");
@@ -994,9 +997,34 @@ pub fn _relation_joins(
                             ));
                         }
                     }
-                    Some(_) => {}
+                    Some((position, _)) => {
+                        let near = schemas
+                            .get(position)
+                            .filter(|schema| !schema.is_unknown)
+                            .and_then(|schema| {
+                                crate::semantic::expressions::near_name(
+                                    &field,
+                                    schema.fields.keys().map(String::as_str),
+                                )
+                            });
+                        if let Some(near) = near {
+                            let hint = crate::semantic::expressions::near_name_hint(&format!(
+                                "{qualifier}.{near}"
+                            ));
+                            message.push_str(&format!("; {hint}"));
+                            suggestion = Some(hint);
+                        }
+                    }
                 }
-                fail(ast, reads, &mut clean, leaf, "PIE-S2102", message);
+                fail(
+                    ast,
+                    reads,
+                    &mut clean,
+                    leaf,
+                    "PIE-S2102",
+                    message,
+                    suggestion,
+                );
             }
         }
     }
@@ -1071,7 +1099,7 @@ pub fn _relation_joins(
                         _ => format!("JOIN ON reference is unknown: {written}"),
                     },
                 };
-                fail(ast, reads, &mut clean, leaf, "PIE-S2335", message);
+                fail(ast, reads, &mut clean, leaf, "PIE-S2335", message, None);
             }
             let found = _type_join_on(
                 ast,

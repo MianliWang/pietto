@@ -813,7 +813,12 @@ pub fn failure_value(
             ("reason", string(reason(&blocker.code))),
             (
                 "suggestion",
-                string(suggest(&blocker.code, &blocker.detail)),
+                string(
+                    blocker
+                        .suggestion
+                        .as_deref()
+                        .map_or_else(|| suggest(&blocker.code, &blocker.detail), str::to_owned),
+                ),
             ),
             (
                 "subject",

@@ -240,7 +240,7 @@ def test_mixed_no_group_count_distinct_projection_remains_rejected() -> None:
         (
             "PIE-S2312",
             "Aggregate projections cannot be mixed with non-aggregate "
-            "projections without GROUP BY",
+            "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
         )
     ]
 
@@ -257,8 +257,7 @@ def test_count_distinct_in_invalid_context_remains_rejected() -> None:
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate count_distinct() is not allowed in where clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate count_distinct() is not allowed in where clause; use it only as a direct aliased select projection; to test each group, select it under a name after `group by`, such as `total = count_distinct(x)`, and write `having total > 0`",
         )
     ]
 

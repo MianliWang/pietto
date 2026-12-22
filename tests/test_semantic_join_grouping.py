@@ -11,6 +11,7 @@ import pytest
 
 from _pietto_cli_public import emit_sql, project, run
 from _pietto_semantic_check import check
+from _pietto_semantic_messages import aggregate_argument, untyped
 
 
 PROJECT_SOURCE: str = """shape AccountRow:
@@ -588,7 +589,7 @@ def test_computed_key_never_protects_against_fanout(
         (
             "PIE-S2333",
             f"{_UNAVAILABLE}computed_fanout_key (an aggregate may read rows "
-            f"repeated by JOIN event; {_keyed('event')})",
+            f"repeated by JOIN event; {_keyed('event')}{_ROUTE})",
         )
     ]
 
@@ -731,7 +732,10 @@ def test_pure_grouping_and_non_grouped_projection_keep_current_diagnostics(
         ("PIE-S2320", "Grouped output without an aggregate is not supported yet")
     ]
     assert by_query["non_grouped_projection"] == [
-        ("PIE-S2318", "Grouped projection is not a GROUP BY key: event.metric")
+        (
+            "PIE-S2318",
+            "Grouped projection is not a GROUP BY key: event.metric; add event.metric to `group by`, or select an aggregate of it, such as `max(event.metric)`",
+        )
     ]
 
 
@@ -790,12 +794,19 @@ def test_fanout_risk_and_group_key_protection_use_exact_phase62_proofs(
             (
                 "PIE-S2333",
                 f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by "
-                f"JOIN event; {_keyed('event')})",
+                f"JOIN event; {_keyed('event')}{_ROUTE})",
             )
         ]
 
 
 _UNAVAILABLE = "Project relation semantic completion is unavailable: "
+# The two-level route that a fan-out refusal ends with (PIE-S2381, PIE-S2333).
+_ROUTE = (
+    "; two-level route: group a first query by a unique key of each input the "
+    "aggregate reads and by every other field that query selects, select an "
+    "aggregate such as `count()` in it too, then aggregate in a second query "
+    "that reads `from` it"
+)
 
 
 def test_fanout_refusal_names_the_repeating_joins_only_for_its_own_relation(
@@ -837,7 +848,7 @@ def test_fanout_refusal_names_the_repeating_joins_only_for_its_own_relation(
     def at(name: str) -> int:
         return source[: source.index(f"query {name}:")].count("\n") + 1
 
-    event = " (an aggregate may read rows repeated by JOIN event; match a unique key of event in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)"
+    event = " (an aggregate may read rows repeated by JOIN event; match a unique key of event in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)"
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in completed.diagnostics
@@ -845,7 +856,7 @@ def test_fanout_refusal_names_the_repeating_joins_only_for_its_own_relation(
         ("PIE-S2333", f"{_UNAVAILABLE}fanout_risk{event}", at("fanout_risk"), 1),
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}ambiguous_chasm (an aggregate may read rows repeated by JOIN event and JOIN signal; match unique keys of event and signal in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            f"{_UNAVAILABLE}ambiguous_chasm (an aggregate may read rows repeated by JOIN event and JOIN signal; match unique keys of event and signal in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             at("ambiguous_chasm"),
             1,
         ),
@@ -1162,9 +1173,9 @@ def test_fanout_remedies_never_name_an_undeclarable_input(tmp_path: Path) -> Non
     )
     bare = f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN "
     for name, body, message in (
-        ("union", union, f"{bare}s)"),
-        ("query", _endpoint("query", "j0.name", "orders.amount"), f"{bare}j0)"),
-        ("table", _endpoint("table", "j0.name", "orders.amount"), f"{bare}j0)"),
+        ("union", union, f"{bare}s{_ROUTE})"),
+        ("query", _endpoint("query", "j0.name", "orders.amount"), f"{bare}j0{_ROUTE})"),
+        ("table", _endpoint("table", "j0.name", "orders.amount"), f"{bare}j0{_ROUTE})"),
     ):
         assert _fanout_check(tmp_path, name, _DECLARABLE_HEADER + body) == [
             ("PIE-S2333", message)
@@ -1174,7 +1185,7 @@ def test_fanout_remedies_never_name_an_undeclarable_input(tmp_path: Path) -> Non
     assert _fanout_check(tmp_path, "target", _DECLARABLE_HEADER + target) == [
         (
             "PIE-S2333",
-            f"{bare}j0; match a unique key of orders in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            f"{bare}j0; match a unique key of orders in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
     with_order = _DECLARABLE_HEADER.replace(
@@ -1207,7 +1218,7 @@ def test_fanout_remedies_never_name_an_undeclarable_input(tmp_path: Path) -> Non
     ) == [
         (
             "PIE-S2333",
-            f"{bare}cust; match a unique key of cust in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            f"{bare}cust; match a unique key of cust in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
     files = {
@@ -1907,7 +1918,7 @@ def test_a_null_extended_join_side_proves_nothing_the_aggregate_may_read(
             f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by "
             f"{refusal[0]}; read no row that JOIN {refusal[1]} keeps without a "
             "match, use `any(...)` for an "
-            "input that only filters rows, or aggregate in a separate query first)",
+            "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             lines.index(f"query {name}:") + 1,
             1,
         )
@@ -2066,7 +2077,7 @@ def test_a_value_that_excludes_unmatched_rows_restores_the_match_proof(
             f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by "
             f"{'JOIN c and JOIN r' if 'left join r' in body else 'JOIN c'}; "
             "read no row that JOIN c keeps without a match, use `any(...)` for an "
-            "input that only filters rows, or aggregate in a separate query first)",
+            "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             lines.index(f"query {name}:") + 1,
             1,
         )
@@ -2101,7 +2112,7 @@ def test_independent_fact_branches_retain_ambiguous_winner_free_chasm_evidence(
             "PIE-S2333",
             f"{_UNAVAILABLE}ambiguous_chasm (an aggregate may read rows repeated "
             "by JOIN event and JOIN signal; match unique keys of event and signal "
-            f"in `on`, {_OTHERS_REMEDY})",
+            f"in `on`, {_OTHERS_REMEDY}{_ROUTE})",
         )
     ]
 
@@ -2152,7 +2163,7 @@ def test_satisfying_failures_keep_existing_diagnostics_and_no_namespace(
         assert by_query[name] == [
             (
                 "PIE-S2105",
-                "Invalid operands for operator >: expected comparable operands",
+                "Invalid operands for operator >: expected comparable operands, got Int and Text; compare a number with a number, such as an unquoted literal",
             )
         ]
 
@@ -2353,14 +2364,10 @@ def test_an_aggregate_keeps_the_s2315_of_an_unfit_def_argument_form(
             column,
         )
 
-    def expression_argument(name: str, line: int) -> tuple[str, str, int, int]:
-        return (
-            "PIE-S2315",
-            f"Aggregate function {name} requires a direct field argument; "
-            "expression arguments are not supported yet",
-            line,
-            13,
-        )
+    def expression_argument(
+        name: str, line: int, way: str | None = None
+    ) -> tuple[str, str, int, int]:
+        return ("PIE-S2315", aggregate_argument(name, way), line, 13)
 
     assert [
         (d.code, d.message, d.location.line - offset, d.location.column)
@@ -2370,7 +2377,8 @@ def test_an_aggregate_keeps_the_s2315_of_an_unfit_def_argument_form(
         mismatch(17, 19, "Text"),
         expression_argument("count", 17),
         mismatch(26, 17, "Float"),
-        expression_argument("sum", 26),
+        # The call that does not fit has no type: no way, as the message says.
+        expression_argument("sum", 26, untyped("sum")),
         mismatch(35, 19, "Int of unknown nullability"),
     ]
 
@@ -2851,7 +2859,7 @@ def test_equality_non_null_unique_group_key_protects_its_final_join_rows(
             (
                 "PIE-S2333",
                 _UNAVAILABLE
-                + "result (an aggregate may read rows repeated by JOIN c; match a unique key of o2 in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+                + "result (an aggregate may read rows repeated by JOIN c; match a unique key of o2 in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             )
         ]
 
@@ -2899,7 +2907,7 @@ def test_inverse_relationship_requires_the_same_unfiltered_source_domain(
         (
             "PIE-S2333",
             _UNAVAILABLE
-            + "result (an aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            + "result (an aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 
@@ -2923,7 +2931,7 @@ def test_later_outer_join_invalidates_equality_non_null_group_key(
         (
             "PIE-S2333",
             _UNAVAILABLE
-            + "result (an aggregate may read rows repeated by JOIN c; read no row that JOIN c3 keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            + "result (an aggregate may read rows repeated by JOIN c; read no row that JOIN c3 keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 
@@ -2990,7 +2998,7 @@ def test_inverse_match_compares_complete_paired_equality_multisets(
             (
                 "PIE-S2333",
                 _UNAVAILABLE
-                + "reordered_reverse (an aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+                + "reordered_reverse (an aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
             )
         ]
     )
@@ -3050,7 +3058,7 @@ def test_nullable_holder_key_never_seeds_an_unrelated_unbounded_join(
         (
             "PIE-S2333",
             _UNAVAILABLE
-            + "scope_unbounded_right (an aggregate may read rows repeated by JOIN p; match a unique key of c in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            + "scope_unbounded_right (an aggregate may read rows repeated by JOIN p; match a unique key of c in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 
@@ -3078,7 +3086,7 @@ def test_disconnected_join_fanout_names_the_factor_introduction(
         (
             "PIE-S2333",
             _UNAVAILABLE
-            + f"result (an aggregate may read rows repeated by JOIN {repeated}; {remedy}, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            + f"result (an aggregate may read rows repeated by JOIN {repeated}; {remedy}, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 
@@ -3098,7 +3106,7 @@ def test_join_fanout_retains_every_prior_predicate_binding(
         (
             "PIE-S2333",
             _UNAVAILABLE
-            + "result (an aggregate may read rows repeated by JOIN c and JOIN r; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            + "result (an aggregate may read rows repeated by JOIN c and JOIN r; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 
@@ -3159,7 +3167,7 @@ def test_join_fanout_reads_exact_any_outer_captures(
         (
             "PIE-S2333",
             _UNAVAILABLE
-            + f"result (an aggregate may read rows repeated by {joins}; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first)",
+            + f"result (an aggregate may read rows repeated by {joins}; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
         )
     ]
 
@@ -3210,12 +3218,6 @@ def _single_file_check(source: str) -> list[tuple[str, str, int, int]]:
 
 # Every PIE-S2381 message ends in the two-level route, after its remedies; a
 # project's PIE-S2333 cause names the remedies alone.
-_ROUTE = (
-    "; two-level route: group a first query by a unique key of each input the "
-    "aggregate reads and by every other field that query selects, select an "
-    "aggregate such as `count()` in it too, then aggregate in a second query "
-    "that reads `from` it"
-)
 
 
 def test_single_file_fanout_remedy_keeps_the_grouping_the_query_asks_for() -> None:
@@ -3651,7 +3653,7 @@ def test_an_on_equality_proves_only_the_keys_a_project_can_match(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}p (an aggregate may read rows repeated by JOIN m)",
+                f"{_UNAVAILABLE}p (an aggregate may read rows repeated by JOIN m{_ROUTE})",
             )
         ]
     )
@@ -3764,7 +3766,7 @@ def test_single_file_fanout_message_is_the_project_clause(
         (
             "PIE-S2333",
             "Project relation semantic completion is unavailable: q (an aggregate "
-            "may read " + clause + _MATCH + ")",
+            "may read " + clause + _MATCH + _ROUTE + ")",
         )
     ]
 
@@ -5492,7 +5494,7 @@ def test_joined_aggregates_admit_exactly_their_proved_rows(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
+                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
             )
         ]
     )
@@ -5872,7 +5874,7 @@ def test_a_keyless_except_all_is_its_own_row_domain(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
+                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
             )
         ]
     )
@@ -5967,7 +5969,7 @@ def test_rows_that_no_column_keys_stay_refused(tmp_path: Path, name: str) -> Non
     assert _fanout_check(tmp_path, name, _JOINED_ROWS + body) == [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
+            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
         )
     ]
 
@@ -6012,6 +6014,7 @@ def test_keys_that_determine_each_other_key_a_wide_group_boundedly(
                 "PIE-S2333",
                 f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN w; "
                 + _keyed("w")
+                + _ROUTE
                 + ")",
             )
         ]
@@ -6238,7 +6241,7 @@ def test_a_full_join_match_already_in_on_names_only_the_other_remedies(
     assert _fanout_check(tmp_path, "full", source) == [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause})",
+            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
         )
     ]
 
@@ -6248,7 +6251,10 @@ def test_a_full_join_match_already_in_on_names_only_the_other_remedies(
     (
         (
             "coalesce(sum(event.metric), 0) + accounts.metric",
-            ("PIE-S2318", "Grouped projection is not a GROUP BY key: accounts.metric"),
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: accounts.metric; add accounts.metric to `group by`, or select an aggregate of it, such as `max(accounts.metric)`",
+            ),
         ),
         (
             "coalesce(sum(event.metric), 0) + total",
@@ -6310,7 +6316,7 @@ def test_joined_composition_retains_all_fanout_requirements(
         (
             "PIE-S2333",
             f"{_UNAVAILABLE}fanout (an aggregate may read rows repeated by JOIN "
-            f"event; {_keyed('event')})",
+            f"event; {_keyed('event')}{_ROUTE})",
         )
     ]
 
@@ -6335,3 +6341,126 @@ def test_joined_composition_without_a_real_aggregate_keeps_pure_grouping_refusal
     assert _fanout_check(tmp_path, "project", source) == [
         ("PIE-S2320", "Grouped output without an aggregate is not supported yet")
     ]
+
+
+FANOUT_SOURCE = """shape Order:
+    id: Int
+    cust: Int
+    total: Decimal(12, 2)
+    order_key = unique(id)
+
+shape Line:
+    order_id: Int
+    line: Int
+    qty: Int
+    line_key = unique(order_id, line)
+
+shape Customer:
+    id: Int
+    nation: Text
+    segment: Text
+    customer_key = unique(id)
+
+source orders: Order = postgres.table("orders")
+source lines: Line = postgres.table("lines")
+source customers: Customer = postgres.table("customers")
+
+query q:
+    from orders
+    let l = lines
+    inner join l on l.order_id == orders.id
+    let c = customers
+    inner join c on c.id == orders.cust
+    group by c.nation
+    select nation = c.nation, total = sum(orders.total), qty = sum(l.qty)
+
+query near:
+    from orders
+    let c = customers
+    inner join c on c.id == orders.cust
+    where c.segmnt == "BUILDING"
+    select id = orders.id
+"""
+TWO_LEVEL = (
+    "two-level route: group a first query by a unique key of each input the "
+    "aggregate reads and by every other field that query selects, select an "
+    "aggregate such as `count()` in it too, then aggregate in a second query that "
+    "reads `from` it"
+)
+REPEATED_BY_L = (
+    "an aggregate may read rows repeated by JOIN l; match a unique key of l in "
+    "`on`, use `any(...)` for an input that only filters rows, or aggregate in a "
+    "separate query first; " + TWO_LEVEL
+)
+NEAR_SEGMENT = (
+    "PIE-S2102",
+    "Unknown field: c.segmnt; did you mean `c.segment`?",
+    "did you mean `c.segment`?",
+)
+
+
+def test_a_fanout_refusal_names_only_the_join_that_repeats_rows(tmp_path: Path) -> None:
+    # JOIN c matches the unique key of customers, so it repeats no order row.
+    root = project(tmp_path, {"main.pietto": FANOUT_SOURCE})
+    found = run("check", "--project", root, "--format", "json").json["diagnostics"]
+    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
+        (
+            "PIE-S2333",
+            f"Project relation semantic completion is unavailable: q ({REPEATED_BY_L})",
+            None,
+        ),
+        NEAR_SEGMENT,
+    ]
+    single = run("check", root / "main.pietto", "--format", "json").json
+    assert [
+        (d["code"], d["message"], d["suggestion"]) for d in single["diagnostics"]
+    ] == [
+        ("PIE-S2381", REPEATED_BY_L[0].upper() + REPEATED_BY_L[1:], None),
+        NEAR_SEGMENT,
+    ]
+
+
+GROUPED_LINES = (
+    "shape Line:\n"
+    "    flag: Text\n"
+    "    qty: Int\n"
+    'source lines: Line = postgres.table("lines")\n'
+    "query q:\n"
+    "    from lines\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "    group by flag\n    select flag, qty, n = count()\n",
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: qty; add qty to `group by`, or select an aggregate of it, such as `max(qty)`",
+            ),
+        ),
+        (
+            "    group by flag\n    select flag, missing = flag is None, n = count()\n",
+            (
+                "PIE-S2319",
+                "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+            ),
+        ),
+        (
+            '    select level = "all", n = count()\n',
+            (
+                "PIE-S2312",
+                "Aggregate projections cannot be mixed with non-aggregate projections "
+                "without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+            ),
+        ),
+    ],
+)
+def test_a_grouped_projection_refusal_names_the_way(
+    tmp_path: Path, body: str, expected: tuple[str, str]
+) -> None:
+    (tmp_path / "main.pietto").write_text(GROUPED_LINES + body, encoding="utf-8")
+    found = run("check", "main.pietto", "--format", "json", cwd=tmp_path).json
+    assert [(d["code"], d["message"]) for d in found["diagnostics"]] == [expected]
+    assert found["diagnostics"][0]["suggestion"] == expected[1].split("; ", 1)[1]

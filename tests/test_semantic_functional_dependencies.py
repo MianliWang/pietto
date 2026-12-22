@@ -108,7 +108,7 @@ _REPEATED = (
     1,
     "Project relation semantic completion is unavailable: q (an aggregate may "
     "read rows repeated by JOIN r; match a unique key of r in `on`, use `any(...)` "
-    "for an input that only filters rows, or aggregate in a separate query first)",
+    "for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
 )
 _EXPECTED = {
     case: [_BROKEN, _REPEATED]

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+
 from pathlib import Path
 from typing import Any
 
@@ -199,7 +203,10 @@ def test_grouped_order_rejects_unsupported_computed_projection_output() -> None:
     )
 
     assert _errors(result) == [
-        ("PIE-S2319", "Grouped scalar projection expressions are not supported yet"),
+        (
+            "PIE-S2319",
+            "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+        ),
         (
             "PIE-S2321",
             "Unsupported grouped ORDER BY item; expected a supported select output name",
@@ -277,3 +284,22 @@ def test_grouped_standalone_constant_order_alias_keeps_positional_key_refusal(
     assert [d.code for d in semantic.diagnostics if d.severity == "error"] == [
         "PIE-S2380"
     ]
+
+
+def test_an_order_by_of_an_output_its_aggregate_refuses_adds_no_error(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "shape Line:\n    flag: Text\n    price: Decimal(12, 2)\n    discount: Decimal(12, 2)\n"
+        'source lines: Line = postgres.table("lines")\n'
+        "query q:\n    from lines\n    group by flag\n"
+        "    select flag, revenue = sum(price * (1 - discount))\n"
+        "    order by revenue desc\n"
+    )
+    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
+    out = io.StringIO()
+    with contextlib.chdir(tmp_path), contextlib.redirect_stdout(out):
+        cli.main(["check", "main.pietto", "--format", "json"])
+    found = json.loads(out.getvalue())["diagnostics"]
+    # PIE-S2321 at `order by revenue` would only follow the PIE-S2315 at the sum.
+    assert [(d["code"], d["location"]["line"]) for d in found] == [("PIE-S2315", 9)]

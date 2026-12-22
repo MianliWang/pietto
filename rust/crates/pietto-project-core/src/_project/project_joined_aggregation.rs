@@ -1669,7 +1669,14 @@ pub fn _aggregate_attempt(
                 {
                     diagnostics.push(
                         semantic_aggregates::deferred_argument_expression_diagnostic(
-                            ast, call, true,
+                            ast,
+                            call,
+                            true,
+                            semantic_aggregates::RefusedArgument::Untyped(
+                                Some(&analysis.value_types),
+                                None,
+                            ),
+                            Some(&let_expansions),
                         ),
                     );
                 }
@@ -1729,8 +1736,13 @@ pub fn _aggregate_attempt(
             )
             && !_is_let_extremum(ast, &function_name, argument, &let_expansions)
         {
-            let diagnostic =
-                semantic_aggregates::deferred_argument_expression_diagnostic(ast, call, true);
+            let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+                ast,
+                call,
+                true,
+                semantic_aggregates::RefusedArgument::Typed(&value_type),
+                Some(&let_expansions),
+            );
             return issue(
                 ast,
                 Kind::ArgumentExpressionUnsupported,
@@ -1742,12 +1754,9 @@ pub fn _aggregate_attempt(
             &function_name,
             &value_type,
         ) {
-            let diagnostic = semantic_aggregates::wrong_argument_type_diagnostic(
-                ast,
-                call,
-                &value_type.resolved_type.name,
-                true,
-            );
+            let shown = _shown_argument_type(ast, input_filter, argument, &value_type)?;
+            let diagnostic =
+                semantic_aggregates::wrong_argument_type_diagnostic(ast, call, &shown, true);
             return issue(ast, Kind::WrongArgumentType, concrete(), vec![diagnostic]);
         }
         let argument_form = if _is_extremum_name(&function_name) {
@@ -1763,8 +1772,13 @@ pub fn _aggregate_attempt(
             Some(&let_expansions),
             false,
         ) {
-            let diagnostic =
-                semantic_aggregates::deferred_argument_expression_diagnostic(ast, call, true);
+            let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+                ast,
+                call,
+                true,
+                semantic_aggregates::RefusedArgument::Typed(&value_type),
+                Some(&let_expansions),
+            );
             return issue(
                 ast,
                 Kind::ArgumentExpressionUnsupported,
@@ -1816,11 +1830,26 @@ pub fn _aggregate_attempt(
         &function_name,
         argument_type.as_deref(),
     ) else {
+        let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+            ast,
+            call,
+            true,
+            argument_type.as_deref().map_or(
+                semantic_aggregates::RefusedArgument::Untyped(
+                    argument_analysis
+                        .as_ref()
+                        .map(|analysis| &analysis.value_types),
+                    None,
+                ),
+                semantic_aggregates::RefusedArgument::Typed,
+            ),
+            Some(&_let_expansions(ast, input_filter)),
+        );
         return issue(
             ast,
             Kind::ArgumentExpressionUnsupported,
             argument_analysis.map(Analysis::ProjectConcreteJoinedNamespaceExpression),
-            vec![semantic_aggregates::deferred_argument_expression_diagnostic(ast, call, true)],
+            vec![diagnostic],
         );
     };
     // An aggregate passed to a def is its result, which must fit the parameter
@@ -1848,8 +1877,21 @@ pub fn _aggregate_attempt(
         // ...)`, links the aggregate to no JOIN side; only MIN and MAX of a
         // `let:` name need none (A12), as the occurrence requires. It is the
         // last check, so the checks above keep their diagnostics.
-        let diagnostic =
-            semantic_aggregates::deferred_argument_expression_diagnostic(ast, call, true);
+        let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+            ast,
+            call,
+            true,
+            argument_type.as_deref().map_or(
+                semantic_aggregates::RefusedArgument::Untyped(
+                    argument_analysis
+                        .as_ref()
+                        .map(|analysis| &analysis.value_types),
+                    None,
+                ),
+                semantic_aggregates::RefusedArgument::Typed,
+            ),
+            Some(&_let_expansions(ast, input_filter)),
+        );
         return issue(
             ast,
             Kind::ArgumentExpressionUnsupported,
@@ -1949,7 +1991,13 @@ pub fn _tuple_aggregate_attempt(
     )
     .or_else(|| {
         (concrete.len() != analyses.len()).then(|| {
-            semantic_aggregates::deferred_argument_expression_diagnostic(ast, expression, true)
+            semantic_aggregates::deferred_argument_expression_diagnostic(
+                ast,
+                expression,
+                true,
+                semantic_aggregates::RefusedArgument::Untyped(None, None),
+                Some(&let_expansions),
+            )
         })
     }) {
         let kind = if refusal.code == "PIE-S2314" {
@@ -2615,6 +2663,11 @@ pub fn _composition_output(
                             semantic_group_by::_non_grouped_projection_diagnostic(
                                 ast,
                                 &_semantic_name(&reference),
+                                input_field.is_some_and(|field| {
+                                    semantic_aggregates::is_supported_extrema_argument(
+                                        &field.scalar_field.value_type,
+                                    )
+                                }),
                             )
                         });
                     }
@@ -2978,6 +3031,11 @@ fn _stage_outputs(
                         Some(semantic_group_by::_non_grouped_projection_diagnostic(
                             ast,
                             &_semantic_name(&reference),
+                            field_semantics.as_ref().is_some_and(|field| {
+                                semantic_aggregates::is_supported_extrema_argument(
+                                    &field.scalar_field.value_type,
+                                )
+                            }),
                         )),
                     )
                 }
@@ -4022,6 +4080,34 @@ pub fn written_values(ast: &Ast, expression: Expr, leaf: &mut Leaf<'_>) -> Check
 
 /// LET answers of `_namespace_leaf`, by `(id(value), nulls, maybe)`.
 pub type _KnownLetAnswers = HashMap<(usize, UseSet, UseSet), (Values, Option<LeafKey>)>;
+
+/// An aggregate argument's type as a single file names it: a field declared through an alias
+/// by that alias, with the type its definition writes, such as `Money (Decimal(15, 2))`.
+fn _shown_argument_type(
+    ast: &Ast,
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+    argument: Expr,
+    value_type: &ValueType,
+) -> Checked<String> {
+    let resolved = &value_type.resolved_type.name;
+    let Some(reference) = _name_of(argument) else {
+        return Ok(pietto_semantic::semantic::expressions::shown_type_name(
+            ast, value_type,
+        ));
+    };
+    let (_, field, _) = _direct_field_resolution(ast, input_filter, &reference, false)?;
+    let written = field
+        .and_then(|field| field.scalar_field.evidence.field_def)
+        .map(|definition| ast.get(ast.get(definition).type_expr).name.clone());
+    Ok(match written {
+        Some(written) if written != *resolved => format!(
+            "{written} ({})",
+            crate::_project::aggregate_grouped_clause_facts::alias_base_text(ast, &written)
+                .unwrap_or_else(|| resolved.clone())
+        ),
+        _ => pietto_semantic::semantic::expressions::shown_type_name(ast, value_type),
+    })
+}
 
 fn _name_of(expression: Expr) -> Option<NameExprOrDottedNameExpr> {
     match expression {
@@ -6056,11 +6142,14 @@ fn _satisfying_predicate_body(
                     let (value_type, expected) =
                         resolved_comparison_value_type(ast, &left, &right, None, Some(&literals));
                     if let Some(expected) = expected {
-                        diagnostics.push(semantic_satisfying::_invalid_operands_diagnostic(
+                        diagnostics.push(semantic_satisfying::comparison_operands_diagnostic(
                             ast,
                             expression,
                             &node.operator,
                             expected,
+                            [&left, &right],
+                            &literals,
+                            None,
                         ));
                     }
                     value_type

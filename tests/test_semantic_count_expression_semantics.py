@@ -234,7 +234,7 @@ def test_count_expression_inside_satisfying_remains_invalid_context() -> None:
         (
             "PIE-S2308",
             "Aggregate count() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`",
         )
     ]
 

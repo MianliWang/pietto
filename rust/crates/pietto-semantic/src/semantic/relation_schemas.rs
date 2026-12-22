@@ -522,7 +522,7 @@ pub fn _aggregate_projection_diagnostics(
     reported_errors: Option<&Reported>,
 ) -> (Vec<Arc<Diagnostic>>, BTreeSet<Id<SelectItem>>) {
     use crate::semantic::aggregates::{
-        accepts_projection_argument, aggregate_alias_required_diagnostic,
+        RefusedArgument, accepts_projection_argument, aggregate_alias_required_diagnostic,
         composes_typed_aggregates, contains_semantic_aggregate,
         deferred_argument_expression_diagnostic, extremum_refuses_let, is_count_distinct_tuple,
         is_semantic_aggregate_call, is_supported_semantic_aggregate_argument,
@@ -713,7 +713,7 @@ pub fn _aggregate_projection_diagnostics(
                     diagnostics.push(wrong_argument_type_diagnostic(
                         ast,
                         call,
-                        &authored_type.resolved_type.name,
+                        &crate::semantic::expressions::shown_type_name(ast, authored_type),
                         true,
                     ));
                 }
@@ -756,7 +756,13 @@ pub fn _aggregate_projection_diagnostics(
                     reported_errors,
                     false,
                 ) {
-                    diagnostics.push(deferred_argument_expression_diagnostic(ast, call, true));
+                    diagnostics.push(deferred_argument_expression_diagnostic(
+                        ast,
+                        call,
+                        true,
+                        RefusedArgument::Untyped(expression_value_types, type_expansions),
+                        let_expansions,
+                    ));
                 }
                 invalid_items.insert(item);
                 continue;
@@ -767,7 +773,7 @@ pub fn _aggregate_projection_diagnostics(
                 diagnostics.push(wrong_argument_type_diagnostic(
                     ast,
                     call,
-                    &authored_type.resolved_type.name,
+                    &crate::semantic::expressions::shown_type_name(ast, authored_type),
                     true,
                 ));
                 invalid_items.insert(item);
@@ -786,7 +792,13 @@ pub fn _aggregate_projection_diagnostics(
                     !input_schema.is_unknown && !input_schema.joined,
                 )
             {
-                diagnostics.push(deferred_argument_expression_diagnostic(ast, call, true));
+                diagnostics.push(deferred_argument_expression_diagnostic(
+                    ast,
+                    call,
+                    true,
+                    RefusedArgument::Typed(&argument_type),
+                    let_expansions,
+                ));
                 invalid_items.insert(item);
                 continue;
             }

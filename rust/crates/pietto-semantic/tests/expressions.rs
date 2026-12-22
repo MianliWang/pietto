@@ -295,6 +295,7 @@ fn shadows(value: &Value) -> ShadowScope {
     ShadowScope {
         concat_files,
         imported,
+        callables: Default::default(),
     }
 }
 
@@ -940,4 +941,23 @@ fn replay_calls() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(!totals.is_empty(), "no calls replayed");
+}
+
+/// A misspelled read or call gets the one close candidate, never a guess among several.
+#[test]
+fn a_near_name_is_the_one_close_candidate() {
+    use pietto_semantic::semantic::expressions::near_name;
+    let fields = ["c_custkey", "c_mktsegment", "c_name", "c_nationkey"];
+    assert_eq!(near_name("c_mktsegmnt", fields), Some("c_mktsegment"));
+    // A swap of two neighbours is one edit; a short name allows one edit only.
+    assert_eq!(near_name("yaer", ["year", "day", "month"]), Some("year"));
+    assert_eq!(near_name("lowr", ["lower", "upper", "len"]), Some("lower"));
+    assert_eq!(near_name("ab", ["abc", "abd"]), None);
+    assert_eq!(near_name("year", ["year", "day"]), None);
+    assert_eq!(near_name("second", ["minute", "hour", "date_of"]), None);
+    // Repeated candidates are one candidate.
+    assert_eq!(near_name("qtty", ["qty", "qty"]), Some("qty"));
+    // A name that is itself a candidate, such as the window function `lead`, is no misspelling.
+    assert_eq!(near_name("lead", ["lpad", "lead"]), None);
+    assert_eq!(near_name("lead", ["lead", "lpad"]), None);
 }

@@ -2365,11 +2365,175 @@ def _reasons(tmp_path: Path, name: str, contract: dict[str, Any]) -> tuple[int, 
     return code, err
 
 
+REASONS_REFUSED = """
+query compared:
+    from items
+    where amount >= 5
+    select id
+
+query joined_call:
+    from items
+    let other = items
+    inner join other on items.id == other.id and not other.qty + 1 > items.qty
+    where lower(other.label) == "x"
+    select a = items.id, b = other.qty
+
+query joined_on:
+    from items
+    let other = items
+    left join other on items.id == other.id and lower(other.label) == "x"
+    select a = items.id, b = other.qty
+
+query joined_rows:
+    from items
+    let other = items
+    inner join other on items.id == other.id
+    select a = items.id, label = other.label
+
+query joined_test:
+    from joined_rows
+    group by a
+    select a, n = sum(1 for x in group if (x.label if x.a > 1 else "y") == "x")
+
+query joined_full:
+    from items
+    let other = items
+    full join other on items.id == other.id and lower(other.label) == "x"
+    select a = items.id, b = other.qty
+
+query joined_window:
+    from items
+    let other = items
+    inner join other on items.id == other.id
+    select:
+        a = items.id
+        n = lag(items.qty) window(order by items.id)
+    qualify coalesce(n, 0) == 1
+"""
+
+
+def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
+    tmp_path: Path,
+) -> None:
+    root = _reasons_project(tmp_path, _reasons_contract())
+    (root / "main.pietto").write_text(
+        REASONS_SOURCE + REASONS_REFUSED, encoding="utf-8"
+    )
+    arguments = argv(root, "postgres", kind="query")
+
+    def blockers(*found: tuple[str, str, str]) -> tuple[int, str]:
+        return 1, "pietto.sql-emission.v1 BLOCKED\n" + "".join(
+            f"blocker PIE-B1003 UNSUPPORTED_RULE: {detail} (main.pietto:{place})\n"
+            f"  hint: {way}\n"
+            for detail, place, way in found
+        )
+
+    # The call in the JOIN query's WHERE is the one blocker, at the call: no
+    # operator, SELECT item or `on` blocker follows from it. Its way keeps the rows
+    # for its place: a filter in a LEFT JOIN `on` stays in that `on`.
+    form, page = "join_shape_not_admitted_in_slice7", "docs/project-package.md"
+    # Such as a `coalesce` of Decimals of two scales, which no project takes.
+    other = f" If it is refused there too, {probe.SINGLE_FILE}."
+    for name, *expected in (
+        (
+            "compared",
+            (
+                "comparison_type_pair_not_admitted",
+                "51:5",
+                "Compare two values of one type and carrier. In place of a Text or number"
+                " literal beside a Date or Decimal field, read a header parameter of the"
+                " field's type, such as `query q(since: Date):` with `where shipped >="
+                f" since`, outside `any(...)`; otherwise, {probe.SINGLE_FILE}.",
+            ),
+        ),
+        (
+            "joined_call",
+            (
+                form,
+                "58:11",
+                "A project query with a JOIN admits this scalar call only directly in a"
+                " SELECT item, not in its `where` or `let`: select the joined rows and the"
+                " columns it reads in one query or `let` block, then write it and every"
+                f" later clause in a query that reads that one with `from`.{other}",
+            ),
+        ),
+        # The `match_condition` blocker of the comparison has the hint too.
+        (
+            "joined_on",
+            *(
+                (
+                    detail,
+                    place,
+                    "A project statement with a JOIN does not admit this scalar call in a"
+                    " JOIN `on` or a filter before a JOIN: select it as a column, such as"
+                    " `low = lower(name)`, in a query or `let` block that this one reads"
+                    " in place of its input, and match the column."
+                    f" {page}#a-form-beside-a-join shows a form over both sides or over"
+                    f" earlier JOINs.{other}",
+                )
+                for detail, place in (
+                    ("match_condition_not_in_row_domain", "64:21"),
+                    (form, "64:49"),
+                )
+            ),
+        ),
+        (
+            "joined_test",
+            (
+                form,
+                "76:44",
+                "A project statement with a JOIN admits this conditional inside an"
+                " aggregate only as a column: select it under a name in one query or `let`"
+                " block, such as `hi = v in (1, 2)`, then aggregate the column in a query"
+                " that reads that one with `from`, such as `sum(1 for x in group if x.hi)`."
+                + other,
+            ),
+        ),
+        (
+            "joined_full",
+            *(
+                (
+                    detail,
+                    place,
+                    "A FULL JOIN `on` takes only equalities, joined by `and`, between Int or"
+                    " Float fields of its two sides that have one stored type. Put a test"
+                    " over one side in the key of that side, in a query or `let` block"
+                    " that the JOIN reads, such as `k = id if region == 3 else None`."
+                    " Write any other FULL JOIN as a `union all` of a `left join` on its"
+                    " condition and of the rows of `other` without a match;"
+                    f" {page}#a-full-join-as-a-union-all shows it. If a project refuses"
+                    f" the test there too, {probe.SINGLE_FILE}; that section shows its FULL"
+                    " JOIN.",
+                )
+                for detail, place in (
+                    ("match_condition_not_in_row_domain", "81:21"),
+                    (form, "81:49"),
+                )
+            ),
+        ),
+        (
+            "joined_window",
+            (
+                form,
+                "91:13",
+                "A project statement with a JOIN does not admit this scalar call in"
+                " `qualify`: select the window and the columns the form reads in one query"
+                " or `let` block, then write the form as a `where`, and any `distinct`,"
+                f" order and limit, in a query that reads that one with `from`.{other}",
+            ),
+        ),
+    ):
+        arguments[8] = name
+        assert run([*arguments, "--format", "text"])[::2] == blockers(*expected), name
+
+
 def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None:
     decimal_hint = (
-        "  hint: Keep this expression in check/plan, or select a direct field"
-        " with a reviewed carrier: the compiler lacks the required proof. Do not"
-        " invent a range, meaning or bound in the contract.\n"
+        "  hint: A PostgreSQL project emits a Decimal sum only of a field read"
+        " directly with a precision of at most 46, and no Decimal avg. Select a"
+        " computed argument as a column of an earlier query or `let` block and sum"
+        " that column where its precision is at most 46; otherwise,"
+        f" {probe.SINGLE_FILE}. Do not invent a range in the contract.\n"
     )
     contract = _reasons_contract()
     # Decimal SUM now emits with its checked widened carrier; AVG retains its

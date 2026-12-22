@@ -318,7 +318,14 @@ _QUANTILE_FRACTION = (
     [
         (
             "    group by label\n    select:\n        label\n        qty\n",
-            [("PIE-S2318", "Grouped projection is not a GROUP BY key: qty", 11, 9)],
+            [
+                (
+                    "PIE-S2318",
+                    "Grouped projection is not a GROUP BY key: qty; add qty to `group by`, or select an aggregate of it, such as `max(qty)`",
+                    11,
+                    9,
+                )
+            ],
         ),
         (
             "    select:\n        id\n        n = count()\n",
@@ -326,7 +333,7 @@ _QUANTILE_FRACTION = (
                 (
                     "PIE-S2312",
                     "Aggregate projections cannot be mixed with non-aggregate "
-                    "projections without GROUP BY",
+                    "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
                     10,
                     13,
                 )
@@ -426,7 +433,7 @@ _QUANTILE_FRACTION = (
             [
                 (
                     "PIE-S2319",
-                    "Grouped scalar projection expressions are not supported yet",
+                    "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
                     11,
                     13,
                 )
@@ -475,7 +482,7 @@ _QUANTILE_FRACTION = (
                 (
                     "PIE-S2308",
                     "Aggregate count() is not allowed in having clause; use it only "
-                    "as a direct aliased select projection",
+                    "as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`",
                     12,
                     12,
                 )
@@ -492,7 +499,9 @@ _QUANTILE_FRACTION = (
             [
                 (
                     "PIE-S2105",
-                    "Invalid operands for operator >: expected comparable operands",
+                    "Invalid operands for operator >: expected comparable operands, "
+                    "got Int and Text; compare a number with a number, such as an "
+                    "unquoted literal",
                     12,
                     12,
                 )
@@ -504,7 +513,14 @@ _QUANTILE_FRACTION = (
             "    group by label\n    select:\n        label\n        qty\n"
             "        n = count()\n        w = rank() window(order by n)\n"
             "    order by w\n",
-            [("PIE-S2318", "Grouped projection is not a GROUP BY key: qty", 11, 9)],
+            [
+                (
+                    "PIE-S2318",
+                    "Grouped projection is not a GROUP BY key: qty; add qty to `group by`, or select an aggregate of it, such as `max(qty)`",
+                    11,
+                    9,
+                )
+            ],
         ),
         (
             # A composed aggregate admits a window over the group's key too.
@@ -569,7 +585,12 @@ _QUANTILE_FRACTION = (
             "    group by label\n    select:\n        label\n        qty\n"
             "        n = count()\n    limit -1\n",
             [
-                ("PIE-S2318", "Grouped projection is not a GROUP BY key: qty", 11, 9),
+                (
+                    "PIE-S2318",
+                    "Grouped projection is not a GROUP BY key: qty; add qty to `group by`, or select an aggregate of it, such as `max(qty)`",
+                    11,
+                    9,
+                ),
                 ("PIE-S2307", _BAD_LIMIT, 13, 11),
             ],
         ),
@@ -687,9 +708,65 @@ def test_project_check_names_an_aggregate_field_argument_by_its_declared_type(
         )
     assert (
         found
-        == [[("PIE-S2314", "Whatever"), ("PIE-S2314", "Blob"), ("PIE-S2314", "Json")]]
+        == [
+            [
+                ("PIE-S2314", "Whatever (Any)"),
+                ("PIE-S2314", "Blob (Bytes)"),
+                ("PIE-S2314", "Json"),
+            ]
+        ]
         * 2
     )
+
+
+def test_a_decimal_alias_argument_names_its_precision_as_a_single_file_does(
+    tmp_path, capsys
+):
+    # The alias with the type its definition writes, also over JOIN rows, for the
+    # first argument of `quantile`, through a `let` name bound to the field and with
+    # the alias declared in another module.
+    from pietto import cli
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
+    )
+    (root / "money.pietto").write_text(
+        "export type Money\ntype Money = Decimal(15, 2)\n"
+    )
+    body = (
+        "shape Order:\n    id: Int\n    segment: Text\n    total: Money\n"
+        "    order_key = unique(id)\n"
+        'source orders: Order = postgres.table("orders")\n'
+        "query plain:\n    from orders\n    group by segment\n"
+        "    select segment, m = median(total)\n"
+        "query joined:\n    from orders\n    let o = orders\n"
+        "    inner join o on o.id == orders.id\n    group by o.segment\n"
+        "    select segment = o.segment, m = median(orders.total)\n"
+        "query quartile:\n    from orders\n    group by segment\n"
+        "    select segment, q = quantile(total, 0.25)\n"
+        "query named:\n    from orders\n    let t = total\n    group by segment\n"
+        "    select segment, m = median(t)\n"
+        "query named_quartile:\n    from orders\n    let t = orders.total\n"
+        "    let u = t\n    group by segment\n    select segment, q = quantile(u, 0.25)\n"
+    )
+    (root / "main.pietto").write_text('from "money.pietto" import type Money\n' + body)
+    single = tmp_path / "main.pietto"
+    single.write_text("type Money = Decimal(15, 2)\n" + body)
+    found = []
+    for argv in (
+        ["check", "--project", str(root), "--format", "json"],
+        ["check", str(single), "--format", "json"],
+    ):
+        assert cli.main(argv) == 1
+        found.append(
+            [
+                (d["code"], d["message"].rpartition(", got ")[2])
+                for d in json.loads(capsys.readouterr().out)["diagnostics"]
+            ]
+        )
+    assert found == [[("PIE-S2314", "Money (Decimal(15, 2))")] * 5] * 2
 
 
 def _project_and_file_diagnostics(root, capsys, schema_version, body):
@@ -792,9 +869,10 @@ def test_a_schema_version_1_project_has_no_generator(tmp_path, capsys):
             "s = sum(1 for o in group if o.label > 1)",
             (
                 "PIE-S2105",
-                "Invalid operands for operator >: expected comparable operands",
+                "Invalid operands for operator >: expected comparable operands, got "
+                "Text and Int; compare a Text with a Text, such as a quoted literal",
                 37,
-                None,
+                "compare a Text with a Text, such as a quoted literal",
             ),
         ),
         (
@@ -900,9 +978,11 @@ def test_a_project_reports_generator_test_errors_in_source_order(
     assert [(code, line) for code, _, line, _, _ in project[1]] == expected
 
 
+_TEST_HINT = "compare a Text with a Text, such as a quoted literal"
 _TEST_OPERATOR = (
     "PIE-S2105",
-    "Invalid operands for operator >: expected comparable operands",
+    "Invalid operands for operator >: expected comparable operands, got Text and "
+    "Int; " + _TEST_HINT,
 )
 
 
@@ -932,7 +1012,7 @@ def test_a_generator_test_error_is_reported_whatever_the_relation_reads(
 ):
     """A relation that reads a let still reports its generator test's error at
     the test, not PIE-S2333; a single file reports it too."""
-    expected = (*_TEST_OPERATOR, line, 37, None)
+    expected = (*_TEST_OPERATOR, line, 37, _TEST_HINT)
     project, single = _project_and_file_diagnostics(tmp_path, capsys, 2, body)
     assert project == (1, [expected])
     assert expected in single[1]

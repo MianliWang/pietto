@@ -618,6 +618,30 @@ def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation
     assert f"blocker PIE-B1003 UNSUPPORTED_RULE: {detail} " in str(refused.value)
 
 
+def test_compile_query_locates_the_refusal_of_a_cross_join_and_names_a_way(
+    tmp_path: Path,
+) -> None:
+    """RG-MSGS-2: a CROSS JOIN that carries a Timestamp, which 0.2.3 refused as `older`."""
+    older = (
+        "pietto.sql-emission.v1 BLOCKED\n"
+        "blocker PIE-B1003 UNSUPPORTED_RULE: scalar_meaning_requires_field_projection",
+        "Use a reviewed direct projection or grouping/order/set form with matching "
+        "carriers, or keep this declaration in check/plan; do not widen equality or "
+        "coerce operands to force emission.",
+    )
+    join = "    cross join r\n"
+    body = f"    from rows\n    let r = rows\n{join}    select:\n        b = r.ts\n"
+    files, _ = probe.temporal_project(tmp_path, "postgres", body, entry="query result:")
+    line = files["main.pietto"].partition(join)[0].count("\n") + 1
+    with pytest.raises(execution.CompileRejected) as refused:
+        execution.compile_query(tmp_path, **single("postgres", kind="query"))
+    assert refused.value.status == "BLOCKED"
+    head, hint = str(refused.value).split("\n  hint: ")
+    assert head == f"{older[0]} (main.pietto:{line}:5)"
+    assert hint != older[1] and "CROSS JOIN" in hint
+    assert "`inner join r on True`" in hint
+
+
 def test_calls_are_independent_and_write_nothing(tmp_path: Path) -> None:
     root, _ = project(tmp_path, "postgres")
     values = single("postgres")

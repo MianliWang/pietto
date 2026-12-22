@@ -1538,11 +1538,11 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
         ]
     scalar = (
         "PIE-S2319",
-        "Grouped scalar projection expressions are not supported yet",
+        "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
     )
     non_grouped = (
         "PIE-S2318",
-        "Grouped projection is not a GROUP BY key: rows.amount",
+        "Grouped projection is not a GROUP BY key: rows.amount; add rows.amount to `group by`, or select an aggregate of it, such as `max(rows.amount)`",
     )
     start = at["joined_grouped_items_filtered"]
     assert reported["joined_grouped_items_filtered"] == [

@@ -866,12 +866,32 @@ pub fn _dependency_diagnostics(
         }
         let name = &ast.get(id).name;
         if name == binding_name {
-            diagnostics.push(_invalid_let_dependency_diagnostic(
+            // `let year = year(day)`: the read is the call's callee, a function of that name.
+            let callee = _walk_expressions(ast, ast.get(binding).expression)
+                .into_iter()
+                .any(|node| {
+                    matches!(node, Expr::CallExpr(call)
+                        if ast.get(call).callee == NameOrDotted::NameExpr(id))
+                });
+            let diagnostic = _invalid_let_dependency_diagnostic(
                 ast,
                 id,
                 name,
                 "Let binding cannot reference itself",
-            ));
+            );
+            diagnostics.push(if callee {
+                let hint = format!(
+                    "{name} is also the function this binding calls, which the binding's name hides: give the \
+                     binding another name, such as `{name}_value`"
+                );
+                Arc::new(Diagnostic {
+                    message: pyvalue::pycat!(diagnostic.message, "; ", hint),
+                    suggestion: Some(pyvalue::PyStr::from(hint)),
+                    ..(*diagnostic).clone()
+                })
+            } else {
+                diagnostic
+            });
             suppressed_unknown_names.insert(name.clone());
             reported_names.insert(name.clone());
             continue;

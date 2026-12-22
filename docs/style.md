@@ -668,8 +668,9 @@ a field of the row as `o.paid`; besides `o`, the test reads only the
 `group by` keys. A query with aggregates and no `group by` reads its whole
 input as one group. `for o in orders` always means every row of `orders`, as
 in `any(...)`, never the group. A `schema_version = 2` project takes both
-too. A MySQL single file emits the count; MySQL emits no conditional sum
-yet, and no project conditional count or sum.
+too. MySQL emits the count; it emits the sum only in a project, where the
+compiler can prove or check its range
+([the forms](language.md#mysql-project-sumint-forms)).
 
 Not this (each is refused with a hint):
 
@@ -733,8 +734,8 @@ and Python say False.
 Write the test in the body; there is no `if`. To test only some rows of the
 group, count the exceptions: `n = sum(1 for o in group if o.shipped and not
 o.paid)`, then `having n == 0`. A test is a whole `select:` item; `having` and
-`order by` read its output name. A MySQL single file emits both; MySQL emits
-no project test of a group yet.
+`order by` read its output name. MySQL emits both, in a single file and in a
+project.
 
 Not this (each is refused with a hint):
 

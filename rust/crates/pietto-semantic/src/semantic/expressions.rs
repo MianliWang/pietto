@@ -1944,7 +1944,11 @@ pub fn type_relation_expressions(
                     .collect();
                 let tail = diagnostics.split_off(window_diagnostic_count.min(diagnostics.len()));
                 diagnostics.extend(tail.into_iter().filter(|diagnostic| {
-                    diagnostic.code != "PIE-S2102" || !refused_reads.contains(&diagnostic.message)
+                    diagnostic.code != "PIE-S2102"
+                        || !refused_reads.contains(
+                            &without_near_name_hint(diagnostic)
+                                .unwrap_or_else(|| diagnostic.message.clone()),
+                        )
                 }));
                 if let Some((analysis, specification, result)) = window_result(analysis) {
                     window_analyses.insert(window, analysis);
@@ -3645,7 +3649,18 @@ pub fn _infer(
                     Some(&literals),
                 );
                 value_type = typed;
-                expected = problem.map(str::to_owned);
+                expected = None;
+                if let Some(problem) = problem {
+                    // Both operands have a type here: a comparison family is known.
+                    let (rule, hint) = comparison_refusal(
+                        ast,
+                        problem,
+                        [&left_type, &right_type],
+                        &literals,
+                        type_expansions,
+                    );
+                    diagnostics.push(_ruled_operands_diagnostic(ast, expression, &rule, hint));
+                }
             }
             if let Some(expected) = expected {
                 diagnostics.push(_invalid_operator_operands_diagnostic(
@@ -4080,7 +4095,15 @@ pub fn _conditional_value_type(
         diagnostics.push(_invalid_operator_operands_diagnostic(
             ast,
             whole,
-            "same canonical branch types",
+            &format!(
+                "same canonical branch types, got {} and {}",
+                _canonical_value_type(ast, &when_true_type, type_expansions, true)
+                    .resolved_type
+                    .name,
+                _canonical_value_type(ast, &when_false_type, type_expansions, true)
+                    .resolved_type
+                    .name
+            ),
         ));
         return unknown();
     };
@@ -4430,9 +4453,81 @@ pub fn _binary_value_type(
         expected = None;
     }
     if let Some(expected) = expected {
-        diagnostics.push(_invalid_operator_operands_diagnostic(ast, whole, &expected));
+        let canonical = |value_type: &Arc<ValueType>| {
+            _canonical_value_type(ast, value_type, type_expansions, false)
+        };
+        let temporal = [&left_type, &right_type]
+            .into_iter()
+            .map(canonical)
+            .find(|value_type| {
+                _is_builtin(value_type, "Timestamp") || _is_builtin(value_type, "Date")
+            });
+        diagnostics.push(match temporal {
+            // The canonical names, which a project's operands also have.
+            _ if expected == _DECIMAL_FLOAT => _ruled_operands_diagnostic(
+                ast,
+                whole,
+                &format!(
+                    "{_DECIMAL_FLOAT}, here {} and {}",
+                    canonical(&left_type).resolved_type.name,
+                    canonical(&right_type).resolved_type.name
+                ),
+                // Only a Float literal has an Int rewrite.
+                if _float_literal(
+                    ast,
+                    if _is_builtin(&canonical(&left_type), "Float") {
+                        node.left
+                    } else {
+                        node.right
+                    },
+                    lets,
+                    lets.map_or(0, IndexMap::len),
+                ) {
+                    _NO_DECIMAL_LITERAL
+                } else {
+                    _NO_DECIMAL_FLOAT_FORM
+                },
+            ),
+            Some(temporal) if arithmetic && expected == "numeric operands" => {
+                let (rule, hint) = if _is_builtin(&temporal, "Timestamp") {
+                    (
+                        "a Timestamp takes no arithmetic, and no Timestamp difference or interval exists",
+                        "read its parts with year, month, day, hour, minute, date_trunc or date_of",
+                    )
+                } else {
+                    (
+                        "a Date takes no arithmetic, and no Date difference or interval exists",
+                        "read its parts with year, month, day or date_trunc, or move it by months with add_months",
+                    )
+                };
+                _ruled_operands_diagnostic(ast, whole, rule, hint)
+            }
+            _ => _invalid_operator_operands_diagnostic(ast, whole, &expected),
+        });
     }
     result
+}
+
+/// The way past a Decimal that meets a Float literal.
+pub const _NO_DECIMAL_LITERAL: &str = "there is no Decimal literal: rewrite the algebra with Int numbers, such as `x * 10000 > y` for `x > y * 0.0001`";
+/// A Decimal that meets a Float value other than a literal.
+pub const _NO_DECIMAL_FLOAT_FORM: &str =
+    "no form mixes a Decimal with a Float today, and neither converts to the other";
+
+/// Whether `expression` is a Float literal, under a sign or as the value of a `let` name, `hops`
+/// such reads deep at most (a binding that reads itself is reported where it is bound).
+fn _float_literal(ast: &Ast, expression: Expr, lets: Option<&NameExprs>, hops: usize) -> bool {
+    match expression {
+        Expr::LiteralExpr(id) => matches!(ast.get(id).value, LiteralValue::Float(_)),
+        Expr::UnaryExpr(id) => _float_literal(ast, ast.get(id).operand, lets, hops),
+        Expr::NameExpr(id) => {
+            hops > 0
+                && lets
+                    .and_then(|lets| lets.get(&ast.get(id).name))
+                    .is_some_and(|value| _float_literal(ast, *value, lets, hops - 1))
+        }
+        _ => false,
+    }
 }
 
 /// py: `semantic/expressions.py:3724`
@@ -4615,6 +4710,53 @@ pub fn resolved_comparison_value_type(
         );
     }
     (unknown(), Some("comparable operands"))
+}
+
+/// PIE-S2105's detail for two operands that do not compare (`problem`), with both types, and
+/// the way, also its suggestion: a literal takes the other operand's type, except beside a
+/// shape, which has no literal; two reads need one type.
+#[must_use]
+pub fn comparison_refusal(
+    ast: &Ast,
+    problem: &str,
+    operands: [&Arc<ValueType>; 2],
+    literals: &[Option<LiteralValue>; 2],
+    type_expansions: Option<&TypeExpansions>,
+) -> (String, &'static str) {
+    let [left_type, right_type] = operands;
+    let other = match literals {
+        [Some(_), None] => Some(right_type),
+        [None, Some(_)] => Some(left_type),
+        _ => None,
+    }
+    .filter(|value_type| {
+        _comparison_resolved_type(ast, value_type, type_expansions)
+            .is_none_or(|resolved| resolved.kind != TypeKind::Shape)
+    })
+    .map(|value_type| _canonical_value_type(ast, value_type, type_expansions, false));
+    let hint = match other {
+        Some(other) if _is_builtin(&other, "Text") => {
+            "compare a Text with a Text, such as a quoted literal"
+        }
+        Some(other) if _is_numeric(&other) || _is_builtin(&other, "Decimal") => {
+            "compare a number with a number, such as an unquoted literal"
+        }
+        Some(_) => "write the literal in the other operand's type",
+        None => "compare two values of one type; in a JOIN `on`, match keys of one type",
+    };
+    (
+        // Canonical names, an enum's for an alias of it: a project's operands have no alias names.
+        format!(
+            "expected {problem}, got {} and {}",
+            _canonical_value_type(ast, left_type, type_expansions, true)
+                .resolved_type
+                .name,
+            _canonical_value_type(ast, right_type, type_expansions, true)
+                .resolved_type
+                .name
+        ),
+        hint,
+    )
 }
 
 /// py: `semantic/expressions.py:3884`
@@ -4991,7 +5133,14 @@ pub fn _between_value_type(
             Some(&literals),
         );
         if let Some(expected) = expected {
-            diagnostics.push(_invalid_operator_operands_diagnostic(ast, whole, expected));
+            let (rule, hint) = comparison_refusal(
+                ast,
+                expected,
+                [&child_types[0], bound_type],
+                &literals,
+                cx.type_expansions,
+            );
+            diagnostics.push(_ruled_operands_diagnostic(ast, whole, &rule, hint));
             return unknown();
         }
     }
@@ -7292,7 +7441,12 @@ pub fn _name_value_type(
         return value_type.clone();
     }
     if report_unknown && !suppressed_unknown_names.is_some_and(|names| names.contains(name)) {
-        diagnostics.push(_unknown_field_diagnostic(ast, Expr::NameExpr(expression)));
+        diagnostics.push(_unknown_field_near_diagnostic(
+            ast,
+            Expr::NameExpr(expression),
+            row_schema,
+            "",
+        ));
     }
     unknown()
 }
@@ -7443,7 +7597,12 @@ pub fn _qualified_name_value_type(
         || (row_schema.joined && field_qualifier.is_empty())
     {
         if report_unknown {
-            diagnostics.push(_unknown_field_diagnostic(ast, whole));
+            diagnostics.push(_unknown_field_near_diagnostic(
+                ast,
+                whole,
+                row_schema,
+                field_qualifier,
+            ));
         }
         return unknown();
     }
@@ -7452,7 +7611,12 @@ pub fn _qualified_name_value_type(
     }
     let Some(field) = qualified_field(row_schema, parts, field_qualifier) else {
         if report_unknown {
-            diagnostics.push(_unknown_field_diagnostic(ast, whole));
+            diagnostics.push(_unknown_field_near_diagnostic(
+                ast,
+                whole,
+                row_schema,
+                field_qualifier,
+            ));
         }
         return unknown();
     };
@@ -7552,9 +7716,20 @@ pub fn _invalid_operator_operands_diagnostic(
     expected: &str,
 ) -> Arc<Diagnostic> {
     if _DECIMAL_RULES.contains(&expected) {
-        return _operator_operands_diagnostic(ast, expression, expected, Some(expected));
+        return _ruled_operands_diagnostic(ast, expression, expected, _NO_DECIMAL_FLOAT_FORM);
     }
     _operator_operands_diagnostic(ast, expression, &format!("expected {expected}"), None)
+}
+
+/// PIE-S2105 that states its `rule`, then the way: `hint`, after `; ` and as the suggestion.
+#[must_use]
+pub fn _ruled_operands_diagnostic(
+    ast: &Ast,
+    expression: Expr,
+    rule: &str,
+    hint: &str,
+) -> Arc<Diagnostic> {
+    _operator_operands_diagnostic(ast, expression, &format!("{rule}; {hint}"), Some(hint))
 }
 
 /// py: `semantic/expressions.py:6524`
@@ -7620,11 +7795,15 @@ pub fn _invalid_cast_diagnostic(
     let node = ast.get(expression);
     let target_node = ast.get(node.target);
     let target = _type_expression_text(ast, node.target);
-    let hint = if target_node.name == "Text"
-        && target_node.arguments.is_empty()
-        && target_node.nullability == Nullability::Implicit
-    {
-        "only Int-to-Text conversion is supported; write Text(expression)"
+    let plain =
+        target_node.arguments.is_empty() && target_node.nullability == Nullability::Implicit;
+    // A cast to Float or Text is the form its hint would name, so it names only the rule.
+    let hint = if source == "Decimal" {
+        "no conversion from Decimal exists"
+    } else if target_node.name == "Text" && plain {
+        "only Int-to-Text conversion is supported"
+    } else if target_node.name == "Float" && plain {
+        "only Int-to-Float conversion is supported"
     } else {
         "only Int-to-Float conversion is supported; write Float(expression)"
     };
@@ -7635,6 +7814,98 @@ pub fn _invalid_cast_diagnostic(
         _span_location(&node.span),
         None,
     ))
+}
+
+/// The one candidate close to a misspelled `name`, if exactly one is: at most one edit
+/// (an insertion, deletion, substitution or swap of two neighbours) for a name of up to five
+/// characters, two for a longer one. Candidates are compared in any order; a `name` that is
+/// itself a candidate is no misspelling and gets none.
+pub fn near_name<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let word: Vec<char> = name.chars().collect();
+    let limit = if word.len() <= 5 { 1 } else { 2 };
+    let mut found: Option<&'a str> = None;
+    let mut seen = BTreeSet::new();
+    for candidate in candidates {
+        if candidate == name {
+            return None;
+        }
+        if !seen.insert(candidate) {
+            continue;
+        }
+        let other: Vec<char> = candidate.chars().collect();
+        if word.len().abs_diff(other.len()) > limit || edit_distance(&word, &other) > limit {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(candidate);
+    }
+    found
+}
+
+/// The hint that `near_name` gives a misspelled read or call.
+#[must_use]
+pub fn near_name_hint(name: &str) -> String {
+    format!("did you mean `{name}`?")
+}
+
+/// `diagnostic`'s message without the `near_name_hint` it ends with, if it ends with one; a
+/// later, more specific hint takes its place.
+#[must_use]
+pub fn without_near_name_hint(diagnostic: &Diagnostic) -> Option<PyStr> {
+    let hint = diagnostic.suggestion.as_ref()?.as_str()?;
+    if !(hint.starts_with("did you mean `") && hint.ends_with("`?")) {
+        return None;
+    }
+    let message = diagnostic.message.as_str()?;
+    message
+        .strip_suffix(hint)
+        .and_then(|head| head.strip_suffix("; "))
+        .map(PyStr::from)
+}
+
+/// Optimal string alignment distance: insertions, deletions, substitutions and adjacent swaps.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+/// The type a message names: a type alias with the type it stands for, such as
+/// `Money (Decimal(15, 2))`; any other type by its name.
+#[must_use]
+pub fn shown_type_name(ast: &Ast, value_type: &ValueType) -> String {
+    let resolved = &value_type.resolved_type;
+    match resolved
+        .definition
+        .filter(|_| resolved.kind == TypeKind::TypeAlias)
+        .and_then(|definition| ast.cast::<TypeDef>(definition))
+    {
+        Some(definition) => format!(
+            "{} ({})",
+            resolved.name,
+            _type_expression_text(ast, ast.get(definition).base)
+        ),
+        None => resolved.name.clone(),
+    }
 }
 
 /// py: `semantic/expressions.py:6614`
@@ -7689,6 +7960,38 @@ pub fn _unknown_field_diagnostic(ast: &Ast, expression: Expr) -> Arc<Diagnostic>
         _span_location(span_of(ast, expression)),
         None,
     ))
+}
+
+/// `_unknown_field_diagnostic` with the field of `row_schema` that the read may mean
+/// (`row_lookup::near_read`) as its hint.
+#[must_use]
+pub fn _unknown_field_near_diagnostic(
+    ast: &Ast,
+    expression: Expr,
+    row_schema: &RowSchema,
+    qualifier: &str,
+) -> Arc<Diagnostic> {
+    let diagnostic = _unknown_field_diagnostic(ast, expression);
+    let parts = match expression {
+        Expr::NameExpr(id) => vec![ast.get(id).name.clone()],
+        Expr::DottedNameExpr(id) => ast.get(id).parts.clone(),
+        _ => return diagnostic,
+    };
+    match crate::semantic::row_lookup::near_read(row_schema, &parts, qualifier) {
+        None => diagnostic,
+        Some(read) => with_near_name_hint(&diagnostic, &read),
+    }
+}
+
+/// `diagnostic` with the `near_name_hint` for `read` after its message and as its suggestion.
+#[must_use]
+pub fn with_near_name_hint(diagnostic: &Diagnostic, read: &str) -> Arc<Diagnostic> {
+    let hint = near_name_hint(read);
+    Arc::new(Diagnostic {
+        message: pyvalue::pycat!(diagnostic.message, "; ", hint),
+        suggestion: Some(PyStr::from(hint)),
+        ..diagnostic.clone()
+    })
 }
 
 /// py: `semantic/expressions.py:6660`
@@ -8034,9 +8337,101 @@ pub static _UNKNOWN_FUNCTION_HINTS: LazyLock<IndexMap<&'static str, String>> = L
             &["rjust"],
             "write `lpad(s, width, fill)`, which pads like Python `str.rjust` and never truncates",
         );
+        put(
+            &[
+                "second",
+                "epoch",
+                "date_diff",
+                "datediff",
+                "timestampdiff",
+                "date_part",
+                "extract",
+                "age",
+            ],
+            "year, month, day, hour, minute, date_trunc and date_of read a Timestamp's parts, and no Timestamp \
+         difference or interval exists",
+        );
+        put(
+            &["int"],
+            "no conversion to Int exists; `Float(n)` and `Text(n)` convert an Int",
+        );
+        put(
+            &["cast"],
+            "Pietto has no cast: `Float(n)` and `Text(n)` convert an Int, and `date_of(ts)` gives a \
+         Timestamp's Date",
+        );
+        put(
+            &["mid"],
+            "write `substr(s, start, count)`, which counts from 1",
+        );
+        put(&["btrim"], "write `trim(s)`, which trims both ends");
         hints
     },
 );
+
+/// The local names of the defs that the file of `span` imports. A project analysis reads its
+/// modules without their def imports, which stay in the arena as written.
+fn _imported_def_names<'a>(ast: &'a Ast, span: &'a Span) -> impl Iterator<Item = &'a str> {
+    ast.ids()
+        .filter_map(|raw| ast.cast::<pietto_ast::ast_nodes::ImportItem>(raw))
+        .map(|id| ast.get(id))
+        .filter(move |item| {
+            item.declaration_kind == pietto_ast::ast_nodes::ModuleDeclarationKind::Def
+                && item.exported_name_span.path == span.path
+        })
+        .map(|item| {
+            item.local_name
+                .as_deref()
+                .filter(|local| !local.is_empty())
+                .unwrap_or(&item.exported_name)
+        })
+}
+
+/// Whether `outer` holds `inner`: one path, and `inner` starts and ends within `outer`.
+fn encloses(outer: &Span, inner: &Span) -> bool {
+    outer.path == inner.path
+        && (outer.line, outer.column) <= (inner.line, inner.column)
+        && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
+}
+
+/// SQL function names near a Pietto name that they do not mean, and that Pietto has no
+/// spelling for; they get no `near_name` guess. Each name of the four engines' catalogues
+/// (PostgreSQL `pg_proc`, MySQL's help tables, DuckDB `duckdb_functions()`, SQLite's
+/// `pragma_function_list`) that would get a guess of another meaning is here.
+pub const _SQL_ONLY_NAMES: &[&str] = &[
+    "bin",
+    "date_eq",
+    "date_ge",
+    "date_gt",
+    "date_in",
+    "date_le",
+    "date_lt",
+    "date_mi",
+    "date_ne",
+    "date_out",
+    "dow",
+    "doy",
+    "eomonth",
+    "in",
+    "int2le",
+    "int4le",
+    "int8le",
+    "ln",
+    "log",
+    "loread",
+    "ltrim",
+    "mad",
+    "map",
+    "pow",
+    "power",
+    "rand",
+    "row",
+    "rpad",
+    "rtrim",
+    "sem",
+    "to_number",
+    "wavg",
+];
 
 /// py: `semantic/expressions.py:6929` under the open `_builtin_shadows` scope.
 #[must_use]
@@ -8145,6 +8540,46 @@ pub fn _unknown_function_diagnostic(
         }
         hint = Some(format!("write `{test}(o.{field} for o in group)`"));
     }
+    // A name that SQL knows and Pietto spells otherwise, or not at all, is no misspelling.
+    let call_span = &ast.get(expression).span;
+    let near = (hint.is_none() && !_SQL_ONLY_NAMES.contains(&lowered.as_str()))
+        .then(|| {
+            let builtins = crate::semantic::catalog::BUILTIN_FUNCTIONS
+                .keys()
+                .map(String::as_str);
+            near_name(
+                function_name,
+                builtins
+                    .chain(
+                        crate::semantic::catalog::SPECIAL_BUILTIN_FUNCTION_NAMES
+                            .iter()
+                            .copied(),
+                    )
+                    .chain(_AGGREGATE_NAMES.iter().copied())
+                    .chain(
+                        crate::semantic::aggregates::GROUP_TEST_AGGREGATE_NAMES
+                            .iter()
+                            .copied(),
+                    )
+                    .chain(
+                        crate::semantic::window_semantics::WINDOW_FUNCTION_NAMES
+                            .iter()
+                            .copied(),
+                    )
+                    // The defs the call's file declares, but not one whose body holds the
+                    // call, which cannot call itself, and those it imports.
+                    .chain(shadows.callables.iter().filter_map(|(name, span)| {
+                        (span.path == call_span.path && !encloses(span, call_span))
+                            .then_some(name.as_str())
+                    }))
+                    .chain(_imported_def_names(ast, call_span)),
+            )
+        })
+        .flatten()
+        .map(near_name_hint);
+    if near.is_some() {
+        hint.clone_from(&near);
+    }
     let message = match &hint {
         None => format!("Unknown function: {function_name}"),
         Some(hint) => format!("Unknown function: {function_name}; {hint}"),
@@ -8156,6 +8591,7 @@ pub fn _unknown_function_diagnostic(
         || _ORDERED_VALUE_HABITS.contains(&lowered.as_str())
         || _SPREAD_HINTS.iter().any(|(name, _)| *name == lowered)
         || test.is_some()
+        || near.is_some()
     {
         // A conditional-count, a variance, a distinct-count, a group-test or a
         // `first` habit's hint is also the JSON suggestion.

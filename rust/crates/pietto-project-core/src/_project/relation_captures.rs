@@ -66,6 +66,12 @@ pub const _READS: [NodeKind; 3] = [
 /// py: `_project/relation_captures.py:76`
 pub const _ORDER_HINT: &str = " A let read by `collect`, `scalar`, `in` or `not in`, or joined, may also end in ORDER BY and LIMIT.";
 
+/// The way past a relation whose columns are known only after completion (PIE-S2369, PIE-S2803).
+pub const KNOWN_COLUMNS_HINT: &str = "Read a source there, or a relation over sources without an \
+    authored JOIN, set operation, typed VALUES body or table function, whose columns are known \
+    before completion; a JOIN that only filters such a relation's rows can become `any(...)` in \
+    its WHERE.";
+
 /// py: `_project/relation_captures.py:82`
 #[must_use]
 pub fn _diagnostic(key: &str, message: &str, span: &Span) -> Arc<Diagnostic> {
@@ -97,7 +103,7 @@ pub fn captured_field_diagnostic(
     } else {
         format!(
             "Captured field {capture}.{field} is not yet available: the columns \
-             of {capture} are not known before completion."
+             of {capture} are not known before completion. {KNOWN_COLUMNS_HINT}"
         )
     };
     _diagnostic("field", &message, span)

@@ -103,8 +103,7 @@ def test_no_group_direct_aggregate_call_in_satisfying_uses_aggregate_context_dia
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
         ),
     ]
 
@@ -302,7 +301,8 @@ def test_satisfying_over_an_unknown_row_reads_a_count_output_as_an_int() -> None
             "PIE-S2105",
             22,
             12,
-            "Invalid operands for operator >: expected comparable operands",
+            "Invalid operands for operator >: expected comparable operands, got Int "
+            "and Text; compare a number with a number, such as an unquoted literal",
         ),
     ]
     # Typed as before, so that emission refuses it as before (PIE-B1000).
@@ -328,7 +328,10 @@ def test_computed_projection_output_in_satisfying_is_deferred() -> None:
     )
 
     assert _errors(result) == [
-        ("PIE-S2319", "Grouped scalar projection expressions are not supported yet"),
+        (
+            "PIE-S2319",
+            "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+        ),
         (
             "PIE-S2326",
             "Having output is not a group-key or direct aggregate projection: doubled",
@@ -361,8 +364,7 @@ def test_aggregate_calls_inside_satisfying_use_invalid_context_diagnostic(
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
         ),
     ]
 
@@ -473,11 +475,13 @@ def test_comparison_operands_of_different_families_reuse_operator_diagnostic() -
     assert _errors(result) == [
         (
             "PIE-S2105",
-            "Invalid operands for operator >: expected comparable operands",
+            "Invalid operands for operator >: expected comparable operands, got Int "
+            "and Text; compare a number with a number, such as an unquoted literal",
         ),
         (
             "PIE-S2105",
-            "Invalid operands for operator !=: expected comparable operands",
+            "Invalid operands for operator !=: expected comparable operands, got Text "
+            "and Int; compare a Text with a Text, such as a quoted literal",
         ),
     ]
 
@@ -511,11 +515,19 @@ def test_satisfying_compares_an_enum_key_only_with_its_enum_and_labels() -> None
     ] == [
         (
             "PIE-S2105",
-            "Invalid operands for operator ==: expected comparable operands",
+            f"Invalid operands for operator ==: expected comparable operands, got {got}",
             line,
             12,
         )
-        for line in (21, 28, 35)
+        for line, got in (
+            (21, "Status and Text; write the literal in the other operand's type"),
+            (28, "Status and Int; write the literal in the other operand's type"),
+            (
+                35,
+                "Int and Status; compare two values of one type; in a JOIN `on`, "
+                "match keys of one type",
+            ),
+        )
     ]
 
 

@@ -711,6 +711,38 @@ fn _semantic_leaf(
     }
 }
 
+/// The one visible field of `namespace` that a joined read resolving to no field may mean
+/// (`near_name`), written as the read qualifies it; none for a bare name two inputs have.
+pub fn near_joined_read(
+    ast: &Ast,
+    namespace: &ProjectJoinedScalarNamespace,
+    leaf: &NameExprOrDottedNameExpr,
+) -> Option<String> {
+    use pietto_semantic::semantic::expressions::near_name;
+    let bindings = &namespace.binding_environment.bindings;
+    let fields_of = |binding: &str| -> Vec<&str> {
+        bindings
+            .iter()
+            .filter(|item| binding.is_empty() || item.binding.name == binding)
+            .flat_map(|item| item.fields.iter().map(|field| field.evidence.name.as_str()))
+            .collect()
+    };
+    match *leaf {
+        NameExprOrDottedNameExpr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+            [binding, field] => {
+                near_name(field, fields_of(binding)).map(|near| format!("{binding}.{near}"))
+            }
+            _ => None,
+        },
+        NameExprOrDottedNameExpr::NameExpr(id) => {
+            let names = fields_of("");
+            near_name(&ast.get(id).name, names.iter().copied())
+                .filter(|near| names.iter().filter(|name| *name == near).count() == 1)
+                .map(str::to_owned)
+        }
+    }
+}
+
 /// py: `_project/project_scalar_namespaces.py:404`
 ///
 /// A joined read that resolves to no one field, as a single file reports it:
@@ -724,7 +756,13 @@ pub fn joined_read_diagnostic(
     let leaf = &resolution.reference.expression;
     let expression = _name_expr(leaf);
     if resolution.status != ProjectModuleCandidateBucketStatus::Ambiguous {
-        return _unknown_field_diagnostic(ast, expression);
+        let diagnostic = _unknown_field_diagnostic(ast, expression);
+        return match near_joined_read(ast, namespace, leaf) {
+            Some(read) => {
+                pietto_semantic::semantic::expressions::with_near_name_hint(&diagnostic, &read)
+            }
+            None => diagnostic,
+        };
     }
     let mut names: Vec<String> = Vec::new();
     for candidate in &resolution.candidates {
@@ -1237,6 +1275,26 @@ pub fn analyze_project_joined_namespace_expression(
     };
     let start = diagnostics.len();
     let root_value_type = infer(&mut value_types, &mut diagnostics);
+    // A read that resolves to no field gets the field it may mean, as a single file names it.
+    for diagnostic in &mut diagnostics[start..] {
+        if diagnostic.code != "PIE-S2102" || diagnostic.suggestion.is_some() {
+            continue;
+        }
+        let near = blockers.iter().find_map(|item| {
+            let leaf = &item.reference.expression;
+            let span = match *leaf {
+                NameExprOrDottedNameExpr::NameExpr(id) => &ast.get(id).span,
+                NameExprOrDottedNameExpr::DottedNameExpr(id) => &ast.get(id).span,
+            };
+            (pietto_semantic::py::location(span) == diagnostic.location)
+                .then(|| near_joined_read(ast, namespace, leaf))
+                .flatten()
+        });
+        if let Some(read) = near {
+            *diagnostic =
+                pietto_semantic::semantic::expressions::with_near_name_hint(diagnostic, &read);
+        }
+    }
     if !shaped.is_empty() {
         let mut found: Diags = Vec::new();
         infer(&mut seed_types, &mut found);

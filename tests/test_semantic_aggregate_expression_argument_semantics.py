@@ -9,6 +9,7 @@ import pytest
 import pietto.cli as cli
 
 from _pietto_semantic_public import Checked, check, checked, output_types, relation, run
+from _pietto_semantic_messages import aggregate_argument, staging, untyped
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -149,24 +150,34 @@ def test_qualified_field_leaves_are_semantically_accepted() -> None:
 
 
 @pytest.mark.parametrize(
-    ("projection", "function_name"),
+    ("projection", "function_name", "way"),
     [
-        ("value = sum(1 + 2)", "sum"),
-        ("value = avg(1)", "avg"),
-        ("value = sum(amount / tax)", "sum"),
-        ("value = sum(amount % tax)", "sum"),
-        ("value = sum(price + score)", "sum"),
-        ("value = count(1)", "count"),
-        ("value = count_distinct(len(status))", "count_distinct"),
-        ("value = min(1 + 2)", "min"),
-        ("value = max(amount % tax)", "max"),
-        ("value = min(amount % tax)", "min"),
-        ("value = max(abs(score))", "max"),
+        # Fields alone cannot write an argument without a field, a `/` or a `%`:
+        # it is staged; one without a type gets its cause and no way.
+        ("value = sum(1 + 2)", "sum", staging("sum")),
+        ("value = avg(1)", "avg", staging("avg")),
+        ("value = sum(amount / tax)", "sum", staging("sum")),
+        ("value = sum(amount % tax)", "sum", staging("sum")),
+        (
+            "value = sum(price + score)",
+            "sum",
+            untyped(
+                "sum",
+                "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float",
+            ),
+        ),
+        ("value = count(1)", "count", None),
+        ("value = count_distinct(len(status))", "count_distinct", None),
+        ("value = min(1 + 2)", "min", None),
+        ("value = max(amount % tax)", "max", None),
+        ("value = min(amount % tax)", "min", None),
+        ("value = max(abs(score))", "max", None),
     ],
 )
 def test_unsupported_aggregate_expression_arguments_use_s2315(
     projection: str,
     function_name: str,
+    way: str | None,
 ) -> None:
     result = checked(
         SOURCE_PREFIX + "table aggregate_stats:\n"
@@ -175,13 +186,7 @@ def test_unsupported_aggregate_expression_arguments_use_s2315(
         f"        {projection}\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2315",
-            f"Aggregate function {function_name} requires a direct field argument; "
-            "expression arguments are not supported yet",
-        )
-    ]
+    assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
 @pytest.mark.parametrize(
@@ -323,8 +328,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             "    select:\n        kind\n        m = max(x)\n",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
                 6,
                 13,
             ),
@@ -335,8 +339,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             '    select:\n        kind\n        s = string_agg(t, ",", order by x)\n',
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
                 6,
                 13,
             ),
@@ -346,8 +349,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             "        w = rank() window(order by x)\n",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
                 5,
                 13,
             ),
@@ -703,8 +705,7 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
     assert _errors(result) == [
         (
             "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; "
-            "use it only as a direct aliased select projection",
+            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
         )
     ]
 

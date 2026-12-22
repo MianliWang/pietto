@@ -394,7 +394,8 @@ fn test_module_import_cycles_are_a_typed_terminal_in_builder_check_and_emit_sql(
         fact("PIE-S2102", "Unknown field: rows.nope", "g.pietto", 20, 13),
         fact(
             "PIE-S2105",
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got Int and Text; \
+             compare two values of one type; in a JOIN `on`, match keys of one type",
             "g.pietto",
             17,
             11,

@@ -191,13 +191,21 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
         format!(
             "{head} deferred {}",
             diag(Some(g::deferred_argument_expression_diagnostic(
-                ast, e, true
+                ast,
+                e,
+                true,
+                g::RefusedArgument::Typed(&vt("Decimal", TypeKind::Builtin)),
+                None
             )))
         ),
         format!(
             "{head} deferred_nohint {}",
             diag(Some(g::deferred_argument_expression_diagnostic(
-                ast, e, false
+                ast,
+                e,
+                false,
+                g::RefusedArgument::Typed(&vt("Decimal", TypeKind::Builtin)),
+                None
             )))
         ),
         format!(

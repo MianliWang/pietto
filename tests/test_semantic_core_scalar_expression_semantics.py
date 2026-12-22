@@ -292,7 +292,8 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
             "PIE-S2105",
             14,
             13,
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got Int "
+            "and Text; compare a number with a number, such as an unquoted literal",
         ),
         (
             "PIE-S2104",
@@ -460,7 +461,9 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         (
             "PIE-S2105",
             23,
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got "
+            "Decimal and Text; compare two values of one type; in a JOIN `on`, match "
+            "keys of one type",
         ),
         (
             "PIE-S2104",

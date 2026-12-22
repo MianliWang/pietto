@@ -442,8 +442,7 @@ def test_a_first_outside_a_select_item_is_an_aggregate_out_of_place() -> None:
     assert [(row.code, row.message) for row in result.diagnostics] == [
         (
             "PIE-S2308",
-            "Aggregate first() is not allowed in where clause; use it only as a "
-            "direct aliased select projection",
+            "Aggregate first() is not allowed in where clause; use it only as a direct aliased select projection; to test each group, select it under a name after `group by`, such as `total = first(x)`, and write `having total > 0`",
         )
     ]
 

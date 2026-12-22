@@ -233,6 +233,41 @@ def test_an_unknown_function_says_how_to_import_the_def_of_another_module(
     ]
 
 
+@pytest.mark.parametrize(
+    ("imports", "call", "hint"),
+    (
+        # An imported def is a near name of the importer's call.
+        ('from "a.pietto" import def pos, source rows\n', "poz(amount)", "pos"),
+        # A def of a module that the call's module does not import is none: the
+        # call could not name it.
+        ('from "a.pietto" import source rows\n', "poz(amount)", None),
+        # An imported def as near as a builtin leaves no one guess.
+        ('from "a.pietto" import def lowx, source rows\n', 'lowe(note) == "x"', None),
+        ('from "a.pietto" import source rows\n', 'lowe(note) == "x"', "lower"),
+    ),
+)
+def test_a_near_name_counts_the_defs_the_calls_module_declares_or_imports(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    imports: str,
+    call: str,
+    hint: str | None,
+) -> None:
+    defs = (
+        DEFS.replace("export def pos,", "export def pos, def lowx,").replace(
+            "    amount: Int\n", "    amount: Int\n    note: Text\n"
+        )
+        + "def lowx(s: Text) -> Text:\n    return trim(s)\n"
+    )
+    name = call.partition("(")[0]
+    message = f"Unknown function: {name}" + (
+        f"; did you mean `{hint}`?" if hint else ""
+    )
+    assert _check(
+        tmp_path, capsys, {"a.pietto": defs, "b.pietto": imports + _query(call)}
+    ) == [("PIE-S2103", "b.pietto", 4, 11, message)]
+
+
 def test_call_errors_are_at_the_call_and_def_errors_at_the_def_once(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

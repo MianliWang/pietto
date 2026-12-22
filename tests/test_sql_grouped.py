@@ -538,9 +538,127 @@ def test_mysql_decimal_sum_requires_a_bounded_global_input(tmp_path, case):
         source = source.replace("sum(money)", "avg(money)")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
     assert public(data)["status"] == "BLOCKED"
-    assert [
-        (b["code"], b["subject"]["detail"]) for b in document(data)["blockers"]
-    ] == [("PIE-B1004", "decimal_aggregate_range_proof_missing")]
+    blockers = document(data)["blockers"]
+    assert [(b["code"], b["subject"]["detail"]) for b in blockers] == [
+        ("PIE-B1004", "decimal_aggregate_range_proof_missing")
+    ]
+    # The single file that the hint names emits the source.
+    assert f"; otherwise, {probe.SINGLE_FILE}." in blockers[0]["suggestion"]
+    assert probe.file_emits(source, "mysql")
+
+
+def test_a_postgres_decimal_total_without_a_proof_emits_by_each_named_way(tmp_path):
+    """A computed argument as a column of an earlier query of precision 46 at most, or the
+    single file."""
+    body = "query result:\n    from {}\n    group by key\n    select key, total = {}\n"
+    staged = "table priced:\n    from agg\n    select key, both = amount * amount\n"
+
+    def emitted(name, text, precision):
+        item = probe.aggregate_fixture("postgres", "X_aggregate_grouped", "hidden")
+        contract = json.loads(item["contract"])
+        for field in contract["sources"][0]["fields"]:
+            if field["name"] == "amount":
+                for part in ("storage", "domain"):
+                    field["representation"][part]["precision"] = precision
+        source = probe.AGGREGATE_HEADER.format(target="postgres") + text
+        source = source.replace("Decimal(9, 2)", f"Decimal({precision}, 2)")
+        _, data = probe.compile_case(tmp_path / name, source, probe.encoded(contract))
+        return source, public(data)
+
+    for name, text, precision in (
+        ("sum", body.format("agg", "sum(amount * amount)"), 23),
+        ("avg", body.format("agg", "avg(amount)"), 23),
+        ("wide", staged + body.format("priced", "sum(both)"), 24),
+    ):
+        source, outcome = emitted(name, text, precision)
+        (blocker,) = outcome["blockers"]
+        assert blocker["subject"]["detail"] == "decimal_aggregate_range_proof_missing"
+        assert (
+            "Select a computed argument as a column of an earlier query or `let` block and"
+            " sum that column where its precision is at most 46; otherwise,"
+            f" {probe.SINGLE_FILE}."
+        ) in blocker["suggestion"]
+        assert probe.file_emits(source, "postgres"), name
+    _, outcome = emitted("staged", staged + body.format("priced", "sum(both)"), 23)
+    assert outcome["status"] == "VERIFIED", outcome["blockers"]
+
+
+@pytest.mark.parametrize("parameter", (False, True), ids=("tables", "let blocks"))
+def test_a_mysql_int_total_without_a_proof_emits_by_each_named_way(tmp_path, parameter):
+    """Over an earlier query, the sum that MySQL checks at run time and a conditional sum in
+    three queries; no single file emits a conditional sum on MySQL."""
+
+    def emitted(name, *queries, first=""):
+        *before, last = queries
+        if parameter:
+            before = [
+                f"    let {helper}:\n" + body.replace("    ", "        ")
+                for helper, body in before
+            ]
+            text = f"query result(low: Int):\n{''.join(before)}{last}"
+        else:
+            before = [f"table {helper}:\n{body}" for helper, body in before]
+            text = f"{''.join(before)}query result:\n{last}"
+        policy = "bind_safe_literals" if parameter else "preserve_literals"
+        return document(
+            emit_source(tmp_path / name, "mysql", first + text, policy=policy)
+        )
+
+    where = "    where rid > low\n" if parameter else ""
+    refused = emitted(
+        "refused",
+        ("picked", f"    from agg\n{where}    select key, value, flag\n"),
+        "    from picked\n    group by key\n    select:\n        key\n"
+        "        total = sum(value)\n        paid = sum(x.value for x in group if x.flag)\n",
+    )
+    assert [b["subject"]["detail"] for b in refused["blockers"]] == [
+        "sum_int_aggregate_range_proof_missing"
+    ] * 2
+    hint = (
+        "The compiler cannot prove that this Int total fits a signed 64-bit result. Write"
+        " `sum(qty)` as `sum(qty * 1)`, which MySQL checks at run time, and `sum(x.qty for x in"
+        " group if test)` in three queries or `let` blocks: select `v = qty if test else None`,"
+        " then `total = sum(v * 1)`, then `coalesce(total, 0)`. The test may read a header"
+        " parameter; a summed value such as `qty + low` may not. Do not invent a range in the"
+        " contract. On MySQL, the project sum(Int) forms that emit are listed in"
+        " docs/language.md#mysql-project-sumint-forms."
+    )
+    assert {b["suggestion"] for b in refused["blockers"]} == {hint}
+    ways = {"agg": ""}
+    if parameter:
+        # No `let` block stands beside `any(...)`, which then goes into an earlier query.
+        seen = "any(o.rid == agg.rid for o in s)"
+        beside = emitted(
+            "beside any",
+            f"    from agg\n    let s = agg\n    where rid > low and {seen}\n"
+            "    group by key\n"
+            "    select key, paid = sum(x.value for x in group if x.flag)\n",
+        )
+        assert [b["suggestion"] for b in beside["blockers"]] == [
+            hint + probe.BESIDE_ANY
+        ]
+        ways["seen"] = (
+            f"table seen:\n    from agg\n    let s = agg\n    where {seen}\n"
+            "    select rid, key, value, flag\n"
+        )
+    test = "flag and rid > low" if parameter else "flag"
+    for source, first in ways.items():
+        way = emitted(
+            f"way from {source}",
+            (
+                "picked",
+                f"    from {source}\n{where}"
+                f"    select key, value, v = value if {test} else None\n",
+            ),
+            (
+                "totals",
+                "    from picked\n    group by key\n"
+                "    select key, total = sum(value * 1), paid = sum(v * 1)\n",
+            ),
+            "    from totals\n    select key, total, paid = coalesce(paid, 0)\n",
+            first=first,
+        )
+        assert way["status"] == "VERIFIED", (source, way["blockers"])
 
 
 @pytest.mark.parametrize("form", ("I1", "N2"))

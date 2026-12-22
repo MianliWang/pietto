@@ -1800,9 +1800,16 @@ fn native_context_binds_packet_capacity_and_rejects_retry_mutation() {
 
 /// A session whose internal temporary tables are `MEMORY` tables, or whose `optimizer_switch`
 /// has `derived_merge=off`, is `MYSQL_NATIVE_CONTEXT` before any source is read; Pietto's MySQL
-/// SQL takes `TempTable` tables and MySQL's merges.
+/// SQL takes `TempTable` tables and MySQL's merges. The two settings are what the statement reads
+/// beyond 0.2.3's (RG-P65-3).
 #[test]
 fn native_context_requires_temptable_temporary_tables() {
+    let older = "SELECT VERSION(),CURRENT_USER(),CURRENT_ROLE(),CONNECTION_ID(),DATABASE(),\
+        @@transaction_isolation,@@character_set_client,@@character_set_connection,\
+        @@character_set_results,@@collation_connection,@@sql_mode,@@time_zone,\
+        @@lower_case_table_names,@@cte_max_recursion_depth,@@server_uuid,@@max_allowed_packet";
+    let settings = ",@@internal_tmp_mem_storage_engine,@@optimizer_switch";
+    assert_eq!(CONTEXT_SQL, format!("{older}{settings}"));
     let artifact = bag();
     for (at, value) in [
         (16, "MEMORY"),

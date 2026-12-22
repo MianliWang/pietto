@@ -1065,6 +1065,32 @@ mod _native {
         Ok(codes)
     }
 
+    /// `str()` of the package's `Failure`: the code, its category and the explanation for its
+    /// detail, then the context; `KeyError` for a code that is not a PIE-R code.
+    #[pyfunction]
+    #[pyo3(signature = (code, category, detail=None, phase=None, sqlstate=None, cause=None))]
+    fn _execution_failure_text(
+        code: String,
+        category: String,
+        detail: Option<String>,
+        phase: Option<String>,
+        sqlstate: Option<String>,
+        cause: Option<String>,
+    ) -> PyResult<String> {
+        let missing = code.clone();
+        pietto_execution::execution::_errors::Failure {
+            code,
+            category,
+            detail,
+            phase,
+            sqlstate,
+            cause,
+            duplicate_key: None,
+        }
+        .__str__()
+        .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(missing))
+    }
+
     /// Private test hook: panics, so a test can see fd 2 stay clean (blueprint 2.5 witness).
     #[pyfunction]
     fn _panic_witness() {

@@ -723,7 +723,18 @@ def test_a_timestamp_beside_a_cross_join_keeps_the_nested_refusals(
         assert [
             (item["code"], item["subject"]["detail"], item["location"])
             for item in document["blockers"]
-        ] == [(*TIMESTAMP_FLAT, None)]
+        ] == [
+            (
+                *TIMESTAMP_FLAT,
+                {
+                    "column": 5,
+                    "end_column": 22,
+                    "end_line": 17,
+                    "line": 17,
+                    "path": "main.pietto",
+                },
+            )
+        ]
         return
     assert [
         (

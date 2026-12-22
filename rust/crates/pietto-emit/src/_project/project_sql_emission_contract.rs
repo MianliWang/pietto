@@ -191,6 +191,9 @@ pub struct Blocker {
     pub subject: BlockerSubject,
     pub location: Option<Span>,
     pub related: Vec<Option<Span>>,
+    /// The suggestion where the refused node's place decides it; `None` takes the code's and
+    /// detail's (`blocker_suggestion`).
+    pub suggestion: Option<String>,
 }
 impl PartialEq for Blocker {
     /// Python identity (`eq=False` or a plain class).
@@ -212,6 +215,7 @@ impl Blocker {
             subject,
             location,
             related: Vec::new(),
+            suggestion: None,
         }
     }
 }

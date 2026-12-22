@@ -745,7 +745,10 @@ query q:
         {selected}
         {item}
 """
-_S2319 = ("PIE-S2319", "Grouped scalar projection expressions are not supported yet")
+_S2319 = (
+    "PIE-S2319",
+    "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+)
 _UNKNOWN_W = ("PIE-S2102", "Unknown field: w")
 
 

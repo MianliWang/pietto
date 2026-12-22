@@ -26,7 +26,7 @@ use crate::_builtin_shadows::ShadowScope;
 use crate::py::TableDefOrQueryDefOrSelectBody as Body;
 use crate::semantic::aggregates::{
     GROUP_TEST_AGGREGATE_NAMES, SEMANTIC_AGGREGATE_NAMES, aggregate_alias_required_diagnostic,
-    callee_name, deferred_composition_diagnostic, invalid_context_diagnostic,
+    callee_name, deferred_composition_diagnostic, invalid_context_message,
     nested_aggregate_diagnostic, semantic_aggregate_call_name,
 };
 use crate::semantic::inline_functions::{_rebuild, _tree_nodes, _walk};
@@ -762,7 +762,14 @@ pub fn _check(
         Some(position) if matches!(position.context.as_str(), "select" | "nested") => position,
         _ => {
             let context = position.map_or("this position", |position| position.context.as_str());
-            let refused = invalid_context_diagnostic(ast, Expr::CallExpr(call), context);
+            // A generator names its own remedy, after the bare message.
+            let refused = crate::semantic::aggregates::_diagnostic(
+                ast,
+                Expr::CallExpr(call),
+                "PIE-S2308",
+                &invalid_context_message(ast, Expr::CallExpr(call), context),
+                None,
+            );
             let hint = if matches!(context, "having clause" | "order by")
                 && GROUP_TEST_AGGREGATE_NAMES.contains(&name)
             {

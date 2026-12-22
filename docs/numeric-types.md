@@ -79,6 +79,10 @@ and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 | `sum` of a signed 64-bit field | Checked signed 64-bit result | Checked signed 64-bit result for [admitted forms](language.md#mysql-project-sumint-forms) | Checked signed 64-bit result |
 | `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Approximate `Float` |
 
+The table is for projects. A single PostgreSQL or MySQL file writes
+`avg(amount)` as the target's own `AVG`, with the rounding of the next
+section.
+
 ### Choosing a precision and scale
 
 The table compares exact casts on PostgreSQL 18.6, MySQL 8.4.12 and DuckDB
@@ -133,8 +137,14 @@ target's result type when saving or transferring this value.
 
 ### Why a money average needs a rounding policy
 
-Pietto blocks `avg(Decimal)`. Try this native SQL on the original database
-when reviewing a report, including compiled SQL from a dbt model.
+A project blocks `avg(Decimal)`: PostgreSQL and MySQL projects with PIE-B1004
+`decimal_aggregate_range_proof_missing` and DuckDB projects with PIE-B1003
+`duckdb_aggregate_not_admitted`; SQLite projects, whose inputs hold no
+Decimal, refuse an `avg` of anything but an `Int` with PIE-B1003
+`sqlite_aggregate_not_admitted`. A single file writes the target's own
+`AVG`, whose result this section shows.
+Try this native SQL on the original database when reviewing a report,
+including compiled SQL from a dbt model.
 
 ```sql
 WITH payments AS (
@@ -153,7 +163,11 @@ SELECT MIN(amount) / 3 AS third, AVG(amount) AS mean FROM payments
 | DuckDB 2.0.1, both results `DOUBLE` | `0.0033333333333333335` | `0.013333333333333334` |
 
 On MySQL, check `SELECT @@SESSION.div_precision_increment` in the session
-running the report. On DuckDB, even the whole units can change. Two
+running the report: a Decimal `AVG` or division keeps that many more decimal
+places than its argument, 4 by default. `SET SESSION div_precision_increment
+= 30`, its largest value, gives at least PostgreSQL's places in the table.
+The `mysql_rows` route sets only the time zone and the transaction, so it
+runs with the server's value. On DuckDB, even the whole units can change. Two
 `DECIMAL(24, 2)` amounts of `9007199254740993.01` and
 `9007199254740993.02` averaged to `9007199254740994.0` instead of the
 exact `9007199254740993.015`. For an exact average, preserve the total

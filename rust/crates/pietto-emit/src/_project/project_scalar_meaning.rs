@@ -591,13 +591,42 @@ pub fn _read_refs(plan: &ProjectSQLPlan) -> HashSet<Arc<Ref>> {
 /// py: `_project/project_scalar_meaning.py:290`
 /// Accept only source-identified Q3 carriers through existing row operations.
 pub fn operations_admitted(bundle: &ScalarMeaningBundle, family: &str) -> bool {
-    use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
+    // Python's expression loop then tests `kind.kind is not ProjectResolvedTypeKind.BUILTIN`
+    // on `expression.value_type.resolved_type`, a semantic `ResolvedType` whose `kind` is a
+    // `TypeKind` member: never that member, so every expression is skipped (probed on the
+    // oracle, S_set_domains/timestamp_union_all) and the loop never refuses.
+    bundle_plan(bundle).is_some_and(|plan| refused_join(plan, family).is_none())
+}
+
+fn bundle_plan(
+    bundle: &ScalarMeaningBundle,
+) -> Option<&pietto_plan::_project::project_sql_plan::ProjectSQLPlan> {
     let Verification::ProjectSQLPlanVerification(verification) = &bundle.verification else {
-        return false;
+        return None;
     };
-    let PlanOr::ProjectSQLPlan(plan) = &verification.plan else {
-        return false;
-    };
+    match &verification.plan {
+        PlanOr::ProjectSQLPlan(plan) => Some(plan),
+        _ => None,
+    }
+}
+
+/// The JOIN of `bundle`'s plan that `operations_admitted` refuses, if any.
+pub fn refused_join_of<'a>(
+    bundle: &'a ScalarMeaningBundle,
+    family: &str,
+) -> Option<&'a Arc<pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin>> {
+    refused_join(bundle_plan(bundle)?, family)
+}
+
+/// The first JOIN whose rows `operations_admitted` refuses: a FULL or CROSS JOIN (but a proved
+/// MySQL FULL JOIN and the CROSS JOIN of an Unnest), or the SEMI or ANTI JOIN of a
+/// `where any(...)` or `not any(...)` filter before a JOIN, in a statement that reads a Date,
+/// Timestamp or UUID through a JOIN.
+fn refused_join<'a>(
+    plan: &'a pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
+    family: &str,
+) -> Option<&'a Arc<pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin>> {
+    use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
     // D76.02 E1: a port the relation never reads does not close a FULL or CROSS JOIN.
     let read = _read_refs(plan);
     let temporal_join_ports = plan.join_ports.iter().any(|port| {
@@ -607,28 +636,82 @@ pub fn operations_admitted(bundle: &ScalarMeaningBundle, family: &str) -> bool {
                 "Timestamp" | "Date" | "UUID"
             )
     });
-    if temporal_join_ports
-        && plan.joins.iter().any(|join| {
-            !matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
-                // Each arm of a proved MySQL FULL reads the very same
-                // identified columns as an admitted LEFT or RIGHT JOIN.
-                && !(join.kind == Kind::Full
-                    && family == "mysql"
-                    && super::project_sql_emission_rows::extended_expressions(family))
-                && !(join.kind == Kind::Cross
-                    && plan
-                        .unnests
-                        .iter()
-                        .any(|u| Arc::ptr_eq(&u.join, &join.r#ref)))
-        })
-    {
-        return false;
+    if !temporal_join_ports {
+        return None;
     }
-    // Python's expression loop then tests `kind.kind is not ProjectResolvedTypeKind.BUILTIN`
-    // on `expression.value_type.resolved_type`, a semantic `ResolvedType` whose `kind` is a
-    // `TypeKind` member: never that member, so every expression is skipped (probed on the
-    // oracle, S_set_domains/timestamp_union_all) and the loop never refuses.
-    true
+    plan.joins.iter().find(|join| {
+        !matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
+            // Each arm of a proved MySQL FULL reads the very same
+            // identified columns as an admitted LEFT or RIGHT JOIN.
+            && !(join.kind == Kind::Full
+                && family == "mysql"
+                && super::project_sql_emission_rows::extended_expressions(family))
+            && !(join.kind == Kind::Cross
+                && plan
+                    .unnests
+                    .iter()
+                    .any(|u| Arc::ptr_eq(&u.join, &join.r#ref)))
+    })
+}
+
+/// The way past the JOIN that `refused_join` refuses; each way keeps the rows of the query as
+/// written. A SEMI or ANTI JOIN is an `any(...)` filter before a JOIN.
+pub fn refused_join_way(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    join: &pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin,
+    family: &str,
+) -> String {
+    use super::project_sql_emission_joins as joining;
+    use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
+    let name = &ast.get(join.source.source.r#use.clause).target_binding_name;
+    let (refused, way) = match join.kind {
+        Kind::Cross => (
+            "CROSS JOIN",
+            format!("Write `inner join {name} on True`, which gives the same rows."),
+        ),
+        Kind::Full => (
+            "FULL JOIN",
+            format!("Write it {}", joining::full_as_union(ast, plan, join)),
+        ),
+        _ => {
+            // A row that a later RIGHT or FULL JOIN adds never met the filter.
+            let outer_follows = plan.joins.iter().any(|later| {
+                later.definition == join.definition
+                    && later.position > join.position
+                    && matches!(later.kind, Kind::Right | Kind::Full)
+            });
+            // What moves: the filter, and the JOINs before it where the way takes them along.
+            let reads_parameter = plan.expressions.iter().any(|read| {
+                matches!(read, ProjectSQLExpression::ProjectSQLParameterRead(_))
+                    && matches!(read.site(), Site::ProjectSQLMatchSite(site)
+                    if plan.joins.iter().any(|moved| {
+                        moved.definition == join.definition
+                            && (moved.position == join.position
+                                || outer_follows && moved.position < join.position)
+                            && moved.site.as_ref().is_some_and(|on| Arc::ptr_eq(on, &site))
+                    }))
+            });
+            let sums = joining::staged_sum(ast, plan, family);
+            let way = if reads_parameter {
+                let beside = (join.site.as_ref())
+                    .map_or("", |on| joining::beside_any(plan, &on.owner, Some(join)));
+                joining::parameter_filter_way(join) + beside + &sums
+            } else if outer_follows {
+                "Move it, with any JOIN before it, to an earlier query that this one reads with `from`."
+                    .to_owned()
+                    + &sums
+            } else {
+                "Write it in the `where` after the last JOIN, which gives the same rows.".to_owned()
+            };
+            ("filter before a JOIN", way)
+        }
+    };
+    format!(
+        "This {refused} is refused because the statement reads a Date, Timestamp or UUID column \
+         through a JOIN. {way}"
+    )
 }
 
 /// A traced output reaches the clock, one source entry, or one verified

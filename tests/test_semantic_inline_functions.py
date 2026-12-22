@@ -16,6 +16,7 @@ import pytest
 
 from _pietto_cli_public import emit_sql
 from _pietto_semantic_check import diagnostics
+from _pietto_semantic_messages import aggregate_argument, untyped
 
 SHAPES = (
     "shape Row:\n"
@@ -769,20 +770,20 @@ CALL_ERRORS = {
         "        c = count(nn(w))\n",
         [
             item
-            for function, line, column, actual in (
-                ("count", 9, 19, "Text"),
-                ("count", 10, 19, "Text"),
-                ("sum", 11, 17, "Float"),
-                ("count_distinct", 12, 28, "Int of unknown nullability"),
-                ("count", 18, 19, "Text"),
+            # A call that does not fit its def has no type: `sum` says so.
+            for function, line, column, actual, way in (
+                ("count", 9, 19, "Text", None),
+                ("count", 10, 19, "Text", None),
+                ("sum", 11, 17, "Float", untyped("sum")),
+                ("count_distinct", 12, 28, "Int of unknown nullability", None),
+                ("count", 18, 19, "Text", None),
             )
             for item in (
                 (
                     "PIE-S2315",
                     BODY_LINE + line,
                     13,
-                    f"Aggregate function {function} requires a direct field "
-                    "argument; expression arguments are not supported yet",
+                    aggregate_argument(function, way),
                 ),
                 (
                     "PIE-S2395",
@@ -1289,7 +1290,7 @@ ILL_TYPED_BINDING_ERRORS = [
         BODY_LINE + 12,
         14,
         "Invalid operands for operator conditional: "
-        "expected same canonical branch types",
+        "expected same canonical branch types, got Text and Int",
     ),
     ("PIE-S2105", BODY_LINE + 13, 14, TEXT_PLUS),
     ("PIE-S2104", BODY_LINE + 14, 14, LOWER_OF_INT),
@@ -1317,7 +1318,7 @@ ILL_TYPED_ERRORS = [
         BODY_LINE + 23,
         17,
         "Invalid operands for operator conditional: "
-        "expected same canonical branch types",
+        "expected same canonical branch types, got Text and Int",
     ),
     ("PIE-S2105", BODY_LINE + 24, 17, TEXT_PLUS),
     ("PIE-S2104", BODY_LINE + 25, 16, LOWER_OF_INT),
@@ -1515,8 +1516,7 @@ NULLS = {
                 "PIE-S2105",
                 BODY_LINE + 7,
                 13,
-                "Invalid cast from null to Float: "
-                "only Int-to-Float conversion is supported; write Float(expression)",
+                "Invalid cast from null to Float: only Int-to-Float conversion is supported",
             ),
         ],
     ),
@@ -1584,8 +1584,7 @@ NULLS = {
                 "PIE-S2105",
                 BODY_LINE + 11,
                 13,
-                "Invalid cast from null to Float: "
-                "only Int-to-Float conversion is supported; write Float(expression)",
+                "Invalid cast from null to Float: only Int-to-Float conversion is supported",
             ),
         ],
     ),
@@ -1697,8 +1696,7 @@ NULLS = {
                 "PIE-S2315",
                 BODY_LINE + 9,
                 13,
-                "Aggregate function sum requires a direct field argument; "
-                "expression arguments are not supported yet",
+                "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result",
             ),
             (
                 "PIE-S2395",
@@ -2033,7 +2031,7 @@ def test_unknown_grouped_fields_in_def_arguments_do_not_add_type_cascades() -> N
             "PIE-S2319",
             BODY_LINE + 7,
             16,
-            "Grouped scalar projection expressions are not supported yet",
+            "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
         ),
     ]
 
@@ -2273,14 +2271,10 @@ def test_a_null_aggregate_argument_reports_its_def_mismatch() -> None:
         "        u = nn(lower(n) + None)\n"
     )
 
-    def expression_argument(function: str, line: int) -> tuple[str, int, int, str]:
-        return (
-            "PIE-S2315",
-            line,
-            13,
-            f"Aggregate function {function} requires a direct field argument; "
-            "expression arguments are not supported yet",
-        )
+    def expression_argument(
+        function: str, line: int, way: str | None = None
+    ) -> tuple[str, int, int, str]:
+        return ("PIE-S2315", line, 13, aggregate_argument(function, way))
 
     def null_argument(line: int, column: int) -> tuple[str, int, int, str]:
         return (
@@ -2292,22 +2286,22 @@ def test_a_null_aggregate_argument_reports_its_def_mismatch() -> None:
 
     assert _errors(source) == [
         ("PIE-S2104", 15, 15, LOWER_OF_INT),
-        expression_argument("sum", 20),
+        expression_argument("sum", 20, ""),
         null_argument(20, 17),
         null_argument(21, 19),
         expression_argument("count", 22),
         null_argument(22, 19),
         expression_argument("max", 23),
         null_argument(23, 17),
-        expression_argument("sum", 24),
+        expression_argument("sum", 24, ""),
         null_argument(24, 17),
         null_argument(25, 19),
-        expression_argument("sum", 26),
+        expression_argument("sum", 26, untyped("sum")),
         null_argument(26, 17),
         expression_argument("count", 27),
         null_argument(28, 19),
-        expression_argument("sum", 29),
-        expression_argument("sum", 33),
+        expression_argument("sum", 29, ""),
+        expression_argument("sum", 33, ""),
         null_argument(33, 17),
         ("PIE-S2104", 39, 15, LOWER_OF_INT),
         null_argument(43, 13),
@@ -2445,7 +2439,9 @@ def test_each_use_of_an_argument_reports_at_the_argument_once() -> None:
         + "table t:\n    from rows\n    select:\n        id\n"
         + "        d = twice(nope + 1)\n"
     )
-    assert _errors(source) == [("PIE-S2102", BODY_LINE + 3, 19, "Unknown field: nope")]
+    assert _errors(source) == [
+        ("PIE-S2102", BODY_LINE + 3, 19, "Unknown field: nope; did you mean `note`?")
+    ]
 
 
 REPEATING_DEFS = (
@@ -2479,7 +2475,7 @@ ONCE = {
     ),
     "let": (
         "    let k = twice(nope == 1)\n    select:\n        id\n        a = k\n",
-        [("PIE-S2102", 2, 19, "Unknown field: nope")],
+        [("PIE-S2102", 2, 19, "Unknown field: nope; did you mean `note`?")],
     ),
     "order_by": (
         "    select:\n        id\n    order by:\n        dbl(len(substr(text, 0, 2)))\n",
@@ -2500,7 +2496,7 @@ ONCE = {
                 "PIE-S2319",
                 5,
                 13,
-                "Grouped scalar projection expressions are not supported yet",
+                "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
             ),
             ("PIE-S2105", 5, 19, IS_NULL),
         ],
@@ -2508,7 +2504,7 @@ ONCE = {
     "aggregate_argument": (
         "    group by id\n    select:\n        id\n        s = dbl(sum(nope))\n",
         [
-            ("PIE-S2102", 5, 21, "Unknown field: nope"),
+            ("PIE-S2102", 5, 21, "Unknown field: nope; did you mean `note`?"),
         ],
     ),
     "unknown_function": (
@@ -2534,7 +2530,7 @@ ONCE = {
     # being checked against its not-null parameter: no PIE-S2395.
     "nested_always_null": (
         "    select:\n        id\n        a = sum2(dbl(nope + None))\n",
-        [("PIE-S2102", 4, 22, "Unknown field: nope")],
+        [("PIE-S2102", 4, 22, "Unknown field: nope; did you mean `note`?")],
     ),
     "same_text_in_two_arguments": (
         "    select:\n        id\n        a = either(id == None, id == None)\n",
@@ -2621,11 +2617,11 @@ _BAD_DEF = "def bad(x: Int) -> {}: return {}\n" + _SELECT + "        a = bad(id)
 CHAIN_ONCE = {
     "analysis": (
         _SELECT + "        a = 0 < id < nope < 10\n",
-        [("PIE-S2102", 4, 22, "Unknown field: nope")],
+        [("PIE-S2102", 4, 22, "Unknown field: nope; did you mean `note`?")],
     ),
     "argument_of_a_call": (
         _SELECT + "        a = 0 < dbl(nope + 1) < 10\n",
-        [("PIE-S2102", 4, 21, "Unknown field: nope")],
+        [("PIE-S2102", 4, 21, "Unknown field: nope; did you mean `note`?")],
     ),
     "def_call_check": (
         _SELECT + "        a = 0 < dbl(1, 2) < 10\n",
@@ -2668,7 +2664,7 @@ CHAIN_ONCE = {
                 6,
                 16,
                 "Aggregate count() is not allowed in having clause; use it only as "
-                "a direct aliased select projection",
+                "a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`",
             )
         ],
     ),

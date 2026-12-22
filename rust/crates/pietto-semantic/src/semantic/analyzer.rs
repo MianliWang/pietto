@@ -498,6 +498,9 @@ pub fn name_uncallable_calls(
             match named {
                 Some(message) => Arc::new(Diagnostic {
                     message,
+                    // The declaration it names replaces a near-name guess.
+                    suggestion: crate::semantic::expressions::without_near_name_hint(diagnostic)
+                        .map_or_else(|| diagnostic.suggestion.clone(), |_| None),
                     ..(**diagnostic).clone()
                 }),
                 None => Arc::clone(diagnostic),

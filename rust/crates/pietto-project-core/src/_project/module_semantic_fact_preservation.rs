@@ -4830,7 +4830,8 @@ pub fn _collect_read_facts(
                     "PIE-S2803",
                     &format!(
                         "Collect relation read {name} is not yet available: the columns of {name} \
-                         are not known before completion."
+                         are not known before completion. {}",
+                        crate::_project::relation_captures::KNOWN_COLUMNS_HINT
                     ),
                     None,
                 ));
@@ -4979,7 +4980,8 @@ pub fn _unique_collect_order(
 pub fn _collection_layer_refusal(name: &str, field_name: &str) -> String {
     format!(
         "Collect relation read {name} is not available: field {field_name} of {name} is itself a \
-         collected relation, and only one collection layer is supported."
+         collected relation, and only one collection layer is supported. Collect one layer per query: \
+         here collect {name} without {field_name}, and read {field_name} from the query that collects it."
     )
 }
 

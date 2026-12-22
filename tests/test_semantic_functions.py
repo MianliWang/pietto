@@ -354,8 +354,7 @@ def test_text_constructor_keeps_authored_def_priority_and_rejects_non_int() -> N
     assert [(item.code, item.message) for item in refused.diagnostics] == [
         (
             "PIE-S2105",
-            "Invalid cast from Text to Text: "
-            "only Int-to-Text conversion is supported; write Text(expression)",
+            "Invalid cast from Text to Text: only Int-to-Text conversion is supported",
         )
     ]
 
@@ -380,8 +379,7 @@ def test_text_constructor_reports_its_own_conversion_hint(
     assert [(item.code, item.message) for item in result.diagnostics] == [
         (
             "PIE-S2105",
-            f"Invalid cast from {source} to Text: "
-            "only Int-to-Text conversion is supported; write Text(expression)",
+            f"Invalid cast from {source} to Text: only Int-to-Text conversion is supported",
         )
     ]
 

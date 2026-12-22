@@ -421,7 +421,7 @@ def test_original_source_qualifier_does_not_cross_immediate_upstream(
 
 MIXED_AGGREGATE = (
     "PIE-S2312",
-    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY",
+    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
     12,
     27,
 )

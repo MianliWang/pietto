@@ -2226,6 +2226,7 @@ fn fail_into(
             subject,
             location,
             related,
+            suggestion: None,
         })
     });
 }

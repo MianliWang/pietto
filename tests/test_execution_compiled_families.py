@@ -520,8 +520,8 @@ def test_a_bundle_that_no_source_gives_is_refused(
     import _pietto_sql_emission as probe
 
     item = body(target) if callable(body) else probe.parameterized_fixture(target, body)
-    probe.write_case(tmp_path, item["source"])
-    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    probe.write_case(tmp_path, item["source"])  # pyright: ignore[reportIndexIssue]
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")  # pyright: ignore[reportIndexIssue]
     _, bundle = _assert_replays(tmp_path, "query", "result", policy, target)
     document = json.loads(bundle.payload)
     change(document)
@@ -544,7 +544,7 @@ def test_an_order_written_like_a_selected_column_loads(tmp_path, target, order):
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, _ = _assert_replays(tmp_path, "query", "result", "preserve", target)
-    key = json.loads(query.emission)["sql"].split(" ORDER BY ")[1]
+    key = json.loads(query.emission)["sql"].split(" ORDER BY ")[1]  # pyright: ignore[reportArgumentType]
     assert key.replace("`", '"').startswith(
         '"t0"."c1"' if "2" in order else '"t0"."c2"'
     )
@@ -606,7 +606,7 @@ def test_a_distinct_bundle_orders_by_the_column_that_its_source_names(
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, _ = _assert_replays(tmp_path, "query", "result", "preserve", target)
-    key = json.loads(query.emission)["sql"].split(" ORDER BY ")[1]
+    key = json.loads(query.emission)["sql"].split(" ORDER BY ")[1]  # pyright: ignore[reportArgumentType]
     assert key.replace("`", '"') == f'"t0"."c{column}" ASC'
 
 

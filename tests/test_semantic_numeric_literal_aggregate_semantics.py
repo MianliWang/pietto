@@ -7,6 +7,7 @@ import pytest
 import pietto.cli as cli
 
 from _pietto_semantic_expressions import Analysis, ValueFacts, analysis
+from _pietto_semantic_messages import aggregate_argument, staging, untyped
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -158,27 +159,38 @@ def test_cli_check_accepts_numeric_literal_aggregate_arguments(
 
 
 @pytest.mark.parametrize(
-    ("projection", "function_name"),
+    ("projection", "function_name", "way"),
     [
-        ("value = sum(1)", "sum"),
-        ("value = avg(1)", "avg"),
-        ("value = sum(1 + 2)", "sum"),
-        ("value = avg(1.5 * 2)", "avg"),
-        ('value = sum(amount + "x")', "sum"),
-        ("value = sum(amount + True)", "sum"),
-        ("value = sum(amount + None)", "sum"),
-        ("value = sum(amount / tax)", "sum"),
-        ("value = sum(amount % tax)", "sum"),
-        ("value = sum(amount + len(status))", "sum"),
-        ("value = count(1)", "count"),
-        ("value = min(amount % 1)", "min"),
-        ("value = max(score / 2)", "max"),
-        ("value = count_distinct(len(status))", "count_distinct"),
+        # Literals without a field, a call, a `/`, a `%` or a None operand are
+        # staged; an argument without a type gets its cause and no way.
+        ("value = sum(1)", "sum", staging("sum")),
+        ("value = avg(1)", "avg", staging("avg")),
+        ("value = sum(1 + 2)", "sum", staging("sum")),
+        ("value = avg(1.5 * 2)", "avg", staging("avg")),
+        (
+            'value = sum(amount + "x")',
+            "sum",
+            untyped("sum", "`+` of Int and Text has no type"),
+        ),
+        (
+            "value = sum(amount + True)",
+            "sum",
+            untyped("sum", "`+` of Int and Bool has no type"),
+        ),
+        ("value = sum(amount + None)", "sum", staging("sum")),
+        ("value = sum(amount / tax)", "sum", staging("sum")),
+        ("value = sum(amount % tax)", "sum", staging("sum")),
+        ("value = sum(amount + len(status))", "sum", staging("sum")),
+        ("value = count(1)", "count", None),
+        ("value = min(amount % 1)", "min", None),
+        ("value = max(score / 2)", "max", None),
+        ("value = count_distinct(len(status))", "count_distinct", None),
     ],
 )
 def test_unsupported_literal_and_expression_shapes_still_use_s2315(
     projection: str,
     function_name: str,
+    way: str | None,
 ) -> None:
     result = analysis(
         SOURCE_PREFIX + "table aggregate_stats:\n"
@@ -187,25 +199,32 @@ def test_unsupported_literal_and_expression_shapes_still_use_s2315(
         f"        {projection}\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2315",
-            f"Aggregate function {function_name} requires a direct field argument; "
-            "expression arguments are not supported yet",
-        )
-    ]
+    assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
 @pytest.mark.parametrize(
-    "projection",
+    ("projection", "way"),
     [
-        "value = sum(price + 1)",
-        "value = sum(price + 1.5)",
-        "value = sum(price + score)",
+        ("value = sum(price + 1)", None),
+        # A Decimal beside a Float has no type: its cause and no way.
+        (
+            "value = sum(price + 1.5)",
+            untyped(
+                "sum",
+                "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float",
+            ),
+        ),
+        (
+            "value = sum(price + score)",
+            untyped(
+                "sum",
+                "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float",
+            ),
+        ),
     ],
 )
 def test_decimal_literal_multiplication_and_mixed_promotion_remain_deferred(
-    projection: str,
+    projection: str, way: str | None
 ) -> None:
     result = analysis(
         SOURCE_PREFIX + "table aggregate_stats:\n"
@@ -214,14 +233,7 @@ def test_decimal_literal_multiplication_and_mixed_promotion_remain_deferred(
         f"        {projection}\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2315",
-            "Aggregate function "
-            f"{projection.split('(', maxsplit=1)[0].removeprefix('value = ')} "
-            "requires a direct field argument; expression arguments are not supported yet",
-        )
-    ]
+    assert _errors(result) == [("PIE-S2315", aggregate_argument("sum", way))]
 
 
 @pytest.mark.parametrize(

@@ -27,6 +27,9 @@ pub struct ShadowScope {
     /// which `copy_imported` leaves alone), else the set it grows, shared by
     /// every clone of the scope as the one Python set is.
     pub imported: Option<Rc<RefCell<IndexSet<Span>>>>,
+    /// The defs the analyzed scripts declare, by name and span, which a misspelled call in the
+    /// same file may mean (`expressions::near_name`).
+    pub callables: Vec<(String, Span)>,
 }
 
 thread_local! {
@@ -101,7 +104,14 @@ pub fn builtin_shadows(
     scripts: &[Id<Script>],
 ) -> ShadowScope {
     let mut concat_files = BTreeSet::new();
+    let def = |id: Id<FunctionDef>| (ast.get(id).name.clone(), ast.get(id).span.clone());
+    let mut callables: Vec<(String, Span)> = defs.iter().map(|&id| def(id)).collect();
     for &script in scripts {
+        for &item in &ast.get(script).definitions {
+            if let Definition::FunctionDef(id) = item {
+                callables.push(def(id));
+            }
+        }
         if !shadowed_builtin_names(ast, script).contains("concat") {
             continue;
         }
@@ -122,6 +132,7 @@ pub fn builtin_shadows(
     ShadowScope {
         concat_files,
         imported: Some(Rc::new(RefCell::new(imported.into_iter().collect()))),
+        callables,
     }
 }
 

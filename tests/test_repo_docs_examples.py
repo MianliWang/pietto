@@ -24,6 +24,8 @@ import shutil
 
 import pytest
 
+import _pietto_project_package_compilation as packages
+import _pietto_semantic_public as single_file
 from _pietto_repo_examples import PROJECTS, SOURCES, guide_commands
 
 from pietto.cli import main
@@ -281,6 +283,86 @@ def test_interop_guide_compiles_the_documented_duckdb_project(tmp_path: Path) ->
         emission_contract="contract.json",
     )
     assert query.parameters == (("floor", "Int", False),)
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_the_queries_for_what_a_project_refuses_emit(
+    dialect: str, tmp_path: Path
+) -> None:
+    """The hint of a blocker sends its reader to these sections of the project page."""
+    from pietto.compiler import compile_sql
+
+    page = (REPO_ROOT / "docs/project-package.md").read_text(encoding="utf-8")
+    section = page.split("\n### Queries for what a project refuses\n")[1]
+    section = section.split("\n## ")[0]
+    titles = re.findall(r"^#### (.*)$", section, re.MULTILINE)
+    assert [title.lower().replace(" ", "-") for title in titles] == [
+        "a-full-join-as-a-union-all",
+        "a-filter-that-reads-a-header-parameter",
+        "a-form-beside-a-join",
+    ]
+    emitted = []
+    for number, (_, codes, source) in enumerate(release_notes.examples(section)):
+        source = source.replace("postgres.table", f"{dialect}.table")
+        if not codes:
+            # The one way outside the project, a single file.
+            emitted += [n for n in single_file.sql(source, dialect) if "_over_" in n]
+            continue
+        shapes = {
+            shape: tuple(
+                (field, kind, bool(null))
+                for field, kind, null in re.findall(
+                    r"^    (\w+): (\w+)( \| None)?$", body, re.MULTILINE
+                )
+            )
+            for shape, body in re.findall(
+                r"^shape (\w+):\n((?:    .*\n)+)", source, re.MULTILINE
+            )
+        }
+        contract = json.loads(
+            packages.sources_contract(
+                dialect,
+                *(
+                    ("main.pietto", name, shapes[shape])
+                    for name, shape in re.findall(
+                        r"^source (\w+): (\w+) = ", source, re.MULTILINE
+                    )
+                ),
+            )
+        )
+        protocol = {"postgres": "postgres_extended", "mysql": "mysql_prepared"}
+        contract["environment"].append(
+            {
+                "key": "parameter_protocol",
+                "scope": "statement",
+                "value": protocol[dialect],
+            }
+        )
+        root = _project(
+            tmp_path / str(number),
+            'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
+            {"main.pietto": source},
+            json.dumps(contract),
+        )
+        for name in re.findall(r"^query (\w+)", source, re.MULTILINE):
+            emission = compile_sql(
+                root,
+                module="main.pietto",
+                kind="query",
+                name=name,
+                dialect=dialect,
+                emission_contract="contract.json",
+            )
+            assert json.loads(emission.document)["status"] == "VERIFIED", name
+            emitted.append(name)
+    assert emitted == [
+        "orders_and_customers",
+        "orders_over_credit",
+        "visited_orders",
+        "unvisited_orders",
+        "orders_with_hits",
+        "seen_orders",
+    ]
 
 
 def test_worked_example_commands_run_as_the_page_shows(

@@ -66,8 +66,7 @@ def test_sum_and_avg_are_no_group_aggregates_not_scalar_functions() -> None:
             "        status\n",
             (
                 "PIE-S2308",
-                "Aggregate count() is not allowed in where clause; "
-                "use it only as a direct aliased select projection",
+                "Aggregate count() is not allowed in where clause; use it only as a direct aliased select projection; to test each group, select it under a name after `group by`, such as `total = count(x)`, and write `having total > 0`",
             ),
         ),
         (
@@ -148,7 +147,7 @@ def test_sum_and_avg_are_no_group_aggregates_not_scalar_functions() -> None:
             (
                 "PIE-S2312",
                 "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY",
+                "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
             ),
         ),
         (

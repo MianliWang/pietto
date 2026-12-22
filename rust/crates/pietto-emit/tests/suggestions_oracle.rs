@@ -45,6 +45,7 @@ fn blocker_suggestions_match_the_oracle() {
                         .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
                         .unwrap()
                 });
+        let named = std::cell::OnceCell::new();
         match (text(get(&line, "ok")), got) {
             (Some(want), Ok(got)) => {
                 // These families have gained MySQL project forms since the dump.
@@ -68,9 +69,17 @@ fn blocker_suggestions_match_the_oracle() {
                     "group_test_not_admitted_on_target" => {
                         "Check the member predicate of this group test on MySQL, or try PostgreSQL."
                     }
-                    _ => &want,
+                    _ => named
+                        .get_or_init(|| named_way(&code, &detail, family.as_deref()))
+                        .as_deref()
+                        .unwrap_or(&want),
                 };
                 assert_eq!(got, expected, "{code}/{detail}/{family:?}");
+                // No hint names a single file without the forms that a file refuses.
+                assert!(
+                    !got.contains("single file") || got.contains(SINGLE_FILE),
+                    "{got}"
+                );
             }
             (None, Err(message)) => assert_eq!(
                 Some(message),
@@ -82,4 +91,66 @@ fn blocker_suggestions_match_the_oracle() {
         cases += 1;
     }
     assert!(cases > 4_000, "{cases}");
+}
+
+/// How every hint names the single file as the way past a project's refusal.
+const SINGLE_FILE: &str = "emit from a single file, unless the source uses a form that it refuses, \
+     such as an imported name, a header parameter or a set operation";
+
+/// The hints that say, in user words, how a project emits these forms or that a single file emits
+/// them (lane msgs), in place of the dump's generic ones; `None` for any other detail, or a code
+/// other than the B1003, B1004 or B1005 that reports it. A blocker whose place decides its way, a JOIN
+/// that the scalar-meaning rule refuses (`refused_join_way`) or a form in a statement with a JOIN
+/// (`refused_form_way`), carries that way itself; without one it keeps the dump's action.
+fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
+    let owner = match detail {
+        "decimal_comparison_parameter_conflict" => "PIE-B1005",
+        _ if detail.ends_with("_range_proof_missing") => "PIE-B1004",
+        _ => "PIE-B1003",
+    };
+    if code != owner {
+        return None;
+    }
+    let one = |family: &str| -> Option<String> {
+        let mysql = family == "mysql";
+        Some(match detail {
+            "comparison_type_pair_not_admitted" => format!(
+                "Compare two values of one type and carrier. In place of a Text or number literal beside a \
+                 Date or Decimal field, read a header parameter of the field's type, such as `query \
+                 q(since: Date):` with `where shipped >= since`, outside `any(...)`{}; otherwise, \
+                 {SINGLE_FILE}.",
+                if mysql {
+                    " and in a query that reads one source with no clause but `where`"
+                } else {
+                    ""
+                }
+            ),
+            "decimal_comparison_parameter_conflict" => format!(
+                "A project compares only Decimals of one precision and scale. Declare a header parameter with \
+                 those of its field; otherwise, {SINGLE_FILE}."
+            ),
+            "decimal_aggregate_range_proof_missing" if mysql => format!(
+                "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \
+                 with a non-null unique Int key and no `where`, `group by` or JOIN, where it can prove that the \
+                 total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. Do not invent a range in the contract."
+            ),
+            "decimal_aggregate_range_proof_missing" => format!(
+                "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
+                 most 46, and no Decimal avg. Select a computed argument as a column of an earlier query or `let` \
+                 block and sum that column where its precision is at most 46; otherwise, {SINGLE_FILE}. Do not \
+                 invent a range in the contract."
+            ),
+            "sum_int_aggregate_range_proof_missing" if mysql => "The compiler cannot prove that this Int total \
+                fits a signed 64-bit result. Write `sum(qty)` as `sum(qty * 1)`, which MySQL checks at run time, \
+                and `sum(x.qty for x in group if test)` in three queries or `let` blocks: select `v = qty if test \
+                else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`. The test may read a header \
+                parameter; a summed value such as `qty + low` may not. Do not invent a range in the contract. On \
+                MySQL, the project sum(Int) forms that emit are listed in \
+                docs/language.md#mysql-project-sumint-forms."
+                .to_owned(),
+            _ => return None,
+        })
+    };
+    // Without a family (the DuckDB and SQLite fallback) the dump's shared action stands.
+    family.and_then(one)
 }
