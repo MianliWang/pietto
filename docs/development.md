@@ -253,14 +253,17 @@ that changes public output, a diagnostic, SQL or a frozen experiment, which
 gets its own review or is deferred (D77.51).
 
 **Database campaigns.** A real-database campaign holds one of its engine's
-three slot locks for the whole run, so up to three PostgreSQL and three MySQL
+six slot locks for the whole run, so up to six PostgreSQL and six MySQL
 containers may run at the same time, and a campaign owns at most one
-container per engine (PL.14). Slot 1 is `flock` on
+container per engine (PL.14, raised from three on 2026-12-22). Slot 1 is `flock` on
 `/tmp/claude-1000/pietto-docker-campaign-postgres.lock` for PostgreSQL or
-`/tmp/claude-1000/pietto-docker-campaign-mysql.lock` for MySQL; slots 2 and 3
-add `-slot2` and `-slot3` before `.lock`. A campaign never holds two slots of
+`/tmp/claude-1000/pietto-docker-campaign-mysql.lock` for MySQL; slots 2 to 6
+add `-slot2` to `-slot6` before `.lock`. A campaign never holds two slots of
 one engine, and one that needs both engines takes the PostgreSQL lock first.
 These locks replace the single `pietto-docker-campaign.lock`.
+Development campaigns may also run on the owner's cluster, with up to 16
+servers of each engine there, of the same pinned versions. Their results are
+development evidence only: Gate 2 runs its databases on the integration host.
 
 **Phase records.** A phase keeps its route and completion audit in
 `docs/phases/phase-NN/` and its owner decisions in [decisions](decisions.md).

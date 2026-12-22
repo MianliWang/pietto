@@ -196,9 +196,11 @@ abstraction needs a current caller or invariant.
 - A batch audit is one round focused on cross-slice issues; a second round
   runs only after a medium or worse finding. Each slice keeps its independent
   verification.
-- Database campaigns may run up to three PostgreSQL and three MySQL
-  containers at the same time; each campaign owns at most one container per
-  engine and holds one of that engine's three slot locks.
+- Database campaigns may run up to six PostgreSQL and six MySQL containers at
+  the same time on the integration host; each campaign owns at most one
+  container per engine and holds one of that engine's six slot locks.
+  Development campaigns may also run on the owner's cluster, with up to 16
+  servers of each engine there; they are never Gate 2 or CI evidence.
 - A phase keeps only its route, its decisions and its completion audit, which
   ends with the next-phase handoff. The roadmap lists only future work;
   historical phase plans live in Git history.

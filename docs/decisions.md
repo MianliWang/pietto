@@ -2943,3 +2943,15 @@ approval.
   of this batch after its local Gate 2, with natural CI on its head.
   Versions stay `0.2.x`. A release still needs its own approval of scope,
   bytes and channel (PL.154 (1)).
+
+## Database campaign limits, 2026-12-22
+
+- PL.14's limit rises from three to six containers of each engine at a time
+  on the integration host, each under one of six slot locks. A campaign still
+  owns at most one container per engine. The owner approved this on
+  2026-12-22 at about 11:31Z.
+- Development campaigns may also run on the nodes of the owner's cluster,
+  with up to 16 PostgreSQL and 16 MySQL servers at a time there, of the same
+  pinned versions, once a comparison with the integration host has passed.
+  The owner approved this in the same answer. Their results are development
+  evidence only, never Gate 2 or CI.
