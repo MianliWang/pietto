@@ -1741,9 +1741,13 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         }
         "add_months" => {
             // A date plus months is a timestamp that PostgreSQL clamps to the end of a shorter month.
+            let date = if arguments_ir[0].is_null_literal() {
+                "CAST(NULL AS date)"
+            } else {
+                &arguments[0]
+            };
             format!(
-                "CAST(({} + make_interval(months => CAST({} AS integer))) AS date)",
-                _render_typed_null(&arguments_ir[0], "date")?,
+                "CAST(({date} + make_interval(months => CAST({} AS integer))) AS date)",
                 arguments[1]
             )
         }

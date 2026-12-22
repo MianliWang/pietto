@@ -2,6 +2,7 @@
 
 import json
 import re
+from itertools import pairwise
 
 import pytest
 
@@ -301,3 +302,330 @@ def test_statement_premise_in_source_description_is_consumed(built, target, tmp_
         for r in public["requirements"]
         if r["denominator"] == "generated" and r["rule"] == "R03"
     )
+
+
+# Each names the table before it `{p}`.
+DOUBLED = "    from {p}\n    select id, v = coalesce(v, v)\n"
+PADDED = '    from {p}\n    select id, v = lpad(v, 8, "x")\n'
+COPIED = "    from {p}\n    select id, v\n"
+JOINED = """    from {p}
+    let o = {p}
+    inner join o on {p}.id == o.id
+    select id = {p}.id, v = o.v
+"""
+# PostgreSQL writes `v BETWEEN 'a' AND 'k'` with two copies of `v`; MySQL
+# computes the first argument of NULLIF twice.
+BETWEEN = '    from {p}\n    select id, v = "x" if "a" <= v <= "k" else "y"\n'
+NULLIF = '    from {p}\n    select id, v = nullif(v, "x")\n'
+
+
+def chained(head, steps, step, value="text"):
+    """`t0` over `rows`, then one table per step; the last is `result`."""
+    names = ["t0", *(f"t{n}" for n in range(1, steps)), "result"]
+    tables = [
+        f"table {name}:\n{step.format(p=before)}" for before, name in pairwise(names)
+    ]
+    first = f"table t0:\n    from rows\n    select id, v = {value}\n"
+    return head + first + "".join(tables)
+
+
+@pytest.mark.parametrize(
+    "target,step,held,reason",
+    (
+        ("postgres", DOUBLED, 15, "more than 100000 expression nodes in one SELECT"),
+        ("mysql", DOUBLED, 15, "more than 100000 expression nodes in one SELECT"),
+        # Its SQL holds the text three times.
+        ("postgres", PADDED, 9, "more than 100000 expression nodes in one SELECT"),
+        ("mysql", COPIED, 63, "nests more than 64 SELECTs"),
+        ("mysql", JOINED, 11, "makes more than 30000 SELECTs of its SQL"),
+        ("postgres", BETWEEN, 14, "more than 100000 expression nodes in one SELECT"),
+        ("mysql", NULLIF, 15, "more than 100000 expression nodes in one SELECT"),
+    ),
+)
+def test_file_relation_past_a_limit_of_its_server_is_refused_alone(
+    tmp_path, target, step, held, reason
+):
+    head = f"""shape Row:
+    id: Int
+    text: Text | None
+source rows: Row = {target}.table("rows")
+"""
+    run = cli.emit_sql(
+        tmp_path, chained(head, held + 1, step), target, "--format", "json"
+    )
+    assert [a["name"] for a in run.json["artifacts"]] == [
+        f"t{n}" for n in range(held + 1)
+    ]
+    assert (run.code, run.codes) == (1, ["PIE-B1000"])
+    backend = {"postgres": "PostgreSQL", "mysql": "MySQL"}[target]
+    (refusal,) = run.json["diagnostics"]
+    start = f"{backend} SQL emission refuses RelationIR: result. "
+    assert refusal["message"].startswith(start)
+    assert reason in refusal["message"]
+
+
+@pytest.mark.parametrize(
+    "target,step,held,detail",
+    (
+        ("postgres", DOUBLED, 15, "merged_expression_exceeds_target_resource_limit"),
+        ("mysql", DOUBLED, 15, "merged_expression_exceeds_target_resource_limit"),
+        ("postgres", COPIED, 64, None),
+        ("mysql", COPIED, 63, "mysql_select_nesting_exceeds_target_resource_limit"),
+        ("mysql", JOINED, 11, "mysql_relation_copies_exceed_target_resource_limit"),
+        ("postgres", BETWEEN, 13, "merged_expression_exceeds_target_resource_limit"),
+        ("mysql", BETWEEN, 13, None),
+        ("mysql", NULLIF, 15, "merged_expression_exceeds_target_resource_limit"),
+        ("postgres", NULLIF, 15, None),
+    ),
+)
+def test_project_statement_past_a_limit_of_its_server_is_blocked(
+    built, tmp_path, target, step, held, detail
+):
+    item, _ = built(target)
+    head = item["source"].partition("table first:")[0]
+
+    def emit(steps):
+        _, document = probe.compile_case(
+            tmp_path / str(steps), chained(head, steps, step), item["contract"]
+        )
+        return json.loads(document)
+
+    assert emit(held)["status"] == "VERIFIED"
+    past = emit(held + 1)
+    if detail is None:
+        assert past["status"] == "VERIFIED"
+        return
+    assert past["status"] == "BLOCKED"
+    (blocker,) = past["blockers"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1007", detail)
+
+
+def test_a_server_limit_is_reported_for_a_query_of_the_wider_mysql_forms(
+    built, tmp_path
+):
+    item, _ = built("mysql")
+    head = item["source"].partition("table first:")[0]
+
+    def blockers(steps):
+        grouped = chained(head, steps, COPIED).replace(
+            f"    from t{steps - 1}\n    select id, v\n",
+            f"    from t{steps - 1}\n    group by v\n    select v, total = sum(id)\n",
+        )
+        _, document = probe.compile_case(
+            tmp_path / str(steps), grouped, item["contract"]
+        )
+        return [
+            b["subject"]["detail"] for b in json.loads(document).get("blockers", ())
+        ]
+
+    # The grouped query is two SELECTs.
+    assert blockers(62) == []
+    assert blockers(63) == ["mysql_select_nesting_exceeds_target_resource_limit"]
+
+
+def united(head, steps, where):
+    """Twelve tables of `rows` under one UNION ALL, then `steps` tables that
+    double `v`, then `result`, which filters `v` when `where`."""
+    arms = [f"a{n}" for n in range(12)]
+    text = head + "".join(
+        f"table {arm}:\n    from rows\n    where id > {n}\n    select id, v = text\n"
+        for n, arm in enumerate(arms)
+    )
+    text += f"table t0:\n    union all {', '.join(arms)}\n"
+    text += "".join(
+        f"table t{n}:\n    from t{n - 1}\n    select id, v = coalesce(v, v)\n"
+        for n in range(1, steps + 1)
+    )
+    test = '    where v != "x"\n' if where else ""
+    return text + f"table result:\n    from t{steps}\n{test}    select id, v\n"
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_filter_counts_once_for_each_operand_of_a_union(built, tmp_path, target):
+    item, _ = built(target)
+    head = item["source"].partition("table first:")[0]
+
+    def status(steps, where):
+        _, document = probe.compile_case(
+            tmp_path / f"{steps}-{where}", united(head, steps, where), item["contract"]
+        )
+        return json.loads(document)["status"]
+
+    # The server writes the filter into each of the twelve SELECTs.
+    assert status(12, True) == "VERIFIED"
+    assert status(13, True) == "BLOCKED"
+    assert status(13, False) == "VERIFIED"
+
+
+# Steps that double `v`, then what reads the last of them.
+WINDOWED = """    from {p}
+    let w = coalesce(v, v + 1)
+    select:
+        id
+        v = w
+        r = row_number() window(partition by w order by id)
+        s = row_number() window(order by id)
+"""
+GROUPED = """    from {p}
+    let w = coalesce(v, v)
+    group by id, w
+    select id, v = w, n = count()
+"""
+KEPT_ABOVE = {
+    # A filter goes below a window only on a key of the partitions of all.
+    "windows": (WINDOWED, "    from {last}\n    where v > 0\n    select id, v\n", "id"),
+    # A test that is not strict stops at the outer join.
+    "outer": (
+        GROUPED,
+        """    from rows
+    left join {last} on rows.id == {last}.id
+    where {last}.v is None
+    select id = rows.id, w = {last}.v
+""",
+        "text",
+    ),
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("shape", sorted(KEPT_ABOVE))
+def test_a_filter_that_stays_above_the_steps_does_not_grow_with_them(
+    built, tmp_path, target, shape
+):
+    step, last, value = KEPT_ABOVE[shape]
+    steps = 18
+    file_head = f"""shape Row:
+    id: Int
+    text: Text | None
+source rows: Row = {target}.table("rows")
+"""
+    item, _ = built(target)
+    project_head = item["source"].partition("table first:")[0]
+
+    def text(head):
+        body = chained(head, steps, step, value)
+        return body.replace("table result:", f"table t{steps}:") + (
+            "table result:\n" + last.format(last=f"t{steps}")
+        )
+
+    run = cli.emit_sql(tmp_path, text(file_head), target, "--format", "json")
+    assert (run.code, run.codes) == (0, [])
+    _, document = probe.compile_case(
+        tmp_path / "project", text(project_head), item["contract"]
+    )
+    assert json.loads(document)["status"] == "VERIFIED"
+
+
+# What makes the outer join an inner one, so that the test of None goes below
+# it into the steps: its negation, an inner join or an `any(...)` on that side.
+MADE_INNER = {
+    "not": ("", "not ({last}.v is None)"),
+    "join": ("    inner join t0 on t0.id == {last}.id\n", "{last}.v is None"),
+    "any": ("", "{last}.v is None and any(r.id == {last}.id for r in rows)"),
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("shape", sorted(MADE_INNER))
+def test_a_filter_below_an_outer_join_that_the_query_makes_inner_grows(
+    built, tmp_path, target, shape
+):
+    join, where = MADE_INNER[shape]
+    steps = 18
+    last = f"t{steps}"
+    query = f"""table result:
+    from rows
+    left join {last} on rows.id == {last}.id
+{join.format(last=last)}    where {where.format(last=last)}
+    select id = rows.id, w = {last}.v
+"""
+    file_head = f"""shape Row:
+    id: Int
+    text: Text | None
+source rows: Row = {target}.table("rows")
+"""
+    item, _ = built(target)
+    project_head = item["source"].partition("table first:")[0]
+
+    def text(head):
+        body = chained(head, steps, GROUPED, "text")
+        return body.replace("table result:", f"table {last}:") + query
+
+    run = cli.emit_sql(tmp_path, text(file_head), target, "--format", "json")
+    assert (run.code, run.codes) == (1, ["PIE-B1000"])
+    _, document = probe.compile_case(
+        tmp_path / "project", text(project_head), item["contract"]
+    )
+    (blocker,) = json.loads(document)["blockers"]
+    assert blocker["subject"]["detail"] == (
+        "merged_expression_exceeds_target_resource_limit"
+    )
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    ("where", "kept_on"),
+    (
+        # PostgreSQL simplifies these tests of the nullable side into strict
+        # ones before it decides whether the outer join stays one; MySQL
+        # tests them as they stand.
+        ("({last}.v is None) in (False,)", {"mysql"}),
+        ("({last}.v is None) not in (True,)", {"mysql"}),
+        ("nullif({last}.v, None) > 1", {"mysql"}),
+        ("({last}.v if True else 0) > 1", {"mysql"}),
+        ("(0 if False else {last}.v) > 1", {"mysql"}),
+        ("({last}.v if 1 == 1 else 0) > 1", {"mysql"}),
+        ("{last}.v > 1 if only_big else True", {"mysql"}),
+        # PostgreSQL keeps these two at the join, but the count keeps only the
+        # forms that it was measured to keep there.
+        ("({last}.v is None) in (False, False)", {"mysql"}),
+        ("coalesce({last}.v, None) > 1", {"mysql"}),
+        ("{last}.v is None", {"postgres", "mysql"}),
+        ("({last}.v if {last}.id > 0 else {last}.v) > 1", {"postgres", "mysql"}),
+        # Only PostgreSQL keeps an `or` with a test of None at the join.
+        ("{last}.v > 1 or {last}.v is None", {"postgres"}),
+    ),
+)
+def test_a_filter_that_the_server_simplifies_goes_below_the_outer_join(
+    tmp_path, target, where, kept_on
+):
+    steps = 18
+    last = f"t{steps}"
+    head = f"""only_big: Bool = True
+shape Row:
+    id: Int
+    text: Text | None
+source rows: Row = {target}.table("rows")
+"""
+    body = chained(head, steps, GROUPED, "id").replace(
+        "table result:", f"table {last}:"
+    )
+    query = f"""table result:
+    from rows
+    left join {last} on rows.id == {last}.id
+    where {where.format(last=last)}
+    select id = rows.id, w = {last}.v
+"""
+    run = cli.emit_sql(tmp_path, body + query, target, "--format", "json")
+    kept = target in kept_on
+    assert (run.code, run.codes) == ((0, []) if kept else (1, ["PIE-B1000"]))
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_an_order_by_expression_of_an_output_name_reads_its_value_again(
+    tmp_path, target
+):
+    head = f"""shape Row:
+    id: Int
+    text: Text | None
+source rows: Row = {target}.table("rows")
+"""
+    # 65,535 nodes, which an ORDER BY of the name does not compute again.
+    body = chained(head, 15, DOUBLED).replace("table result:", "table t15:")
+
+    def codes(order):
+        query = f"table result:\n    from t15\n    select id, v\n    order by {order}\n"
+        return cli.emit_sql(tmp_path, body + query, target, "--format", "json").codes
+
+    assert codes("v, id") == []
+    assert codes("v is None, id") == ["PIE-B1000"]

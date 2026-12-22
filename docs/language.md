@@ -573,6 +573,59 @@ warns at such an output that nothing reads, since project SQL refuses every
 one. A typed output that completes in a relation with a JOIN input of its own
 gets no warning; project SQL refuses it the same way.
 
+### Statements too large for the server
+
+PostgreSQL and MySQL refuse some statements for their size, and others use
+up the server's memory. `emit-sql` refuses such a table or query in both
+modes, by counting the SQL that it has written. A single file reports PIE-B1000
+for that relation and keeps the other artifacts. A project reports PIE-B1007,
+or PIE-B1005 for the windows of one SELECT.
+
+| At most | Target | What counts |
+| --- | --- | --- |
+| 100,000 expression nodes | PostgreSQL and MySQL | The column reads, operators and calls of one expression, or those that relations merged into one SELECT add to it |
+| 64 SELECTs inside one another | MySQL | The statement's own SELECT and one more for each relation that is read through another, as well as for each subquery |
+| 127 windows in one SELECT | MySQL | Inline windows and the named windows that the SQL defines |
+| 30,000 SELECTs | MySQL | The SELECTs of a relation once for each read of it, with each JOIN as ten |
+
+A server does not keep most relations apart. It writes their computed columns
+into each read of them, so a value that each step of a chain reads twice
+doubles at every step. After 15 tables that each select
+`v = coalesce(v, v)` the value has 65,535 nodes, and a 16th is refused. The
+SQL of `round` of a Float holds its operand five times, so a chain of
+`v = round(v * 1.5)` stops after six. A subquery that such a value holds
+counts as 100 nodes on PostgreSQL. In a project each `let` that computes a
+value, and each `where`, is a step like a table of its own. PostgreSQL also
+copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
+each option that reads a column and once for all the others, so
+`v = 1 if 0 <= v <= 10 else 2` doubles at each step there. MySQL computes the
+first argument of `nullif` twice.
+
+A step with GROUP BY, an aggregate, DISTINCT, a window or LIMIT stays apart,
+and its columns count as one node each in what reads them. A filter on such a
+column still goes below the step, except below a LIMIT or where it tests an
+aggregate. It goes below a window only where it tests a key of the PARTITION BY
+of every window of the step. It goes into each operand of a set operation, so
+it counts once for each, but on PostgreSQL not into an `except` and on MySQL
+only into a `union`. On the nullable side `t` of an outer join it stops at the
+join, unless the query makes the join an inner one: a test such as `t.v > 1` or
+`not (t.v is None)` does, and so do an inner join on `t` after it and a
+`where any(...)` that tests `t`. As each server simplifies some tests first,
+the count leaves the join outer only for these. On PostgreSQL: `t.v is None`
+under no operation but `and` and `or` (not under `not`, `==` or `in`),
+`coalesce(t.v, x)` with an argument after the first that is not `None`,
+`a if c else b` where each condition is one test or comparison of columns of
+`t` and unsigned number or text literals, and an `or` with `t.v is None` as an
+operand. On MySQL: `t.v is None` that no `not` takes, and `coalesce`, `nullif`,
+`same_value` and `a if c else b`. PostgreSQL also keeps a relation apart that
+the statement reads more than once. MySQL writes it again for each read, so its
+SELECTs double where each step joins the one before to itself, or reads it in a
+FULL JOIN, whose SQL holds both inputs twice.
+
+Read a repeated value once, aggregate between the steps, or store one of them
+as a table to split the query. DuckDB does not repeat relations in this way
+and SQLite SQL reads no other relation, so neither has these limits.
+
 ### Top-level constants
 
 A single file may declare a constant at the top level:
@@ -1456,6 +1509,8 @@ substitution, a plain alias `b = a` included, one more; a `def` call counts as
 its expansion, and a binding that nothing reads is not counted. An expression
 written inline is bounded only by PIE-S2006 (450 nested levels, see
 Expressions), and moving it into one binding read as `y = v` keeps it accepted.
+Emission has [limits of its own](#statements-too-large-for-the-server), which
+count chained tables and a project's bindings as well.
 A `let` name has the type of its value written where it is read, as
 emission inlines it: a name whose value is `None`, directly or through other
 names, takes its type from where it is read, as `None` does, and over a
@@ -2379,6 +2434,9 @@ key. The second branch tests that key for NULL, even if the condition names
 the right field first. Two left rows and three right rows with the same
 non-null key yield six rows. A NULL key on each side adds two unmatched
 rows. Each later JOIN reads the published columns of the previous stage.
+A FULL JOIN reads it in both branches, so the SELECTs that MySQL makes of the
+SQL double, and a query with an 11th FULL JOIN is
+[too large for the server](#statements-too-large-for-the-server).
 
 ### Backward asof JOIN
 

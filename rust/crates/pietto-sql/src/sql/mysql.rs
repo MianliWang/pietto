@@ -8,7 +8,9 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_relations::{MySqlEmission, render_mysql_relation};
-use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit};
+use crate::sql::postgres::{
+    OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit, over_server_limit,
+};
 use crate::sql::relations::{Relations, Sources};
 use crate::sql::render::{SqlErrorKind, SqlResultOf};
 
@@ -56,6 +58,10 @@ pub fn emit_mysql_sql_within(
                 emitted = emitted.saturating_add(sql.len());
                 if emitted > limit {
                     return Ok(over_output_limit("MySQL", definition, diagnostics));
+                }
+                if let Some(refusal) = over_server_limit("MySQL", definition, &sql) {
+                    diagnostics.push(refusal);
+                    continue;
                 }
                 artifacts.push(Arc::new(SqlArtifact {
                     name: relation.name.clone(),

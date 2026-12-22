@@ -11,6 +11,7 @@ use pietto_ir::ir::model::{
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::relations::render_file_relation;
 use crate::sql::render::SqlErrorKind;
+use crate::sql::server_limits::{Excess, MAX_COPIES, MAX_NESTING, MAX_NODES, MAX_WINDOWS, excess};
 
 /// The class name, `name` and `span` of a definition, which every IR definition carries.
 pub fn definition_facts(definition: &DefinitionIR) -> (&'static str, &str, &Arc<SourceSpan>) {
@@ -30,23 +31,15 @@ pub fn definition_facts(definition: &DefinitionIR) -> (&'static str, &str, &Arc<
 /// their number, so a small file could otherwise write gigabytes.
 pub const OUTPUT_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
-/// The emission of a file whose artifacts passed the output limit at `definition`: the
-/// diagnostics so far, this refusal (PIE-B1000, the single-file emitter's one code, worded as
-/// its other refusals are) and no artifact, since a part of a file's SQL is not its SQL.
-/// `backend` is the name the backend's messages begin with.
-pub fn over_output_limit(
-    backend: &str,
-    definition: &DefinitionIR,
-    mut diagnostics: Vec<Arc<Diagnostic>>,
-) -> SqlResult {
+/// The refusal of a definition for the size of its SQL (PIE-B1000, the single-file emitter's one
+/// code, worded as its other refusals are). `backend` is the name the backend's messages begin
+/// with.
+fn refusal(backend: &str, definition: &DefinitionIR, reason: &str) -> Arc<Diagnostic> {
     let (class, name, span) = definition_facts(definition);
-    diagnostics.push(Arc::new(Diagnostic {
+    Arc::new(Diagnostic {
         code: "PIE-B1000".to_owned(),
         severity: Severity::Error,
-        message: format!(
-            "{backend} SQL emission refuses {class}: {name}. Emitted SQL exceeds the 64 MiB output limit; split the file so that it emits less SQL"
-        )
-        .into(),
+        message: format!("{backend} SQL emission refuses {class}: {name}. {reason}").into(),
         location: Arc::new(SourceLocation {
             path: span.path.clone(),
             line: span.line,
@@ -55,11 +48,48 @@ pub fn over_output_limit(
             end_column: Some(span.end_column),
         }),
         suggestion: None,
-    }));
+    })
+}
+
+/// The emission of a file whose artifacts passed the output limit at `definition`: the
+/// diagnostics so far, this refusal and no artifact, since a part of a file's SQL is not its SQL.
+pub fn over_output_limit(
+    backend: &str,
+    definition: &DefinitionIR,
+    mut diagnostics: Vec<Arc<Diagnostic>>,
+) -> SqlResult {
+    diagnostics.push(refusal(
+        backend,
+        definition,
+        "Emitted SQL exceeds the 64 MiB output limit; split the file so that it emits less SQL",
+    ));
     SqlResult {
         artifacts: Vec::new(),
         diagnostics,
     }
+}
+
+/// The refusal of a definition whose SQL PostgreSQL or MySQL, the `backend`, cannot take.
+pub fn over_server_limit(
+    backend: &str,
+    definition: &DefinitionIR,
+    sql: &str,
+) -> Option<Arc<Diagnostic>> {
+    let reason = match excess(sql.as_bytes(), backend == "MySQL")? {
+        Excess::Nodes => format!(
+            "Its SQL has more than {MAX_NODES} expression nodes in one SELECT once {backend} merges the relations that it reads, as a value read twice at each step doubles; read the repeated value once, aggregate between the steps, or split the query"
+        ),
+        Excess::Nesting => format!(
+            "Its SQL nests more than {MAX_NESTING} SELECTs, the most that {backend} takes, and each relation read through another nests one more; read fewer of them through one another, or split the query"
+        ),
+        Excess::Windows => format!(
+            "Its SQL has more than {MAX_WINDOWS} windows in one SELECT, the most that {backend} takes; share a named window, or compute some of them in another table"
+        ),
+        Excess::Copies => format!(
+            "{backend} writes a relation again for each read of it, which makes more than {MAX_COPIES} SELECTs of its SQL, a JOIN counting as ten; read each relation once at each step, or split the query"
+        ),
+    };
+    Some(refusal(backend, definition, &reason))
 }
 
 /// py: `sql/postgres.py:37`: emit relation SELECTs, skip metadata, diagnose unsupported targets.
@@ -107,6 +137,10 @@ pub fn emit_postgres_file_within(
                 emitted = emitted.saturating_add(sql.len());
                 if emitted > limit {
                     return over_output_limit("PostgreSQL", definition, diagnostics);
+                }
+                if let Some(refusal) = over_server_limit("PostgreSQL", definition, &sql) {
+                    diagnostics.push(refusal);
+                    continue;
                 }
                 artifacts.push(Arc::new(SqlArtifact {
                     name: relation.name.clone(),

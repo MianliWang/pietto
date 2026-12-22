@@ -481,6 +481,18 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
 /// py: `_project/project_sql_emission_suggestions.py:468`
 pub const _ACTIONS: &[(&str, &str)] = &[
     (
+        "merged_expression_exceeds_target_resource_limit",
+        "The server puts each table, query and let into every read of it, so a value that each step reads twice doubles at each step, here past 100000 expression nodes in one SELECT. Read the repeated value once, aggregate between the steps, or split the query.",
+    ),
+    (
+        "mysql_select_nesting_exceeds_target_resource_limit",
+        "MySQL takes at most 64 SELECTs inside one another, and each let, filter, table or query that is read through another is one more. Put several lets into one expression, read fewer tables through one another, or split the query.",
+    ),
+    (
+        "mysql_relation_copies_exceed_target_resource_limit",
+        "MySQL writes a table, query or let again for each read of it, here more than 30000 SELECTs with a JOIN counting as ten; a FULL JOIN reads its inputs twice. Read each relation once at each step, or split the query.",
+    ),
+    (
         "join_input_source_field_not_bound",
         "Map every field of the JOIN input shape in the emission contract, in shape order, using its actual physical column.",
     ),

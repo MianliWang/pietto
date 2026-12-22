@@ -97,6 +97,14 @@ def test_lpad_never_truncates_and_add_months_clamps(tmp_path: Path) -> None:
     ]
 
 
+def test_nested_add_months_render_their_date_once(tmp_path: Path) -> None:
+    # Each one rendered its date twice, so 40 of them took 2**40 renderings.
+    item = "b = " + "add_months(" * 40 + "due" + ", 1)" * 40
+    (rendered,) = _selected(tmp_path, item)
+    assert rendered.count("make_interval(") == 40
+    assert rendered.count('"due"') == 1
+
+
 def test_len_call_uses_postgres_length(tmp_path: Path) -> None:
     assert _selected(tmp_path, "a = len(email)") == ['CAST(length("email") AS bigint)']
 

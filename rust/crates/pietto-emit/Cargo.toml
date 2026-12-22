@@ -26,6 +26,7 @@ pietto-project = { path = "../pietto-project" }
 pietto-project-core = { path = "../pietto-project-core" }
 pietto-plan = { path = "../pietto-plan" }
 pietto-semantic = { path = "../pietto-semantic" }
+pietto-sql = { path = "../pietto-sql" }
 pietto-qbir = { path = "../pietto-qbir" }
 pietto-diag = { path = "../pietto-diag" }
 pietto-ir = { path = "../pietto-ir" }

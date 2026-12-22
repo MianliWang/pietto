@@ -257,7 +257,12 @@ pub fn realize_project_sql(
         ast,
         request,
         || _realize_prepared_sql(ast, request),
-        |outcome| outcome.status == "BLOCKED",
+        |outcome| {
+            // No other derivation makes the statement small enough for its server.
+            let limited = matches!(&outcome.blockers[..], [blocker]
+                if blocker.detail.ends_with("_target_resource_limit"));
+            outcome.status == "BLOCKED" && !limited
+        },
     );
     Arc::new(EmissionOutcome {
         status: outcome.status.clone(),
@@ -381,8 +386,38 @@ fn render_failure(
     }
 }
 
-/// The verified tail both realizations share: the artifact's own verification, then the
-/// public document's byte limit.
+/// The blocker of a statement that its server cannot take, whatever its shape.
+fn server_limit_blocker(family: &str, sql: &[u8]) -> Option<Arc<Blocker>> {
+    use pietto_sql::sql::server_limits::{Excess, excess};
+    let (code, detail) = match excess(sql, family == "mysql")? {
+        Excess::Nodes => (
+            "PIE-B1007",
+            "merged_expression_exceeds_target_resource_limit",
+        ),
+        Excess::Nesting => (
+            "PIE-B1007",
+            "mysql_select_nesting_exceeds_target_resource_limit",
+        ),
+        Excess::Copies => (
+            "PIE-B1007",
+            "mysql_relation_copies_exceed_target_resource_limit",
+        ),
+        // The code that the count of one window stage has had.
+        Excess::Windows => (
+            "PIE-B1005",
+            "mysql_window_count_exceeds_target_resource_limit",
+        ),
+    };
+    Some(Arc::new(Blocker::new(
+        code,
+        detail,
+        BlockerSubject::Other,
+        None,
+    )))
+}
+
+/// The verified tail both realizations share: the limits of the target's server, the artifact's
+/// own verification, then the public document's byte limit.
 fn verified_outcome(
     request: &Arc<PreparedEmission>,
     diagnostics: &[Arc<Diagnostic>],
@@ -390,6 +425,9 @@ fn verified_outcome(
 ) -> Arc<EmissionOutcome> {
     use crate::_project::project_sql_emission_ast::resource_limits;
     use crate::_project::project_sql_emission_verification::verify_project_sql_emission;
+    if let Some(blocker) = server_limit_blocker(&request.family, &artifact.rendered.sql) {
+        return blocked(diagnostics, vec![blocker]);
+    }
     let artifact: Arc<dyn EmissionArtifact> = Arc::new(artifact);
     #[cfg(feature = "forge-hooks")]
     let verify_project_sql_emission = crate::_project::forge_hooks::hook::<

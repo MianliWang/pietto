@@ -1,12 +1,16 @@
 //! The single-file output limit over the oracle ScriptIRs of `tests/fixtures/ir.jsonl`: an
 //! emission whose artifacts hold exactly the limit is unchanged, and one byte less refuses the
-//! whole file at the relation that passes the limit.
+//! whole file at the relation that passes the limit. Then the limits of the servers, as the
+//! text of a statement has them.
 
 use pietto_ir::ir::model::{FileRelationsIR, ScriptIR};
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, lookup, parse};
 use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::{emit_mysql_sql, emit_mysql_sql_within};
 use pietto_sql::sql::postgres::{OUTPUT_LIMIT_BYTES, emit_postgres_file_within, emit_postgres_sql};
+use pietto_sql::sql::server_limits::{
+    Excess, MAX_NESTING, MAX_NODES, MAX_WINDOWS, Size, excess, size,
+};
 use pietto_sql::sql::sqlite::{emit_sqlite_sql, emit_sqlite_sql_within};
 
 fn scripts() -> Vec<ScriptIR> {
@@ -80,4 +84,349 @@ fn artifacts_past_the_output_limit_refuse_the_whole_file() {
         |script| Some(emit_sqlite_sql(script, None)),
         |script, limit| emit_sqlite_sql_within(script, None, limit),
     );
+}
+
+/// `steps` CTEs `t1`, `t2`, ..., each `step` over the one before it (`@`), then `last` over the
+/// last one; `t0` selects a stored column.
+fn chain(steps: usize, step: &str, last: &str) -> String {
+    let mut ctes = vec![r#""t0" AS (SELECT "a" AS "v" FROM "items")"#.to_owned()];
+    for n in 1..=steps {
+        let before = format!(r#""t{}""#, n - 1);
+        ctes.push(format!(r#""t{n}" AS ({})"#, step.replace('@', &before)));
+    }
+    let last = last.replace('@', &format!(r#""t{steps}""#));
+    format!("WITH {} {last}", ctes.join(", "))
+}
+
+/// The lines of `table` but those that start with `--`, each some numbers and then SQL.
+fn cases<const N: usize>(table: &str) -> impl Iterator<Item = ([u64; N], &str)> {
+    let lines = table.trim().lines().filter(|line| !line.starts_with("--"));
+    lines.map(|line| {
+        let mut parts = line.splitn(N + 1, ' ');
+        let numbers = std::array::from_fn(|_| parts.next().unwrap().parse().unwrap());
+        (numbers, parts.next().unwrap())
+    })
+}
+
+/// One statement for each rule of the count: its nodes on PostgreSQL and on MySQL, then its
+/// SELECTs inside one another, the most windows of one SELECT, and its SELECTs with those of a
+/// CTE once for each read. `step | last` is four CTEs of `step` and then `last`.
+///
+/// A step that adds the value before to itself leaves 16 reads and 15 operators of it where the
+/// server merges the steps, and 2 and 1 in the last step otherwise; longer chains of each form
+/// grew, or did not, on PostgreSQL 18.6 and MySQL 8.4.12.
+const RULES: &str = r#"
+-- merging: a step that reads the value before twice, four times, then SELECT "v" FROM @
+31 31 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" FROM @
+31 31 6 0 6 SELECT "v" + "v" AS "v" FROM @ WHERE "w" > 0 | SELECT "v" FROM @
+31 31 10 0 10 SELECT "d"."v" + "d"."v" AS "v" FROM (SELECT "v" FROM @) AS "d" | SELECT "v" FROM @
+31 31 6 0 46 SELECT "b"."v" + "b"."v" AS "v" FROM "s"."items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" | SELECT "v" FROM @
+5 5 6 0 6 SELECT "v" + 1 AS "v" FROM @ | SELECT "v" FROM @
+3 3 6 0 6 SELECT DISTINCT "v" + "v" AS "v" FROM @ | SELECT "v" FROM @
+3 3 6 0 6 SELECT "v" + "v" AS "v" FROM @ GROUP BY "v" | SELECT "v" FROM @
+4 4 6 0 6 SELECT MAX("v" + "v") AS "v" FROM @ | SELECT "v" FROM @
+4 4 6 0 6 SELECT max("v" + "v") AS "v" FROM @ | SELECT "v" FROM @
+4 4 6 0 6 SELECT STRING_AGG("v" || "v", ',') AS "v" FROM @ | SELECT "v" FROM @
+4 4 6 0 6 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY "v" + "v") AS "v" FROM @ | SELECT "v" FROM @
+3 3 6 0 6 SELECT "v" + "v" AS "v" FROM @ LIMIT 5 | SELECT "v" FROM @
+3 3 6 1 6 SELECT "v" + "v" AS "v", RANK() OVER (ORDER BY "w") AS "r" FROM @ | SELECT "v" FROM @
+3 31 6 0 6 SELECT "v" + "v" AS "v" FROM @ ORDER BY "w" | SELECT "v" FROM @
+31 3 6 0 10 (SELECT "a" AS "v" FROM "items") UNION ALL (SELECT "v" + "v" FROM @) | SELECT "v" FROM @
+31 3 6 0 10 (SELECT "v" + "v" AS "v" FROM @) UNION ALL (SELECT "a" FROM "items") | SELECT "v" FROM @
+3 3 6 0 10 (SELECT "v" + "v" AS "v" FROM @) UNION (SELECT "a" FROM "items") | SELECT "v" FROM @
+3 3 6 0 10 ((SELECT "v" + "v" AS "v" FROM @) UNION ALL (SELECT "a" FROM "items")) ORDER BY 1 | SELECT "v" FROM @
+3 31 6 0 6 (SELECT "v" + "v" AS "v" FROM @) ORDER BY 1 | SELECT "v" FROM @
+3 3 6 0 6 (SELECT "v" + "v" AS "v" FROM @) LIMIT 5 | SELECT "v" FROM @
+3 31 6 0 182 SELECT "a"."v" + "b"."v" AS "v" FROM @ AS "a" CROSS JOIN @ AS "b" | SELECT "v" FROM @
+1546 5 6 0 10 SELECT (SELECT 1) + "v" + "v" AS "v" FROM @ | SELECT "v" FROM @
+1516 1 10 0 10 SELECT EXISTS (SELECT 1 FROM @ AS "b" WHERE "b"."v") AS "v" FROM "items" | SELECT "v" FROM @
+201 3 10 0 62 SELECT "a" AS "v" FROM "items" WHERE EXISTS (SELECT 1 FROM @) OR EXISTS (SELECT 1 FROM @) | SELECT "v" FROM @
+161 3 7 0 11 (SELECT "v" + "v" AS "v" FROM @) UNION ALL (SELECT "a" FROM "items") | SELECT EXISTS (SELECT 1 FROM @ AS "b") AS "x" FROM "items"
+-- filters: the same steps, then a filter on the value
+32 32 6 0 6 SELECT DISTINCT "v" + "v" AS "v" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+32 32 6 0 6 SELECT "v" + "v" AS "v" FROM @ GROUP BY "v" | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+62 62 6 0 10 (SELECT "v" + "v" AS "v" FROM @) UNION (SELECT "a" FROM "items") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+62 62 6 0 10 (SELECT "v" + "v" AS "v" FROM @) UNION ALL (SELECT "a" FROM "items") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+3 62 6 0 10 (SELECT "v" + "v" AS "v" FROM @) EXCEPT (SELECT "a" FROM "items") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+3 3 6 0 10 (SELECT "v" + "v" AS "v" FROM @) UNION (SELECT "a" FROM "items") ORDER BY 1 LIMIT 5 | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+32 32 6 1 6 SELECT "v" + "v" AS "v", RANK() OVER (PARTITION BY "w", "v" + "v" ORDER BY "w") AS "r" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+3 3 6 1 6 SELECT "v" + "v" AS "v", RANK() OVER (PARTITION BY "w" ORDER BY "v") AS "r" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+4 4 6 2 6 SELECT "v" + "v" AS "v", RANK() OVER (PARTITION BY "v" + "v") AS "r", RANK() OVER (ORDER BY "w") AS "s" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+32 32 6 2 6 SELECT "v" + "v" AS "v", RANK() OVER "x" AS "r" FROM @ WINDOW "w" AS (PARTITION BY "v" + "v"), "x" AS ("w" ORDER BY "w") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+3 3 6 1 6 SELECT "v" + "v" AS "v", RANK() OVER "w" AS "r" FROM @ WINDOW "w" AS (ORDER BY "w") | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+4 4 6 0 6 SELECT MAX("v" + "v") AS "v" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+3 3 6 0 6 SELECT "v" + "v" AS "v" FROM @ LIMIT 5 | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+4 32 6 0 182 SELECT "a"."v" + "b"."v" AS "v" FROM @ AS "a" JOIN @ AS "b" ON TRUE | SELECT 1 AS "one" FROM @ WHERE "v" > 0
+33 33 6 0 16 SELECT "v" + "v" AS "v" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" JOIN @ AS "b" ON "a"."id" = "b"."v"
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" JOIN @ AS "b" ON "b"."v" > 0
+64 33 6 0 6 SELECT DISTINCT "v" + "v" AS "v" FROM @ | SELECT 1 AS "one" FROM @ WHERE "v" BETWEEN 0 AND 9
+3 3 6 0 21 SELECT DISTINCT "v" + "v" AS "v" FROM @ | SELECT 1 AS "one" FROM @ AS "a" JOIN @ AS "b" ON TRUE WHERE "a"."v" > 0
+33 33 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "id" AS "id" FROM @ GROUP BY "id", "v" + 1
+31 31 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "id" AS "id" FROM @ ORDER BY "v"
+31 31 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" AS "v" FROM @ ORDER BY "v" ASC
+60 60 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" AS "v" FROM @ ORDER BY "v" COLLATE "C"
+31 31 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" AS "v" FROM @ ORDER BY "v" DESC NULLS LAST
+60 60 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" AS "v" FROM @ ORDER BY "v" IS NULL, "v"
+60 60 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" AS "v" FROM @ ORDER BY "v" IN (1, 2)
+90 60 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" AS "v" FROM @ ORDER BY "v" BETWEEN 0 AND 9
+-- outer joins: a filter on the nullable side goes past the join only where it, an inner join or a
+-- subquery is strict there
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" > 0
+64 33 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" BETWEEN 0 AND 9
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NOT NULL
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE("b"."v", 0) > 1
+33 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NULLIF("b"."v", 0) > 1
+4 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN "b"."v" > 0 THEN 1 ELSE 0 END) = 1
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NOT DISTINCT FROM 1)
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (1 IS DISTINCT FROM "b"."v")
+32 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" <=> 1)
+32 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (1 <=> "b"."v")
+35 35 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL AND "b"."id" > 0
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM @ AS "b" RIGHT JOIN "items" AS "a" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" FULL JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM @ AS "b" FULL JOIN "items" AS "a" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" INNER JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL
+32 32 6 0 26 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN "x" AS "c" ON TRUE JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL
+62 62 6 0 20 (SELECT "v" + "v" AS "v", "id" FROM @) UNION (SELECT "a", "id" FROM "items") | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" > 0
+34 34 7 0 18 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM ((SELECT "a" AS "v" FROM "items") UNION ALL (SELECT "b"."v" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id")) AS "u" WHERE "u"."v" > 0
+33 33 7 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL) AS "j" WHERE "j"."k" > 0
+32 32 7 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."id" > 0) AS "j" WHERE "j"."v" IS NULL
+3 3 7 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL) AS "j" WHERE "j"."k" IS NULL
+32 32 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT "b"."id" AS "id" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL GROUP BY "b"."id" HAVING "b"."id" > 0
+33 33 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NOT ("b"."v" IS NULL)
+33 33 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NOT "b"."v" IS NULL
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) = FALSE
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CAST(FALSE AS pg_catalog.bool) = ("b"."v" IS NULL))
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) <> TRUE
+36 36 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (NOT (("b"."v" IS NULL) OR ("b"."id" IS NULL)))
+34 34 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NOT (("b"."v" IS NULL) IN (TRUE))
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL = FALSE
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE FALSE = "b"."v" IS NULL
+4 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NOT (COALESCE("b"."v", 0) > 1)
+33 33 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NOT ("b"."v" IS NOT DISTINCT FROM 1)
+32 32 6 0 26 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" INNER JOIN "items" AS "c" ON "c"."id" = "b"."id" WHERE "b"."v" IS NULL
+32 32 6 0 26 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" JOIN "items" AS "c" ON "c"."id" = "b"."id" WHERE "b"."v" IS NULL
+3 3 6 0 26 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" LEFT JOIN "items" AS "c" ON "c"."id" = "b"."id" WHERE "b"."v" IS NULL
+32 32 6 0 26 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" INNER JOIN "items" AS "c" ON "c"."id" IS NOT DISTINCT FROM "b"."id" WHERE "b"."v" IS NULL
+136 34 6 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND EXISTS (SELECT 1 FROM "items" AS "c" WHERE "c"."id" = "b"."id")
+236 34 6 0 18 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND EXISTS (SELECT 1 FROM "items" AS "c" WHERE EXISTS (SELECT 1 FROM "items" AS "d" WHERE "d"."id" = "b"."id"))
+107 5 6 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND (NOT EXISTS (SELECT 1 FROM "items" AS "c" WHERE "c"."id" = "b"."id"))
+109 6 6 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND "a"."id" NOT IN (SELECT "c"."id" FROM "items" AS "c" WHERE "c"."k" = "b"."id")
+136 34 6 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND EXISTS (SELECT 1 FROM "items" AS "c" WHERE "c"."id" IS NOT DISTINCT FROM "b"."id")
+138 6 6 0 17 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND (CASE WHEN EXISTS (SELECT 1 FROM "items" AS "c" WHERE "c"."id" = "b"."id") THEN 1 ELSE 0 END) = 1
+106 4 6 0 28 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND EXISTS (SELECT 1 FROM "items" AS "c" LEFT JOIN (SELECT "a" AS "x" FROM "items") AS "d" ON TRUE WHERE "d"."x" > 0)
+106 4 6 0 28 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND EXISTS (SELECT 1 FROM "items" AS "c" LEFT JOIN (SELECT "a" AS "x" FROM "items") AS "d" ON TRUE WHERE "x" > 0)
+32 32 8 0 28 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "j"."v" AS "v" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id") AS "j" INNER JOIN "items" AS "c" ON "c"."id" = "j"."k") AS "i" WHERE "i"."v" IS NULL
+103 32 8 0 19 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "j"."v" AS "v" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id") AS "j" WHERE EXISTS (SELECT 1 FROM "items" AS "c" WHERE "c"."id" = "j"."k")) AS "i" WHERE "i"."v" IS NULL
+34 34 7 0 27 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL) AS "j" INNER JOIN "items" AS "c" ON "c"."id" = "j"."k"
+103 34 7 0 18 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM (SELECT "b"."v" AS "v", "b"."id" AS "k" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL) AS "j" WHERE EXISTS (SELECT 1 FROM "items" AS "c" WHERE "c"."id" = "j"."k")
+90 60 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT DISTINCT ("v" BETWEEN 0 AND 9) AS "x", "v" AS "y" FROM @
+-- PostgreSQL folds constants before it looks, so a filter on the nullable side is lax there only in a test
+-- of NULL that only AND and OR take, a COALESCE with a later argument that is not NULL, a CASE that tests
+-- columns of that side against literals and an OR with such a test of NULL as an operand
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) IN (FALSE)
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) NOT IN (TRUE)
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) IN (FALSE, FALSE)
+5 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" IS NULL) AND ("a"."id" > 0)
+5 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" IS NULL AND "a"."id" > 0
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (("b"."v" IS NULL))
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" + 1) IS NULL
+33 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NULLIF("b"."v", NULL) > 1
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE("b"."v", NULL) > 1
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE("b"."v", CAST(NULL AS bigint)) > 1
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE("b"."v") > 1
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE(NULL, "b"."v") > 1
+3 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE("b"."v", CAST(NULL AS bigint), 0) > 1
+4 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE("b"."v", "a"."id") > 1
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN TRUE THEN "b"."v" ELSE 0 END) > 1
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN FALSE THEN 0 ELSE "b"."v" END) > 1
+34 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN (1 = 1) THEN "b"."v" ELSE 0 END) > 1
+33 3 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE CASE WHEN TRUE THEN ("b"."v" > 1) ELSE TRUE END
+35 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("a"."id" > 0) THEN "b"."v" ELSE 0 END) > 1
+35 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" > $1) THEN "b"."v" ELSE 0 END) > 1
+36 6 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" + 1 > 0) THEN "b"."v" ELSE 0 END) > 1
+35 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."f" IS TRUE) THEN "b"."v" ELSE 0 END) > 1
+69 9 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE CASE WHEN TRUE THEN "b"."v" > 1 ELSE "a"."id" > 0 OR "b"."v" IS NULL OR FALSE END
+35 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" = NULL) THEN 0 ELSE "b"."v" END) > 1
+34 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE "b"."id" WHEN 1 THEN "b"."v" ELSE 0 END) > 1
+35 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" > 0) THEN "b"."v" WHEN TRUE THEN 0 END) > 1
+38 8 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" > 0) AND ("b"."id" < 9) THEN "b"."v" ELSE 0 END) > 1
+36 6 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN (CASE WHEN TRUE THEN "b"."id" END > 0) THEN "b"."v" ELSE 0 END) > 1
+6 6 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" > 0) THEN "b"."v" ELSE "b"."v" END) > 1
+4 4 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN "b"."f" THEN "b"."v" ELSE 0 END) > 1
+5 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("v" > 0) THEN "v" ELSE 0 END) = 1
+5 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."v" IS NULL) THEN 0 ELSE "b"."v" END) > 1
+5 5 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."v" IS NOT NULL) THEN "b"."v" ELSE 0 END) > 1
+7 7 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" > 0) THEN 1 WHEN ("b"."v" < 5) THEN "b"."v" ELSE 0 END) > 1
+13 13 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" = 1) THEN 1 WHEN ("b"."id" <> 2) THEN 2 WHEN ("b"."id" != 3) THEN 3 WHEN ("b"."id" <= 4) THEN 4 WHEN ("b"."id" >= 5) THEN "b"."v" ELSE 0 END) > 1
+6 6 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (CASE WHEN ("b"."id" > 0) THEN CASE WHEN TRUE THEN "b"."v" END ELSE 0 END) > 1
+5 65 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR ("b"."v" IS NULL)
+5 65 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "v" IS NULL OR "v" > 1
+5 65 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR (("b"."v" IS NULL))
+8 68 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR (("b"."id" > 0) OR ("b"."v" IS NULL))
+6 6 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE COALESCE(("b"."v" > 1) OR ("b"."v" IS NULL), FALSE)
+33 33 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR FALSE
+35 35 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR ("a"."id" > 2)
+35 35 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR ("a"."id" IS NULL)
+66 66 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR (COALESCE("b"."v", 0) > 5)
+8 68 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (("b"."v" > 1) OR ("b"."v" IS NULL)) AND ("a"."id" > 0)
+68 68 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (("b"."v" > 1) OR ("b"."v" IS NULL)) AND ("b"."id" > 0)
+68 68 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) OR ("b"."v" IS NULL) AND ("b"."id" > 0)
+68 68 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE "b"."v" > 1 OR "b"."v" IS NULL AND "b"."id" > 0
+35 35 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."f" IS TRUE) OR ("b"."v" > 1)
+68 68 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE ("b"."v" > 1) AND ("b"."v" IS NULL) OR ("b"."id" > 0)
+66 66 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE (("b"."v" > 1) OR ("b"."v" IS NULL)) = TRUE
+66 66 6 0 16 SELECT DISTINCT "v" + "v" AS "v", "id" FROM @ | SELECT 1 AS "one" FROM "items" AS "a" LEFT JOIN @ AS "b" ON "a"."id" = "b"."id" WHERE NOT (("b"."v" > 1) OR ("b"."v" IS NULL))
+-- copies that the parser makes: PostgreSQL of the operand of BETWEEN and IN, MySQL of the first argument of NULLIF
+61 13 6 0 6 SELECT (CASE WHEN "v" BETWEEN 0 AND 9 THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+91 17 6 0 6 SELECT (CASE WHEN "v" NOT BETWEEN 0 AND 9 THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+121 17 6 0 6 SELECT (CASE WHEN "v" COLLATE "C" BETWEEN 'a' AND 'k' THEN 'x' ELSE 'y' END) AS "v" FROM @ | SELECT "v" FROM @
+76 17 6 0 6 SELECT (CASE WHEN "v" IN ("a", "b") THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+61 13 6 0 6 SELECT (CASE WHEN "v" NOT IN ("a", 1, 2) THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+13 13 6 0 6 SELECT (CASE WHEN "v" IN (1, CAST(2 AS int8) COLLATE "C") THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+13 13 6 0 6 SELECT (CASE WHEN "v" IN ("a") THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+413 4 6 0 10 SELECT (CASE WHEN "v" IN (SELECT "a" FROM "items") THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+413 4 6 0 10 SELECT (CASE WHEN "v" IN (SELECT "a" FROM "x", "y") THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+681 17 6 0 6 SELECT (CASE WHEN COALESCE("v", 0) BETWEEN 0 AND 9 THEN 1 ELSE 2 END) AS "v" FROM @ | SELECT "v" FROM @
+136 21 6 0 6 SELECT CASE WHEN "a" > 0 THEN "v" ELSE 0 END BETWEEN 0 AND 9 AS "v" FROM @ | SELECT "v" FROM @
+13 13 6 0 6 SELECT (position("v" IN 'abc') > 0) AS "v" FROM @ | SELECT "v" FROM @
+5 31 6 0 6 SELECT NULLIF("v", 1) AS "v" FROM @ | SELECT "v" FROM @
+5 5 6 0 6 SELECT NULLIF(1, "v") AS "v" FROM @ | SELECT "v" FROM @
+9 46 6 0 6 SELECT CAST(CAST(NULLIF(CAST("v" AS CHAR), "w") AS CHAR) AS DATE) AS "v" FROM @ | SELECT "v" FROM @
+-- a CTE read more than once, which only a read in a FROM clause after its body is
+31 63 6 0 21 SELECT "v" + "v" AS "v" FROM @ | SELECT "a"."v" + "a"."v" AS "v" FROM @ AS "a" JOIN @ AS "b" ON TRUE
+63 63 6 0 16 SELECT "v" + "v" AS "v" FROM @ | SELECT "a"."v" + "a"."v" AS "v" FROM @ AS "a" JOIN "s"."t4" AS "b" ON TRUE
+63 63 6 0 16 SELECT "v" + "v" AS "v" FROM @ | SELECT "a"."v" + "a"."v" AS "v" FROM @ AS "a" JOIN "t4"."x" AS "b" ON TRUE
+66 66 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" + "v" + CAST(EXTRACT(YEAR FROM "t4") AS bigint) AS "v" FROM @
+68 68 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" + "v" + length(substring("w" FROM "t4" FOR 2)) AS "v" FROM @
+63 63 6 0 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" + "v" AS "v" FROM @ WHERE "w" IS DISTINCT FROM "t4"
+103 63 6 0 7 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" + "v" AS "v" FROM @ WHERE "w" IN (SELECT "a" FROM ROWS FROM (f("t4")))
+63 63 6 1 6 SELECT "v" + "v" AS "v" FROM @ | SELECT "v" + "v" AS "v", NTH_VALUE("w", 2) FROM FIRST OVER () AS "n" FROM @
+-- whole statements
+7 15 3 0 3 WITH "a" AS MATERIALIZED (SELECT "v" + "v" AS "v" FROM "t"), "b" AS (SELECT "v" + "v" AS "v" FROM "a") SELECT "v" + "v" AS "v" FROM "b"
+15 15 3 0 3 WITH "items" AS (SELECT "v" + "v" AS "v" FROM "items"), "b" AS (SELECT "v" + "v" AS "v" FROM "items") SELECT "v" + "v" AS "v" FROM "b"
+18 7 4 0 17 WITH "t" AS (SELECT "v" + "v" AS "v" FROM "s"), "u" AS (SELECT "v" + "v" AS "v" FROM "t"), "x" AS (SELECT "v" AS "a", "v" AS "b", "v" AS "c" FROM "u") SELECT 1 FROM "x" AS "p" JOIN "x" AS "q" ON TRUE
+18 18 4 0 4 WITH "t" AS (SELECT "v" + "v" AS "v" FROM "s"), "u" AS (SELECT "v" + "v" AS "v" FROM "t"), "d" AS (SELECT DISTINCT "v" AS "a", "v" AS "b", "v" AS "c" FROM "u") SELECT "a" FROM "d"
+18 18 4 0 4 WITH "t" AS (SELECT "v" + "v" AS "v" FROM "s"), "u" AS (SELECT "v" + "v" AS "v" FROM "t"), "m" AS (SELECT MAX("v") AS "a", MIN("v") AS "b", SUM("v") AS "c" FROM "u") SELECT "a" FROM "m"
+18 18 4 0 5 WITH "t" AS (SELECT "v" + "v" AS "v" FROM "s"), "u" AS (SELECT "v" + "v" AS "v" FROM "t"), "w" AS ((SELECT "v" AS "a", "v" AS "b", "v" AS "c" FROM "u") UNION (SELECT 1, 2, 3)) SELECT "a" FROM "w"
+4 4 3 0 14 WITH "d" AS (SELECT DISTINCT "v" + "v" AS "v", "id" FROM "s"), "e" AS (SELECT "id" FROM "s") SELECT 1 AS "one" FROM (SELECT "b"."id" AS "k" FROM "d" AS "c" LEFT JOIN "e" AS "b" ON "c"."id" = "b"."id" WHERE "c"."v" > 0) AS "j" WHERE "j"."k" > 0
+10 10 4 0 27 WITH "d1" AS (SELECT DISTINCT "v" + "v" AS "v", "id" FROM "t"), "d2" AS (SELECT DISTINCT "v" + "v" AS "v", "id" FROM "d1"), "e1" AS (SELECT DISTINCT "v" + "v" AS "v", "id" FROM "t"), "e2" AS (SELECT DISTINCT "v" + "v" AS "v", "id" FROM "e1") SELECT 1 AS "one" FROM (SELECT "b"."v" AS "v" FROM "items" AS "a" LEFT JOIN "d2" AS "b" ON "a"."id" = "b"."id" UNION ALL SELECT "c"."v" AS "v" FROM "items" AS "a" RIGHT JOIN "e2" AS "c" ON "a"."id" = "c"."id" WHERE "a"."id" IS NULL) AS "f" WHERE "f"."v" IS NULL
+5 5 1 0 1 SELECT "a b" || 'it''s "x" + (' || E'\\' || "c""(" FROM t
+5 5 1 0 1 SELECT "a b" || 'it''s "x" + (' || E'\'' || "c""(" FROM t
+4 4 1 0 1 SELECT CASE WHEN "a" IS NOT NULL THEN "a" ELSE 1.5 END FROM t
+3 3 1 0 1 SELECT CAST("a" AS pg_catalog.int8) IS NOT DISTINCT FROM "b" FROM t
+2 2 1 0 1 SELECT "a" NOT IN (1, 2, 3) FROM t
+5 5 1 0 1 SELECT "a" NOT LIKE 'x%' AND NOT "b" FROM t
+2 2 1 0 1 SELECT "a" DIV 2 FROM t
+103 3 2 0 2 SELECT EXISTS (SELECT 1 FROM "u" WHERE "u"."a" = "t"."a") FROM t
+103 3 2 0 2 SELECT COALESCE((SELECT "b" FROM "u"), "a") FROM t
+105 5 2 0 2 SELECT ((SELECT "b" FROM "u") + ("a" + "a")) FROM t
+2 2 1 2 1 SELECT RANK() OVER (ORDER BY "a"), RANK() OVER (ORDER BY "a") FROM t
+2 2 1 2 1 SELECT RANK() OVER w, SUM("a") OVER w FROM t WINDOW w AS (ORDER BY "a"), x AS (w)
+1 1 1 2 1 SELECT RANK() OVER (w) FROM t WINDOW w AS (ORDER BY "a")
+2 2 1 1 1 SELECT RANK() OVER "w" + 1 FROM t WINDOW "w" AS ()
+2 2 1 2 1 SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY (CAST("a" AS DOUBLE)) ASC), x AS (ORDER BY CAST("b" AS CHAR))
+2 2 2 1 2 SELECT RANK() OVER (ORDER BY "r") FROM (SELECT RANK() OVER (ORDER BY "a") AS "r" FROM t) AS "d"
+2 2 1 1 1 SELECT 1 FROM t ORDER BY RANK() OVER (ORDER BY "a")
+157 31 7 0 7 SELECT "v" + "v" AS "v" FROM @ | SELECT EXISTS (SELECT 1 FROM @ AS "q") AS "x", "q"."v" + "q"."v" AS "y" FROM "items"
+12 12 3 0 5 WITH "u" AS (((SELECT "a" AS "v" FROM "x") UNION ALL (SELECT "a" FROM "y")) UNION ALL (SELECT "a" FROM "z")), "w" AS (SELECT "v" + "v" AS "v" FROM "u") SELECT 1 AS "one" FROM "w" WHERE "w"."v" > 0
+-- nesting: SELECTs inside one another, as MySQL counts them for its error 1473
+1 1 6 0 16 SELECT "v" FROM @ | SELECT "v" FROM "items" JOIN @ ON TRUE
+1 1 6 0 7 SELECT "v" FROM @ | (SELECT "v" FROM @) UNION ALL (SELECT "a" FROM "items")
+1 1 6 0 8 SELECT "v" FROM @ | ((SELECT "v" FROM @) EXCEPT (SELECT "a" FROM "items")) UNION (SELECT "a" FROM "items")
+1 1 7 0 7 SELECT "v" FROM @ | SELECT "v" FROM (SELECT "v" FROM @) AS "d"
+105 1 7 0 7 SELECT "v" FROM @ | SELECT "a" FROM "items" WHERE EXISTS (SELECT 1 FROM @)
+108 3 7 0 7 SELECT "v" FROM @ | SELECT "a" FROM "items" WHERE "a" IN (SELECT "v" FROM @)
+106 1 7 0 7 SELECT "v" FROM @ | SELECT (SELECT "v" FROM @) AS "x" FROM "items"
+1 1 7 0 17 SELECT "v" FROM @ | SELECT "a" FROM "items" JOIN LATERAL (SELECT "v" FROM @) AS "d" ON TRUE
+1 1 8 0 8 SELECT "v" FROM @ | SELECT "v" FROM (WITH "z" AS (SELECT "v" FROM @) SELECT "v" FROM "z") AS "d"
+1 1 1 0 1 SELECT "a" FROM "items"
+-- copies: MySQL has its own SELECTs for each read of a CTE, and a JOIN counts as ten
+1 1 6 0 47 (SELECT "v" FROM @) UNION ALL (SELECT "v" FROM @) | SELECT "v" FROM @
+1 1 6 0 182 SELECT "a"."v" FROM @ AS "a" JOIN @ AS "b" ON TRUE | SELECT "v" FROM @
+"#;
+
+#[test]
+fn each_rule_counts_what_the_server_makes_of_the_statement() {
+    for (expected, row) in cases::<5>(RULES) {
+        let sql = match row.split_once(" | ") {
+            Some((step, last)) => chain(4, step, last),
+            None => row.to_owned(),
+        };
+        let [postgres, mysql] = [false, true].map(|mysql| size(sql.as_bytes(), mysql));
+        let found = [
+            postgres.nodes,
+            mysql.nodes,
+            mysql.nesting as u64,
+            mysql.windows as u64,
+            mysql.copies,
+        ];
+        assert_eq!(found, expected, "{row}");
+        let rest = |size: Size| (size.nesting, size.windows, size.copies);
+        assert_eq!(rest(postgres), rest(mysql), "{row}");
+    }
+}
+
+/// Looking again at each parenthesis inside another, or at each operand that PostgreSQL copies,
+/// would take minutes here.
+#[test]
+fn the_count_is_linear_in_the_statement() {
+    let (open, close) = ("(".repeat(100_000), ")".repeat(100_000));
+    let sql = format!("SELECT {open}a + 1{close} FROM t");
+    assert_eq!(size(sql.as_bytes(), false).nodes, 1);
+    let between = format!(
+        "SELECT {open}\"a\"{} FROM t",
+        " BETWEEN 0 AND 1)".repeat(100_000)
+    );
+    assert_eq!(size(between.as_bytes(), false).nodes, u64::MAX);
+    // A CASE in the arm of each one before, a COALESCE in each and ORs in parentheses, which
+    // PostgreSQL keeps at the outer join.
+    let kept = format!(
+        r#"WITH "b" AS (SELECT 1 AS "a") SELECT 1 FROM "t" LEFT JOIN "b" ON TRUE WHERE {}1{} > 0 AND {}"b"."a"{} > 0 AND {open}"b"."a" IS NULL{}"#,
+        r#"CASE WHEN "b"."a" > 0 THEN "#.repeat(100_000),
+        " END".repeat(100_000),
+        "COALESCE(".repeat(100_000),
+        ", 0)".repeat(100_000),
+        r#" OR "b"."a" > 0)"#.repeat(100_000),
+    );
+    assert_eq!(size(kept.as_bytes(), false).nodes, 500_005);
+}
+
+#[test]
+fn each_limit_holds_at_its_number() {
+    let step = r#"SELECT "v" FROM @"#;
+    let sum = |nodes: u64| format!("SELECT {}a FROM t", r#""a" + "#.repeat(nodes as usize / 2));
+    // t0, the steps and the last SELECT.
+    let nested = |selects| chain(selects - 2, step, step);
+    let ranks = |n| {
+        format!(
+            "SELECT {} FROM t",
+            vec!["RANK() OVER (ORDER BY a)"; n].join(", ")
+        )
+    };
+    // 3 * 2^n SELECTs.
+    let twice = |n| {
+        chain(
+            n,
+            r#"(SELECT "v" FROM @) UNION ALL (SELECT "v" FROM @)"#,
+            step,
+        )
+    };
+    for (held, past, limit) in [
+        (sum(MAX_NODES), sum(MAX_NODES + 2), Excess::Nodes),
+        (
+            nested(MAX_NESTING),
+            nested(MAX_NESTING + 1),
+            Excess::Nesting,
+        ),
+        (ranks(MAX_WINDOWS), ranks(MAX_WINDOWS + 1), Excess::Windows),
+        (twice(13), twice(14), Excess::Copies),
+    ] {
+        assert_eq!(excess(held.as_bytes(), true), None, "{limit:?}");
+        assert_eq!(excess(past.as_bytes(), true), Some(limit));
+        // Only the nodes count on PostgreSQL.
+        let postgres = (limit == Excess::Nodes).then_some(limit);
+        assert_eq!(excess(past.as_bytes(), false), postgres, "{limit:?}");
+    }
 }

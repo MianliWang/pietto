@@ -163,3 +163,41 @@ def test_a_grouped_reader_materializes_a_cte_that_mysql_would_misread(
         for item in definitions
         if item.endswith("\nLIMIT 18446744073709551615")
     ] == kept
+
+
+@pytest.mark.parametrize("form", ("inline", "chained", "named"))
+def test_one_select_has_at_most_the_windows_that_mysql_takes(
+    tmp_path: Path, form: str
+) -> None:
+    def emit(count: int) -> cli_public.Run:
+        names = range(1, count)
+        if form == "inline":
+            lets, uses = "", ["window(order by age)"] * count
+        elif form == "chained":
+            lets = "    let w0 = window(order by age)\n" + "".join(
+                f"    let w{n} = window w{n - 1}\n" for n in names
+            )
+            uses = [f"window w{count - 1}"]
+        else:
+            # Each key is a CAST, whose AS is no window.
+            lets = "".join(
+                f"    let w{n} = window(order by Float(age))\n" for n in range(count)
+            )
+            uses = [f"window w{n}" for n in range(count)]
+        items = "".join(
+            f"        r{n} = row_number() {use}\n" for n, use in enumerate(uses)
+        )
+        return cli_public.emit_sql(
+            tmp_path,
+            f"{SOURCE}table ranked:\n    from users\n{lets}    select:\n{items}",
+            "mysql",
+            "--format",
+            "json",
+        )
+
+    assert emit(127).code == 0
+    run = emit(128)
+    assert (run.code, run.codes, run.json["artifacts"]) == (1, ["PIE-B1000"], [])
+    assert (
+        "more than 127 windows in one SELECT" in run.json["diagnostics"][0]["message"]
+    )

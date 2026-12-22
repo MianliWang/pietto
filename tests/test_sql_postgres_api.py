@@ -62,10 +62,8 @@ def test_implemented_backend_diagnostics_match_documented_codes() -> None:
 
 
 def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
-    source = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in Path("rust/crates/pietto-sql/src").rglob("*.rs")
-    )
+    paths = list(Path("rust/crates/pietto-sql/src").rglob("*.rs"))
+    source = "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
     assert "sqlglot" not in source
     assert "compile_to_ir" not in source
@@ -79,10 +77,13 @@ def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
     ):
         assert sql_keyword not in source
     # Single-file set operations are refused at check (PIE-S2334); the one
-    # UNION ALL is MySQL's FULL JOIN emulation.
-    assert source.count("UNION") == source.count("UNION ALL")
+    # UNION ALL is MySQL's FULL JOIN emulation. `server_limits.rs` writes no
+    # SQL: it reads that of files and projects.
+    writers = [path for path in paths if path.name != "server_limits.rs"]
+    written = "\n".join(path.read_text(encoding="utf-8") for path in writers)
+    assert written.count("UNION") == written.count("UNION ALL")
     assert [
         path.as_posix()
-        for path in Path("rust/crates/pietto-sql/src").rglob("*.rs")
+        for path in writers
         if "UNION" in path.read_text(encoding="utf-8")
     ] == ["rust/crates/pietto-sql/src/sql/mysql_relations.rs"]
