@@ -743,6 +743,18 @@ pub fn _render_aggregate_call(
                 &_render_mysql_expression(&expression.arguments[0], false)?,
             ));
         }
+        // A computed GROUP BY key (`mysql_relations::read_group_keys`).
+        "group_key" => {
+            let key = &expression.arguments[0];
+            let sql = _render_mysql_expression(key, false)?;
+            // MySQL's MIN reads a Text such as CONCAT(name, CAST(n AS CHAR)) as latin1;
+            // ANY_VALUE, which returns its argument, keeps the characters.
+            return Ok(if is_builtin(key, "Text") {
+                format!("MIN(ANY_VALUE({sql}))")
+            } else {
+                format!("MIN({sql})")
+            });
+        }
         // A window in a derived table is the planned MySQL route.
         "first" | "last" => {
             return Err(mysql_error(

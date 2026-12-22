@@ -503,6 +503,11 @@ may pick different rows each time, so a MySQL statement that defines a QUALIFY
 relation as a CTE ends that CTE, when it has no `limit`, with
 `LIMIT 18446744073709551615`, MySQL's largest, which keeps every row and makes
 MySQL materialize the CTE once, as PostgreSQL computes a WITH query once.
+The same line ends a CTE that a grouped relation would misread after a merge:
+when an output takes the name of another group key, which MySQL would group by
+instead, and when a `having` reads a group key that is a computed column of the
+CTE in any way but as the output of that name, which MySQL would refuse or read
+from another row.
 Both backends
 refuse unsupported navigation modifiers such as `ignore nulls` and `from last`;
 MySQL also refuses GROUPS frames with an offset bound and EXCLUDE CURRENT ROW,
@@ -7048,9 +7053,14 @@ value names another computed binding is still refused. Two bindings keep
 their separate identities even if their expressions are equal, while
 repeating one binding as a key is PIE-S2317. PostgreSQL and MySQL emit the
 computation as a group-key value; a literal or signed literal must not become
-a SELECT-position ordinal. This grants no new source-row grain and does not
-change the window, HAVING or aggregate-composition boundaries. The existing
-two-query route remains accepted.
+a SELECT-position ordinal, so GROUP BY and ORDER BY write a key `2` as
+`COALESCE(2, 2)`. MySQL knows a computed key only as a whole output or ORDER BY
+item, and one with `any(...)` not even there. Elsewhere single-file MySQL
+writes `MIN(key)`, and for a `Text` `MIN(ANY_VALUE(key))`, which is the key, as
+every row of a group has the same one; a key that reads only other keys needs
+none. This grants no new source-row grain and does not change the window, HAVING
+or aggregate-composition boundaries. The existing two-query route remains
+accepted.
 
 A `let` binding that only renames a field, through other such bindings
 or not, such as `k = qty`, or `g = r.n` with JOIN inputs, groups by that

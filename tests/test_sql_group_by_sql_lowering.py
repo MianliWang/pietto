@@ -623,7 +623,9 @@ COMPUTED_KEY_SOURCE_PREFIX = (
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
-@pytest.mark.parametrize("value", ["amount + tax", "lower(region)", "1", "-1", '"all"'])
+@pytest.mark.parametrize(
+    "value", ["amount + tax", "lower(region)", "1", "-1", '"all"', "amount in ()"]
+)
 def test_computed_group_key_emits_with_dependencies_and_distinct_binding_identity(
     dialect: str, value: str, tmp_path: Path
 ) -> None:
@@ -640,13 +642,14 @@ def test_computed_group_key_emits_with_dependencies_and_distinct_binding_identit
     assert artifact["kind"] == "relation"
     sql = artifact["sql"]
     select, rest = sql.removeprefix("SELECT\n").split("\nFROM ", 1)
-    group_by = rest.split("\nGROUP BY\n", 1)[1].split("\nORDER BY\n", 1)[0]
+    group_by, order_by = rest.split("\nGROUP BY\n", 1)[1].split("\nORDER BY\n", 1)
     # Each binding is its own key and its own output.
-    assert len(group_by.split(",\n")) == 2
+    keys = group_by.split(",\n")
+    assert len(keys) == 2
     assert len(select.split(",\n")) == 3
-    assert "ORDER BY" in sql
-    if value in {"1", '"all"'}:
-        assert "COALESCE(" in sql
+    # A bare constant would be a SELECT position or an error in both clauses.
+    assert order_by == keys[0] + " ASC"
+    assert ("COALESCE(" in order_by) == (value in {"1", "-1", '"all"', "amount in ()"})
 
 
 def test_computed_key_can_depend_on_multiple_earlier_lets(tmp_path: Path) -> None:
@@ -663,6 +666,129 @@ def test_computed_key_can_depend_on_multiple_earlier_lets(tmp_path: Path) -> Non
     assert artifact["kind"] == "relation"
     sql = artifact["sql"]
     assert "GROUP BY" in sql and "COUNT(*)" in sql
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_constant_group_key_orders_by_its_value_after_qualify(
+    dialect: str, tmp_path: Path
+) -> None:
+    """The ORDER BY beside a QUALIFY stands outside its derived table, where a bare 2 is
+    the second column too."""
+    result = _emit(
+        tmp_path,
+        COMPUTED_KEY_SOURCE_PREFIX.replace("postgres.table", dialect + ".table")
+        + "def two() -> Int: return 2\n"
+        "query grouped_orders:\n    from orders\n    let k = two()\n"
+        "    group by k, status\n    select n = count(), a = k, status\n"
+        "    qualify rank() window(order by n) < 3\n    order by a desc\n",
+        dialect,
+    )
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    sql = result["artifacts"][0]["sql"]
+    assert sql.endswith("\nORDER BY\n    COALESCE(2, 2) DESC")
+
+
+def _mysql_grouped(tmp_path: Path, body: str) -> str:
+    """The MySQL SQL of one query over `orders`, on one line."""
+    result = _emit(
+        tmp_path,
+        COMPUTED_KEY_SOURCE_PREFIX.replace("postgres.table", "mysql.table")
+        + "query grouped_orders:\n    from orders\n"
+        + body,
+        "mysql",
+    )
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    return " ".join(result["artifacts"][0]["sql"].split())
+
+
+def test_mysql_reads_a_computed_group_key_inside_an_expression_by_min(
+    tmp_path: Path,
+) -> None:
+    """MySQL knows a computed key only as a whole SELECT or ORDER BY item: it refused an
+    output or an ORDER BY that computes further over it (1055) and a HAVING (1054)."""
+    assert _mysql_grouped(
+        tmp_path,
+        "    let bucket = amount - 2\n    group by bucket\n"
+        "    select bucket, twice = bucket * 2, more = count() + bucket, top = max(bucket)\n"
+        "    having twice > 0 and top != 7\n    order by twice desc, bucket\n",
+    ) == (
+        "SELECT `amount` - 2 AS `bucket`, MIN(`amount` - 2) * 2 AS `twice`, "
+        "COUNT(*) + MIN(`amount` - 2) AS `more`, MAX((`amount` - 2)) AS `top` "
+        "FROM `orders` GROUP BY `amount` - 2 "
+        "HAVING ((MIN(`amount` - 2) * 2) > 0) AND (MAX((`amount` - 2)) <> 7) "
+        "ORDER BY MIN(`amount` - 2) * 2 DESC, `amount` - 2 ASC"
+    )
+
+
+ANY_KEY = (
+    "EXISTS (SELECT 1 FROM `orders` AS `_pietto_value_1` WHERE "
+    "`_pietto_value_1`.`id` = `orders`.`amount`)"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            "    let k = lower(region)\n    group by k\n"
+            '    select region = concat(k, "!"), n = count()\n    order by region\n',
+            "SELECT CONCAT(MIN(ANY_VALUE(LOWER(`region`))), '!') AS `region`, COUNT(*) AS `n` "
+            "FROM `orders` GROUP BY LOWER(`region`) "
+            "ORDER BY CONCAT(MIN(ANY_VALUE(LOWER(`orders`.`region`))), '!') ASC",
+            id="a Text key, in an output with the name of its field",
+        ),
+        pytest.param(
+            "    let k = amount > 2\n    group by k\n"
+            "    select yes = coalesce(k, False), n = count()\n    having yes == True\n",
+            "SELECT COALESCE(MIN(`amount` > 2), FALSE) AS `yes`, COUNT(*) AS `n` "
+            "FROM `orders` GROUP BY `amount` > 2 "
+            "HAVING COALESCE(MIN(`amount` > 2), FALSE) = TRUE",
+            id="a Bool key",
+        ),
+        pytest.param(
+            "    let low = amount - 2\n    let k = low * tax\n    group by low, k\n"
+            "    select both = k + low, n = count()\n",
+            "SELECT MIN((`amount` - 2) * `tax`) + MIN(`amount` - 2) AS `both`, COUNT(*) AS `n` "
+            "FROM `orders` GROUP BY `amount` - 2, (`amount` - 2) * `tax`",
+            id="a key inside a key",
+        ),
+        pytest.param(
+            "    let k = any(o.id == orders.amount for o in orders)\n    group by k\n"
+            "    select k, n = count()\n    order by k\n",
+            f"SELECT MIN({ANY_KEY}) AS `k`, COUNT(*) AS `n` FROM `orders` AS `orders` "
+            f"GROUP BY {ANY_KEY} ORDER BY MIN({ANY_KEY}) ASC",
+            id="an any(...) key, unknown to MySQL as a whole item too",
+        ),
+        pytest.param(
+            "    let k = None + amount\n    group by k\n"
+            "    select half = k * 0.5, n = count()\n",
+            "SELECT CAST(MIN(CAST(NULL AS SIGNED) + `amount`) AS DOUBLE) * 0.5 AS `half`, "
+            "COUNT(*) AS `n` FROM `orders` GROUP BY CAST(NULL AS SIGNED) + `amount`",
+            id="a key that is always None, with its number type",
+        ),
+        pytest.param(
+            "    let k = amount - 2\n    let one = 1\n    group by k, amount, one\n"
+            "    select twice = k * 2, next = one + 1, n = count()\n    having twice > 0\n",
+            "SELECT (`amount` - 2) * 2 AS `twice`, 1 + 1 AS `next`, COUNT(*) AS `n` "
+            "FROM `orders` GROUP BY `amount` - 2, `amount`, COALESCE(1, 1) "
+            "HAVING ((`amount` - 2) * 2) > 0",
+            id="a key over another key and a constant, known to MySQL",
+        ),
+        pytest.param(
+            "    let k = amount - 2\n    group by k\n    select twice = k * 2, n = count()\n"
+            "    qualify rank() window(order by n) < 3 and twice > 0\n",
+            "SELECT `twice`, `n` FROM ( SELECT MIN(`amount` - 2) * 2 AS `twice`, "
+            "COUNT(*) AS `n`, CAST(RANK() OVER (ORDER BY COUNT(*) ASC) AS SIGNED) AS "
+            "`__pietto_qualify_0` FROM `orders` GROUP BY `amount` - 2 ) AS `__pietto_qualify` "
+            "WHERE (`__pietto_qualify_0` < 3) AND (`twice` > 0)",
+            id="before a QUALIFY",
+        ),
+    ],
+)
+def test_mysql_reads_each_form_of_computed_group_key(
+    tmp_path: Path, body: str, expected: str
+) -> None:
+    assert _mysql_grouped(tmp_path, body) == expected
 
 
 # Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.

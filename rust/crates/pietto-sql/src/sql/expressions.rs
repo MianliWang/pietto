@@ -590,6 +590,10 @@ pub fn _is_always_null(expression: &ExpressionIR) -> bool {
         ExpressionIR::CallIR(call) if call.callee == "coalesce" => {
             call.arguments.iter().all(_is_always_null)
         }
+        // A computed GROUP BY key (`mysql_relations::read_group_keys`).
+        ExpressionIR::AggregateCallIR(call) if call.function == "group_key" => {
+            call.arguments.iter().all(_is_always_null)
+        }
         _ => expression.is_null_literal(),
     }
 }

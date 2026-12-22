@@ -1484,7 +1484,13 @@ pub fn render_group_key(key: &ExpressionIR, target: &JoinTarget) -> SqlResultOf<
     while let ExpressionIR::UnaryIR(unary) = value {
         value = &unary.operand;
     }
-    Ok(if matches!(value, ExpressionIR::LiteralIR(_)) {
+    // A test of no option (`x in ()`) is a bare TRUE or FALSE.
+    let constant = match value {
+        ExpressionIR::LiteralIR(_) => true,
+        ExpressionIR::MembershipIR(test) => test.options.is_empty(),
+        _ => false,
+    };
+    Ok(if constant {
         format!("COALESCE({sql}, {sql})")
     } else {
         sql
@@ -1518,9 +1524,11 @@ pub fn render_order_item(
     position: Option<usize>,
     target: &JoinTarget,
 ) -> SqlResultOf<String> {
-    let key = match position {
-        Some(position) => position.to_string(),
-        None => (target.render)(&item.expression)?,
+    let key = match (position, &item.expression) {
+        (Some(position), _) => position.to_string(),
+        (None, ExpressionIR::FieldRefIR(_)) => (target.render)(&item.expression)?,
+        // A constant, such as a constant group key, is a value here as in GROUP BY.
+        (None, key) => render_group_key(key, target)?,
     };
     Ok(format!("{key} {}", item.direction.value()))
 }

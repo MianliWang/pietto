@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import _pietto_cli_public as cli_public
+import pytest
 
 SOURCE = (
     "shape User:\n"
@@ -30,3 +31,135 @@ def test_matches_relation_uses_case_sensitive_native_regexp(tmp_path: Path) -> N
     assert run.json["diagnostics"] == []
     (artifact,) = run.json["artifacts"]
     assert "WHERE REGEXP_LIKE(`email`, '@', 'c')" in artifact["sql"]
+
+
+LOUD = """table loud:
+    from users
+    select:
+        name = upper(email)
+        mail = email
+        age
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "body", "kept"),
+    [
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        name\n"
+            '    select:\n        who = name\n        n = count()\n    having who == "A"\n',
+            ["loud"],
+            id="another label",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        name\n"
+            '    select:\n        who = lower(name)\n        n = count()\n    having who == "a"\n',
+            ["loud"],
+            id="inside an output",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        name\n        mail\n"
+            '    select:\n        who = name\n        name = mail\n        n = count()\n    having who == "A"\n',
+            ["loud"],
+            id="its name is another output",
+        ),
+        pytest.param(
+            LOUD + "table again:\n    from loud\n    select:\n        who = name\n",
+            "    from again\n    group by:\n        who\n"
+            '    select:\n        x = who\n        n = count()\n    having x == "A"\n',
+            ["again"],
+            id="through a plain column",
+        ),
+        pytest.param(
+            LOUD,
+            "    from users\n    let l = loud\n    inner join l on users.age == l.age\n"
+            "    group by:\n        l.name\n"
+            '    select:\n        who = lower(l.name)\n        n = count()\n    having who == "a"\n',
+            ["loud"],
+            id="a joined input",
+        ),
+        pytest.param(
+            LOUD,
+            "    from users\n    let l = loud\n    inner join l on users.age == l.age\n"
+            "    group by:\n        l.name\n"
+            '    select:\n        who = l.name\n        n = count()\n    having who == "A" or n > 1\n',
+            ["loud"],
+            id="a joined input beside an aggregate",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        mail\n        age\n"
+            "    select:\n        who = mail\n        mail = age\n        n = count()\n",
+            ["loud"],
+            id="a stored key whose name is another output",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    let low = lower(name)\n    group by:\n        low\n        name\n"
+            '    select:\n        who = trim(low)\n        n = count()\n    having who == "a"\n',
+            ["loud"],
+            id="inside a key computed from that key",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    let low = lower(name)\n    group by:\n        low\n"
+            '    select:\n        who = trim(low)\n        n = count()\n    having who == "a"\n',
+            [],
+            id="inside a computed key, which MIN reads",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        name\n"
+            '    select:\n        name\n        n = count()\n    having name == "A"\n',
+            [],
+            id="its own label",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        mail\n"
+            '    select:\n        who = mail\n        n = count()\n    having who == "a"\n',
+            [],
+            id="a stored column",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        name\n"
+            "    select:\n        who = name\n        n = count()\n    having n > 1\n",
+            [],
+            id="an aggregate",
+        ),
+        pytest.param(
+            "table sizes:\n    from users\n    group by:\n        age\n    select:\n        age\n        n = count()\n",
+            "    from sizes\n    group by:\n        n\n"
+            "    select:\n        size = n\n        m = count()\n    having size > 1\n",
+            [],
+            id="a grouped input",
+        ),
+    ],
+)
+def test_a_grouped_reader_materializes_a_cte_that_mysql_would_misread(
+    tmp_path: Path, before: str, body: str, kept: list[str]
+) -> None:
+    """MySQL merges a CTE into its reader, where an output with the name of another group
+    key replaces it in GROUP BY, and a HAVING finds a computed key only as a SELECT item
+    of its name: else it refuses the key (1054) or keeps the wrong groups. A LIMIT of
+    every row stops the merge; a statement that MySQL reads as authored keeps its SQL."""
+    run = cli_public.emit_sql(
+        tmp_path,
+        SOURCE + before + "query result:\n" + body,
+        "mysql",
+        "--format",
+        "json",
+    )
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    definitions = sql.split("\n)\n")[0].split("\n),\n")
+    assert [
+        item.removeprefix("WITH ").split(" AS ")[0].strip("`")
+        for item in definitions
+        if item.endswith("\nLIMIT 18446744073709551615")
+    ] == kept
