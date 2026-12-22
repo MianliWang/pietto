@@ -352,8 +352,9 @@ const SUGGESTION_TEXTS: &[(&str, &str)] = &[
     ),
     (
         "duckdb_grouping_not_admitted",
-        "group by source fields, such as group by customer; computed keys are not available on \
-         DuckDB",
+        "group by source fields, such as group by customer; to group by a computed value, name it \
+         with let or select it in an earlier query and group by that name; a query with a JOIN \
+         groups by fields only, so select its rows in one query and group them in the next",
     ),
     (
         "duckdb_filter_not_admitted",
@@ -2355,25 +2356,7 @@ impl<'a> _Rules<'a> {
         policy: ProjectSQLLiteralPolicy,
         rewrites: bool,
     ) -> Raises<Self> {
-        let statement = ast
-            .node(occ_def_raw(&checked.selected_owner.definition))
-            .span()
-            .cloned();
-        let mut rules = Self {
-            ast,
-            found: IndexMap::new(),
-            checked: checked.clone(),
-            contract: contract.clone(),
-            statement,
-            plan: None,
-            values: None,
-            reads: Vec::new(),
-            ordered: Vec::new(),
-            limits: ResourceLimits::route(COLUMNS, MAX_PARAMETERS).bound(&contract.premises),
-            source_map: None,
-            assessment: None,
-            stages: None,
-        };
+        let mut rules = Self::bare(ast, checked, contract);
         let premises = &contract.premises;
         if let Some(premise) = conflicts(premises).first() {
             let subject = BlockerSubject::Premise(premise.clone());
@@ -2435,14 +2418,36 @@ impl<'a> _Rules<'a> {
             })
             .collect();
         rules.plan = Some(plan);
-        rules.stages = relations::build(rules.values(), contract);
-        if rules.stages.is_some() {
-            rules.ordered = rules.plan().sources.clone();
-            rules.ordered.sort_by_key(|s| declaration_key(ast, s));
+        let (built, settled) = relations::build(rules.values(), contract);
+        let built = if settled && !matches!(built, Err(None)) {
+            built
         } else {
+            // A single query that one stage writes keeps its one-stage SQL.
+            let found = rules.found.len();
             rules.shape();
             rules.projections()?;
+            if rules.found.len() == found || matches!(built, Err(None)) {
+                Err(None)
+            } else {
+                rules.found.truncate(found);
+                built
+            }
+        };
+        match &built {
+            // A refused stage names its own node; the one-stage rules would blame
+            // the stages around it.
+            Err(Some(r)) if r.rule == 16.0 => rules.fail_at(16.0, "PIE-B1007", r.detail),
+            Err(Some(r)) => {
+                let subject = rule_subject(&r.subject);
+                rules.fail(r.rule, "PIE-B1003", r.detail, subject, r.location.clone());
+            }
+            _ => {}
         }
+        if !matches!(built, Err(None)) {
+            rules.ordered = rules.plan().sources.clone();
+            rules.ordered.sort_by_key(|s| declaration_key(ast, s));
+        }
+        rules.stages = built.ok();
         rules.parameters()?;
         rules.environment()?;
         rules.evidence()?;
@@ -2450,6 +2455,44 @@ impl<'a> _Rules<'a> {
             rules.source(&source)?;
         }
         Ok(rules)
+    }
+    fn bare(
+        ast: &'a Ast,
+        checked: &Arc<ProjectSQLPlanVerification>,
+        contract: &Arc<DuckDBContract>,
+    ) -> Self {
+        let statement = ast
+            .node(occ_def_raw(&checked.selected_owner.definition))
+            .span()
+            .cloned();
+        Self {
+            ast,
+            found: IndexMap::new(),
+            checked: checked.clone(),
+            contract: contract.clone(),
+            statement,
+            plan: None,
+            values: None,
+            reads: Vec::new(),
+            ordered: Vec::new(),
+            limits: ResourceLimits::route(COLUMNS, MAX_PARAMETERS).bound(&contract.premises),
+            source_map: None,
+            assessment: None,
+            stages: None,
+        }
+    }
+    /// Whether rules 5 to 8b admit an artifact's statement in one stage, as `new` asks them.
+    fn one_stage(
+        ast: &'a Ast,
+        artifact: &DuckDBArtifact,
+        plan: &Arc<ProjectSQLPlan>,
+    ) -> Raises<bool> {
+        let mut rules = Self::bare(ast, &artifact.checked, &artifact.contract);
+        rules.values = Some(_Values::new(ast, plan));
+        rules.plan = Some(plan.clone());
+        rules.shape();
+        rules.projections()?;
+        Ok(rules.found.is_empty())
     }
     fn plan(&self) -> &Arc<ProjectSQLPlan> {
         self.plan.as_ref().expect("a verified plan")
@@ -2754,13 +2797,7 @@ impl<'a> _Rules<'a> {
     }
     /// py: line 1188: the item of a group key.
     fn key_site(&self, key: &ProjectSQLGroupKey) -> Option<Span> {
-        let item = match &key.source {
-            GroupKey::ProjectGroupKeyFact(k) => k.item,
-            GroupKey::ProjectComputedGroupKeyFact(k) => k.item,
-            GroupKey::ProjectJoinedGroupKeyOccurrence(k) => k.item,
-            GroupKey::ProjectJoinedComputedGroupKeyOccurrence(k) => k.item,
-        };
-        Some(self.ast.get(item).span.clone())
+        group_key_site(self.ast, key)
     }
     /// py: line 1193
     /// Rule 9 at the declaration of the first unsupported or unread parameter,
@@ -3138,6 +3175,17 @@ impl<'a> _Rules<'a> {
         }
         Ok(())
     }
+}
+
+/// The item of a group key.
+fn group_key_site(ast: &Ast, key: &ProjectSQLGroupKey) -> Option<Span> {
+    let item = match &key.source {
+        GroupKey::ProjectGroupKeyFact(k) => k.item,
+        GroupKey::ProjectComputedGroupKeyFact(k) => k.item,
+        GroupKey::ProjectJoinedGroupKeyOccurrence(k) => k.item,
+        GroupKey::ProjectJoinedComputedGroupKeyOccurrence(k) => k.item,
+    };
+    Some(ast.get(item).span.clone())
 }
 
 /// `port.field.effective_nullability` of a source port.
@@ -4493,17 +4541,20 @@ fn verify(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<bool> {
         return Ok(false);
     };
     let values = _Values::new(ast, plan);
-    let expected = if let Some(stages) = relations::build(&values, &artifact.contract) {
-        stages.select(plan)
-    } else {
-        if values
-            .chain
-            .as_ref()
-            .is_none_or(|chain| chain.len() != plan.input_uses.len())
-        {
-            return Ok(false);
+    let expected = match relations::build(&values, &artifact.contract) {
+        (Ok(stages), settled) if settled || !_Rules::one_stage(ast, artifact, plan)? => {
+            stages.select(plan)
         }
-        _expected_ast(ast, plan)?
+        _ => {
+            if values
+                .chain
+                .as_ref()
+                .is_none_or(|chain| chain.len() != plan.input_uses.len())
+            {
+                return Ok(false);
+            }
+            _expected_ast(ast, plan)?
+        }
     };
     let written = (artifact.sql.clone(), artifact.tokens.clone());
     if !select_eq(&artifact.ast, &expected)

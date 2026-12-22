@@ -1857,9 +1857,10 @@ short:
   sum that overflows during accumulation or in the final result, or a
   statement beyond the memory limit, `PIE-R3009` for a cancellation, `PIE-R3001` for the
   deadline) and no DuckDB message. A non-finite `Float` result of `+`, `-`,
-  `*` or a guarded aggregate fails with `PIE-R3003` and the detail
-  `DUCKDB_FLOAT_OVERFLOW`. A product of two non-zero values that rounds to 0
-  fails with `DUCKDB_FLOAT_UNDERFLOW`. The failure's text is that of any
+  `*`, `/` or a guarded aggregate fails with `PIE-R3003` and the detail
+  `DUCKDB_FLOAT_OVERFLOW`. A product of two non-zero values, or a quotient of
+  a non-zero value, that rounds to 0 fails with `DUCKDB_FLOAT_UNDERFLOW`, and
+  a `/` by zero with `DUCKDB_FLOAT_DIVISION_BY_ZERO`. The failure's text is that of any
   `PIE-R3003`, and the hint for an underflow, to compute with `Int` or scale
   the values, is in the
   [route's arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic). A result

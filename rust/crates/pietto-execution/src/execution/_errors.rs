@@ -397,7 +397,9 @@ const VIEW_SOURCE_ERROR: (&str, &str) = (
 /// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB `Float` operation's error, keyed
 /// by its exception class name and `args` (a batch read raises it as `OSError`).
 fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
-    use pietto_emit::_project::project_duckdb_sql::{FLOAT_OVERFLOW, FLOAT_UNDERFLOW};
+    use pietto_emit::_project::project_duckdb_sql::{
+        FLOAT_OVERFLOW, FLOAT_QUOTIENT_UNDERFLOW, FLOAT_UNDERFLOW, FLOAT_ZERO_DIVISOR,
+    };
     if !matches!(name, "InvalidInputException" | "OSError") {
         return None;
     }
@@ -405,8 +407,10 @@ fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     let text = text.strip_prefix("Invalid Input Error: ")?;
     if text == FLOAT_OVERFLOW {
         Some("DUCKDB_FLOAT_OVERFLOW")
-    } else if text == FLOAT_UNDERFLOW {
+    } else if text == FLOAT_UNDERFLOW || text == FLOAT_QUOTIENT_UNDERFLOW {
         Some("DUCKDB_FLOAT_UNDERFLOW")
+    } else if text == FLOAT_ZERO_DIVISOR {
+        Some("DUCKDB_FLOAT_DIVISION_BY_ZERO")
     } else {
         None
     }

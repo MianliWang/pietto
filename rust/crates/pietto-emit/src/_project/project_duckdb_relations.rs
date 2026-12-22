@@ -272,14 +272,74 @@ impl DuckDBStages {
     }
 }
 
+/// Why a staged statement is refused: the rule of the clause that holds the refused
+/// node, the node and its location.
+#[derive(Clone)]
+pub(super) struct Refusal {
+    pub(super) rule: f64,
+    pub(super) detail: &'static str,
+    pub(super) subject: IdRef,
+    pub(super) location: Option<Span>,
+}
+impl Refusal {
+    fn new(rule: f64, subject: &IdRef, location: Option<Span>) -> Self {
+        let detail = match (rule * 10.0).round() as u32 {
+            70 => "duckdb_projection_not_admitted",
+            71 => "duckdb_aggregate_not_admitted",
+            72 => "duckdb_grouping_not_admitted",
+            80 => "duckdb_filter_not_admitted",
+            81 => "duckdb_order_not_admitted",
+            82 => "duckdb_text_literal_nul_not_admitted",
+            160 => "generated_structure_limit",
+            _ => "duckdb_relation_shape_not_admitted",
+        };
+        Self {
+            rule,
+            detail,
+            subject: subject.clone(),
+            location,
+        }
+    }
+}
+
 struct Builder<'a> {
     values: &'a _Values<'a>,
     slots: HashMap<IdRef, Slot>,
     tables: HashMap<IdRef, String>,
     statement: DuckDBStages,
     ctes: usize,
+    // The clause being built, and the first node refused in it.
+    clause: Option<Refusal>,
+    refused: Option<Refusal>,
+    // A form beyond the first staged set: lists, calls, typed literals, a None branch,
+    // Decimal and Float arithmetic. A single query that takes one keeps its one-stage SQL
+    // when one stage writes it.
+    wider: bool,
+    // A read, since the flag was last cleared, of a Decimal that an earlier block computed.
+    computed: bool,
 }
 impl Builder<'_> {
+    /// Build one clause. A refusal inside it names the clause's rule.
+    fn within<T>(
+        &mut self,
+        rule: f64,
+        subject: &IdRef,
+        location: Option<Span>,
+        build: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        self.clause = Some(Refusal::new(rule, subject, location));
+        let built = build(self);
+        if built.is_some() {
+            self.clause = None;
+            self.refused = None;
+        }
+        built
+    }
+    fn refuse(&mut self, rule: f64, subject: &IdRef, location: Option<Span>) {
+        if self.refused.is_none() {
+            self.refused = Some(Refusal::new(rule, subject, location));
+        }
+    }
     fn part(
         &mut self,
         owner: &IdRef,
@@ -316,6 +376,8 @@ impl Builder<'_> {
     }
     fn read(&mut self, id: &IdRef, subject: &IdRef) -> Option<Shape> {
         let slot = self.slot(id)?;
+        // A staged Decimal with no source field is one that an earlier block computed.
+        self.computed |= slot.shape.tag == "Decimal" && slot.shape.source.is_none();
         self.part(subject, "identifier", "column", slot.name);
         Some(slot.shape)
     }
@@ -334,9 +396,13 @@ impl Builder<'_> {
         let Expr::LiteralExpr(id) = expr else {
             return None;
         };
-        let value = &self.values.ast.get(id).value;
+        let literal = self.values.ast.get(id);
+        let value = &literal.value;
         let val = py_value(value);
         if !literal_holds(&val) {
+            if matches!(value, LiteralValue::Str(text) if text.contains('\0')) {
+                self.refuse(8.2, owner, Some(literal.span.clone()));
+            }
             return None;
         }
         let mut shape = Shape::new(
@@ -364,6 +430,14 @@ impl Builder<'_> {
         let start = self.statement.code.len();
         self.syntax(id, prefix);
         let input = self.expression(arg, depth + 1)?;
+        if matches!(input.tag.as_str(), "Float" | "Decimal") {
+            // As in one stage: the type, the Decimal shape and the sign of a zero stay.
+            self.wider = true;
+            self.syntax(id, ")");
+            let mut out = Shape::new(&input.tag, input.nullable);
+            out.decimal = input.decimal;
+            return Some(out);
+        }
         if input.tag != "Int" {
             return None;
         }
@@ -379,7 +453,22 @@ impl Builder<'_> {
         }
         Some(out)
     }
+    /// The innermost node that fails is the refused one.
     fn expression(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
+        let shape = self.node(id, depth);
+        if shape.is_none() {
+            let rule = if self.statement.nodes() > MAX_NODES {
+                16.0
+            } else {
+                self.clause.as_ref().map_or(5.0, |c| c.rule)
+            };
+            let node = self.values.expression(id).node();
+            let location = self.values.ast.node(node).span().cloned();
+            self.refuse(rule, id, location);
+        }
+        shape
+    }
+    fn node(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
         if depth > 64 || self.statement.nodes() > MAX_NODES {
             return None;
         }
@@ -440,19 +529,66 @@ impl Builder<'_> {
                 self.read(&field, id)
             }
             E::ProjectSQLComparison(c) => {
-                let op = OPERATORS
-                    .iter()
-                    .find(|(op, _)| *op == ast.get(c.expression).operator)?
-                    .1;
+                let operator = ast.get(c.expression).operator.as_str();
+                if matches!(operator, "like" | "not like") {
+                    let operands = [c.left.clone(), c.right.clone()];
+                    return self.call(id, operator, "Bool", &operands, depth);
+                }
+                let op = OPERATORS.iter().find(|(op, _)| *op == operator)?.1;
                 self.syntax(id, "(");
-                let l = self.expression(&c.left, depth + 1)?;
+                let left = self.statement.code.len();
+                let mut l = self.expression(&c.left, depth + 1)?;
+                let middle = self.statement.code.len();
                 self.syntax(id, &format!(" {op} "));
-                let r = self.expression(&c.right, depth + 1)?;
+                let right = self.statement.code.len();
+                let mut r = self.expression(&c.right, depth + 1)?;
+                if !l.compatible(&r) {
+                    let end = self.statement.code.len();
+                    if let Some(typed) = self.typed(&c.right, right..end, &l, &mut carrier(&l)) {
+                        r = typed;
+                    } else if let Some(typed) =
+                        self.typed(&c.left, left..middle, &r, &mut carrier(&r))
+                    {
+                        l = typed;
+                    }
+                }
                 self.syntax(id, ")");
                 if !l.compatible(&r) || data_column(&l.tag) {
                     return None;
                 }
                 Some(Shape::new("Bool", l.nullable || r.nullable))
+            }
+            E::ProjectSQLBetween(b) => {
+                self.wider = true;
+                self.syntax(id, "(");
+                let value = self.expression(&b.value, depth + 1)?;
+                let mut width = carrier(&value);
+                let (mut nullable, mut typed) = (value.nullable, false);
+                for (i, bound) in [&b.lower, &b.upper].into_iter().enumerate() {
+                    self.syntax(id, if i == 0 { " BETWEEN " } else { " AND " });
+                    let shape = self.option(bound, &value, &mut width, depth)?;
+                    nullable |= shape.as_ref().is_none_or(|s| s.nullable);
+                    typed |= shape.is_some();
+                }
+                self.syntax(id, ")");
+                (typed && !data_column(&value.tag)).then(|| Shape::new("Bool", nullable))
+            }
+            E::ProjectSQLMembership(m) if !m.options.is_empty() => {
+                self.wider = true;
+                self.syntax(id, "(");
+                let value = self.expression(&m.value, depth + 1)?;
+                let negated = ast.get(m.expression).negated;
+                self.syntax(id, if negated { " NOT IN (" } else { " IN (" });
+                let mut width = carrier(&value);
+                let (mut nullable, mut typed) = (value.nullable, false);
+                for (i, option) in m.options.iter().enumerate() {
+                    self.comma(id, i);
+                    let shape = self.option(option, &value, &mut width, depth)?;
+                    nullable |= shape.as_ref().is_none_or(|s| s.nullable);
+                    typed |= shape.is_some();
+                }
+                self.syntax(id, "))");
+                (typed && !data_column(&value.tag)).then(|| Shape::new("Bool", nullable))
             }
             E::ProjectSQLConditional(c) => {
                 // Two-argument min/max are conditionals. Keep the first value
@@ -462,10 +598,19 @@ impl Builder<'_> {
                     return None;
                 }
                 self.syntax(id, " THEN ");
-                let yes = self.expression(&c.when_true, depth + 1)?;
+                let yes = self.branch(&c.when_true, depth)?;
                 self.syntax(id, " ELSE ");
-                let no = self.expression(&c.when_false, depth + 1)?;
+                let no = self.branch(&c.when_false, depth)?;
                 self.syntax(id, " END");
+                // A None branch takes the other branch's type, as in one stage.
+                let (yes, no) = match (yes, no) {
+                    (Some(yes), Some(no)) => (yes, no),
+                    (Some(mut one), None) | (None, Some(mut one)) => {
+                        one.nullable = true;
+                        (one.clone(), one)
+                    }
+                    (None, None) => return None,
+                };
                 if !yes.compatible(&no) || data_column(&yes.tag) {
                     return None;
                 }
@@ -481,12 +626,15 @@ impl Builder<'_> {
                 let tag = c.value_type.resolved_type.name.as_str();
                 let args = &c.arguments;
                 if name == "abs"
-                    && tag == "Int"
+                    && matches!(tag, "Int" | "Float" | "Decimal")
                     && let [arg] = args.as_slice()
                 {
                     return self.int_unary(id, arg, depth, "abs");
                 }
-                let (open, separator, close) = sql::calendar_form(name, args.len(), tag)?;
+                let Some((open, separator, close)) = sql::calendar_form(name, args.len(), tag)
+                else {
+                    return self.call(id, name, tag, args, depth);
+                };
                 self.syntax(id, open);
                 let first = self.expression(&args[0], depth + 1)?;
                 let mut out = Shape::new(tag, first.nullable);
@@ -539,12 +687,14 @@ impl Builder<'_> {
                 Some(out)
             }
             E::ProjectSQLBinary(b) => {
+                let tag = e.value_type().resolved_type.name.as_str();
                 let op = match ast.get(b.expression).operator.as_str() {
                     "and" => " AND ",
                     "or" => " OR ",
                     "+" => " + ",
                     "-" => " - ",
                     "*" => " * ",
+                    "/" if tag == "Float" => " / ",
                     "/" => " // ",
                     "%" => " % ",
                     _ => return None,
@@ -555,6 +705,12 @@ impl Builder<'_> {
                 let middle = self.statement.code.len();
                 self.syntax(id, op);
                 let r = self.expression(&b.right, depth + 1)?;
+                if tag == "Decimal" {
+                    return self.exact(id, op, start, middle, &l, &r);
+                }
+                if tag == "Float" && l.tag == "Float" && r.tag == "Float" {
+                    return self.float(id, op, start, middle, l.nullable || r.nullable);
+                }
                 if !l.compatible(&r) {
                     return None;
                 }
@@ -613,8 +769,278 @@ impl Builder<'_> {
                 );
                 Some(Shape::new("Bool", false))
             }
+            E::ProjectSQLCast(c) => {
+                let tag = c.value_type.resolved_type.name.as_str();
+                self.call(id, "cast", tag, std::slice::from_ref(&c.value), depth)
+            }
             _ => None,
         }
+    }
+    /// A literal beside a `Date`, `Timestamp` or `Decimal` value takes its type, as in
+    /// one stage (`_Values::constant`): a `Text` literal its civil spelling, a number the
+    /// exact decimal it writes. Its fragments are replaced; `width` collects the common
+    /// Decimal carrier, which must fit 38 digits.
+    fn typed(
+        &mut self,
+        id: &IdRef,
+        written: std::ops::Range<usize>,
+        against: &Shape,
+        width: &mut (i64, i64),
+    ) -> Option<Shape> {
+        let kind = match (against.tag.as_str(), against.decimal) {
+            ("Decimal", Some((p, s))) => FieldKind::Decimal(p, s),
+            ("Date" | "Timestamp", _) => FieldKind::Name(against.tag.clone()),
+            _ => return None,
+        };
+        let constant = self.values.constant(id, &mut IndexMap::new(), Some(&kind));
+        let Ok(Some((Constant::DuckDBLiteral(literal), found))) = constant else {
+            return None;
+        };
+        if found != kind || !literal_holds(&literal.value) {
+            return None;
+        }
+        if let PyValue::Decimal(value) = &literal.value {
+            let (p, s) = literal_decimal(value);
+            *width = (width.0.max(p - s), width.1.max(s));
+            if width.0 + width.1 > MAX_PRECISION {
+                return None;
+            }
+        }
+        let (start, text, end) = sql::_literal(&literal.value);
+        let fragment = Fragment {
+            text: format!("{start}{text}{end}"),
+            kind: "literal",
+            role: "literal",
+            owner: id.clone(),
+        };
+        self.statement.code.splice(written, [fragment]);
+        self.wider = true;
+        let mut shape = Shape::new(&against.tag, false);
+        shape.decimal = against.decimal;
+        Some(shape)
+    }
+    /// An `in` option or a chain bound: a None, or a value of the tested value's type.
+    fn option(
+        &mut self,
+        id: &IdRef,
+        value: &Shape,
+        width: &mut (i64, i64),
+        depth: usize,
+    ) -> Option<Option<Shape>> {
+        if null_literal(self.values, id) {
+            self.part(id, "literal", "literal", "NULL");
+            return Some(None);
+        }
+        let start = self.statement.code.len();
+        let shape = self.expression(id, depth + 1)?;
+        if shape.compatible(value) {
+            return Some(Some(shape));
+        }
+        let end = self.statement.code.len();
+        self.typed(id, start..end, value, width).map(Some)
+    }
+    /// A conditional's branch: a None, or a value.
+    fn branch(&mut self, id: &IdRef, depth: usize) -> Option<Option<Shape>> {
+        if null_literal(self.values, id) {
+            self.wider = true;
+            self.part(id, "literal", "literal", "NULL");
+            return Some(None);
+        }
+        self.expression(id, depth + 1).map(Some)
+    }
+    fn copy(&mut self, fragments: &[Fragment]) {
+        for f in fragments {
+            if self.statement.nodes() <= MAX_NODES {
+                self.statement.code.push(f.clone());
+            }
+        }
+    }
+    /// One call of the single-stage table over staged operands: the spellings of
+    /// `DuckDBComputed::scalar_form` and the argument rules of `scalar_types`.
+    fn call(
+        &mut self,
+        id: &IdRef,
+        operator: &str,
+        tag: &str,
+        args: &[IdRef],
+        depth: usize,
+    ) -> Option<Shape> {
+        self.wider = true;
+        let values = self.values;
+        let (mut operands, mut kinds, mut nulls, mut written) = (vec![], vec![], vec![], vec![]);
+        let mut decimal = None;
+        for arg in args {
+            let start = self.statement.code.len();
+            if null_literal(values, arg) {
+                self.part(arg, "literal", "literal", "NULL");
+                operands.push(Term::DuckDBLiteral(Arc::new(DuckDBLiteral {
+                    value: PyValue::None,
+                })));
+                kinds.push(None);
+                nulls.push(true);
+            } else {
+                let shape = self.expression(arg, depth + 1)?;
+                // The table reads literal arguments, signed ones too, such as
+                // substr's start or round's digits.
+                operands.push(match values.constant(arg, &mut IndexMap::new(), None) {
+                    Ok(Some((Constant::DuckDBLiteral(literal), _))) => Term::DuckDBLiteral(literal),
+                    _ => Term::DuckDBRead(Arc::new(DuckDBRead {
+                        field: None,
+                        function: None,
+                        extra_fields: Vec::new(),
+                    })),
+                });
+                kinds.push(Some(match shape.decimal {
+                    Some((p, s)) => FieldKind::Decimal(p, s),
+                    None => FieldKind::Name(shape.tag.clone()),
+                }));
+                nulls.push(shape.nullable);
+                decimal = decimal.or(shape.decimal);
+            }
+            written.push(self.statement.code.split_off(start));
+        }
+        let node = DuckDBComputed {
+            decimal_inputs: match (operator, kinds.first()) {
+                ("round", Some(Some(FieldKind::Decimal(p, s)))) => vec![(*p, *s)],
+                _ => Vec::new(),
+            },
+            operator: operator.to_owned(),
+            operands,
+            tag: tag.to_owned(),
+        };
+        let (open, separator, close) = node.scalar_form()?;
+        if !scalar_types(&node, &kinds) {
+            return None;
+        }
+        if !open.is_empty() {
+            self.syntax(id, open);
+        }
+        for (i, fragments) in written.iter().enumerate() {
+            if i > 0 && !separator.is_empty() {
+                self.syntax(id, separator);
+            }
+            if operator == "lpad"
+                && i == 1
+                && let Some(first) = written.first()
+            {
+                // SQL lpad shortens a longer value: pad to the greater length.
+                self.syntax(id, "CAST(greatest(length(");
+                self.copy(first);
+                self.syntax(id, "), ");
+                self.copy(fragments);
+                self.syntax(id, ") AS INTEGER)");
+            } else {
+                self.copy(fragments);
+            }
+        }
+        if !close.is_empty() {
+            self.syntax(id, close);
+        }
+        let nullable = match operator {
+            "same_value" | "now" => false,
+            "nullif" => true,
+            "coalesce" => nulls.iter().all(|n| *n),
+            _ => nulls.iter().any(|n| *n),
+        };
+        let mut out = Shape::new(tag, nullable);
+        if tag == "Decimal" {
+            out.decimal = node.rounded_decimal().or(decimal);
+        }
+        if operator == "sign" {
+            out.bounds = Some((-1, 1));
+        }
+        Some(out)
+    }
+    /// Decimal `+`, `-` and `*` as one stage writes them: each operand widened to 38
+    /// digits at its own scale, the result cast to its proved shape; an `Int` is (19, 0).
+    fn exact(
+        &mut self,
+        id: &IdRef,
+        op: &str,
+        start: usize,
+        middle: usize,
+        l: &Shape,
+        r: &Shape,
+    ) -> Option<Shape> {
+        self.wider = true;
+        let input = |s: &Shape| match s.tag.as_str() {
+            "Decimal" => s.decimal,
+            "Int" => Some((19, 0)),
+            _ => None,
+        };
+        let inputs = [input(l)?, input(r)?];
+        if l.tag != "Decimal" && r.tag != "Decimal" {
+            return None;
+        }
+        let result = sql::decimal_result(op.trim(), &inputs)?;
+        self.statement.code.get_mut(start)?.text = "CAST(CAST(".into();
+        self.statement.code.get_mut(middle)?.text =
+            format!(" AS DECIMAL(38,{})){op}CAST(", inputs[0].1);
+        let close = format!(
+            " AS DECIMAL(38,{})) AS DECIMAL{})",
+            inputs[1].1,
+            sql::_pair(&result)
+        );
+        self.syntax(id, &close);
+        let mut out = Shape::new("Decimal", l.nullable || r.nullable);
+        out.decimal = Some(result);
+        Some(out)
+    }
+    /// Float `+`, `-`, `*` and `/` with the checks of one stage, so that a result outside
+    /// binary64, a product or quotient of non-zero values that rounds to 0 and a zero
+    /// divisor fail the statement where PostgreSQL's float8 operators fail it.
+    fn float(
+        &mut self,
+        id: &IdRef,
+        op: &str,
+        start: usize,
+        middle: usize,
+        nullable: bool,
+    ) -> Option<Shape> {
+        if !matches!(op, " + " | " - " | " * " | " / ") {
+            return None;
+        }
+        self.wider = true;
+        self.syntax(id, ")");
+        let value = self.statement.code.split_off(start);
+        let split = middle - start;
+        let left = value.get(1..split)?.to_vec();
+        let right = value.get(split + 1..value.len() - 1)?.to_vec();
+        let error = |text: &str| format!(" THEN error({})", sql::_text(text));
+        if op == " / " {
+            self.syntax(id, "CASE WHEN ");
+            self.copy(&right);
+            self.syntax(id, " = 0 AND ");
+            self.copy(&left);
+            self.syntax(
+                id,
+                &format!(" IS NOT NULL{} WHEN isinf(", error(sql::FLOAT_ZERO_DIVISOR)),
+            );
+        } else {
+            self.syntax(id, "CASE WHEN isinf(");
+        }
+        self.copy(&value);
+        self.syntax(id, &format!("){}", error(sql::FLOAT_OVERFLOW)));
+        if matches!(op, " * " | " / ") {
+            self.syntax(id, " WHEN ");
+            self.copy(&value);
+            self.syntax(id, " = 0 AND ");
+            self.copy(&left);
+            if op == " * " {
+                self.syntax(id, " <> 0 AND ");
+                self.copy(&right);
+                self.syntax(id, &format!(" <> 0{}", error(sql::FLOAT_UNDERFLOW)));
+            } else {
+                self.syntax(
+                    id,
+                    &format!(" <> 0{}", error(sql::FLOAT_QUOTIENT_UNDERFLOW)),
+                );
+            }
+        }
+        self.syntax(id, " ELSE ");
+        self.copy(&value);
+        self.syntax(id, " END");
+        Some(Shape::new("Float", nullable))
     }
     fn window(&mut self, w: &ProjectSQLWindow) -> Option<Shape> {
         let values = self.values;
@@ -729,7 +1155,7 @@ impl Builder<'_> {
         if let Some(value) = value_shape {
             result.source = value.source;
             if name == "sum" && tag == "Decimal" {
-                if !self.values.single_decimal_input() {
+                if !self.values.single_decimal_input() || value.source.is_none() {
                     return None;
                 }
                 result.decimal = Some((38, value.decimal?.1));
@@ -885,14 +1311,16 @@ impl Builder<'_> {
             .iter()
             .find(|w| w.r#ref == *source && w.block == b.r#ref && w.result == *out)
         {
-            return self.window(w);
+            let site = Some(v.ast.get(w.authored).span.clone());
+            return self.within(5.0, &w.r#ref, site, |s| s.window(w));
         }
         if let Some(a) = p
             .aggregates
             .iter()
             .find(|a| a.r#ref == *source && a.result == *out)
         {
-            return self.aggregate(a);
+            let site = Some(v.ast.get(aggregate_call(v.ast, &a.source)).span.clone());
+            return self.within(7.1, &a.r#ref, site, |s| s.aggregate(a));
         }
         if let Some(k) = p
             .group_keys
@@ -906,7 +1334,12 @@ impl Builder<'_> {
             .iter()
             .find(|l| l.port == *out && l.expression == *source)
         {
-            return self.expression(&l.expression, 0);
+            let site = v
+                .ast
+                .node(v.expression(&l.expression).node())
+                .span()
+                .cloned();
+            return self.within(7.0, &l.r#ref, site, |s| s.expression(&l.expression, 0));
         }
         self.read(source, out)
     }
@@ -915,17 +1348,18 @@ impl Builder<'_> {
         let p = &v.plan;
         if let Some(row) = p.projections.iter().find(|row| row.export == *out) {
             let start = self.statement.code.len();
-            let shape = self.expression(&row.expression, 0)?;
-            // A nested constant is still a constant. The flat projection rule
-            // requires an input, even in the company of other expressions.
-            if !staged_inputs(p)
-                && p.expression_block_uses.is_empty()
-                && !self.statement.code[start..]
-                    .iter()
-                    .any(|part| part.role == "column")
-            {
-                return None;
-            }
+            let site = projection_site_span(v.ast, &row.site);
+            let shape = self.within(7.0, &row.r#ref, site, |s| {
+                let shape = s.expression(&row.expression, 0)?;
+                // A nested constant is still a constant. The flat projection rule
+                // requires an input, even in the company of other expressions.
+                (staged_inputs(p)
+                    || !p.expression_block_uses.is_empty()
+                    || s.statement.code[start..]
+                        .iter()
+                        .any(|part| part.role == "column"))
+                .then_some(shape)
+            })?;
             let input = row
                 .input_port
                 .clone()
@@ -1377,9 +1811,9 @@ impl Builder<'_> {
                 return None;
             }
             self.part(&f.r#ref, "syntax", "where", " WHERE ");
-            if self.expression(&f.predicate, 0)?.tag != "Bool" {
-                return None;
-            }
+            self.within(8.0, &f.r#ref, filter_site_span(v.ast, f), |s| {
+                (s.expression(&f.predicate, 0)?.tag == "Bool").then_some(())
+            })?;
         }
         for a in p.aggregations.iter().filter(|a| a.block == *id) {
             for (i, key) in a.keys.iter().enumerate() {
@@ -1389,9 +1823,9 @@ impl Builder<'_> {
                     self.syntax(id, ", ");
                 }
                 let k = p.group_keys.iter().find(|k| k.r#ref == *key)?;
-                if data_column(&self.read(&k.input, key)?.tag) {
-                    return None;
-                }
+                self.within(7.2, key, group_key_site(v.ast, k), |s| {
+                    (!data_column(&s.read(&k.input, key)?.tag)).then_some(())
+                })?;
             }
         }
         if projection {
@@ -1428,73 +1862,79 @@ impl Builder<'_> {
                     for (i, id) in order.items.iter().enumerate() {
                         self.comma(id, i);
                         let item = p.order_items.iter().find(|x| x.r#ref == *id)?;
-                        let root = v.roots.get(&item.expression)?;
-                        let operation = bound_int_key(v.ast, p, item);
-                        let u = match operation {
-                            Some((_, usage)) => usage,
-                            None if root.r#ref == item.value && root.operands.is_empty() => {
-                                v.uses.get(root.r#use.as_ref()?)?
+                        let site = Some(v.ast.get(item.source.item).span.clone());
+                        self.within(8.1, id, site, |s| {
+                            let root = v.roots.get(&item.expression)?;
+                            let operation = bound_int_key(v.ast, p, item);
+                            let u = match operation {
+                                Some((_, usage)) => usage,
+                                None if root.r#ref == item.value && root.operands.is_empty() => {
+                                    v.uses.get(root.r#use.as_ref()?)?
+                                }
+                                _ => return None,
+                            };
+                            let mut ends = Vec::new();
+                            for port in &u.ports {
+                                let mut port = port;
+                                for _ in 0..v.results.len() {
+                                    let Some(r) = v.results.get(port) else {
+                                        break;
+                                    };
+                                    port = &r.source;
+                                }
+                                if v.results.contains_key(port) {
+                                    return None;
+                                }
+                                ends.push(port);
                             }
-                            _ => return None,
-                        };
-                        let mut ends = Vec::new();
-                        for port in &u.ports {
-                            let mut port = port;
-                            for _ in 0..v.results.len() {
-                                let Some(r) = v.results.get(port) else {
-                                    break;
-                                };
-                                port = &r.source;
-                            }
-                            if v.results.contains_key(port) {
+                            let end = *ends.first()?;
+                            if !ends.iter().all(|f| *f == end) {
                                 return None;
                             }
-                            ends.push(port);
-                        }
-                        let end = *ends.first()?;
-                        if !ends.iter().all(|f| *f == end) {
-                            return None;
-                        }
-                        if let Some((op, _)) = operation {
-                            self.syntax(
-                                id,
-                                match op {
-                                    IntKey::Negate => "CAST(-CAST(",
-                                    IntKey::Binary(..) => "CAST(CAST(",
-                                },
-                            );
-                            self.syntax(id, "\"r\".");
-                            if self.read(end, id)?.tag != "Int" {
-                                return None;
-                            }
-                            self.syntax(id, " AS HUGEINT)");
-                            if let IntKey::Binary(op, amount) = op {
-                                self.syntax(id, &format!(" {op} "));
-                                self.part(
+                            if let Some((op, _)) = operation {
+                                s.syntax(
                                     id,
-                                    "literal",
-                                    "literal",
-                                    format!("CAST({amount} AS BIGINT)"),
+                                    match op {
+                                        IntKey::Negate => "CAST(-CAST(",
+                                        IntKey::Binary(..) => "CAST(CAST(",
+                                    },
                                 );
+                                s.syntax(id, "\"r\".");
+                                if s.read(end, id)?.tag != "Int" {
+                                    return None;
+                                }
+                                s.syntax(id, " AS HUGEINT)");
+                                if let IntKey::Binary(op, amount) = op {
+                                    s.syntax(id, &format!(" {op} "));
+                                    s.part(
+                                        id,
+                                        "literal",
+                                        "literal",
+                                        format!("CAST({amount} AS BIGINT)"),
+                                    );
+                                }
+                                s.syntax(id, " AS BIGINT)");
+                            } else if let Some(n) = selected.iter().position(|x| x == end) {
+                                s.part(id, "literal", "order_key", (n + 1).to_string());
+                            } else {
+                                if ordered.len() != kinds.len() {
+                                    return None;
+                                }
+                                s.syntax(id, "\"r\".");
+                                if data_column(&s.read(end, id)?.tag) {
+                                    return None;
+                                }
                             }
-                            self.syntax(id, " AS BIGINT)");
-                        } else if let Some(n) = selected.iter().position(|s| s == end) {
-                            self.part(id, "literal", "order_key", (n + 1).to_string());
-                        } else {
-                            if ordered.len() != kinds.len() {
-                                return None;
-                            }
-                            self.syntax(id, "\"r\".");
-                            if data_column(&self.read(end, id)?.tag) {
-                                return None;
-                            }
-                        }
-                        self.part(
-                            id,
-                            "syntax",
-                            "order_direction",
-                            sql::DIRECTIONS[usize::from(item.source.direction.value() == "desc")].1,
-                        );
+                            s.part(
+                                id,
+                                "syntax",
+                                "order_direction",
+                                sql::DIRECTIONS
+                                    [usize::from(item.source.direction.value() == "desc")]
+                                .1,
+                            );
+                            Some(())
+                        })?;
                     }
                 }
                 "limit" => {
@@ -1644,6 +2084,7 @@ impl Builder<'_> {
         }
         for (i, key) in args.iter().enumerate() {
             self.comma(id, i);
+            self.computed = false;
             let shape = self.expression(key, 0)?;
             if i == 0 {
                 result.source = shape.source;
@@ -1656,8 +2097,10 @@ impl Builder<'_> {
                 "sum"
                     if tag == shape.tag && matches!(tag.as_str(), "Float" | "Int" | "Decimal") =>
                 {
+                    // A Decimal sum reads one source, and no Decimal that an earlier block
+                    // computed; it may compute its own argument.
                     if tag == "Decimal" {
-                        if !self.values.single_decimal_input() {
+                        if !self.values.single_decimal_input() || self.computed {
                             return None;
                         }
                         result.decimal = Some((38, shape.decimal?.1));
@@ -1694,6 +2137,16 @@ impl Builder<'_> {
         Some(result)
     }
 }
+fn null_literal(values: &_Values<'_>, id: &Ref) -> bool {
+    matches!(values.expression(id), E::ProjectSQLLiteral(l)
+        if matches!(values.ast.get(l.expression).value, LiteralValue::None))
+}
+
+/// The whole and fractional digits of a value's Decimal carrier.
+fn carrier(shape: &Shape) -> (i64, i64) {
+    shape.decimal.map_or((0, 0), |(p, s)| (p - s, s))
+}
+
 pub(super) fn aggregate_name(ast: &Ast, aggregate: &ProjectSQLAggregate) -> String {
     use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
 
@@ -1907,7 +2360,22 @@ fn checked_row(values: &_Values<'_>) -> bool {
     })
 }
 
-pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<Arc<DuckDBStages>> {
+// A Float quotient always needs a stage: one stage writes no Float `/`.
+fn float_division(values: &_Values<'_>) -> bool {
+    values.plan.expressions.iter().any(|e| {
+        matches!(e, E::ProjectSQLBinary(b) if values.ast.get(b.expression).operator == "/")
+            && e.value_type().resolved_type.name == "Float"
+    })
+}
+
+/// The staged statement, or why it is refused (`None` leaves the statement to the
+/// one-stage rules), and whether that stands without asking the one-stage rules first:
+/// they refuse every statement of more than one query, and a single query keeps stages
+/// that take only the first staged forms.
+pub(super) fn build(
+    values: &_Values<'_>,
+    contract: &DuckDBContract,
+) -> (Result<Arc<DuckDBStages>, Option<Refusal>>, bool) {
     let plan = &values.plan;
     if !plan.parameters.is_empty()
         || (!plan.joins.is_empty() && !staged_inputs(plan))
@@ -1920,7 +2388,7 @@ pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<A
         || !plan.literal_slots.is_empty()
         || !plan.bind_uses.is_empty()
     {
-        return None;
+        return (Err(None), false);
     }
     let defs: Vec<_> = plan
         .bindings
@@ -1928,23 +2396,27 @@ pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<A
         .iter()
         .filter(|d| !is_source_definition(d))
         .collect();
-    if defs.len() <= 1
-        && plan.expression_block_uses.is_empty()
-        && plan.values_bodies.is_empty()
-        && plan.set_bodies.is_empty()
-        && plan.windows.is_empty()
-        && plan
+    // Why the first staged path took a statement. A `let` value and a Float quotient, of
+    // which one stage writes neither, came later.
+    let first = defs.len() > 1
+        || !plan.expression_block_uses.is_empty()
+        || !plan.values_bodies.is_empty()
+        || !plan.set_bodies.is_empty()
+        || !plan.windows.is_empty()
+        || plan
             .aggregates
             .iter()
-            .all(|a| values.aggregate(a).is_some())
-        && !composed_projection(values)
-        && !checked_row(values)
-    {
-        return None;
+            .any(|a| values.aggregate(a).is_none())
+        || composed_projection(values)
+        || checked_row(values);
+    if !first && plan.let_values.is_empty() && !float_division(values) {
+        return (Err(None), false);
     }
-    let selected = &plan.exports.first()?.owner;
-    if defs.last()?.r#ref != *selected || !covered(plan) {
-        return None;
+    let Some(selected) = plan.exports.first().map(|e| &e.owner) else {
+        return (Err(None), false);
+    };
+    if defs.last().is_none_or(|d| d.r#ref != *selected) || !covered(plan) {
+        return (Err(None), false);
     }
     let mut builder = Builder {
         values,
@@ -1957,100 +2429,126 @@ pub(super) fn build(values: &_Values<'_>, contract: &DuckDBContract) -> Option<A
             fields: values.width,
         },
         ctes: 0,
+        clause: None,
+        refused: None,
+        wider: false,
+        computed: false,
     };
-    let bounds = _bounds(contract, values);
-    for (i, (_, s, ports)) in values.chain.as_ref()?.iter().enumerate() {
-        builder.tables.insert(
-            s.r#ref.clone(),
-            format!("temp.main.{}", sql::_quoted(&sql::relation(i as i64))),
-        );
-        for port in ports {
-            let n = values.number(port);
-            let mut shape = Shape::new(
-                &_type_name(port)?,
-                port_nullability(port) == ProjectRowFieldNullability::Nullable,
-            );
-            if !TYPES.contains(&shape.tag.as_str()) {
-                return None;
-            }
-            if shape.tag == "Decimal" {
-                shape.decimal = Some(_decimal(values.ast, plan, port)?);
-            }
-            shape.source = Some(n);
-            shape.source_domain = true;
-            shape.bounds = bounds.get(&n).copied();
-            builder.slots.insert(
-                port.r#ref().clone(),
-                Slot {
-                    name: format!("\"c{n}\""),
-                    shape,
-                },
-            );
+    let built = builder.definitions(contract, &defs, selected);
+    match built {
+        Some(()) if builder.statement.columns.len() == plan.exports.len() => {
+            let settled = defs.len() > 1 || (first && !builder.wider);
+            (Ok(Arc::new(builder.statement)), settled)
         }
+        _ => (Err(builder.refused.or(builder.clause)), defs.len() > 1),
     }
-    let mut remaining = plan.blocks.iter().peekable();
-    let mut sets = plan.set_bodies.iter().peekable();
-    let mut literals = plan.values_bodies.iter().peekable();
-    let mut joins = plan.joins.iter().peekable();
-    for def in defs {
-        let last = def.r#ref == *selected;
-        if literals.next_if(|s| s.definition == def.r#ref).is_some() {
-            if plan
-                .result_boundaries
-                .iter()
-                .any(|b| b.definition == def.r#ref)
-            {
-                return None;
-            }
-            builder.values_body(def, last)?;
-            continue;
-        }
-        if sets.next_if(|s| s.definition == def.r#ref).is_some() {
-            if plan
-                .result_boundaries
-                .iter()
-                .any(|b| b.definition == def.r#ref && b.kind.value() == "distinct")
-            {
-                return None;
-            }
-            builder.set(def, last)?;
-            continue;
-        }
-        let mut predecessor = None;
-        while let Some(join) = joins.next_if(|j| j.definition == def.r#ref) {
-            if values.inputs.get(&join.inputs.0)?.predecessor.as_ref() != predecessor {
-                return None;
-            }
-            builder.join(join)?;
-            predecessor = Some(&join.r#ref);
-        }
-        loop {
-            let block = remaining.next_if(|b| b.definition == def.r#ref)?;
-            if let Some(previous) = predecessor {
-                if &block.predecessor != previous {
+}
+
+impl Builder<'_> {
+    fn definitions(
+        &mut self,
+        contract: &DuckDBContract,
+        defs: &[&Arc<ProjectSQLDefinition>],
+        selected: &IdRef,
+    ) -> Option<()> {
+        let values = self.values;
+        let plan = &values.plan;
+        let builder = self;
+        let bounds = _bounds(contract, values);
+        for (i, (_, s, ports)) in values.chain.as_ref()?.iter().enumerate() {
+            builder.tables.insert(
+                s.r#ref.clone(),
+                format!("temp.main.{}", sql::_quoted(&sql::relation(i as i64))),
+            );
+            for port in ports {
+                let n = values.number(port);
+                let mut shape = Shape::new(
+                    &_type_name(port)?,
+                    port_nullability(port) == ProjectRowFieldNullability::Nullable,
+                );
+                if !TYPES.contains(&shape.tag.as_str()) {
                     return None;
                 }
-            } else if !plan
-                .input_uses
-                .iter()
-                .any(|i| i.r#ref == block.predecessor && i.consumer == def.r#ref)
-            {
-                return None;
+                if shape.tag == "Decimal" {
+                    shape.decimal = Some(_decimal(values.ast, plan, port)?);
+                }
+                shape.source = Some(n);
+                shape.source_domain = true;
+                shape.bounds = bounds.get(&n).copied();
+                builder.slots.insert(
+                    port.r#ref().clone(),
+                    Slot {
+                        name: format!("\"c{n}\""),
+                        shape,
+                    },
+                );
             }
-            let projection = block.kind.value() == "projection";
-            builder.block(block, def, last && projection)?;
-            if projection {
-                break;
-            }
-            predecessor = Some(&block.r#ref);
         }
+        let mut remaining = plan.blocks.iter().peekable();
+        let mut sets = plan.set_bodies.iter().peekable();
+        let mut literals = plan.values_bodies.iter().peekable();
+        let mut joins = plan.joins.iter().peekable();
+        for def in defs.iter().copied() {
+            let last = def.r#ref == *selected;
+            if literals.next_if(|s| s.definition == def.r#ref).is_some() {
+                if plan
+                    .result_boundaries
+                    .iter()
+                    .any(|b| b.definition == def.r#ref)
+                {
+                    return None;
+                }
+                builder.values_body(def, last)?;
+                continue;
+            }
+            if sets.next_if(|s| s.definition == def.r#ref).is_some() {
+                if plan
+                    .result_boundaries
+                    .iter()
+                    .any(|b| b.definition == def.r#ref && b.kind.value() == "distinct")
+                {
+                    return None;
+                }
+                builder.set(def, last)?;
+                continue;
+            }
+            let mut predecessor = None;
+            while let Some(join) = joins.next_if(|j| j.definition == def.r#ref) {
+                if values.inputs.get(&join.inputs.0)?.predecessor.as_ref() != predecessor {
+                    return None;
+                }
+                let site = Some(values.ast.get(join.source.source.r#use.clause).span.clone());
+                builder.within(5.0, &join.r#ref, site, |s| s.join(join))?;
+                predecessor = Some(&join.r#ref);
+            }
+            loop {
+                let block = remaining.next_if(|b| b.definition == def.r#ref)?;
+                if let Some(previous) = predecessor {
+                    if &block.predecessor != previous {
+                        return None;
+                    }
+                } else if !plan
+                    .input_uses
+                    .iter()
+                    .any(|i| i.r#ref == block.predecessor && i.consumer == def.r#ref)
+                {
+                    return None;
+                }
+                let projection = block.kind.value() == "projection";
+                builder.block(block, def, last && projection)?;
+                if projection {
+                    break;
+                }
+                predecessor = Some(&block.r#ref);
+            }
+        }
+        if remaining.next().is_some()
+            || sets.next().is_some()
+            || literals.next().is_some()
+            || joins.next().is_some()
+        {
+            return None;
+        }
+        Some(())
     }
-    if remaining.next().is_some()
-        || sets.next().is_some()
-        || literals.next().is_some()
-        || joins.next().is_some()
-    {
-        return None;
-    }
-    (builder.statement.columns.len() == plan.exports.len()).then(|| Arc::new(builder.statement))
 }

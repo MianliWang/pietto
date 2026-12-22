@@ -2319,6 +2319,95 @@ def test_a_float_result_outside_binary64_fails_the_statement(tmp_path: Path) -> 
         assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
 
 
+STAGED_PAIR = """table base:
+    from orders
+    where x is not None
+    select id, a, x, y
+
+table result:
+    from base
+    select:
+        id
+        q = x / y
+        m = (x - y) * x
+        t = x if a > 0 else None
+        c = coalesce(a, -1) * 2
+"""
+
+
+def test_staged_float_quotients_and_products_follow_postgres_float8(
+    tmp_path: Path,
+) -> None:
+    """A staged block divides and multiplies as PostgreSQL's float8 does:
+    Python's binary64 values, and a failure for a zero divisor (22012) and
+    for a result outside binary64 or a non-zero quotient that rounds to 0
+    (22003); a NULL dividend over a zero divisor stays NULL."""
+    pa = _engine()
+    query, table = _pair(pa, tmp_path, STAGED_PAIR)
+    rows = (
+        (1, 3, None, 7.5, 2.0),
+        (2, -1, None, -0.0, 4.0),
+        (3, None, None, 1.5, -0.5),
+        (4, 2, None, 2.0, None),
+        (5, 0, None, None, 0.0),
+    )
+
+    def oracle(id_: int, a: Any, x: Any, y: Any) -> dict[str, Any]:
+        both = x is not None and y is not None
+        return {
+            "id": id_,
+            "q": x / y if both else None,
+            "m": (x - y) * x if both else None,
+            "t": None if a is None or a <= 0 else x,
+            "c": (-1 if a is None else a) * 2,
+        }
+
+    delivered, _ = run(pa, query, table(rows))
+    expected = [oracle(i, a, x, y) for i, a, _, x, y in rows if x is not None]
+    assert bag([{k: _bits(v) for k, v in r.items()} for r in delivered]) == bag(
+        [{k: _bits(v) for k, v in r.items()} for r in expected]
+    )
+    big = sys.float_info.max
+    for x, y, detail in (
+        (1.0, 0.0, "DUCKDB_FLOAT_DIVISION_BY_ZERO"),
+        (0.0, -0.0, "DUCKDB_FLOAT_DIVISION_BY_ZERO"),
+        (big, 0.5, "DUCKDB_FLOAT_OVERFLOW"),
+        (5e-324, 4.0, "DUCKDB_FLOAT_UNDERFLOW"),
+        (1e-200, 1e200, "DUCKDB_FLOAT_UNDERFLOW"),
+    ):
+        failure = _failed(_handle(pa, query, table(((1, 1, 0, x, y),)))).failure
+        assert (failure.code, failure.detail, failure.phase) == (
+            "PIE-R3003",
+            detail,
+            "query",
+        )
+
+
+def test_staged_float_sums_of_expressions_are_checked(tmp_path: Path) -> None:
+    pa = _engine()
+    body = (
+        "table result:\n    from orders\n    group by a\n    select:\n        a\n"
+        "        total = sum(x * y)\n        mean = avg(x - y)\n    order by a\n"
+    )
+    query, table = _pair(pa, tmp_path, body)
+    rows = (
+        (1, 1, 0, 1.5, 2.0),
+        (2, 1, 0, -0.5, 4.0),
+        (3, None, 0, 2.0, None),
+        (4, 2, 0, 0.25, 0.25),
+    )
+    delivered, _ = run(pa, query, table(rows))
+    assert delivered == [
+        {"a": 1, "total": 1.0, "mean": -2.5},
+        {"a": 2, "total": 0.0625, "mean": 0.0},
+        {"a": None, "total": None, "mean": None},
+    ]
+    big = sys.float_info.max
+    rows = ((1, 1, 0, big, 1.0), (2, 1, 0, big, 1.0))
+    failure = _failed(_handle(pa, query, table(rows))).failure
+    assert (failure.code, failure.detail) == ("PIE-R3003", "DUCKDB_FLOAT_OVERFLOW")
+
+
 def test_a_late_failure_keeps_whole_delivered_batches_and_the_route(
     tmp_path: Path,
 ) -> None:

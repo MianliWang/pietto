@@ -160,12 +160,35 @@ the columns of its own inputs by position. A materialized intermediate
 relation preserves a shared computation. A repeated reference gets its
 own binding. The same source, width, node and SQL size limits still apply.
 
-- Integer expressions such as `amount + id` can feed `sum`, `avg`, `count`,
-  `min` or `max` and computed window keys. Each operation must fit signed
-  64 bits. An overflowing input fails even when the final sum would fit.
-  See [Arithmetic](#arithmetic) for the runtime checks.
+- Every block of a staged statement, a JOIN stage, a read of another query,
+  a relation or scalar `let`, a window or a `qualify`, takes the expressions
+  that one stage takes, nested: `in` and `not in` lists, inclusive chains,
+  `like` and `not like`, `coalesce`, `nullif` and the other
+  [scalar expressions](#scalar-expressions), casts of an `Int`, and a
+  conditional with a `None` branch, which takes the other branch's type. A
+  `Text` literal beside a `Date` or `Timestamp` value and a number literal
+  beside a `Decimal` value take that type as the [literals](#admission) row
+  states, within the same 38 digits for all the operands of a list or chain.
+  `Decimal` and `Float` `+`, `-` and `*`, and `Float` `/`, carry the checks of
+  [Arithmetic](#arithmetic) from stage to stage: a Decimal result keeps the
+  shape its operands prove. A statement whose only extra block is a scalar
+  `let`, or that holds a `Float` `/`, is built in stages too. Stages that
+  need one of these forms take a single query only when one stage refuses
+  it, so a single query that one stage writes keeps its SQL, ordered by a
+  selected name or with a nested projection as well.
+- Integer, `Float` and `Decimal` expressions such as `amount + id` or
+  `price * quantity` can feed `sum`, `avg` (`Int` and `Float`),
+  `count`, `min` or `max`, and integer ones computed window keys. Each `Int`
+  operation must fit signed 64 bits. An overflowing input fails even when the
+  final sum would fit. See [Arithmetic](#arithmetic) for the runtime checks.
+  A number literal inside the `Decimal` argument of a `sum`, `min` or `max`,
+  as in `sum(price * (1 - discount))`, is refused at check with `PIE-S2315`.
   Decimal sums, including window sums, still require one source read
-  without a JOIN. Moving a JOIN into an earlier block does not qualify it.
+  without a JOIN, and no Decimal value that a `let` or an earlier block
+  computes is a `sum` input: `sum(price * quantity)` computes its own
+  argument, `sum(net)` after `let net = price * quantity` is refused at
+  the call, and `sum(p)` after `let p = price` reads the field. Moving a JOIN
+  into an earlier block does not qualify it.
 - `median(amount)` and `quantile(amount, 0.5)` accept a direct `Int`
   field. Both skip NULLs, convert the values to binary64, take the two
   central values in ascending and descending order and interpolate as
@@ -228,9 +251,10 @@ are refused before DuckDB can choose a common type.
   unit from the [language](../language.md#expressions) and preserves
   `Date` or `Timestamp`. `add_months(day, n)` shifts by an integral
   number of calendar months and clamps the day at month end. DuckDB
-  converts the offset to a signed 32-bit month count. Calendar functions
-  compose in parameter-free stages, as in `year(day) * 100 + month(day)`
-  and `date_of(date_trunc("month", stamp))`.
+  converts the offset to a signed 32-bit month count. These calls compose
+  in parameter-free stages, as in `year(day) * 100 + month(day)`,
+  `date_of(date_trunc("month", stamp))` and `len(trim(note))`, and so do the
+  calls below.
 - `now()` returns a UTC timestamp in microseconds. The Arrow route issues
   one statement in its own transaction. All clock reads in that statement
   agree. `date_of(now())` takes the UTC date. A WHERE comparison may
@@ -302,6 +326,18 @@ infinity, a wrapped integer or a zero where binary64 underflowed.
   A zero operand, a NULL, and a subnormal product are not failures. Every raw cell of this check, run on
   `2.0.0` against the PostgreSQL law, matched it; had one differed, `*`
   would have stayed refused (D79.18).
+- A `Float` `/` of two `Float` values, which the statement's stages write,
+  is the quotient PostgreSQL's float8 `/` gives, and fails where it fails:
+  with the detail `DUCKDB_FLOAT_DIVISION_BY_ZERO` for a zero divisor, `-0.0`
+  included, beside a non-NULL dividend (PostgreSQL's SQLSTATE 22012),
+  `DUCKDB_FLOAT_OVERFLOW` for a quotient outside binary64 and
+  `DUCKDB_FLOAT_UNDERFLOW` for a non-zero dividend whose quotient rounds to 0
+  (22003). DuckDB returns an infinity, NaN or 0 there. Their hints are the
+  words of the checks' `error()` messages: `Pietto Float division by zero`
+  for the first and `a quotient of a non-zero Float value rounded to 0; use
+  Int or scale the values` for the last. A NULL operand gives NULL. An `Int`
+  operand beside a `Float` one, in `/` as in `+`, `-` and `*`, stays refused,
+  as `Float(amount) / quantity`'s does unless `quantity` is a `Float` too.
 - A `Float` sign keeps the sign of a zero: `-(0.0)` is `-0.0`. A result is
   NULL when an operand is. Whether a statement fails for a row that a
   `where` removes, or that lies beyond the `limit`, depends on DuckDB's plan,
@@ -322,6 +358,10 @@ digits. Multiplication requires `p + q` digits and scale `s + t`. A signed
 The renderer first widens both operands to precision 38 at their own scale.
 It casts the result to the proved shape. This matters even for two values
 of `Decimal(12, 2)`, whose uncast product in DuckDB can stop at 18 digits.
+In stages each operation's proved shape is the next one's operand: with
+`Decimal(15, 2)` fields, `1 - discount` is `Decimal(22, 2)` and
+`price * (1 - discount)` `Decimal(37, 4)`, and an operation whose proof
+needs more than 38 digits is refused at that operation.
 Decimal division, remainder and average stay outside this contract.
 
 ### Floating aggregates
@@ -500,7 +540,14 @@ verifier, and consumes `ProjectSQLPlan`).
   `<overflow>` is `Pietto Float overflow: the result is outside binary64` and
   `<underflow>` is `Pietto Float underflow: a product of two non-zero Float
   values rounded to 0; use Int or scale the values`, so a caller who runs
-  the SQL directly reads them too. Each operand is written again where the
+  the SQL directly reads them too. A staged `Float` operation writes `(<a>
+  <op> <b>)` where these forms write `<a> <op> <b>`, and a `/` is `CASE WHEN
+  <b> = 0 AND <a> IS NOT NULL THEN error('Pietto Float division by zero')
+  WHEN isinf((<a> / <b>)) THEN error('<overflow>') WHEN (<a> / <b>) = 0 AND
+  <a> <> 0 THEN error('Pietto Float underflow: a quotient of a non-zero Float
+  value rounded to 0; use Int or scale the values') ELSE (<a> / <b>) END`. A
+  staged `Decimal` sign is `-(<a>)`, and a staged `Float` or `Decimal`
+  `abs` is `abs(<a>)`. Each operand is written again where the
   check repeats it, a parameter's placeholder included, and each such
   placeholder is one entry of `parameter_uses`. The route reads DuckDB's
   `InvalidInputException`, or the `OSError` that a batch read raises in its
@@ -1029,7 +1076,7 @@ The lead stated AD79.01 to the owner as inform on 2026-11-11.
 | Event | Failure |
 | --- | --- |
 | A DuckDB error while the statement runs or its result is read, an integer overflow and `OutOfMemoryException` included | `PIE-R3003` |
-| A checked `Float` operation's error ([arithmetic](#arithmetic)) | `PIE-R3003` with the detail `DUCKDB_FLOAT_OVERFLOW` or `DUCKDB_FLOAT_UNDERFLOW` |
+| A checked `Float` operation's error ([arithmetic](#arithmetic)) | `PIE-R3003` with the detail `DUCKDB_FLOAT_OVERFLOW`, `DUCKDB_FLOAT_UNDERFLOW` or `DUCKDB_FLOAT_DIVISION_BY_ZERO` |
 | The caller cancels the attempt; the route interrupts the connection (`InterruptException` on `2.0.1` while the reader is created, `OSError` while a batch is read) | `PIE-R3009` |
 | `limits.seconds` expires; the route interrupts the connection | `PIE-R3001` |
 | A DuckDB error while the session is set up or the capture registered | `PIE-R2006` `DUCKDB_SESSION_CONTEXT` (accepted by the owner) |
@@ -1112,6 +1159,23 @@ A DuckDB emission reports only the blockers of the table below, and no other
   statement.
 - When the plan is unavailable, rule 5 reports at the plan's first blocker,
   and rules 6–29, 7a, 7b, 7c, 8a and 8b included, are not checked.
+- A statement whose [stages](#multiple-stages) the builder reaches and
+  refuses, and that one stage refuses too, reports one blocker for the
+  refused node, at that node's own site: the innermost expression that is
+  not admitted, or else the aggregate call, the `group by` key, the
+  `order by` key, the window call or the JOIN clause. Its rule is that of
+  the clause that holds it: 7 for a result field, a `let` value or a
+  window's other values, 7a for an aggregate's argument or call, 7b for a
+  key, 8 for a `where`, `having` or `qualify`, 8a for an `order by` key,
+  8b for a `Text` literal that holds NUL, 5 for a window's own form and a
+  JOIN, and 16 when the stages exceed `nodes`. Rules 5, 7 and 8 then
+  report nothing else for the statement's stages; rules 9–29 are still
+  checked. The builder does not reach the stages of a statement whose
+  sources have a field outside the staged types, such as `UUID`, `Bytes`
+  or `Json`, even one that no stage reads, nor those of a single query
+  that joins without a window, as when it groups by a `let` key after the
+  JOIN; such a statement keeps the one-stage blockers, which can name the
+  `from`, the JOIN or a result field beside the cause.
 - When the plan is available but rule 5 fails at a stage beyond the shape,
   such as a derived source or a set operation, rules 6–29 are still checked
   on the plan. A field read through that stage is not a direct read of a
@@ -1141,9 +1205,9 @@ that premise detail with the DuckDB value of the premise table in it.
 | 4 | `PIE-B1003` | `premise_not_admitted_on_target` | An `identifier_case`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; the DuckDB route does not use it` |
 | 5 | `PIE-B1003` | `duckdb_relation_shape_not_admitted` | The plan is unavailable, or the statement has a stage beyond those of the relational shape above, a JOIN that the JOINs row does not admit included | The first such stage, an admitted JOIN excepted: a `where` of `any(...)` before or between the JOINs at its test, any other `any(...)` at the `any(...)` itself | `DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation` |
 | 6 | `PIE-B1003` | `duckdb_source_count_not_admitted` | The statement reads no physical source and has no admitted VALUES plan | The statement | `read one or more duckdb.arrow sources; the DuckDB route runs one query over the Arrow tables passed to execute()` |
-| 7 | `PIE-B1003` | `duckdb_projection_not_admitted` | A result field is neither a direct read of a source field (of a `group by` key, when the statement groups or aggregates), an aggregate call nor an admitted computation as the projection row above states | The result field | `select source fields directly, or group by keys and aggregates of fields, such as select: customer, total = sum(amount), or add, subtract or multiply two Int or two Float values, one at least a field or key, such as net = price - discount; for a scalar projection use a supported call such as year(day) or len(note)` |
+| 7 | `PIE-B1003` | `duckdb_projection_not_admitted` | A result field is neither a direct read of a source field (of a `group by` key, when the statement groups or aggregates), an aggregate call nor an admitted computation as the projection row above states | The result field; in stages the refused node | `select source fields directly, or group by keys and aggregates of fields, such as select: customer, total = sum(amount), or add, subtract or multiply two Int or two Float values, one at least a field or key, such as net = price - discount; for a scalar projection use a supported call such as year(day) or len(note)` |
 | 7a | `PIE-B1003` | `duckdb_aggregate_not_admitted` | An aggregate is outside [Multiple stages](#multiple-stages) and is not `count()`, `count(f)`, `count_distinct` of one or more direct fields, `sum(f)` of an `Int` or `Float` field or (one source read and no JOINs) a `Decimal(p, s)` field, a [floating aggregate](#floating-aggregates), or `min(f)` or `max(f)` of an `Int`, `Float`, `Date`, `Timestamp` or `Decimal` field, over a direct read of a source field | The aggregate call | `use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by` |
-| 7b | `PIE-B1003` | `duckdb_grouping_not_admitted` | A `group by` key is not a direct read of a source field | The key | `group by source fields, such as group by customer; computed keys are not available on DuckDB` |
+| 7b | `PIE-B1003` | `duckdb_grouping_not_admitted` | A `group by` key is not a direct read of a source field, nor in [stages](#multiple-stages) a value of a key type that an earlier block or `let` computes | The key | `group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; a query with a JOIN groups by fields only, so select its rows in one query and group them in the next` |
 | 7c | `PIE-B1003` | `duckdb_arithmetic_range_not_proved` | Reserved for historical refusals. Admitted expressions now check overflow at execution | The result field | `narrow the int_range of each Int field this value reads so that every result fits a signed 64-bit integer; DuckDB emission proves Int arithmetic from those ranges and literals, and an Int parameter may hold any signed 64-bit value` |
 | 8 | `PIE-B1003` | `duckdb_filter_not_admitted` | The `where` or the `having` is not built as the predicates row above states | The `where`, or the `having` | `compare fields or selected outputs with literals or query parameters of the same type, and join the tests with and, or and not, such as where amount >= min_amount and note is not None` |
 | 8a | `PIE-B1003` | `duckdb_order_not_admitted` | An `order by` key is outside the forms allowed under [Admission](#admission) | The key | `order by a source field or selected output. For a simple Int key, select amount and use order by -amount` |

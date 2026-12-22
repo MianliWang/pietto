@@ -105,6 +105,12 @@ pub const FLOAT_OVERFLOW: &str = "Pietto Float overflow: the result is outside b
 /// py: `_project/project_duckdb_sql.py:60`
 pub const FLOAT_UNDERFLOW: &str = "Pietto Float underflow: a product of two non-zero Float values rounded to 0; use Int or scale the values";
 
+/// A staged `Float` `/` fails where PostgreSQL's float8 division does: a zero divisor
+/// (22012) and a non-zero dividend whose quotient rounds to 0 (22003).
+pub const FLOAT_ZERO_DIVISOR: &str = "Pietto Float division by zero";
+
+pub const FLOAT_QUOTIENT_UNDERFLOW: &str = "Pietto Float underflow: a quotient of a non-zero Float value rounded to 0; use Int or scale the values";
+
 /// py: `_project/project_duckdb_sql.py:64`
 pub const SIGNED64: (i64, i64) = (i64::MIN, i64::MAX);
 
@@ -177,6 +183,27 @@ fn uuid_parameter(term: &Term) -> bool {
 // Converting through epoch microseconds avoids the host's local time zone.
 const UTC_NOW: &str = "make_timestamp(epoch_us(now()))";
 
+/// The (precision, scale) of a Decimal sign, sum, difference or product of
+/// these input shapes, when it fits 38 digits. An `Int` operand is (19, 0).
+pub(super) fn decimal_result(operator: &str, inputs: &[(i64, i64)]) -> Option<(i64, i64)> {
+    if inputs
+        .iter()
+        .any(|&(p, s)| !(1..=MAX_PRECISION).contains(&p) || !(0..=p).contains(&s))
+    {
+        return None;
+    }
+    let result = match (operator, inputs) {
+        ("+" | "-", [a]) => *a,
+        ("+" | "-", [(p, s), (q, t)]) => {
+            let scale = (*s).max(*t);
+            ((p - s).max(q - t) + scale + 1, scale)
+        }
+        ("*", [(p, s), (q, t)]) => (p + q, s + t),
+        _ => return None,
+    };
+    (result.0 <= MAX_PRECISION).then_some(result)
+}
+
 /// The flat and staged paths use identical calendar conversions.
 pub(super) fn calendar_form(
     operator: &str,
@@ -236,25 +263,10 @@ impl DuckDBComputed {
 
     /// The result fits a Decimal128 even at the extremes of both input domains.
     pub fn decimal_shape(&self) -> Option<(i64, i64)> {
-        if self.tag != "Decimal"
-            || self.decimal_inputs.len() != self.operands.len()
-            || self
-                .decimal_inputs
-                .iter()
-                .any(|&(p, s)| !(1..=MAX_PRECISION).contains(&p) || !(0..=p).contains(&s))
-        {
+        if self.tag != "Decimal" || self.decimal_inputs.len() != self.operands.len() {
             return None;
         }
-        let result = match (self.operator.as_str(), self.decimal_inputs.as_slice()) {
-            ("+" | "-", [a]) => *a,
-            ("+" | "-", [(p, s), (q, t)]) => {
-                let scale = (*s).max(*t);
-                ((p - s).max(q - t) + scale + 1, scale)
-            }
-            ("*", [(p, s), (q, t)]) => (p + q, s + t),
-            _ => return None,
-        };
-        (result.0 <= MAX_PRECISION).then_some(result)
+        decimal_result(&self.operator, &self.decimal_inputs)
     }
 
     pub fn needs_int_bounds(&self) -> bool {

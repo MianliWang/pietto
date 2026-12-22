@@ -141,17 +141,17 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         "C22/A3" => "36773c3157610e57d87ee5b3807c7c8da37d1b0e7dcfa7a04ffad28108842020",
         "C22/A4" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
         "C22/B1" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
-        "C22/T1" => "7537a4619b58d56c07523b6ab82d25a7b5ec79577058c4e4409e2236f7e2df13",
-        "C22/T2" => "ae7526f153bb7c48018554d144aeca38d38f3c11679597213e465dfe534d06ec",
+        "C22/T1" => "5990e10b9e69c1b795a1deaa376aa4914c2cc1f49c8b96433bc82138cfb56c2b",
+        "C22/T2" => "bc9436a2d73e625c7a763fc72fa51e9bb9cb1b1849bf11f68f7866feb7562347",
         "C22/T3" => "709df4b8ee2d74c22cfa02c57659e41210a104e1f19eb287eafdc3f9790621fc",
         "C24/division-forward" => {
-            "83635d0ef4514eba1b078d28e2d7e314ef501759077442c8e2acc48c940e78b3"
+            "06da1225612fdd6735278a85d3cd55379ebba232c895af78606a9ff2d98402b2"
         }
         "C23/field-beyond-38-digits-forward" => {
             "af80dee0efc6effe352073a0697a9606ac68bc88303af530a5b35df941bc02e8"
         }
         "C24/inf-minus-inf-forward" => {
-            "19fd159e7c7dae3bc1822c21a32d83c3d94d5610fcb135ce7281859bd4abc6ab"
+            "804d3aea2452c52c5ceb9ad41e0739420428d8ed472053204c79dbf149368510"
         }
         "C24/int-sign-forward" => {
             "4d275f312e8683acea1ff9ac415ba2cefc9b277ba08f13fbc5cc7ed768249d7f"
@@ -187,6 +187,10 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
     if !matches!(
         cell,
         "C22/A3"
+            | "C22/T1"
+            | "C22/T2"
+            | "C24/division-forward"
+            | "C24/inf-minus-inf-forward"
             | "C23/sum-decimal-forward"
             | "C24/int-sign-forward"
             | "C24/range-forward"

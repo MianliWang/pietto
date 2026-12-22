@@ -32,6 +32,8 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -1046,7 +1048,7 @@ def decimal_cases(expected: dict) -> None:
 
 
 def current_cases(expected: dict) -> None:
-    """Apply the current integer, RIGHT JOIN and field rules."""
+    """Apply the current integer, RIGHT JOIN, field and stage rules."""
     decimal_cases(expected)
     cells = expected["cells"]
     blocker = cells["C23"]["field beyond 38 digits forward"]["blockers"][0]
@@ -1120,16 +1122,61 @@ def current_cases(expected: dict) -> None:
                 "projections in each block of a window, set operation or derived relation",
             )
         )
-    for group, subs in (
-        ("C22", ("A1", "A2", "A4", "B1", "T1", "T2", "T3")),
-        (
-            "C24",
-            (
-                "inf minus inf forward",
-                "division forward",
-                "mixed forward",
-            ),
+    # Statements in stages compute these forms. TT's rows 2 and 7 are on or
+    # after 2024-01-01 with big above 0.5.
+    cells["C22"]["T1"] = oracle.complete(
+        {
+            "$bag": [
+                cases.encode_row((i, day, i + i + 1))
+                for i, day, _at, _cost, big in cases.T2_TABLES["TT"][1]
+                if day is not None and day >= date(2024, 1, 1) and big > Decimal("0.5")
+            ]
+        },
+        [
+            ["id", "int64", False],
+            ["day", "date32[day]", True],
+            ["more", "int64", False],
+        ],
+        1,
+    )
+    # TA's row 1 has a + b = 2**63 - 1, so a + b + 1 leaves signed 64 bits.
+    cells["C22"]["T2"] = {
+        "raised": oracle.failed("PIE-R3003", None, "query", "ConversionException"),
+        "O": oracle.outcome("FAILED", "UNKNOWN"),
+        "rows": [],
+        "schema": [
+            ["id", "int64", False],
+            ["s", "int64", True],
+            ["f", "double", True],
+            ["more", "int64", True],
+        ],
+    }
+    # No sum x + y of TA is infinite: inf - inf never arises.
+    cells["C24"]["inf minus inf forward"] = oracle.complete(
+        {
+            "$bag": [
+                cases.encode_row((i, None if None in (x, y) else (x + y) - (x + y)))
+                for i, _a, _b, _r, x, y in cases.T2_TABLES["TA"][1]
+            ]
+        },
+        [["id", "int64", False], ["t", "double", True]],
+        1,
+    )
+    # TA's row 2 divides -0.0 by 0.0, where PostgreSQL's float8 division fails.
+    cells["C24"]["division forward"] = {
+        "raised": oracle.failed(
+            "PIE-R3003",
+            "DUCKDB_FLOAT_DIVISION_BY_ZERO",
+            "query",
+            "InvalidInputException",
         ),
+        "O": oracle.outcome("FAILED", "UNKNOWN"),
+        "rows": [],
+        "schema": [["id", "int64", False], ["t", "double", True]],
+    }
+    for group, subs in (
+        ("C22", ("A1", "A2", "A4", "B1", "T3")),
+        ("C24", ("mixed forward",)),
     ):
         for sub in subs:
             blocker = cells[group][sub]["blockers"][0]

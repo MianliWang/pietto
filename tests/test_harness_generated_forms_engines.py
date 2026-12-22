@@ -353,16 +353,35 @@ def _duckdb_columns(case: forms.Case) -> list[tuple[str, str, str]]:
     columns = []
     for name, expression in case.items:
         tag = expression[0]
-        source = operands if tag in ("call", "neg") else case
+        source = operands if tag in ("call", "neg", "cmp", "arith") else case
         kind, state = forms.typed(source, expression)
-        if tag in ("cmp", "arith"):
-            # Nullability v1 leaves these unknown. Either operand being
-            # NULL makes a strict comparison or arithmetic result NULL.
-            states = {forms.typed(operands, arg)[1] for arg in expression[2:]}
-            assert forms.UNKNOWN not in states
-            state = forms.NULLABLE if forms.NULLABLE in states else forms.NON_NULL
+        if tag in ("call", "neg", "cmp", "arith"):
+            state = _duckdb_state(operands, expression)
         columns.append((name, kind, state))
     return columns
+
+
+def _duckdb_state(case: forms.Case, expression: tuple) -> str:
+    """Nullability v1 leaves a comparison or arithmetic value unknown; on
+    DuckDB, inside a call too, either operand being NULL makes it NULL and
+    nothing else does. Calls combine their arguments' states as v1 does."""
+    tag = expression[0]
+    if tag in ("cmp", "arith"):
+        states = {_duckdb_state(case, arg) for arg in expression[2:]}
+        assert forms.UNKNOWN not in states
+        return forms.NULLABLE if forms.NULLABLE in states else forms.NON_NULL
+    if tag == "neg":
+        return _duckdb_state(case, expression[1])
+    if tag == "let":
+        return _duckdb_state(case, dict(case.lets)[expression[1]])
+    if tag == "call":
+        states = {_duckdb_state(case, arg) for arg in expression[2:]}
+        if expression[1] == "coalesce":
+            order = (forms.NON_NULL, forms.UNKNOWN, forms.NULLABLE)
+        else:
+            order = (forms.NULLABLE, forms.UNKNOWN, forms.NON_NULL)
+        return next(state for state in order if state in states)
+    return forms.typed(case, expression)[1]
 
 
 def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -> None:

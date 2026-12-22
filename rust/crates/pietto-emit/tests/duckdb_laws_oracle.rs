@@ -53,6 +53,10 @@ fn duckdb_table_laws_match_the_oracle() {
                     (Value::Str(_), Ok(got)) if detail == "duckdb_relation_shape_not_admitted" => {
                         got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys. Use matching Decimal precision and scale for join keys. Try simple projections in each block of a window, set operation or derived relation"
                     }
+                    // The dump predates computed keys in staged blocks.
+                    (Value::Str(_), Ok(got)) if detail == "duckdb_grouping_not_admitted" => {
+                        got == "group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; a query with a JOIN groups by fields only, so select its rows in one query and group them in the next"
+                    }
                     (Value::Str(_), Ok(got)) if detail == "duckdb_aggregate_not_admitted" => {
                         got == "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by"
                     }

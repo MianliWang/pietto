@@ -3726,9 +3726,10 @@ Direct projections and comparisons with a source field of the parameter's
 type are supported. Decimal comparisons require matching precision and
 scale. Precision can reach 38. `execute()` sends a `Decimal` value as its
 canonical text. A
-`Text` literal beside a `Date` or `Timestamp` field must spell one value of
-that type as a [top-level constant](#top-level-constants) does, and a number
-literal beside a `Decimal` field is the exact decimal that it writes; the
+`Text` literal beside a `Date` or `Timestamp` field, or in a staged block
+any value of those types, must spell one value of that type as a
+[top-level constant](#top-level-constants) does, and a number literal beside
+a `Decimal` field or value is the exact decimal that it writes; the
 [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md#admission) gives every
 rule.
 
@@ -4007,7 +4008,11 @@ too, which PostgreSQL emits as a checked `int8` (see
 `Float`, emitted as a bare `a / b` on both targets; Pietto never inserts a
 cast. Project SQL on PostgreSQL fails the statement with SQLSTATE 22003 where
 the quotient of two non-zero values rounds to zero, which Python gives as
-`0.0`, as it does for such a product. Because Python's `/` keeps the
+`0.0`, as it does for such a product. DuckDB project SQL divides two `Float`
+values as PostgreSQL does and checks the quotient where PostgreSQL fails: a
+zero divisor, a result outside binary64 and a non-zero dividend whose
+quotient rounds to zero fail the statement with `PIE-R3003`
+([arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic)). Because Python's `/` keeps the
 fraction, every `/` whose two operands are
 `Int` (an alias of `Int` included) reports the warning PIE-S2106 in every check
 mode, where it is written: once in a `def` body, not at its calls, and in a

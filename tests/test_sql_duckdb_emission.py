@@ -671,9 +671,7 @@ def test_parameter_projection_keeps_read_order_type_and_nullability(
     assert all(c["correspondence"]["computed"] for c in doc["columns"])
 
 
-@pytest.mark.parametrize(
-    "expr", ("coalesce(cost, big)", "len(trim(note))", 'lpad(note, amount, "0")')
-)
+@pytest.mark.parametrize("expr", ("coalesce(cost, big)", 'lpad(note, amount, "0")'))
 def test_scalar_projection_requires_direct_exact_inputs(
     tmp_path: Path, expr: str
 ) -> None:
@@ -688,7 +686,8 @@ def test_scalar_projection_requires_direct_exact_inputs(
     assert blockers(doc) == [("PIE-B1003", "duckdb_projection_not_admitted")]
 
 
-# Each refused value is on line 14, after `id`, but the aggregate's on 13.
+# Each refused value is on line 14, after `id`, but the aggregate's on 13. A
+# nested value is built in stages, which name the refused node itself.
 ARITHMETIC_REFUSALS = {
     "mixed_types": _selected("t = amount + 1.5"),
     "nested_mixed": _selected("t = amount + id + 1.5"),
@@ -711,7 +710,8 @@ def test_unadmitted_arithmetic_is_blocked(tmp_path: Path, case: str) -> None:
     assert blocker["suggestion"] == B2_SUGGESTIONS[detail]
     location = blocker["location"]
     line = 13 if case == "aggregate_operand" else 14
-    assert (location["line"], location["column"]) == (line, 9)
+    column = 13 if case in ("nested_mixed", "nested_possible_zero") else 9
+    assert (location["line"], location["column"]) == (line, column)
 
 
 def test_composed_integer_projection_keeps_every_intermediate_bound(
@@ -1433,8 +1433,10 @@ B2_SUGGESTIONS = {
         " For ordered values use first, last or string_agg with order by"
     ),
     "duckdb_grouping_not_admitted": (
-        "group by source fields, such as group by customer; computed keys are"
-        " not available on DuckDB"
+        "group by source fields, such as group by customer; to group by a computed"
+        " value, name it with let or select it in an earlier query and group by that"
+        " name; a query with a JOIN groups by fields only, so select its rows in one"
+        " query and group them in the next"
     ),
     "duckdb_filter_not_admitted": (
         "compare fields or selected outputs with literals or query parameters of"
@@ -1996,10 +1998,7 @@ TYPED_REFUSALS = {
     "window_avg_of_a_decimal": (
         "select:\n        id\n        m = avg(cost) window(order by id)",
         "",
-        [
-            ("PIE-B1003", "duckdb_relation_shape_not_admitted"),
-            ("PIE-B1003", "duckdb_projection_not_admitted"),
-        ],
+        [("PIE-B1003", "duckdb_relation_shape_not_admitted")],
     ),
     # A `having` compares the tier 1 types only (HAVING_TYPES).
     "having_on_a_date_output": (
@@ -2026,11 +2025,6 @@ TYPED_REFUSALS = {
         "    having total > 0",
         "",
         FILTER,
-    ),
-    "sum_of_a_computed_decimal": (
-        "group by day\n    select:\n        day\n        total = sum(cost + cost)",
-        "",
-        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
     ),
     "avg_of_a_decimal": (
         "group by day\n    select:\n        day\n        mean = avg(cost)",
@@ -2485,6 +2479,200 @@ def test_typed_values_need_no_physical_source(tmp_path: Path, direct: bool) -> N
     assert blockers(doc) == [("PIE-B1007", "generated_structure_limit")]
 
 
+_BASE = "table base:\n    from orders\n    select id, amount, note, ok, price\n\n"
+_TYPED_BASE = "table base:\n    from orders\n    select id, day, at, cost, big\n\n"
+
+# A block that reads another query takes what one stage takes: lists with a
+# None option, inclusive chains, like and literals typed by the Date,
+# Timestamp or Decimal value beside them.
+STAGED_FILTERS = {
+    "like": (_BASE, 'note like "a!_%"', "(\"e2\" LIKE 'a!_%' ESCAPE '!')"),
+    "not_in": (
+        _BASE,
+        "amount not in (1, 2, None)",
+        '("e1" NOT IN (CAST(1 AS BIGINT), CAST(2 AS BIGINT), NULL))',
+    ),
+    "chain": (
+        _BASE,
+        "1 <= amount <= 5",
+        '("e1" BETWEEN CAST(1 AS BIGINT) AND CAST(5 AS BIGINT))',
+    ),
+    "temporal": (
+        _TYPED_BASE,
+        'day >= "2024-01-01" and at in ("2024-01-01 10:00:00.5", "1000-01-01 00:00:00")',
+        '(("e1" >= CAST(\'2024-01-01\' AS DATE)) AND ("e2" IN'
+        " (CAST('2024-01-01 10:00:00.500000' AS TIMESTAMP),"
+        " CAST('1000-01-01 00:00:00.000000' AS TIMESTAMP))))",
+    ),
+    "decimal": (
+        _TYPED_BASE,
+        "cost > 1_000.5 or 0 <= cost <= 99.99",
+        '(("e3" > CAST(\'1000.5\' AS DECIMAL(5,1))) OR ("e3" BETWEEN'
+        " CAST('0' AS DECIMAL(1,0)) AND CAST('99.99' AS DECIMAL(4,2))))",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", STAGED_FILTERS)
+def test_a_staged_block_takes_the_one_stage_predicates(
+    tmp_path: Path, case: str
+) -> None:
+    base, where, sql = STAGED_FILTERS[case]
+    body = base + f"table result:\n    from base\n    where {where}\n    select id\n"
+    typed = base == _TYPED_BASE
+    root = (
+        _typed(tmp_path / "p", body)
+        if typed
+        else write(tmp_path / "p", body, contract())
+    )
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    assert f'FROM "p0" AS "r" WHERE {sql}) SELECT "f10" AS "id"' in document["sql"]
+
+
+def test_a_staged_block_writes_the_one_stage_calls_and_checked_arithmetic(
+    tmp_path: Path,
+) -> None:
+    """Calls compose; a Float quotient fails where PostgreSQL's float8 `/`
+    does; a Decimal widens to 38 digits and takes its proved shape."""
+    body = _BASE + (
+        "table result:\n    from base\n    select:\n        id\n"
+        '        x = coalesce(substr(note, 1, 2), "")\n        n = len(upper(note))\n'
+        "        f = Text(amount)\n        y = price / price\n"
+        "        z = price if ok else None\n"
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    quotient = '("e4" / "e4")'
+    assert document["sql"].endswith(
+        ' SELECT "e0" AS "id", coalesce(substr("e2", CAST(1 AS BIGINT),'
+        ' CAST(2 AS BIGINT)), \'\') AS "x", length(upper("e2")) AS "n",'
+        ' CAST("e1" AS VARCHAR) AS "f", CASE WHEN "e4" = 0 AND "e4" IS NOT NULL'
+        f" THEN error('Pietto Float division by zero') WHEN isinf({quotient})"
+        " THEN error('Pietto Float overflow: the result is outside binary64')"
+        f' WHEN {quotient} = 0 AND "e4" <> 0 THEN error(\'Pietto Float underflow:'
+        " a quotient of a non-zero Float value rounded to 0; use Int or scale the"
+        f' values\') ELSE {quotient} END AS "y", CASE WHEN "e3" THEN "e4" ELSE'
+        ' NULL END AS "z" FROM "p0" AS "r"'
+    )
+    assert [c["nullable"] for c in document["columns"]] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+        True,
+    ]
+    body = _TYPED_BASE + (
+        "table result:\n    from base\n    select:\n        id\n"
+        "        t = cost * 2 - cost\n        u = -cost\n        r = round(cost, -1)\n"
+    )
+    status, document = emit(_typed(tmp_path / "typed", body), body)
+    assert status == "VERIFIED", document
+    assert document["sql"].endswith(
+        ' SELECT "e0" AS "id", CAST(CAST(CAST(CAST("e3" AS DECIMAL(38,2)) *'
+        " CAST(CAST(2 AS BIGINT) AS DECIMAL(38,0)) AS DECIMAL(31,2)) AS"
+        ' DECIMAL(38,2)) - CAST("e3" AS DECIMAL(38,2)) AS DECIMAL(32,2)) AS "t",'
+        ' -("e3") AS "u", round("e3", CAST(-(CAST(1 AS BIGINT)) AS INTEGER)) AS "r"'
+        ' FROM "p0" AS "r"'
+    )
+    shapes = [c["logical_type"]["parameters"] for c in document["columns"][1:]]
+    assert shapes == [
+        {"precision": 32, "scale": 2},
+        {"precision": 12, "scale": 2},
+        {"precision": 12, "scale": 0},
+    ]
+
+
+def test_a_decimal_sum_of_a_computed_value_over_one_read_has_38_digits(
+    tmp_path: Path,
+) -> None:
+    """One source read and no JOIN, as for a Decimal field."""
+    body = (
+        "table result:\n    from orders\n    group by day\n    select:\n"
+        "        day\n        total = sum(cost + cost)\n"
+    )
+    status, document = emit(_typed(tmp_path / "p", body), body)
+    assert status == "VERIFIED", document
+    assert (
+        'sum(CAST(CAST("c3" AS DECIMAL(38,2)) + CAST("c3" AS DECIMAL(38,2)) AS'
+        ' DECIMAL(13,2))) AS "f'
+    ) in document["sql"]
+    assert document["columns"][1]["logical_type"]["parameters"] == {
+        "precision": 38,
+        "scale": 2,
+    }
+
+
+def _site(root: Path, text: str) -> tuple[int, int]:
+    """The line and column of the first `text` in the module."""
+    for number, line in enumerate((root / "main.pietto").read_text().splitlines(), 1):
+        if text in line:
+            return number, line.index(text) + 1
+    raise AssertionError(text)
+
+
+# A refused node of a staged block is named at its own site, alone: the
+# one-stage rules would blame the stages around it.
+STAGED_REFUSALS = {
+    "invalid_date": (
+        'where day >= "2024-02-30"\n    select id',
+        "duckdb_filter_not_admitted",
+        'day >= "2024-02-30"',
+    ),
+    "unequal_decimals": (
+        "select id, x = coalesce(cost, big)",
+        "duckdb_projection_not_admitted",
+        "coalesce(cost, big)",
+    ),
+    "nul_text": (
+        'where Text(id) == "a\x00b"\n    select id',
+        "duckdb_text_literal_nul_not_admitted",
+        '"a\x00b"',
+    ),
+    "decimal_sum_across_stages": (
+        "group by day\n    select day, total = sum(cost)",
+        "duckdb_aggregate_not_admitted",
+        "sum(cost)",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", STAGED_REFUSALS)
+def test_a_refused_staged_node_is_named_at_its_own_site(
+    tmp_path: Path, case: str
+) -> None:
+    clauses, detail, text = STAGED_REFUSALS[case]
+    body = _TYPED_BASE + f"table result:\n    from base\n    {clauses}\n"
+    root = _typed(tmp_path / "p", body)
+    status, document = emit(root, body)
+    assert (status, blockers(document)) == ("BLOCKED", [("PIE-B1003", detail)])
+    location = document["blockers"][0]["location"]
+    assert (location["line"], location["column"]) == _site(root, text)
+
+
+def test_a_decimal_sum_reads_no_value_that_an_earlier_block_computes(
+    tmp_path: Path,
+) -> None:
+    """One read and no JOIN: a let that renames a Decimal field is a sum
+    input, one that computes a Decimal is not."""
+    body = (
+        "table result:\n    from orders\n    let c = cost\n    group by day\n"
+        "    select day, total = sum(c)\n"
+    )
+    status, document = emit(_typed(tmp_path / "renamed", body), body)
+    assert status == "VERIFIED", document
+    body = body.replace("let c = cost", "let c = cost + cost")
+    root = _typed(tmp_path / "computed", body)
+    status, document = emit(root, body)
+    assert (status, blockers(document)) == (
+        "BLOCKED",
+        [("PIE-B1003", "duckdb_aggregate_not_admitted")],
+    )
+    location = document["blockers"][0]["location"]
+    assert (location["line"], location["column"]) == _site(root, "sum(c)")
+
+
 def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
     body = """table result:
     from orders
@@ -2653,6 +2841,36 @@ def test_integer_alias_order_reuses_the_typed_duckdb_output(tmp_path: Path) -> N
     assert document["sql"].count(" + ") == 1
     assert document["sql"].endswith(
         ' ORDER BY 2 ASC NULLS LAST, "r"."c0" ASC NULLS LAST'
+    )
+
+
+# An order by a select name sends a single query to stages, but one stage keeps
+# the query it writes when the stages need a later form, such as like or upper.
+ALIAS_ORDERS = {
+    "like_and_upper": ("", ""),
+    "like_upper_and_now": (
+        "\n        t = now()",
+        ', make_timestamp(epoch_us(now())) AS "t"',
+    ),
+}
+
+
+@pytest.mark.parametrize("case", ALIAS_ORDERS)
+def test_an_order_by_a_select_name_keeps_the_one_stage_sql(
+    tmp_path: Path, case: str
+) -> None:
+    item, column = ALIAS_ORDERS[case]
+    body = (
+        'table result:\n    from orders\n    where note like "a%"\n    select:\n'
+        f"        id\n        n = amount\n        u = upper(note){item}\n"
+        "    order by n\n"
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    assert document["sql"] == (
+        f'SELECT "c0" AS "id", "c1" AS "n", upper("c2") AS "u"{column} FROM'
+        """ temp.main."pietto_arrow_0" WHERE ("c2" LIKE 'a%' ESCAPE '!')"""
+        ' ORDER BY "pietto_arrow_0"."c1" ASC NULLS LAST'
     )
 
 
