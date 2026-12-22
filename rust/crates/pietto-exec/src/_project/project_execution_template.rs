@@ -1004,6 +1004,7 @@ pub fn prepare_compiled_template(
     supported: &[CompiledValue],
 ) -> Result<Arc<ExecutionTemplate>, Raised> {
     use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
+    use pietto_compiled::_project::project_compiled_verification::verify_source_query;
     use pietto_project_base::_project::project_compiled_schema::{Address, ScalarValue};
     pietto_project_base::_project::project_verification_scope::entry(|| {
         root.verify().map_err(schema_raised)?;
@@ -1035,6 +1036,7 @@ pub fn prepare_compiled_template(
             emit_compiled(root, &values, None, &crate::ports::ExecArtifactPortImpl)
                 .map_err(schema_raised)?,
         );
+        verify_source_query(&root.description).map_err(schema_raised)?;
         let policy = record(Some(&Address::new("policy", 0)))?;
         let guarded = match policy.get("guarded").map_err(schema_raised)? {
             CompiledValue::None => false,

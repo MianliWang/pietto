@@ -1059,6 +1059,7 @@ dependencies = [
  "pietto-project-core",
  "pietto-qbir",
  "pietto-semantic",
+ "pietto-syntax",
  "pyvalue",
  "sha2",
 ]

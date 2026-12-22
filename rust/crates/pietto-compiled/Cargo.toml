@@ -24,6 +24,7 @@ pietto-qbir = { path = "../pietto-qbir" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-emit = { path = "../pietto-emit" }
 pietto-semantic = { path = "../pietto-semantic" }
+pietto-syntax = { path = "../pietto-syntax" }
 pyvalue = { path = "../pyvalue" }
 sha2 = { version = "=0.11.1", default-features = false }
 

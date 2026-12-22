@@ -9059,6 +9059,12 @@ pub fn compiled_relational_properties(
             },
         );
     }
+    // The kernel panics on a source outside its input's classes, which a forged port owner gives.
+    if source_classes.len() != fields.len()
+        || (source_classes.iter().flatten()).any(|class| !incoming.value_classes.contains(class))
+    {
+        return Err(CompiledError::new("COMPILED_VALUE_CLASS").into());
+    }
     let (classes, images) =
         _projection_classes_from_sources(&incoming, &row_output, &fields, &source_classes);
     let mut result = _imaged_relational_properties(

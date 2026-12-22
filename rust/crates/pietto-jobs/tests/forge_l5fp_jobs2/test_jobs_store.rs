@@ -176,15 +176,28 @@ fn test_fresh_trust_inputs_and_separate_compatibility_dimensions() {
         })
         .unwrap();
     };
+    let refused = |pin: &str, word: &str| match s::load_job(
+        &ws,
+        &job,
+        pin,
+        producer,
+        compatibility,
+        supported,
+    ) {
+        Err(w::JobError::Compiled(e)) if e.0.contains(word) => {}
+        // The template's own check raises the execution layer's CompiledError.
+        Err(w::JobError::Raised(e)) if e.class == "CompiledError" && e.message.contains(word) => {}
+        other => panic!("expected CompiledError {word}, got {:?}", other.map(drop)),
+    };
     // Rewriting bytes alone: the S10 loader rejects the caller's pin.
     store(&rewritten, pin);
-    match s::load_job(&ws, &job, pin, producer, compatibility, supported) {
-        Err(w::JobError::Compiled(e)) if e.0.contains("COMPILED_CONTENT_PIN") => {}
-        other => panic!(
-            "expected CompiledError COMPILED_CONTENT_PIN, got {:?}",
-            other.map(drop)
-        ),
-    }
+    refused(pin, "COMPILED_CONTENT_PIN");
+    // A name that emission does not generate, under a pin that the caller takes too (PL.70).
+    let renamed = String::from_utf8(raw.clone()).unwrap();
+    let renamed = renamed.replace("\"p0\"", "\"p9\"").into_bytes();
+    let renamed_pin = content_pin(&renamed).unwrap();
+    store(&renamed, &renamed_pin);
+    refused(&renamed_pin, "COMPILED_GENERATED_NAME");
     // Rewriting the colocated pin too: the stored copy is not a trust anchor.
     store(&rewritten, &content_pin(&rewritten).unwrap());
     raises_store(

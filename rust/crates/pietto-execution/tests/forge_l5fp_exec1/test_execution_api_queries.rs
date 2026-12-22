@@ -3869,15 +3869,14 @@ fn refused_raw(bundle: &QueryBundle, forged: &Description) -> (String, Option<St
     ))
 }
 
-fn loaded_raw(bundle: &QueryBundle, forged: &Description) -> Arc<CompiledQuery> {
-    let raw = encode(forged).expect("encode");
-    load_with(
-        bundle,
-        Some(&raw),
-        &[("expected_pin", &pin(&raw))],
-        &supported(),
-    )
-    .expect("loaded")
+/// An alias that no other name shadows passes the alias law, but emission generates another
+/// (PL.70).
+fn refused_ungenerated(bundle: &QueryBundle, forged: &Description) {
+    assert!(description_check(forged).is_ok());
+    assert_eq!(
+        refused_raw(bundle, forged),
+        pair("PIE-R1004", "COMPILED_GENERATED_NAME")
+    );
 }
 
 const MATCHED: &str = "query result:\n    let matched:\n        capture lhs\n        from rhs\n        where rhs.id == lhs.id\n        select:\n            id\n";
@@ -4241,27 +4240,17 @@ fn test_a_loaded_inline_let_alias_names_no_relation_of_its_reader() {
             pair("PIE-R1008", "COMPILED_ALIASES")
         );
     }
-    let renamed = loaded_raw(
+    refused_ungenerated(
         &bundle,
         &records_changed(&description, &aliased(&scan, text("zz"))),
     );
-    assert!(rendered(&renamed).contains("AS \"zz\""));
-    let CompiledValue::Str(inline_name) = &inline else {
-        panic!("an alias")
-    };
-    let renamed = loaded_raw(
+    refused_ungenerated(
         &joined,
         &records_changed(
             &joined_description,
-            &aliased(
-                &join,
-                CompiledValue::Tuple(vec![text("m0"), inline.clone()]),
-            ),
+            &aliased(&join, CompiledValue::Tuple(vec![text("m0"), inline])),
         ),
     );
-    assert!(rendered(&renamed).contains(&format!(
-        "LEFT JOIN \"public\".\"phase66 rhs é\" AS \"{inline_name}\""
-    )));
 }
 
 /// tests/test_execution_api_queries.py::test_an_ordered_read_of_a_join_reader_compiles_and_loads
@@ -4317,11 +4306,10 @@ fn test_an_ordered_read_of_a_join_reader_compiles_and_loads() {
                 pair("PIE-R1008", "COMPILED_ALIASES")
             );
         }
-        let renamed = loaded_raw(
+        refused_ungenerated(
             &bundle,
             &records_changed(&description, &aliased(&wrapper, text("zz"))),
         );
-        assert!(rendered(&renamed).contains("AS \"zz\" ORDER BY \"zz\".\"c1\" DESC"));
     }
 }
 

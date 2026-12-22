@@ -613,13 +613,20 @@ def test_compile_query_refuses_an_unnest_program_with_the_command_document(
     assert "unnest_not_admitted_on_target" in out
 
 
-@pytest.mark.parametrize("shape", (*POSTGRES_UNNEST_ADMITTED, "parent_order_limit"))
+@pytest.mark.parametrize(
+    "shape", (*POSTGRES_UNNEST_ADMITTED, "parent_order_limit", "reader_first")
+)
 def test_a_direct_unnest_cli_and_public_compile_share_the_verified_artifact(
     tmp_path, capsys, shape
 ):
-    root = _project(
-        tmp_path, "unnest_cross" if shape == "parent_order_limit" else shape, "postgres"
-    )
+    written = shape in POSTGRES_UNNEST_ADMITTED
+    root = _project(tmp_path, shape if written else "unnest_cross", "postgres")
+    if shape == "reader_first":
+        # The reader's two relation uses, the Unnest among them, come first in the plan.
+        path = root / "main.pietto"
+        head, rest = path.read_text().split("query parent:\n")
+        parent, reader = rest.split("query result:\n")
+        path.write_text(f"{head}query result:\n{reader}\nquery parent:\n{parent}")
     if shape == "parent_order_limit":
         path = root / "main.pietto"
         path.write_text(

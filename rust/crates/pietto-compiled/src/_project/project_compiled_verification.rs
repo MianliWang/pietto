@@ -48,11 +48,13 @@ pub use pietto_project_base::moved::_project::project_compiled_verification::{RE
 mod emission;
 mod export;
 mod logical;
+mod source;
 mod units;
 
 pub use emission::{_verify_compiled_emission, EmissionContext, Guard, verify_compiled_emission};
 pub use export::{verify_any_export, verify_export, verify_predicate_export};
 pub use logical::verify_logical_export;
+pub use source::verify_source_query;
 pub use units::{
     parameters_same, verify_compiled_function_unit, verify_compiled_join_unit,
     verify_compiled_result_unit, verify_compiled_set_unit, verify_compiled_values_unit,

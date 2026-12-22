@@ -14,6 +14,7 @@ use crate::tokens::*;
 use pyvalue::PyInt;
 
 mod recursive;
+pub use recursive::{WALK_LAYERS, walk_layer};
 
 pub struct BuildError {
     pub message: String,
