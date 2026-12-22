@@ -1,6 +1,6 @@
 //! Mirror of `pietto._project.project_arrow_result` (`src/pietto/_project/project_arrow_result.py`, 969 lines; Pietto 191f0eed).
 //!
-//! Arrow is arrow-rs 60.1.0 (lead ruling R-W9-27). A pyarrow type maps to an arrow-rs
+//! Arrow is arrow-rs 60.2.0 (lead ruling R-W9-27). A pyarrow type maps to an arrow-rs
 //! `DataType`, and `pa.uuid()` to `FixedSizeBinary(16)` carrying the canonical extension as its
 //! field's metadata, so field and schema equality also compare the extension class
 //! (`_child_classes` and the uuid class checks fold into it). `_arrow` (the lazy pyarrow import,

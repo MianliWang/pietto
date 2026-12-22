@@ -19,7 +19,7 @@ workspace = true
 forge-seam = []
 
 [dependencies]
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 # `os.urandom` (already in the lock through ahash; MIT OR Apache-2.0).
 getrandom = { version = "=0.3.4", default-features = false, features = ["std"] }
 

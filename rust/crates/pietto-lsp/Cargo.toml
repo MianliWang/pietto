@@ -25,7 +25,7 @@ pyvalue = { path = "../pyvalue" }
 [dev-dependencies]
 # `pyvalue::path::forge_seam` (the tests' `FoldedPath`); test builds only.
 pyvalue = { path = "../pyvalue", features = ["forge-seam"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [[test]]
 name = "integration"

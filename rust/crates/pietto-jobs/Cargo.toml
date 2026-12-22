@@ -39,18 +39,18 @@ pietto-results = { path = "../pietto-results" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-emit = { path = "../pietto-emit" }
 # Arrow (lead ruling R-W9-27): delivery's `_payloads` reads a checked batch.
-arrow-array = { version = "=60.1.0", default-features = false }
-arrow-schema = { version = "=60.1.0", default-features = false }
-arrow-buffer = { version = "=60.1.0", default-features = false }
+arrow-array = { version = "=60.2.0", default-features = false }
+arrow-schema = { version = "=60.2.0", default-features = false }
+arrow-buffer = { version = "=60.2.0", default-features = false }
 # replay's `_rebatch`: `concat_batches` (already in the lock).
-arrow-select = { version = "=60.1.0", default-features = false }
+arrow-select = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
 pietto-jobs = { path = ".", features = ["forge-seam"] }
 # Only payloads_match_the_oracle: the oracle's batches arrive as IPC stream bytes.
-arrow-ipc = { version = "=60.1.0", default-features = false }
+arrow-ipc = { version = "=60.2.0", default-features = false }
 # The forge ports' `match=` patterns (already in the lock).
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 # tests/depth.rs: the deepest job-store input on the native seams' command stack.
 [target.'cfg(unix)'.dev-dependencies]

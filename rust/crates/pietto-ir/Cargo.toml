@@ -35,7 +35,7 @@ required-features = ["oracle-codec"]
 
 [dev-dependencies]
 pietto-syntax = { path = "../pietto-syntax" }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"

@@ -50,8 +50,8 @@ pietto-interop = { path = "../pietto-interop" }
 pietto-plan = { path = "../pietto-plan" }
 # `pietto fetch` (Phase84): the one arm that runs pietto-fetch for `ShellEnd::Fetch`.
 pietto-fetch = { path = "../pietto-fetch" }
-arrow-array = { version = "=60.1.0", default-features = false, features = ["ffi"] }
-arrow-schema = { version = "=60.1.0", default-features = false, features = ["ffi"] }
+arrow-array = { version = "=60.2.0", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "=60.2.0", default-features = false, features = ["ffi"] }
 
 [build-dependencies]
 # build.rs: the code identity's digest (pyvalue's sha256) over the manifests' dependency closure.

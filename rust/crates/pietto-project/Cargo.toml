@@ -35,7 +35,7 @@ pietto-project-core = { path = "../pietto-project-core", features = ["forge-hook
 # Forge ports drive races through this crate's re-checks (`path_trust::seam`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-hooks"] }
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"

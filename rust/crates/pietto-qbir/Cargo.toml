@@ -27,7 +27,7 @@ pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
 pietto-project = { path = "../pietto-project" }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"

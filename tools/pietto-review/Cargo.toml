@@ -11,11 +11,11 @@ license = "MIT"
 pietto-project-core = { path = "../../rust/crates/pietto-project-core" }
 pietto-emit = { path = "../../rust/crates/pietto-emit" }
 hmac = "=0.13.0"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 pietto-cli-core = { path = "../../rust/crates/pietto-cli-core" }
 pietto-cli-text = { path = "../../rust/crates/pietto-cli-text" }
 serde = "=1.0.229"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }

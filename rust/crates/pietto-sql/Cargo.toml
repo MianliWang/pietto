@@ -15,14 +15,14 @@ indexmap = "=2.14.2"
 pietto-semantic = { path = "../pietto-semantic" }
 pietto-ir = { path = "../pietto-ir" }
 pietto-diag = { path = "../pietto-diag" }
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 pyvalue = { path = "../pyvalue" }
 
 [dev-dependencies]
 pietto-syntax = { path = "../pietto-syntax" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-ir = { path = "../pietto-ir", features = ["oracle-codec"] }
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[test]]
 name = "integration"

@@ -81,7 +81,7 @@ pub fn rename(source: &Path, target: &Path) -> io::Result<()> {
 /// # Errors
 /// The call's `OSError` (a non-empty directory: `ERROR_DIR_NOT_EMPTY`).
 pub fn delete_on_close(file: &File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("one byte");
     // SAFETY: `file` is borrowed, so its handle stays open and valid for the call; the buffer is
     // a `FILE_DISPOSITION_INFO` on this frame passed with its exact size, read only during the

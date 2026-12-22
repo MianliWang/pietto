@@ -35,18 +35,18 @@ pietto-qbir = { path = "../pietto-qbir" }
 pietto-drivers = { path = "../pietto-drivers", default-features = false, features = ["postgres", "postgres_adbc", "mysql"] }
 pietto-ir = { path = "../pietto-ir" }
 # Arrow (lead ruling R-W9-27): the versions pietto-results pins.
-arrow-array = { version = "=60.1.0", default-features = false }
-arrow-data = { version = "=60.1.0", default-features = false }
-arrow-schema = { version = "=60.1.0", default-features = false }
+arrow-array = { version = "=60.2.0", default-features = false }
+arrow-data = { version = "=60.2.0", default-features = false }
+arrow-schema = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
 # The scripted MySQL and PostgreSQL test servers' TLS (tests/scripted): the version pietto-drivers pins.
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # The scripted PostgreSQL server's SCRAM-SHA-256: the versions already in the lock.
 ring = "=0.17.14"
-base64 = "=0.22.1"
-# Forge ports (L5-FORGE-INDEX §3): `match=` patterns as regexes; regex 1.13.1 is in Cargo.lock.
-regex = "=1.13.1"
+base64 = "=0.23.1"
+# Forge ports (L5-FORGE-INDEX §3): `match=` patterns as regexes; regex 1.13.2 is in Cargo.lock.
+regex = "=1.13.2"
 # Forge ports (L5 rulings 09:18Z/10:37Z): pietto-emit's builder seam, test builds only.
 pietto-emit = { path = "../pietto-emit", features = ["forge-hooks"] }
 # Forge ports: completed results built from source text (`check_project_parse_only`); already a
