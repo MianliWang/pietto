@@ -220,6 +220,8 @@ request byte is sent; it reads no system store, environment variable or
 proxy, sends no client certificate, checks no revocation and resumes no
 session
 ([Fetching dependencies](../project-package.md#fetching-dependencies)).
+Like every `pietto` command, it does not start while `OPENSSL_ia32cap` or
+`OPENSSL_armcap` is set ([Effects](../execution.md#effects)).
 
 `mysql_rows` takes one profile: the `ca_file` that the caller supplies in
 `MySQLAccess`, with certificate and host-name verification always on,
@@ -227,6 +229,20 @@ loopback included ([MySQL rows](../execution.md#mysql-rows)); the
 system's CA store is never trusted beside it. From 0.2.4 the host name is
 read only from the certificate's subject alternative names, never from its
 common name. The MySQL witness's six cases ran through it.
+
+The TLS clients of `postgres_rows`, `mysql_rows` and `pietto fetch` are
+rustls with the AWS-LC crypto provider (`aws-lc-rs`), compiled into the
+wheel; `postgres_adbc` keeps the TLS of the installed driver's libpq. They
+offer the hybrid post-quantum key exchange X25519MLKEM768 first, with
+X25519, P-256 and P-384 after it, and also verify certificate signatures with
+ECDSA P-521, ECDSA with SHA-512 or ML-DSA, and handshake signatures with ECDSA
+P-521 or ML-DSA; the TLS versions, cipher suites, trusted roots and checks
+above are unchanged. The channel binding of `postgres_rows` still
+needs a server certificate signed with RSA or ECDSA, so one signed with
+ML-DSA fails with `PIE-R2004`, as one signed with Ed25519 or Ed448 does.
+Their receipts above predate this provider and ran with *ring*, which
+offered X25519, P-256 and P-384 only; AWS-LC has so far run only against
+the TLS test servers of Pietto's own tests.
 
 ## Refusals
 

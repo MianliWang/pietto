@@ -32,7 +32,7 @@ fn tls_config() -> Arc<ServerConfig> {
     let read = |name: &str| std::fs::read(DIR.to_owned() + name).expect(name);
     let cert = CertificateDer::from(read("server.der"));
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read("server.key.der")));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

@@ -2922,3 +2922,24 @@ approval.
   had no contract. Extend contract drafts from DDL first, then compare
   PostgreSQL and MySQL candidates with native results. Unqualified table
   names, `SELECT *` and bound parameters wait for that evidence.
+
+## TLS provider and publication of the December batch, 2026-12-21
+
+- Rustls takes its cryptography from aws-lc-rs in place of ring, with the
+  post-quantum hybrid key exchange first. The owner chose this on
+  2026-12-21 at about 07:15Z. The glue refuses `OPENSSL_ia32cap` and
+  `OPENSSL_armcap`, even when empty, before it loads the extension,
+  because AWS-LC aborts on them.
+- Admit aws-lc-rs 1.19.0 and aws-lc-sys 0.47.0, and the build-only crates
+  cmake 0.1.58, dunce 1.0.5 and fs_extra 1.3.0, under the standing
+  dependency policy (PL.120 (11)).
+- aws-lc-sys compiles public-domain (CC0) reference code for Keccak and
+  AES into libcrypto. Read it as public-domain code inside an admitted
+  crate, like the SQLite amalgamation inside libsqlite3-sys, not as a CC0
+  crate. The owner accepted this reading on 2026-12-21 at about 15:16Z.
+- Windows builds keep the prebuilt NASM objects that aws-lc-sys ships, as
+  ring shipped its own; the lock's checksum pins them with the crate.
+- The owner approved, on 2026-12-21 at about 08:15Z, a fast-forward push
+  of this batch after its local Gate 2, with natural CI on its head.
+  Versions stay `0.2.x`. A release still needs its own approval of scope,
+  bytes and channel (PL.154 (1)).

@@ -82,7 +82,7 @@ fn invalid_ca(detail: &str) -> MyError {
 /// `InterfaceError` ("Invalid CA Certificate: ...") when the file cannot be read
 /// or holds no certificate.
 pub fn client_config(ca_file: &str, verify_identity: bool) -> Result<Arc<ClientConfig>, MyError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     let certs = CertificateDer::pem_file_iter(ca_file)
         .map_err(|_| invalid_ca("[Errno 2] No such file or directory"))?;
@@ -115,4 +115,32 @@ pub fn client_config(ca_file: &str, verify_identity: bool) -> Result<Arc<ClientC
             .with_no_client_auth()
     };
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::NamedGroup;
+    use rustls::crypto::CryptoProvider;
+
+    const CA: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pietto-exec/tests/fixtures/scripted/ca.crt"
+    );
+
+    #[test]
+    fn both_profiles_offer_aws_lc_rs_groups_post_quantum_first() {
+        let names = |provider: &CryptoProvider| -> Vec<NamedGroup> {
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect()
+        };
+        let defaults = names(&rustls::crypto::aws_lc_rs::default_provider());
+        assert_eq!(defaults.first(), Some(&NamedGroup::X25519MLKEM768));
+        for verify_identity in [true, false] {
+            let config = super::client_config(CA, verify_identity).unwrap();
+            assert_eq!(names(config.crypto_provider()), defaults);
+        }
+    }
 }

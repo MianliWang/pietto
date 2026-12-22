@@ -41,9 +41,9 @@ arrow-schema = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
 # The scripted MySQL and PostgreSQL test servers' TLS (tests/scripted): the version pietto-drivers pins.
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-# The scripted PostgreSQL server's SCRAM-SHA-256: the versions already in the lock.
-ring = "=0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# The scripted PostgreSQL server's SCRAM-SHA-256: the version pietto-drivers pins.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "=0.23.1"
 # Forge ports (L5-FORGE-INDEX §3): `match=` patterns as regexes; regex 1.13.2 is in Cargo.lock.
 regex = "=1.13.2"

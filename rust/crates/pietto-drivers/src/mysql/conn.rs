@@ -507,7 +507,7 @@ pub fn scramble(password: &str, nonce: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let sha = |parts: &[&[u8]]| {
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         for p in parts {
             ctx.update(p);
         }

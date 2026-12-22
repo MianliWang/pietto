@@ -1,7 +1,8 @@
 """The installed native extension (r19 2.2, PL.109 (3); R-L5-2).
 
 The extension is the file its RECORD lists and keeps fd 2 clean after a panic;
-the shell reads only glue; a checkout without it fails closed at import.
+the shell reads only glue; a checkout without it, or a process with AWS-LC's
+CPU capability override set, fails closed at import.
 """
 
 from __future__ import annotations
@@ -243,3 +244,37 @@ def test_a_checkout_without_the_extension_fails_closed_at_import(tmp_path) -> No
         " missing or cannot be loaded; install a pietto wheel, or build the extension"
         " in a checkout with maturin\n"
     )
+
+
+def test_a_cpu_capability_override_fails_closed_before_the_extension_loads(
+    tmp_path,
+) -> None:
+    # AWS-LC reads OPENSSL_ia32cap on x86-64 and OPENSSL_armcap on ARM64 as the
+    # extension loads, and aborts when the value asks for a capability the CPU
+    # lacks, as all bits do, or is empty (it then reads stack garbage); the glue
+    # refuses both on every platform.
+    def run(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", "import pietto.cli"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=tmp_path,
+            env=env,
+        )
+
+    for name in ("OPENSSL_ia32cap", "OPENSSL_armcap"):
+        for value in ("0xffffffffffffffff", ""):
+            result = run({**os.environ, name: value})
+            assert result.returncode == 1, (name, value, result.stderr)
+            assert result.stdout == ""
+            assert result.stderr.endswith(
+                "ImportError: pietto does not load its native extension"
+                f" pietto._native while {name} is set: AWS-LC, the extension's TLS"
+                " library, reads OPENSSL_ia32cap on x86-64 and OPENSSL_armcap on"
+                " ARM64 as a CPU capability override, which can abort the process,"
+                f" and pietto refuses both on every platform; unset {name}\n"
+            )
+    # Unset, as in this process, the import stays silent.
+    control = run(dict(os.environ))
+    assert (control.returncode, control.stdout, control.stderr) == (0, "", "")

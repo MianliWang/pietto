@@ -14,7 +14,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, Signatur
 use super::errors::PgError;
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// `sslmode=require` without a CA: any certificate, handshake signatures still checked.
@@ -137,16 +137,16 @@ pub fn server_end_point(cert: &[u8]) -> Result<Vec<u8>, PgError> {
         // md5WithRSA, sha1WithRSA, sha256WithRSA, ecdsa-with-SHA1, ecdsa-with-SHA256
         [42, 134, 72, 134, 247, 13, 1, 1, 4 | 5 | 11]
         | [42, 134, 72, 206, 61, 4, 1]
-        | [42, 134, 72, 206, 61, 4, 3, 2] => &ring::digest::SHA256,
+        | [42, 134, 72, 206, 61, 4, 3, 2] => &aws_lc_rs::digest::SHA256,
         [42, 134, 72, 134, 247, 13, 1, 1, 12] | [42, 134, 72, 206, 61, 4, 3, 3] => {
-            &ring::digest::SHA384
+            &aws_lc_rs::digest::SHA384
         }
         [42, 134, 72, 134, 247, 13, 1, 1, 13] | [42, 134, 72, 206, 61, 4, 3, 4] => {
-            &ring::digest::SHA512
+            &aws_lc_rs::digest::SHA512
         }
         _ => return Err(unsupported()),
     };
-    Ok(ring::digest::digest(algorithm, cert).as_ref().to_vec())
+    Ok(aws_lc_rs::digest::digest(algorithm, cert).as_ref().to_vec())
 }
 
 /// One DER TLV at `at`: (tag, content start, content end).
@@ -185,4 +185,32 @@ fn signature_algorithm(cert: &[u8]) -> Option<&[u8]> {
         return None;
     };
     Some(&cert[oid..oid_end])
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::NamedGroup;
+    use rustls::crypto::CryptoProvider;
+
+    const CA: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pietto-exec/tests/fixtures/scripted/ca.crt"
+    );
+
+    #[test]
+    fn both_modes_offer_aws_lc_rs_groups_post_quantum_first() {
+        let names = |provider: &CryptoProvider| -> Vec<NamedGroup> {
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect()
+        };
+        let defaults = names(&rustls::crypto::aws_lc_rs::default_provider());
+        assert_eq!(defaults.first(), Some(&NamedGroup::X25519MLKEM768));
+        for ca_file in [None, Some(CA)] {
+            let config = super::client_config(ca_file).unwrap();
+            assert_eq!(names(config.crypto_provider()), defaults);
+        }
+    }
 }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use pietto_package::_project::package_manifest::{_https_location_refusal, HttpsLocationAuthor};
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{HandshakeKind, ServerConfig, ServerConnection};
+use rustls::{HandshakeKind, NamedGroup, ServerConfig, ServerConnection};
 
 use crate::https::{
     CaFileProblem, Failure, Get, Got, HEAD_BYTES, HEAD_FIELDS, Resolve, Url, client_config,
@@ -54,11 +54,13 @@ pub(crate) enum Reply {
     SlowHandshake,
 }
 
-/// What the server saw: each request head, and each completed handshake's kind.
+/// What the server saw: each request head, and each completed handshake's kind and key
+/// exchange group.
 #[derive(Debug, Default)]
 pub(crate) struct Served {
     pub(crate) requests: Vec<String>,
     pub(crate) handshakes: Vec<Option<HandshakeKind>>,
+    pub(crate) groups: Vec<Option<NamedGroup>>,
 }
 
 /// A TLS server on 127.0.0.1 presenting the fixture `certificate` (`server`, `elsewhere`,
@@ -68,8 +70,9 @@ pub(crate) fn serve(certificate: &str, replies: Vec<Reply>) -> (u16, JoinHandle<
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fixture(&format!(
         "{certificate}.key.der"
     ))));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
             .with_no_client_auth()
@@ -106,6 +109,10 @@ pub(crate) fn serve(certificate: &str, replies: Vec<Reply>) -> (u16, JoinHandle<
                 continue;
             }
             served.handshakes.push(tls.handshake_kind());
+            served.groups.push(
+                tls.negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+            );
             let mut stream = rustls::Stream::new(&mut tls, &mut socket);
             let mut head = Vec::new();
             let mut byte = [0];
@@ -608,6 +615,34 @@ fn a_get_by_ip_sends_exactly_the_five_lines_and_takes_the_body() {
             "GET /streams/v1/pin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: \
              identity\r\nConnection: close\r\nUser-Agent: pietto\r\n\r\n"
         )]
+    );
+}
+
+#[test]
+fn the_client_offers_aws_lc_rs_groups_post_quantum_first_and_agrees_it() {
+    let names = |provider: &rustls::crypto::CryptoProvider| -> Vec<NamedGroup> {
+        provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect()
+    };
+    let defaults = names(&rustls::crypto::aws_lc_rs::default_provider());
+    assert_eq!(defaults.first(), Some(&NamedGroup::X25519MLKEM768));
+    let config = client_config(&fixture("ca.crt")).unwrap();
+    assert_eq!(names(config.crypto_provider()), defaults);
+    let (port, server) = serve("server", vec![Reply::Send(ok(b"abc"), true)]);
+    let resolve = Arc::new(never) as Resolve;
+    let got = get(
+        &format!("https://127.0.0.1:{port}"),
+        "ca.crt",
+        &resolve,
+        LONG,
+    );
+    assert_eq!(got, Ok(Some(b"abc".to_vec())));
+    assert_eq!(
+        server.join().unwrap().groups,
+        [Some(NamedGroup::X25519MLKEM768)]
     );
 }
 

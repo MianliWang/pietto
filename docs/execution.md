@@ -2177,12 +2177,15 @@ For `sslmode="require"` the server needs TLS: `ssl = on` and a certificate and
 key in `postgresql.conf` (`ssl_cert_file`, `ssl_key_file`). For clients that
 pass `ca_file`, issue the certificate from a CA in that file and list the
 `host` they use in its subject alternative name: `DNS:db.example.com`, or
-`IP:192.0.2.10` for an address. Channel binding needs a certificate signed with
-a digest-based algorithm such as RSA or ECDSA and a direct connection to
-PostgreSQL: with an Ed25519 or Ed448 certificate, or through a TLS-terminating
-proxy or pooler that does not offer SCRAM-SHA-256-PLUS, every connection fails
-with `PIE-R2004`. Then, connected as a superuser with `psql`, create a login
-role without a password and let it read the source relations:
+`IP:192.0.2.10` for an address. Certificate signatures with ECDSA P-521,
+ECDSA with SHA-512 or ML-DSA, and handshake signatures with ECDSA P-521 or
+ML-DSA, now verify, as the client runs on AWS-LC. Channel binding still needs a
+certificate signed with a digest-based algorithm such as RSA or ECDSA and a
+direct connection to PostgreSQL: with a certificate signed with Ed25519, Ed448
+or ML-DSA, or through a TLS-terminating proxy or pooler that does not offer
+SCRAM-SHA-256-PLUS, every connection fails with `PIE-R2004`. Then, connected
+as a superuser with `psql`, create a login role without a password and let it
+read the source relations:
 
 ```sql
 CREATE ROLE pietto_reader LOGIN;
@@ -2238,7 +2241,7 @@ the no-state statement below.
 
 | Call | Database and network | Reads | Threads | Imports |
 | --- | --- | --- | --- | --- |
-| `import pietto.execution` | none | Python modules; reading any name but `PostgresAccess`, `MySQLAccess`, `DuckDBArrowInput`, `SQLiteFileInput`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and `ExecutionLimits` first imports its owner and `hashlib`, which lets CPython's OpenSSL read `OPENSSL_CONF` or the system `openssl.cnf` | none | no driver, no PyArrow, no saved-result job module (reading a saved-result name such as `save` or `create_workspace` first imports its owner) |
+| `import pietto.execution` | none | whether `OPENSSL_ia32cap` or `OPENSSL_armcap` is in `os.environ`, before the extension loads (see below); Python modules; reading any name but `PostgresAccess`, `MySQLAccess`, `DuckDBArrowInput`, `SQLiteFileInput`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and `ExecutionLimits` first imports its owner and `hashlib`, which lets CPython's OpenSSL read `OPENSSL_CONF` or the system `openssl.cnf` | none | no driver, no PyArrow, no saved-result job module (reading a saved-result name such as `save` or `create_workspace` first imports its owner) |
 | `compile_query(...)` | none; no schema is read | `pietto.toml`, the selected sources and the contract under the project root; the installed Pietto files and the `pietto` distribution's `RECORD` | none | none |
 | attributes, `repr()` of the value objects, `CompiledQuery`, `QueryBundle` and an unopened handle | none | none | none | none |
 | `export_bundle(...)` | none | none; the bytes are encoded in memory | none | none |
@@ -2254,6 +2257,17 @@ Direct compilation, bundle and `execute()` calls write no file and keep no
 state between calls. Saved-result calls write only their caller-named local
 workspace or reference-sink roots. `help()` runs pydoc, which reads `HOME` and
 other variables itself.
+
+The first import of any `pietto` module, and so every `pietto` command, fails
+with `ImportError`, before the extension loads, while `OPENSSL_ia32cap` or
+`OPENSSL_armcap` is set, even to an empty value, on every platform; unset both
+to use Pietto. When the extension loads, AWS-LC, its TLS library, reads
+`OPENSSL_ia32cap` on x86-64 and `OPENSSL_armcap` on ARM64 as an override of
+the CPU capabilities it detects: it stops the process with `abort()` when the
+value asks for a capability that the CPU lacks, or is empty, and any other
+value changes which of its code runs. The check reads only the names in
+`os.environ`, so a variable that C code or `os.putenv()` sets after startup
+is not seen.
 
 ### Dropped handles
 

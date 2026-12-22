@@ -1807,7 +1807,7 @@ fn server_tls(name: &str) -> Arc<rustls::ServerConfig> {
     let read = |file: String| std::fs::read(TLS.to_owned() + &file).expect("a TLS fixture");
     let cert = CertificateDer::from(read(format!("{name}.der")));
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read(format!("{name}.key.der"))));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

@@ -763,7 +763,9 @@ For an https location, fetch sends one request per connection, one
 connection at a time, `GET <location>/<pin>` with exactly the headers `Host`,
 `Accept-Encoding: identity`, `Connection: close` and `User-Agent: pietto`: no
 cookie, credential, proxy, compression or retry, and no environment variable
-such as `HTTPS_PROXY` or `SSL_CERT_FILE` is read. Before the request is sent,
+such as `HTTPS_PROXY` or `SSL_CERT_FILE` is read. Like every `pietto` command,
+fetch does not start while `OPENSSL_ia32cap` or `OPENSSL_armcap` is set
+([Effects](execution.md#effects)). Before the request is sent,
 TLS 1.3 or 1.2 must verify the server's certificate against the certificates
 of the CA file alone, at most 1 MiB of PEM certificates that must all load,
 for the location's host or IP address as its subject alternative names give
