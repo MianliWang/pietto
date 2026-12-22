@@ -557,6 +557,30 @@ def test_a_join_runs_over_each_checked_source(tmp_path: Path) -> None:
 
 
 @NATIVE
+def test_an_any_reads_its_checked_source_through_exists(tmp_path: Path) -> None:
+    body = """query q:
+    from orders
+    where any(c.id == orders.id and c.vip for c in customers) or not any(c.id == orders.id for c in customers)
+    select:
+        id
+        known = any(c.id == orders.id for c in customers)
+"""
+    query = _joined(tmp_path / "p", body)
+    assert query.emission is not None
+    assert b"EXISTS (SELECT 1 FROM `main`.`customers` AS `s1`" in query.emission
+    _judged(
+        _handle(query, _joined_database(tmp_path / "a.db"), parameters={}),
+        [(1, True), (2, False)],
+        (("id", "int64", False), ("known", "bool", False)),
+        ordered=False,
+    )
+    # The table that only an EXISTS reads is checked as each source is.
+    planted = _joined_database(tmp_path / "b.db", customers=((1, "a", 2, 0.5),))
+    failure = _failed(_handle(query, planted, parameters={})).failure
+    assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_VALUES")
+
+
+@NATIVE
 @pytest.mark.parametrize(
     ("table", "change", "detail"),
     [

@@ -228,6 +228,7 @@ fn select(value: &Value) -> SQLiteSelect {
                 })
             })
             .collect(),
+        nested: vec![],
     }
 }
 
@@ -355,7 +356,15 @@ fn sqlite_sql_matches_oracle() {
                 _ => None,
             })
             .collect();
-        let expected = if !medians.is_empty() {
+        // The old oracle wrote no COLLATE in MIN and MAX. Of a text column it is needed now.
+        let uncollated = nodes.iter().any(|n| {
+            matches!(n, E::SQLiteAggregate(a) if matches!(a.function.as_str(), "min" | "max")
+                && !a.collate
+                && matches!(&a.argument, Some(E::SQLiteColumn(c)) if fields.contains(&(c.input, c.field))))
+        });
+        let expected = if uncollated {
+            false
+        } else if !medians.is_empty() {
             assert!(!recorded);
             let mut control = get(&record, "ast").clone();
             median_control(&mut control);

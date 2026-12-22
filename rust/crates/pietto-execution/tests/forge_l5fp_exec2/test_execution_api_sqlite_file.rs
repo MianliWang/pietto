@@ -1067,6 +1067,61 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
             .is_empty()
     );
     judged(&run(&positive, &by_id), &["10"], columns, false);
+    // A table that only an EXISTS reads gives no proof: only the FROM table's keys are checked.
+    let exists = compiled(
+        &tmp.join("exists"),
+        "query q:\n    from orders\n    where any(c.id == orders.id for c in customers)\n    select s = sum(amount)\n",
+        &contract(&[
+            orders(&[("id", 1, 2), ("amount", -10, 10)]),
+            entry("customers", CUSTOMER_FIELDS, &[]),
+        ]),
+        &format!("{header}{CUSTOMER_HEADER}"),
+    );
+    let facts = execution_facts(&exists._template).unwrap_or_else(|_| panic!("verified"));
+    assert_eq!(facts.sources.len(), 2);
+    assert_eq!(facts.sum_keys.iter().copied().collect::<Vec<_>>(), [0, 1]);
+    let customers = |path: &Path| {
+        let connection = rusqlite::Connection::open(path).expect("connect");
+        connection.execute_batch(CUSTOMERS).expect("schema");
+        let rows =
+            "INSERT INTO customers VALUES (1, 'a', 1, 0.5), (1, 'b', 0, 1.0), (2, 'c', 0, 1.0)";
+        connection.execute_batch(rows).expect("rows");
+        path.to_path_buf()
+    };
+    judged(&run(&exists, &customers(&valid)), &["0"], columns, false);
+    assert_eq!(
+        coded(&failed(&run(&exists, &customers(&by_id)))),
+        pair("PIE-R2007", "SQLITE_SOURCE_UNIQUE")
+    );
+}
+
+/// tests/test_execution_api_sqlite_file.py::test_an_any_reads_its_checked_source_through_exists
+#[test]
+fn test_an_any_reads_its_checked_source_through_exists() {
+    let _build = measured_build();
+    let tmp = scratch("exists");
+    let body = "query q:
+    from orders
+    where any(c.id == orders.id and c.vip for c in customers) or not any(c.id == orders.id for c in customers)
+    select:
+        id
+        known = any(c.id == orders.id for c in customers)
+";
+    let header = format!("{HEADER}{CUSTOMER_HEADER}");
+    let query = compiled(&tmp.join("p"), body, &contract(&joined_contract()), &header);
+    let path = joined_database(
+        &tmp.join("a.db"),
+        &["(1, 'a', 1, 0.5)", "(3, 'b', NULL, 1.0)"],
+    );
+    let columns = &[("id", "int64", false), ("known", "bool", false)];
+    let run = |path: &Path| handle(&query, path, dict(&[]), limits(|_| ()));
+    judged(&run(&path), &["1|True", "2|False"], columns, false);
+    // The table that only an EXISTS reads is checked as each source is.
+    let planted = joined_database(&tmp.join("b.db"), &["(1, 'a', 2, 0.5)"]);
+    assert_eq!(
+        coded(&failed(&run(&planted))),
+        pair("PIE-R2007", "SQLITE_SOURCE_VALUES")
+    );
 }
 
 /// tests/test_execution_api_sqlite_file.py::test_a_stop_between_fetches_still_rolls_back

@@ -1884,7 +1884,8 @@ states every rule; in short:
   build, `execute()` refuses (`PIE-R2002` `SQLITE_BUILD`) before any file
   opens.
 - **Query.** Use typed VALUES, one `sqlite.table("name")` source or INNER,
-  LEFT, RIGHT, FULL or CROSS JOINs of such sources, in the forms of
+  LEFT, RIGHT, FULL or CROSS JOINs of such sources, with `any(...)` over
+  such sources, in the forms of
   [admission](spec/sqlite-project-v1.md#admission), compiled with
   `--dialect sqlite`. `compile_query(dialect="sqlite")` compiles it.
 - **Input.** `access=SQLiteFileInput(path)` and `premise=None`;
@@ -1916,8 +1917,10 @@ states every rule; in short:
   source (the smallest declaration that supports it) with one bounded
   scan, comparing as Pietto's `==` does (`Text` by its bytes, `-0.0` equal
   to `0.0`): a duplicate key would make a JOIN repeat rows that an
-  aggregate then counts twice. For one source, the reader checks the keys
-  used to prove a [sum bound or a unique order](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
+  aggregate then counts twice. Without a JOIN, the reader checks the FROM
+  table's keys used to prove a [sum bound or a unique order](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
+  A table that an `any(...)` reads is a source the statement reads, checked
+  as each one is.
   A failed check is `PIE-R2007` (`SQLITE_*`
   details, `SQLITE_SOURCE_UNIQUE` for a duplicate key) or, for the limits,
   `PIE-R3004`; a missing or irregular file is `PIE-R2004`.

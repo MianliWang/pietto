@@ -366,9 +366,7 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
     let artifact = &template.emission;
     let document = pyvalue::json_read::loads_bytes(&artifact.document, &mut Default::default())?;
     let plan = artifact.plan().ok_or_else(binding)?;
-    let tables: Vec<&str> = std::iter::once(artifact.ast.table.as_str())
-        .chain(artifact.ast.joins.iter().map(|join| join.table.as_str()))
-        .collect();
+    let tables = artifact.ast.tables();
     let mut sources = Vec::new();
     for source in &plan.sources {
         let owner = source.source.owner();
@@ -1047,7 +1045,14 @@ impl SQLiteAttempt {
             self._check_source(session, source)?;
         }
         if (self.facts.joined && self.facts.aggregated) || !self.facts.sum_keys.is_empty() {
-            for source in &self.facts.sources {
+            // Without a JOIN the proof keys are the FROM table's; a table that only EXISTS
+            // reads gives no proof.
+            let checked = if self.facts.joined {
+                self.facts.sources.len()
+            } else {
+                1
+            };
+            for source in self.facts.sources.iter().take(checked) {
                 self._check_keys(session, source)?;
             }
         }

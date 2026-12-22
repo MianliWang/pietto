@@ -124,9 +124,15 @@ pub(super) fn root(plan: &ProjectSQLPlan) -> Option<&ProjectSQLValuesBody> {
 
 /// A path of field-only projections preserves each row and its multiplicity.
 /// Only the selected definition can have a result boundary. Each earlier
-/// WHERE remains a separate conjunct in producer order.
-pub(super) fn projection_path(plan: &ProjectSQLPlan) -> Option<(usize, usize)> {
-    let defs = &plan.bindings.definitions;
+/// WHERE remains a separate conjunct in producer order. A definition that
+/// `skip` takes, a source that only `any(...)` reads, is no step of the path.
+pub(super) fn projection_path(
+    plan: &ProjectSQLPlan,
+    skip: impl Fn(&Arc<Ref>) -> bool,
+) -> Option<(usize, usize)> {
+    let defs: Vec<_> = (plan.bindings.definitions.iter())
+        .filter(|d| !skip(&d.r#ref))
+        .collect();
     if defs.len() < 3
         || !plan.joins.is_empty()
         || plan.input_uses.len() + 1 != defs.len()
@@ -163,6 +169,69 @@ pub(super) fn projection_path(plan: &ProjectSQLPlan) -> Option<(usize, usize)> {
         if ops == _SHAPES[1] {
             filters += 1;
         } else if ops != _SHAPES[0] {
+            return None;
+        }
+    }
+    let count = plan.blocks.len() - blocks.len();
+    blocks
+        .all(|b| &b.definition == root)
+        .then_some((count, filters))
+}
+
+/// A JOIN of sources that only filters and renames, read by a path of tables and queries that
+/// only filter and rename: the selected relation reads the JOIN's rows and fields, as if the
+/// JOIN were its own. Each earlier WHERE remains a separate conjunct in producer order.
+pub(super) fn joined_path(plan: &ProjectSQLPlan) -> Option<(usize, usize)> {
+    let defs = &plan.bindings.definitions;
+    let head = &plan.joins.first()?.definition;
+    let at = defs.iter().position(|d| Arc::ptr_eq(&d.r#ref, head))?;
+    let chain = &defs[at..];
+    let root = &chain.last()?.r#ref;
+    let reads: Vec<_> = (plan.input_uses.iter())
+        .filter(|u| !Arc::ptr_eq(&u.consumer, head))
+        .collect();
+    if chain.len() < 2
+        || plan.joins.iter().any(|j| !Arc::ptr_eq(&j.definition, head))
+        || reads.len() + 1 != chain.len()
+        || !(chain.windows(2).zip(&reads))
+            .all(|(pair, read)| read.producer == pair[0].r#ref && read.consumer == pair[1].r#ref)
+        || (plan.input_uses.iter())
+            .filter(|u| Arc::ptr_eq(&u.consumer, head))
+            .any(|u| !plan.sources.iter().any(|s| s.r#ref == u.producer))
+        || plan.result_boundaries.iter().any(|b| &b.definition != root)
+        || plan.projections.iter().any(|p| {
+            plan.blocks
+                .get(p.block.position as usize)
+                .is_none_or(|b| &b.definition != root)
+                && !matches!(
+                    plan.expressions.get(p.expression.position as usize),
+                    Some(E::ProjectSQLJoinedReference(_) | E::ProjectSQLReference(_))
+                )
+        })
+    {
+        return None;
+    }
+    let mut blocks = plan.blocks.iter().peekable();
+    let mut filters = 0;
+    for (k, d) in chain[..chain.len() - 1].iter().enumerate() {
+        let mut ops = Vec::new();
+        while let Some(block) = blocks.next_if(|b| b.definition == d.r#ref) {
+            ops.push(
+                block
+                    .operators
+                    .iter()
+                    .map(operator_kind)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let (filtered, plain) = if k == 0 {
+            (_JOINED_SHAPES[1], _JOINED_SHAPES[0])
+        } else {
+            (_SHAPES[1], _SHAPES[0])
+        };
+        if ops == filtered {
+            filters += 1;
+        } else if ops != plain {
             return None;
         }
     }

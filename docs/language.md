@@ -858,7 +858,11 @@ The forms are those of single files, `where`, `select`, `group by`,
 `avg` over `Int`, `Text`, `Bool` and `Float` fields, with query header
 parameters of those four types too, read in `select`, `where` and `having`.
 Project fields and parameters can also use [civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps).
-Compare like types, order by a field or extract calendar components.
+Compare like types, also with a `Text` literal that spells one value, order,
+group, partition and join by a field, take its `min`, `max`, `count`,
+`first` or `last`, or extract calendar components. The SQL writes such a literal in the stored
+values' width, so `ts >= "2024-01-31 08:30:00"` compares with
+`'2024-01-31 08:30:00.000000'`.
 `date_of(occurred_at)` keeps the stored day, even in the last microsecond.
 Read `UUID` fields and parameters, test them for NULL or use `==` and
 `!=` between UUIDs. Each stored UUID takes exactly 16 bytes in network order.
@@ -871,7 +875,15 @@ The project route checks that text has no NUL. It can use `len`, `substr`
 and `replace` on text fields, with the usual literal indices of `substr`.
 It also accepts [text suffixes, bounded padding and literal patterns](spec/sqlite-project-v1.md#text-patterns-and-padding).
 Each JOIN comparison connects a new input to an earlier one using two
-fields of the same type. Combine comparisons with `and` or `or`.
+fields of the same type, written out or as a relationship call, whose
+body the SQL writes. Combine comparisons with `and` or `or`.
+`any(...)` and `not any(...)` over a `sqlite.table` source, in `where` or
+in the `select` of a relation without grouping, also nested, over JOINs and
+in a relation that reads one source through tables and queries that only
+rename and filter, are `EXISTS` and `NOT EXISTS`
+([existence tests](spec/sqlite-project-v1.md#existence-tests)).
+An `any(...)` over a table or query, in a `let`, in a `where` before a later
+JOIN or in a table or query that the selected relation reads is BLOCKED.
 A project also has `sum` of an `Int` field whose contract `int_range` lies on
 one side of zero, with a `min` of 0 or more or a `max` of 0 or less, written
 `SUM(x)`. SQLite fails a sum as soon as a partial sum leaves signed 64 bits,
@@ -907,7 +919,8 @@ no aggregate (PIE-S2319); beside an aggregate, such arithmetic is BLOCKED
 with PIE-B1003 `sqlite_expression_not_admitted` and
 `sqlite_projection_not_admitted`.
 A project can also calculate ranking, value and aggregate windows over
-a source or a supported join. The compiler checks ordering and partition
+a source or a supported join, with `Date` and `Timestamp` fields among
+the partition and order keys. The compiler checks ordering and partition
 keys and bounds every intermediate sum, including when a moving frame
 drops a row. For an example of the order requirement, `first(x, order by id)`
 can return NULL even if a later value is present. Its ordering keys together
@@ -917,14 +930,19 @@ for compound distinct counts, integer percentiles and supported frames.
 A table or query may also join `sqlite.table` sources, including a self-join.
 Bind the new source with `let x = source`. An `inner`, `left`, `right` or
 `full join x on ...` compares a field of `x` with one of an earlier input
-of the same type, including `Float`. Use `a == b` to leave NULLs unmatched
+of the same type, including `Float`, `Date` and `Timestamp`. Use `a == b` to leave NULLs unmatched
 or `same_value(a, b)` to match two NULLs. Combine matches with `and`.
 A `cross join x` has no `on` and returns every pair. A LEFT JOIN preserves
 the earlier inputs, a RIGHT JOIN the new source, and a FULL JOIN both.
 Missing rows supply NULLs. An aggregate
 over rows a JOIN may repeat still fails with PIE-S2333. An asof JOIN,
 a JOIN to a table, query or relation `let`, a relationship match or any
-other `on` is BLOCKED with PIE-B1003 `sqlite_join_not_admitted`.
+other `on` is BLOCKED with PIE-B1003 `sqlite_join_not_admitted`. A query
+that reads a JOIN query which only filters and selects fields, as the
+PIE-S2334 remedy for a group generator over JOIN rows suggests, is one
+SELECT over the JOIN; a read of a query that groups, deduplicates, orders,
+limits or computes a column is BLOCKED with PIE-B1003
+`sqlite_relation_shape_not_admitted`.
 The emission contract gives the table as the `relation` `{"namespace":
 "main", "name": NAME}`, where NAME is the `sqlite.table` string exactly,
 and each field's storage ([emission contract values](project-package.md#emission-contract-values));
@@ -934,7 +952,9 @@ details of the specification's
 
 The SQL is one `SELECT` over `` `main`.`<table>` AS `s0` ``, each JOIN adding
 `` <kind> JOIN `main`.`<table>` AS `s1` `` and its match if present, with `s2`,
-`s3`, ... for later inputs. It writes every field as `` `sN`.`<column>` ``
+`s3`, ... for later inputs, and each `any(...)` an
+`` EXISTS (SELECT 1 FROM `main`.`<table>` AS `sN` WHERE ...) `` with the next
+alias. It writes every field as `` `sN`.`<column>` ``
 with its input's alias, quotes every name in backticks, writes each
 parameter read as `?N`, numbered from 1 by its first read, writes a `Bool`
 literal as `1` or `0`, and ends every ascending key with `NULLS LAST` and
@@ -942,8 +962,9 @@ every descending key with `NULLS FIRST`, as single files do. It writes
 `abs(x)` as `ABS(x)` and a unary `-` before an `Int` literal as one signed
 literal, so `-9223372036854775808` is SQLite's `INTEGER` minimum. It keeps
 the single-file premises above except the collation: project SQL writes
-`COLLATE BINARY` at each `Text` comparison, a JOIN's `on` included, `group
-by` key, `order by` key, window key and `count_distinct` argument, so a
+`COLLATE BINARY` at each `Text`, `Date` and `Timestamp` comparison, a JOIN's
+`on` included, `group by` key, `order by` key, window key, `count_distinct`
+argument and `min` or `max` argument, so a
 `COLLATE NOCASE` column still compares by its bytes, and the contract's
 `Text` collation `BINARY` names that comparison, not the column's. It writes
 each window inline as `OVER (...)`, with the frame the plan resolves written

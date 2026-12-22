@@ -249,6 +249,7 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
         subject: 0,
         source: 0,
         joins: vec![],
+        nested: vec![],
     };
     let (rendered, _tokens) = render(&select);
     assert_eq!(
@@ -599,4 +600,97 @@ fn distinct_and_membership_are_bound_to_the_verified_plan() {
         });
         assert!(!verify_artifact(&changed));
     }
+}
+
+/// An EXISTS reads its own nested input, which nothing outside its predicate reads, and stands
+/// only in a result of an ungrouped statement or in the WHERE.
+#[test]
+fn test_the_ast_rules_keep_each_exists_to_its_nested_input() {
+    let exists = |input: i64, predicate: SQLiteExpression| {
+        SQLiteExpression::SQLiteExists(Arc::new(SQLiteExists {
+            input,
+            predicate,
+            subject: 0,
+        }))
+    };
+    let correlated = comparison("=", column(0, 1), column(0, 0), false);
+    let select = SQLiteSelect {
+        qualify: None,
+        values: Default::default(),
+        distinct: None,
+        table: "t".into(),
+        columns: vec!["x".into()],
+        results: vec![result(column(0, 0), "a")],
+        r#where: Some(exists(1, correlated.clone())),
+        group_by: vec![],
+        having: None,
+        order_by: vec![],
+        limit: None,
+        subject: 0,
+        source: 0,
+        joins: vec![],
+        nested: vec![Arc::new(SQLiteNested {
+            table: "u".into(),
+            columns: vec!["y".into()],
+            source: 0,
+        })],
+    };
+    let none = BTreeSet::new();
+    let holds = |ast: &SQLiteSelect| ast_rules_hold(ast, &labels(ast), &none, &BTreeSet::new());
+    assert!(holds(&select));
+    assert_eq!(
+        render(&select).0,
+        b"SELECT `s0`.`x` AS `a` FROM `main`.`t` AS `s0` WHERE EXISTS \
+          (SELECT 1 FROM `main`.`u` AS `s1` WHERE `s1`.`y` = `s0`.`x`)"
+    );
+    let mut selected = select.clone();
+    selected.results = vec![result(exists(1, correlated.clone()), "a")];
+    selected.r#where = None;
+    assert!(holds(&selected));
+    let mut leaked = select.clone();
+    leaked.results = vec![result(column(0, 1), "a")];
+    let mut unused = select.clone();
+    unused.r#where = None;
+    let mut twice = select.clone();
+    twice.results = vec![result(exists(1, correlated.clone()), "a")];
+    let mut outer = select.clone();
+    outer.r#where = Some(exists(0, correlated.clone()));
+    let mut grouped = select.clone();
+    grouped.group_by = vec![Arc::new(SQLiteKey {
+        value: column(0, 0),
+        collate: false,
+        descending: None,
+        subject: 0,
+    })];
+    grouped.r#where = None;
+    grouped.having = Some(exists(1, correlated.clone()));
+    let mut aggregated = select.clone();
+    aggregated.results = vec![result(exists(1, correlated), "a")];
+    aggregated.r#where = None;
+    aggregated.group_by = grouped.group_by.clone();
+    for (name, ast) in [
+        ("leaked", leaked),
+        ("unused", unused),
+        ("twice", twice),
+        ("outer", outer),
+        ("having", grouped),
+        ("grouped result", aggregated),
+    ] {
+        assert!(!holds(&ast), "{name}");
+    }
+}
+
+/// A source that only an `any(...)` reads is no step of the path of queries that the selected one
+/// reads, and the EXISTS reads it with the next alias.
+#[test]
+fn test_any_beside_a_staged_path_reads_its_own_source() {
+    let query = "query result:\n    from recent\n    where any(c.id == recent.id for c in customers)\n    select:\n        id = recent.id\n";
+    let outcome = emitted_with("test_the_verifier_refuses_a_changed_join", Some(query));
+    let artifact = outcome.artifact.as_ref().expect("artifact");
+    assert!(verify_artifact(artifact));
+    assert_eq!(
+        artifact.sql,
+        b"SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` WHERE EXISTS \
+          (SELECT 1 FROM `main`.`customers` AS `s1` WHERE `s1`.`id` = `s0`.`id`)"
+    );
 }

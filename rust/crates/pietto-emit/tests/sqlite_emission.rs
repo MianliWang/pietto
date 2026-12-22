@@ -18,19 +18,19 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "join sqlite.table sources with inner join or left join on equalities of two fields of one type, Int, Text or Bool, one of the joined source and one of an earlier input, joined with and; right, full, cross and asof JOINs, any reads and relationship matches are not available on SQLite",
-            "use cross join without on, or compare fields of the same type (Int, Text, Bool or Float) from the new source and an earlier input",
+            "use cross join without on, or compare fields of the same type (Int, Text, Bool, Float, Date or Timestamp) from the new source and an earlier input, directly or through a relationship. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
         )
         .replace(
             "SQLite emission admits one source read, or INNER and LEFT JOINs of sources, with where, group by, having, order by, limit and select, and windows over one source read without group by; qualify, distinct, set operations, relation lets and reads of another table or query are not available on SQLite",
-            "use direct fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
+            "read sqlite.table sources or VALUES relations, directly or through tables and queries that only rename and filter one of them or their JOIN; test any(...) over a sqlite.table source in the selected relation's where or select, not in a let or a where before a JOIN. Use direct Int, Text, Bool or Float fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
         )
         .replace(
             "use row_number, rank or dense_rank, count(), or count, min or max of an Int or Float field, or sum of an Int field, over fields of the source, with an inline window, no RANGE offset and no exclude",
-            "use a window over ungrouped rows without RANGE offsets or exclusions. Use literals for offsets, positions, bucket counts and defaults",
+            "use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
         )
         .replace(
             "use fields, literals, parameters, comparisons of two values of one type, and, or, not, is None, and Int +, -, *, unary - and abs of fields and Int literals; Float arithmetic, /, %, arithmetic on parameters or aggregates, in, ranges, conditionals, casts and other function calls are not available on SQLite",
-            "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic. For UUID or Bytes comparisons use == or !=",
+            "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
         )
         .replace(
             "declare Int, Text, Bool or Float parameters, with or without None",
@@ -42,7 +42,7 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "group by fields of the source",
-            "group by direct Int, Text, Bool or Float fields",
+            "group by direct Int, Text, Bool, Float, Date or Timestamp fields of the sqlite.table sources or VALUES relations that this statement reads, directly or through tables and queries that only rename and filter them, not by columns that another query groups or computes",
         )
         .replace(
             "order by fields of the source, or, with group by or an aggregate, by selected keys and aggregates",
@@ -50,7 +50,7 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "use count, count_distinct of an Int, Text or Bool field, min or max of an Int or Float field, or avg or sum of an Int field or of Int arithmetic, each over the fields of the source",
-            "use count, count_distinct of a field, min or max of a number, avg or sum of an Int, or a group test or filtered count or sum",
+            "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum",
         )
 }
 

@@ -324,6 +324,23 @@ pub struct SQLiteWindow {
     pub subject: Subject,
 }
 
+/// `EXISTS (SELECT 1 FROM <nested input> WHERE predicate)`: the input `input` is one of the
+/// statement's nested inputs, which only this predicate reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteExists {
+    pub input: i64,
+    pub predicate: SQLiteExpression,
+    pub subject: Subject,
+}
+
+/// A table that one EXISTS reads, numbered after the FROM and JOIN inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SQLiteNested {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub source: Subject,
+}
+
 /// py: `_project/project_sqlite_sql.py:176`
 #[derive(Debug, Clone, PartialEq)]
 pub enum SQLiteExpression {
@@ -342,6 +359,7 @@ pub enum SQLiteExpression {
     SQLiteAbs(Arc<SQLiteAbs>),
     SQLiteAggregate(Arc<SQLiteAggregate>),
     SQLiteWindow(Arc<SQLiteWindow>),
+    SQLiteExists(Arc<SQLiteExists>),
 }
 
 use SQLiteExpression as E;
@@ -366,6 +384,7 @@ impl SQLiteExpression {
             E::SQLiteAbs(n) => n.subject,
             E::SQLiteAggregate(n) => n.subject,
             E::SQLiteWindow(n) => n.subject,
+            E::SQLiteExists(n) => n.subject,
         }
     }
 
@@ -380,6 +399,7 @@ impl SQLiteExpression {
                 | E::SQLiteAbs(_)
                 | E::SQLiteAggregate(_)
                 | E::SQLiteWindow(_)
+                | E::SQLiteExists(_)
         )
     }
 }
@@ -449,6 +469,7 @@ pub struct SQLiteSelect {
     pub subject: Subject,
     pub source: Subject,
     pub joins: Vec<Arc<SQLiteJoin>>,
+    pub nested: Vec<Arc<SQLiteNested>>,
 }
 
 impl SQLiteSelect {
@@ -457,6 +478,16 @@ impl SQLiteSelect {
     pub fn inputs(&self) -> Vec<&[String]> {
         std::iter::once(&self.columns[..])
             .chain(self.joins.iter().map(|join| &join.columns[..]))
+            .chain(self.nested.iter().map(|nested| &nested.columns[..]))
+            .collect()
+    }
+
+    /// The physical tables the statement reads, in alias order.
+    #[must_use]
+    pub fn tables(&self) -> Vec<&str> {
+        std::iter::once(self.table.as_str())
+            .chain(self.joins.iter().map(|join| join.table.as_str()))
+            .chain(self.nested.iter().map(|nested| nested.table.as_str()))
             .collect()
     }
 
@@ -511,6 +542,7 @@ pub fn _children(node: &SQLiteExpression) -> Vec<SQLiteExpression> {
                     .map(|key| key.value.clone()),
             )
             .collect(),
+        E::SQLiteExists(n) => vec![n.predicate.clone()],
         _ => vec![],
     }
 }
@@ -521,6 +553,7 @@ pub fn size(ast: &SQLiteSelect) -> (i64, i64) {
     let count = |n: usize| i64::try_from(n).expect("a node count");
     let mut nodes = 2 + count(ast.joins.len() + ast.results.len() + ast.group_by.len());
     nodes += count(ast.values.values().flatten().map(|row| row.len() + 1).sum());
+    nodes += count(ast.nested.len());
     nodes += count(ast.order_by.len())
         + i64::from(ast.limit.is_some())
         + i64::from(ast.distinct.is_some());
@@ -576,6 +609,12 @@ pub fn literal_text(value: &LiteralValue, negated: bool) -> Option<String> {
         LiteralValue::Str(text) if !text.contains('\0') => {
             Some(format!("'{}'", text.replace('\'', "''")))
         }
+        // A civil value has the fixed-width spelling of the stored values.
+        LiteralValue::Date(d) => Some(format!("'{:04}-{:02}-{:02}'", d.year, d.month, d.day)),
+        LiteralValue::DateTime(t) => Some(format!(
+            "'{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}'",
+            t.date.year, t.date.month, t.date.day, t.hour, t.minute, t.second, t.microsecond
+        )),
         _ => None,
     }
 }
@@ -641,6 +680,8 @@ pub(super) fn padding(width: &LiteralValue, fill: &LiteralValue) -> Option<Strin
 
 struct Renderer<'a> {
     inputs: Vec<&'a [String]>,
+    /// The nested inputs, whose aliases follow the FROM and JOIN inputs.
+    nested: &'a [Arc<SQLiteNested>],
     chunks: Vec<u8>,
     tokens: Vec<Token>,
 }
@@ -942,6 +983,20 @@ impl Renderer<'_> {
             }
             E::SQLiteAggregate(n) => self.aggregate(n),
             E::SQLiteWindow(n) => self.window(n),
+            E::SQLiteExists(n) => {
+                let outer = (self.inputs.len() - self.nested.len()) as i64;
+                // `ast_rules_hold` admits an EXISTS only over one of the nested inputs.
+                let nested = &self.nested[index(n.input - outer, self.nested.len())];
+                self.emit("EXISTS (SELECT 1 FROM ", "syntax", "exists", n.subject);
+                self.physical(
+                    &nested.table,
+                    index(n.input, self.inputs.len()),
+                    nested.source,
+                );
+                self.emit(" WHERE ", "syntax", "clause", n.subject);
+                self.value(&n.predicate, false);
+                self.emit(")", "syntax", "close", n.subject);
+            }
         }
     }
 
@@ -1118,10 +1173,16 @@ impl Renderer<'_> {
                 self.emit(")", "syntax", "close", source);
             }
             self.emit(")", "syntax", "close", source);
+            self.emit(" AS ", "syntax", "alias", source);
+            self.emit(&quoted(&format!("s{alias}")), "identifier", "alias", source);
         } else {
-            self.emit(&(quoted("main") + "."), "identifier", "schema", source);
-            self.emit(&quoted(name), "identifier", "table", source);
+            self.physical(name, alias, source);
         }
+    }
+
+    fn physical(&mut self, name: &str, alias: usize, source: Subject) {
+        self.emit(&(quoted("main") + "."), "identifier", "schema", source);
+        self.emit(&quoted(name), "identifier", "table", source);
         self.emit(" AS ", "syntax", "alias", source);
         self.emit(&quoted(&format!("s{alias}")), "identifier", "alias", source);
     }
@@ -1144,6 +1205,7 @@ fn index(position: i64, len: usize) -> usize {
 pub fn render(ast: &SQLiteSelect) -> (Vec<u8>, Vec<Token>) {
     let mut r = Renderer {
         inputs: ast.inputs(),
+        nested: &ast.nested,
         chunks: Vec::new(),
         tokens: Vec::new(),
     };
@@ -1412,11 +1474,20 @@ pub fn ast_rules_hold(
     let text = |node: &SQLiteExpression| match node {
         E::SQLiteColumn(n) => text_fields.contains(&(n.input, n.field)),
         E::SQLiteParameter(n) => text_parameters.contains(&n.number),
-        E::SQLiteAggregate(n) => n.function == "string_agg",
-        E::SQLiteLiteral(n) => matches!(n.value, LiteralValue::Str(_)),
+        E::SQLiteAggregate(n) => {
+            n.function == "string_agg"
+                || (matches!(n.function.as_str(), "min" | "max") && n.collate)
+        }
+        E::SQLiteLiteral(n) => matches!(
+            n.value,
+            LiteralValue::Str(_) | LiteralValue::Date(_) | LiteralValue::DateTime(_)
+        ),
         E::SQLiteScalar(n) => n.text && n.function != "same_value",
         _ => false,
     };
+    if !nested_hold(ast) {
+        return false;
+    }
     // DISTINCT compares the visible source fields, never an auxiliary ORDER BY value.
     if ast
         .results
@@ -1647,12 +1718,17 @@ pub fn ast_rules_hold(
                         .chain(&n.second_argument)
                         .any(|a| matches!(a, E::SQLiteAggregate(_) | E::SQLiteWindow(_)))
                     || n.collate
-                        != (function == "count_distinct" && n.argument.as_ref().is_some_and(text))
+                        != (matches!(function, "count_distinct" | "min" | "max")
+                            && n.argument.as_ref().is_some_and(text))
                 {
                     return false;
                 }
             }
-            E::SQLiteIsNull(_) | E::SQLiteNot(_) | E::SQLiteNegative(_) | E::SQLiteAbs(_) => {}
+            E::SQLiteIsNull(_)
+            | E::SQLiteNot(_)
+            | E::SQLiteNegative(_)
+            | E::SQLiteAbs(_)
+            | E::SQLiteExists(_) => {}
         }
         // Standalone untyped NULL has no SQLite result representation.
         let options = matches!(node, E::SQLiteBetween(_) | E::SQLiteMembership(_));
@@ -1708,6 +1784,57 @@ pub fn ast_rules_hold(
         }
         k.collate == text(&k.value)
     })
+}
+
+/// Each nested input belongs to one EXISTS in a result of an ungrouped statement or in the WHERE,
+/// and only that EXISTS reads its columns, also through an EXISTS nested in it.
+fn nested_hold(ast: &SQLiteSelect) -> bool {
+    fn walk(
+        node: &SQLiteExpression,
+        visible: &mut Vec<i64>,
+        seen: &mut BTreeSet<i64>,
+        inputs: (i64, i64),
+        allowed: bool,
+    ) -> bool {
+        match node {
+            E::SQLiteColumn(n) => n.input < inputs.0 || visible.contains(&n.input),
+            E::SQLiteExists(n) => {
+                if !allowed || !(inputs.0..inputs.1).contains(&n.input) || !seen.insert(n.input) {
+                    return false;
+                }
+                visible.push(n.input);
+                let holds = walk(&n.predicate, visible, seen, inputs, allowed);
+                visible.pop();
+                holds
+            }
+            _ => {
+                let allowed =
+                    allowed && !matches!(node, E::SQLiteAggregate(_) | E::SQLiteWindow(_));
+                _children(node)
+                    .iter()
+                    .all(|child| walk(child, visible, seen, inputs, allowed))
+            }
+        }
+    }
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let outer = count(1 + ast.joins.len());
+    let inputs = (outer, outer.saturating_add(count(ast.nested.len())));
+    let grouped = !ast.group_by.is_empty()
+        || ast
+            .results
+            .iter()
+            .any(|r| matches!(r.value, E::SQLiteAggregate(_)));
+    let mut seen = BTreeSet::new();
+    let open = (ast.results.iter().map(|r| (&r.value, !grouped)))
+        .chain(ast.r#where.iter().map(|w| (w, true)));
+    let closed = (ast.joins.iter().filter_map(|j| j.on.as_ref()))
+        .chain(&ast.having)
+        .chain(ast.qualify.iter().map(|q| &q.bound))
+        .chain(ast.group_by.iter().chain(&ast.order_by).map(|k| &k.value))
+        .map(|node| (node, false));
+    open.chain(closed)
+        .all(|(node, allowed)| walk(node, &mut Vec::new(), &mut seen, inputs, allowed))
+        && seen.len() == ast.nested.len()
 }
 
 /// py: `_project/project_sqlite_sql.py:658`

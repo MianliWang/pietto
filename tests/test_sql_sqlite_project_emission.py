@@ -304,6 +304,370 @@ def test_tier1_forms_emit_their_sql(
     assert ranges[-1]["end"] == len(sql.encode("utf-8"))
 
 
+@pytest.mark.parametrize(
+    ("body", "sql"),
+    [
+        (
+            "query result:\n    from orders\n"
+            "    where any(c.id == orders.id for c in customers)\n"
+            "    select:\n        id\n",
+            "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` WHERE EXISTS"
+            " (SELECT 1 FROM `main`.`customers` AS `s1` WHERE `s1`.`id` = `s0`.`id`)",
+        ),
+        (
+            "query result:\n    from orders\n"
+            "    where not any(c.id == orders.amount and c.vip for c in customers)\n"
+            "    select:\n        id\n",
+            "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` WHERE NOT EXISTS"
+            " (SELECT 1 FROM `main`.`customers` AS `s1`"
+            " WHERE (`s1`.`id` = `s0`.`amount`) AND `s1`.`vip`)",
+        ),
+        (
+            "query result:\n    from orders\n    select:\n        id\n"
+            "        known = any(c.id == orders.id"
+            " and any(o.amount == c.id for o in orders) for c in customers)\n",
+            "SELECT `s0`.`id` AS `id`, EXISTS (SELECT 1 FROM `main`.`customers` AS `s1`"
+            " WHERE (`s1`.`id` = `s0`.`id`) AND EXISTS (SELECT 1 FROM `main`.`orders`"
+            " AS `s2` WHERE `s2`.`amount` = `s1`.`id`)) AS `known`"
+            " FROM `main`.`orders` AS `s0`",
+        ),
+        (
+            "query result:\n    from orders\n    let c = customers\n"
+            "    inner join c on c.id == orders.id\n"
+            "    where any(o.amount == c.id and o.note == c.name for o in orders)\n"
+            "    select:\n        orders.id\n",
+            "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0`"
+            " INNER JOIN `main`.`customers` AS `s1` ON `s1`.`id` = `s0`.`id`"
+            " WHERE EXISTS (SELECT 1 FROM `main`.`orders` AS `s2`"
+            " WHERE (`s2`.`amount` = `s1`.`id`)"
+            " AND (`s2`.`note` COLLATE BINARY = `s1`.`name`))",
+        ),
+        (
+            "query result:\n    from orders\n    let c = customers\n"
+            "    left join c on OC(orders, c)\n"
+            "    select:\n        orders.id\n        c.name\n\n"
+            "relationship OC(o: Order, c: Customer): o.amount == c.id\n",
+            "SELECT `s0`.`id` AS `id`, `s1`.`name` AS `name` FROM `main`.`orders` AS `s0`"
+            " LEFT JOIN `main`.`customers` AS `s1` ON `s0`.`amount` = `s1`.`id`",
+        ),
+    ],
+)
+def test_any_and_a_relationship_call_write_exists_and_the_body(
+    tmp_path: Path, body: str, sql: str
+) -> None:
+    """Each `any(...)` reads its source in an EXISTS of its own, with the next
+    alias, and an `on` writes its relationship's body."""
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert (status, document["sql"]) == ("VERIFIED", sql), document
+
+
+LATE = """
+table late:
+    from customers
+    where vip
+    select id
+"""
+BIG_ORDERS = """
+table big_orders:
+    from orders
+    where amount > 0
+    select:
+        id
+        amount
+        note
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "site", "source"),
+    [
+        (
+            "query result:\n    from orders\n"
+            "    where any(l.id == orders.id for l in late)\n"
+            "    select:\n        id\n" + LATE,
+            "any(l.id == orders.id for l in late)",
+            1,
+        ),
+        # The source that the any(...) reads is declared before the FROM source.
+        (
+            "query result:\n    from customers\n"
+            "    where any(o.id == customers.id for o in big_orders)\n"
+            "    select:\n        id\n" + BIG_ORDERS,
+            "any(o.id == customers.id for o in big_orders)",
+            0,
+        ),
+        # An any(...) that reads the FROM source again brings in no source.
+        (
+            "query result:\n    from orders\n"
+            "    where any(b.id == orders.id for b in big_orders)"
+            " and any(l.id == orders.id for l in late)\n"
+            "    select:\n        id\n" + BIG_ORDERS + LATE,
+            "any(l.id == orders.id for l in late)",
+            1,
+        ),
+    ],
+)
+def test_a_source_that_only_a_table_reads_for_any_is_refused_at_the_any(
+    tmp_path: Path, body: str, site: str, source: int
+) -> None:
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert status == "BLOCKED"
+    (count,) = (
+        b
+        for b in document["blockers"]
+        if b["subject"]["detail"] == "sqlite_source_count_not_admitted"
+    )
+    lines = (sqlite.JOINED_HEADER + "\n" + body).splitlines()
+    (line,) = (n for n, text in enumerate(lines) if site in text)
+    assert (count["location"]["line"], count["location"]["column"]) == (
+        line + 1,
+        lines[line].index(site) + 1,
+    )
+    assert count["subject"]["reference"] == {"kind": "definition", "position": source}
+
+
+VIPS = 'source vips: Customer = sqlite.table("vips")\n'
+
+
+def test_rule_six_stands_at_the_earliest_any_in_the_text(tmp_path: Path) -> None:
+    """Two sources that only refused `any(...)`s read, tested in the other
+    order than they are declared: rule 6 stands at the first in the text."""
+    site = "any(v.id == orders.id for v in vip_rows)"
+    body = (
+        "query result:\n    from orders\n"
+        f"    where {site} and any(c.id == orders.id for c in cust_rows)\n"
+        "    select:\n        id\n"
+        "\ntable cust_rows:\n    from customers\n    where vip\n    select id\n"
+        "\ntable vip_rows:\n    from vips\n    where vip\n    select id\n"
+    )
+    header = sqlite.JOINED_HEADER + VIPS
+    document = sqlite.contract(
+        sqlite.source_entry(),
+        sqlite.source_entry("customers", sqlite.CUSTOMER_FIELDS),
+        sqlite.source_entry("vips", sqlite.CUSTOMER_FIELDS),
+    )
+    status, result = emit(tmp_path, body, document, header)
+    assert status == "BLOCKED"
+    (count,) = (
+        b
+        for b in result["blockers"]
+        if b["subject"]["detail"] == "sqlite_source_count_not_admitted"
+    )
+    lines = (header + "\n" + body).splitlines()
+    (line,) = (n for n, text in enumerate(lines) if site in text)
+    assert (count["location"]["line"], count["location"]["column"]) == (
+        line + 1,
+        lines[line].index(site) + 1,
+    )
+    assert count["subject"]["reference"] == {"kind": "definition", "position": 2}
+
+
+@pytest.mark.parametrize(
+    ("body", "sql"),
+    [
+        (
+            "query result:\n    from big_orders\n"
+            "    where any(c.id == big_orders.id for c in customers)\n"
+            "    select:\n        id\n",
+            "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0`"
+            " WHERE (`s0`.`amount` > 0) AND EXISTS (SELECT 1 FROM"
+            " `main`.`customers` AS `s1` WHERE `s1`.`id` = `s0`.`id`)",
+        ),
+        (
+            "query noted:\n    from big_orders\n    where note is not None\n"
+            "    select:\n        id\n        amount\n\n"
+            "query result:\n    from noted\n"
+            "    where not any(c.id == noted.amount and c.vip for c in customers)\n"
+            "    select:\n        id\n"
+            "        seen = any(o.amount == noted.id for o in orders)\n",
+            "SELECT `s0`.`id` AS `id`, EXISTS (SELECT 1 FROM `main`.`orders` AS `s2`"
+            " WHERE `s2`.`amount` = `s0`.`id`) AS `seen` FROM `main`.`orders` AS `s0`"
+            " WHERE ((`s0`.`amount` > 0) AND (`s0`.`note` IS NOT NULL))"
+            " AND (NOT EXISTS (SELECT 1 FROM `main`.`customers` AS `s1`"
+            " WHERE (`s1`.`id` = `s0`.`amount`) AND `s1`.`vip`))",
+        ),
+    ],
+)
+def test_any_beside_a_path_that_renames_and_filters_reads_its_own_source(
+    tmp_path: Path, body: str, sql: str
+) -> None:
+    """A source that only `any(...)` reads is no step of the path, whose
+    WHEREs come first."""
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER + BIG_ORDERS
+    )
+    assert (status, document["sql"]) == ("VERIFIED", sql), document
+
+
+CIVIL_FIELDS = (
+    ("id", "Int", False),
+    ("k", "Int", True),
+    ("d", "Date", True),
+    ("ts", "Timestamp", True),
+    ("t", "Text", True),
+)
+CIVIL_HEADER = """shape Event:
+    id: Int
+    k: Int | None
+    d: Date | None
+    ts: Timestamp | None
+    t: Text | None
+    event_key = unique(id)
+
+source events: Event = sqlite.table("events")
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "sql"),
+    [
+        (
+            'query result:\n    from events\n    where "2024-02-29" <= d < "2024-03-01"'
+            ' or ts >= "2024-02-29 23:59:59.5"\n    select:\n        id\n',
+            "SELECT `s0`.`id` AS `id` FROM `main`.`events` AS `s0`"
+            " WHERE (('2024-02-29' COLLATE BINARY <= `s0`.`d`)"
+            " AND (`s0`.`d` COLLATE BINARY < '2024-03-01'))"
+            " OR (`s0`.`ts` COLLATE BINARY >= '2024-02-29 23:59:59.500000')",
+        ),
+        (
+            'query result:\n    from events\n    where d in ("2024-02-29", "1000-01-01")'
+            ' and "2024-01-01 00:00:00" <= ts <= "9999-12-31 23:59:59.499999"\n'
+            "    select:\n        id\n",
+            "SELECT `s0`.`id` AS `id` FROM `main`.`events` AS `s0`"
+            " WHERE (`s0`.`d` COLLATE BINARY IN ('2024-02-29', '1000-01-01'))"
+            " AND (`s0`.`ts` COLLATE BINARY BETWEEN '2024-01-01 00:00:00.000000'"
+            " AND '9999-12-31 23:59:59.499999')",
+        ),
+        (
+            "query result:\n    from events\n    group by d\n    select:\n        d\n"
+            "        n = count(ts)\n        first_at = min(ts)\n"
+            "        last_at = max(ts)\n    order by last_at desc\n",
+            "SELECT `s0`.`d` AS `d`, COUNT(`s0`.`ts`) AS `n`,"
+            " MIN(`s0`.`ts` COLLATE BINARY) AS `first_at`,"
+            " MAX(`s0`.`ts` COLLATE BINARY) AS `last_at` FROM `main`.`events` AS `s0`"
+            " GROUP BY `s0`.`d` COLLATE BINARY"
+            " ORDER BY MAX(`s0`.`ts` COLLATE BINARY) COLLATE BINARY DESC NULLS FIRST",
+        ),
+        (
+            "query result:\n    from events\n    where ts is not None\n    group by k\n"
+            "    select:\n        k\n        latest = last(t, order by ts, id)\n",
+            "SELECT `s0`.`k` AS `k`, MAX(CASE WHEN `__pietto_rank_1` = 1"
+            " THEN `s0`.`t` END) AS `latest` FROM (SELECT `id`, `k`, `d`, `ts`, `t`,"
+            " ROW_NUMBER() OVER (PARTITION BY `s0`.`k` ORDER BY `s0`.`ts` COLLATE BINARY"
+            " DESC NULLS FIRST, `s0`.`id` DESC NULLS FIRST) AS `__pietto_rank_1`"
+            " FROM `main`.`events` AS `s0` WHERE `s0`.`ts` IS NOT NULL) AS `s0`"
+            " GROUP BY `s0`.`k`",
+        ),
+        (
+            "query result:\n    from events\n    select:\n        id\n"
+            "        r = rank() window(partition by d order by ts desc)\n",
+            "SELECT `s0`.`id` AS `id`, RANK() OVER (PARTITION BY `s0`.`d` COLLATE BINARY"
+            " ORDER BY `s0`.`ts` COLLATE BINARY DESC NULLS FIRST) AS `r`"
+            " FROM `main`.`events` AS `s0`",
+        ),
+    ],
+)
+def test_civil_values_compare_group_and_order_by_their_fixed_width_text(
+    tmp_path: Path, body: str, sql: str
+) -> None:
+    """A `Text` literal beside a `Date` or `Timestamp` is the value it spells,
+    written as the stored values' fixed-width text."""
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
+    assert (status, document["sql"]) == ("VERIFIED", sql), document
+
+
+@pytest.mark.parametrize("literal", ('"2024-13-01"', '"2024-02-29T00:00:00"'))
+def test_a_text_literal_that_spells_no_civil_value_is_refused(
+    tmp_path: Path, literal: str
+) -> None:
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    field = "d" if literal == '"2024-13-01"' else "ts"
+    body = f"query result:\n    from events\n    where {field} < {literal}\n"
+    status, document = emit(
+        tmp_path, body + "    select:\n        id\n", contract, CIVIL_HEADER
+    )
+    assert status == "BLOCKED"
+    assert details(document) == [("PIE-B1003", "sqlite_expression_not_admitted")]
+
+
+ANY_POSITIONS = (
+    "the selected relation's where or select, not in a let or a where before a JOIN"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "civil", "expected"),
+    [
+        (
+            "query result:\n    from orders\n"
+            "    let known = any(c.id == orders.id for c in customers)\n"
+            "    where known\n    select:\n        id\n",
+            False,
+            {
+                "sqlite_relation_shape_not_admitted": "read sqlite.table sources or"
+                " VALUES relations, directly or through tables and queries that only"
+                " rename and filter one of them or their JOIN; test any(...) over a"
+                f" sqlite.table source in {ANY_POSITIONS}. Use direct Int, Text, Bool"
+                " or Float fields for DISTINCT and ungrouped input for windows. In"
+                " qualify, compare a selected Int window with an Int literal or"
+                " parameter",
+                "sqlite_source_count_not_admitted": "read one sqlite.table source, or"
+                " join sqlite.table sources",
+                "sqlite_expression_not_admitted": "use same-type comparisons, logical"
+                " and NULL tests, supported scalar calls or range-proved Int"
+                " arithmetic; Float arithmetic is refused. Compare a Date or Timestamp"
+                " with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD"
+                " HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test"
+                f" any(...) in {ANY_POSITIONS}",
+            },
+        ),
+        (
+            "query result:\n    from orders\n"
+            "    where any(c.id == orders.id for c in customers)\n"
+            "    let c = customers\n    left join c on c.id == orders.amount\n"
+            "    select:\n        orders.id\n",
+            False,
+            {
+                "sqlite_join_not_admitted": "use cross join without on, or compare"
+                " fields of the same type (Int, Text, Bool, Float, Date or Timestamp)"
+                " from the new source and an earlier input, directly or through a"
+                f" relationship. Test any(...) in {ANY_POSITIONS}",
+            },
+        ),
+        (
+            "query result:\n    from events\n    group by k\n"
+            "    select:\n        k\n        n = count_distinct(d)\n",
+            True,
+            {
+                "sqlite_aggregate_not_admitted": "use count, count_distinct of an Int,"
+                " Text, Bool or Float field, min or max of a number, Date or Timestamp,"
+                " avg or sum of an Int, or a group test or filtered count or sum",
+            },
+        ),
+    ],
+)
+def test_a_refusal_names_the_admitted_any_positions_and_aggregate_types(
+    tmp_path: Path, body: str, civil: bool, expected: dict[str, str]
+) -> None:
+    """An `any(...)` in a `let` or in a `where` before a JOIN, and
+    `count_distinct` of a `Date`, stay refused; each suggestion says why."""
+    contract, header = (
+        (sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS)), CIVIL_HEADER)
+        if civil
+        else (sqlite.joined_contract(), sqlite.JOINED_HEADER)
+    )
+    status, document = emit(tmp_path, body, contract, header)
+    assert status == "BLOCKED"
+    assert {
+        b["subject"]["detail"]: b["suggestion"] for b in document["blockers"]
+    } == expected
+
+
 def test_a_bool_literal_is_not_read_as_a_name(tmp_path: Path) -> None:
     """SQLite reads TRUE and FALSE as a column or a result alias so named."""
     document = sqlite.contract()
@@ -1821,25 +2185,13 @@ def test_nullable_unique_key_cannot_prove_one_null_safe_match(tmp_path: Path) ->
             [(5, 28), (5.1, 28)],
         ),
         (
-            # A relationship's call, which the plan writes out as `==`.
-            _join("OC(orders, c)", "left")
-            + "\nrelationship OC(o: Order, c: Customer): o.id == c.id\n",
-            [(5.1, 27)],
-        ),
-        (
-            # An any() read is no JOIN: it stays refused as in tier 1.
-            "query result:\n    from orders\n"
-            "    where any(c.id == orders.id for c in customers)\n"
-            "    select:\n        id\n",
-            [(5, 24), (6, 17), (9, 26)],
-        ),
-        (
-            # Nor is one that a `let` names, which a relationship's call spells.
+            # An any() that a `let` names, which a relationship's call spells,
+            # stays refused; rule 6 stands at the any() that reads `customers`.
             "query result:\n    from orders\n"
             "    let known = any(OC(orders, c) for c in customers)\n"
             "    where known\n    select:\n        id\n"
             "\nrelationship OC(o: Order, c: Customer): o.id == c.id\n",
-            [(5, 26), (6, 17), (9, 26)],
+            [(5, 26), (6, 26), (9, 26)],
         ),
         # Refused for another reason beside an admitted JOIN (77-2): the
         # first site of rule 5 is `distinct`, and of rule 9b the sum, whose

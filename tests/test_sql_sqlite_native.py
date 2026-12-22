@@ -3125,6 +3125,212 @@ def test_each_join_cell_matches_its_prewritten_oracle(
     _judge(cell, sql, record)
 
 
+# `any(...)` cells (an EXISTS that reads `u` or `t` again) and a JOIN on a
+# relationship call, over the `join` tables; those that compare `Text` run
+# again on `join-nocase`, with the same oracle.
+_EXISTS_BASE = (
+    _join_cell(
+        "any-int",
+        _jq("where any(r.k == t.n for r in u)", _b("select", "t.id"), lets=()),
+        ("id",),
+        *_ids(3, 5, 6, 7, 9),
+    ),
+    _join_cell(
+        "not-any-null-keys",
+        _jq("where not any(r.k == t.n for r in u)", _b("select", "t.id"), lets=()),
+        ("id",),
+        *_ids(1, 2, 4, 8),
+    ),
+    _join_cell(
+        "any-text-with-a-filter",
+        _jq(
+            "where any(r.w == t.s and r.v > 15 for r in u)",
+            _b("select", "t.id"),
+            lets=(),
+        ),
+        ("id",),
+        *_ids(2, 3),
+    ),
+    _join_cell(
+        "any-selected",
+        _jq(_b("select", "t.id", "e = any(r.c == t.b for r in u)"), lets=()),
+        ("id", "e"),
+        *((i, 0 if i in (3, 8) else 1) for i in range(1, 10)),
+    ),
+    _join_cell(
+        "any-nested",
+        _jq(
+            "where any(r.k == t.n and any(p.id == r.k for p in t) for r in u)",
+            _b("select", "t.id"),
+            lets=(),
+        ),
+        ("id",),
+        *_ids(5, 6, 7, 9),
+    ),
+    _join_cell(
+        "any-over-joined-rows",
+        _jq(
+            "inner join r on t.n == r.k",
+            "where any(p.s == r.w and p.b == t.b for p in t)",
+            _b("select", "t.id", "r.v"),
+        ),
+        ("id", "v"),
+        (6, 10),
+        (7, 10),
+    ),
+    _join_cell(
+        "relationship-on",
+        _jq("inner join r on TU(t, r)", _b("select", "t.id", "r.v"))
+        + "\nrelationship TU(a: Row, b: Ref): a.n == b.k\n",
+        ("id", "v"),
+        (3, 20),
+        (5, 10),
+        (6, 10),
+        (7, 10),
+        (9, 30),
+    ),
+)
+_EXISTS_CELLS = (
+    *_EXISTS_BASE,
+    *(
+        replace(cell, name=f"{cell.name}-nocase", fixture="join-nocase")
+        for cell in _EXISTS_BASE
+        if re.search(r"\.[sw]\b", cell.program.split("\nquery q", 1)[1])
+    ),
+)
+
+
+@pytest.mark.parametrize("cell", _EXISTS_CELLS, ids=lambda cell: cell.name)
+def test_each_exists_cell_matches_its_prewritten_oracle(
+    cell: _Cell, native: _Native, tmp_path: Path
+) -> None:
+    sql = _join_emit(cell, tmp_path / "project")
+    assert ("EXISTS (SELECT 1 FROM" in sql) is ("any(" in cell.program), sql
+    if not native.qualified:
+        return
+    record = _join_run(cell.fixture, sql)
+    native.observe("exists_cell", [cell.program, cell.fixture, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
+# Civil values compare, group and order as their fixed-width text, a Text
+# literal beside one as the value it spells (`.5` is `.500000`).
+_CIVIL_HEADER = """shape Event:
+    id: Int
+    d: Date | None
+    ts: Timestamp | None
+    event_key = unique(id)
+
+source e: Event = sqlite.table("e")
+
+"""
+_CIVIL_SCHEMA = "CREATE TABLE `e` (`id` INTEGER NOT NULL, `d` TEXT, `ts` TEXT) STRICT"
+_CIVIL_ROWS = (
+    (1, "2024-02-29", "2024-02-29 23:59:59.999999"),
+    (2, "2024-02-29", "2024-02-29 00:00:00.000000"),
+    (3, "2024-03-01", "2024-03-01 00:00:00.000000"),
+    (4, None, "1000-01-01 00:00:00.000000"),
+    (5, "9999-12-31", None),
+    (6, "1000-01-01", "9999-12-31 23:59:59.499999"),
+)
+
+
+def _civil_cell(
+    name: str, columns: tuple[str, ...], ordered: bool, *clauses: str, rows: Any
+) -> _Cell:
+    program = _CIVIL_HEADER + "query q:\n    from e\n"
+    program += "".join(f"    {c}\n" for c in clauses)
+    return _Cell(
+        f"project-civil-{name}", program, columns, rows, ordered, "civil", arguments=()
+    )
+
+
+_CIVIL_CELLS = (
+    _civil_cell(
+        "date-range",
+        ("id",),
+        False,
+        'where "2024-02-29" <= d < "2024-03-01"',
+        _b("select", "id"),
+        rows=_ids(1, 2),
+    ),
+    _civil_cell(
+        "timestamp-literal-in-full-width",
+        ("id",),
+        False,
+        'where ts == "2024-03-01 00:00:00" or ts > "9999-12-31 23:59:59.4"',
+        _b("select", "id"),
+        rows=_ids(3, 6),
+    ),
+    _civil_cell(
+        "group-by-date-min-max-timestamp",
+        ("d", "n", "lo", "hi"),
+        True,
+        _b(
+            "group by d\n    select", "d", "n = count()", "lo = min(ts)", "hi = max(ts)"
+        ),
+        "order by d",
+        rows=(
+            (
+                "1000-01-01",
+                1,
+                "9999-12-31 23:59:59.499999",
+                "9999-12-31 23:59:59.499999",
+            ),
+            (
+                "2024-02-29",
+                2,
+                "2024-02-29 00:00:00.000000",
+                "2024-02-29 23:59:59.999999",
+            ),
+            (
+                "2024-03-01",
+                1,
+                "2024-03-01 00:00:00.000000",
+                "2024-03-01 00:00:00.000000",
+            ),
+            ("9999-12-31", 1, None, None),
+            (None, 1, "1000-01-01 00:00:00.000000", "1000-01-01 00:00:00.000000"),
+        ),
+    ),
+    _civil_cell(
+        "rank-by-timestamp",
+        ("id", "r"),
+        False,
+        _b("select", "id", "r = rank() window(order by ts desc)"),
+        rows=((5, 1), (6, 2), (3, 3), (1, 4), (2, 5), (4, 6)),
+    ),
+    _civil_cell(
+        "first-by-timestamp",
+        ("d", "f"),
+        False,
+        "where ts is not None",
+        _b("group by d\n    select", "d", "f = first(id, order by ts, id)"),
+        rows=(("1000-01-01", 6), ("2024-02-29", 2), ("2024-03-01", 3), (None, 4)),
+    ),
+)
+
+
+@pytest.mark.parametrize("cell", _CIVIL_CELLS, ids=lambda cell: cell.name)
+def test_each_civil_cell_matches_its_prewritten_oracle(
+    cell: _Cell, native: _Native, tmp_path: Path
+) -> None:
+    fields = (("id", "Int", False), ("d", "Date", True), ("ts", "Timestamp", True))
+    document = project_files.contract(project_files.source_entry("e", fields))
+    root = project_files.write(tmp_path / "project", cell.program, document, "")
+    sql = _verified(cell.name, root)["sql"]
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(_CIVIL_SCHEMA)
+        connection.executemany("INSERT INTO `e` VALUES (?, ?, ?)", _CIVIL_ROWS)
+        cursor = connection.execute(sql)
+        columns = tuple(item[0] for item in cursor.description)
+        record = _Record(sql, columns, tuple(cursor.fetchall()))
+    native.observe("civil_cell", [cell.program, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
 _TOKEN = re.compile(
     r"\s*(`(?:[^`]|``)*`|\?\d+|'(?:[^']|'')*'|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?"
     r"|[A-Z_]+|<>|<=|>=|[-=<>+*(),.])"

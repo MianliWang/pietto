@@ -137,7 +137,7 @@ query order_customers:
 WITNESS_KEYS = ("deps/model/shop.pietto", "deps/model/types.pietto", "queries.pietto")
 # The corpus queries each dialect blocks at its own limit, as the same query
 # is blocked in a schema-2 project (M1 compares the bytes): MySQL's project
-# sum(Int) forms, SQLite's relationship JOINs, any(...) and JOINs of
+# sum(Int) forms, SQLite's sum of a mixed-sign Int over JOIN rows and JOINs of
 # projected relations; on every dialect a query of a source with an enum field, which has
 # no project SQL representation (PIE-B1003); and beyond PostgreSQL the
 # nested case's Collect read and its Unnest (PIE-B1003). A tree that checks
@@ -148,8 +148,6 @@ BLOCKED = {
     "duckdb": ("gold_badges", "order_lists", "listed_orders"),
     "sqlite": (
         "customer_totals",
-        "customers_to_invite",
-        "big_owned",
         "gold_badges",
         "order_lists",
         "listed_orders",

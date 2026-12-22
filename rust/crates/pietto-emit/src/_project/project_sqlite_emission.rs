@@ -65,6 +65,7 @@ use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
 use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockOperatorKind as QueryBlockKind;
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
+use pietto_semantic::semantic::constants::_temporal;
 use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
@@ -82,12 +83,12 @@ use crate::_project::project_sqlite_contract::{
 use crate::_project::project_sqlite_range::{self as ranges, Bounds};
 use crate::_project::project_sqlite_sql::{
     ARITHMETIC, Bound, FUNCTIONS, LOGICAL, MAX_INT, OPERATORS, SQLiteAbs, SQLiteAggregate,
-    SQLiteArithmetic, SQLiteBetween, SQLiteColumn, SQLiteComparison, SQLiteExpression, SQLiteFrame,
-    SQLiteIsNull, SQLiteJoin, SQLiteKey, SQLiteLimit, SQLiteLiteral, SQLiteLogical,
-    SQLiteMembership, SQLiteNegative, SQLiteNot, SQLiteParameter, SQLiteQualify, SQLiteResult,
-    SQLiteScalar, SQLiteSelect, SQLiteWindow, Subject, Token, UNITS, WHOLE, WINDOWS,
-    ast_rules_hold, glob_pattern, literal_text, padding, render, scalar_arity, size, unframed,
-    window_signature,
+    SQLiteArithmetic, SQLiteBetween, SQLiteColumn, SQLiteComparison, SQLiteExists,
+    SQLiteExpression, SQLiteFrame, SQLiteIsNull, SQLiteJoin, SQLiteKey, SQLiteLimit, SQLiteLiteral,
+    SQLiteLogical, SQLiteMembership, SQLiteNegative, SQLiteNested, SQLiteNot, SQLiteParameter,
+    SQLiteQualify, SQLiteResult, SQLiteScalar, SQLiteSelect, SQLiteWindow, Subject, Token, UNITS,
+    WHOLE, WINDOWS, ast_rules_hold, glob_pattern, literal_text, padding, render, scalar_arity,
+    size, unframed, window_signature,
 };
 use crate::py::SQLiteContractOrList;
 
@@ -112,6 +113,9 @@ pub const DEPTH: i64 = 500;
 
 /// py: `_project/project_sqlite_emission.py:100`
 pub const TYPES: &[&str] = &["Int", "Text", "Bool", "Float"];
+
+/// The types that compare and order as their stored values, civil ones by their fixed-width text.
+pub const KEYS: &[&str] = &["Int", "Text", "Bool", "Float", "Date", "Timestamp"];
 
 /// py: `_project/project_sqlite_emission.py:101`
 pub const STORAGES: &[(&str, &str)] = &[
@@ -217,8 +221,8 @@ pub const _ARGUMENTS: &[(&str, &[&str])] = &[
     ("filtered_count", &["Bool"]),
     ("group_any", &["Bool"]),
     ("group_all", &["Bool"]),
-    ("min", &["Int", "Float"]),
-    ("max", &["Int", "Float"]),
+    ("min", &["Int", "Float", "Date", "Timestamp"]),
+    ("max", &["Int", "Float", "Date", "Timestamp"]),
     ("avg", &["Int"]),
 ];
 
@@ -271,11 +275,11 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_relation_shape_not_admitted",
-        "use direct fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
+        "read sqlite.table sources or VALUES relations, directly or through tables and queries that only rename and filter one of them or their JOIN; test any(...) over a sqlite.table source in the selected relation's where or select, not in a let or a where before a JOIN. Use direct Int, Text, Bool or Float fields for DISTINCT and ungrouped input for windows. In qualify, compare a selected Int window with an Int literal or parameter",
     ),
     (
         "sqlite_window_not_admitted",
-        "use a window over ungrouped rows without RANGE offsets or exclusions. Use literals for offsets, positions, bucket counts and defaults",
+        "use a window over ungrouped rows without RANGE offsets or exclusions, with sum and avg of an Int field, min and max of an Int or Float field and other value functions of an Int, Text, Bool or Float field. Use literals for offsets, positions, bucket counts and defaults",
     ),
     (
         "sqlite_window_sum_frame_not_admitted",
@@ -283,7 +287,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_join_not_admitted",
-        "use cross join without on, or compare fields of the same type (Int, Text, Bool or Float) from the new source and an earlier input",
+        "use cross join without on, or compare fields of the same type (Int, Text, Bool, Float, Date or Timestamp) from the new source and an earlier input, directly or through a relationship. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
     ),
     (
         "sqlite_source_count_not_admitted",
@@ -299,7 +303,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_expression_not_admitted",
-        "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic. For UUID or Bytes comparisons use == or !=",
+        "use same-type comparisons, logical and NULL tests, supported scalar calls or range-proved Int arithmetic; Float arithmetic is refused. Compare a Date or Timestamp with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), and UUID or Bytes values with == or !=. Test any(...) in the selected relation's where or select, not in a let or a where before a JOIN",
     ),
     (
         "int_arithmetic_range_proof_missing",
@@ -307,7 +311,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_aggregate_not_admitted",
-        "use count, count_distinct of a field, min or max of a number, avg or sum of an Int, or a group test or filtered count or sum",
+        "use count, count_distinct of an Int, Text, Bool or Float field, min or max of a number, Date or Timestamp, avg or sum of an Int, or a group test or filtered count or sum",
     ),
     (
         "sqlite_projection_not_admitted",
@@ -315,7 +319,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "sqlite_group_key_not_admitted",
-        "group by direct Int, Text, Bool or Float fields",
+        "group by direct Int, Text, Bool, Float, Date or Timestamp fields of the sqlite.table sources or VALUES relations that this statement reads, directly or through tables and queries that only rename and filter them, not by columns that another query groups or computes",
     ),
     (
         "sqlite_order_not_admitted",
@@ -792,7 +796,14 @@ pub struct _View<'a> {
     pub joins: Vec<Arc<ProjectSQLJoin>>,
     pub join_inputs: HashMap<Arc<Ref>, Arc<ProjectSQLJoinInput>>,
     pub leading: Vec<Input>,
+    /// The FROM and JOIN inputs, then the source each admitted `any(...)` reads with EXISTS.
     pub inputs: Vec<Input>,
+    /// How many of `inputs` are FROM and JOIN inputs.
+    pub outer: usize,
+    /// The selected relation reads a staged JOIN (`inputs::joined_path`).
+    pub staged: bool,
+    /// The alias of each admitted `any(...)`'s input, by its expression block use.
+    pub uses: HashMap<Arc<Ref>, usize>,
     pub ports: Vec<Arc<ProjectSQLPort>>,
     pub places: Vec<(i64, i64)>,
     pub ends: Vec<Arc<Ref>>,
@@ -825,9 +836,29 @@ impl<'a> _View<'a> {
         for port in &plan.result_ports {
             carried.insert(port.r#ref.clone(), port.source.clone());
         }
+        // A staged JOIN's tables and queries rename fields: each output carries its field.
+        let root = plan.bindings.definitions.last().map(|d| d.r#ref.clone());
+        let staged = inputs::joined_path(plan).is_some();
         for projection in &plan.projections {
+            let renamed = match plan
+                .expressions
+                .get(projection.expression.position as usize)
+            {
+                Some(E::ProjectSQLJoinedReference(e)) => Some(&e.port),
+                Some(E::ProjectSQLReference(e)) => Some(&e.port),
+                _ => None,
+            }
+            .filter(|_| {
+                staged
+                    && plan
+                        .blocks
+                        .get(projection.block.position as usize)
+                        .is_some_and(|b| Some(&b.definition) != root.as_ref())
+            });
             if let Some(port) = &projection.source_port {
                 carried.insert(projection.r#ref.clone(), port.clone());
+                carried.insert(projection.export.clone(), port.clone());
+            } else if let Some(port) = renamed {
                 carried.insert(projection.export.clone(), port.clone());
             } else if !plan.distincts.is_empty()
                 && let E::ProjectSQLJoinedReference(field) =
@@ -855,11 +886,12 @@ impl<'a> _View<'a> {
         // The leading inputs that read a source; rule 5a reads their fields when a later
         // input does not, and the statement has no inputs then.
         let leading: Vec<_> = found.iter().map(|(source, _)| source.clone()).collect();
-        let inputs = if leading.len() == joins.len() + 1 {
+        let mut inputs = if leading.len() == joins.len() + 1 {
             leading.clone()
         } else {
             Vec::new()
         };
+        let outer = inputs.len();
         let (mut ports, mut places, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for (alias, (source, source_ends)) in found.iter().enumerate() {
             let source_ports = source.ports(plan);
@@ -869,6 +901,38 @@ impl<'a> _View<'a> {
                 places.push((alias as i64, field as i64));
                 ends.push(end.clone());
             }
+        }
+        // Each `any(...)` of the selected relation's WHERE or SELECT that reads a source gets an
+        // input of its own, which its EXISTS alone reads by field position.
+        let mut uses = HashMap::new();
+        for read in plan.expression_block_uses.iter().filter(|_| outer > 0) {
+            let reads: Vec<_> = (plan.expressions.iter())
+                .filter_map(|e| match e {
+                    E::ProjectSQLAny(any) if Arc::ptr_eq(&any.r#use, &read.r#ref) => Some(any),
+                    _ => None,
+                })
+                .collect();
+            let source = plan
+                .sources
+                .iter()
+                .find(|s| Arc::ptr_eq(&s.r#ref, &read.producer));
+            let (Some(source), [any]) = (source, reads.as_slice()) else {
+                continue;
+            };
+            if !(plan.bindings.definitions.last())
+                .is_some_and(|d| Arc::ptr_eq(&d.r#ref, &read.consumer))
+                || !matches!(any.site.role().value(), "where" | "select")
+            {
+                continue;
+            }
+            let input = Input::Table(source.clone());
+            let alias = inputs.len();
+            for (field, port) in input.ports(plan).into_iter().enumerate() {
+                ports.push(port);
+                places.push((alias as i64, field as i64));
+            }
+            uses.insert(read.r#ref.clone(), alias);
+            inputs.push(input);
         }
         let index: HashMap<_, _> = ends
             .iter()
@@ -896,6 +960,9 @@ impl<'a> _View<'a> {
             join_inputs,
             leading,
             inputs,
+            outer,
+            staged,
+            uses,
             ports,
             places,
             ends,
@@ -966,8 +1033,16 @@ impl<'a> _View<'a> {
             .chain(plan.values_bodies.iter().cloned().map(Input::Values))
             .collect();
         if joins.is_empty() {
-            return match inputs.as_slice() {
-                [source] => vec![(source.clone(), refs(source))],
+            // A source that only `any(...)` reads is no FROM input.
+            let read: Vec<_> = (inputs.iter())
+                .filter(|source| {
+                    !(plan.expression_block_uses.iter())
+                        .any(|u| Arc::ptr_eq(&u.producer, source.id()))
+                        || (plan.input_uses.iter()).any(|u| Arc::ptr_eq(&u.producer, source.id()))
+                })
+                .collect();
+            return match read.as_slice() {
+                [source] => vec![((*source).clone(), refs(source))],
                 _ => Vec::new(),
             };
         }
@@ -1043,14 +1118,11 @@ impl<'a> _View<'a> {
         if join.kind == AuthoredJoinKind::Cross {
             return join.on.is_none() && join.site.is_none();
         }
-        let (Some(on), Some(site)) = (&join.on, &join.site) else {
+        // The plan writes a relationship call out as its body's comparisons.
+        let (Some(on), Some(_)) = (&join.on, &join.site) else {
             return false;
         };
-        // The plan writes a relationship call out as its body's equalities; a
-        // relationship-driven match stays refused.
-        let predicate = &site.evidence.environment.predicate_expression;
-        predicate.as_ref().is_none_or(|p| p.calls.is_empty())
-            && self.on_admitted(self.expression(on), position + 1)
+        self.on_admitted(self.expression(on), position + 1)
     }
 
     /// A logical combination of same-type comparisons, each between one field of the
@@ -1088,7 +1160,7 @@ impl<'a> _View<'a> {
                 types.len() == 1
                     && types
                         .iter()
-                        .all(|t| t.as_deref().is_some_and(|t| TYPES.contains(&t)))
+                        .all(|t| t.as_deref().is_some_and(|t| KEYS.contains(&t)))
                     && _tag(operands[0]) == _tag(operands[1])
                     && aliases[0] < aliases[1]
                     && aliases[1] == alias as i64
@@ -1147,16 +1219,25 @@ impl<'a> _View<'a> {
         match expression {
             E::ProjectSQLJoinedReference(e) => self.field(&e.port),
             E::ProjectSQLMatchReference(e) => self.field(&e.port),
+            E::ProjectSQLAnyReference(e) => match (&e.r#use, e.position, &e.port) {
+                (Some(read), Some(position), _) => {
+                    let alias = *self.uses.get(read)? as i64;
+                    self.positions.get(&(alias, position)).copied()
+                }
+                (None, None, Some(port)) => self.field(port),
+                _ => None,
+            },
             E::ProjectSQLReference(e) => self
                 .refs
                 .get(&e.r#ref)
                 .and_then(|(_, port)| self.index.get(&port.r#ref).copied())
                 .or_else(|| {
                     self.field(&e.port).filter(|&i| {
-                        matches!(
-                            self.inputs.get(self.places[i].0 as usize),
-                            Some(Input::Values(_))
-                        )
+                        self.staged
+                            || matches!(
+                                self.inputs.get(self.places[i].0 as usize),
+                                Some(Input::Values(_))
+                            )
                     })
                 }),
             _ => None,
@@ -1193,6 +1274,7 @@ impl<'a> _View<'a> {
             E::ProjectSQLCast(e) => vec![self.expression(&e.value)],
             E::ProjectSQLIsNull(e) => vec![self.expression(&e.value)],
             E::ProjectSQLScalarCall(e) => e.arguments.iter().map(|a| self.expression(a)).collect(),
+            E::ProjectSQLAny(e) => vec![self.expression(&e.predicate)],
             _ => Vec::new(),
         }
     }
@@ -1370,9 +1452,12 @@ impl<'a> _View<'a> {
                 && (self.direct(node).is_some() || matches!(node, E::ProjectSQLParameterRead(_)));
         }
         match node {
-            E::ProjectSQLReference(_) | E::ProjectSQLJoinedReference(_) => {
+            E::ProjectSQLReference(_)
+            | E::ProjectSQLJoinedReference(_)
+            | E::ProjectSQLAnyReference(_) => {
                 return self.direct(node).is_some();
             }
+            E::ProjectSQLAny(e) => return self.uses.contains_key(&e.r#use),
             // A `having` or composed output read of a group key or aggregate; rules 10 and 11
             // own which aggregates and outputs.
             E::ProjectSQLResultReference(e) => {
@@ -1398,10 +1483,9 @@ impl<'a> _View<'a> {
                 if matches!(operator, "like" | "not like") {
                     return self.scalar(node).is_some();
                 }
-                let tag = _tag(children[0]);
+                let tag = self.compared(&children);
                 has(OPERATORS, operator)
                     && tag.is_some()
-                    && tag == _tag(children[1])
                     && match tag.as_deref() {
                         Some("Bytes") => {
                             matches!(operator, "==" | "!=")
@@ -1411,22 +1495,9 @@ impl<'a> _View<'a> {
                         _ => true,
                     }
             }
-            E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => {
-                let children = self.children(node);
-                let Some(tag) = _tag(children[0]) else {
-                    return false;
-                };
-                let mut typed = false;
-                TYPES.contains(&tag.as_str())
-                    && children[1..].iter().all(|child| {
-                        if matches!(literal_of(self.ast, child), Some(LiteralValue::None)) {
-                            return true;
-                        }
-                        typed = true;
-                        _tag(child).as_ref() == Some(&tag)
-                    })
-                    && typed
-            }
+            E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => self
+                .tested(&self.children(node))
+                .is_some_and(|tag| KEYS.contains(&tag.as_str())),
             E::ProjectSQLBinary(e) => has(LOGICAL, &self.ast.get(e.expression).operator),
             E::ProjectSQLScalarCall(_) | E::ProjectSQLConditional(_) | E::ProjectSQLCast(_) => {
                 self.scalar(node).is_some()
@@ -1437,6 +1508,41 @@ impl<'a> _View<'a> {
             E::ProjectSQLParameterRead(_) | E::ProjectSQLIsNull(_) => true,
             _ => false,
         }
+    }
+
+    /// The type `operands` compare as: one type, where a `Text` literal beside a `Date` or
+    /// `Timestamp` compares as the value it spells.
+    pub fn compared(&self, operands: &[&ProjectSQLExpression]) -> Option<String> {
+        let civil = (operands.iter())
+            .filter_map(|operand| _tag(operand))
+            .find(|tag| matches!(tag.as_str(), "Date" | "Timestamp"));
+        let mut found: Option<String> = None;
+        for operand in operands {
+            let tag = match (&civil, literal_of(self.ast, operand)) {
+                (Some(civil), Some(LiteralValue::Str(text)))
+                    if _temporal(civil, text).is_some() =>
+                {
+                    civil.clone()
+                }
+                _ => _tag(operand)?,
+            };
+            if *found.get_or_insert_with(|| tag.clone()) != tag {
+                return None;
+            }
+        }
+        found
+    }
+
+    /// The type a range or membership test compares its value and its options other than `None`
+    /// as, when it has one such option.
+    fn tested(&self, children: &[&ProjectSQLExpression]) -> Option<String> {
+        let typed: Vec<_> = (children.iter().enumerate())
+            .filter(|(k, child)| {
+                *k == 0 || !matches!(literal_of(self.ast, child), Some(LiteralValue::None))
+            })
+            .map(|(_, child)| *child)
+            .collect();
+        (typed.len() > 1).then(|| self.compared(&typed)).flatten()
     }
 
     /// The plan has already proved row equivalence. SQLite implements it over the
@@ -1654,11 +1760,12 @@ impl<'a> _View<'a> {
         for (key, usage) in &uses {
             let Some(input) = &usage.input else { continue };
             let value = if let Some(field) = self.field(input) {
-                if matches!(
-                    _type_name(&self.ports[field]).as_deref(),
-                    Some("Bytes" | "UUID" | "Date" | "Timestamp")
-                ) {
-                    return Ok(None);
+                // Civil values order by their fixed-width text; no argument reads one.
+                let ordering = matches!(usage.role.value(), "window_order" | "window_partition");
+                match _type_name(&self.ports[field]).as_deref() {
+                    Some("Bytes" | "UUID") => return Ok(None),
+                    Some("Date" | "Timestamp") if !ordering => return Ok(None),
+                    _ => {}
                 }
                 WindowKey::Field(field)
             } else {
@@ -1908,6 +2015,7 @@ impl<'a> _View<'a> {
     pub fn planned(&self) -> Got<(i64, i64)> {
         let plan = self.plan;
         let mut nodes = 2 + self.joins.len() + plan.exports.len() + plan.group_keys.len();
+        nodes += self.inputs.len() - self.outer;
         if self.filter("qualify").is_some() {
             nodes += plan.exports.len() + 1;
         }
@@ -2333,7 +2441,16 @@ impl Checker<'_> {
                 )
             })
             .count();
-        let path = inputs::projection_path(plan);
+        // A source that only admitted `any(...)` reads is no input of the FROM or a JOIN.
+        let exists_only = |source: &ProjectSQLSourceBinding| {
+            (plan.expression_block_uses.iter()).any(|u| {
+                Arc::ptr_eq(&u.producer, &source.r#ref) && self.view.uses.contains_key(&u.r#ref)
+            }) && !(plan.input_uses.iter()).any(|u| Arc::ptr_eq(&u.producer, &source.r#ref))
+        };
+        let path = inputs::projection_path(plan, |d| {
+            (plan.sources.iter()).any(|s| s.r#ref == *d && exists_only(s))
+        })
+        .or_else(|| inputs::joined_path(plan));
         let (prefix, predicates) = path.unwrap_or_default();
         let blocks = &plan.blocks[prefix..];
         let mut operators: Vec<Vec<&str>> = (blocks.iter())
@@ -2377,7 +2494,12 @@ impl Checker<'_> {
             .map(|b| b.kind.value())
             .collect();
         let joined = !plan.joins.is_empty();
-        let shapes = if joined { _JOINED_SHAPES } else { _SHAPES };
+        // A staged JOIN's reader starts from its relation input, as a single source does.
+        let shapes = if joined && !self.view.staged {
+            _JOINED_SHAPES
+        } else {
+            _SHAPES
+        };
         let shaped = shapes.iter().any(|shape| {
             shape.len() == operators.len()
                 && shape
@@ -2393,8 +2515,9 @@ impl Checker<'_> {
             Some(_) => self.view.distinct_fields(),
         };
         let direct = inputs::root(plan).is_some();
+        let read = plan.sources.iter().filter(|s| !exists_only(s)).count();
         if !((named == plan.values_bodies.len() + usize::from(!direct) || path.is_some())
-            && (joined || (plan.sources.len() + plan.values_bodies.len() == 1))
+            && (joined || (read + plan.values_bodies.len() == 1))
             && (plan.input_uses.len() == plan.joins.len() + usize::from(!direct) || path.is_some())
             && (shaped || direct)
             && plan.filters.len()
@@ -2417,7 +2540,7 @@ impl Checker<'_> {
             })
             && plan.collects.is_empty()
             && plan.unnests.is_empty()
-            && plan.expression_block_uses.is_empty()
+            && plan.expression_block_uses.len() == self.view.uses.len()
             && plan.captures.is_empty())
         {
             let definition = &self.checked.selected_owner.definition;
@@ -2453,21 +2576,71 @@ impl Checker<'_> {
         }
         let mut ordered = plan.sources.clone();
         ordered.sort_by_key(|s| _key(&ast.get(s.declaration).span));
-        match ordered.as_slice() {
+        let counted: Vec<_> = ordered.iter().filter(|s| !exists_only(s)).collect();
+        match counted.as_slice() {
             [] if plan.values_bodies.is_empty() => {
                 self.fail_at(6.0, "PIE-B1003", "sqlite_source_count_not_admitted")
             }
-            [_, second, ..] if !joined => self.fail(
-                6.0,
-                "PIE-B1003",
-                "sqlite_source_count_not_admitted",
-                subject_of(&second.r#ref),
-                Some(ast.get(second.declaration).span.clone()),
-                vec![],
-            ),
+            [_, second, ..] if !joined => {
+                // The source that the FROM reads, itself or through tables and queries.
+                let root = plan.bindings.definitions.last().map(|d| &d.r#ref);
+                let from = std::iter::successors(root, |at| {
+                    (plan.input_uses.iter())
+                        .find(|u| &u.consumer == *at)
+                        .map(|u| &u.producer)
+                })
+                .take(plan.input_uses.len() + 1)
+                .last();
+                // Name, at the earliest `any(...)` that reads another source, that source.
+                let (source, site) = (counted.iter())
+                    .filter(|s| from.is_none_or(|f| *f != s.r#ref))
+                    .filter_map(|s| Some((*s, self.read_site(s)?)))
+                    .min_by_key(|(_, site)| _key(site))
+                    .unwrap_or_else(|| (*second, ast.get(second.declaration).span.clone()));
+                self.fail(
+                    6.0,
+                    "PIE-B1003",
+                    "sqlite_source_count_not_admitted",
+                    subject_of(&source.r#ref),
+                    Some(site),
+                    vec![],
+                );
+            }
             _ => {}
         }
         self.ordered = ordered;
+    }
+
+    /// The first `any(...)` whose relation reads `source`, itself or through tables and queries.
+    fn read_site(&self, source: &ProjectSQLSourceBinding) -> Option<Span> {
+        let plan = self.plan;
+        let mut readers = vec![source.r#ref.clone()];
+        let mut pending = readers.clone();
+        while let Some(producer) = pending.pop() {
+            for consumer in (plan.input_uses.iter().map(|u| (&u.producer, &u.consumer)))
+                .chain(
+                    plan.expression_block_uses
+                        .iter()
+                        .map(|u| (&u.producer, &u.consumer)),
+                )
+                .filter(|(p, _)| Arc::ptr_eq(p, &producer))
+                .map(|(_, c)| c)
+            {
+                if !readers.iter().any(|r| Arc::ptr_eq(r, consumer)) {
+                    readers.push(consumer.clone());
+                    pending.push(consumer.clone());
+                }
+            }
+        }
+        let sites = (plan.expressions.iter()).filter_map(|e| match e {
+            E::ProjectSQLAny(any) => (plan.expression_block_uses.iter())
+                .find(|u| Arc::ptr_eq(&u.r#ref, &any.r#use))
+                .filter(|u| readers.iter().any(|r| Arc::ptr_eq(r, &u.producer)))
+                .map(|_| expression_span(self.ast, e)),
+            _ => None,
+        });
+        let sites: Vec<Span> = sites.collect();
+        first_span(&sites).cloned()
     }
 
     /// py: line 1044: rules 5b and 5c: each window is admitted (`_View.window`), and a `sum`
@@ -2800,7 +2973,7 @@ impl Checker<'_> {
                 && match (function.as_str(), arguments.as_slice()) {
                     ("first" | "last", [value]) => {
                         view.direct(value).is_some()
-                            && _tag(value).is_some_and(|tag| TYPES.contains(&tag.as_str()))
+                            && _tag(value).is_some_and(|tag| KEYS.contains(&tag.as_str()))
                             && self.total_order(aggregate, proof_keys)
                     }
                     ("string_agg", [value, delimiter]) => {
@@ -2815,7 +2988,7 @@ impl Checker<'_> {
                     }
                     ("count", []) => true,
                     ("count", [arg]) if view.direct(arg).is_some() => {
-                        _tag(arg).is_some_and(|tag| TYPES.contains(&tag.as_str()))
+                        _tag(arg).is_some_and(|tag| KEYS.contains(&tag.as_str()))
                     }
                     ("filtered_sum", [value, test]) => {
                         view.operand(value) && _tag(test).as_deref() == Some("Bool")
@@ -2859,7 +3032,7 @@ impl Checker<'_> {
         aggregate: &Arc<ProjectSQLAggregate>,
         proofs: &mut BTreeSet<usize>,
     ) -> bool {
-        let [Input::Table(source)] = self.view.inputs.as_slice() else {
+        let [Input::Table(source)] = &self.view.inputs[..self.view.outer] else {
             return false;
         };
         if !self.view.selected.contains(&id_of(aggregate))
@@ -2882,7 +3055,7 @@ impl Checker<'_> {
             let Some(field) = self.view.direct(arg) else {
                 return false;
             };
-            if !_tag(arg).is_some_and(|tag| TYPES.contains(&tag.as_str())) {
+            if !_tag(arg).is_some_and(|tag| KEYS.contains(&tag.as_str())) {
                 return false;
             }
             fields.insert(field);
@@ -2956,7 +3129,7 @@ impl Checker<'_> {
                 ) || view.field(&key.input).is_none_or(|f| {
                     matches!(
                         _type_name(&view.ports[f]).as_deref(),
-                        Some("Bytes" | "UUID" | "Date" | "Timestamp")
+                        Some("Bytes" | "UUID")
                     )
                 })
             })
@@ -3313,7 +3486,7 @@ impl Checker<'_> {
     /// the product of its column domains. Never use a file reader's row
     /// limit: the SQL may also run outside that reader. JOINs can multiply rows.
     fn source_row_bounds(&self) -> Vec<(usize, i128)> {
-        let [Input::Table(source)] = self.view.inputs.as_slice() else {
+        let [Input::Table(source)] = &self.view.inputs[..self.view.outer] else {
             return vec![];
         };
         let relational = &source.source.active_properties.relational;
@@ -3639,7 +3812,8 @@ impl Builder<'_, '_> {
             let owner = self.number(expression);
             order_by.push(self.key(value, Some(descending), owner)?);
         }
-        let collate = function == "count_distinct" && self.text(argument.as_ref())?;
+        let collate = matches!(function.as_str(), "count_distinct" | "min" | "max")
+            && self.text(argument.as_ref())?;
         let subject = self.number(subject);
         Ok(SQLiteExpression::SQLiteAggregate(Arc::new(
             SQLiteAggregate {
@@ -3681,10 +3855,21 @@ impl Builder<'_, '_> {
             },
             E::ProjectSQLReference(_)
             | E::ProjectSQLJoinedReference(_)
-            | E::ProjectSQLMatchReference(_) => {
+            | E::ProjectSQLMatchReference(_)
+            | E::ProjectSQLAnyReference(_) => {
                 let field = view.direct(node).ok_or(Missing)?;
                 let subject = self.number(subject);
                 return Ok(SQLiteExpression::SQLiteColumn(view.column(field, subject)));
+            }
+            E::ProjectSQLAny(e) => {
+                let alias = *view.uses.get(&e.r#use).ok_or(Missing)?;
+                let predicate = self.value(Built::Expression(view.expression(&e.predicate)))?;
+                let subject = self.number(subject);
+                return Ok(SQLiteExpression::SQLiteExists(Arc::new(SQLiteExists {
+                    input: alias as i64,
+                    predicate,
+                    subject,
+                })));
             }
             E::ProjectSQLLiteral(e) => {
                 let value = view.ast.get(e.expression).value.clone();
@@ -3751,8 +3936,9 @@ impl Builder<'_, '_> {
                     .ok_or(Missing)?
                     .to_owned();
                 let collate = binary_collation(_tag(left).as_deref());
-                let left = self.value(Built::Expression(left))?;
-                let right = self.value(Built::Expression(right))?;
+                let tag = view.compared(&children);
+                let left = self.compared(left, tag.as_deref())?;
+                let right = self.compared(right, tag.as_deref())?;
                 let subject = self.number(subject);
                 Ok(SQLiteExpression::SQLiteComparison(Arc::new(
                     SQLiteComparison {
@@ -3768,23 +3954,25 @@ impl Builder<'_, '_> {
                 let [value, lower, upper] = children.as_slice() else {
                     return Err(Missing);
                 };
+                let tag = view.tested(&children);
                 Ok(SQLiteExpression::SQLiteBetween(Arc::new(SQLiteBetween {
-                    collate: _tag(value).as_deref() == Some("Text"),
-                    value: self.value(Built::Expression(value))?,
-                    lower: self.value(Built::Expression(lower))?,
-                    upper: self.value(Built::Expression(upper))?,
+                    collate: binary_collation(_tag(value).as_deref()),
+                    value: self.compared(value, tag.as_deref())?,
+                    lower: self.compared(lower, tag.as_deref())?,
+                    upper: self.compared(upper, tag.as_deref())?,
                     subject: self.number(subject),
                 })))
             }
             E::ProjectSQLMembership(e) => {
+                let tag = view.tested(&children);
                 let (value, options) = children.split_first().ok_or(Missing)?;
                 Ok(SQLiteExpression::SQLiteMembership(Arc::new(
                     SQLiteMembership {
-                        collate: _tag(value).as_deref() == Some("Text"),
-                        value: self.value(Built::Expression(value))?,
+                        collate: binary_collation(_tag(value).as_deref()),
+                        value: self.compared(value, tag.as_deref())?,
                         options: options
                             .iter()
-                            .map(|option| self.value(Built::Expression(option)))
+                            .map(|option| self.compared(option, tag.as_deref()))
                             .collect::<Got<_>>()?,
                         negated: view.ast.get(e.expression).negated,
                         subject: self.number(subject),
@@ -3830,10 +4018,33 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// `node`, where a `Text` literal beside a `Date` or `Timestamp` (`tag`) is the value it
+    /// spells, which renders in the stored values' fixed width.
+    fn compared(
+        &mut self,
+        node: &ProjectSQLExpression,
+        tag: Option<&str>,
+    ) -> Got<SQLiteExpression> {
+        if let (Some(tag @ ("Date" | "Timestamp")), Some(LiteralValue::Str(text))) =
+            (tag, literal_of(self.view.ast, node))
+        {
+            let value = _temporal(tag, text).ok_or(Missing)?;
+            let subject = self.number(node.r#ref());
+            return Ok(SQLiteExpression::SQLiteLiteral(Arc::new(SQLiteLiteral {
+                value,
+                subject,
+            })));
+        }
+        self.value(Built::Expression(node))
+    }
+
     fn text(&self, column: Option<&SQLiteExpression>) -> Got<bool> {
         let Some(SQLiteExpression::SQLiteColumn(column)) = column else {
+            // A civil MIN or MAX keeps its argument's text, which it collates.
             return Ok(
-                matches!(column,Some(SQLiteExpression::SQLiteAggregate(agg)) if agg.function=="string_agg"),
+                matches!(column, Some(SQLiteExpression::SQLiteAggregate(agg))
+                if agg.function == "string_agg"
+                    || (matches!(agg.function.as_str(), "min" | "max") && agg.collate)),
             );
         };
         let position = *self
@@ -4089,6 +4300,16 @@ pub fn _expected_ast(
             source: builder.number(source),
         }));
     }
+    let mut nested = Vec::new();
+    for (alias, input) in view.inputs.iter().enumerate().skip(view.outer) {
+        let (table, columns) = input.table(entries.get(alias).ok_or(Missing)?.as_ref())?;
+        let source = builder.number(input.id());
+        nested.push(Arc::new(SQLiteNested {
+            table,
+            columns,
+            source,
+        }));
+    }
     let first = view.inputs.first().ok_or(Missing)?;
     let (table, columns) = first.table(entries.first().ok_or(Missing)?.as_ref())?;
     let scope = (builder.subjects)
@@ -4109,6 +4330,7 @@ pub fn _expected_ast(
         subject: scope,
         source: builder.number(first.id()),
         joins,
+        nested,
     })
 }
 

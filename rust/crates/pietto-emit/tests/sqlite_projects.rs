@@ -315,6 +315,18 @@ fn admitted_projection(source: &str) -> Option<Projection> {
                 &[("id", "Int"), ("r", "Int")],
             ))
         }
+        "result:\n    from orders\n    let c = customers\n    left join c on OC(orders, c)\n    select:\n        orders.id\n\nrelationship OC(o: Order, c: Customer): o.id == c.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` LEFT JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    where any(c.id == orders.id for c in customers)\n    select:\n        id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` WHERE EXISTS (SELECT 1 FROM `main`.`customers` AS `s1` WHERE `s1`.`id` = `s0`.`id`)",
+                &[("id", "Int")],
+            ))
+        }
         "result:\n    from orders\n    select distinct:\n        note\n" => Some((
             "SELECT DISTINCT `s0`.`note` COLLATE BINARY AS `note` FROM `main`.`orders` AS `s0`",
             &[("note", "Text")],
