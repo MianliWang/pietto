@@ -158,7 +158,11 @@ fn run(base: &Path, fault: &str, installed: &RefCell<Vec<String>>) -> String {
                 std::fs::read_dir(output)
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
-                    .find(|path| mask(path.to_str().unwrap()).ends_with(".pietto-*.tmp"))
+                    // The name alone: a directory above can hold `.pietto-` too.
+                    .find(|path| {
+                        let name = path.file_name().unwrap().to_str().unwrap();
+                        mask(name).ends_with(".pietto-*.tmp")
+                    })
                     .unwrap()
             };
             let state = std::fs::metadata(&path).unwrap();
