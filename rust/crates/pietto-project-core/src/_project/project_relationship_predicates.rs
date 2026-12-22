@@ -907,7 +907,7 @@ pub fn _bind_project_predicates(
     ast: &mut Ast,
     catalog: &Arc<ProjectRelationshipPredicateCatalog>,
     owner: &Arc<ProjectDeclarationOccurrence>,
-    mut contexts: Vec<PredicateContext>,
+    contexts: Vec<PredicateContext>,
     relational: Option<&Arc<ProjectIRRelationalPropertyStage>>,
     input_schema: Option<&Arc<ProjectRowSchema>>,
 ) -> Vec<Arc<ProjectRelationshipPredicateExpression>> {
@@ -957,7 +957,6 @@ pub fn _bind_project_predicates(
         .iter()
         .map(|item| ast.get(*item).name.clone())
         .collect();
-    contexts.sort_by_key(|item| position(ast, item.0));
     let field_types = &catalog.field_types;
     let templates = catalog
         .templates

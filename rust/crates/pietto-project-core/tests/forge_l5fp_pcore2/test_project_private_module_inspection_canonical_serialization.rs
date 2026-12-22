@@ -201,8 +201,8 @@ fn test_shared_root_predicate_rejects_coordinated_mixed_slice_roots() {
             .all(|(a, b)| Arc::ptr_eq(a, b))
     );
     assert_eq!(
-        every_foreign.canonical_bytes,
-        inspection(&semantic).canonical_bytes
+        every_foreign.canonical_bytes(),
+        inspection(&semantic).canonical_bytes()
     );
     assert_py_err!(
         replace!(&*semantic; module_inspection_facts = Some(every_foreign.clone())),
@@ -227,7 +227,7 @@ fn test_inspection_authority_derives_products_and_rejects_grafted_projections() 
     let foreign_facts = inspection(&semantic_project("authority_two", &facade_sources(), 2));
     assert!(facts.inspection == foreign_facts.inspection);
     assert!(!Arc::ptr_eq(&facts.inspection, &foreign_facts.inspection));
-    assert_eq!(facts.canonical_bytes, foreign_facts.canonical_bytes);
+    assert_eq!(facts.canonical_bytes(), foreign_facts.canonical_bytes());
     assert_py_err!(
         replace!(&*facts; inspection = foreign_facts.inspection.clone()),
         ValueError,
@@ -292,7 +292,7 @@ fn test_an_inspected_type_resolution_never_names_a_nested_relation() {
 fn test_forged_canonical_payload_and_grafted_inspection_are_rejected() {
     let facts = inspection(&semantic_project("forged_one", &facade_sources(), 2));
     let foreign = inspection(&semantic_project("forged_two", &facade_sources(), 2));
-    let forged = Arc::new((*facts.canonical_bytes).clone());
+    let forged = Arc::new(facts.canonical_bytes().clone().into());
     assert!(forged == facts.canonical_bytes && !Arc::ptr_eq(&forged, &facts.canonical_bytes));
     assert_py_err!(
         replace!(&*facts; canonical_bytes = forged),
@@ -441,7 +441,7 @@ fn test_readiness_cycles_over_another_component_object_are_copied_and_checked() 
     let derived = over_rebuilt.derive().expect("a value-equal graph");
     assert_eq!(
         _serialize_inspection(&derived),
-        *inspection(&semantic).canonical_bytes
+        *inspection(&semantic).canonical_bytes()
     );
     for (ordinal, path) in [(1, "b.pietto"), (3, "d.pietto")] {
         let record = &derived.modules[ordinal];

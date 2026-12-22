@@ -1707,7 +1707,7 @@ pub fn _verify_capture_uses(
                 } else {
                     field.nullability
                 },
-                false,
+                true, // as check types a captured field: one typed by a shape is that shape
             );
             valid = valid
                 && matches!(environment.get(&read_node),

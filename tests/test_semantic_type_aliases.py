@@ -111,6 +111,11 @@ def test_deep_alias_chain_returns_semantic_recursion_diagnostic(tmp_path: Path) 
     assert diagnostic["severity"] == "error"
     assert "recursion limit" in diagnostic["message"]
 
+    # A project follows the chain in a loop: it has no such limit.
+    root = cli.project(tmp_path, {"main.pietto": "".join(aliases)})
+    checked = cli.run("check", "--project", root, "--format", "json")
+    assert (checked.code, checked.codes) == (0, [])
+
 
 _ALIAS_TYPES = "type Age = Int\ntype Money = Decimal(12, 2)\ntype Cash = Money\n"
 _ALIAS_RELATIONS = (

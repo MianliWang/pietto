@@ -23,7 +23,7 @@
 )] // Python names kept (RS-6)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use indexmap::IndexMap;
 use pietto_observe::_project::module_pure_boundary::{
@@ -389,7 +389,7 @@ pub struct ProjectInspectionTypeResolution {
     pub canonical_kind: ProjectResolvedTypeKind,
     pub canonical_name: String,
     pub canonical_target: Option<Arc<ProjectNominalDeclarationIdentity>>,
-    pub alias_chain: Vec<Arc<ProjectNominalDeclarationIdentity>>,
+    pub alias_chain: Arc<[Arc<ProjectNominalDeclarationIdentity>]>,
     pub resolution: Arc<ProjectResolvedModuleTypeReference>,
 }
 py_eq!(ProjectInspectionTypeResolution; hash; owner_declaration_position, role,
@@ -577,8 +577,10 @@ pub struct _ProjectModuleInspectionAuthority {
     pub semantic: Arc<ProjectModuleSemanticFactSet>,
     pub package_identity: Arc<ProjectModulePackageNeutralIdentityFactSet>,
     pub inspection: Arc<ProjectModuleInspection>,
-    /// Shared with the fact set, as Python retains the one bytes object.
-    pub canonical_bytes: Arc<Vec<u8>>,
+    /// Shared with the fact set, as Python retains the one bytes object; serialized by the first
+    /// read (`ProjectModuleInspectionFactSet::canonical_bytes`), since no command reads them and
+    /// they hold every alias of every type's chain.
+    pub canonical_bytes: Arc<OnceLock<Vec<u8>>>,
 }
 impl PartialEq for _ProjectModuleInspectionAuthority {
     fn eq(&self, _: &Self) -> bool {
@@ -591,13 +593,14 @@ impl Eq for _ProjectModuleInspectionAuthority {}
 #[derive(Clone)]
 pub struct ProjectModuleInspectionFactSet {
     pub inspection: Arc<ProjectModuleInspection>,
-    pub canonical_bytes: Arc<Vec<u8>>,
+    pub canonical_bytes: Arc<OnceLock<Vec<u8>>>,
     pub authority: Arc<_ProjectModuleInspectionAuthority>,
     pub _modules_by_path: IndexMap<pyvalue::PyStr, Vec<Arc<ProjectModuleInspectionRecord>>>,
     pub _declarations_by_identity:
         IndexMap<Arc<ProjectNominalDeclarationIdentity>, Vec<Arc<ProjectInspectionDeclaration>>>,
 }
-py_eq!(ProjectModuleInspectionFactSet; inspection, canonical_bytes);
+// The canonical bytes are a function of the projection.
+py_eq!(ProjectModuleInspectionFactSet; inspection);
 impl ProjectModuleInspectionFactSet {
     /// py: line 1200 `__post_init__` — the exact derived projection and payload of its
     /// authority, by identity (a value-equal payload can be produced from any projection).
@@ -644,6 +647,11 @@ impl ProjectModuleInspectionFactSet {
             _declarations_by_identity: declarations_by_identity,
         })
     }
+    /// The canonical payload of the projection.
+    pub fn canonical_bytes(&self) -> &Vec<u8> {
+        self.canonical_bytes
+            .get_or_init(|| _serialize_inspection(&self.inspection))
+    }
     /// py: line 1238
     pub fn find_module(
         &self,
@@ -667,7 +675,7 @@ impl ProjectModuleInspectionFactSet {
 }
 
 /// py: `_project/module_inspection.py:1259` (with `_ProjectModuleInspectionAuthority`'s
-/// `__post_init__`, line 1147: derive the projection, then its canonical payload)
+/// `__post_init__`, line 1147: derive the projection; its canonical payload waits for a read)
 pub fn _build_project_module_inspection_fact_set(
     modules: &[Arc<ProjectLogicalModule>],
     catalogs: &Arc<ProjectModuleCatalogSet>,
@@ -703,7 +711,6 @@ pub fn _build_project_module_inspection_fact_set(
         semantic,
         package_identity,
     );
-    let canonical_bytes = Arc::new(_serialize_inspection(&inspection));
     ProjectModuleInspectionFactSet::new(Arc::new(_ProjectModuleInspectionAuthority {
         modules: modules.to_vec(),
         catalogs: catalogs.clone(),
@@ -716,7 +723,7 @@ pub fn _build_project_module_inspection_fact_set(
         semantic: semantic.clone(),
         package_identity: package_identity.clone(),
         inspection,
-        canonical_bytes,
+        canonical_bytes: Arc::new(OnceLock::new()),
     }))
 }
 
@@ -1518,7 +1525,7 @@ pub fn _project_pure_document(inspection: &ProjectModuleInspection) -> ProjectPu
     ProjectPureDocument { records: emitted }
 }
 
-/// py: `_project/module_inspection.py:2085`. The production path evaluates the same portable
+/// py: `_project/module_inspection.py:2085`. A read of the payload evaluates the same portable
 /// pure boundary the differential vectors evaluate.
 pub fn _serialize_inspection(inspection: &ProjectModuleInspection) -> Vec<u8> {
     let outcome = match evaluate_pure_document(&_project_pure_document(inspection)) {

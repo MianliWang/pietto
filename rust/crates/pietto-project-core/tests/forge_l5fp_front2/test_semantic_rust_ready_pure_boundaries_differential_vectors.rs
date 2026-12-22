@@ -50,7 +50,7 @@ fn test_forged_payload_and_grafted_projection_remain_rejected() {
         .module_inspection_facts
         .clone()
         .expect("inspection facts");
-    let forged = Arc::new(facts.canonical_bytes.to_vec());
+    let forged = Arc::new(facts.canonical_bytes().clone().into());
     assert_eq!(forged, facts.canonical_bytes);
     assert!(!Arc::ptr_eq(&forged, &facts.canonical_bytes));
     assert_py_err!(

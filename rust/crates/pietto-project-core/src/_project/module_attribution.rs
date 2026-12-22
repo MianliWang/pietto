@@ -1711,6 +1711,7 @@ pub fn _derive_project_module_attribution_fact_collections(
 
     let mut provenance_by_reference: _ProvenanceByReference = IndexMap::new();
     let alias_resolution_by_owner = _alias_resolution_index(type_source_resolutions)?;
+    let mut hop_by_resolution = _HopByResolution::new();
     for environment in &type_source_resolutions.environments {
         for resolution in &environment.type_resolutions {
             if resolution.canonical_kind == ProjectResolvedTypeKind::Unknown {
@@ -1721,6 +1722,7 @@ pub fn _derive_project_module_attribution_fact_collections(
                 &alias_resolution_by_owner,
                 &local_origin_by_occurrence,
                 &imported_origin_by_occurrence,
+                &mut hop_by_resolution,
             )?;
             _insert_one(
                 &mut provenance_by_reference,
@@ -1796,9 +1798,13 @@ pub fn _derive_project_module_attribution_fact_collections(
 
     let mut dependencies: Vec<Arc<ProjectModuleDependencyFact>> = Vec::new();
     let mut dependency_seen = HashSet::new();
+    let mut hops_seen = HashSet::new();
     for provenance in &reference_provenance {
         for path in &provenance.paths {
             for hop in &path.hops {
+                if !hops_seen.insert(Arc::as_ptr(hop)) {
+                    continue;
+                }
                 let dependency = ProjectModuleDependencyFact::new(
                     _dependency_kind(hop.reference.role)?,
                     hop.reference.clone(),
@@ -3047,6 +3053,11 @@ pub fn _alias_resolution_index(
     Ok(result)
 }
 
+/// The hop of each nominal type resolution, by the resolution's address: every path through an
+/// alias shares the hop of the alias's base.
+type _HopByResolution =
+    HashMap<*const ProjectResolvedModuleTypeReference, Arc<ProjectModuleReferenceProvenanceHop>>;
+
 /// py: `_project/module_attribution.py:2012` (`active` is always empty at its only caller).
 pub fn _type_provenance_path(
     resolution: &Arc<ProjectResolvedModuleTypeReference>,
@@ -3056,40 +3067,41 @@ pub fn _type_provenance_path(
     >,
     local_origins: &_LocalOrigins,
     imported_origins: &_ImportedOrigins,
+    hop_by_resolution: &mut _HopByResolution,
 ) -> Result<Arc<ProjectModuleReferenceProvenancePath>, PyError> {
     let first_reference = _type_reference_identity(&resolution.reference)?;
-    let mut current = resolution.clone();
-    let mut visited = HashSet::new();
-    let mut hops = Vec::new();
+    let mut current = resolution;
+    let mut hops: Vec<Arc<ProjectModuleReferenceProvenanceHop>> = Vec::new();
     loop {
-        let reference = _type_reference_identity(&current.reference)?;
-        if !visited.insert(reference.clone()) {
-            return Err(attribution_error(
-                "Concrete type provenance must be acyclic.",
-            ));
-        }
         if current.direct_kind == ProjectResolvedTypeKind::Builtin {
             return ProjectModuleReferenceProvenancePath::new(
                 first_reference,
                 hops,
                 Some(current.canonical_name.clone()),
-                Some(reference),
+                Some(_type_reference_identity(&current.reference)?),
                 None,
             );
         }
-        let Some(symbol) = &current.direct_symbol else {
-            return Err(attribution_error(
-                "Concrete nominal type provenance requires a symbol.",
-            ));
+        let hop = match hop_by_resolution.get(&Arc::as_ptr(current)) {
+            Some(hop) => hop.clone(),
+            None => {
+                let Some(symbol) = &current.direct_symbol else {
+                    return Err(attribution_error(
+                        "Concrete nominal type provenance requires a symbol.",
+                    ));
+                };
+                let hop = ProjectModuleReferenceProvenanceHop::new(
+                    _type_reference_identity(&current.reference)?,
+                    _declaration_identity(&symbol.target_occurrence),
+                    _origin_for_nominal_symbol(symbol, local_origins, imported_origins)?,
+                )?;
+                hop_by_resolution.insert(Arc::as_ptr(current), hop.clone());
+                hop
+            }
         };
-        let target = _declaration_identity(&symbol.target_occurrence);
-        let origin = _origin_for_nominal_symbol(symbol, local_origins, imported_origins)?;
-        hops.push(ProjectModuleReferenceProvenanceHop::new(
-            reference,
-            target.clone(),
-            origin,
-        )?);
+        hops.push(hop.clone());
         if current.direct_kind != ProjectResolvedTypeKind::TypeAlias {
+            let target = hop.target.clone();
             return ProjectModuleReferenceProvenancePath::new(
                 first_reference,
                 hops,
@@ -3098,12 +3110,18 @@ pub fn _type_provenance_path(
                 Some(target),
             );
         }
-        let Some(next_resolution) = alias_resolution_by_owner.get(&target) else {
+        let Some(next_resolution) = alias_resolution_by_owner.get(&hop.target) else {
             return Err(attribution_error(
                 "Concrete alias provenance requires its base resolution.",
             ));
         };
-        current = next_resolution.clone();
+        // A path with more aliases than there are goes through one twice.
+        if hops.len() > alias_resolution_by_owner.len() {
+            return Err(attribution_error(
+                "Concrete type provenance must be acyclic.",
+            ));
+        }
+        current = next_resolution;
     }
 }
 

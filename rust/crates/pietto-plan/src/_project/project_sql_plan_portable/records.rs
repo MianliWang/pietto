@@ -1126,7 +1126,7 @@ impl Portable for pietto_project_core::_project::project_set_operations::Project
 impl Portable for pietto_project_core::_project::module_resolution::ProjectResolvedModuleTypeReference {
     fn type_key(&self) -> &'static str { "pietto_project_core::_project::module_resolution::ProjectResolvedModuleTypeReference" }
     fn kind(&self, e: &Encoder<'_>) -> R<&'static str> { let _ = e; Ok("project_resolved_module_type_reference") }
-    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("reference", &self.reference)?, e.field("direct_kind", &self.direct_kind)?, e.field("direct_symbol", &self.direct_symbol)?, e.field("canonical_kind", &self.canonical_kind)?, e.field("canonical_name", &self.canonical_name)?, e.field("canonical_target_identity", &self.canonical_target_identity)?, e.field("alias_chain", &self.alias_chain)?]) }
+    fn fields(&self, e: &mut Encoder<'_>, kind: &'static str) -> R<Vec<Field>> { let _ = kind; Ok(vec![e.field("reference", &self.reference)?, e.field("direct_kind", &self.direct_kind)?, e.field("direct_symbol", &self.direct_symbol)?, e.field("canonical_kind", &self.canonical_kind)?, e.field("canonical_name", &self.canonical_name)?, e.field("canonical_target_identity", &self.canonical_target_identity)?, e.field("alias_chain", &*self.alias_chain)?]) }
 }
 impl Portable for pietto_project_core::_project::module_resolution::ProjectTypeSourceResolutionSet {
     fn type_key(&self) -> &'static str { "pietto_project_core::_project::module_resolution::ProjectTypeSourceResolutionSet" }

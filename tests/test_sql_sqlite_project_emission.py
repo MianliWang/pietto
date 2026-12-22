@@ -1790,6 +1790,14 @@ def test_nullable_unique_key_cannot_prove_one_null_safe_match(tmp_path: Path) ->
             "    select:\n        id\n",
             [(5, 24), (6, 17), (9, 26)],
         ),
+        (
+            # Nor is one that a `let` names, which a relationship's call spells.
+            "query result:\n    from orders\n"
+            "    let known = any(OC(orders, c) for c in customers)\n"
+            "    where known\n    select:\n        id\n"
+            "\nrelationship OC(o: Order, c: Customer): o.id == c.id\n",
+            [(5, 26), (6, 17), (9, 26)],
+        ),
         # Refused for another reason beside an admitted JOIN (77-2): the
         # first site of rule 5 is `distinct`, and of rule 9b the sum, whose
         # bounds the full `int_range` of `amount` leaves unproved.

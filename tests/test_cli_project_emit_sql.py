@@ -1224,6 +1224,53 @@ def test_a_correlated_existence_read_emits_through_the_project_command(
 
 
 @pytest.mark.parametrize("target", TARGETS)
+def test_a_captured_shape_field_blocks_only_its_own_query(
+    tmp_path: Path, target: str
+) -> None:
+    """check reads a captured field of a shape as that shape. The check of the
+    plan expected an unknown type and refused every owner of the project."""
+    root, _ = batch_project(tmp_path, target)
+    main = root / "main.pietto"
+    main.write_text(
+        main.read_text(encoding="utf-8")
+        + f"""
+shape Home:
+    city: Text
+
+shape Person:
+    id: Int
+    home: Home | None
+
+source people: Person = {target}.table("people")
+
+query settled:
+    let placed:
+        capture people
+        from rows
+        where rows.id == people.id and people.home is not None
+        select id
+    from people
+    where exists placed
+    select id
+""",
+        encoding="utf-8",
+    )
+    _, out, _ = run(batch_argv(root, target))
+    documents = {
+        item["owner"]["name"]: item["document"] for item in batch_document(out)["items"]
+    }
+    assert {name: document["status"] for name, document in documents.items()} == {
+        "result": "VERIFIED",
+        "selected": "VERIFIED",
+        "settled": "BLOCKED",
+    }
+    (code, detail), *_ = (
+        (b["code"], b["subject"]["detail"]) for b in documents["settled"]["blockers"]
+    )
+    assert (code, detail) == ("PIE-B1001", "source_mapping_missing")
+
+
+@pytest.mark.parametrize("target", TARGETS)
 def test_a_lateral_join_emits_through_the_project_command(
     tmp_path: Path, target: str
 ) -> None:

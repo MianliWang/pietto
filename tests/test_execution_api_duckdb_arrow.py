@@ -1590,6 +1590,40 @@ def test_direct_filters_keep_sql_three_valued_logic(tmp_path: Path) -> None:
     assert run(pa, negated, orders(pa), parameters={"hi": 15})[0] == []
 
 
+@pytest.mark.parametrize(
+    "value",
+    (
+        "any(o.amount == orders.id for o in orders)",
+        "any(Pays(o, orders) for o in orders)",
+    ),
+)
+def test_a_let_that_is_one_any_keeps_each_row_once(tmp_path: Path, value: str) -> None:
+    pa = _engine()
+    body = f"""relationship Pays(left: Order, right: Order): left.amount == right.id
+
+table result:
+    from orders
+    let found = {value}
+    where found or id > 3
+    select id, found, missing = not found
+"""
+    # Three rows have the amount 3: the rows of id 3 come once each.
+    data = (
+        (1, 3, None, True, 0.0),
+        (3, 3, "a", True, 0.0),
+        (3, 3, "a", True, 0.0),
+        (4, 1, "b", True, 0.0),
+        (2, 1, "c", True, 0.0),
+    )
+    rows, _ = run(pa, compiled(tmp_path / "p", body), orders(pa, data))
+    assert bag(rows) == [
+        (("id", 1), ("found", True), ("missing", False)),
+        (("id", 3), ("found", True), ("missing", False)),
+        (("id", 3), ("found", True), ("missing", False)),
+        (("id", 4), ("found", False), ("missing", True)),
+    ]
+
+
 def test_text_calls_keep_nulls_unicode_spaces_and_empty_text(tmp_path: Path) -> None:
     pa = _engine()
     body = """table result:

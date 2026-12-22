@@ -41,6 +41,50 @@ fn semantic_facts_copy_the_arena_linearly() {
     assert!(big * 10 <= small * 22, "{small} -> {big} nodes copied");
 }
 
+/// Every type that goes through an alias has the rest of the alias's chain in its provenance: the
+/// paths share one hop per reference, and the private inspection's payload, which lists each chain
+/// whole, is not serialized until it is read.
+#[test]
+fn types_of_one_alias_chain_share_its_hops() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let n = 40;
+    let mut main: String = (0..n)
+        .map(|i| format!("type A{i} = A{}\n", i + 1))
+        .collect();
+    main.push_str(&format!(
+        "type A{n} = Int\nshape Row:\n    id: A0\n    key: A0 | None\n"
+    ));
+    let (_, semantic) = Project::new(
+        "alias_chain",
+        &[("pietto.toml", SCHEMA_V2), ("main.pietto", &main)],
+    )
+    .semantic();
+    assert!(
+        semantic.diagnostics.is_empty(),
+        "{:?}",
+        semantic.diagnostics
+    );
+    let facts = semantic
+        .module_attribution_facts
+        .as_ref()
+        .expect("attribution");
+    let hops: Vec<_> = (facts.reference_provenance.iter())
+        .flat_map(|provenance| &provenance.paths)
+        .flat_map(|path| &path.hops)
+        .map(Arc::as_ptr)
+        .collect();
+    assert_eq!(hops.len(), n * (n + 1) / 2 + 2 * (n + 1));
+    assert_eq!(hops.iter().collect::<HashSet<_>>().len(), n + 2);
+    let inspection = semantic
+        .module_inspection_facts
+        .as_ref()
+        .expect("inspection");
+    assert!(inspection.canonical_bytes.get().is_none());
+    assert!(!inspection.canonical_bytes().is_empty());
+}
+
 /// Completion's relational stage finds each plan node's row output, operator and input in one
 /// pass over the plan, and inspection's validation puts each ledger tuple into a set once: no
 /// scan of the plan per node, no ledger set per record or per deferred check.
@@ -51,7 +95,9 @@ fn relational_stage_and_inspection_read_linearly() {
     let read = |n: usize| {
         let project = trivial_queries(n);
         let (entries, tuples) = (plan_entries_read(), ledger_tuples_hashed());
-        project.completed();
+        let (_, completed) = project.completed();
+        let inspection = completed.semantic_result.module_inspection_facts.as_ref();
+        inspection.expect("inspection").canonical_bytes();
         (
             plan_entries_read() - entries,
             ledger_tuples_hashed() - tuples,

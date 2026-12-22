@@ -23,7 +23,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{Ast, Definition, Id, TypeDef, TypeExpr};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::{PyError, PyErrorKind};
@@ -179,7 +179,7 @@ pub struct ProjectResolvedModuleTypeReference {
     pub canonical_name: String,
     pub canonical_target_identity:
         Option<std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>>,
-    pub alias_chain: Vec<std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>>,
+    pub alias_chain: Arc<[Arc<ProjectNominalDeclarationIdentity>]>,
 }
 
 /// py: `_project/module_resolution.py:277`
@@ -1730,7 +1730,7 @@ pub fn _resolved_type_reference(
             _alias_chain(target, alias_bases)?,
         )
     } else {
-        (_canonical_from_direct(ast, direct), Vec::new())
+        (_canonical_from_direct(ast, direct), Arc::default())
     };
     let resolved = ProjectResolvedModuleTypeReference {
         reference: direct.reference.clone(),
@@ -1746,17 +1746,19 @@ pub fn _resolved_type_reference(
 }
 
 /// py: `_project/module_resolution.py:1323`
+///
+/// shortcut: every alias keeps its whole chain, a pointer for each later alias; share the ends of
+/// the chains when files chain thousands of aliases.
 pub fn _alias_chain(
     start: &std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>,
     alias_bases: &indexmap::IndexMap<
         std::sync::Arc<crate::_project::model::ProjectNominalDeclarationIdentity>,
         std::sync::Arc<crate::_project::module_resolution::_DirectTypeResolution>,
     >,
-) -> Result<Vec<Arc<ProjectNominalDeclarationIdentity>>, PyError> {
-    let mut chain: Vec<Arc<ProjectNominalDeclarationIdentity>> = Vec::new();
+) -> Result<Arc<[Arc<ProjectNominalDeclarationIdentity>]>, PyError> {
+    let mut chain: IndexSet<Arc<ProjectNominalDeclarationIdentity>> = IndexSet::new();
     let mut cursor = start.clone();
-    while !chain.contains(&cursor) {
-        chain.push(cursor.clone());
+    while chain.insert(cursor.clone()) {
         match alias_bases.get(&cursor) {
             Some(direct) if direct.kind == ProjectResolvedTypeKind::TypeAlias => {
                 cursor = direct.alias_target()?.clone();
@@ -1764,7 +1766,7 @@ pub fn _alias_chain(
             _ => break,
         }
     }
-    Ok(chain)
+    Ok(chain.into_iter().collect())
 }
 
 /// py: `_project/module_resolution.py:1345`

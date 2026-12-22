@@ -1750,12 +1750,12 @@ query customer_flags:
         no_customer = not any(orders.customer_id == buyer.id for buyer in customers)
 ```
 
-ANY is also usable directly in ON, SELECT and ordinary tail WHERE expressions,
-including OR and admitted scalar wrappers. Its predicate keeps the existing
-scalar and type restrictions; this does not add aggregate or window support to
-that predicate, or admit Bool aggregate arguments that were previously refused.
-The existing whole-relation `exists name` syntax and its project limits remain
-separate.
+ANY is also usable directly in a scalar LET, ON, SELECT and ordinary tail WHERE
+expressions, including OR and admitted scalar wrappers. Its predicate keeps
+the existing scalar and type restrictions; this does not add aggregate or window
+support to that predicate, or admit Bool aggregate arguments that were
+previously refused. The existing whole-relation `exists name` syntax and its
+project limits remain separate.
 
 Before a later JOIN, WHERE is restricted to ordered conjunctions of positive
 or negative ANY tests:

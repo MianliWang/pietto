@@ -302,7 +302,7 @@ fn run_semantic(case: &Value, rebuilt: Rebuilt) -> Vec<String> {
     if let Some(inspection) = &result.module_inspection_facts {
         lines.push(format!(
             "inspection {}",
-            pyvalue::hashlib::sha256_hexdigest(&inspection.canonical_bytes)
+            pyvalue::hashlib::sha256_hexdigest(inspection.canonical_bytes())
         ));
     }
     lines

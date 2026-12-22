@@ -54,8 +54,7 @@ use crate::_project::module_resolution::{
     _dependency_first_vertices, _suppressing_diagnostics_for_binding_issues,
     _suppressing_diagnostics_for_cycle, _suppressing_diagnostics_for_export_issues,
     ProjectModuleTypeReferenceRole, ProjectModuleTypeSourceResolutionEnvironment,
-    ProjectResolvedModuleTypeReference, ProjectTypeSourceResolutionIssue,
-    ProjectTypeSourceResolutionIssueStatus,
+    ProjectTypeSourceResolutionIssue, ProjectTypeSourceResolutionIssueStatus,
 };
 use crate::_project::row_expression_type_facts::{
     project_row_schema_to_semantic_row_schema, reports_unfit_def_argument,
@@ -3790,26 +3789,24 @@ pub fn _type_module_binding_keys(
         reference.owner.identity.module_path.clone(),
         ast.get(reference.type_expr).name.clone(),
     )]);
-    for alias_identity in &resolution.alias_chain {
-        let matches: Vec<&Arc<ProjectResolvedModuleTypeReference>> = resolutions
-            .environments
-            .iter()
-            .flat_map(|environment| &environment.type_resolutions)
-            .filter(|candidate| {
-                candidate.reference.role == ProjectModuleTypeReferenceRole::TypeAliasBase
-                    && *candidate.reference.owner.identity == **alias_identity
-            })
-            .collect();
-        check(
-            matches.len() == 1,
-            "Resolved alias chain requires one exact base reference.",
-        )?;
-        let alias_reference = &matches[0].reference;
+    let aliases: HashSet<&Arc<ProjectNominalDeclarationIdentity>> =
+        resolution.alias_chain.iter().collect();
+    let mut without_base = aliases.clone();
+    let exact = "Resolved alias chain requires one exact base reference.";
+    for candidate in (resolutions.environments.iter()).flat_map(|e| &e.type_resolutions) {
+        let alias = &candidate.reference;
+        if alias.role != ProjectModuleTypeReferenceRole::TypeAliasBase
+            || !aliases.contains(&alias.owner.identity)
+        {
+            continue;
+        }
+        check(without_base.remove(&alias.owner.identity), exact)?;
         keys.insert((
-            alias_reference.owner.identity.module_path.clone(),
-            ast.get(alias_reference.type_expr).name.clone(),
+            alias.owner.identity.module_path.clone(),
+            ast.get(alias.type_expr).name.clone(),
         ));
     }
+    check(without_base.is_empty(), exact)?;
     Ok(keys)
 }
 

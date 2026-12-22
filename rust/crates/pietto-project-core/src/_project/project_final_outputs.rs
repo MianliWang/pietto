@@ -9683,11 +9683,10 @@ pub fn _distinct_source_targets(
                 ),
             };
             let target = if bare && source.let_scope.value_types.contains_key(&name) {
-                source
-                    .let_scope
-                    .binding_expressions
-                    .get(&name)
-                    .map(|expression| Target::Expression(*expression))
+                // The plan names a `let` by its authored expression, as an ORDER BY read does.
+                (source.let_scope.bindings.iter())
+                    .find(|binding| ast.get(**binding).name == name)
+                    .map(|binding| Target::Expression(ast.get(*binding).expression))
             } else {
                 source
                     .input_schema
@@ -10854,6 +10853,20 @@ pub fn _complete_no_join_output(
                         .iter()
                         .map(|(key, value)| (*key, Arc::clone(value))),
                 );
+            }
+            if let [value] = checked.as_slice()
+                && normalized == Expr::AnyExpr(value.expression)
+            {
+                // The binding is this ANY: the plan reads its type by identity, so the name and
+                // the authored spelling keep the type that the check of the ANY recorded.
+                let name = &ast.get(binding).name;
+                for types in [&mut next.value_types, &mut next.binding_value_types] {
+                    if let Some(known) = types.get_mut(name) {
+                        *known = Arc::clone(&value.value_type);
+                    }
+                }
+                next.expression_value_types
+                    .insert(authored, Arc::clone(&value.value_type));
             }
             // `dataclasses.replace` runs `__post_init__` again.
             next.__post_init__(ast)

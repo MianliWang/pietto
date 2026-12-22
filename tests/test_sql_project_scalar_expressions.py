@@ -688,6 +688,97 @@ def test_project_boolean_order_and_one_null_bound_replay(tmp_path, target, polic
     _verify_execution_replay(tmp_path, target, "table", policy)
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_a_let_that_is_one_any_emits_in_both_spellings(tmp_path, target, policy):
+    """The plan reads the type of a `let` by identity. One that is a whole
+    `any(...)` had another type record than its `any(...)`: the written test was
+    refused, and the relationship call gave a plan that its own check refused."""
+    statements = []
+    for spelling, value in (
+        ("written", "any(other.id == rows.id and other.id > 1 for other in rows)"),
+        ("called", "any(Later(other, rows) for other in rows)"),
+    ):
+        _, data = emit(
+            tmp_path / spelling,
+            target,
+            f"""relationship Later(left: Row, right: Row):
+    left.id == right.id and left.id > 1
+
+query result:
+    from rows
+    let found = {value}
+    let again = found
+    where found or id == 0
+    select:
+        id
+        again
+        missing = not found
+""",
+            policy,
+        )
+        document = json.loads(data)
+        assert document["status"] == "VERIFIED", document
+        assert [column["nullable"] for column in document["columns"]] == [False] * 3
+        assert probe.decode_public(data) == document
+        _verify_execution_replay(tmp_path / spelling, target, "query", policy)
+        statements.append(document["sql"])
+    assert statements[0] == statements[1]
+    assert statements[0].count("EXISTS (") == 1
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_select_distinct_orders_by_a_let_that_is_one_any(tmp_path, target, policy):
+    """DISTINCT named the `let` by the test that its relationship call becomes,
+    and ORDER BY by the call, so the plan's own check refused the plan."""
+    statements = []
+    for spelling, value in (
+        ("written", "any(other.id > 1 for other in rows)"),
+        ("called", "any(Late(other) for other in rows)"),
+    ):
+        _, data = emit(
+            tmp_path / spelling,
+            target,
+            "relationship Late(row: Row): row.id > 1\n\n"
+            f"query result:\n    from rows\n    let found = {value}\n"
+            "    select distinct found\n    order by found\n",
+            policy,
+        )
+        document = json.loads(data)
+        assert document["status"] == "VERIFIED", document
+        assert probe.decode_public(data) == document
+        _verify_execution_replay(tmp_path / spelling, target, "query", policy)
+        statements.append(document["sql"])
+    assert statements[0] == statements[1]
+    assert "SELECT DISTINCT" in statements[0] and "ORDER BY" in statements[0]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    where Late(rows)\n    select:\n        id\n"
+        "        place = row_number() window(order by id + 1)\n",
+        "    select id\n    qualify row_number() window(order by id + 1) == 1\n",
+    ],
+)
+def test_a_computed_window_key_stands_beside_a_relationship(tmp_path, target, body):
+    """The key becomes a private `let` that stands behind the clause that reads
+    it; the binding of relationship calls expected the authored order."""
+    _, data = emit(
+        tmp_path,
+        target,
+        "relationship Late(row: Row): row.id > 1\n\n"
+        f"query result:\n    from rows\n{body}",
+    )
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    assert "ROW_NUMBER() OVER (ORDER BY" in document["sql"]
+    assert probe.decode_public(data) == document
+    _verify_execution_replay(tmp_path, target, "query", "preserve_literals")
+
+
 @pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
 def test_postgres_text_range_keeps_its_lower_collation_in_parentheses(tmp_path, policy):
     """PostgreSQL reads the lower bound of a BETWEEN as a b_expr, so a COLLATE there
