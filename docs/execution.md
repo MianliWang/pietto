@@ -1086,9 +1086,11 @@ The values:
 - Otherwise `values` is a tuple with exactly one value per slot, in slot order,
   each of its slot's exact type; nothing is converted. `Bool` takes a `bool`;
   `Int` an `int` that is not a `bool`, from `-2**63` to `2**63 - 1`; `Float` a
-  finite `float`, never an `int`; `Text` a `str` that UTF-8 can encode and that
-  contains no NUL character. A list or any other type is refused with
-  `PIE-R1002` (`PUBLIC_VALUES_TYPE`). A tuple of another length is refused with
+  finite `float`, never an `int`; `Text` a `str` that UTF-8 can encode. On
+  PostgreSQL it contains no NUL character, which `text` cannot hold; MySQL
+  receives, compares and returns one like any other character. A list or any
+  other type is refused with `PIE-R1002` (`PUBLIC_VALUES_TYPE`). A tuple of
+  another length is refused with
   `PIE-R1006` and `detail` `BINDING_SLOTS`, and a value outside its slot's type
   or range with `PIE-R1006` and `detail` `BINDING_VALUE:<ordinal>:<tag>`, where
   `<ordinal>` is the 0-based slot number; neither shows the value.
@@ -2269,16 +2271,35 @@ or a successful semantic check alone establishes none of those premises.
   accepts this description for a result traced through the window's
   value to the same UUID source, or for a direct `UUID_TO_BIN(?, 0)` result
   traced to the same header parameter. Both require a binary flag, binary
-  character set and 16-byte width. A source must still be `BINARY(16)` and each
+  character set and 16-byte width; the only other flags may be the group flag
+  that DISTINCT adds and the part-key flag that a later join or `in` adds when
+  it reads the value. A source must still be `BINARY(16)` and each
   non-NULL result must contain exactly 16 bytes. Ordering by a UUID alone
   gives no such permission.
+- MySQL describes a computed column by the type of its operands, and a
+  column by the type of the temporary table that holds it wherever MySQL
+  materializes a step, such as DISTINCT, GROUP BY, a set, a window, a join, a
+  lateral read or a derived table with LIMIT. The rows route takes the
+  descriptions that MySQL 8.4.12 gives: `TINYINT`, `INT` or `BIGINT` for a
+  computed `Bool`; `SMALLINT`, `INT` or `BIGINT` for a computed `Int` whose
+  compiled range fits; `TEXT` or a longer text type for `Text`; and `BLOB` for
+  `Bytes` stored as `VARBINARY(n)` with `n` over 512. The Arrow type stays that of
+  `pa.schema(result)`, and every value is checked against the compiled range
+  or width. MySQL computes the negation of a negative constant, such as
+  `-(-7)`, and many expressions or window values over it, in `DECIMAL`, which
+  does not fail where the signed 64-bit operation overflows. The rows route
+  refuses such an `Int` result with `PIE-R3005` (`EXECUTION_METADATA`),
+  whatever its values.
+- A `string_agg` result of PostgreSQL has no declared width. Only the limits
+  bound it: a row that needs more than `batch_bytes` fails the attempt with
+  `PIE-R3004`.
 - `Bytes` fields stored as PostgreSQL `bytea`, MySQL `BLOB` or `VARBINARY(n)`,
   or SQLite `BLOB` read as Arrow `binary`. Empty bytes and SQL NULL remain distinct.
   The PostgreSQL rows reader accepts both `hex` and `escape` bytea output.
   SQLite checks BLOB storage in a STRICT table. MySQL checks the
   binary character set, type flags and declared width before reading bytes.
   Each MySQL `BLOB` value must fit in 65,535 bytes and each `VARBINARY(n)`
-  value in `n` bytes.
+  value in `n` bytes, also where MySQL returns it as `BLOB`.
   PostgreSQL `json` and `jsonb`, and MySQL `JSON`, read as Arrow `string`
   with the exact UTF-8 JSON text sent by the database. A database can
   reorder keys and change whitespace when storing JSON. SQL NULL becomes

@@ -214,8 +214,22 @@ query result:
     from ranked
     select previous
 """
+    # A later join reads the window value through an index of its own.
+    joined = """query result:
+    let ranked:
+        from rows
+        select:
+            identifier
+            previous = lag(identifier) window(order by identifier)
+    from ranked
+    let other = rows
+    inner join other on ranked.previous == other.identifier
+    select:
+        previous = ranked.previous
+        matched = other.identifier
+"""
     source["relation"]["name"] = "uuid_wrong" if variant == "varbinary" else "uuid_rows"
-    body = forwarded if variant == "forwarded" else mixed
+    body = {"forwarded": forwarded, "joined": joined}.get(variant, mixed)
     if variant == "parameter":
         contract["environment"].append(
             dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
@@ -297,6 +311,9 @@ query result:
     binary = dict(kind="pg_bytea" if pg else "my_blob")
     if variant == "varbinary":
         binary = dict(kind="my_varbinary", length=16)
+    elif variant == "wide":
+        # MySQL holds VARBINARY over 512 bytes as BLOB in a temporary table.
+        binary = dict(kind="my_varbinary", length=600)
     json_kind = "pg_" + variant if pg else "my_json"
     fields = [key]
     for name, storage, domain in (
@@ -360,6 +377,18 @@ source rows: Row = {target}.table("numeric_windows")
 query result:
     from rows
 """
+    if variant == "names":
+        # Its text has no declared width.
+        return (
+            source.removesuffix("    from rows\n")
+            + """    let named:
+        from rows
+        select rid, name = Text(rid)
+    from named
+    select names = string_agg(name, ",", order by rid desc)
+""",
+            contract,
+        )
     if variant == "left":
         source += """    let peer = rows
     left join peer on rows.rid == peer.rid and rows.rid > 1
@@ -400,7 +429,13 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             + (("numeric_windows", "prior"), ("numeric_windows", "left"))
             + tuple(
                 ("uuid_window", variant)
-                for variant in ("mixed", "forwarded", "varbinary", "parameter")
+                for variant in (
+                    "mixed",
+                    "forwarded",
+                    "varbinary",
+                    "parameter",
+                    "joined",
+                )
             )
             + tuple(("decimal_sum", variant) for variant in MYSQL_SUMS)
             + tuple(
@@ -428,7 +463,10 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                     "numeric_abs_overflow",
                     "numeric_key_overflow",
                     "numeric_sum_overflow",
+                    "numeric_negated_overflow",
                     "narrow_remainder",
+                    "computed",
+                    "computed_bound",
                 )
             )
             + (("calendar", "preserve_literals"), ("calendar", "bind_safe_literals"))
@@ -441,6 +479,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 ("documents", "varbinary"),
                 ("documents", "full_blob"),
                 ("documents", "full_varbinary"),
+                ("documents", "full_wide"),
                 ("values_only", "top"),
                 ("values_only", "empty"),
                 ("values_only", "nulls"),
@@ -450,6 +489,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
     return CASES + (
         ("numeric_windows", "prior"),
         ("numeric_windows", "left"),
+        ("numeric_windows", "names"),
         ("documents", "json"),
         ("documents", "jsonb"),
         ("fractions", "wide"),
@@ -825,13 +865,17 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     manager(
                         resource, "INSERT INTO public.fractions VALUES (-1e-65), (NULL)"
                     )
-                for variant in ("json", "jsonb") if pg else ("blob", "varbinary"):
+                for variant in (
+                    ("json", "jsonb") if pg else ("blob", "varbinary", "wide")
+                ):
                     table = ("public." if pg else "phase66.") + "docs_" + variant
                     binary = (
                         "BYTEA"
                         if pg
                         else "BLOB"
                         if variant == "blob"
+                        else "VARBINARY(600)"
+                        if variant == "wide"
                         else "VARBINARY(16)"
                     )
                     doc = variant if pg else "JSON"
@@ -994,6 +1038,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
     if case == "numeric_windows":
+        if variant == "names":
+            return [("5,4,3,2,1",)], False
         top = Decimal("9999999.99")
         penny = Decimal("0.01")
         rows = [
@@ -1179,6 +1225,22 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
                 (0, 32767, None),
                 (0, 4, None),
             ], False
+        if variant == "computed":
+            return [
+                (1, -32768, True, None),
+                (2, None, None, None),
+                (3, 32767, False, False),
+                (4, 4, True, True),
+                (5, 4, True, True),
+            ], True
+        if variant == "computed_bound":
+            return [
+                ("雪", -32768, True),
+                ("雪", None, None),
+                ("a", 32767, None),
+                ("a ", None, True),
+                ("a", None, True),
+            ], False
         if variant in {"numeric_signed", "numeric_signed_bound"}:
             return [
                 (3, 5, 3, 8, 1, 4, -4, 1),
@@ -1234,6 +1296,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             return [(None,), (a,)], False
         if variant == "mixed":
             return [(a, None, b, a, a, None), (b, c, None, a, b, b)], False
+        if variant == "joined":
+            return [(a, a)], False
         raise ValueError("a refused UUID source has no result rows")
     if case == "R2_mixed":
         rows = (
@@ -1272,6 +1336,8 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
 
 def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
     if case == "numeric_windows":
+        if variant == "names":
+            return [["names", "string", True]]
         schema = [
             ["rid", "int64", False],
             ["n", "int64", False],
@@ -1372,6 +1438,19 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             return [["n", "int64", False]]
         if variant == "narrow_remainder":
             return [[name, "int64", True] for name in ("direct", "nested", "missing")]
+        if variant == "computed":
+            return [
+                ["id", "int32", False],
+                ["number", "int64", True],
+                ["truth", "bool", True],
+                ["either", "bool", True],
+            ]
+        if variant == "computed_bound":
+            return [
+                ["label", "string", False],
+                ["number", "int16", True],
+                ["truth", "bool", True],
+            ]
         if variant in {"numeric_signed", "numeric_signed_bound"}:
             return [
                 ["id", "int32", False],
@@ -1436,6 +1515,11 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             return [
                 [name, "extension<arrow.uuid>", name == "empty_uuid"]
                 for name in ("identifier", "echoed", "second", "empty_uuid")
+            ]
+        if variant == "joined":
+            return [
+                [name, "extension<arrow.uuid>", False]
+                for name in ("previous", "matched")
             ]
         labels = (
             ("previous",)
@@ -1538,10 +1622,18 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             "numeric_abs_overflow",
             "numeric_key_overflow",
             "numeric_sum_overflow",
+            "numeric_negated_overflow",
         ):
             read = fact["routes"]["mysql_rows"]
             outcome = read.get("outcome", {})
-            primary = ["PIE-R3003", None, "query", "22003", "DataError"]
+            # MySQL returns a DECIMAL without the overflow, which the reader refuses
+            # before it reads a row, so no rollback is acknowledged.
+            decimal = variant == "numeric_negated_overflow"
+            primary = (
+                ["PIE-R3005", "EXECUTION_METADATA", "query", None, "ResultError"]
+                if decimal
+                else ["PIE-R3003", None, "query", "22003", "DataError"]
+            )
             raised = read.get("raised") or {}
             refused = (
                 outcome.get("primary") == primary
@@ -1553,7 +1645,8 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 and read.get("schema")
                 == expected_schema(case, variant, compiled["columns"])
                 and outcome.get("end") == outcome.get("delivery") == "FAILED"
-                and outcome.get("transaction") == "ROLLBACK_ACK"
+                and outcome.get("transaction")
+                == ("UNKNOWN" if decimal else "ROLLBACK_ACK")
                 and outcome.get("rows") == outcome.get("batches") == 0
                 and read.get("rows") == []
                 and outcome.get("cleanup_failures") == []

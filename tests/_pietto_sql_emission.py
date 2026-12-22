@@ -2714,6 +2714,7 @@ query result:
             "numeric_abs_overflow": "id == 1",
             "numeric_key_overflow": "id == 2",
             "numeric_sum_overflow": "g == 3",
+            "numeric_negated_overflow": "g == 3",
         }[variant]
         body = f"    where {condition}\n"
         if variant == "numeric_distinct":
@@ -2751,6 +2752,9 @@ query result:
             body += "    select bad = row_number() window(order by amount + 1)\n"
         elif variant == "numeric_sum_overflow":
             body += "    select bad = sum(amount + id)\n"
+        elif variant == "numeric_negated_overflow":
+            # MySQL computes this in DECIMAL, which does not overflow at 2**63 - 1.
+            body += "    select bad = amount * -(-2) - amount\n"
         elif variant.startswith("wide_"):
             body += """    select:
         id
@@ -2786,6 +2790,23 @@ query result:
         prev = lag(text, 1, "{fallback}") window(order by id)
         following = lead(text, 1, "a'b") window(order by id)
     order by id
+"""
+    elif variant == "computed":
+        body = """    select:
+        id
+        number = coalesce(qty, qty)
+        truth = coalesce(flag, flag)
+        either = flag if id > 2 else None
+    order by id
+"""
+    elif variant == "computed_bound":
+        # A bound text has no width, so MySQL holds the DISTINCT rows as TEXT.
+        body = """    let label = text if id > 2 else "雪"
+    where not (id > 5)
+    select distinct:
+        label
+        number = nullif(qty, 4)
+        truth = nullif(flag, False)
 """
     elif variant == "narrow_remainder":
         body = """    select distinct:
@@ -14764,9 +14785,11 @@ def _decode_fixed_public(document, limits):
                     == 1,
                     "SET text domain",
                 )
-                domain["max_characters"] = max(
-                    int(r["realization"]["domain"].get("max_characters", 0))
-                    for r in reads
+                widths = [
+                    r["realization"]["domain"].get("max_characters", 0) for r in reads
+                ]
+                domain["max_characters"] = (
+                    None if None in widths else max(map(int, widths))
                 )
             elif tag == "Decimal":
                 _need(

@@ -434,16 +434,20 @@ pub fn resolved_column_realization(
             }) {
                 return Err(("PIE-B1005", "set_column_text_domain_mismatch"));
             }
+            // MySQL compares the lengths, which a binding can still make different.
+            if matches!(storage.get("length"), Some(Value::Null)) {
+                return Err(("PIE-B1002", "set_column_physical_representation_mismatch"));
+            }
             let zero = Value::Int(pyvalue::PyInt::from(0i64));
-            let widest = inputs
-                .iter()
-                .map(|item| py_int(item.domain.get("max_characters").unwrap_or(&zero)))
-                .max()
-                .expect("operands");
-            domain.insert(
-                "max_characters".to_owned(),
-                Value::Int(pyvalue::PyInt::from(widest)),
-            );
+            let widths =
+                || (inputs.iter()).map(|item| item.domain.get("max_characters").unwrap_or(&zero));
+            // An operand without a width, such as string_agg, leaves the column without one.
+            let widest = if widths().any(|width| matches!(width, Value::Null)) {
+                Value::Null
+            } else {
+                Value::Int(widths().map(py_int).max().expect("operands").into())
+            };
+            domain.insert("max_characters".to_owned(), widest);
         } else if tag == "Decimal" {
             let parameters =
                 |d: &rows::Dict| (d.get("precision").cloned(), d.get("scale").cloned());

@@ -136,7 +136,8 @@ def test_mysql_round_replays_signed_literal_operands(tmp_path, policy):
 
 
 @pytest.mark.parametrize(
-    "variant", ["full_bound", "frame_bound", "wide_limits", "spread_grouped"]
+    "variant",
+    ["full_bound", "frame_bound", "computed_bound", "wide_limits", "spread_grouped"],
 )
 @pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
 def test_mysql_join_frame_and_statistics_replay(tmp_path, variant, policy):
@@ -253,6 +254,45 @@ def test_repeated_order_expression_shares_the_selected_slot(tmp_path, target):
     assert f"{key} AS {label}" in projection
     assert sql.count(" * ") == 1
     assert sql.count("$1" if target == "postgres" else "?") == 1
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "clauses, slots",
+    (
+        ("where not (id > 1)\n    select id", ("Int",)),
+        ("where not (not (id == 1 or id + 2 == 3))\n    select id", ("Int",) * 3),
+        (
+            "let low = not (1 <= id <= 3)\n    where not (id in (4, 5)) or low\n"
+            "    select id, low, mark = 7 if not (-id > -2) else 8",
+            ("Int",) * 7,
+        ),
+        (
+            "where not any(r.id == rows.id and not (r.id > 5) for r in rows)\n"
+            "    select id",
+            ("Int",),
+        ),
+    ),
+)
+def test_a_slot_below_not_replays(tmp_path, target, clauses, slots):
+    """A slot's site records `not` as the unary expression of the source,
+    while the compiled operation has a kind of its own."""
+    import _pietto_sql_emission as probe
+
+    item = probe.parameterized_fixture(
+        target, f"query result:\n    from rows\n    {clauses}\n"
+    )
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
+    assert query.slots == slots
+    if len(slots) == 1 and "any" not in clauses:
+        _reject_change(
+            bundle,
+            b'["unary",0],["comparison",1]',
+            b'["null_test",0],["comparison",1]',
+            "COMPILED_SLOT_ANCESTRY",
+        )
 
 
 def _assert_order_unqualified(tmp_path, query, bundle, source):

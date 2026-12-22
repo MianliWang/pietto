@@ -187,7 +187,7 @@ fn observation(value: &Value) -> ProducerObservation {
         t => {
             let t = items(t);
             Some(TextObservation {
-                max_characters: int(&t[0]),
+                max_characters: Some(int(&t[0])),
                 encoding: text(&t[1]),
                 collation: text(&t[2]),
                 padding: text(&t[3]),

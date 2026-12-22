@@ -75,6 +75,36 @@ WIDE_ACCESS: dict[str, Any] = dict(
 )
 
 
+def test_string_agg_has_the_schema_of_a_text_column(tmp_path):
+    """PostgreSQL returns `text` without a declared width for it, alone, read
+    through a set and beside a key."""
+    pa = pytest.importorskip("pyarrow", reason="it reads the exported schema")
+    project = api.write_example(tmp_path)
+    main = project / "main.pietto"
+    head = main.read_text(encoding="utf-8").split("table active_items")[0]
+    names = 'string_agg(label, ",", order by id)'
+    for body in (
+        f"    from items\n    select names = {names}\n",
+        f"    let a:\n        from items\n        select names = {names}\n"
+        "    let b:\n        from items\n        select names = label\n"
+        "    let both:\n        union all a, b\n"
+        "    from both\n    select names\n",
+        f"    from items\n    group by label\n    select names = {names}, label\n",
+    ):
+        main.write_text(head + "table active_items:\n" + body, encoding="utf-8")
+        query = execution.compile_query(
+            project,
+            module="main.pietto",
+            kind="table",
+            name="active_items",
+            dialect="postgres",
+            emission_contract="contract.json",
+        )
+        handle = execution.execute(query, **WIDE_ACCESS)
+        assert pa.schema(handle).field("names") == pa.field("names", pa.string())
+        handle.close()
+
+
 def test_a_result_wider_than_one_batch_is_refused_before_it_runs(tmp_path):
     """A batch holds at most 64 Arrow fields: a query whose result needs more
     is refused while it is prepared, before a workspace or connection."""

@@ -75,12 +75,13 @@ fn test_real_text_source_projection_and_independent_descriptors() {
 /// tests/test_results_text.py::test_complete_text_observation_checked_before_arrow
 ///
 /// `max_characters=True`, `max_characters=8.0` and `storage_length=True` are type-enforced:
-/// `TextObservation::max_characters: i64`, `storage_length: Option<i64>`.
+/// `TextObservation::max_characters` and `storage_length` are `Option<i64>`.
 #[test]
 fn test_complete_text_observation_checked_before_arrow() {
     type Change = fn(&mut pietto_results::_project::project_result_binding::TextObservation);
-    let changes: [Change; 5] = [
-        |t| t.max_characters = 7,
+    let changes: [Change; 6] = [
+        |t| t.max_characters = Some(7),
+        |t| t.max_characters = None,
         |t| t.encoding = "ASCII".to_owned(),
         |t| t.collation = "other".to_owned(),
         |t| t.padding = "PAD SPACE".to_owned(),

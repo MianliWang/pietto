@@ -224,6 +224,19 @@ const CODES: &[(&str, i64)] = &[
     ("my_json", 245),
 ];
 
+/// MySQL's other type of a computed integer or Boolean result. An expression over SMALLINT or
+/// TINYINT fields alone keeps their type, and a temporary table holds NULLIF over a narrow
+/// field as INT, or as BIGINT from ten display characters. DECIMAL is not one: MySQL computes
+/// the negation of a negative constant, and many expressions over it, in DECIMAL, which does
+/// not overflow where the signed 64-bit operation fails.
+const MYSQL_COMPUTED_CODES: &[(&str, i64)] = &[
+    ("my_signed_bool", 1),
+    ("my_signed_int", 2),
+    ("my_bool01", 3),
+    ("my_smallint", 3),
+    ("my_int", 8),
+];
+
 /// The Arrow type of each storage on postgres_adbc.
 const ARROW_TYPES: &[(&str, &str)] = &[
     ("pg_int2", "int16"),
@@ -316,11 +329,28 @@ pub fn check_native_column(
             let mut expected = lookup(CODES, &storage);
             let text_blob = real.tag == "Text"
                 && ["my_varchar", "my_utf8mb4_text"].contains(&storage.as_str())
-                && meta.type_code == 252;
+                && (250..=252).contains(&meta.type_code);
             let uuid_variable =
                 real.tag == "UUID" && storage == "my_uuid_bytes" && meta.type_code == 253;
-            if text_blob || uuid_variable {
-                // Both exceptions belong to a particular verified result column. Source
+            let bytes_blob =
+                real.tag == "Bytes" && storage == "my_varbinary" && meta.type_code == 252;
+            let computed = source_field.is_none()
+                && MYSQL_COMPUTED_CODES.contains(&(storage.as_str(), meta.type_code));
+            // A TEXT, BLOB or JSON column has the BLOB flag. An expression of the type has 31
+            // decimals, MySQL's mark of no fixed scale, and no such flag.
+            let expression = meta.decimals == 31;
+            let blob_flags = meta.flags & 128 != 0 && (meta.flags & 16 == 0) == expression;
+            // Whether every value of a computed integer's verified domain fits these bits.
+            let fits = |bits: u32| -> Result<bool, Raise> {
+                let (low, high) = (
+                    int_of(real.domain.get("min"))?,
+                    int_of(real.domain.get("max"))?,
+                );
+                let limit = 1i64 << (bits - 1);
+                Ok(-limit <= low && low <= high && high < limit)
+            };
+            if text_blob || uuid_variable || bytes_blob || computed {
+                // Each exception belongs to a particular verified result column. Source
                 // admission, intermediate checks and unrelated output slots stay exact.
                 let Some(VerifiedResultColumn { output, column }) = result else {
                     return metadata_error();
@@ -340,20 +370,35 @@ pub fn check_native_column(
                     return metadata_error();
                 }
                 if text_blob {
-                    // Shared MySQL materialization can report projected UTF8 text as BLOB.
-                    if output.guarded.is_none() || meta.flags & 16 == 0 {
+                    // Text that may pass 512 characters is TEXT in a temporary table, and an
+                    // expression that may pass 65,535 bytes is MEDIUMTEXT or LONGTEXT. MySQL
+                    // describes each with 16 bytes a character.
+                    if !blob_flags
+                        || meta.column_length <= 16 * 512
+                        || (meta.type_code != 252 && !expression)
+                    {
                         return metadata_error();
                     }
-                    expected = Some(252);
-                } else {
+                } else if uuid_variable {
                     // MySQL 8.4 reports UUID_TO_BIN and a value window over
-                    // BINARY(16) as binary VAR_STRING.
+                    // BINARY(16) as binary VAR_STRING, adds its group flag
+                    // under DISTINCT and its part-key flag where a later join
+                    // or `in` reads it through an index.
                     // Keep the observed type. The reader still checks each non-NULL UUID.
-                    if meta.flags != 128 || !uuid_variable_result(output, column) {
+                    if meta.flags & !(32768 | 16384) != 128 || !uuid_variable_result(output, column)
+                    {
                         return metadata_error();
                     }
-                    expected = Some(253);
+                } else if bytes_blob {
+                    // VARBINARY over 512 bytes is BLOB in a temporary table; the width is
+                    // checked below.
+                    if int_of(real.storage.get("length"))? <= 512 {
+                        return metadata_error();
+                    }
+                } else if storage == "my_signed_int" && !fits(16)? {
+                    return metadata_error();
                 }
+                expected = Some(meta.type_code);
             }
             let narrow = || -> Result<bool, Raise> {
                 Ok(storage == "my_signed_bool"
@@ -362,13 +407,7 @@ pub fn check_native_column(
                             .domain
                             .get("kind")
                             .is_some_and(|k| str_is(k, "int_range"))
-                        && {
-                            let (low, high) = (
-                                int_of(real.domain.get("min"))?,
-                                int_of(real.domain.get("max"))?,
-                            );
-                            -(1i64 << 31) <= low && low <= high && high < (1i64 << 31)
-                        }))
+                        && fits(32)?))
             };
             if source_field.is_none() && meta.type_code == 3 && narrow()? {
                 // MySQL materializes a computed signed value below ten display characters as
@@ -410,18 +449,25 @@ pub fn check_native_column(
                 // or in utf8mb4_0900_bin with its four-byte character width.
                 let (charset, width, blob) = match (real.tag.as_str(), storage.as_str()) {
                     ("Bytes", "my_blob") => (63, 65535, true),
-                    ("Bytes", "my_varbinary") => (63, int_of(real.storage.get("length"))?, false),
+                    // As the key of a FULL JOIN that BLOB has BLOB's own width.
+                    ("Bytes", "my_varbinary") if bytes_blob && meta.column_length == 65535 => {
+                        (63, 65535, true)
+                    }
+                    ("Bytes", "my_varbinary") => {
+                        (63, int_of(real.storage.get("length"))?, bytes_blob)
+                    }
                     ("Json", "my_json") if meta.charset == 309 => {
                         (309, i64::from(u32::MAX - 3), true)
                     }
                     ("Json", "my_json") => (63, i64::from(u32::MAX), true),
                     _ => return metadata_error(),
                 };
-                if meta.charset != charset
-                    || meta.flags & 128 == 0
-                    || (meta.flags & 16 != 0) != blob
-                    || i64::from(meta.column_length) != width
-                {
+                let flags = if blob {
+                    blob_flags
+                } else {
+                    meta.flags & (16 | 128) == 128
+                };
+                if meta.charset != charset || !flags || i64::from(meta.column_length) != width {
                     return metadata_error();
                 }
             }
@@ -753,12 +799,12 @@ pub fn _observation(
             observation.upper = Some(int_of(real.domain.get("max"))?);
         }
         "Text" => {
-            // shortcut: Python carries the domain's raw entries into the observation (a None
-            // `max_characters` included); results' `_verify_leaf` refuses any such realization
-            // (PRODUCER_DOMAIN) before it compares the observation, so a non-int reads as -1 and a
-            // non-str as "" here. Upgrade if an observation is ever read before that check.
+            // shortcut: Python carries the domain's raw entries into the observation; results'
+            // `_verify_leaf` refuses any malformed realization (PRODUCER_DOMAIN) before it
+            // compares the observation, so a non-int reads as None and a non-str as "" here.
+            // Upgrade if an observation is ever read before that check.
             observation.text = Some(TextObservation {
-                max_characters: int_of(real.domain.get("max_characters")).unwrap_or(-1),
+                max_characters: int_of(real.domain.get("max_characters")).ok(),
                 encoding: str_of(&real.domain, "encoding").unwrap_or_default(),
                 collation: str_of(&real.domain, "collation").unwrap_or_default(),
                 padding: str_of(&real.domain, "padding").unwrap_or_default(),

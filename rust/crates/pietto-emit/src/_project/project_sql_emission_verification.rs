@@ -3748,7 +3748,9 @@ pub fn resolved_window_value_result(
             storage.insert("length".to_owned(), rows::int_value(length));
         }
         let mut domain = carrier.domain.clone();
-        if let Some(width) = width {
+        if let Some(width) = width
+            && !matches!(domain.get("max_characters"), Some(Value::Null))
+        {
             let current = match domain.get("max_characters") {
                 None => return Err("KeyError"),
                 Some(value) => py_number(value).ok_or("TypeError")?,
@@ -8481,9 +8483,14 @@ pub fn resolved_set_column_realization(
                 return Err("set text domain");
             }
             let mut widest = i128::MIN;
+            let mut unbounded = false;
             for r in reads {
                 widest = widest.max(match r.domain.get("max_characters") {
                     None => 0,
+                    Some(Value::Null) => {
+                        unbounded = true;
+                        continue;
+                    }
                     Some(Value::Str(text)) => PyInt::parse(text)
                         .map_err(|_| "invalid literal for int()")?
                         .decimal_unlimited()
@@ -8492,7 +8499,14 @@ pub fn resolved_set_column_realization(
                     Some(other) => py_number(other).ok_or("TypeError")?,
                 });
             }
-            domain.insert("max_characters".to_owned(), int_value(widest));
+            domain.insert(
+                "max_characters".to_owned(),
+                if unbounded {
+                    Value::Null
+                } else {
+                    int_value(widest)
+                },
+            );
         } else if tag == "Decimal" {
             fn pair(r: &Realization) -> (Option<&Value>, Option<&Value>) {
                 (r.domain.get("precision"), r.domain.get("scale"))

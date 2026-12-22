@@ -3388,7 +3388,12 @@ fn verify_description_closure(
             while let Some((address, ancestry)) = pending.pop() {
                 let current = at(records, &address)?;
                 if kind_of(&address)? == "operation" {
-                    let parent = nth(current.get("operator")?, 0)?;
+                    let mut parent = nth(current.get("operator")?, 0)?;
+                    // A site's ancestry names the source expression, where `not` is unary.
+                    // Calls and list operations also differ, but hold no slot.
+                    if is(&parent, "not") {
+                        parent = Value::str("unary");
+                    }
                     let operands = items(current.get("operands")?)?;
                     for (i, a) in operands.iter().enumerate().rev() {
                         let mut path = ancestry.clone();

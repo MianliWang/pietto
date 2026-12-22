@@ -164,7 +164,7 @@ fn observation(o: &ProducerObservation) -> Value {
         text(&o.carrier),
         o.text.as_ref().map_or(Value::Null, |t| {
             list([
-                number(t.max_characters),
+                opt(t.max_characters),
                 text(&t.encoding),
                 text(&t.collation),
                 text(&t.padding),
@@ -600,7 +600,7 @@ fn binary_and_json_metadata_must_match_the_declared_native_type() {
         ("Bytes", "my_blob", 252, 65535, 144),
         ("Json", "my_json", 245, u32::MAX, 144),
     ] {
-        let mysql = |type_code, column_length, flags, charset| {
+        let described = |type_code, column_length, flags, charset, decimals| {
             let meta = NativeMeta::MySQL(MySQLColumnMeta {
                 name: "data".to_owned(),
                 type_code,
@@ -608,11 +608,19 @@ fn binary_and_json_metadata_must_match_the_declared_native_type() {
                 null_ok: Some(1),
                 flags,
                 charset,
-                decimals: 0,
+                decimals,
             });
             read(tag, kind, "mysql_rows", meta)
         };
+        let mysql = |code, width, flags, charset| described(code, width, flags, charset, 0);
         assert_eq!(mysql(code, width, flags, 63).unwrap(), Some(true));
+        // `scalar r.data` is an expression, not a column.
+        described(code, width, 128, 63, 31).unwrap();
+        assert_py_err!(
+            described(code, width, 144, 63, 31),
+            ["ResultError"],
+            "^EXECUTION_METADATA$"
+        );
         if tag == "Json" {
             let utf8_width = u32::MAX - 3;
             mysql(code, utf8_width, flags, 309).unwrap();
@@ -760,36 +768,52 @@ fn mysql_uuid_parameter_metadata_is_specific_to_its_column_even_without_rows() {
     mysql_uuid_metadata("(wanted: UUID | None)", "wanted");
 }
 
-fn mysql_uuid_metadata(header: &str, expression: &str) {
+/// The verified output of `direct = other` beside `derived`, over an optional field `other`.
+fn mysql_output(
+    header: &str,
+    tag: &str,
+    representation: &str,
+    derived: &str,
+) -> Arc<pietto_results::_project::project_result_output::GeneralOutput> {
     use crate::forge::{artifact, contract, emission, supported};
-    use pietto_drivers::mysql::conversion::Field;
-    use pietto_exec::_project::project_execution_mysql_native::native_meta;
     use pietto_exec::_project::project_execution_template::prepare_live_template;
 
     let source = format!(
         "shape Row:
     id: Int
-    other: UUID | None
+    other: {tag} | None
 source rows: Row = mysql.table(\"opaque.result.fixture\")
 query result{header}:
     from rows
     select:
         direct = other
-        derived = {expression}
+        derived = {derived}
 "
     );
     let contract = contract("mysql", 0, 100, None).replace(
         r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
-        r#"{"kind": "my_uuid_bytes"}, "nullable": true, "domain": {"kind": "uuid", "encoding": "standard_bytes"}"#,
+        representation,
     );
     let outcome = emission(
         &source,
         &contract,
         ProjectSQLLiteralPolicy::PreserveLiterals,
     );
-    let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
-        .expect("compiled UUID query");
-    let output = prepare_output(&template.artifact.held(), None).expect("verified output");
+    let template =
+        prepare_live_template(&artifact(&outcome), None, None, &supported()).expect("compiled");
+    prepare_output(&template.artifact.held(), None).expect("verified output")
+}
+
+fn mysql_uuid_metadata(header: &str, expression: &str) {
+    use pietto_drivers::mysql::conversion::Field;
+    use pietto_exec::_project::project_execution_mysql_native::native_meta;
+
+    let output = mysql_output(
+        header,
+        "UUID",
+        r#"{"kind": "my_uuid_bytes"}, "nullable": true, "domain": {"kind": "uuid", "encoding": "standard_bytes"}"#,
+        expression,
+    );
     let read = |direct, direct_width, column_length, flags, charset, rows: &[Vec<Row>]| {
         let fields = [
             Field {
@@ -815,6 +839,10 @@ query result{header}:
     };
     let (_, rows) = read(254, 16, 16, 128, 63, &[]).expect("empty UUID result");
     assert!(rows.is_empty());
+    // SELECT DISTINCT adds the group flag, a later join or `in` key the part-key flag.
+    for flags in [32768, 16384, 32768 | 16384] {
+        read(254, 16, 16, flags | 128, 63, &[]).expect("distinct or joined UUID result");
+    }
     for (direct, direct_width, width, flags, charset) in [
         (253, 16, 16, 128, 63),
         (254, 0, 16, 128, 63),
@@ -824,6 +852,8 @@ query result{header}:
         (254, 16, 17, 128, 63),
         (254, 16, 16, 0, 63),
         (254, 16, 16, 144, 63),
+        (254, 16, 16, 32 | 128, 63),
+        (254, 16, 16, 16384 | 144, 63),
         (254, 16, 16, 128, 309),
     ] {
         assert_py_err!(
@@ -838,6 +868,234 @@ query result{header}:
         ["ResultError"],
         "^VALUE_DOMAIN$"
     );
+}
+
+/// `(type, flags, charset, length, decimals)` of a computed column as MySQL 8.4.12 returned it,
+/// and the nearest descriptions that it did not. The direct read beside it keeps its declared type.
+#[test]
+fn mysql_computed_columns_take_only_the_types_the_server_returns() {
+    let int = |kind: &str, high: i64| {
+        format!(
+            r#"{{"kind": "{kind}"}}, "nullable": true, "domain": {{"kind": "int_range", "min": "0", "max": "{high}"}}"#
+        )
+    };
+    let bool01 =
+        || r#"{"kind": "my_bool01"}, "nullable": true, "domain": {"kind": "bool01"}"#.to_owned();
+    let text = r#"{"kind": "my_varchar", "length": 600}, "nullable": true, "domain": {"kind": "text", "max_characters": 600, "encoding": "utf8mb4", "collation": "utf8mb4_0900_bin", "padding": "NO PAD"}"#;
+    let describe = |name: &str, (type_code, flags, charset, column_length, decimals)| {
+        NativeMeta::MySQL(MySQLColumnMeta {
+            name: name.to_owned(),
+            type_code,
+            null_ok: Some(1),
+            flags,
+            charset,
+            column_length,
+            decimals,
+        })
+    };
+    let accepts = |output: &Arc<_>, direct, derived| {
+        let metadata = [describe("direct", direct), describe("derived", derived)];
+        match bind_native_output(output, "mysql_rows", Some(&metadata)) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_py_err!(Err::<(), _>(error), ["ResultError"], "^EXECUTION_METADATA$");
+                false
+            }
+        }
+    };
+    let number = |code| (code, 128, 63, 6, 0);
+    for (tag, representation, derived, source, returned) in [
+        (
+            "Int",
+            int("my_smallint", 9),
+            "coalesce(other, other)",
+            2,
+            &[2, 3, 8][..],
+        ),
+        (
+            "Int",
+            int("my_int", 99_999),
+            "coalesce(other, other)",
+            3,
+            &[3, 8],
+        ),
+        ("Int", int("my_smallint", 9), "nullif(other, 0)", 2, &[2, 3]),
+        ("Int", int("my_int", 9), "nullif(other, 0)", 3, &[3, 8]),
+        ("Int", int("my_bigint", 9), "nullif(other, 0)", 8, &[8]),
+        (
+            "Int",
+            int("my_bigint", 100),
+            "-(-7) if other > 3 else 0",
+            8,
+            &[2, 3, 8],
+        ),
+        ("Bool", bool01(), "coalesce(other, other)", 1, &[1, 3, 8]),
+        ("Bool", bool01(), "nullif(other, True)", 1, &[1, 3]),
+    ] {
+        let output = mysql_output("", tag, &representation, derived);
+        for code in [1, 2, 3, 5, 8, 9, 13, 16, 246, 253] {
+            assert_eq!(
+                accepts(&output, number(source), number(code)),
+                returned.contains(&code),
+                "{derived} over {representation}: {code}"
+            );
+            assert_eq!(
+                accepts(&output, number(code), number(returned[0])),
+                code == source,
+                "other over {representation}: {code}"
+            );
+        }
+    }
+    // MySQL computes `-(-7)`, and many expressions over it, in DECIMAL, which does not overflow
+    // where the signed 64-bit operation fails: such an Int stays refused, with any decimals.
+    let output = mysql_output(
+        "",
+        "Int",
+        &int("my_bigint", 100),
+        "-(-7) if other > 3 else 0",
+    );
+    for decimals in [0, 1, 31] {
+        let decimal = (246, 1 | 128, 63, 21, decimals);
+        assert!(!accepts(&output, number(8), decimal), "{decimal:?}");
+    }
+    let varbinary = |length| {
+        format!(
+            r#"{{"kind": "my_varbinary", "length": {length}}}, "nullable": true, "domain": {{"kind": "bytes"}}"#
+        )
+    };
+    let lag = "lag(other) window(order by id)";
+    let output = mysql_output("", "Bytes", &varbinary(600), lag);
+    let column = (253, 128, 63, 600, 0);
+    let blob = (252, 16 | 128, 63, 600, 0);
+    // VARBINARY over 512 bytes is BLOB in a temporary table, of BLOB's width as a FULL JOIN key;
+    // a `scalar` read of such a BLOB is an expression.
+    let key = (252, 16 | 128, 63, 65535, 0);
+    let scalar = (252, 128, 63, 65535, 31);
+    for (direct, derived) in [
+        (column, column),
+        (column, blob),
+        (blob, key),
+        (column, scalar),
+    ] {
+        assert!(accepts(&output, direct, derived), "{derived:?}");
+    }
+    for refused in [
+        (252, 128, 63, 600, 0),
+        (252, 16, 63, 600, 0),
+        (252, 16 | 128, 309, 600, 0),
+        (252, 16 | 128, 63, 601, 0),
+        (252, 16 | 128, 63, 65534, 0),
+        (252, 16 | 128, 63, 600, 31),
+        (251, 16 | 128, 63, 600, 0),
+    ] {
+        assert!(!accepts(&output, column, refused), "{refused:?}");
+        assert!(!accepts(&output, refused, column), "{refused:?}");
+    }
+    let read = |bytes| {
+        let metadata = [describe("direct", blob), describe("derived", key)];
+        let rows = [vec![Row::None, Row::Bytes(vec![0xff; bytes])]];
+        decode_native_rows(&output, "mysql_rows", Some(&metadata), &rows)
+    };
+    read(600).expect("the declared width");
+    assert_py_err!(read(601), ["ResultError"], "^VALUE_DOMAIN$");
+    let output = mysql_output("", "Bytes", &varbinary(512), lag);
+    let column = (253, 128, 63, 512, 0);
+    for refused in [(252, 16 | 128, 63, 512, 0), key] {
+        assert!(!accepts(&output, column, refused), "{refused:?}");
+    }
+    let output = mysql_output("", "Text", text, "lower(other)");
+    let varchar = (253, 128, 309, 2400, 0);
+    let long = (252, 16 | 128, 309, 9600, 0);
+    for (direct, derived) in [
+        (varchar, varchar),
+        (varchar, long),
+        // A FULL JOIN holds both in a temporary table, DISTINCT adds the group flag.
+        (long, (252, 32768 | 16 | 128, 309, 9600, 0)),
+        // Expressions over such a column, or of more than 65,535 bytes.
+        (varchar, (252, 128, 309, 1_048_560, 31)),
+        (varchar, (250, 128, 309, 3_931_920, 31)),
+        (varchar, (251, 128, 309, u32::MAX, 31)),
+    ] {
+        assert!(accepts(&output, direct, derived), "{derived:?}");
+    }
+    for refused in [
+        (252, 128, 309, 9600, 0),
+        (252, 16, 309, 9600, 0),
+        (252, 16 | 128, 63, 9600, 0),
+        (252, 16 | 128, 309, 8192, 0),
+        (252, 16 | 128, 309, 9600, 31),
+        (250, 16 | 128, 309, 9600, 0),
+        (249, 128, 309, 9600, 31),
+        (254, 128, 309, 2400, 0),
+        (253, 128, 63, 2400, 0),
+    ] {
+        assert!(!accepts(&output, varchar, refused), "{refused:?}");
+        assert!(!accepts(&output, refused, varchar), "{refused:?}");
+    }
+}
+
+/// PostgreSQL's `string_agg` returns `text` without a declared width.
+#[test]
+fn postgres_string_agg_reads_text_of_any_length() {
+    use crate::forge::{artifact, contract, emission, supported};
+    use pietto_exec::_project::project_execution_template::prepare_live_template;
+
+    let source = "shape Row:\n    id: Int\n    other: Text | None\n\
+                  source rows: Row = postgres.table(\"opaque.result.fixture\")\n\
+                  query result:\n    from rows\n    select names = string_agg(other, \",\", order by id)\n";
+    let contract = contract("postgres", 0, 100, None).replace(
+        r#"{"kind": "pg_int8"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
+        r#"{"kind": "pg_text"}, "nullable": true, "domain": {"kind": "text", "max_characters": 64, "encoding": "UTF8", "collation": "C", "padding": "NO PAD"}"#,
+    );
+    let outcome = emission(source, &contract, ProjectSQLLiteralPolicy::PreserveLiterals);
+    let template =
+        prepare_live_template(&artifact(&outcome), None, None, &supported()).expect("compiled");
+    let output = prepare_output(&template.artifact.held(), None).expect("verified output");
+    let read = |route, meta, value: Row| {
+        decode_native_rows(&output, route, Some(&[meta]), &[vec![value]]).map(|(_, rows)| rows)
+    };
+    let pg = |type_code| {
+        NativeMeta::Postgres(PgColumnMeta {
+            name: "names".to_owned(),
+            type_code,
+            null_ok: None,
+            precision: None,
+            scale: None,
+            display_size: None,
+            internal_size: None,
+        })
+    };
+    let adbc = |r#type: &str| {
+        NativeMeta::Adbc(AdbcColumnMeta {
+            ordinal: 0,
+            name: "names".to_owned(),
+            r#type: r#type.to_owned(),
+            metadata: Vec::new(),
+            nullable: Some(true),
+        })
+    };
+    let long = || Row::Str(PyStr::from("x".repeat(100_000).as_str()));
+    for (route, meta) in [("postgres_rows", pg(25)), ("postgres_adbc", adbc("string"))] {
+        read(route, meta.clone(), long()).expect("a long text");
+        read(route, meta.clone(), Row::None).expect("no rows aggregated");
+        for bad in [Row::Str(PyStr::from("a\0")), Row::Bytes(b"a".to_vec())] {
+            assert_py_err!(
+                read(route, meta.clone(), bad),
+                ["ResultError"],
+                "^VALUE_DOMAIN$"
+            );
+        }
+    }
+    for (route, meta) in [
+        ("postgres_rows", pg(1043)),
+        ("postgres_adbc", adbc("binary")),
+    ] {
+        assert_py_err!(
+            read(route, meta, long()),
+            ["ResultError"],
+            "^EXECUTION_METADATA$"
+        );
+    }
 }
 
 #[test]

@@ -214,14 +214,15 @@ fn text(t: &str) -> Value {
     Value::Str(PyStr::from(t))
 }
 
-/// `(name, code, None, None, None, None, 1, flags, charset)`.
+/// `(name, code, None, None, None, None, 1, flags, charset)`, and the length that MySQL gives a
+/// `TEXT` of 1024 characters.
 fn my(name: &str, type_code: i64, flags: i64, charset: i64) -> NativeMeta {
     NativeMeta::MySQL(MySQLColumnMeta {
         name: name.to_owned(),
         type_code,
         null_ok: Some(1),
         flags,
-        column_length: 0,
+        column_length: if type_code == 252 { 16 * 1024 } else { 0 },
         decimals: 0,
         charset,
     })
@@ -335,12 +336,15 @@ fn output_column(column: &Column) -> &Arc<OutputColumn> {
 
 /// tests/test_execution_guard_lifecycle.py::test_materialized_mysql_text_has_a_guarded_only_physical_abi
 ///
+/// An ordinary output takes the description too: DISTINCT, GROUP BY and a set materialize its
+/// text as a guarded statement does.
+///
 /// `case_preparation(tmp, "mysql", bound_four)` is the manifest's `bound_four` mysql line; the
 /// ordinary preparation is that line with `requested=False` (`planned(..., body=case["body"],
 /// requested=False, policy="bind_safe_literals")`: the same contract). Python's check that no
 /// metadata byte is rewritten is the parameter's type here (`&[NativeMeta]`).
 #[test]
-fn test_materialized_mysql_text_has_a_guarded_only_physical_abi() {
+fn test_materialized_mysql_text_has_a_result_only_physical_abi() {
     let prepared = guard_fixture::prepared(85, "bound_four", "mysql");
     let output = prepare_guarded_output(&prepared, None).expect("a guarded output");
     let metadata = [
@@ -395,7 +399,7 @@ fn test_materialized_mysql_text_has_a_guarded_only_physical_abi() {
         ["ResultError"],
         "EXECUTION_METADATA"
     );
-    for index in [7, 8, 0] {
+    for index in [7, 8, 1, 0] {
         let mut bad = metadata.to_vec();
         let NativeMeta::MySQL(note) = &mut bad[4] else {
             panic!("MySQL metadata")
@@ -403,6 +407,7 @@ fn test_materialized_mysql_text_has_a_guarded_only_physical_abi() {
         match index {
             7 => note.flags = 128,
             8 => note.charset = 63,
+            1 => note.column_length = 8192,
             _ => note.name = "foreign".to_owned(),
         }
         assert_py_err!(
@@ -425,11 +430,7 @@ fn test_materialized_mysql_text_has_a_guarded_only_physical_abi() {
         Artifact::CompiledGuardedArtifact(_) => panic!("a compiled guarded artifact"),
     };
     let old_output = prepare_output(&held, None).expect("an ordinary output");
-    assert_py_err!(
-        bind_native_output(&old_output, "mysql_rows", Some(&metadata)),
-        ["ResultError"],
-        "EXECUTION_METADATA"
-    );
+    bind_native_output(&old_output, "mysql_rows", Some(&metadata)).expect("the same text");
     assert_py_err!(
         decode_native_rows(
             &output,

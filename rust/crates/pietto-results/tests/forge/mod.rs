@@ -287,7 +287,7 @@ pub fn float_column(target: &str, name: &str, label: &str) -> Column {
 /// The `TextObservation` of `text_observations`.
 pub fn text_observation(target: &str, maximum: i64, length: i64) -> TextObservation {
     TextObservation {
-        max_characters: maximum,
+        max_characters: Some(maximum),
         encoding: (if pg(target) { "UTF8" } else { "utf8mb4" }).to_owned(),
         collation: (if pg(target) { "C" } else { "utf8mb4_0900_bin" }).to_owned(),
         padding: "NO PAD".to_owned(),

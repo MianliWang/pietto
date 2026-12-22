@@ -349,6 +349,19 @@ fn run(variable: &str, name: &str) {
         {
             assert_eq!(found, Err("window Text default"), "{line}");
             equal += 1;
+        } else if text(name) == "resolved_set_column_realization"
+            && let [index] = items(&args[3])
+            && let input = r(index)
+            && input.domain.get("max_characters") == Some(&Value::Null)
+        {
+            // Python raised a TypeError over text without a width, such as string_agg.
+            let answer = if args[2] == Value::Bool(true) {
+                Ok(encode(input))
+            } else {
+                Err("set nullability")
+            };
+            assert_eq!(found, answer, "{line}");
+            equal += 1;
         } else if same(found.clone(), expected) {
             equal += 1;
         } else if failures.len() < 20 {

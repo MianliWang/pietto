@@ -98,6 +98,79 @@ def test_public_null_claims_over_a_computed_key_follow_its_proof(
         probe.decode_public(probe.encoded(data))
 
 
+SET_OF_NAMES = """query result{header}:
+    let joined:
+        from agg
+        {group}
+        select names = {names}
+    let single:
+        from agg
+        select names = {other}
+    let both:
+        {kind} joined, single
+    from both
+    select names
+"""
+
+
+@pytest.mark.parametrize(
+    "kind", ("union all", "union distinct", "intersect all", "except distinct")
+)
+def test_a_set_column_without_a_text_width_stays_without_one(tmp_path, kind):
+    """`string_agg` has no declared width; a set that read it raised a panic."""
+    body = SET_OF_NAMES.format(
+        header="",
+        group="group by key",
+        names='string_agg(label, ",", order by rid)',
+        kind=kind,
+        other="label",
+    )
+    data = emit_source(tmp_path, "postgres", body)
+    assert public(data)["status"] == "VERIFIED"
+    text = column(document(data), "names")["representation"]["domain"]
+    assert text["kind"] == "text" and text["max_characters"] is None
+
+
+def test_a_window_default_leaves_text_without_a_width(tmp_path):
+    """A default widens a declared width only; without one it raised a panic."""
+    body = """query result:
+    let joined:
+        from agg
+        group by key
+        select key, names = string_agg(label, ",", order by rid)
+    from joined
+    select:
+        prev = lag(names, 1, "none") window(order by key)
+"""
+    data = emit_source(tmp_path, "postgres", body)
+    assert public(data)["status"] == "VERIFIED"
+    text = column(document(data), "prev")["representation"]["domain"]
+    assert text["kind"] == "text" and text["max_characters"] is None
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_set_column_whose_width_awaits_a_binding(tmp_path, target):
+    """PostgreSQL has one text storage. MySQL compares the lengths, which two
+    bindings can make different."""
+    body = SET_OF_NAMES.format(
+        header="(first: Text, second: Text)",
+        group="where rid > 0",
+        names="lower(first)",
+        kind="union all",
+        other="lower(second)",
+    )
+    data = emit_source(tmp_path, target, body, policy="bind_safe_literals")
+    result = document(data)
+    if target == "postgres":
+        assert public(data)["status"] == "VERIFIED"
+        text = column(result, "names")["representation"]["domain"]
+        assert text["max_characters"] is None
+        return
+    assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
+        ("PIE-B1002", "set_column_physical_representation_mismatch")
+    ]
+
+
 # S05j: the JOIN image, then one LET stage that establishes the determinant from
 # both sides once, then GROUP BY that qualified LET column only.
 # MIN/MAX read the second LET stage's `level` column; GROUP BY reads `later`.

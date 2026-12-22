@@ -189,6 +189,53 @@ def facts(query):
     )
 
 
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_only_postgresql_refuses_a_text_value_with_nul(tmp_path, target):
+    """PostgreSQL `text` cannot hold NUL; MySQL receives and returns it whole."""
+    import _pietto_sql_emission as probe
+
+    item = probe.parameterized_fixture(
+        target,
+        "query result(label: Text):\n    from rows\n"
+        '    where text == label or text == "x"\n    select id\n',
+    )
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query = execution.compile_query(
+        tmp_path,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+        literal_policy="bind-safe",
+    )
+    schema = json.loads(item["contract"])["sources"][0]["relation"]["namespace"]
+    if target == "mysql":
+        for text in ("\0", "a\0b"):
+            handle = run(
+                query,
+                route="mysql_rows",
+                access=execution.MySQLAccess(
+                    "mysql.example.test", 3306, "app", "reader", PASSWORD, "/ca", "r"
+                ),
+                premise=execution.MySQLDeploymentPremise((schema,)),
+                values=(text,),
+                parameters={"label": text},
+            )
+            assert handle.outcome.end == "NOT_STARTED"
+            handle.close()
+        return
+    inputs = dict(premise=execution.PostgresDeploymentPremise((schema, "pg_catalog")))
+    for values, label, detail in (
+        (("a\0b",), "a", "BINDING_VALUE:0:Text"),
+        (("a",), "a\0b", "BINDING_PARAMETER:0:Text"),
+    ):
+        assert refused(
+            run, query, values=values, parameters={"label": label}, **inputs
+        ) == ("PIE-R1006", detail)
+
+
 def test_change_cannot_be_compiled_as_an_executable_query(tmp_path):
     project = api.write_example(tmp_path)
     main = project / "main.pietto"

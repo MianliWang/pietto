@@ -722,7 +722,7 @@ pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, R
                 .text
                 .as_ref()
                 .ok_or_else(|| none_attribute("max_characters"))?;
-            if string.len() as i64 > text.max_characters
+            if text.max_characters.is_some_and(|m| string.len() as i64 > m)
                 || (observation.storage == "pg_text" && string.code_points().any(|cp| cp == 0))
             {
                 return fail("VALUE_DOMAIN");

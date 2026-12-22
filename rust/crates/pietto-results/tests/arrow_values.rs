@@ -241,7 +241,7 @@ fn observation(value: &Value) -> ProducerObservation {
     o.text = match field(value, "text") {
         Value::Null => None,
         t => Some(TextObservation {
-            max_characters: int(&items(t)[0]),
+            max_characters: Some(int(&items(t)[0])),
             encoding: "UTF8".into(),
             collation: "C".into(),
             padding: "NO PAD".into(),

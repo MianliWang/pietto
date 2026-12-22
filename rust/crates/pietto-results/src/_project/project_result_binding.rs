@@ -69,7 +69,8 @@ pub const CHILD_KINDS: &[&str] = &[
 /// py: `_project/project_result_binding.py:32`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TextObservation {
-    pub max_characters: i64,
+    /// None: PostgreSQL text without a declared width, as `string_agg` returns it.
+    pub max_characters: Option<i64>,
     pub encoding: String,
     pub collation: String,
     pub padding: String,
@@ -771,12 +772,16 @@ pub fn _verify_leaf(
                 ("utf8mb4", "utf8mb4_0900_bin", "NO PAD")
             };
             let maximum = d.get("max_characters").and_then(int_of);
+            // A template's width also reads null until a binding fixes it.
+            let unbounded = storage == "pg_text"
+                && !realized.binding
+                && d.get("max_characters") == Some(&Value::Null);
             let length = realized.storage.get("length");
             if !same_keys(
                 d,
                 &["kind", "max_characters", "encoding", "collation", "padding"],
             ) || d.get("kind").and_then(str_of) != Some("text")
-                || !maximum.is_some_and(|m| m >= 0)
+                || !(unbounded || maximum.is_some_and(|m| m >= 0))
                 || (d.get("encoding"), d.get("collation"), d.get("padding"))
                     != (
                         Some(&s(expected.0)),
@@ -791,7 +796,7 @@ pub fn _verify_leaf(
                 return domain_error();
             }
             text = Some(TextObservation {
-                max_characters: maximum.expect("checked") as i64,
+                max_characters: maximum.map(|m| m as i64),
                 encoding: expected.0.into(),
                 collation: expected.1.into(),
                 padding: expected.2.into(),

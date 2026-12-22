@@ -1973,7 +1973,10 @@ pub fn resolved_value_result(
             storage.insert("length".to_owned(), rows::int_value(length));
         }
         let mut domain = carrier.domain.clone();
-        if let Some(width) = width {
+        // A carrier without a width, such as string_agg, stays without one.
+        if let Some(width) = width
+            && domain.get("max_characters") != Some(&pyvalue::json::Value::Null)
+        {
             let current = domain
                 .get("max_characters")
                 .and_then(rows::int_of)
