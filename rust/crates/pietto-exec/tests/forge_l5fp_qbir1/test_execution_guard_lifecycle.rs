@@ -16,7 +16,7 @@ use pietto_exec::_project::project_execution_reader::{
 };
 use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
 use pietto_exec::_project::project_guard_context::{
-    GuardContextFace, GuardOwner, ObservedGuardOwner,
+    GuardContextFace, GuardContextFaceMethods, GuardOwner, ObservedGuardOwner,
 };
 use pietto_exec::_project::project_guard_preparation::{
     GuardedPreparation, prepare_guarded_output,
@@ -89,7 +89,8 @@ fn bag_one(target: &str, variant: &str) -> Arc<GuardedPreparation> {
 
 /// `SimpleNamespace(verify_owned=lambda _: None)`: a context of no guard context class.
 struct Namespace(Arc<GuardProgram>);
-impl GuardContextFace for Namespace {
+impl GuardContextFace for Namespace {}
+impl GuardContextFaceMethods for Namespace {
     fn class(&self) -> &'static str {
         "SimpleNamespace"
     }

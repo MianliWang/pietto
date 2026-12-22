@@ -18,7 +18,8 @@ use pietto_exec::_project::project_execution::{
 use pietto_exec::_project::project_key_verification::{KeyField, RelationKey};
 use pietto_execution::execution::_errors::{ExecutionError, Failure, Raised};
 use pietto_execution::execution::_handle::{
-    _dropped, _handle, AttemptFacts, Managed, Outcome, Owner, ResultBatch, ResultHandle,
+    _dropped, _handle, AttemptFacts, Managed, Outcome, Owner, OwnerMethods, ResultBatch,
+    ResultHandle,
 };
 
 const RESULT_ERROR: (&str, &str) = ("pietto._project.project_result_contract", "ResultError");
@@ -164,7 +165,8 @@ impl State {
     }
 }
 
-impl Owner for StubOwner {
+impl Owner for StubOwner {}
+impl OwnerMethods for StubOwner {
     fn duplicate_key(&self) -> Option<RelationKey> {
         self.state().duplicate_key.clone()
     }
@@ -1265,7 +1267,8 @@ impl std::fmt::Debug for Real {
     }
 }
 
-impl Owner for Real {
+impl Owner for Real {}
+impl OwnerMethods for Real {
     fn attempt(&self) -> String {
         self.0.lock().expect("owner").attempt.clone()
     }

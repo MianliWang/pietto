@@ -180,9 +180,8 @@ fn addr<T>(value: &Arc<T>) -> *const () {
     Arc::as_ptr(value).cast()
 }
 
-/// py: `_project/project_ir_evaluation_context.py:147`
-/// The base bodies raise `NotImplementedError`, as in Python.
-pub trait ProjectIRGroupedEvaluationContext: std::any::Any + Send + Sync {
+/// The methods of [`ProjectIRGroupedEvaluationContext`], apart from its `Send + Sync` (engineering lesson BT-1).
+pub trait ProjectIRGroupedEvaluationContextMethods {
     fn grouped_operator_node(&self) -> Arc<ProjectIRPlanNodeOccurrence> {
         panic!("NotImplementedError")
     }
@@ -193,6 +192,12 @@ pub trait ProjectIRGroupedEvaluationContext: std::any::Any + Send + Sync {
     fn grouped_keys(&self) -> Vec<crate::py::Object> {
         panic!("NotImplementedError")
     }
+}
+/// py: `_project/project_ir_evaluation_context.py:147`
+/// The base bodies raise `NotImplementedError`, as in Python.
+pub trait ProjectIRGroupedEvaluationContext:
+    ProjectIRGroupedEvaluationContextMethods + std::any::Any + Send + Sync
+{
 }
 
 /// py: `_project/project_ir_evaluation_context.py:155`; `semantic_facts`, `readiness` and
@@ -291,7 +296,8 @@ impl ProjectIRAggregateEvaluationContext {
         }
     }
 }
-impl ProjectIRGroupedEvaluationContext for ProjectIRAggregateEvaluationContext {
+impl ProjectIRGroupedEvaluationContext for ProjectIRAggregateEvaluationContext {}
+impl ProjectIRGroupedEvaluationContextMethods for ProjectIRAggregateEvaluationContext {
     fn grouped_operator_node(&self) -> Arc<ProjectIRPlanNodeOccurrence> {
         self.operator.node.clone()
     }

@@ -39,7 +39,9 @@ use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
 use pietto_exec::_project::project_execution_template::{
     ExecutionTemplate, bind_values, named_values, prepare_live_template,
 };
-use pietto_exec::_project::project_guard_context::{GuardContextFace, GuardOwner};
+use pietto_exec::_project::project_guard_context::{
+    GuardContextFace, GuardContextFaceMethods, GuardOwner,
+};
 use pietto_exec::_project::project_guard_preparation::prepare_guarded_output;
 use pietto_exec::_project::project_guard_program::{
     GuardProgram, NativeGuardStatement, prepare_program, statement_for,
@@ -1251,7 +1253,8 @@ fn adbc_page_is_never_submitted_without_jit_off() {
 /// A forged guard context: only what `GuardRun::new` reads (its class, program, route and
 /// `verify_owned`).
 struct ForgedContext(Arc<GuardProgram>);
-impl GuardContextFace for ForgedContext {
+impl GuardContextFace for ForgedContext {}
+impl GuardContextFaceMethods for ForgedContext {
     fn class(&self) -> &'static str {
         "ObservedGuardContext"
     }

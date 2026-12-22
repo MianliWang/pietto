@@ -614,6 +614,8 @@ impl ProjectIRQueryBlockAggregateEvaluationContext {
 impl pietto_project_core::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContext
     for ProjectIRQueryBlockAggregateEvaluationContext
 {
+}
+impl pietto_project_core::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContextMethods for ProjectIRQueryBlockAggregateEvaluationContext {
     fn grouped_operator_node(&self) -> Arc<ProjectIRPlanNodeOccurrence> {
         Self::grouped_operator_node(self)
     }
@@ -1059,7 +1061,8 @@ impl ProjectIRQueryBlockRowOutput {
         Ok(())
     }
 }
-impl pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtension for ProjectIRQueryBlockRowOutput {
+impl pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtension for ProjectIRQueryBlockRowOutput {}
+impl pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtensionMethods for ProjectIRQueryBlockRowOutput {
     fn occurrence(&self) -> Arc<pietto_project_core::_project::project_ir::ProjectIROutputValueOccurrence> {
         self.occurrence.clone()
     }
@@ -8233,9 +8236,10 @@ impl CompiledIRRowOutput {
         self
     }
 }
+impl pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtension for CompiledIRRowOutput {}
 /// The trait's `occurrence` and `relation` keep their panicking defaults: a compiled output is
 /// its own occurrence and has no relation anchor, which the trait's types cannot carry.
-impl pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtension for CompiledIRRowOutput {
+impl pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtensionMethods for CompiledIRRowOutput {
     fn row_fields(
         &self,
     ) -> Vec<(

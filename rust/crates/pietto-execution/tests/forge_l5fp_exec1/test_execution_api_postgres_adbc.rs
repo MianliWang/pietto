@@ -536,7 +536,8 @@ struct TimedOutCleanup {
     live: std::sync::atomic::AtomicBool,
     closed: std::sync::atomic::AtomicBool,
 }
-impl pietto_execution::execution::_handle::Owner for TimedOutCleanup {
+impl pietto_execution::execution::_handle::Owner for TimedOutCleanup {}
+impl pietto_execution::execution::_handle::OwnerMethods for TimedOutCleanup {
     fn attempt(&self) -> String {
         self.attempt.clone()
     }

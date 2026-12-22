@@ -3670,6 +3670,10 @@ impl ProjectCurrentInputGroupedContext {
 impl crate::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContext
     for ProjectCurrentInputGroupedContext
 {
+}
+impl crate::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContextMethods
+    for ProjectCurrentInputGroupedContext
+{
     /// py: line 2480
     fn grouped_operator_node(
         &self,
@@ -4002,7 +4006,7 @@ pub fn _current_input_properties(
                 State::Global,
             ),
             Some(context) => {
-                use crate::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContext;
+                use crate::_project::project_ir_evaluation_context::ProjectIRGroupedEvaluationContextMethods;
                 let factor = ProjectGrainFactorIdentity::ProjectGroupedGrainFactorIdentity(
                     ProjectGroupedGrainFactorIdentity::new(
                         context.grouped_owner(),

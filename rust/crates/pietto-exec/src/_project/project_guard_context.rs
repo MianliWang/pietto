@@ -59,9 +59,8 @@ pub trait GuardOwner {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
-/// A guard context as `GuardRun` reads it: `type(context).__name__`, `program`, `route`,
-/// `separate_allowed` and `verify_owned(owner)`.
-pub trait GuardContextFace: Send + Sync {
+/// The methods of [`GuardContextFace`], apart from its auto traits: `EmissionArtifactMethods` says why.
+pub trait GuardContextFaceMethods {
     fn class(&self) -> &'static str;
     fn program(&self) -> &Arc<GuardProgram>;
     fn route(&self) -> &str;
@@ -73,6 +72,9 @@ pub trait GuardContextFace: Send + Sync {
     /// The context's lifetime refusal.
     fn verify_owned(&self, owner: &dyn GuardOwner) -> Result<(), Raised>;
 }
+/// A guard context as `GuardRun` reads it: `type(context).__name__`, `program`, `route`,
+/// `separate_allowed` and `verify_owned(owner)`.
+pub trait GuardContextFace: GuardContextFaceMethods + Send + Sync {}
 
 /// py: `_project/project_guard_context.py:10`
 pub struct GuardContext {
@@ -102,7 +104,8 @@ impl std::hash::Hash for GuardContext {
         std::ptr::hash(self, state)
     }
 }
-impl GuardContextFace for GuardContext {
+impl GuardContextFace for GuardContext {}
+impl GuardContextFaceMethods for GuardContext {
     fn class(&self) -> &'static str {
         "GuardContext"
     }
@@ -403,7 +406,8 @@ fn release(fields: ArtifactFields<'_>) -> &str {
     }
 }
 
-impl GuardContextFace for ObservedGuardContext {
+impl GuardContextFace for ObservedGuardContext {}
+impl GuardContextFaceMethods for ObservedGuardContext {
     fn class(&self) -> &'static str {
         "ObservedGuardContext"
     }

@@ -10,7 +10,7 @@ use pietto_ast::ast_nodes::Ast;
 use pietto_diag::errors::Diagnostic;
 use pietto_emit::_project::project_sql_emission::{
     CompiledEmissionArtifact, CompiledEmissionArtifactBase, EmissionArtifact, EmissionArtifactBase,
-    realize_project_sql,
+    EmissionArtifactMethods, realize_project_sql,
 };
 use pietto_emit::_project::project_sql_emission_ast::{
     build_row_requirements, emission_blockers, query_units, realize_rows, row_parameter_leaves,
@@ -151,7 +151,8 @@ impl std::hash::Hash for GuardedArtifact {
         std::ptr::hash(self, state)
     }
 }
-impl EmissionArtifact for GuardedArtifact {
+impl EmissionArtifact for GuardedArtifact {}
+impl EmissionArtifactMethods for GuardedArtifact {
     /// py: line 60
     fn __repr__(&self) -> String {
         "GuardedArtifact(pending_runtime_applicability=True)".to_owned()

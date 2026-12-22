@@ -167,7 +167,8 @@ pub struct ExecutionChecksImpl;
 
 macro_rules! upward {
     ($($t:ty),*) => {$(
-        impl pietto_results::ports::UpwardObject for $t {
+        impl pietto_results::ports::UpwardObject for $t {}
+        impl pietto_results::ports::UpwardObjectMethods for $t {
             fn checks(&self) -> &dyn pietto_results::ports::ExecutionChecks {
                 &ExecutionChecksImpl
             }

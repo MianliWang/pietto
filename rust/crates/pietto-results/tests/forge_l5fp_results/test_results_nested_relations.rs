@@ -30,7 +30,7 @@ use pietto_results::_project::project_result_output::{
     _group, _nested_column, Column, GeneralOutput, NestedOutputColumn, OutputColumn, Upward,
     prepare_output, source_read_columns, verify_output,
 };
-use pietto_results::ports::{ExecutionChecks, UpwardObject};
+use pietto_results::ports::{ExecutionChecks, UpwardObject, UpwardObjectMethods};
 use pyvalue::json::{Key, Value as Json, dumps_canonical};
 use pyvalue::json_read::{Hooks, loads_bytes};
 use pyvalue::{PyInt, PyStr};
@@ -427,7 +427,8 @@ fn test_flat_readers_refuse_a_nested_contract_as_a_result_error() {
 
 /// `object()`: an opaque guard object (no check is reached before the nested refusal).
 struct Opaque;
-impl UpwardObject for Opaque {
+impl UpwardObject for Opaque {}
+impl UpwardObjectMethods for Opaque {
     fn checks(&self) -> &dyn ExecutionChecks {
         unreachable!("an opaque object has no checks")
     }

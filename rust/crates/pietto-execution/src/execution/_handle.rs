@@ -310,8 +310,8 @@ pub struct OwnerThread {
     pub ended: mpsc::Receiver<()>,
 }
 
-/// The private owner surface a ResultHandle reads: one attempt on one route.
-pub trait Owner: Send + Sync + std::fmt::Debug {
+/// The methods of [`Owner`], apart from its auto traits: `EmissionArtifactMethods` says why.
+pub trait OwnerMethods {
     /// `owner.attempt`.
     fn attempt(&self) -> String;
     /// `composition.attempt_facts(owner)`.
@@ -351,8 +351,11 @@ pub trait Owner: Send + Sync + std::fmt::Debug {
         None
     }
 }
+/// The private owner surface a ResultHandle reads: one attempt on one route.
+pub trait Owner: OwnerMethods + Send + Sync + std::fmt::Debug {}
 
-impl Owner for SQLiteAttempt {
+impl Owner for SQLiteAttempt {}
+impl OwnerMethods for SQLiteAttempt {
     fn attempt(&self) -> String {
         self.attempt.clone()
     }
@@ -394,7 +397,8 @@ impl Owner for SQLiteAttempt {
     }
 }
 
-impl Owner for DuckDBAttempt {
+impl Owner for DuckDBAttempt {}
+impl OwnerMethods for DuckDBAttempt {
     fn attempt(&self) -> String {
         self.attempt.clone()
     }
@@ -462,7 +466,7 @@ trait RouteAttempt: AttemptOwner + Send + 'static {
     /// The owner's thread, once (see [`OwnerThread`]).
     fn take_timer(&mut self) -> Option<OwnerThread>;
     fn duplicate_key(&self) -> Option<&RelationKey>;
-    /// [`Owner::statement_bound`].
+    /// [`OwnerMethods::statement_bound`].
     fn statement_bound(&self) -> bool {
         false
     }
@@ -666,7 +670,8 @@ impl<E: RouteAttempt> RouteOwner<E> {
         self.owner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
-impl<E: RouteAttempt> Owner for RouteOwner<E> {
+impl<E: RouteAttempt> Owner for RouteOwner<E> {}
+impl<E: RouteAttempt> OwnerMethods for RouteOwner<E> {
     fn attempt(&self) -> String {
         self.attempt.clone()
     }

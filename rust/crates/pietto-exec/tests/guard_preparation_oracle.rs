@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
-use pietto_emit::_project::project_sql_emission::EmissionArtifact;
+use pietto_emit::_project::project_sql_emission::EmissionArtifactMethods;
 use pietto_emit::_project::project_sql_emission_ast::Unit;
 use pietto_emit::_project::project_sql_emission_cli::_prepare_emission_context;
 use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;

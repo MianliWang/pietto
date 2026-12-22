@@ -779,3 +779,18 @@ the evidence behind these lessons.
   without them, and only the review of `0.2.5`'s records found the gap.
   A condition that only a person remembers gets skipped; each release
   condition gets a check that the release script runs.
+
+## Build time
+
+- **BT-1 — A trait used as `dyn` keeps its methods apart from
+  `Send + Sync`.** For a vtable rustc (1.100.0) checks the trait's own
+  supertraits through its methods, with its new trait solver. Over the
+  plan's recursive records, in a crate with `recursion_limit = "1024"`, the
+  first method's check takes about four minutes, however few methods there
+  are. Nine crates and test binaries spent them, and `-Ztime-passes` shows
+  them in `monomorphization_collector_graph_walk`: 261 s of the 302 s of
+  `pietto-emit`. With the methods in `EmissionArtifactMethods` and
+  `EmissionArtifact: EmissionArtifactMethods + Send + Sync` empty, that
+  crate takes 38 s. The type checker proves the same bounds in one to three
+  seconds, so the impls, a generic function, a spawned closure and
+  `Arc<dyn Any + Send + Sync>` need nothing.

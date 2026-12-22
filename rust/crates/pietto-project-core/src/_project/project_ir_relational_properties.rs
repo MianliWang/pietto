@@ -91,10 +91,8 @@ pub enum ProjectIRFactProvenance {
     /// one row (`limit` 0 or 1, `X except X`), and their images.
     EveryState,
 }
-/// py: `_project/project_ir_relational_properties.py:54`. An additive private row output
-/// (a materialized JOIN input, a query-block or compiled row output) gives the algebra its
-/// occurrence and row fields.
-pub trait ProjectIRRelationalRowOutputExtension: std::any::Any + Send + Sync {
+/// The methods of [`ProjectIRRelationalRowOutputExtension`], apart from its `Send + Sync` (engineering lesson BT-1).
+pub trait ProjectIRRelationalRowOutputExtensionMethods {
     /// `output.occurrence`.
     fn occurrence(&self) -> Arc<ProjectIROutputValueOccurrence> {
         panic!("NotImplementedError: ProjectIRRelationalRowOutputExtension.occurrence")
@@ -112,6 +110,13 @@ pub trait ProjectIRRelationalRowOutputExtension: std::any::Any + Send + Sync {
     fn compiled_node_kind(&self) -> Option<String> {
         None
     }
+}
+/// py: `_project/project_ir_relational_properties.py:54`. An additive private row output
+/// (a materialized JOIN input, a query-block or compiled row output) gives the algebra its
+/// occurrence and row fields.
+pub trait ProjectIRRelationalRowOutputExtension:
+    ProjectIRRelationalRowOutputExtensionMethods + std::any::Any + Send + Sync
+{
 }
 
 /// py: `_project/project_ir_relational_properties.py:63`

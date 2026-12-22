@@ -24,7 +24,8 @@ use crate::_project::project_execution_source::{
     requirement_state, verify_requirement, verify_source_observations,
 };
 use crate::_project::project_guard_context::{
-    GuardContextFace, GuardOwner, guard_source_schema_sql, verify_guard_source_columns,
+    GuardContextFace, GuardContextFaceMethods, GuardOwner, guard_source_schema_sql,
+    verify_guard_source_columns,
 };
 use crate::_project::project_guard_program::GuardProgram;
 use crate::_project::project_postgres_source_assurance::SourceQualification;
@@ -522,7 +523,8 @@ impl ADBCGuardContext {
     }
 }
 
-impl GuardContextFace for ADBCGuardContext {
+impl GuardContextFace for ADBCGuardContext {}
+impl GuardContextFaceMethods for ADBCGuardContext {
     fn class(&self) -> &'static str {
         "ADBCGuardContext"
     }

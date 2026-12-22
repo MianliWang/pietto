@@ -32,13 +32,15 @@ pub struct ProjectionColumn {
     pub column: Upward,
 }
 
+/// The methods of [`UpwardObject`], apart from its auto traits: `EmissionArtifactMethods` says why.
+pub trait UpwardObjectMethods {
+    fn checks(&self) -> &dyn ExecutionChecks;
+}
 /// An object of a crate above this one that this crate holds as an [`Upward`] (exec's execution
 /// binding, guard preparation or projection). It names the implementation of the port its own
 /// crate provides, so this crate calls up only through an object that crate made (Python's lazy
 /// import of the owning module).
-pub trait UpwardObject: std::any::Any + Send + Sync {
-    fn checks(&self) -> &dyn ExecutionChecks;
-}
+pub trait UpwardObject: UpwardObjectMethods + std::any::Any + Send + Sync {}
 
 /// Port `ExecutionChecks`: implemented in `pietto-exec`.
 pub trait ExecutionChecks: Send + Sync {

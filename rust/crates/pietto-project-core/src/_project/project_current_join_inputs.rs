@@ -466,6 +466,10 @@ impl ProjectCurrentMaterializedInput {
 impl crate::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtension
     for ProjectCurrentMaterializedInput
 {
+}
+impl crate::_project::project_ir_relational_properties::ProjectIRRelationalRowOutputExtensionMethods
+    for ProjectCurrentMaterializedInput
+{
     fn occurrence(&self) -> Arc<ProjectIROutputValueOccurrence> {
         self.occurrence.clone()
     }

@@ -11,29 +11,11 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-impl pietto_project_core::ports::CompiledIr
+impl pietto_project_core::ports::CompiledIrOperator
     for crate::_project::project_query_block_ir::CompiledIROperator
 {
-    fn kind(&self) -> pietto_project_core::ports::CompiledIrKind {
-        pietto_project_core::ports::CompiledIrKind::CompiledIROperator
-    }
 }
-impl pietto_project_core::ports::CompiledIr
-    for crate::_project::project_query_block_ir::CompiledIRRowOutput
-{
-    fn kind(&self) -> pietto_project_core::ports::CompiledIrKind {
-        pietto_project_core::ports::CompiledIrKind::CompiledIRRowOutput
-    }
-}
-impl pietto_project_core::ports::CompiledIr
-    for crate::_project::project_query_block_ir::CompiledQueryBlockIR
-{
-    fn kind(&self) -> pietto_project_core::ports::CompiledIrKind {
-        pietto_project_core::ports::CompiledIrKind::CompiledQueryBlockIR
-    }
-}
-
-impl pietto_project_core::ports::CompiledIrOperator
+impl pietto_project_core::ports::CompiledIrOperatorMethods
     for crate::_project::project_query_block_ir::CompiledIROperator
 {
     fn r#ref(
@@ -80,6 +62,10 @@ impl pietto_project_core::ports::CompiledIrOperator
     }
 }
 impl pietto_project_core::ports::CompiledIrBlock
+    for crate::_project::project_query_block_ir::CompiledQueryBlockIR
+{
+}
+impl pietto_project_core::ports::CompiledIrBlockMethods
     for crate::_project::project_query_block_ir::CompiledQueryBlockIR
 {
     fn completed(

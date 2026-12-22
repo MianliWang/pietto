@@ -570,22 +570,8 @@ pub trait DescriptionCheck: Send + Sync {
     ) -> Result<(), pietto_project_base::_project::project_compiled_schema::SchemaError>;
 }
 
-/// Handle `CompiledIr` (crate-dag section 4.2): `project_multifact` holds qb-IR objects of
-/// `pietto-qbir` through this trait; `kind()` is Python's exact `type(x) is C` check.
-pub trait CompiledIr: Send + Sync {
-    fn kind(&self) -> CompiledIrKind;
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompiledIrKind {
-    CompiledIROperator,
-    CompiledIRRowOutput,
-    CompiledQueryBlockIR,
-}
-
-/// The `CompiledQueryBlockIR` fields project-core reads (handle `CompiledIr`): the compiled
-/// grain region of `project_multifact` and the compiled evidence of `project_joined_aggregation`.
-/// `pietto-qbir` implements it; `Arc` identity is Python's `is`.
-pub trait CompiledIrBlock: Send + Sync + std::any::Any {
+/// The methods of [`CompiledIrBlock`], apart from its `Send + Sync` (engineering lesson BT-1).
+pub trait CompiledIrBlockMethods {
     /// `ir.completed`.
     fn completed(
         &self,
@@ -602,9 +588,13 @@ pub trait CompiledIrBlock: Send + Sync + std::any::Any {
     /// `ir.operators`, in IR order (the same `Arc`s on every call).
     fn operators(&self) -> Vec<std::sync::Arc<dyn CompiledIrOperator>>;
 }
+/// The `CompiledQueryBlockIR` fields project-core reads: the compiled
+/// grain region of `project_multifact` and the compiled evidence of `project_joined_aggregation`.
+/// `pietto-qbir` implements it; `Arc` identity is Python's `is`.
+pub trait CompiledIrBlock: CompiledIrBlockMethods + Send + Sync + std::any::Any {}
 
-/// The `CompiledIROperator` fields project-core reads (handle `CompiledIr`).
-pub trait CompiledIrOperator: Send + Sync + std::any::Any {
+/// The methods of [`CompiledIrOperator`], apart from its `Send + Sync` (engineering lesson BT-1).
+pub trait CompiledIrOperatorMethods {
     /// `operator.ref`.
     fn r#ref(
         &self,
@@ -633,6 +623,8 @@ pub trait CompiledIrOperator: Send + Sync + std::any::Any {
         crate::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties,
     >;
 }
+/// The `CompiledIROperator` fields project-core reads.
+pub trait CompiledIrOperator: CompiledIrOperatorMethods + Send + Sync + std::any::Any {}
 
 // Moved down from `pietto-plan` (`project_sql_emission_parameters`, which re-exports them) so the
 // compiled route of `project_completed_semantics` holds binding and header values typed.

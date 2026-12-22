@@ -1238,7 +1238,7 @@ mod left_join_pin {
         compiled_field_dependencies, compiled_orphan_free_dependencies, orphan_free_dependencies,
     };
     use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
-    use pietto_project_core::ports::{CompiledIrBlock, CompiledIrOperator};
+    use pietto_project_core::ports::{CompiledIrBlock, CompiledIrBlockMethods, CompiledIrOperator};
 
     use crate::forge_l5fp_plan1::lane::{get, text};
     use crate::forge_l5fp_plan1::replay::replayed;
@@ -1249,7 +1249,8 @@ mod left_join_pin {
         completed: Arc<CompiledCompletedSemanticResult>,
     }
 
-    impl CompiledIrBlock for Retagged {
+    impl CompiledIrBlock for Retagged {}
+    impl CompiledIrBlockMethods for Retagged {
         fn completed(&self) -> &Arc<CompiledCompletedSemanticResult> {
             &self.completed
         }

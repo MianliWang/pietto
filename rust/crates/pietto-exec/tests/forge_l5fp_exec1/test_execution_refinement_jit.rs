@@ -20,7 +20,9 @@ use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
 use pietto_exec::_project::project_execution_template::{
     ExecutionBinding, bind_values, prepare_live_template,
 };
-use pietto_exec::_project::project_guard_context::{GuardContextFace, GuardOwner};
+use pietto_exec::_project::project_guard_context::{
+    GuardContextFace, GuardContextFaceMethods, GuardOwner,
+};
 use pietto_exec::_project::project_guard_program::{GuardProgram, prepare_program};
 use pietto_exec::_project::project_guard_runtime::{GuardRequest, GuardRun, ObservedGuardRequest};
 use pietto_exec::_project::project_postgres_source_assurance::sql_of;
@@ -719,7 +721,8 @@ fn test_psycopg_page_is_never_submitted_without_jit_off() {
 /// Python's `guards=SimpleNamespace(context=SimpleNamespace(separate_allowed=True), ...)`: a
 /// guard context that allows a separate statement and verifies any owner.
 struct SeparateContext(Arc<GuardProgram>);
-impl GuardContextFace for SeparateContext {
+impl GuardContextFace for SeparateContext {}
+impl GuardContextFaceMethods for SeparateContext {
     fn class(&self) -> &'static str {
         "ObservedGuardContext"
     }

@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use pietto_exec::_project::project_execution::{PIN_CHECK, Pin, pinned};
 use pietto_execution::execution::_errors::Raised;
-use pietto_execution::execution::_handle::{AttemptFacts, Managed, Owner, ResultHandle};
+use pietto_execution::execution::_handle::{
+    AttemptFacts, Managed, Owner, OwnerMethods, ResultHandle,
+};
 
 use super::{CHILD, child, compile};
 
@@ -21,7 +23,8 @@ struct StandIn {
     calls: Mutex<Vec<&'static str>>,
 }
 
-impl Owner for StandIn {
+impl Owner for StandIn {}
+impl OwnerMethods for StandIn {
     fn attempt(&self) -> String {
         "result-schema-attempt".to_owned()
     }

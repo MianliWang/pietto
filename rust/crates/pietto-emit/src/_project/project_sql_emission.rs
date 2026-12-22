@@ -76,8 +76,10 @@ pub fn _repr_count<T>(value: &[T]) -> usize {
     value.len()
 }
 
-/// py: `_project/project_sql_emission.py:94`
-pub trait EmissionArtifact: Send + Sync {
+/// The methods of [`EmissionArtifact`], apart from its `Send + Sync`: for a vtable rustc proves
+/// a trait's own supertraits with its new trait solver, which takes four minutes over the project
+/// record graph; a trait without methods has no such check (engineering lesson BT-1).
+pub trait EmissionArtifactMethods {
     /// py: line 103. A subclass that keeps its own fields (exec's `GuardedArtifact`) gives its
     /// own; this default is the base summary's shape with no counts.
     fn __repr__(&self) -> String {
@@ -100,6 +102,8 @@ pub trait EmissionArtifact: Send + Sync {
         self.base()
     }
 }
+/// py: `_project/project_sql_emission.py:94`
+pub trait EmissionArtifact: EmissionArtifactMethods + Send + Sync {}
 /// The base class's own instances; `arena` is the project arena its plan nodes live in.
 pub struct EmissionArtifactBase {
     pub arena: Arc<Ast>,
@@ -116,7 +120,8 @@ pub struct EmissionArtifactBase {
     pub parameter_uses:
         Vec<std::sync::Arc<pietto_plan::_project::project_sql_emission_parameters::NativeUse>>,
 }
-impl EmissionArtifact for EmissionArtifactBase {
+impl EmissionArtifact for EmissionArtifactBase {}
+impl EmissionArtifactMethods for EmissionArtifactBase {
     fn __repr__(&self) -> String {
         format!(
             "EmissionArtifact(request=..., ast=..., rendered=..., original_requirements=<{}>, \

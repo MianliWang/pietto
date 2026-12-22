@@ -38,7 +38,8 @@ use crate::_project::project_execution_source::{
     verify_temporal_uuid_catalog,
 };
 use crate::_project::project_guard_context::{
-    GuardContextFace, GuardOwner, guard_source_schema_sql, verify_guard_source_columns,
+    GuardContextFace, GuardContextFaceMethods, GuardOwner, guard_source_schema_sql,
+    verify_guard_source_columns,
 };
 use crate::_project::project_guard_program::GuardProgram;
 use crate::_project::project_mysql_view_source::{ViewLimits, recognize_view};
@@ -917,7 +918,8 @@ impl MySQLGuardContext {
         Ok(())
     }
 }
-impl GuardContextFace for MySQLGuardContext {
+impl GuardContextFace for MySQLGuardContext {}
+impl GuardContextFaceMethods for MySQLGuardContext {
     fn class(&self) -> &'static str {
         "MySQLGuardContext"
     }

@@ -28,7 +28,8 @@ use pietto_results::_project::project_result_output::Upward;
 
 /// An upward object that is not an execution projection.
 struct Foreign;
-impl pietto_results::ports::UpwardObject for Foreign {
+impl pietto_results::ports::UpwardObject for Foreign {}
+impl pietto_results::ports::UpwardObjectMethods for Foreign {
     fn checks(&self) -> &dyn pietto_results::ports::ExecutionChecks {
         &ExecutionChecksImpl
     }
