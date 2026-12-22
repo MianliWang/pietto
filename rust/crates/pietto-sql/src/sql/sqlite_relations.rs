@@ -530,6 +530,15 @@ impl _Statement {
             "upper" => format!("UPPER({})", sql[0]),
             "len" => format!("LENGTH({})", sql[0]),
             "substr" => format!("SUBSTR({})", sql.join(", ")),
+            // SQLite's REPLACE of an empty text returns its first argument and reads no NULL
+            // replacement.
+            "replace"
+                if matches!(&args[1], ExpressionIR::LiteralIR(search)
+                    if matches!(&search.value, StaticValue::Str(text) if text.is_empty()))
+                    && args[2].value_type().nullability != NullabilityIR::NonNull =>
+            {
+                format!("CASE WHEN {} IS NOT NULL THEN {} END", sql[2], sql[0])
+            }
             "replace" => format!("REPLACE({})", sql.join(", ")),
             "contains" => format!("INSTR({}, {}) > 0", sql[0], sql[1]),
             "starts_with" => format!("INSTR({}, {}) = 1", sql[0], sql[1]),

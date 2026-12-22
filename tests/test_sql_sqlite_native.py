@@ -2147,6 +2147,46 @@ _PROJECT_SCALARS = (
         arguments=(),
     ),
     _Cell(
+        "project-scalar-replace-null",
+        _q(
+            _b(
+                "select",
+                'gone = replace("ab", "", s)',
+                'never = replace(s, "", None)',
+                'kept = replace(s, "", "z")',
+            ),
+            "order by id",
+        ),
+        ("gone", "never", "kept"),
+        tuple((None if s is None else "ab", None, s) for _, _, s, _, _ in _READBACK),
+        True,
+        arguments=(),
+    ),
+    # A single file takes only a literal search, so this cell has a parameter.
+    _Cell(
+        "project-scalar-replace-null-of-an-empty-value",
+        _q(
+            "where id >= low",
+            _b(
+                "select",
+                'a = replace("ab", s, None)',
+                'b = replace("ab", s, lower(s) if b else None)',
+                'c = replace(replace("ab", s, s), s, "z")',
+            ),
+            "order by id",
+            parameters="(low: Int)",
+        ),
+        ("a", "b", "c"),
+        tuple(
+            (None, None, None)
+            if not isinstance(s, str)
+            else (None, "ab" if b else None, "zb" if s == "a" else "ab")
+            for _, _, s, b, _ in _READBACK
+        ),
+        True,
+        arguments=(1,),
+    ),
+    _Cell(
         "project-scalar-nested-collation",
         _q(
             'where id >= low and (same_value(coalesce(s, "?"), "a") or same_value((s if b else None), "a"))',

@@ -2,6 +2,11 @@
 
 use pietto_ir::ir::model::StaticValue;
 
+/// Why an expression longer than `OUTPUT_LIMIT_BYTES` is refused as it is written: a call can
+/// write several copies of an operand, so nested calls would fill the memory before their file
+/// is measured.
+pub const EXPRESSION_OVER_LIMIT: &str = "One expression exceeds the 64 MiB output limit, as nested calls repeat their operands; compute a part of it in another table";
+
 /// The Python exception class an emitter raises; `postgres.py` and `mysql.py` turn a
 /// `TypeError` or `ValueError` into a backend diagnostic carrying `str(error)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

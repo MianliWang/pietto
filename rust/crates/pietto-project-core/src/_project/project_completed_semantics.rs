@@ -209,18 +209,10 @@ pub fn _completed_row_references(
                     return source.normalized_expression(ast);
                 }
                 Source::ProjectNoJoinGroupedOutput(source) => {
-                    let analyses: Vec<_> = source
-                        .readiness
-                        .finalization
-                        .analyses
-                        .iter()
-                        .filter(|analysis| analysis.item == item)
-                        .collect();
-                    assert!(
-                        analyses.len() <= 1,
-                        "ValueError: Aggregate references require one exact argument analysis."
-                    );
-                    if let Some(predicate) = analyses.first().and_then(|analysis| analysis.predicate_expression.as_ref()) {
+                    // A composition has an analysis for each aggregate, and none has a predicate.
+                    let analyses = source.readiness.finalization.analyses.iter();
+                    let mut analyses = analyses.filter(|analysis| analysis.item == item);
+                    if let Some(predicate) = analyses.find_map(|analysis| analysis.predicate_expression.as_ref()) {
                         return predicate.expression;
                     }
                 }

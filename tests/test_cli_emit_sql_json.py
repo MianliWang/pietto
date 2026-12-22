@@ -656,3 +656,39 @@ def test_emit_sql_refuses_sql_past_the_output_limit(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"{path}:{line + 1}:1 PIE-B1000 error: {message}\n"
+
+
+@pytest.mark.parametrize(
+    ("target", "call", "levels"),
+    [
+        ("postgres", 'lpad({}, 9, "x")', 16),
+        ("mysql", '("x" if contains("ab", {}) else name)', 22),
+        ("mysql", '("x" if starts_with("ab", {}) else name)', 22),
+    ],
+)
+def test_emit_sql_stops_at_an_expression_past_the_output_limit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    call: str,
+    levels: int,
+) -> None:
+    """These calls write an operand two or three times, so nested ones grow with a
+    power of their depth: the writing stops at the limit and not when the memory ends."""
+    lets = "".join(
+        f"    let v{n + 1} = {call.format(f'v{n}')}\n" for n in range(levels)
+    )
+    path = _write(
+        tmp_path,
+        "nested.pietto",
+        "shape Row:\n    id: Int\n    name: Text\n\n"
+        f'source rows: Row = {target}.table("rows")\n\n'
+        f"query q:\n    from rows\n    let v0 = name\n{lets}    select id, v{levels}\n",
+    )
+    assert cli.main(["emit-sql", str(path), "--dialect", target]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith(
+        "One expression exceeds the 64 MiB output limit, as nested calls repeat "
+        "their operands; compute a part of it in another table\n"
+    )

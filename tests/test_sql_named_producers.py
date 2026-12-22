@@ -154,7 +154,11 @@ def test_file_aggregates_local_relations():
             2
     from local
     group by id
-    select id, n = count()
+    select:
+        id
+        n = count()
+        big = any(o.id > 3 for o in group)
+        small = all(o.id < 3 for o in group)
 
 query empty_total:
     let local:
@@ -165,10 +169,43 @@ query empty_total:
     sql = statements["totals"]
     assert sql.count("CAST(2 AS BIGINT)") == 2
     assert sql.index("VALUES") < sql.index('COUNT(*) AS "n"') < sql.index("GROUP BY")
+    assert '(COUNT(CASE WHEN "id" > 3 THEN 1 END) > 0) AS "big"' in sql
+    assert '(COUNT(CASE WHEN "id" < 3 THEN NULL ELSE 1 END) = 0) AS "small"' in sql
     empty = statements["empty_total"]
     assert (
         empty.index("WHERE FALSE") < empty.index("SUM(") < empty.index('"local"."id"')
     )
+
+
+@pytest.mark.parametrize(
+    ("output", "code"),
+    [
+        ("big = any(o.amount > 10 for o in group)", "PIE-S2334"),
+        ("big = not any(o.amount > 10 for o in group)", "PIE-S2310"),
+        ("any(o.amount > 10 for o in group)", "PIE-S2313"),
+    ],
+)
+def test_a_misused_group_test_reports_nothing_about_the_values_relations(
+    tmp_path, output, code
+):
+    source = f"""table orders:
+    values(customer: Int, amount: Int):
+        1, 20
+
+table customers:
+    values(id: Int, name: Text):
+        1, "Ann"
+
+query big_orders:
+    from orders
+    inner join customers on orders.customer == customers.id
+    group by customers.name
+    select:
+        name = customers.name
+        {output}
+"""
+    run = cli.emit_sql(tmp_path, source, "postgres", "--format", "json")
+    assert (run.code, run.codes, run.json["artifacts"]) == (1, [code], [])
 
 
 @pytest.mark.parametrize("dialect", ["mysql", "sqlite"])

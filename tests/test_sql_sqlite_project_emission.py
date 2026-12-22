@@ -439,6 +439,49 @@ def test_suffix_and_like_read_the_subject_once_per_call(tmp_path: Path) -> None:
     assert "GLOB 'a%[*][?][[]]!'''" in document["sql"]
 
 
+def test_replace_reads_again_a_replacement_that_an_empty_search_leaves_unread(
+    tmp_path: Path,
+) -> None:
+    """SQLite's REPLACE of an empty text returns its first argument and reads no NULL
+    replacement; the other targets give NULL."""
+    body = """query result:
+    from orders
+    select:
+        a = replace("ab", note, lower(note))
+        b = replace(note, "", None)
+        c = replace(note, "x", note)
+        d = replace(note, note, "x")
+"""
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED", document
+    assert document["sql"] == (
+        "SELECT REPLACE('ab', `s0`.`note`, (LOWER(`s0`.`note`))) || "
+        "SUBSTR((LOWER(`s0`.`note`)), 1, 0) AS `a`, "
+        "REPLACE(`s0`.`note`, '', NULL) || SUBSTR(NULL, 1, 0) AS `b`, "
+        "REPLACE(`s0`.`note`, 'x', `s0`.`note`) AS `c`, "
+        "REPLACE(`s0`.`note`, `s0`.`note`, 'x') AS `d` FROM `main`.`orders` AS `s0`"
+    )
+
+
+def test_a_replacement_read_twice_holds_no_other_one(tmp_path: Path) -> None:
+    """Each nesting would double the SQL of the innermost replacement."""
+    body = "query result:\n    from orders\n    select a = {}\n"
+    inner = "replace(note, note, note)"
+    for name, value in (
+        ("read once", f'replace(note, "x", {inner})'),
+        ("the text", f"replace({inner}, note, note)"),
+    ):
+        status, document = emit(tmp_path / name, body.format(value))
+        assert status == "VERIFIED", document
+
+    value = f"replace(note, note, lower({inner}))"
+    status, document = emit(tmp_path / "read twice", body.format(value))
+    assert (status, details(document)) == (
+        "BLOCKED",
+        [("PIE-B1003", "sqlite_expression_not_admitted")],
+    )
+
+
 def test_string_agg_keeps_both_directions_without_an_extra_tie_breaker(
     tmp_path: Path,
 ) -> None:

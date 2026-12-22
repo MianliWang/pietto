@@ -16,6 +16,7 @@ use pietto_ast::syntax_admission::{
 use pietto_diag::errors::Diagnostic;
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::ports::SemanticHooksImpl;
+use pietto_semantic::semantic::generators::group_any_calls;
 use pietto_semantic::semantic::inline_functions::_tree_nodes;
 use pietto_semantic::semantic::source_connectors::{_POSTGRES_TABLE, _callee_name, FILE_VALUES};
 use pyvalue::PyStr;
@@ -108,6 +109,8 @@ pub fn lower_file_relations(
     script: Id<Script>,
 ) -> Result<FileRelations, Vec<Arc<Diagnostic>>> {
     let mut result = FileRelations::new(script);
+    // As analysis reads it: a SELECT item's `any(... for o in group)` tests a group.
+    let script = group_any_calls(ast, script);
     let authored = ast.get(script);
     let unsupported = |d: &Definition| match d {
         Definition::SourceDef(id) => !matches!(
@@ -134,7 +137,7 @@ pub fn lower_file_relations(
         .iter()
         .any(|d| matches!(d, Definition::BlockRelationDef(_)))
         || authored.definitions.iter().any(unsupported)
-        || unadmitted_syntax_diagnostics(ast, script, false, true, &SemanticHooksImpl)
+        || unadmitted_syntax_diagnostics(ast, result.script, false, true, &SemanticHooksImpl)
             .iter()
             .any(|d| !matches!(d.code.as_str(), "PIE-S2345" | "PIE-S2347"))
     {

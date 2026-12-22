@@ -128,3 +128,88 @@ def test_aggregate_composition_reads_the_exact_grouped_let_key(
     run = cli_public.emit_sql(tmp_path, source, "postgres", "--format", "json")
     assert run.code == 0, run.out
     assert "GROUP BY" in run.json["artifacts"][0]["sql"]
+
+
+_GROUPED = (
+    MATRIX_SHAPE + 'source orders: Order = {dialect}.table("orders")\n'
+    "query other:\n    from orders\n    select status\n"
+    "query q:\n    from orders\n    let net = amount - tax\n"
+    "    group by status, net\n    select:\n"
+)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize("window_first", [False, True])
+@pytest.mark.parametrize(
+    "output",
+    [
+        "coalesce(sum(amount), 0) + 1",
+        "net + count()",
+        "any(o.amount > 1 for o in group)",
+        "all(o.amount > 1 for o in group)",
+    ],
+)
+def test_a_window_reads_the_keys_beside_only_composed_aggregates_or_group_tests(
+    output: str, dialect: str, window_first: bool, tmp_path: Path
+) -> None:
+    items = ["status", f"total = {output}"]
+    items.insert(1 if window_first else 2, "place = rank() window(order by status)")
+    source = _GROUPED.format(dialect=dialect)
+    source += "".join(f"        {item}\n" for item in items)
+
+    run = cli_public.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert run.code == 0, run.out
+    assert [artifact["name"] for artifact in run.json["artifacts"]] == ["other", "q"]
+    sql = run.json["artifacts"][1]["sql"].replace("`", '"')
+    assert 'RANK() OVER (ORDER BY "status" ASC)' in sql
+    assert 'GROUP BY\n    "status"' in sql
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    "window", ["", "        place = rank() window(order by kind)\n"]
+)
+def test_a_decimal_quotient_refuses_only_its_own_query_also_beside_a_window(
+    window: str, dialect: str, tmp_path: Path
+) -> None:
+    """A quotient of a Decimal aggregate has no type, so no SQL. Beside a window it
+    ended the file's emission with PIE-I1000, where its aggregates have a type."""
+    source = (
+        "shape Sale:\n    kind: Text\n    price: Decimal(9, 2)\n\n"
+        f'source sales: Sale = {dialect}.table("sales")\n\n'
+        "query other:\n    from sales\n    select kind\n\n"
+        "query q:\n    from sales\n    group by kind\n    select:\n"
+        f"        kind\n        mean = sum(price) / count()\n{window}"
+    )
+    run = cli_public.emit_sql(tmp_path, source, dialect, "--format", "json")
+    assert (run.code, run.codes) == (1, ["PIE-B1000"]), run.out
+    assert [artifact["name"] for artifact in run.json["artifacts"]] == ["other"]
+
+
+@pytest.mark.parametrize(
+    ("total", "expected"),
+    [
+        # A window reads no composed output, also beside a direct aggregate.
+        ("coalesce(sum(amount), 0)", ("PIE-S2102", "Unknown field: total")),
+        # A refused composition reports nothing about the window beside it.
+        ("coalesce(sum(amount), amount)", ("PIE-S2310", "Aggregate composition")),
+    ],
+)
+def test_a_window_over_a_composed_aggregate_is_refused_at_check(
+    total: str, expected: tuple[str, str], tmp_path: Path
+) -> None:
+    source = _GROUPED.format(dialect="postgres")
+    source += f"        status\n        total = {total}\n"
+    source += "        place = rank() window(order by total)\n"
+
+    for command in ("check", "emit-sql"):
+        path = cli_public.source(tmp_path, source)
+        options = ("--dialect", "postgres") if command == "emit-sql" else ()
+        run = cli_public.run(
+            command, path.name, *options, "--format", "json", cwd=tmp_path
+        )
+        ((code, message),) = [
+            (d["code"], d["message"]) for d in run.json["diagnostics"]
+        ]
+        assert (run.code, code) == (1, expected[0])
+        assert message.startswith(expected[1])

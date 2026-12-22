@@ -30,8 +30,9 @@ use crate::sql::expressions::{
     null_number_operand_sql, one_character_text_literal, render_group_test,
 };
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
+use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::relations::source_order;
-use crate::sql::render::SqlResultOf;
+use crate::sql::render::{EXPRESSION_OVER_LIMIT, SqlResultOf};
 use crate::sql::window_strategy::{
     MYSQL_EXCLUDE_REFUSAL, MYSQL_GROUPS_OFFSET_REFUSAL, WindowTargetDialect,
     decide_inline_window_target, range_offset_refusal,
@@ -205,6 +206,14 @@ pub fn render_mysql_expression(expression: &ExpressionIR) -> SqlResultOf<String>
 
 /// py: `sql/mysql_expressions.py:164`
 pub fn _render_mysql_expression(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
+    let sql = expression_sql(expression, nested)?;
+    if sql.len() > OUTPUT_LIMIT_BYTES {
+        return Err(mysql_error(EXPRESSION_OVER_LIMIT));
+    }
+    Ok(sql)
+}
+
+fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
     let sql = match expression {
         ExpressionIR::AnyFieldIR(field) => {
             return quote_qualified_identifier(&[field.binding.clone(), field.name.clone()]);
@@ -1283,6 +1292,14 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         ("substr", [text, start, count]) => format!("SUBSTRING({text}, {start}, {count})"),
         ("replace", [text, from, to]) => format!("REPLACE({text}, {from}, {to})"),
         ("matches", [text, pattern]) => format!("REGEXP_LIKE({text}, {pattern}, 'c')"),
+        // INSTR compares under its first argument's collation, which for a literal or a cast is
+        // not the column's. REPLACE keeps its first argument's too: here '#' with the column's.
+        ("contains", [text, needle])
+            if !has_column_collation(&expression.arguments[0])
+                && has_column_collation(&expression.arguments[1]) =>
+        {
+            format!("INSTR(REPLACE(COALESCE('#', {needle}), '#', {text}), {needle}) > 0")
+        }
         ("contains", [text, needle]) => format!("INSTR({text}, {needle}) > 0"),
         ("starts_with", [text, prefix]) => {
             format!("LEFT({text}, CHAR_LENGTH({prefix})) = {prefix}")
@@ -1319,6 +1336,23 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         ),
         _ => return Err(unsupported()),
     })
+}
+
+/// Whether a Text value has a column's collation on MySQL.
+fn has_column_collation(expression: &ExpressionIR) -> bool {
+    match expression {
+        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => true,
+        ExpressionIR::ConditionalIR(conditional) => {
+            has_column_collation(&conditional.when_true)
+                || has_column_collation(&conditional.when_false)
+        }
+        ExpressionIR::CallIR(call) => match call.callee.as_str() {
+            "concat" | "coalesce" => call.arguments.iter().any(has_column_collation),
+            // Also REPLACE and NULLIF keep their first argument's collation.
+            _ => call.arguments.first().is_some_and(has_column_collation),
+        },
+        _ => false,
+    }
 }
 
 /// py: `sql/mysql_expressions.py:1148`

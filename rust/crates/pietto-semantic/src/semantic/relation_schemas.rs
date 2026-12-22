@@ -523,12 +523,13 @@ pub fn _aggregate_projection_diagnostics(
 ) -> (Vec<Arc<Diagnostic>>, BTreeSet<Id<SelectItem>>) {
     use crate::semantic::aggregates::{
         accepts_projection_argument, aggregate_alias_required_diagnostic,
-        contains_semantic_aggregate, deferred_argument_expression_diagnostic, extremum_refuses_let,
-        is_count_distinct_tuple, is_semantic_aggregate_call,
-        is_supported_semantic_aggregate_argument, is_supported_semantic_aggregate_arity,
-        mixed_projection_diagnostic, nested_aggregate_diagnostic, nested_semantic_aggregate,
-        quantile_fraction_diagnostic, semantic_aggregate_call_name,
-        unknown_row_generator_diagnostic, wrong_argument_type_diagnostic, wrong_arity_diagnostic,
+        composes_typed_aggregates, contains_semantic_aggregate,
+        deferred_argument_expression_diagnostic, extremum_refuses_let, is_count_distinct_tuple,
+        is_semantic_aggregate_call, is_supported_semantic_aggregate_argument,
+        is_supported_semantic_aggregate_arity, mixed_projection_diagnostic,
+        nested_aggregate_diagnostic, nested_semantic_aggregate, quantile_fraction_diagnostic,
+        semantic_aggregate_call_name, unknown_row_generator_diagnostic,
+        wrong_argument_type_diagnostic, wrong_arity_diagnostic,
     };
     use crate::semantic::expressions::_canonical_value_type;
     use crate::semantic::group_by::{
@@ -569,10 +570,17 @@ pub fn _aggregate_projection_diagnostics(
                 false,
                 reported_errors,
             );
+            let accepted = found.is_empty() && ast.get(item).alias.is_some();
             diagnostics.extend(found);
-            if valid {
+            // Without a type of its own it is an aggregate projection all the same.
+            if valid
+                || accepted
+                    && (expression_value_types)
+                        .is_some_and(|types| composes_typed_aggregates(ast, expression, types))
+            {
                 valid_aggregate_items.push(item);
-            } else {
+            }
+            if !valid {
                 invalid_items.insert(item);
             }
             continue;

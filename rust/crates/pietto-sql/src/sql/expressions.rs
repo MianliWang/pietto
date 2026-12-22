@@ -11,8 +11,10 @@ use pietto_ir::ir::model::{
     WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
 };
 
+use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 use crate::sql::render::{
-    SqlResultOf, quote_identifier, quote_qualified_identifier, render_literal, value_error,
+    EXPRESSION_OVER_LIMIT, SqlResultOf, quote_identifier, quote_qualified_identifier,
+    render_literal, value_error,
 };
 use crate::sql::window_strategy::{
     WindowTargetDialect, decide_inline_window_target, range_offset_refusal,
@@ -237,6 +239,14 @@ pub fn expression_uses_qualified_field(expression: &ExpressionIR) -> bool {
 
 /// py: `sql/expressions.py:240`
 pub fn _render_expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
+    let sql = expression_sql(expression, nested)?;
+    if sql.len() > OUTPUT_LIMIT_BYTES {
+        return Err(value_error(EXPRESSION_OVER_LIMIT));
+    }
+    Ok(sql)
+}
+
+fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
     let sql = match expression {
         ExpressionIR::AnyFieldIR(field) => {
             return quote_qualified_identifier(&[field.binding.clone(), field.name.clone()]);

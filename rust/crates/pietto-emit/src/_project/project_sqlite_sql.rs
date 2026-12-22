@@ -59,6 +59,7 @@ pub const SCALARS: &[(&str, &str)] = &[
     ("upper", "UPPER"),
     ("trim", "TRIM"),
     ("replace", "REPLACE"),
+    ("replace_null", "REPLACE"),
     ("substr", "SUBSTR"),
     ("contains", "INSTR"),
     ("starts_with", "INSTR"),
@@ -73,7 +74,7 @@ pub(super) fn scalar_arity(function: &str, count: usize) -> bool {
         | "date_of" => count == 1,
         "nullif" | "same_value" | "contains" | "starts_with" | "ends_with" | "like"
         | "not like" => count == 2,
-        "conditional" | "replace" | "substr" | "lpad" => count == 3,
+        "conditional" | "replace" | "replace_null" | "substr" | "lpad" => count == 3,
         "coalesce" => (2..=1000).contains(&count),
         "concat" => (2..=500).contains(&count),
         _ => false,
@@ -839,6 +840,13 @@ impl Renderer<'_> {
                 match name {
                     "contains" => self.emit(" > 0", "syntax", "operator", subject),
                     "starts_with" => self.emit(" = 1", "syntax", "operator", subject),
+                    // For an empty search text SQLite returns the text and reads no
+                    // replacement. The empty part of the replacement is NULL with it.
+                    "replace_null" => {
+                        self.emit(" || SUBSTR(", "syntax", "operator", subject);
+                        self.option(&args[2]);
+                        self.emit(", 1, 0)", "syntax", "operator", subject);
+                    }
                     _ => {}
                 }
             }
@@ -1534,8 +1542,8 @@ pub fn ast_rules_hold(
                 let expected = match name {
                     "conditional" => n.arguments[1..].iter().any(text),
                     "coalesce" | "nullif" | "same_value" => n.arguments.iter().any(text),
-                    "concat" | "replace" | "trim" | "lower" | "upper" | "substr" | "cast_text"
-                    | "lpad" | "date_of" => true,
+                    "concat" | "replace" | "replace_null" | "trim" | "lower" | "upper"
+                    | "substr" | "cast_text" | "lpad" | "date_of" => true,
                     _ => false,
                 };
                 if n.text != expected || (name == "same_value" && n.arguments.iter().any(is_null)) {

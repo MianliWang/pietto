@@ -159,6 +159,28 @@ def test_a_join_reads_a_having_over_a_repeated_key_beside_a_fixing_where(
     assert f" WHERE ({where}))" in sql["k"]
 
 
+@pytest.mark.parametrize(
+    "window",
+    (
+        "        place = row_number() window(order by key)\n    qualify place <= 1\n",
+        "    qualify row_number() window(order by key) <= 1\n",
+    ),
+    ids=("selected", "hidden"),
+)
+def test_a_composition_of_two_aggregates_passes_through_a_qualify(tmp_path, window):
+    """One output then has two aggregate analyses. Before: INPUT_REJECTED `Project
+    planning roots are unavailable.`"""
+    outcome = emit_source(
+        tmp_path,
+        "postgres",
+        "query result:\n    from agg\n    group by key\n    select:\n        key\n"
+        "        total = count(value) + count()\n" + window,
+    )
+    data = document(outcome)
+    assert data["status"] == "VERIFIED", data
+    assert '("t3"."c1" + "t3"."c2") AS "total"' in data["sql"]
+
+
 def _query(source, *lines):
     return f"query result:\n    from {source}\n" + "".join(f"    {x}\n" for x in lines)
 

@@ -1016,7 +1016,9 @@ value.
   group key or set operation can tell which zero a merge kept; only the
   shown value's sign can differ.
 - **Transport.** Projection, `let` carry, WHERE and JOIN filtering, ORDER BY,
-  LIMIT and UNION ALL keep the stored bits, so the sign of a zero survives.
+  LIMIT and UNION ALL keep the stored bits, so the sign of a zero survives. On
+  DuckDB 2.0.1 a `qualify` that keeps the first rows by `row_number()` over one
+  ascending key may show a `-0.0` as `0.0`.
 - **Literals.** In project SQL a Float literal is a typed binary64 carrier and
   `-0.0` is a real negative zero. Single-file PostgreSQL also keeps that
   sign in a typed VALUES cell by casting text to double precision. In
@@ -2632,8 +2634,10 @@ Each local relation must be read. Reads cannot form a cycle. The limits
 are 64 local relations per declaration and 16 levels of reads from its
 outer body.
 
-An `any(...)` or `not any(...)` filter in a declaration with local
-relations, including its local bodies, gives PIE-S2334. A separate
+A test of a group in a SELECT item, such as `any(o.id > 1 for o in group)`,
+reads a local relation as `count()` does. An `any(...)` or `not any(...)`
+filter in a declaration with local relations, including its local bodies,
+gives PIE-S2334. A separate
 declaration without local relations can still use these filters. Mixing
 these blocks with `capture`, a set operation, query parameters or other
 project-only syntax keeps the original refusals for the whole file.
@@ -4787,6 +4791,20 @@ a parameter, only ASCII letters change, as on SQLite, so `lower("É")` stays
 ([contract](project-package.md#writing-a-contract-for-an-existing-database)).
 MySQL and DuckDB map other letters too, each by its own table.
 
+`replace(text, search, replacement)` is `None` when any argument is `None`. An
+empty `search` leaves the text as it is. SQLite's `REPLACE` would return that
+text beside a `None` replacement too, so SQLite SQL tests such a replacement.
+
+In a single file, MySQL SQL writes `contains(value, part)` as
+`INSTR(value, part) > 0`. `INSTR` compares under its first argument's collation,
+which for a literal or a `Text(n)` is not the column's. Such a value beside a
+column is therefore written
+`INSTR(REPLACE(COALESCE('#', part), '#', value), part) > 0`: `COALESCE` gives
+`#` the column's collation, and `REPLACE` keeps it. Like every other comparison
+it fails for a literal that the column's character set cannot hold. A literal
+that `contains` reads as a column of another relation is still compared under
+its own collation.
+
 `matches(value, pattern)` searches for a match anywhere in the text.
 It uses the target's native regular expressions. PostgreSQL writes
 `value ~ pattern`, MySQL writes `REGEXP_LIKE(value, pattern, 'c')`, and
@@ -5204,7 +5222,9 @@ HAVING and ORDER BY keep their selected-output namespaces and existing syntax.
 This first version adds no casts, constructors, conditionals, comparisons,
 windows or generators around aggregates, no nested aggregates, no non-key
 raw fields outside aggregates, and no references to another output of the
-same SELECT. Aggregate SELECT parameter positions remain PIE-S2355.
+same SELECT. A window beside such an output reads the group's keys and direct
+aggregates, never the composed output (PIE-S2102 at its name). Aggregate
+SELECT parameter positions remain PIE-S2355.
 Over an unknown input row a composition whose count result can be typed may
 pass `check`, but emission retains its refusal. The existing two-query route
 remains accepted; the [worked example](../examples/queries/aggregate_composition.pietto)

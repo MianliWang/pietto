@@ -825,7 +825,9 @@ checked before the schema.
 
 `-0.0` is admitted under the `Float` value contract, where `-0.0 == 0.0`; on
 `2.0.0` and `2.0.1` DuckDB delivered its sign bit unchanged (*derived*,
-inform). Each `execute()` captures afresh, and the caller keeps the table.
+inform), but for the [`qualify` on `row_number()`](../language.md#float-values)
+that `2.0.1` plans as an aggregate. Each `execute()` captures afresh, and the
+caller keeps the table.
 
 ## Session and attempt
 

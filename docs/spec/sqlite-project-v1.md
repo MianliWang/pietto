@@ -420,8 +420,12 @@ verifier, and consumes `ProjectSQLPlan`).
   recursively to limit SQL expression depth. A call accepts up to 500 operands,
   and `coalesce` up to 1,000 arguments. `trim` removes U+0020 spaces,
   `len` writes `LENGTH`, and `substr` and `replace` write `SUBSTR` and
-  `REPLACE`. `contains` and `starts_with` use `INSTR`, comparing its
-  result with zero (`> 0`) and one (`= 1`) respectively. The search
+  `REPLACE`. SQLite returns the text for an empty search and reads no
+  replacement, so a `replace` whose replacement `r` may be NULL and whose
+  search may be empty ends with `|| SUBSTR(r, 1, 0)`, which is NULL with `r`.
+  Such an `r` cannot hold another one (rule 9). `contains` and `starts_with`
+  use `INSTR`, comparing its result with zero (`> 0`) and one (`= 1`)
+  respectively. The search
   takes percent signs and underscores literally. The SQLite route
   checks for NUL before these functions read any source values.
 - Each `Text` comparison writes `COLLATE BINARY` after its left operand, and

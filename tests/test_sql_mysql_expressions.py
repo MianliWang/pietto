@@ -52,6 +52,75 @@ def test_approved_function_mappings_are_uppercase_and_recursive(
     )
 
 
+@pytest.mark.parametrize(
+    ("value", "searched", "expected"),
+    [
+        ('"ab"', "email", "INSTR(REPLACE(COALESCE('#', `email`), '#', 'ab'), `email`)"),
+        (
+            '"a\\\\b"',
+            "email",
+            "INSTR(REPLACE(COALESCE('#', `email`), '#', _utf8mb4 X'615c62'), `email`)",
+        ),
+        (
+            'concat("a", lower("B"))',
+            "upper(email)",
+            "INSTR(REPLACE(COALESCE('#', UPPER(`email`)), '#', "
+            "CONCAT('a', LOWER('B'))), UPPER(`email`))",
+        ),
+        # REPLACE and NULLIF have their first argument's collation.
+        (
+            'replace("ab", email, "x")',
+            "email",
+            "INSTR(REPLACE(COALESCE('#', `email`), '#', "
+            "REPLACE('ab', `email`, 'x')), `email`)",
+        ),
+        (
+            'nullif("ab", email)',
+            "email",
+            "INSTR(REPLACE(COALESCE('#', `email`), '#', "
+            "NULLIF('ab', `email`)), `email`)",
+        ),
+        (
+            '("ab" if id > 1 else None)',
+            "email",
+            "INSTR(REPLACE(COALESCE('#', `email`), '#', "
+            "(CASE WHEN (`id` > 1) THEN 'ab' ELSE NULL END)), `email`)",
+        ),
+        (
+            'concat("a", Text(id))',
+            "email",
+            "INSTR(REPLACE(COALESCE('#', `email`), '#', "
+            "CONCAT('a', (CAST(`id` AS CHAR)))), `email`)",
+        ),
+        # One arm with a column gives the whole text its collation.
+        (
+            '"cab"',
+            '("ab" if id > 1 else email)',
+            "INSTR(REPLACE(COALESCE('#', (CASE WHEN (`id` > 1) THEN 'ab' ELSE `email`"
+            " END)), '#', 'cab'), (CASE WHEN (`id` > 1) THEN 'ab' ELSE `email` END))",
+        ),
+        ("email", '"ab"', "INSTR(`email`, 'ab')"),
+        ('concat("a", email)', "unit", "INSTR(CONCAT('a', `email`), `unit`)"),
+        (
+            'replace(email, "a", "b")',
+            "unit",
+            "INSTR(REPLACE(`email`, 'a', 'b'), `unit`)",
+        ),
+        ('"ab"', '"b"', "INSTR('ab', 'b')"),
+        ('"1,2"', "Text(id)", "INSTR('1,2', (CAST(`id` AS CHAR)))"),
+    ],
+)
+def test_contains_searches_a_literal_under_the_collation_of_the_column(
+    value: str, searched: str, expected: str, tmp_path: Path
+) -> None:
+    """MySQL's INSTR compares under its first argument's collation, which for a literal is
+    not the column's, and REPLACE's result keeps its first argument's. Only a text
+    without a column beside a column needs the longer form."""
+    assert _selected(tmp_path, f"a = contains({value}, {searched})") == (
+        f"SELECT\n    {expected} > 0 AS `a`\nFROM `t`"
+    )
+
+
 # The checker refuses each shape before any backend sees it; the backend's own
 # messages for hand-built IR are pietto-sql's handbuilt oracle records.
 ROUND_HINT = (

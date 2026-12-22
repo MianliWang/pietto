@@ -240,6 +240,23 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
                 "projections without GROUP BY",
             ),
         ),
+        # A quotient of a Decimal aggregate has no type and is an aggregate projection.
+        (
+            "status\n        value = sum(amount) / 2",
+            (
+                "PIE-S2312",
+                "Aggregate projections cannot be mixed with non-aggregate "
+                "projections without GROUP BY",
+            ),
+        ),
+        (
+            "value = sum(amount) / 2\n        place = rank() window(order by status)",
+            (
+                "PIE-S2312",
+                "Aggregate projections cannot be mixed with non-aggregate "
+                "projections without GROUP BY",
+            ),
+        ),
     ],
 )
 def test_existing_decimal_aggregate_invalid_shapes_keep_existing_diagnostics(

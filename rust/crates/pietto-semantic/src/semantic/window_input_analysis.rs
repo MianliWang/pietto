@@ -13,13 +13,14 @@ use pietto_ast::ast_nodes::{Ast, Expr, Id, NameOrDotted, SelectItem, TypeExpr};
 use pyvalue::PyError;
 
 use crate::semantic::aggregates::{
-    child_expressions, contains_semantic_aggregate, is_semantic_aggregate_call,
+    aggregate_composition_leaves, child_expressions, composes_typed_aggregates,
+    contains_semantic_aggregate, generator_aggregate_result_value_type, is_semantic_aggregate_call,
     semantic_aggregate_call_name, semantic_projection_aggregate_result_value_type,
 };
 use crate::semantic::capability_facts::value_error;
 use crate::semantic::expressions::infer_row_expression;
 pub use crate::semantic::group_by::DerivedRelation;
-use crate::semantic::group_by::project_grouped_schema;
+use crate::semantic::group_by::{composed_aggregate_output_field, project_grouped_schema};
 use crate::semantic::model::{
     ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
@@ -285,6 +286,14 @@ pub fn _build_grouped_scope(
 ) -> Arc<WindowInputScope> {
     use WindowInputOriginKind as Origin;
     let mut scratch_types = value_types.clone();
+    // A computed key has the type of its `let` value.
+    for (name, value) in let_expressions.into_iter().flatten() {
+        if let Some(value_type) = let_value_types.and_then(|types| types.get(name)) {
+            scratch_types
+                .entry(*value)
+                .or_insert_with(|| value_type.clone());
+        }
+    }
     _populate_aggregate_value_types(
         ast,
         definition,
@@ -325,6 +334,7 @@ pub fn _build_grouped_scope(
         _group_key_identities(ast, definition, input_schema, field_qualifier, lets);
 
     let mut output_bindings = Vec::new();
+    let mut has_valid_group_aggregate = false;
     for (item, output_name) in select_items.iter().zip(&output_names) {
         let expression = ast.get(*item).expression;
         let Some(output_name) = output_name else {
@@ -337,9 +347,26 @@ pub fn _build_grouped_scope(
             continue;
         };
         if !_is_concrete_field(field) {
+            // A composition that only lacks a type of its own.
+            if composes_typed_aggregates(ast, expression, &scratch_types) {
+                let (_, refused, _) = composed_aggregate_output_field(
+                    ast,
+                    *item,
+                    definition,
+                    input_schema,
+                    Some(&scratch_types),
+                    let_expressions,
+                    type_expansions,
+                    let_extrema,
+                    None,
+                );
+                has_valid_group_aggregate |= refused.is_empty();
+            }
             continue;
         }
         let (origin, source_field_name) = if contains_semantic_aggregate(ast, expression) {
+            // A composed aggregate, which no window reads, admits the group's windows too.
+            has_valid_group_aggregate = true;
             if !(matches!(expression, Expr::CallExpr(_))
                 && is_semantic_aggregate_call(ast, expression)
                 && ast.get(*item).alias.is_some())
@@ -373,9 +400,6 @@ pub fn _build_grouped_scope(
         ));
     }
 
-    let has_valid_group_aggregate = output_bindings
-        .iter()
-        .any(|item| item.origin == Origin::AggregateResult);
     let ambiguous_names = _ambiguous_output_names(&output_bindings, input_schema, field_qualifier);
     output_bindings.retain(|item| !ambiguous_names.iter().any(|(name, _)| *name == item.name));
     let mut bindings = output_bindings.clone();
@@ -492,8 +516,28 @@ pub fn _populate_aggregate_value_types(
         DerivedRelation::TableDef(id) => &ast.get(id).select_items,
         DerivedRelation::QueryDef(id) => &ast.get(id).select_items,
     };
-    for item in select_items {
-        let expression = ast.get(*item).expression;
+    let infer = |expression, value_types: &mut IndexMap<Expr, Arc<ValueType>>| {
+        infer_row_expression(
+            ast,
+            expression,
+            input_schema,
+            value_types,
+            &mut Vec::new(), // the kernel appends to a list Python drops
+            true,
+            Some(field_qualifier),
+            let_value_types,
+            let_expressions,
+            None,
+            type_expansions,
+            None,
+            None,
+            &[],
+        )
+    };
+    let outputs = (select_items.iter().map(|item| ast.get(*item).expression))
+        .filter(|output| contains_semantic_aggregate(ast, *output));
+    let leaves = |output| aggregate_composition_leaves(ast, output);
+    for expression in outputs.clone().filter_map(leaves).flatten() {
         let Expr::CallExpr(call) = expression else {
             continue;
         };
@@ -509,34 +553,19 @@ pub fn _populate_aggregate_value_types(
                 .map(|order| ast.get(*order).expression),
         );
         let argument_types: Vec<_> = arguments
-            .map(|argument| {
-                #[allow(clippy::unnecessary_mut_passed)]
-                // the kernel appends to a list Python drops
-                infer_row_expression(
-                    ast,
-                    argument,
-                    input_schema,
-                    value_types,
-                    &mut Vec::<Arc<pietto_diag::errors::Diagnostic>>::new(),
-                    true,
-                    Some(field_qualifier),
-                    let_value_types,
-                    let_expressions,
-                    None,
-                    type_expansions,
-                    None,
-                    None,
-                    &[],
-                )
-            })
+            .map(|argument| infer(argument, value_types))
             .collect();
-        let result = semantic_projection_aggregate_result_value_type(
-            &function_name,
-            argument_types.first().map(|value_type| &**value_type),
-        );
+        let argument_type = argument_types.first().map(|value_type| &**value_type);
+        let result = semantic_projection_aggregate_result_value_type(&function_name, argument_type)
+            // `any` and `all` test the group.
+            .or_else(|| generator_aggregate_result_value_type(&function_name, argument_type?));
         if let Some(result) = result {
             value_types.insert(expression, result);
         }
+    }
+    // Then the values composed of them.
+    for output in outputs.filter(|output| leaves(*output).is_some()) {
+        infer(output, value_types);
     }
 }
 

@@ -65,7 +65,7 @@ use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
 use pietto_qbir::_project::project_query_block_ir::ProjectIRQueryBlockOperatorKind as QueryBlockKind;
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
-use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
+use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
@@ -1336,10 +1336,31 @@ impl<'a> _View<'a> {
                         .iter()
                         .all(|arg| _tag(arg).as_deref() == Some("Int"))
             }
+            // The SQL repeats such a replacement, so it holds no other one.
+            "replace" if self.null_replacement(node) => {
+                let mut pending = vec![args[2]];
+                while let Some(part) = pending.pop() {
+                    if self.null_replacement(part) {
+                        return None;
+                    }
+                    pending.extend(self.children(part));
+                }
+                return (output == "Text" && all("Text")).then_some(("replace_null", true));
+            }
             "trim" | "lower" | "upper" | "replace" | "concat" => output == "Text" && all("Text"),
             _ => false,
         };
         holds.then_some((function, output == "Text"))
+    }
+
+    /// Whether `node` is a `replace` whose replacement may be NULL and whose search text may be
+    /// empty, for which SQLite's REPLACE returns the text instead of NULL.
+    fn null_replacement(&self, node: &ProjectSQLExpression) -> bool {
+        matches!(node, E::ProjectSQLScalarCall(call) if call.callee_symbol.name == "replace")
+            && matches!(self.children(node).as_slice(), [_, search, replacement]
+                if replacement.value_type().nullability != EffectiveNullability::NonNull
+                    && !matches!(literal_of(self.ast, search),
+                        Some(LiteralValue::Str(text)) if !text.is_empty()))
     }
 
     /// py: line 676: rule 9 at one node of a `select`, `where` or aggregate argument.

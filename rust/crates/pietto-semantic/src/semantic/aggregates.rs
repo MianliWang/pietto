@@ -352,6 +352,22 @@ pub fn aggregate_composition_leaves(ast: &Ast, expression: Expr) -> Option<Vec<E
     Some(leaves)
 }
 
+/// Whether each aggregate of a composition has a type. Its own value can have none: a quotient of
+/// a Decimal aggregate does not.
+pub fn composes_typed_aggregates(
+    ast: &Ast,
+    expression: Expr,
+    value_types: &IndexMap<Expr, Arc<ValueType>>,
+) -> bool {
+    let typed = |leaf: &Expr| {
+        !is_semantic_aggregate_call(ast, *leaf)
+            || (value_types.get(leaf)).is_some_and(|found| found.kind == ValueTypeKind::Known)
+    };
+    contains_semantic_aggregate(ast, expression)
+        && aggregate_composition_leaves(ast, expression)
+            .is_some_and(|leaves| leaves.iter().all(typed))
+}
+
 /// py: `semantic/aggregates.py:361` — immediate expression children for supported AST nodes.
 pub fn child_expressions(ast: &Ast, expression: Expr) -> Vec<Expr> {
     match expression {

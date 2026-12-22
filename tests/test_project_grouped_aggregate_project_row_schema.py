@@ -507,6 +507,13 @@ _QUANTILE_FRACTION = (
             [("PIE-S2318", "Grouped projection is not a GROUP BY key: qty", 11, 9)],
         ),
         (
+            # A composed aggregate admits a window over the group's key too.
+            "    group by label\n    select:\n        label\n"
+            "        t = coalesce(sum(qty), 0)\n"
+            "        w = rank() window(order by label)\n",
+            [],
+        ),
+        (
             "    group by label\n    select:\n        label\n        t = sum(nosuch)\n",
             [("PIE-S2102", "Unknown field: nosuch", 11, 17)],
         ),
@@ -599,6 +606,7 @@ _QUANTILE_FRACTION = (
         "having_not_bool",
         "having_operands",
         "window_order_key",
+        "window_beside_a_composition",
         "aggregate_unknown_field",
         "aggregate_qualified_unknown_field",
         "unknown_group_key",
@@ -1307,8 +1315,11 @@ _GROUP_TESTS = (
         "    group by label\n" + _GROUP_TESTS + "    having a or b\n    order by b\n",
         "    select:\n        a = all(o.qty > 1 for o in group)\n"
         "        b = any(o.id > 2 for o in group)\n",
+        "    group by label\n"
+        + _GROUP_TESTS
+        + "        w = rank() window(order by label)\n",
     ),
-    ids=("grouped", "no_group_by"),
+    ids=("grouped", "no_group_by", "beside_a_window"),
 )
 def test_a_schema_version_2_project_checks_the_test_of_a_group(tmp_path, capsys, body):
     assert _project_and_file_diagnostics(tmp_path, capsys, 2, body) == [(0, [])] * 2
