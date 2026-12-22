@@ -44,7 +44,10 @@ pub fn casefold(name: &str) -> String {
 }
 
 /// `generated_name` over an endless candidate list, which always has a free name.
-fn generated(candidates: impl Iterator<Item = String>, used: &mut BTreeSet<String>) -> String {
+pub(crate) fn generated(
+    candidates: impl Iterator<Item = String>,
+    used: &mut BTreeSet<String>,
+) -> String {
     generated_name(candidates, used).expect("an endless candidate list always has a free name")
 }
 

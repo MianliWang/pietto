@@ -18,6 +18,8 @@ mod forge_l5fp_qbir2;
 mod forge_l5fx_front;
 #[path = "literals.rs"]
 mod literals;
+#[path = "mysql_ctes.rs"]
+mod mysql_ctes;
 #[path = "mysql_double.rs"]
 mod mysql_double;
 #[path = "mysql_paired_names.rs"]

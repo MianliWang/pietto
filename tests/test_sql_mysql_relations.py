@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from itertools import pairwise
 from pathlib import Path
 
 import _pietto_cli_public as cli_public
@@ -11,6 +13,7 @@ SOURCE = (
     "    age: Int\n"
     "    deleted_at: Timestamp | None\n"
     'source users: User = mysql.table("app.users")\n'
+    'cut: Timestamp = "2020-03-01 10:00:00"\n'
 )
 
 
@@ -40,113 +43,500 @@ LOUD = """table loud:
         mail = email
         age
 """
+MARKED = """table marked:
+    from users
+    select:
+        age
+        email
+        one = 1
+        also = 1
+        minus = -1
+        shown = coalesce(email, "none")
+        low = lower(email)
+        label = Text(age)
+        half = -1.5
+        score = Float(age)
+"""
+# A user without an email finds no row of `marked`.
+MARKS = (
+    "    from users\n    let m = marked\n    left join m on users.email == m.email\n"
+)
+STAMPED = """table stamped:
+    from users
+    select:
+        email
+        gone = coalesce(deleted_at, cut)
+"""
+STAMPS = (
+    "    from users\n    let g = stamped\n    left join g on users.email == g.email\n"
+)
+COUNTS = """table counts:
+    from users
+    group by:
+        email
+    select:
+        email
+        n = count()
+table known:
+    from users
+    let c = counts
+    inner join c on users.email == c.email
+    select:
+        age = users.age
+        n = c.n
+"""
+JOIN_LOUD = "    from users\n    let l = loud\n    inner join l on users.age == l.age\n"
+EVERY_ROW = "\nLIMIT 18446744073709551615\n)"
 
 
 @pytest.mark.parametrize(
-    ("before", "body", "kept"),
+    ("before", "body", "limited", "written"),
     [
+        # A HAVING reads a key by MIN where MySQL would miss it.
         pytest.param(
             LOUD,
             "    from loud\n    group by:\n        name\n"
             '    select:\n        who = name\n        n = count()\n    having who == "A"\n',
-            ["loud"],
-            id="another label",
-        ),
-        pytest.param(
-            LOUD,
-            "    from loud\n    group by:\n        name\n"
-            '    select:\n        who = lower(name)\n        n = count()\n    having who == "a"\n',
-            ["loud"],
-            id="inside an output",
-        ),
-        pytest.param(
-            LOUD,
-            "    from loud\n    group by:\n        name\n        mail\n"
-            '    select:\n        who = name\n        name = mail\n        n = count()\n    having who == "A"\n',
-            ["loud"],
-            id="its name is another output",
+            [],
+            "HAVING\n    MIN(ANY_VALUE(`name`)) = 'A'",
+            id="having under another label",
         ),
         pytest.param(
             LOUD + "table again:\n    from loud\n    select:\n        who = name\n",
             "    from again\n    group by:\n        who\n"
-            '    select:\n        x = who\n        n = count()\n    having x == "A"\n',
-            ["again"],
-            id="through a plain column",
-        ),
-        pytest.param(
-            LOUD,
-            "    from users\n    let l = loud\n    inner join l on users.age == l.age\n"
-            "    group by:\n        l.name\n"
-            '    select:\n        who = lower(l.name)\n        n = count()\n    having who == "a"\n',
-            ["loud"],
-            id="a joined input",
-        ),
-        pytest.param(
-            LOUD,
-            "    from users\n    let l = loud\n    inner join l on users.age == l.age\n"
-            "    group by:\n        l.name\n"
-            '    select:\n        who = l.name\n        n = count()\n    having who == "A" or n > 1\n',
-            ["loud"],
-            id="a joined input beside an aggregate",
-        ),
-        pytest.param(
-            LOUD,
-            "    from loud\n    group by:\n        mail\n        age\n"
-            "    select:\n        who = mail\n        mail = age\n        n = count()\n",
-            ["loud"],
-            id="a stored key whose name is another output",
-        ),
-        pytest.param(
-            LOUD,
-            "    from loud\n    let low = lower(name)\n    group by:\n        low\n        name\n"
-            '    select:\n        who = trim(low)\n        n = count()\n    having who == "a"\n',
-            ["loud"],
-            id="inside a key computed from that key",
-        ),
-        pytest.param(
-            LOUD,
-            "    from loud\n    let low = lower(name)\n    group by:\n        low\n"
-            '    select:\n        who = trim(low)\n        n = count()\n    having who == "a"\n',
+            '    select:\n        x = lower(who)\n        n = count()\n    having x == "a"\n',
             [],
-            id="inside a computed key, which MIN reads",
+            "HAVING\n    LOWER(MIN(ANY_VALUE(`who`))) = 'a'",
+            id="having inside an output, through a plain column",
+        ),
+        pytest.param(
+            LOUD,
+            JOIN_LOUD + "    group by:\n        l.name\n"
+            '    select:\n        who = l.name\n        n = count()\n    having who == "A" or n > 1\n',
+            [],
+            "HAVING\n    (MIN(ANY_VALUE(`l`.`name`)) = 'A') OR (COUNT(*) > 1)",
+            id="having beside an aggregate",
+        ),
+        pytest.param(
+            "table pairs:\n    from users\n    let u = users\n    full join u on users.age == u.age\n"
+            "    select:\n        years = coalesce(u.age, 0)\n",
+            "    from pairs\n    group by:\n        years\n"
+            "    select:\n        x = years\n        n = count()\n    having x > 1\n",
+            [],
+            "HAVING\n    MIN(`years`) > 1",
+            id="having on a FULL JOIN relation",
+        ),
+        pytest.param(
+            "table flags:\n    from users\n    select:\n        old = any(u.age > 99 for u in users)\n",
+            "    from flags\n    group by:\n        old\n"
+            "    select:\n        x = old\n        n = count()\n    having x\n",
+            [],
+            "HAVING\n    MIN(`old`)",
+            id="having on an any without a field",
+        ),
+        pytest.param(
+            "",
+            "    from users\n    let u = users\n    inner join u on users.age == u.age\n"
+            "    group by:\n        users.email\n        u.email\n"
+            '    select:\n        who = lower(u.email)\n        n = count()\n    having who == "a"\n',
+            [],
+            "HAVING\n    LOWER(MIN(ANY_VALUE(`u`.`email`))) = 'a'",
+            id="having on one of two keys of one name",
         ),
         pytest.param(
             LOUD,
             "    from loud\n    group by:\n        name\n"
             '    select:\n        name\n        n = count()\n    having name == "A"\n',
             [],
-            id="its own label",
+            "HAVING\n    `name` = 'A'",
+            id="unchanged: having under its own label",
         ),
         pytest.param(
             LOUD,
-            "    from loud\n    group by:\n        mail\n"
-            '    select:\n        who = mail\n        n = count()\n    having who == "a"\n',
+            JOIN_LOUD + "    group by:\n        l.name\n"
+            '    select:\n        who = l.name\n        n = count()\n    having who == "A"\n',
             [],
-            id="a stored column",
+            "HAVING\n    `l`.`name` = 'A'",
+            id="unchanged: having on a selected key of a joined relation",
         ),
         pytest.param(
-            LOUD,
-            "    from loud\n    group by:\n        name\n"
-            "    select:\n        who = name\n        n = count()\n    having n > 1\n",
-            [],
-            id="an aggregate",
-        ),
-        pytest.param(
-            "table sizes:\n    from users\n    group by:\n        age\n    select:\n        age\n        n = count()\n",
-            "    from sizes\n    group by:\n        n\n"
+            COUNTS,
+            "    from counts\n    group by:\n        n\n"
             "    select:\n        size = n\n        m = count()\n    having size > 1\n",
             [],
-            id="a grouped input",
+            "HAVING\n    `n` > 1",
+            id="unchanged: having on a grouped relation",
+        ),
+        # No output takes the place of a key.
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        mail\n        age\n"
+            "    select:\n        who = mail\n        mail = age\n        n = count()\n",
+            [],
+            "FROM `loud` AS `loud`\nGROUP BY\n    `loud`.`mail`,\n    `age`",
+            id="a key whose name is another output",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    group by:\n        mail\n        age\n"
+            "    select:\n        mail\n        Mail = age\n        n = count()\n",
+            [],
+            "GROUP BY\n    `loud`.`mail`,\n    `age`",
+            id="a key whose name two outputs have but for case",
+        ),
+        pytest.param(
+            LOUD,
+            "    from loud\n    select:\n        age = mail\n"
+            "        n = count() window(partition by age)\n",
+            [],
+            "COUNT(*) OVER (PARTITION BY `loud`.`age`) AS `n`",
+            id="a window key whose name is another output",
+        ),
+        pytest.param(
+            LOUD,
+            JOIN_LOUD + "    group by:\n        users.email\n        l.mail\n"
+            "    select:\n        email = l.mail\n        n = count()\n",
+            [],
+            "FROM `app`.`users` AS `__pietto_input`\n"
+            "INNER JOIN `loud` AS `l` ON `__pietto_input`.`age` = `l`.`age`\n"
+            "GROUP BY\n    `__pietto_input`.`email`,\n    `l`.`mail`",
+            id="a key of a table that the other relation reads too",
+        ),
+        pytest.param(
+            LOUD,
+            JOIN_LOUD + "    select:\n        age = l.mail\n    order by users.age\n",
+            [],
+            "ORDER BY\n    `__pietto_input`.`age` ASC",
+            id="an ORDER BY key of such a table",
+        ),
+        # A row that an outer JOIN leaves out keeps its NULL.
+        pytest.param(
+            MARKED,
+            "    from marked\n    let m = marked\n    left join m on marked.email == m.email\n"
+            "    group by:\n        marked.one\n        m.one\n"
+            "    select:\n        a = marked.one\n        b = m.one\n        n = count()\n",
+            ["marked"],
+            "GROUP BY\n    `marked`.`one`,\n    `m`.`one`",
+            id="one constant as two keys",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS
+            + "    where m.one == users.age\n    select:\n        age = users.age\n",
+            ["marked"],
+            "WHERE `m`.`one` = `users`.`age`",
+            id="a constant compared with a column",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    let u = users\n    inner join u on m.one == u.age\n"
+            "    select:\n        age = u.age\n",
+            ["marked"],
+            "INNER JOIN `app`.`users` AS `u` ON `m`.`one` = `u`.`age`",
+            id="a constant in a later ON",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS
+            + "    where m.one in (users.age)\n    select:\n        age = users.age\n",
+            ["marked"],
+            "WHERE `m`.`one` IN (`users`.`age`)",
+            id="a constant in an in with one option",
+        ),
+        pytest.param(
+            "table mails:\n    from users\n    select:\n        age\n        email\n"
+            '        mail = coalesce(email, "none")\n'
+            "table both:\n    from users\n    let s = mails\n    left join s on users.email == s.email\n"
+            '    select:\n        age = users.age\n        one = coalesce(s.email, "none")\n'
+            "        two = s.mail\n",
+            "    from both\n    group by:\n        one\n        two\n"
+            "    select:\n        one\n        two\n        n = count()\n",
+            ["both"],
+            "GROUP BY\n    `one`,\n    `two`",
+            id="two keys that are one expression after the merges",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    select:\n        old = any(u.age == m.one for u in users)\n",
+            ["marked"],
+            "WHERE `_pietto_value_1`.`age` = `m`.`one`) AS `old`",
+            id="a constant in an any",
+        ),
+        pytest.param(
+            MARKED
+            + "table flags:\n    from marked\n    select:\n        email\n        one\n"
+            "        old = any(u.age == marked.one for u in users)\n",
+            "    from users\n    let f = flags\n    left join f on users.email == f.email\n"
+            "    where f.one == users.age\n    select:\n        age = users.age\n",
+            ["flags"],
+            "WHERE `f`.`one` = `users`.`age`",
+            id="a constant of a relation whose any reads only constants",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    where m.minus is None\n    select:\n        age = users.age\n",
+            ["marked"],
+            "WHERE `m`.`minus` IS NULL",
+            id="a computed constant in a condition",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    let u = users\n    full join u on m.minus == u.age\n"
+            "    select:\n        age = u.age\n",
+            ["marked"],
+            "WHERE `m`.`minus` IS NULL\n) AS `__pietto_full`",
+            id="a computed constant as the key of a FULL JOIN",
+        ),
+        pytest.param(
+            MARKED + "table sums:\n" + MARKS + "    group by:\n        m.shown\n"
+            "    select:\n        who = m.shown\n        n = count()\n",
+            '    from sums\n    where who == "none"\n    select:\n        n\n',
+            ["sums"],
+            "WHERE `who` = 'none'",
+            id="a condition on a computed key of a grouped relation",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    select:\n        who = m.shown\n"
+            "        n = count() window(partition by m.shown)\n"
+            '    qualify who == "none"\n',
+            ["__pietto_qualify"],
+            "WHERE\n    `who` = 'none'",
+            id="a QUALIFY on a computed key of a window",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    let u = users\n    full join u on users.age == u.age\n"
+            '    where m.shown == "none"\n    select:\n        age = u.age\n',
+            ["__pietto_full"],
+            "WHERE `__pietto_full`.`__pietto_full_1` = 'none'",
+            id="a condition on a computed column after a FULL JOIN",
+        ),
+        pytest.param(
+            MARKED + "table sums:\n" + MARKS + "    group by:\n        m.low\n"
+            "    select:\n        who = m.low\n        n = count()\n",
+            '    from sums\n    where who == "none"\n    select:\n        n\n',
+            [],
+            "WHERE `who` = 'none'",
+            id="unchanged: a key that is NULL for a NULL",
+        ),
+        pytest.param(
+            MARKED + "table sums:\n" + MARKS + "    group by:\n        m.label\n"
+            "    select:\n        who = m.label\n        n = count()\n",
+            '    from sums\n    where who == "3"\n    select:\n        n\n',
+            [],
+            "WHERE `who` = '3'",
+            id="unchanged: a cast that is NULL for a NULL",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS
+            + "    where m.one == 1 or m.one is None\n    select:\n        age = users.age\n",
+            [],
+            "WHERE (`m`.`one` = 1) OR (`m`.`one` IS NULL)",
+            id="unchanged: a constant compared with a literal",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + '    where m.email == "a" and m.minus < users.age\n'
+            "    select:\n        age = users.age\n",
+            [],
+            "WHERE (`m`.`email` = 'a') AND (`m`.`minus` < `users`.`age`)",
+            id="unchanged: an outer JOIN that a condition makes inner",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    let u = users\n    inner join u on u.email == m.email\n"
+            "    where m.minus < u.age\n    select:\n        age = u.age\n",
+            [],
+            "WHERE `m`.`minus` < `u`.`age`",
+            id="unchanged: an outer JOIN that a later inner JOIN makes inner",
+        ),
+        pytest.param(
+            MARKED
+            + "table joined:\n"
+            + MARKS
+            + "    select:\n        age = users.age\n"
+            "        city = m.email\n        one = m.one\n",
+            '    from joined\n    where city == "a" and one == age\n    select:\n        age\n',
+            [],
+            "WHERE (`city` = 'a') AND (`one` = `age`)",
+            id="unchanged: an outer JOIN that a condition of a reader makes inner",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS + "    group by:\n        m.one\n        m.also\n"
+            "    select:\n        a = m.one\n        b = m.also\n        n = count()\n",
+            [],
+            "GROUP BY\n    `m`.`one`,\n    `m`.`also`",
+            id="unchanged: two equal constants of one input as keys",
+        ),
+        pytest.param(
+            MARKED,
+            "    from marked\n    let m = marked\n    left join m on marked.email == m.email\n"
+            "    select:\n        a = marked.one\n        b = m.one\n        years = marked.age\n"
+            "    order by a, b, years\n    limit 3\n",
+            ["marked"],
+            "ORDER BY\n    `marked`.`one` ASC,\n    `m`.`one` ASC",
+            id="one constant as two ORDER BY keys",
+        ),
+        pytest.param(
+            MARKED,
+            "    from marked\n    let m = marked\n    left join m on marked.email == m.email\n"
+            "    let a = marked.one + 0\n    let b = m.one + 0\n"
+            "    group by:\n        a\n        b\n"
+            "    select:\n        x = a\n        y = b\n        n = count()\n",
+            ["marked"],
+            "GROUP BY\n    `marked`.`one` + 0,\n    `m`.`one` + 0",
+            id="a computed key over such a column",
+        ),
+        pytest.param(
+            MARKED,
+            "    from marked\n    let m = marked\n    left join m on marked.email == m.email\n"
+            "    select:\n        a = marked.one * 2\n        b = m.one * 2\n"
+            "        years = marked.age\n    order by a, b, years\n    limit 3\n",
+            ["marked"],
+            "ORDER BY\n    `marked`.`one` * 2 ASC,\n    `m`.`one` * 2 ASC",
+            id="an ORDER BY key computed over such a column",
+        ),
+        pytest.param(
+            STAMPED,
+            STAMPS + "    select:\n        late = g.gone >= users.deleted_at\n",
+            ["stamped"],
+            "`g`.`gone` >= `users`.`deleted_at` AS `late`",
+            id="a Timestamp column within an expression",
+        ),
+        pytest.param(
+            STAMPED
+            + "table again:\n"
+            + STAMPS
+            + "    select:\n        email = users.email\n        gone = g.gone\n",
+            "    from again\n    where gone >= cut\n    select:\n        email\n",
+            ["stamped"],
+            "WHERE `gone` >= TIMESTAMP '2020-03-01 10:00:00.000000'",
+            id="a Timestamp column within an expression, a relation later",
+        ),
+        pytest.param(
+            STAMPED,
+            STAMPS + "    select:\n        last = max(g.gone)\n",
+            ["stamped"],
+            "MAX(`g`.`gone`) AS `last`",
+            id="the largest of such a Timestamp column",
+        ),
+        pytest.param(
+            MARKED,
+            MARKS
+            + "    select:\n        most = max(m.minus) window(partition by users.age)\n",
+            ["marked"],
+            "MAX(`m`.`minus`) OVER (PARTITION BY `users`.`age`) AS `most`",
+            id="the largest of such a column over a window",
+        ),
+        pytest.param(
+            STAMPED,
+            STAMPS
+            + "    select:\n        gone = g.gone\n        none = g.gone is None\n",
+            [],
+            "`g`.`gone` IS NULL AS `none`",
+            id="unchanged: a Timestamp column as it is or under is None",
+        ),
+        pytest.param(
+            MARKED,
+            "    from marked\n    where nullif(half, score) is None\n    select:\n        age\n",
+            ["marked"],
+            "WHERE NULLIF(`half`, `score`) IS NULL",
+            id="a computed Float constant in a nullif",
+        ),
+        # MySQL takes no hash index for a sorted one.
+        pytest.param(
+            COUNTS + "table sizes:\n    from counts\n    group by:\n        email\n"
+            "    select:\n        email\n        size = count()\n",
+            "    from known\n    let s = sizes\n    cross join s\n"
+            "    select:\n        n = known.n\n        size = s.size\n",
+            [],
+            "FROM `counts`\nGROUP BY\n    `email`,\n    COALESCE(`email`, `email`)",
+            id="groups of a relation that is looked up by the key",
+        ),
+        pytest.param(
+            COUNTS + "table first:\n    from counts\n    select:\n        email\n"
+            "    order by email desc\n    limit 1\n",
+            "    from known\n    let f = first\n    cross join f\n"
+            "    select:\n        n = known.n\n        email = f.email\n",
+            [],
+            "ORDER BY\n    COALESCE(`email`, `email`) DESC\nLIMIT 1",
+            id="top rows of such a relation",
+        ),
+        pytest.param(
+            COUNTS,
+            "    from users\n    let c = counts\n    inner join c on users.email == c.email\n"
+            "    let d = counts\n    inner join d on c.email == d.email\n"
+            "    select:\n        e = c.email\n        a = users.age\n"
+            "    order by e desc, a\n    limit 1\n",
+            [],
+            "ORDER BY\n    COALESCE(`c`.`email`, `c`.`email`) DESC,\n    `users`.`age` ASC",
+            id="top rows of such a relation beside a key of another table",
+        ),
+        pytest.param(
+            COUNTS,
+            "    from users\n    let c = counts\n    inner join c on users.email == c.email\n"
+            "    let d = counts\n    inner join d on c.email == d.email\n"
+            "    group by:\n        c.email\n        users.age\n"
+            "    select:\n        e = c.email\n        a = users.age\n        n = count()\n"
+            "    order by e desc, a\n    limit 2\n",
+            [],
+            "GROUP BY\n    `c`.`email`,\n    `users`.`age`,\n    COALESCE(`c`.`email`, `c`.`email`)",
+            id="top groups of such a relation beside a key of another table",
+        ),
+        pytest.param(
+            COUNTS,
+            "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
+            "    let d = counts\n    inner join d on d.n < known.age\n"
+            "    select:\n        email = d.email\n",
+            [],
+            "INNER JOIN `counts` AS `d` ON COALESCE(`d`.`n`, `d`.`n`) < `known`.`age`",
+            id="a range of such a relation",
+        ),
+        pytest.param(
+            COUNTS,
+            "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
+            "    let d = counts\n    inner join d on d.n == known.n and d.email is not None\n"
+            "    select:\n        email = d.email\n",
+            [],
+            "AND (COALESCE(`d`.`email`, `d`.`email`) IS NOT NULL)",
+            id="a test for None of such a relation",
+        ),
+        pytest.param(
+            COUNTS,
+            "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
+            "    select:\n        n = known.n\n        other = any(x.n != 1 for x in counts)\n",
+            [],
+            "WHERE COALESCE(`_pietto_value_1`.`n`, `_pietto_value_1`.`n`) <> 1) AS `other`",
+            id="an inequality of such a relation in an any",
+        ),
+        pytest.param(
+            COUNTS,
+            "    from known\n    let c = counts\n    inner join c on known.n == c.n\n"
+            "    where c.n > 1\n    group by:\n        known.age\n"
+            "    select:\n        age = known.age\n        n = count()\n",
+            [],
+            "WHERE `c`.`n` > 1\nGROUP BY\n    `known`.`age`",
+            id="unchanged: other keys and a range of constants",
+        ),
+        pytest.param(
+            "",
+            "    from users\n    group by:\n        age\n    select:\n        age\n"
+            "        n = count_distinct(email)\n        m = count() window(order by age)\n",
+            [],
+            "GROUP BY\n    `age`,\n    COALESCE(`age`, `age`)",
+            id="count_distinct beside a window",
         ),
     ],
 )
-def test_a_grouped_reader_materializes_a_cte_that_mysql_would_misread(
-    tmp_path: Path, before: str, body: str, kept: list[str]
+def test_a_reader_keeps_the_meaning_of_the_relations_it_reads(
+    tmp_path: Path, before: str, body: str, limited: list[str], written: str
 ) -> None:
-    """MySQL merges a CTE into its reader, where an output with the name of another group
-    key replaces it in GROUP BY, and a HAVING finds a computed key only as a SELECT item
-    of its name: else it refuses the key (1054) or keeps the wrong groups. A LIMIT of
-    every row stops the merge; a statement that MySQL reads as authored keeps its SQL."""
+    """MySQL merges a CTE into its reader, where the CTE's columns are no columns any more,
+    and hashes one that it keeps. Where it would then refuse the statement or return other
+    rows than PostgreSQL, the SQL takes another form, and else the plain one."""
     run = cli_public.emit_sql(
         tmp_path,
         SOURCE + before + "query result:\n" + body,
@@ -157,12 +547,16 @@ def test_a_grouped_reader_materializes_a_cte_that_mysql_would_misread(
 
     assert run.code == 0, run.json
     sql = run.json["artifacts"][-1]["sql"]
-    definitions = sql.split("\n)\n")[0].split("\n),\n")
-    assert [
-        item.removeprefix("WITH ").split(" AS ")[0].strip("`")
-        for item in definitions
-        if item.endswith("\nLIMIT 18446744073709551615")
-    ] == kept
+    assert written in sql
+    # The CTEs and derived tables that end with MySQL's largest LIMIT.
+    parts = sql.split(EVERY_ROW)
+    names = [
+        after.split("`")[1]
+        if after.startswith(" AS ")
+        else re.findall(r"^(?:WITH )?`(\w+)` AS \($", part, re.M)[-1]
+        for part, after in pairwise(parts)
+    ]
+    assert names == limited
 
 
 @pytest.mark.parametrize("form", ("inline", "chained", "named"))

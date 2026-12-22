@@ -14,11 +14,14 @@ query large_orders:
 MySQL 8.4 makes a semijoin of the test, which loses `p.amount > 100` or repeats
 a row for each match where an outer JOIN NULL-extends the rows. The same
 happened to `any(...)`, `exists name` and `value in name` in a `where` or an
-`on` before a RIGHT or FULL JOIN, and in a relation that an outer JOIN reads.
+`on` before a RIGHT or FULL JOIN, and in a relation that an outer JOIN reads
+and MySQL merges into it.
 A `not any(...)` there lost rows when its test compared one column with a
 column of each side of the JOIN, as `p.order_id == o.id and p.order_id ==
 customers.id` does: MySQL applied their equality to the JOIN.
 
 MySQL SQL now writes `= 1` after these tests, and MySQL evaluates them once for
 each row whose values they read: index the columns that a large subquery
-compares. Tests under `or`, other places and the other targets keep their SQL.
+compares. Tests under `or`, other places and the other targets keep their SQL,
+and so do the tests of such a relation that ends with
+`LIMIT 18446744073709551615`.

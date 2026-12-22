@@ -19,5 +19,5 @@ too.
 
 The SQL now reads the key with `MIN` in these places. Every row of a group has
 the same key, so this is the key, with its type. Other whole outputs, and keys
-that read only other keys, keep their SQL. Projects and the other dialects are
-unchanged.
+that read only other keys, keep their SQL, but in a `having` that MySQL would
+misread otherwise. Projects and the other dialects are unchanged.

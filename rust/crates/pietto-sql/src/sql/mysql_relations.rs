@@ -5,22 +5,21 @@
 //! PostgreSQL module's with the MySQL target (`relations::validate_grouped_relation` and
 //! siblings), as the two Python modules differ only in the target they name.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ir::ir::model::{
-    _field_refs, AggregateCallIR, ExpressionIR, FieldId, FieldRefIR, FilterIR, JoinEqualityIR,
-    JoinHopIR, JoinIR, JoinKindIR, NamedWindowDeclarationIR, OrderItemIR, ProjectionIR, RelationIR,
-    RelationInputIR, RelationInputRoleIR, RelationSourceIR, ResultPredicateIR, SourceIR,
-    StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowUseKindIR, rewrite_local_spec,
+    _field_refs, AggregateCallIR, ExpressionIR, FieldId, FieldRefIR, JoinIR, JoinKindIR,
+    NamedWindowDeclarationIR, RelationIR, RelationInputIR, RelationInputRoleIR, RelationSourceIR,
+    SourceIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowUseKindIR,
 };
 use pietto_semantic::_generated_names::generated_name;
 
 use crate::sql::joins::{
-    _exists_keyword, MYSQL, compared_existence, full_join_key, render_conjunction_sql,
-    render_join_sql,
+    MYSQL, compared_existence, full_join_key, render_conjunction_sql, render_join_sql,
 };
+use crate::sql::mysql_ctes::{Ctes, map_fields};
 use crate::sql::mysql_expressions::{
     has_inexact_float_arithmetic, is_mysql_double, mysql_float_fields, mysql_rounded_float_fields,
     render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
@@ -64,8 +63,10 @@ pub struct MySqlEmission {
     /// Each relation rendered as a CTE, by identity and `nullable`, with its SQL or refusal and
     /// whether it refused; holding the relation keeps its identity unique.
     pub ctes: HashMap<(usize, bool), (Arc<RelationIR>, String, bool)>,
-    /// Whether the CTE being rendered is one of `nullable_ctes`.
+    /// Whether the CTE being rendered is one of `Ctes::nullable`.
     pub nullable: bool,
+    /// native: what MySQL makes of the CTEs.
+    pub facts: Ctes,
     /// `joins.ASOF_BESIDE_FULL`, which `mysql_paired.emit_paired` sets for its emission.
     pub asof_beside_full: bool,
 }
@@ -109,11 +110,24 @@ pub fn render_mysql_relation(
     _derived: Option<&str>,
 ) -> SqlResultOf<String> {
     // From the whole relation: a QUALIFY outer stage keeps its `any` reads.
-    let dependencies = if _include_dependencies {
-        _relation_dependencies(relation, relations).map_err(as_mysql)?
-    } else {
-        Vec::new()
-    };
+    let mut dependencies = Vec::new();
+    let mut written = relation.clone();
+    if _include_dependencies {
+        let found = _relation_dependencies(relation, relations).map_err(as_mysql)?;
+        let statement: Vec<_> = found.iter().chain([relation]).collect();
+        match emission.facts.statement(&statement, sources, relations) {
+            Ok(relations) => dependencies = relations,
+            Err(kept) => {
+                let mut again = MySqlEmission::new(emission.asof_beside_full);
+                again.facts.kept = kept;
+                return render_mysql_relation(
+                    relation, sources, relations, &mut again, true, _derived,
+                );
+            }
+        }
+        written = dependencies.pop().unwrap_or(written);
+    }
+    let relation = &written;
     _validate_exists_targets(relation, sources, relations).map_err(as_mysql)?;
     // A FULL JOIN outer stage reads its derived table's ports in place of the fields that this
     // check already passed in the relation it rewrites.
@@ -168,14 +182,8 @@ pub fn render_mysql_relation(
         }
     }
     if let Some(full) = full {
-        let sql = _render_mysql_full_relation(
-            relation,
-            full,
-            sources,
-            relations,
-            _derived,
-            emission.asof_beside_full,
-        )?;
+        let sql =
+            _render_mysql_full_relation(relation, full, sources, relations, _derived, emission)?;
         return _with_dependencies(&sql, relation, &dependencies, sources, relations, emission);
     }
     quote(&relation.name, "relation identifier")?;
@@ -216,7 +224,7 @@ pub fn render_mysql_relation(
     {
         return Err(mysql_error(decision.reason.clone().unwrap_or_default()));
     }
-    let mut relation = read_group_keys(relation);
+    let mut relation = read_group_keys(relation, emission);
     let mut alias = None;
     if relation.joins.is_empty() {
         // A qualified field already aliases the input with its Pietto name; else a captured
@@ -321,7 +329,7 @@ pub fn render_mysql_relation(
 /// MySQL knows such a key only as a whole SELECT or ORDER BY item, and one with `any(...)` not even
 /// there: else it misses the fields that the key reads (errors 1055 and 1054), unless each is a key
 /// too. Every row of a group has the same key, so MIN is that key.
-fn read_group_keys(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
+fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<RelationIR> {
     let is_key = |field: &Arc<FieldRefIR>| {
         (relation.group_keys.iter())
             .any(|key| matches!(key, ExpressionIR::FieldRefIR(key) if key.field == field.field))
@@ -329,7 +337,22 @@ fn read_group_keys(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
     let keys: Vec<&ExpressionIR> = (relation.group_keys.iter())
         .filter(|key| !_field_refs(&[key]).iter().all(is_key))
         .collect();
-    if keys.is_empty() {
+    let having = (relation.result_predicate.as_ref())
+        .map(|item| read_keys(&item.expression, &keys))
+        .map(|item| {
+            if emission.facts.reader(relation, "").misreads(&item) {
+                read_keys(&item, &relation.group_keys.iter().collect::<Vec<_>>())
+            } else {
+                item
+            }
+        });
+    if keys.is_empty()
+        && having.as_ref()
+            == relation
+                .result_predicate
+                .as_ref()
+                .map(|item| &item.expression)
+    {
         return relation.clone();
     }
     let has_any = |key: &ExpressionIR| {
@@ -347,8 +370,8 @@ fn read_group_keys(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
     for projection in &mut read.projections {
         Arc::make_mut(projection).expression = item(&projection.expression);
     }
-    if let Some(predicate) = &mut read.result_predicate {
-        Arc::make_mut(predicate).expression = read_keys(&predicate.expression, &keys);
+    if let (Some(predicate), Some(having)) = (&mut read.result_predicate, having) {
+        Arc::make_mut(predicate).expression = having;
     }
     for order in &mut read.order_by {
         Arc::make_mut(order).expression = item(&order.expression);
@@ -358,7 +381,13 @@ fn read_group_keys(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
 
 /// An expression over groups with each of `keys` in it read by MIN.
 fn read_keys(expression: &ExpressionIR, keys: &[&ExpressionIR]) -> ExpressionIR {
-    if keys.contains(&expression) {
+    let is_key = keys.iter().any(|key| match (key, expression) {
+        (ExpressionIR::FieldRefIR(key), ExpressionIR::FieldRefIR(field)) => {
+            key.field == field.field
+        }
+        _ => *key == expression,
+    });
+    if is_key {
         return ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
             span: expression.span().clone(),
             value_type: expression.value_type().clone(),
@@ -389,9 +418,10 @@ pub fn _with_dependencies(
     // A QUALIFY runs its windows in a derived table, so MySQL may merge its CTE into each read
     // and run them once per read, and ties may pick different rows each time. MySQL's largest
     // LIMIT keeps every row and stops the merge, so the CTE is materialized once.
-    // A grouped reader can need the same (`group_read_ctes`).
-    let read = group_read_ctes(dependencies.iter().chain([relation]), relations);
-    let nullable = nullable_ctes(dependencies.iter().chain([relation]), relations);
+    // Other CTEs need it too (`Ctes::limited`).
+    let statement: Vec<_> = dependencies.iter().chain([relation]).cloned().collect();
+    let limited = emission.facts.limited(&statement);
+    let nullable = emission.facts.nullable(&statement);
     let mut definitions = Vec::new();
     for (item, cte) in dependencies
         .iter()
@@ -403,7 +433,7 @@ pub fn _with_dependencies(
         if !Arc::ptr_eq(&cte, item) {
             sql_text = render_mysql_relation(&cte, sources, relations, emission, false, None)?;
         }
-        if (item.qualify.is_some() || read.contains(&item.symbol)) && item.limit.is_none() {
+        if (item.qualify.is_some() || limited.contains(&item.symbol)) && item.limit.is_none() {
             sql_text.push_str(_EVERY_ROW);
         }
         let name = quote(&item.name, "relation identifier")?;
@@ -471,128 +501,6 @@ pub fn _cte_sql(
         return Err(mysql_error(sql));
     }
     Ok(sql)
-}
-
-/// native: the CTEs that MySQL may merge into the NULL-extended side of an outer JOIN of one of
-/// `readers`, at once or through another such CTE. Each reader comes after the CTEs it reads.
-fn nullable_ctes<'a>(
-    readers: impl DoubleEndedIterator<Item = &'a Arc<RelationIR>>,
-    relations: &Relations,
-) -> HashSet<Arc<SymbolId>> {
-    let outer = |kind| matches!(kind, JoinKindIR::Right | JoinKindIR::Full);
-    let mut found = HashSet::new();
-    for reader in readers.rev() {
-        let nullable = found.contains(&reader.symbol);
-        let from = std::iter::once((&reader.source.target, None));
-        let joined = reader.joins.iter().map(|join| {
-            let input = &reader.inputs[join.target_input as usize];
-            (&input.target, Some(join.kind))
-        });
-        for (position, (target, kind)) in from.chain(joined).enumerate() {
-            let extended = kind == Some(JoinKindIR::Left)
-                || kind == Some(JoinKindIR::Full)
-                || reader.joins[position..].iter().any(|join| outer(join.kind));
-            let row = kind.is_none_or(|kind| _exists_keyword(kind).is_none());
-            if row && (nullable || extended) && relations.get(target).is_some_and(|cte| merges(cte))
-            {
-                found.insert(target.clone());
-            }
-        }
-    }
-    found
-}
-
-/// native: the CTEs that a grouped relation among `readers` needs materialized. MySQL may merge
-/// a CTE into its reader, where the CTE's columns are no columns. An output that takes the name
-/// of another group key then replaces it in GROUP BY. A HAVING finds a computed key only as a
-/// SELECT item of the same name: else MySQL refuses it (1054), or beside an aggregate reads it
-/// from another row and keeps the wrong groups.
-fn group_read_ctes<'a>(
-    readers: impl Iterator<Item = &'a Arc<RelationIR>>,
-    relations: &Relations,
-) -> HashSet<Arc<SymbolId>> {
-    let mut found = HashSet::new();
-    for reader in readers {
-        let reader = &read_group_keys(reader);
-        // The output that MySQL reads for a bare `key`: its field, or the one that hides it.
-        let output = |key: &FieldRefIR| {
-            (reader.projections.iter())
-                .filter(|_| key.qualifier.is_empty())
-                .find(|item| {
-                    (item.name.as_deref()).is_some_and(|n| casefold(n) == casefold(&key.name))
-                })
-                .map(|item| {
-                    matches!(&item.expression, ExpressionIR::FieldRefIR(output)
-                        if output.field == key.field && output.name == key.name)
-                })
-        };
-        for key in &reader.group_keys {
-            if let ExpressionIR::FieldRefIR(key) = key
-                && output(key) == Some(false)
-            {
-                found.insert(input_of(key, reader).clone());
-            }
-        }
-        let mut pending: Vec<&ExpressionIR> = (reader.result_predicate.iter())
-            .map(|item| &item.expression)
-            .collect();
-        while let Some(expression) = pending.pop() {
-            match expression {
-                ExpressionIR::AggregateCallIR(_) => {}
-                ExpressionIR::FieldRefIR(key) => {
-                    let cte = input_of(key, reader);
-                    if output(key) != Some(true) && is_computed(cte, &key.name, relations) {
-                        found.insert(cte.clone());
-                    }
-                }
-                _ => pending.extend(expression.expression_fields()),
-            }
-        }
-    }
-    found.retain(|cte| relations.get(cte).is_some_and(|cte| merges(cte)));
-    found
-}
-
-/// The relation or source that a field of `reader` reads: its owner, or for a field of a row of
-/// unknown type the FROM input.
-fn input_of<'a>(field: &'a FieldRefIR, reader: &'a RelationIR) -> &'a Arc<SymbolId> {
-    (field.field.as_ref())
-        .and_then(|field| field.owner.as_ref())
-        .unwrap_or(&reader.source.target)
-}
-
-/// Whether MySQL can merge a relation's CTE into a reader: it has no DISTINCT, GROUP BY, LIMIT
-/// or FULL JOIN (a UNION ALL) and, in its outputs, no aggregate, window or subquery.
-fn merges(relation: &RelationIR) -> bool {
-    let outputs = relation.projections.iter().map(|item| &item.expression);
-    relation.distinct.is_none()
-        && relation.limit.is_none()
-        && relation.qualify.is_none()
-        && relation.group_keys.is_empty()
-        && !relation.joins.iter().any(|j| j.kind == JoinKindIR::Full)
-        && !source_order(outputs.cloned().collect()).iter().any(|item| {
-            is_window(item)
-                || matches!(
-                    item,
-                    ExpressionIR::AggregateCallIR(_) | ExpressionIR::ExistsIR(_)
-                )
-        })
-}
-
-/// Whether the column `name` of `input` is computed, by it or by a CTE merged into it, and not
-/// a stored column.
-fn is_computed(input: &Arc<SymbolId>, name: &str, relations: &Relations) -> bool {
-    let (mut input, mut name) = (input, name);
-    while let Some(relation) = relations.get(input).filter(|relation| merges(relation)) {
-        let output = (relation.projections.iter())
-            .find(|item| item.name.as_deref() == Some(name))
-            .map(|item| &item.expression);
-        let Some(ExpressionIR::FieldRefIR(field)) = output else {
-            return output.is_some();
-        };
-        (input, name) = (input_of(field, relation), &field.name);
-    }
-    false
 }
 
 /// py: `sql/mysql_relations.py:398`: whether both targets hold a Float field as a DOUBLE,
@@ -761,6 +669,17 @@ pub fn _render_mysql_qualify_relation(
         false,
         derived,
     )?;
+    // MySQL may push the predicate into the derived table (`Column::limited`).
+    let reader = emission.facts.reader(relation, "");
+    let limited = (relation.qualify.iter()).any(|item| {
+        _field_refs(&[&item.expression]).iter().any(|field| {
+            let output = (relation.projections.iter())
+                .find(|output| field.field.is_none() && output.name.as_ref() == Some(&field.name));
+            let read = ExpressionIR::FieldRefIR(field.clone());
+            let column = reader.output(output.map_or(&read, |output| &output.expression), false);
+            !column.limited.is_empty()
+        })
+    });
     let selected = names
         .iter()
         .map(|name| Ok(format!("    {}", quote(name, "select-list alias")?)))
@@ -770,7 +689,11 @@ pub fn _render_mysql_qualify_relation(
         "SELECT".to_owned(),
         selected,
         "FROM (".to_owned(),
-        inner_sql,
+        if limited {
+            inner_sql + _EVERY_ROW
+        } else {
+            inner_sql
+        },
         format!(") AS {}", quote(&table, "derived table alias")?),
         "WHERE".to_owned(),
         format!("    {}", render_mysql_expression(&predicate)?),
@@ -873,8 +796,9 @@ pub fn _render_mysql_full_relation(
     sources: &Sources,
     relations: &Relations,
     derived: Option<&str>,
-    asof_beside_full: bool,
+    emission: &mut MySqlEmission,
 ) -> SqlResultOf<String> {
+    let asof_beside_full = emission.asof_beside_full;
     let ordinal = usize::try_from(full.target_input).expect("an input ordinal");
     let prefix = RelationIR {
         projections: Vec::new(),
@@ -962,12 +886,31 @@ pub fn _render_mysql_full_relation(
         "WHERE {} IS NULL",
         render_mysql_expression(&ExpressionIR::FieldRefIR(key))?
     ));
-    let full_sql = parts.join("\n");
+    let mut full_sql = parts.join("\n");
+    // MySQL pushes a condition of the rest into both branches (`Column::limited`).
+    let conditions = (outer.filter.iter().map(|item| &item.expression)).chain(
+        outer
+            .joins
+            .iter()
+            .filter_map(|join| join.condition.as_ref()),
+    );
+    let reader = emission.facts.reader(relation, "");
+    if _field_refs(&conditions.collect::<Vec<_>>())
+        .iter()
+        .any(|field| {
+            ports.get(&field.name).is_some_and(|read| {
+                let column = reader.column(read, ordinal);
+                field.qualifier == [name.as_str()] && !column.limited.is_empty()
+            })
+        })
+    {
+        full_sql.push_str(_EVERY_ROW);
+    }
     render_mysql_relation(
         &Arc::new(outer),
         sources,
         relations,
-        &mut MySqlEmission::new(asof_beside_full),
+        emission,
         false,
         Some(&full_sql),
     )
@@ -1020,40 +963,12 @@ impl FullPorts<'_> {
         }))
     }
 
-    fn expression(&mut self, expression: &ExpressionIR) -> ExpressionIR {
-        expression.rewrite_field_refs(&mut |reference| self.field(reference))
-    }
-
-    fn reference(&mut self, reference: &Arc<FieldRefIR>) -> Arc<FieldRefIR> {
-        self.field(reference).unwrap_or_else(|| reference.clone())
-    }
-
     fn renumber(&self, item: i64) -> i64 {
         if item <= self.ordinal {
             0
         } else {
             item - self.ordinal
         }
-    }
-
-    fn hop(&mut self, hop: &JoinHopIR) -> Arc<JoinHopIR> {
-        let equalities = hop
-            .equalities
-            .iter()
-            .map(|equality| {
-                let left = self.reference(&equality.left);
-                Arc::new(JoinEqualityIR {
-                    left,
-                    right: self.reference(&equality.right),
-                })
-            })
-            .collect();
-        Arc::new(JoinHopIR {
-            equalities,
-            left_input: self.renumber(hop.left_input),
-            right_input: hop.right_input - self.ordinal,
-            ..hop.clone()
-        })
     }
 }
 
@@ -1080,83 +995,35 @@ pub fn _full_outer_stage(
         ports: IndexMap::new(),
         fields_by_port: IndexMap::new(),
     };
-    let projections = relation
-        .projections
-        .iter()
-        .map(|item| {
-            Arc::new(ProjectionIR {
-                expression: state.expression(&item.expression),
-                ..(**item).clone()
-            })
-        })
-        .collect();
-    let mut joins = Vec::new();
-    for join in &relation.joins[ordinal..] {
-        let hops = join.hops.iter().map(|hop| state.hop(hop)).collect();
-        let condition = join.condition.as_ref().map(|item| state.expression(item));
-        let latest = join.latest.as_ref().map(|item| state.reference(item));
+    let rest = RelationIR {
+        joins: relation.joins[ordinal..].to_vec(),
+        ..relation.clone()
+    };
+    let mut outer = map_fields(&rest, &mut |reference| state.field(reference));
+    for join in &mut outer.joins {
+        let join = Arc::make_mut(join);
         let mut null_extends: Vec<i64> = Vec::new();
         for item in join.null_extends.iter().map(|item| state.renumber(*item)) {
             if !null_extends.contains(&item) {
                 null_extends.push(item);
             }
         }
-        joins.push(Arc::new(JoinIR {
-            ordinal: join.ordinal - offset,
-            source_input: state.renumber(join.source_input),
-            target_input: join.target_input - offset,
-            hops,
-            condition,
-            null_extends,
-            latest,
-            ..(**join).clone()
-        }));
+        for hop in &mut join.hops {
+            let hop = Arc::make_mut(hop);
+            hop.left_input = state.renumber(hop.left_input);
+            hop.right_input -= offset;
+        }
+        join.ordinal -= offset;
+        join.source_input = state.renumber(join.source_input);
+        join.target_input -= offset;
+        join.null_extends = null_extends;
     }
-    let filter = relation.filter.as_ref().map(|item| {
-        Arc::new(FilterIR {
-            expression: state.expression(&item.expression),
-            span: item.span.clone(),
-        })
-    });
-    let group_keys = relation
-        .group_keys
-        .iter()
-        .map(|item| state.expression(item))
-        .collect();
-    let result_predicate = relation.result_predicate.as_ref().map(|item| {
-        Arc::new(ResultPredicateIR {
-            expression: state.expression(&item.expression),
-            span: item.span.clone(),
-        })
-    });
-    let named_windows = relation
-        .named_windows
-        .iter()
-        .map(|item| {
-            Arc::new(NamedWindowDeclarationIR {
-                local_spec: rewrite_local_spec(&item.local_spec, &mut |reference| {
-                    state.field(reference)
-                }),
-                ..(**item).clone()
-            })
-        })
-        .collect();
-    let order_by = relation
-        .order_by
-        .iter()
-        .map(|item| {
-            Arc::new(OrderItemIR {
-                expression: state.expression(&item.expression),
-                ..(**item).clone()
-            })
-        })
-        .collect();
-    let source = Arc::new(RelationSourceIR {
+    outer.source = Arc::new(RelationSourceIR {
         target: symbol.clone(),
         name: name.to_owned(),
         span: relation.source.span.clone(),
     });
-    let inputs = if later.is_empty() {
+    outer.inputs = if later.is_empty() {
         Vec::new()
     } else {
         std::iter::once(Arc::new(RelationInputIR {
@@ -1174,18 +1041,6 @@ pub fn _full_outer_stage(
             })
         }))
         .collect()
-    };
-    let outer = RelationIR {
-        source,
-        projections,
-        inputs,
-        joins,
-        filter,
-        group_keys,
-        result_predicate,
-        named_windows,
-        order_by,
-        ..relation.clone()
     };
     outer.__post_init__().map_err(from_py_error)?;
     Ok((outer, state.fields_by_port))

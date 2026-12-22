@@ -502,12 +502,9 @@ read and run those windows once per read, where a window whose order has ties
 may pick different rows each time, so a MySQL statement that defines a QUALIFY
 relation as a CTE ends that CTE, when it has no `limit`, with
 `LIMIT 18446744073709551615`, MySQL's largest, which keeps every row and makes
-MySQL materialize the CTE once, as PostgreSQL computes a WITH query once.
-The same line ends a CTE that a grouped relation would misread after a merge:
-when an output takes the name of another group key, which MySQL would group by
-instead, and when a `having` reads a group key that is a computed column of the
-CTE in any way but as the output of that name, which MySQL would refuse or read
-from another row.
+MySQL materialize the CTE once, as PostgreSQL computes a WITH query once. A
+single file has more such forms for MySQL; see
+[Relations of a file on MySQL](#relations-of-a-file-on-mysql).
 Both backends
 refuse unsupported navigation modifiers such as `ignore nulls` and `from last`;
 MySQL also refuses GROUPS frames with an offset bound and EXCLUDE CURRENT ROW,
@@ -625,6 +622,96 @@ FULL JOIN, whose SQL holds both inputs twice.
 Read a repeated value once, aggregate between the steps, or store one of them
 as a table to split the query. DuckDB does not repeat relations in this way
 and SQLite SQL reads no other relation, so neither has these limits.
+
+### Relations of a file on MySQL
+
+MySQL 8.4 merges a CTE into the relation that reads it unless the CTE has
+grouping, DISTINCT, LIMIT, windows or an output with an `any` that reads, or
+stands beside, a column of its row that is not a constant, and then misreads
+some of the CTE's columns. It also misreads a CTE that it keeps, when a
+statement reads it more than once. For the shapes below, which MySQL may refuse
+or answer with other rows than PostgreSQL, the SQL takes these forms, also in a
+statement of such a shape that MySQL would read right; other statements keep
+the plain SQL:
+
+- **`MIN(key)`**, for a `Text` key `MIN(ANY_VALUE(key))`, in a `having`. It is
+  the key, as every row of a group has the same one. MySQL would not find the
+  key, or would read it from another row, where the key is a computed column of
+  another relation and the query selects it under another name, only inside an
+  output or beside an aggregate, and where two keys have one column name.
+- **The key with its relation's name** in GROUP BY, ORDER BY and windows, where
+  MySQL would take an output of the same name for it. Where the other relation
+  reads a table of that name too, the query reads its own as `__pietto_input`,
+  or the first of `__pietto_input2`, `__pietto_input3`, ... that is free.
+- **`LIMIT 18446744073709551615`** at the end of a relation whose column MySQL
+  would compute for a row that an outer JOIN may leave out, where the column is
+  `None`. Such a column is a constant, such as `seen = True` or `-1`, or has a
+  value where its fields are `None`, such as `coalesce(v, 0)`. A relation that
+  reads it, at once or through relations that MySQL merges, keeps the plain SQL
+  only where it reads it in one of the ways that MySQL 8.4.12 was seen to read
+  right:
+  - as a whole output, GROUP BY, ORDER BY or window key, or condition;
+  - under `is None` or `is not None`, as the argument of an aggregate, but for
+    `min` and `max` of a `Date` or `Timestamp`, or of a window function other
+    than `min` and `max`;
+  - but for a `Date` or `Timestamp`, compared with a literal, ordered against
+    another column, in an `in` with two or more options or in `same_value`, or
+    within arithmetic, a function, a CASE, a cast, `not` or a range;
+  - compared by equality, also by an `in` with one option, with another
+    column, but for a constant or a `Date` or `Timestamp`.
+
+  Any other read ends the relation with the line, among them a computed key,
+  such as `x.one + 0` or an aggregate, a `min` or `max` window, which MySQL may
+  take from the first row of the window where its ORDER BY key is the same
+  expression, a constant within an `any`, and a constant over other constants,
+  such as `-1`, in a condition. So does one of two GROUP BY or ORDER BY keys
+  that MySQL takes for one, as they are the same constant or the same
+  expression after the merges, where the outer JOINs may leave out the row of
+  one and not that of the other: `one` and `two` after
+  `one = coalesce(s.email, "none")` and `two = s.mail`, where `s` computes
+  `mail` as `coalesce(email, "none")`. A column of the second kind as a key of
+  a grouped or windowed relation, or an expression over it as such a key, whose
+  reader tests it gets the line at the end of that relation, or of the derived
+  table of its QUALIFY or FULL JOIN, where MySQL would push the test. A
+  relation whose outputs with an `any` read no column of its row but constants,
+  such as a column `one = 1` of the relation that it reads, counts as one that
+  MySQL merges, as MySQL does.
+
+  A column that is `None` where its fields are, such as `Text(v)`,
+  `v in (1, 2)`, `lower(u)` or `lpad(u, 4, "x")`, needs no LIMIT, and neither
+  does a relation whose left-out rows a condition removes: a conjunct of the
+  WHERE, or of the ON of a later inner JOIN, of that relation or of a relation
+  that reads it through merged ones, that is `None` without the row, such as
+  `p.city == "c34"` or `p.city is not None` for a stored column `city`, makes
+  MySQL join it as an inner JOIN. A reader's conjunct does so only for the
+  reader's own reads: a read in the relation itself, and the test of a key that
+  MySQL would push into a grouped relation, keep the line. The same line ends a
+  relation whose computed `Float` constant, such as `-1.5`, is the first value
+  of a `nullif` that a reader tests for `None`, which MySQL would take for
+  `None` against a number. It also comes in two places where MySQL reads right:
+  for a constant compared with a column by `!=` or under `not`, and for two
+  keys that are the same expression of two rows of one relation, such as two
+  JOINs of it.
+- **`COALESCE(key, key)`**, which is the key, where a statement reads a relation
+  that MySQL keeps, such as one with grouping, a limit or windows, more than once
+  and compares that column by equality. MySQL would take the hash index that it
+  builds for the equality for a sorted one. The form is one more key of GROUP
+  BY, or the key of ORDER BY in a query with `limit`, where MySQL may know a row
+  of the query beforehand, as the query or a relation that MySQL merges into it
+  compares a column with a constant by equality or it reads a relation of at
+  most one row, or where the other keys are such keys, keys equal to one or
+  constants and the query has no JOIN or has a `limit` whose ORDER BY keys are
+  columns; and for the top rows or groups of a query with `limit` the first
+  such key whatever the other keys are. The column is an operand of the form
+  where a condition compares it with another column by `<`, `<=`, `>`, `>=` or
+  `!=`, reads it in a range of columns or tests it with `is not None`, and
+  within an `any` also where these read no other column. GROUP BY also has it
+  beside a window where its only aggregates are `count_distinct` and it has no
+  JOIN, as MySQL may count each as 0 there.
+
+MySQL computes a relation that ends with that LIMIT as a whole before the query
+reads it, without the indexes of its tables. If the query needs few rows of a
+large relation, filter the relation itself.
 
 ### Top-level constants
 
@@ -1848,7 +1935,8 @@ the JOIN an equality that its test holds, such as `lhs.id = r.id` from
 grouping, DISTINCT, LIMIT or windows into its reader. MySQL SQL therefore
 writes such a test as `EXISTS (...) = 1`, or `NOT (EXISTS (...) = 1)`, in the
 ON of a LEFT or RIGHT JOIN and in each ON and WHERE whose rows an outer JOIN can
-NULL-extend there. A `value in name` of the same places is written
+NULL-extend there, but for a relation that ends with the LIMIT of
+[Relations of a file on MySQL](#relations-of-a-file-on-mysql). A `value in name` of the same places is written
 `(value IN (...)) = 1`, and a `value not in name` `(value NOT IN (...)) = 1`.
 MySQL evaluates a test in these forms once for each row whose values it reads,
 so index the columns that a large subquery compares. Beside the semijoin of a
@@ -2419,7 +2507,9 @@ GROUP BY, windows, QUALIFY, ORDER BY and LIMIT read those columns. Both
 branches read each input in one statement, and a table or query of the file
 is one CTE, so a CTE that MySQL cannot merge, such as one with LIMIT, is
 materialized once and both branches see the same rows; a QUALIFY relation's
-CTE ends with such a LIMIT (see [Single files and projects](#single-files-and-projects)).
+CTE ends with such a LIMIT (see [Single files and projects](#single-files-and-projects)),
+and so may the derived table
+([Relations of a file on MySQL](#relations-of-a-file-on-mysql)).
 Each later FULL JOIN
 writes its derived table, which holds the earlier ones, in both branches, so
 the SQL doubles with each FULL JOIN; MySQL emulates at most 8 in one relation
@@ -7253,9 +7343,10 @@ a SELECT-position ordinal, so GROUP BY and ORDER BY write a key `2` as
 item, and one with `any(...)` not even there. Elsewhere single-file MySQL
 writes `MIN(key)`, and for a `Text` `MIN(ANY_VALUE(key))`, which is the key, as
 every row of a group has the same one; a key that reads only other keys needs
-none. This grants no new source-row grain and does not change the window, HAVING
-or aggregate-composition boundaries. The existing two-query route remains
-accepted.
+none, but some `having`s write it so too
+([Relations of a file on MySQL](#relations-of-a-file-on-mysql)). This grants no
+new source-row grain and does not change the window, HAVING or
+aggregate-composition boundaries. The existing two-query route remains accepted.
 
 A `let` binding that only renames a field, through other such bindings
 or not, such as `k = qty`, or `g = r.n` with JOIN inputs, groups by that
