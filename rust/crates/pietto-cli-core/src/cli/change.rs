@@ -138,15 +138,25 @@ pub(super) fn run(args: &Namespace) -> Out<i64> {
             )),
         }
     });
+    let target = sql::Target(dialect.as_str().expect("dialect choice"));
+    let selected = selected.and_then(|change| {
+        let mut tables = change.statements().iter().map(|s| &s.table);
+        let Some(table) = tables.find(|t| target.takes_for_its_own(t)) else {
+            return Ok(change);
+        };
+        let message = format!(
+            "Line {}, column {}: PostgreSQL reads the name '{}' as its own relation; \
+             write the namespace of your table, or use another name.",
+            table.name.span.line, table.name.span.column, table.name.text
+        );
+        Err(report.error("reserved_name", &message, path))
+    });
     let (code, statements, external) = match selected {
-        Ok(change) => {
-            let target = sql::Target(dialect.as_str().expect("dialect choice"));
-            (
-                0,
-                change.statements().iter().map(|s| target.emit(s)).collect(),
-                change.external_tables().iter().map(json_str).collect(),
-            )
-        }
+        Ok(change) => (
+            0,
+            change.statements().iter().map(|s| target.emit(s)).collect(),
+            change.external_tables().iter().map(json_str).collect(),
+        ),
         Err(code) => (code, vec![], vec![]),
     };
     let doc = json_object([

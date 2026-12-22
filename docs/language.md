@@ -2465,11 +2465,22 @@ assume the first has run. A table may have one namespace, as in
 Physical names start with a lowercase ASCII letter and contain up to 63
 lowercase ASCII letters, digits or underscores.
 
+On PostgreSQL, a table whose name starts with `pg_` needs its namespace, as
+in `app.pg_notes`. PostgreSQL reads the bare name as a relation of its own
+`pg_catalog`, even after the block created such a table, so `emit-change`
+refuses it. A database refuses some other names itself: the columns `ctid`,
+`xmin`, `xmax`, `cmin`, `cmax` and `tableoid` on PostgreSQL, the columns
+`db_row_id`, `db_trx_id`, `db_roll_ptr` and `fts_doc_id` on MySQL, and a
+table name that starts with `sqlite_` on SQLite.
+
 - Use a plain shape declared in the same file or put indented column
   declarations under `create table tickets:`. Use `Int`, `Bool` or
   `Text` and add `| None` for a nullable column. A shape with derived
   values, constraints, annotations, keys or indexes cannot define a
-  change table. A newly added column must allow NULL.
+  change table. A newly added column must allow NULL. `Text` becomes `TEXT`,
+  which holds at most 65,535 bytes on MySQL. Each database limits the columns
+  of a table (1,600 on PostgreSQL, 1,017 on MySQL, 2,000 on SQLite), and
+  PostgreSQL and MySQL also limit the bytes of a row.
 - An insert supplies one row. Set each column once and supply all known
   required columns. Values are signed 64-bit decimal integers without
   separators or leading zeros, `True`, `False`, double-quoted text without

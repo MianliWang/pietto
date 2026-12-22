@@ -667,6 +667,8 @@ Each `errors` entry has `kind`, `message` and `path` (possibly null).
 The command reports `file_read` for a file it cannot read, project loading
 errors with their [project kinds](project-cli-json-v2.md#cli-error-object),
 `module_not_found` for a module outside the selection and `change_not_found`
-when no single change matches. After argument parsing, a missing project or
+when no single change matches. `reserved_name` refuses a PostgreSQL table
+whose name starts with `pg_` and has no
+[namespace](../language.md#change-blocks). After argument parsing, a missing project or
 module partner gives a JSON `usage` error. An argument list rejected by
 the command parser itself exits 2 with usage on stderr and empty stdout.

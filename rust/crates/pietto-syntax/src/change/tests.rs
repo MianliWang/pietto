@@ -296,10 +296,10 @@ change update:
         set: Bool
         change: Int
     insert into change:
-        set = true
+        set = True
         change = 1
     update change:
-        set set = false
+        set set = False
         where change == 1
 "#;
     let before = accepted(source);
@@ -332,6 +332,38 @@ fn a_change_is_not_a_query_step_and_a_condition_cannot_be_omitted() {
     ] {
         refused(source);
     }
+}
+
+/// A change value has the modern spelling of a query literal; the retired one is named at
+/// its own place, and the same word as text or as a name is none.
+#[test]
+fn change_values_refuse_lowercase_booleans() {
+    let source = |yes: &str, no: &str| {
+        format!(
+            "change c:\n    create table t:\n        update: Bool\n        note: Text\n    insert into t:\n        update = {yes}\n        note = \"true\"\n    update t:\n        set update = {no}\n        where update == {yes}\n"
+        )
+    };
+    accepted(&source("True", "False"));
+    let result = refused(&source("true", "false"));
+    let found: Vec<_> = (result.diagnostics.iter())
+        .map(|d| {
+            let message = d.message.as_str().unwrap();
+            (d.code.as_str(), d.location.line, d.location.column, message)
+        })
+        .collect();
+    let retired = "This spelling is not accepted by the modern syntax.";
+    let (yes, no) = (
+        format!("{retired} Use True."),
+        format!("{retired} Use False."),
+    );
+    assert_eq!(
+        found,
+        [
+            ("PIE-P1000", 6, 18, yes.as_str()),
+            ("PIE-P1000", 9, 22, no.as_str()),
+            ("PIE-P1000", 10, 25, yes.as_str()),
+        ]
+    );
 }
 
 #[test]

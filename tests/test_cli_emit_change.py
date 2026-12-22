@@ -171,6 +171,47 @@ def test_change_text_keeps_visible_characters(tmp_path: Path, visible: str):
     assert any(visible in step["sql"] for step in result.json["statements"])
 
 
+def test_change_needs_the_namespace_of_a_postgres_table_named_like_a_system_relation(
+    tmp_path: Path,
+):
+    """PostgreSQL searches pg_catalog first: after CREATE TABLE pg_settings a bare
+    `UPDATE pg_settings` changes the session's settings, not the new table."""
+    body = """change settings:
+    create table {0}pg_settings:
+        name: Text
+    alter table {0}pg_settings rename column name to title
+
+change existing:
+    drop table {0}pg_settings
+"""
+    shown = "PostgreSQL reads the name 'pg_settings' as its own relation; write the "
+    shown += "namespace of your table, or use another name."
+    root = cli.project(tmp_path / "project", {"main.pietto": body.format("")})
+    for name, line in (("settings", 2), ("existing", 7)):
+        column = {"settings": 18, "existing": 16}[name]
+        for where, path in ((tmp_path, "main.pietto"), (root, None)):
+            cli.source(tmp_path, body.format(""))
+            selector = [path] if path else PROJECT[:4]
+            for dialect in ("postgres", "mysql", "duckdb", "sqlite"):
+                args = (*selector, "--name", name, "--dialect", dialect)
+                run = cli.run("emit-change", *args, cwd=where)
+                if dialect != "postgres":
+                    assert run.code == 0 and run.json["errors"] == [], run.out
+                    continue
+                assert run.code == 2 and not run.json["ok"]
+                assert run.json["statements"] == run.json["external_tables"] == []
+                message = f"Line {line}, column {column}: {shown}"
+                assert run.json["errors"] == [
+                    {"kind": "reserved_name", "message": message, "path": "main.pietto"}
+                ]
+    cli.source(tmp_path, body.format("public."))
+    for name in ("settings", "existing"):
+        args = ("main.pietto", "--name", name, "--dialect", "postgres")
+        run = cli.run("emit-change", *args, cwd=tmp_path)
+        assert run.code == 0, run.out
+        assert '"public"."pg_settings"' in run.json["statements"][0]["sql"]
+
+
 @pytest.mark.parametrize("selection", [FILE, PROJECT])
 def test_change_rejects_an_invalid_sibling_before_reporting_sql(
     tmp_path: Path, selection

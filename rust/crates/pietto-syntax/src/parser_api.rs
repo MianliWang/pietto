@@ -755,7 +755,7 @@ fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
                     found = Some((at, "Write 'T | None' instead of 'T nullable'.".into()));
                 }
             }
-            RULE_literal => {
+            RULE_literal | RULE_changeLiteral => {
                 if let Some((k, literal @ ("true" | "false" | "null"))) = first {
                     found = Some((k, _retired_literal_suggestion(c, n, literal)));
                 }

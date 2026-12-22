@@ -1,13 +1,20 @@
 //! Render a checked statement and its review evidence together.
 use pietto_cli_text::cli_json::{json_int, json_object, json_str};
 use pietto_syntax::change::{
-    Action, Column, Filter, Kind, Literal, Name, Predicate, Statement, Value,
+    Action, Column, Filter, Kind, Literal, Name, Predicate, Relation, Statement, Value,
 };
 use pyvalue::json::{Key, Value as Json};
 
 pub(super) struct Target<'a>(pub(super) &'a str);
 
 impl Target<'_> {
+    /// PostgreSQL looks in its own `pg_catalog`, where every name starts with `pg_`, before the
+    /// schemas of the search path: a bare `pg_settings` is the system view, also in the
+    /// statements behind a `CREATE TABLE pg_settings`.
+    pub(super) fn takes_for_its_own(&self, table: &Relation) -> bool {
+        self.0 == "postgres" && table.namespace.is_none() && table.name.text.starts_with("pg_")
+    }
+
     // Physical names are checked ASCII identifiers. Backticks also prevent
     // SQLite from treating an unknown double-quoted column as a string.
     fn quote(&self, name: &Name) -> String {
