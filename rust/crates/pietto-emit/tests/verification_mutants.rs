@@ -212,14 +212,22 @@ fn row_verifiers_refuse_the_oracle_mutants() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The VERIFIED artifact of `result` in a MySQL project of the tables `rows` and `others`.
+/// The VERIFIED artifact of `result` in a MySQL project of the tables `rows` and `others`
+/// (`id: Int`, `key: Int | None`).
 fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
+    let field = |ordinal: usize, column: &str, nullable: bool| {
+        format!(
+            r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":{nullable},"storage":{{"kind":"my_bigint"}}}}}}"#
+        )
+    };
     let source = |name: &str| {
         format!(
-            r#"{{"fields":[{{"column":"id","name":"id","ordinal":0,"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":false,"storage":{{"kind":"my_bigint"}}}}}}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"{name}","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"{name}"}}}}"#
+            r#"{{"fields":[{},{}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"{name}","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"{name}"}}}}"#,
+            field(0, "id", false),
+            field(1, "key", true)
         )
     };
     let contract = format!(
@@ -228,7 +236,7 @@ fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
         source("others")
     );
     let main = format!(
-        "shape Row:\n    id: Int\nsource rows: Row = mysql.table(\"rows\")\nsource others: Row = mysql.table(\"others\")\n{query}"
+        "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = mysql.table(\"rows\")\nsource others: Row = mysql.table(\"others\")\n{query}"
     );
     for (file, text) in [
         (
@@ -330,6 +338,118 @@ fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
     let test = " WHERE NULLIF(`m1`.`c0`, `m1`.`c0`) IS NULL";
     let edits = [("lateral_row_open", "lateral_row_close", test, "")];
     assert!(!verifies_edited(&*artifact, &edits));
+}
+
+/// The MySQL statement of `result` (see `mysql_result`) verifies as the renderer writes it, and
+/// no longer once every token of each role that `splices` names, with that text (any for `None`),
+/// is rewritten, each later token moved.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn refuses_rewritten_tokens(name: &str, body: &str, splices: &[(&str, Option<&str>, &str)]) {
+    let artifact = mysql_result(name, body);
+    let base = artifact.base().expect("base");
+    let (ast, rendered) = (&*base.arena, &base.rendered);
+    assert!(verify_row_bytes(ast, &base.ast, rendered).expect("verdict"));
+    let (mut sql, mut cuts, mut used) = (Vec::new(), Vec::new(), vec![0; splices.len()]);
+    let mut written = 0;
+    for event in &rendered.events {
+        let range =
+            usize::try_from(event.start).expect("start")..usize::try_from(event.end).expect("end");
+        let text = &rendered.sql[range.clone()];
+        let found = splices.iter().position(|(role, form, _)| {
+            event.role == *role && form.is_none_or(|form| form.as_bytes() == text)
+        });
+        if let Some(at) = found {
+            assert!(range.start >= written, "{name}: events out of order");
+            used[at] += 1;
+            sql.extend_from_slice(&rendered.sql[written..range.start]);
+            sql.extend_from_slice(splices[at].2.as_bytes());
+            written = range.end;
+            let length = |n: usize| i64::try_from(n).expect("cut");
+            cuts.push((event.end, length(text.len()) - length(splices[at].2.len())));
+        }
+    }
+    sql.extend_from_slice(&rendered.sql[written..]);
+    assert!(used.iter().all(|n| *n > 0), "{name}: {used:?}");
+    let moved = |events: &[Arc<RenderingEvent>]| {
+        let at = |offset: i64| {
+            let cut = |(end, length): &(i64, i64)| if offset >= *end { *length } else { 0 };
+            offset - cuts.iter().map(cut).sum::<i64>()
+        };
+        (events.iter())
+            .filter(|event| {
+                !cuts
+                    .iter()
+                    .any(|(end, length)| event.end == *end && *length == event.end - event.start)
+            })
+            .map(|event| {
+                Arc::new(RenderingEvent {
+                    kind: event.kind.clone(),
+                    role: event.role.clone(),
+                    subject: event.subject.clone(),
+                    start: at(event.start),
+                    end: at(event.end),
+                    origins: event.origins.clone(),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let bare = RenderedSQL {
+        ast: base.ast.clone(),
+        sql,
+        events: moved(&rendered.events),
+        expression_ranges: moved(&rendered.expression_ranges),
+    };
+    assert!(
+        !verify_row_bytes(ast, &base.ast, &bare).expect("verdict"),
+        "{name}"
+    );
+}
+
+const BARE: &[(&str, Option<&str>, &str)] = &[
+    ("exists_close", Some(") = 1)"), ")"),
+    ("exists_open", Some("(EXISTS ("), "EXISTS ("),
+];
+
+/// Beside the semijoin of a test that reads no outer row MySQL drops the filter of another
+/// semijoin: a WHERE with the bare test does not verify.
+#[test]
+fn row_verifier_refuses_a_bare_existence_test_without_an_outer_row() {
+    let body = "table keys:\n    from others\n    where id > 1\n    select id\nquery result:\n    from rows\n    where any(e.id > 2 for e in others) and rows.id in keys\n    select id = rows.id\n";
+    refuses_rewritten_tokens("verification_rowless_existence", body, BARE);
+}
+
+/// MySQL loses copies of a row in an INTERSECT ALL that outgrows its buffer: the set without
+/// its row numbers and with ALL does not verify.
+#[test]
+fn row_verifier_refuses_a_mysql_intersect_all_without_row_numbers() {
+    let body = "table a:\n    from rows\n    select k = key\ntable b:\n    from others\n    select k = key\ntable i:\n    intersect all a, b\nquery result:\n    from rows\n    where rows.key in i\n    select id = rows.id\n";
+    let mut splices: Vec<(&str, Option<&str>, &str)> = [
+        "set_number_open",
+        "set_number_scope",
+        "set_number_qualifier",
+        "set_number_column",
+        "set_number_close",
+    ]
+    .map(|role| (role, None, ""))
+    .to_vec();
+    splices.push((
+        "set_operator",
+        Some(" INTERSECT DISTINCT "),
+        " INTERSECT ALL ",
+    ));
+    refuses_rewritten_tokens("verification_numbered_set", body, &splices);
+}
+
+/// A key lookup in MySQL's table of a UNION DISTINCT finds no NULL: the CTE as a UNION
+/// DISTINCT in a derived table does not verify.
+#[test]
+fn row_verifier_refuses_a_mysql_union_distinct_that_may_hold_null() {
+    let body = "table a:\n    from rows\n    select k = key\ntable b:\n    from others\n    select k = key\ntable un:\n    union distinct a, b\nquery result:\n    from rows\n    where rows.key not in un\n    select id = rows.id\n";
+    let splices = [
+        ("distinct", Some("DISTINCT "), ""),
+        ("set_operator", Some(" UNION ALL "), " UNION DISTINCT "),
+    ];
+    refuses_rewritten_tokens("verification_union_distinct", body, &splices);
 }
 
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with

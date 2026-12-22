@@ -1775,8 +1775,15 @@ ON of a LEFT or RIGHT JOIN and in each ON and WHERE whose rows an outer JOIN can
 NULL-extend there. A `value in name` of the same places is written
 `(value IN (...)) = 1`, and a `value not in name` `(value NOT IN (...)) = 1`.
 MySQL evaluates a test in these forms once for each row whose values it reads,
-so index the columns that a large subquery compares. A test under `or` and
-every other place keep the plain form.
+so index the columns that a large subquery compares. Beside the semijoin of a
+test that reads no field of the row it tests, such as `any(o.amount > 100 for
+o in orders)`, `exists name` or `3 in name`, also over a capturing let that
+reads none of its captured fields, MySQL 8.4 loses the conditions of the other
+semijoins of that ON or WHERE, so MySQL SQL writes such a positive test in that
+form in every ON and WHERE and before a later JOIN, single files included;
+MySQL evaluates it once. A test under `or` and every other place keep the
+plain form, and so do `not any(...)` and `not in` outside the outer JOIN places
+above.
 
 Before a later JOIN, WHERE is restricted to ordered conjunctions of positive
 or negative ANY tests:
@@ -1944,7 +1951,33 @@ Float set form, a window `percent_rank` or `cume_dist` result included. On
 MySQL it keeps UNION ALL only for such a result, and it refuses Float INTERSECT
 and EXCEPT (MySQL compares `-0.0` and `0.0` as different values there) and
 UNION DISTINCT (MySQL kept them apart beside a wide key), and keeps UNION
-ALL. Project emission keeps an `Int` set column only when its operands have
+ALL. MySQL 8.4 keeps the rows that an INTERSECT or EXCEPT removes in the
+table of the set, where a second reader or an index lookup finds them, and
+stores a NULL as `0` or `''` where the column is non-null in another operand.
+So a MySQL relation that is such a set copies it, in a CTE that ends with
+`LIMIT 18446744073709551615`, MySQL's largest, and a column that is not proven
+non-null is written `IF(TRUE, x, NULL)` in every operand. MySQL does not push
+a reader's filter into that copy, so a `where id == 77` on such a relation of
+300,000 rows took 0.5 s where it took under a millisecond before. Pietto
+refuses a chain of more than about 30 such relations that each read the one
+before with PIE-B1007 `mysql_select_nesting_exceeds_target_resource_limit`,
+where about 60 compiled before and the release then sent SQL that MySQL refused
+with error 1473 past that depth. MySQL can also lose copies of a row in
+INTERSECT ALL and EXCEPT ALL once the set outgrows
+`set_operations_buffer_size`, 256 KiB by default. So MySQL SQL numbers the
+copies of each row in each operand with `ROW_NUMBER() OVER (PARTITION BY`
+every column`)`, compares the numbered rows with INTERSECT DISTINCT or EXCEPT
+DISTINCT, and reads the set from a derived table, a final one too; the numbers
+cost a sort of each operand, and five or more text columns of 8,000 characters
+overflow the default `sort_buffer_size` of that sort with error 1038 until it
+is raised.
+`except all a, b, c` takes away the copies in `b` and in `c` together, so there
+one number runs through the UNION ALL of `b` and `c`. An index lookup in
+MySQL's table of a UNION DISTINCT finds no NULL, so a MySQL relation that is a
+`union distinct` and may hold a None is SELECT DISTINCT over the UNION ALL of
+its operands; MySQL reads it as fast, but for a JOIN or `in` that reads a large
+set, which can take up to twice as long.
+Project emission keeps an `Int` set column only when its operands have
 one physical width, and refuses one whose operands differ with PIE-B1002
 `set_column_physical_representation_mismatch`, with one MySQL exception: a
 `my_signed_int` operand, a computed signed 64-bit `Int` such as a grouped
@@ -2831,7 +2864,9 @@ pre-admission code.
 
 `exists r` is a `Bool` that is never None: true when `r` has at least one row.
 Project SQL renders it as `EXISTS (SELECT 1 FROM <block> AS e<n>)`, and on MySQL
-[compares it with 1](#boolean-existence-with-any) where an outer JOIN needs it.
+[compares it with 1](#boolean-existence-with-any) where an outer JOIN needs it
+and, as a test that an ON or WHERE must pass, wherever it reads no field of the
+outer row.
 
 `scalar r.c` has the type of the column `c` and is always nullable: a read of
 no row is NULL, a read of one row is that row's value, and a read of more than

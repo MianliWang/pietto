@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
+use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind, SetOperationKind, SetOperationQuantifier};
 use pietto_plan::_project::project_sql_emission_parameters::{
     self as parameters, Original, OriginalRef, PyValue, Site, ValueNode,
 };
@@ -31,7 +31,8 @@ use crate::_project::project_sql_emission_aggregation::{
     self as grouping, AggregateStage, AggregateValueColumn, StageKey,
 };
 use crate::_project::project_sql_emission_ast::{
-    Producer, RowBody, RowColumn, Scan, Unit, inline_body, inline_chain, unit_column,
+    Producer, RowBody, RowColumn, SQLSymbol, Scan, Unit, inline_body, inline_chain, inline_values,
+    spliced_value_nodes, unit_column,
 };
 use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
@@ -45,7 +46,9 @@ use crate::_project::project_sql_emission_rows::{
     self as rows, PlanRef, RowValue, SQLBlockRead, SQLBlockTarget, SQLListOperation, SQLOperation,
     SQLParameterRead,
 };
-use crate::_project::project_sql_emission_sets::{self as setting, SetBody, SetOperandBody};
+use crate::_project::project_sql_emission_sets::{
+    self as setting, SetBody, SetColumn, SetOperandBody,
+};
 use crate::_project::project_sql_emission_unnest as unnesting;
 use crate::_project::project_sql_emission_values::{self as valuing, ValuesBody};
 use crate::_project::project_sql_emission_windows::{
@@ -53,6 +56,7 @@ use crate::_project::project_sql_emission_windows::{
 };
 use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
+use pietto_project_core::py::BoolOrStr;
 
 /// A raised Python exception (`SQLSizeLimit`, `ValueError`, ...).
 pub type Raises<T> = Result<T, Raised>;
@@ -973,8 +977,13 @@ impl<'a> _Writer<'a> {
 
     /// The condition of an ON or a WHERE.
     fn condition(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
-        if self.outer {
-            self.compared = semijoins(self.ast, value, false);
+        if self.family() == "mysql" {
+            // Beside a semijoin of a test that reads no outer row, MySQL 8.4 loses the
+            // conditions of other semijoins.
+            let outer = self.outer;
+            let tests = semijoins(self.ast, value, false).into_iter();
+            let tests = tests.filter(|(read, semijoin)| outer || *semijoin && uncorrelated(read));
+            (self.compared).extend(tests.map(|(read, _)| read));
         }
         self.scalar(value, alias)
     }
@@ -2862,9 +2871,11 @@ pub fn _set_operand_select(
     w: &mut _Writer<'_>,
     unit: &SetBody,
     operand: &SetOperandBody,
+    numbered: bool,
 ) -> Raises<()> {
     let reference = Subject::from(&operand.operand.r#ref());
     let alias = operand.symbol.name.as_str();
+    let counted = mysql_counted(w, unit);
     w.syntax("(", "set_operand_open", &reference)?;
     w.syntax("SELECT ", "select", &reference)?;
     if operand.columns.len() != operand.inputs.len() || operand.columns.len() != unit.columns.len()
@@ -2882,6 +2893,12 @@ pub fn _set_operand_select(
         if position > 0 {
             w.syntax(", ", "separator", &subject)?;
         }
+        // Inside a statement MySQL makes such a set's column NOT NULL when the column of one
+        // operand is, and then reads NULL as 0 or ''. IF keeps the type and is nullable.
+        let nullable = counted && may_be_null(output);
+        if nullable {
+            w.syntax("IF(TRUE, ", "set_nullable_open", &subject)?;
+        }
         w.identifier(alias, "set_input_scope", &subject)?;
         w.syntax(".", "set_input_qualifier", &subject)?;
         w.identifier(
@@ -2889,12 +2906,28 @@ pub fn _set_operand_select(
             "set_input_column",
             &Subject::from(&column.terminal),
         )?;
+        if nullable {
+            w.syntax(", NULL)", "set_nullable_close", &subject)?;
+        }
         w.syntax(" AS ", "alias", &subject)?;
-        w.identifier(
-            &output.label,
-            "label",
-            &Subject::from(&output.export.r#ref()),
-        )?;
+        let label = if numbered_set(w, unit) {
+            inner_label(unit, output)
+        } else {
+            output.label.clone()
+        };
+        w.identifier(&label, "label", &Subject::from(&output.export.r#ref()))?;
+    }
+    if numbered {
+        let reads = operand.columns.iter().zip(&operand.inputs);
+        let reads = reads.map(|(column, input)| {
+            let terminal = Subject::from(&column.terminal);
+            (
+                column.name.as_str(),
+                Subject::from(&input.r#ref()),
+                terminal,
+            )
+        });
+        set_number(w, &reference, alias, reads)?;
     }
     w.syntax(" FROM ", "from", &reference)?;
     match &operand.producer {
@@ -2921,29 +2954,164 @@ pub fn _set_operand_select(
     w.syntax(")", "set_operand_close", &reference)
 }
 
+/// Whether MySQL computes this set as an INTERSECT or EXCEPT, in a table that keeps the
+/// removed rows beside a hidden counter.
+fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
+    w.family() == "mysql" && unit.kind != SetOperationKind::Union
+}
+
+/// Whether MySQL SQL numbers the copies of the rows of this set.
+fn numbered_set(w: &_Writer<'_>, unit: &SetBody) -> bool {
+    mysql_counted(w, unit) && unit.quantifier == SetOperationQuantifier::All
+}
+
+/// The name of a set column inside its derived table: a final set's labels can differ only in
+/// case, which MySQL takes for one name there.
+fn inner_label(unit: &SetBody, column: &SetColumn) -> String {
+    if unit.r#final {
+        format!("c{}", column.ordinal)
+    } else {
+        column.label.clone()
+    }
+}
+
+/// Whether an operand may give this set column a NULL.
+fn may_be_null(column: &SetColumn) -> bool {
+    (column.inputs.iter()).any(|read| {
+        (read.realization.as_ref()).is_none_or(|r| r.nullable != BoolOrStr::Bool(false))
+    })
+}
+
+/// A last column without a name, which nothing reads: the number of each row among its equals.
+fn set_number<'a>(
+    w: &mut _Writer<'_>,
+    reference: &Subject,
+    alias: &str,
+    reads: impl Iterator<Item = (&'a str, Subject, Subject)>,
+) -> Raises<()> {
+    w.syntax(
+        ", ROW_NUMBER() OVER (PARTITION BY ",
+        "set_number_open",
+        reference,
+    )?;
+    for (position, (name, subject, terminal)) in reads.enumerate() {
+        if position > 0 {
+            w.syntax(", ", "separator", &subject)?;
+        }
+        w.identifier(alias, "set_number_scope", &subject)?;
+        w.syntax(".", "set_number_qualifier", &subject)?;
+        w.identifier(name, "set_number_column", &terminal)?;
+    }
+    w.syntax(")", "set_number_close", reference)
+}
+
+/// `SELECT [DISTINCT ]<alias>.<column> AS <label>, ...`: the columns of a set from a derived
+/// table, labelled as the set's own (`outer`) or as inside it.
+fn set_derived_columns(
+    w: &mut _Writer<'_>,
+    unit: &SetBody,
+    alias: &str,
+    distinct: bool,
+    outer: bool,
+) -> Raises<()> {
+    w.syntax("SELECT ", "select", &Subject::from(&unit.body.r#ref()))?;
+    if distinct {
+        w.syntax("DISTINCT ", "distinct", &Subject::from(&unit.body.r#ref()))?;
+    }
+    for (position, column) in unit.columns.iter().enumerate() {
+        let subject = Subject::from(&column.source.r#ref());
+        if position > 0 {
+            w.syntax(", ", "separator", &subject)?;
+        }
+        let inner = inner_label(unit, column);
+        w.identifier(alias, "set_derived_scope", &subject)?;
+        w.syntax(".", "set_derived_qualifier", &subject)?;
+        w.identifier(&inner, "set_derived_column", &subject)?;
+        w.syntax(" AS ", "alias", &subject)?;
+        let export = Subject::from(&column.export.r#ref());
+        w.identifier(if outer { &column.label } else { &inner }, "label", &export)?;
+    }
+    Ok(())
+}
+
 /// py: `_project/project_sql_emission_rendering.py:1904`: one SET unit, an explicit left fold
 /// of operand SELECTs: `((o0) OP (o1)) OP (o2)`.
 pub fn _set_select(w: &mut _Writer<'_>, unit: &SetBody) -> Raises<()> {
     let reference = Subject::from(&unit.body.r#ref());
-    let operator = format!(
-        " {} ",
-        setting::operator_spelling(unit.kind, unit.quantifier)
-    );
-    let count = unit.operands.len();
-    for _ in 0..count.saturating_sub(2) {
-        w.syntax("(", "set_fold_open", &reference)?;
+    let counted = mysql_counted(w, unit);
+    // MySQL forgets that a row stood there more than once when the set outgrows its buffer, so
+    // ALL numbers equal rows and compares the numbers with DISTINCT.
+    let numbered = numbered_set(w, unit);
+    // Only a full scan of that table skips the removed rows; a second reader, an index lookup
+    // and a one-row read do not. So a CTE selects from the set as a derived table, and MySQL's
+    // largest LIMIT, which keeps every row, makes MySQL give the CTE a plain table of its own.
+    // An index lookup in the table of a MySQL UNION DISTINCT finds no NULL, so a CTE that may
+    // hold one takes the rows of a UNION ALL with SELECT DISTINCT.
+    let distinct = w.family() == "mysql"
+        && unit.kind == SetOperationKind::Union
+        && unit.quantifier == SetOperationQuantifier::Distinct
+        && !unit.r#final
+        && unit.columns.iter().any(|column| may_be_null(column));
+    let derived = counted && (numbered || !unit.r#final) || distinct;
+    let alias = format!("u{}", unit.index);
+    if derived {
+        set_derived_columns(w, unit, &alias, distinct, true)?;
+        w.syntax(" FROM (", "set_derived_open", &reference)?;
     }
-    let first = unit
-        .operands
-        .first()
-        .ok_or_else(|| unrenderable("empty set"))?;
-    _set_operand_select(w, unit, first)?;
-    for (position, operand) in unit.operands.iter().enumerate().skip(1) {
+    let quantifier = match (numbered, distinct) {
+        (true, _) => SetOperationQuantifier::Distinct,
+        (_, true) => SetOperationQuantifier::All,
+        _ => unit.quantifier,
+    };
+    let operator = format!(" {} ", setting::operator_spelling(unit.kind, quantifier));
+    let (first, others) = (unit.operands.split_first()).ok_or_else(|| unrenderable("empty set"))?;
+    if numbered && unit.kind == SetOperationKind::Except && others.len() > 1 {
+        // `a - b - c` takes the duplicates of b and those of c away: both are numbered as one.
+        _set_operand_select(w, unit, first, true)?;
         w.syntax(&operator, "set_operator", &reference)?;
-        _set_operand_select(w, unit, operand)?;
-        if position < count - 1 {
-            w.syntax(")", "set_fold_close", &reference)?;
+        w.syntax("(", "set_union_open", &reference)?;
+        set_derived_columns(w, unit, &alias, false, false)?;
+        let names: Vec<String> = (unit.columns.iter())
+            .map(|c| inner_label(unit, c))
+            .collect();
+        let reads = (unit.columns.iter().zip(&names)).map(|(column, name)| {
+            let subject = Subject::from(&column.source.r#ref());
+            (name.as_str(), subject.clone(), subject)
+        });
+        set_number(w, &reference, &alias, reads)?;
+        w.syntax(" FROM (", "set_derived_open", &reference)?;
+        for (position, operand) in others.iter().enumerate() {
+            if position > 0 {
+                w.syntax(" UNION ALL ", "set_union_operator", &reference)?;
+            }
+            _set_operand_select(w, unit, operand, false)?;
         }
+        w.syntax(") AS ", "set_derived_close", &reference)?;
+        w.identifier(&alias, "set_derived_alias", &reference)?;
+        w.syntax(")", "set_union_close", &reference)?;
+    } else {
+        for _ in 1..others.len() {
+            w.syntax("(", "set_fold_open", &reference)?;
+        }
+        _set_operand_select(w, unit, first, numbered)?;
+        for (position, operand) in others.iter().enumerate() {
+            w.syntax(&operator, "set_operator", &reference)?;
+            _set_operand_select(w, unit, operand, numbered)?;
+            if position + 1 < others.len() {
+                w.syntax(")", "set_fold_close", &reference)?;
+            }
+        }
+    }
+    if derived {
+        w.syntax(") AS ", "set_derived_close", &reference)?;
+        w.identifier(&alias, "set_derived_alias", &reference)?;
+    }
+    if derived && counted {
+        w.syntax(
+            " LIMIT 18446744073709551615",
+            "set_derived_limit",
+            &reference,
+        )?;
     }
     Ok(())
 }
@@ -3359,16 +3527,16 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
     Ok(())
 }
 
-/// The existence and membership tests that MySQL would make semijoins or antijoins: each
-/// conjunct of a condition, once its NOTs are pushed in. Inside an outer JOIN, MySQL 8.4 loses the
-/// other conditions of a semijoin, repeats the rows that match more than once, or applies to the
-/// JOIN an equality that it takes from an antijoin.
-fn semijoins(ast: &Ast, condition: &RowValue, negated: bool) -> Vec<Arc<SQLBlockRead>> {
+/// The existence and membership tests that MySQL would make semijoins or antijoins, each with
+/// whether it is a semijoin: each conjunct of a condition, once its NOTs are pushed in. Inside an
+/// outer JOIN, MySQL 8.4 loses the other conditions of a semijoin, repeats the rows that match
+/// more than once, or applies to the JOIN an equality that it takes from an antijoin.
+fn semijoins(ast: &Ast, condition: &RowValue, negated: bool) -> Vec<(Arc<SQLBlockRead>, bool)> {
     match condition {
         RowValue::SQLBlockRead(read)
             if matches!(read.kind.as_str(), "exists" | "in" | "not_in") =>
         {
-            vec![read.clone()]
+            vec![(read.clone(), negated == (read.kind == "not_in"))]
         }
         RowValue::SQLOperation(operation)
             if operation.kind == "not"
@@ -3383,6 +3551,41 @@ fn semijoins(ast: &Ast, condition: &RowValue, negated: bool) -> Vec<Arc<SQLBlock
         }
         _ => Vec::new(),
     }
+}
+
+/// Whether a test reads no column of the row that it tests: its value, predicate and producer
+/// read only its own relation and the relations of the tests inside it.
+fn uncorrelated(read: &SQLBlockRead) -> bool {
+    let values = read.operands.iter().chain(&read.predicate);
+    !captures(&read.target.producer) && reads_only(&read.target.symbol, values)
+}
+
+/// Whether these values read no row but that of `own` and those of the tests inside them.
+fn reads_only<'a>(own: &Arc<SQLSymbol>, values: impl Iterator<Item = &'a RowValue>) -> bool {
+    let nodes: Vec<RowValue> = values.flat_map(rows::value_nodes).collect();
+    let tests: Vec<&SQLBlockRead> = (nodes.iter())
+        .filter_map(|node| match node {
+            RowValue::SQLBlockRead(test) => Some(&**test),
+            _ => None,
+        })
+        .collect();
+    let read = |scope: &Arc<SQLSymbol>| {
+        Arc::ptr_eq(scope, own)
+            || (tests.iter()).any(|test| Arc::ptr_eq(scope, &test.target.symbol))
+    };
+    tests.iter().all(|test| !captures(&test.target.producer))
+        && nodes.iter().all(|node| match node {
+            RowValue::SQLStageReference(reference) => reference.scope.as_ref().is_some_and(read),
+            RowValue::SQLCapturedReference(_) => false,
+            _ => true,
+        })
+}
+
+/// Whether a producer is a capturing let whose body reads a field of the row it captures.
+fn captures(producer: &Producer) -> bool {
+    matches!(producer, Producer::Unit(unit) if inline_body(unit)
+        && (spliced_value_nodes(&inline_values(unit)).iter())
+            .any(|node| matches!(node, RowValue::SQLCapturedReference(_))))
 }
 
 /// py: `_project/project_sql_emission_rendering.py:2151`: one JOIN occurrence's own SELECT:
@@ -3502,8 +3705,15 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
         w.outer = nullable;
         return lateral_row(w, unit);
     };
-    // The test of a semi or anti JOIN; its own condition stands in the subquery.
-    let compared = std::mem::take(&mut w.outer);
+    // The test of a semi or anti JOIN; its own condition stands in the subquery. A semi JOIN
+    // that reads no column of the left input is compared too, as `condition` compares such a
+    // test.
+    let outer = std::mem::take(&mut w.outer);
+    let rowless = w.family() == "mysql"
+        && unit.equalities.is_empty()
+        && !captures(&right.producer)
+        && reads_only(&right.symbol, unit.predicate.iter());
+    let compared = outer || membership == "exists" && rowless;
     let open = match membership {
         "exists" if compared => " WHERE (EXISTS (",
         "exists" => " WHERE EXISTS (",

@@ -280,6 +280,48 @@ def test_mysql_compares_an_existence_test_of_an_outer_join_on_with_one(
     )
 
 
+# A later JOIN keeps a WHERE before it as a semi or anti JOIN.
+_LATER = "    inner join others on others.id == rows.id\n    where any(o.id == rows.id for o in others)"
+
+
+@pytest.mark.parametrize(
+    ("where", "compared"),
+    [
+        ("any(o.id > 1 for o in others) and any(o.id == rows.id for o in others)", 1),
+        ("any(o.id == rows.id for o in others) and any(o.id > 1 for o in rows)", 1),
+        (
+            "not any(o.id > 1 for o in others) and any(o.id == rows.id for o in others)",
+            0,
+        ),
+        ("any(o.id > 1 for o in others) or rows.id > 2", 0),
+        ("any(o.id == rows.id for o in others)", 0),
+        (f"any(o.id > 1 for o in others)\n{_LATER}", 1),
+        (
+            f"any(o.id > 1 and any(p.id == o.id for p in rows) for o in others)\n{_LATER}",
+            1,
+        ),
+        (f"any(o.id == rows.id for o in others)\n{_LATER}", 0),
+        (f"not any(o.id > 1 for o in others)\n{_LATER}", 0),
+    ],
+)
+def test_mysql_compares_an_any_that_reads_no_outer_row_with_one(
+    tmp_path: Path, where: str, compared: int
+) -> None:
+    """Beside the semijoin of a test that reads no field of the row it tests, MySQL
+    drops the conditions of the other semijoins of the same WHERE."""
+    source = f"{_PREFIX}query q:\n    from rows\n    where {where}\n    select id = rows.id\n"
+    sql = {
+        dialect: cli_public.emit_sql(
+            tmp_path,
+            source.replace("postgres.table", f"{dialect}.table"),
+            dialect,
+        ).text
+        for dialect in ("postgres", "mysql")
+    }
+    assert sql["mysql"].count(") = 1") == compared
+    assert ") = 1" not in sql["postgres"]
+
+
 _INNER = "inner join b on b.id == rows.id and {any}"
 _LEFT = "left join b on b.id == rows.id"
 

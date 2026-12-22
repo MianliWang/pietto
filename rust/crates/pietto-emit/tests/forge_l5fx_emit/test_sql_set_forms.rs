@@ -104,6 +104,35 @@ fn test_rendered_byte_corruptions_are_rejected() {
     }
 }
 
+/// MySQL keeps the rows that an INTERSECT or EXCEPT removed in its table, and reads a NULL as 0
+/// or '' beside a NOT NULL operand. So a CTE copies its set from a derived table, and every
+/// operand of a column that may be NULL is nullable; the verifier reads both forms.
+#[test]
+fn a_mysql_set_cte_copies_its_set_and_nullable_operands() {
+    let function = "test_a_right_operand_substitution_is_rejected";
+    for (id, calls) in cases(FIXTURE, STEM, function) {
+        let case = build_case(&calls[0]);
+        let sql = String::from_utf8(case.artifact().rendered.sql.clone()).expect("UTF-8");
+        let (index, unit) = set_unit(&case);
+        assert!(!unit.r#final, "{id}");
+        if param(&id, &["postgres", "mysql"]) == "postgres" {
+            assert!(!sql.contains(" LIMIT ") && !sql.contains("IF("), "{sql}");
+            continue;
+        }
+        let copied = format!(") AS `u{index}` LIMIT 18446744073709551615)");
+        assert_eq!(sql.matches(&copied).count(), 1, "{id}: {sql}");
+        let reads = sql.matches("IF(TRUE, ").count();
+        assert_eq!(reads, unit.operands.len(), "{id}: {sql}");
+        for (before, after) in [
+            ("IF(TRUE, ", "IF(NULL, "),
+            (") AS `u", ") AS `p"),
+            ("LIMIT 18446744073709551615", "LIMIT 18446744073709551614"),
+        ] {
+            assert_bytes_refused(&case, &sql.replacen(before, after, 1), &id);
+        }
+    }
+}
+
 /// tests/test_sql_set_forms.py::test_a_right_operand_substitution_is_rejected
 #[test]
 fn test_a_right_operand_substitution_is_rejected() {

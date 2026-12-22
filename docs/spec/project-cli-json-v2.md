@@ -845,6 +845,32 @@ WHERE test. The key uses `full_key_scope`, `full_key_qualifier`,
 `full_key_column` and `full_key_null`. Each repeated token has its own
 range. The arms share the original logical inputs.
 
+On MySQL the CTE of an INTERSECT or EXCEPT copies the set from a derived
+table, as in ``p2 (c0) AS (SELECT u2.c0 AS c0 FROM ((...) EXCEPT DISTINCT
+(...)) AS u2 LIMIT 18446744073709551615)``. Its additive `ranges` roles are the
+`syntax` roles `set_derived_open` (` FROM (`), `set_derived_qualifier` (`.`),
+`set_derived_close` (`) AS `) and `set_derived_limit` (the LIMIT) with the
+`identifier` roles `set_derived_scope`, `set_derived_column` and
+`set_derived_alias`. In every MySQL INTERSECT and EXCEPT, a column that is not
+proven non-null in each operand is read as `IF(TRUE, o0.c0, NULL)` in all of
+them, with the `syntax` roles `set_nullable_open` (`IF(TRUE, `) and
+`set_nullable_close` (`, NULL)`). The column's storage, nullability and domain
+do not change. An INTERSECT ALL or EXCEPT ALL, also the final one, reads the
+set from such a derived table, compares with INTERSECT DISTINCT or EXCEPT
+DISTINCT, and ends each operand's SELECT list with the `syntax` role
+`set_number_open` (``, ROW_NUMBER() OVER (PARTITION BY ``), one
+`set_number_scope`, `set_number_qualifier` and `set_number_column` for each
+column and `set_number_close` (`)`); in the final one the operands and the
+derived table name the columns `c0`, `c1`, ..., and only its SELECT gives the
+labels. An EXCEPT ALL of three or more operands numbers its other operands
+together, as ``(o0) EXCEPT DISTINCT (SELECT u2.c0 AS c0, ROW_NUMBER() OVER
+(PARTITION BY u2.c0) FROM ((o1) UNION ALL (o2)) AS u2)``, with the `syntax`
+roles `set_union_open` (`(`), `set_union_operator` (` UNION ALL `) and
+`set_union_close` (`)`). A MySQL UNION DISTINCT CTE with a column that some
+operand may give as NULL is ``SELECT DISTINCT u2.c0 AS c0 FROM ((o0) UNION ALL
+(o1)) AS u2``: the derived roles without `set_derived_limit`, and `distinct`
+(`DISTINCT `).
+
 A MySQL CROSS or INNER JOIN of a let with `capture` lines and a `limit` ends in
 ` WHERE NULLIF(m.c, m.c) IS NULL` over the first column of the let, which every
 row passes ([why](../language.md#relation-blocks-in-projects)). Its additive

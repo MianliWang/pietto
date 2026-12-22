@@ -257,6 +257,8 @@ VARIANTS = {
         "float_union_all",
         "timestamp_union_all",
         "timestamp_union_distinct",
+        "nullable_intersect",
+        "nullable_except",
     ),
     "S_set_nesting": ("left_fold_except", "right_nested_except", "mixed_union_except"),
     "S_set_boundaries": (
@@ -264,6 +266,8 @@ VARIANTS = {
         "limit_zero_operand",
         "distinct_operand",
         "outer_consumer",
+        "except_read_twice",
+        "one_row_left_join",
     ),
     "S_set_producers": (
         "grouped_union",
@@ -4484,7 +4488,24 @@ SET_ROWS_AB = (
     "table a:\n    from rows\n    select:\n        k = id\n"
     "table b:\n    from rows\n    where id > 0\n    select:\n        k = id\n"
 )
+# A NULL that MySQL reads as the 0 of the emission source's NOT NULL id, a table
+# column, in a set that a query reads; MySQL does so when the nullable operand's
+# first row is NULL, as both rows of nulls.key are.
+SET_NULLABLE = (
+    "table a:\n    from nulls\n    select:\n        k = key\n"
+    "table b:\n    from rows\n    select:\n        k = id\n"
+    "table s:\n    {operator} distinct:\n        from {left}\n        from {right}\n"
+    "query result:\n    from s\n    select:\n        k\n"
+)
 SET_BODIES = {
+    ("S_set_domains", "nullable_intersect"): (
+        ("nulls", "rows"),
+        SET_NULLABLE.format(operator="intersect", left="a", right="b"),
+    ),
+    ("S_set_domains", "nullable_except"): (
+        ("nulls", "rows"),
+        SET_NULLABLE.format(operator="except", left="b", right="a"),
+    ),
     ("S_set_multiplicity", "intersect_all"): (
         ("dupes", "sc"),
         "table a:\n    from dupes\n    select:\n        v = value\n"
@@ -4598,6 +4619,19 @@ SET_BODIES = {
         "query result:\n    from u\n    where k > 0\n    select:\n        k\n"
         "    order by:\n        k\n    limit 1\n",
     ),
+    ("S_set_boundaries", "except_read_twice"): (
+        (),
+        SET_ROWS_AB + "table e:\n    except all:\n        from a\n        from b\n"
+        "query result:\n    union all:\n        from e\n        from e\n",
+    ),
+    ("S_set_boundaries", "one_row_left_join"): (
+        (),
+        "table one:\n    values(k: Int | None):\n        1\n"
+        "table b:\n    from rows\n    where id > 1\n    select:\n        k = id\n"
+        "table e:\n    except all:\n        from one\n        from b\n"
+        "query result:\n    from rows\n    let f = e\n    left join f on f.k == rows.id\n"
+        "    select:\n        a = rows.id\n        k = f.k\n",
+    ),
     ("S_set_producers", "grouped_union"): (
         (),
         "table g:\n    from rows\n    group by:\n        id\n    select:\n        k = id\n        total = count()\n"
@@ -4661,7 +4695,7 @@ SET_BODIES = {
         "query result:\n    union all:\n        from a\n        from txt\n",
     ),
 }
-SET_AGG_SOURCES = frozenset({"sa", "sb", "sc", "sl", "dupes", "empty"})
+SET_AGG_SOURCES = frozenset({"sa", "sb", "sc", "sl", "dupes", "empty", "nulls"})
 
 
 def set_body(case, variant):
@@ -4731,19 +4765,25 @@ def set_fixture(target, case, variant):
             "policy": "preserve_literals",
         }
     sources, body = set_body(case, variant)
-    if sources and set(sources) <= SET_AGG_SOURCES:
+    if sources and set(sources) <= SET_AGG_SOURCES | {"rows"}:
+        fixed = [name for name in sources if name != "rows"]
         header = AGGREGATE_HEADER.format(target=target).split("source agg:", 1)[0]
         header += "".join(
             f'source {name}: Agg = {target}.table("{name}.locator.not.sql")\n'
-            for name in sources
+            for name in fixed
         )
         contract = json.loads(
             aggregate_fixture(target, "X_aggregate_global", "bag")["contract"]
         )
         contract["sources"] = [
             _aggregate_descriptor(target, name, AGGREGATE_RELATIONS[name])
-            for name in sources
+            for name in fixed
         ]
+        if "rows" in sources:
+            base = fixture(target)
+            assert type(base["source"]) is str
+            header += base["source"].split("table result:", 1)[0]
+            contract["sources"] += json.loads(base["contract"])["sources"]
         return {
             "source": header + body,
             "contract": encoded(contract).decode(),
@@ -6515,10 +6555,12 @@ def _named_range_provenance(document, descriptors):
         "relation_order": ["relation_order"],
         "order_item": ["order_item"],
         "result_limit": ["result_limit"],
-        # Slice11 SET units own their body, each operand use and each input.
+        # Slice11 SET units own their body, each operand use and each input, and a
+        # MySQL derived table each column it reads.
         "set_body": ["set_body"],
         "set_operand": ["set_operand"],
         "set_input": ["set_input"],
+        "set_column": ["set_column"],
         # Phase70 VALUES units own their body and each declared column.
         "values_body": ["values_body"],
         "values_column": ["values_column"],
@@ -8497,6 +8539,12 @@ def _decode_fixed_public(document, limits):
     # The existence and membership tests read as compared with 1; each condition with
     # its tests, those compared, its CTE and whether an outer JOIN's ON holds it.
     compared_tests: list[dict[str, Any]] = []
+    # The tests being read, each with the number of `any` frames open before it, the
+    # number of capturing lets read inline around it and whether it reads its outer row;
+    # those that read none, which MySQL compares too.
+    open_tests: list[dict[str, Any]] = []
+    rowless_tests: list[dict[str, Any]] = []
+    inline_depth = [0]
     conditions: list[tuple[Any, Any, str | None, bool]] = []
     condition_cte: list[str | None] = [None]
     outer_on = [False]
@@ -8516,11 +8564,13 @@ def _decode_fixed_public(document, limits):
         held = condition_cte[0], outer_on[0]
         condition_cte[0], outer_on[0] = None, False
         mark, outer_block = len(row_generated), row_block[0]
+        inline_depth[0] += 1
         body = (
             result_select(producer, False, None, inline=True)
             if producer["kind"] == "result_boundary"
             else row_select(producer, False, None, inline=True)
         )
+        inline_depth[0] -= 1
         row_block[0] = outer_block
         condition_cte[0], outer_on[0] = held
         inline = row_generated[mark:]
@@ -9010,11 +9060,12 @@ def _decode_fixed_public(document, limits):
         return node
 
     def semijoins(node, negated=False):
-        """The tests of a subquery that are conjuncts of a condition, each NOT pushed in:
-        MySQL makes a semijoin or an antijoin of each, with wrong rows inside an outer
+        """The tests of a subquery that are conjuncts of a condition, each NOT pushed in,
+        and whether each holds whenever the condition does: MySQL makes a semijoin of
+        such a test and an antijoin of the others, with wrong rows inside an outer
         JOIN."""
         if node["kind"] in {"exists", "relation_membership"}:
-            return [node["expression"]]
+            return [(node["expression"], node.get("negated", False) == negated)]
         if node["kind"] == "not":
             return semijoins(node["operands"][0], not negated)
         if node["kind"] == "logical" and node["operator"] == (
@@ -9112,6 +9163,8 @@ def _decode_fixed_public(document, limits):
             }
         if role == "capture_scope":
             # A captured field: the reading body's own row, named by its alias.
+            for test in open_tests:
+                test["reads_row"] = True
             capture = lexical[cursor][0]["subject"]
             _need(capture["kind"] == "capture", "captured reference record")
             _, alias = take("identifier", "capture_scope", subject=capture)
@@ -9133,9 +9186,21 @@ def _decode_fixed_public(document, limits):
             port = lexical[cursor][0]["subject"]
             _, alias = take("identifier", "value_scope", subject=port)
             # S6: inside an `any` read, its own alias names the read's row.
-            frame = next(
-                (item for item in reversed(any_frames) if item["alias"] == alias), None
+            at = next(
+                (
+                    i
+                    for i in reversed(range(len(any_frames)))
+                    if any_frames[i]["alias"] == alias
+                ),
+                None,
             )
+            frame = None if at is None else any_frames[at]
+            # Inside a capturing let only a captured field reads the row of a test.
+            for test in open_tests:
+                if test["inline"] == inline_depth[0] and (
+                    at is None or at < test["frames"]
+                ):
+                    test["reads_row"] = True
             _need(
                 port["kind"] == (port_kind if frame is None else frame["port_kind"]),
                 "reference port kind",
@@ -9662,6 +9727,12 @@ def _decode_fixed_public(document, limits):
             _, opening = take("syntax", "exists_open", subject=original)
             compared = opening == "(EXISTS ("
             _need(compared or opening == "EXISTS (", "existence read spelling")
+            test = {
+                "frames": len(any_frames),
+                "inline": inline_depth[0],
+                "reads_row": False,
+            }
+            open_tests.append(test)
             take("syntax", "exists_select", "SELECT ", original)
             take("literal", "exists_sentinel", "1", original)
             take("syntax", "exists_from", " FROM ", original)
@@ -9739,6 +9810,9 @@ def _decode_fixed_public(document, limits):
             closed, _ = take("syntax", "exists_close", closing, original)
             if compared:
                 compared_tests.append(original)
+            open_tests.pop()
+            if not test["reads_row"]:
+                rowless_tests.append(original)
             expected_ranges.append(("exists", original, start, closed["end"]))
             return {
                 "kind": "exists",
@@ -9796,6 +9870,12 @@ def _decode_fixed_public(document, limits):
             _, opening = take("syntax", "in_open", subject=original)
             compared = opening == "(("
             _need(compared or opening == "(", "membership read opening")
+            test = {
+                "frames": len(any_frames),
+                "inline": inline_depth[0],
+                "reads_row": False,
+            }
+            open_tests.append(test)
             operand = row_parse(block, port_kind)
             _, token = take("syntax", "in_operator", subject=original)
             _need(token in {" IN (", " NOT IN ("}, "membership read spelling")
@@ -9826,6 +9906,7 @@ def _decode_fixed_public(document, limits):
                 "definition terminal",
             )
             assert source_body is not None
+            open_tests.pop()
             take("syntax", "in_alias", " AS ", use)
             _, alias = take("identifier", "in_scope", subject=use)
             _need(alias == scope, "membership read scope")
@@ -9833,6 +9914,8 @@ def _decode_fixed_public(document, limits):
             closed, _ = take("syntax", "in_close", closing, original)
             if compared:
                 compared_tests.append(original)
+            if not test["reads_row"]:
+                rowless_tests.append(original)
             expected_ranges.append(
                 ("relation_membership", original, start, closed["end"])
             )
@@ -14832,6 +14915,18 @@ def _decode_fixed_public(document, limits):
         )
         return body
 
+    def set_states(reads):
+        """Each operand's nullability at one SET position."""
+        # An unpublished computed operand's is its semantic one, never a guess.
+        states = tuple(
+            r.get("derived")
+            if r["realization"]["nullable"] is None
+            else r["realization"]["nullable"]
+            for r in reads
+        )
+        _need(None not in states, "SET operand nullability")
+        return states
+
     def set_realization(kind, quantifier, reads):
         """Independently derive one SET output's realization from operand reads."""
         tags = {read["realization"]["tag"] for read in reads}
@@ -14925,14 +15020,7 @@ def _decode_fixed_public(document, limits):
                     all(r["realization"]["domain"] == first["domain"] for r in reads),
                     "SET domain",
                 )
-        # An unpublished computed operand's is its semantic one, never a guess.
-        states = tuple(
-            r.get("derived")
-            if r["realization"]["nullable"] is None
-            else r["realization"]["nullable"]
-            for r in reads
-        )
-        _need(None not in states, "SET operand nullability")
+        states = set_states(reads)
         if kind == "except":
             nullable = states[0]
         elif kind == "intersect" and False in states:
@@ -14969,6 +15057,62 @@ def _decode_fixed_public(document, limits):
         never inlined and no column is compared independently of its tuple.
         """
         _need(block["kind"] == "set_body", "SET body scope")
+        own_table = f"u{len(row_ctes)}"
+
+        def derived_columns():
+            """The columns of a SELECT from a derived table of the SET."""
+            take("syntax", "select", "SELECT ", block)
+            if peek() == "distinct":
+                take("syntax", "distinct", "DISTINCT ", block)
+                distinct[0] = True
+            found = []
+            while True:
+                separator = None
+                if found:
+                    separator, _ = take("syntax", "separator", ", ")
+                token, _ = take("identifier", "set_derived_scope", own_table)
+                subject = token["subject"]
+                _need(
+                    separator is None or separator["subject"] == subject,
+                    "SET derived separator",
+                )
+                take("syntax", "set_derived_qualifier", ".", subject)
+                _, name = take("identifier", "set_derived_column", None, subject)
+                take("syntax", "alias", " AS ", subject)
+                token, label = take("identifier", "label")
+                found.append((subject, name, label, token["subject"]))
+                if peek() != "separator":
+                    return found
+
+        def numbered_by(reference):
+            """The columns that make rows equal for the number of each, if it has one."""
+            if peek() != "set_number_open":
+                return None
+            opening = ", ROW_NUMBER() OVER (PARTITION BY "
+            take("syntax", "set_number_open", opening, reference)
+            found = []
+            while True:
+                separator = None
+                if found:
+                    separator, _ = take("syntax", "separator", ", ")
+                token, scope = take("identifier", "set_number_scope")
+                subject = token["subject"]
+                _need(
+                    separator is None or separator["subject"] == subject,
+                    "SET number separator",
+                )
+                take("syntax", "set_number_qualifier", ".", subject)
+                token, name = take("identifier", "set_number_column")
+                found.append((subject, scope, name, token["subject"]))
+                if peek() != "separator":
+                    break
+            take("syntax", "set_number_close", ")", reference)
+            return found
+
+        derived, distinct = [], [False]
+        if peek() == "select":
+            derived = derived_columns()
+            take("syntax", "set_derived_open", " FROM (", block)
         opened = 0
         while peek() == "set_fold_open":
             token, _ = take("syntax", "set_fold_open", "(")
@@ -14987,8 +15131,11 @@ def _decode_fixed_public(document, limits):
                 separator = None
                 if parsed:
                     separator, _ = take("syntax", "separator", ", ")
-                scope_token, alias = take("identifier", "set_input_scope")
-                subject = scope_token["subject"]
+                subject = lexical[cursor][0]["subject"]
+                as_nullable = peek() == "set_nullable_open"
+                if as_nullable:
+                    take("syntax", "set_nullable_open", "IF(TRUE, ", subject)
+                _, alias = take("identifier", "set_input_scope", None, subject)
                 _need(subject["kind"] == "set_input", "SET input subject kind")
                 _need(
                     separator is None or separator["subject"] == subject,
@@ -14996,6 +15143,8 @@ def _decode_fixed_public(document, limits):
                 )
                 take("syntax", "set_input_qualifier", ".", subject)
                 column_token, name = take("identifier", "set_input_column")
+                if as_nullable:
+                    take("syntax", "set_nullable_close", ", NULL)", subject)
                 take("syntax", "alias", " AS ", subject)
                 label_token, label = take("identifier", "label")
                 export = label_token["subject"]
@@ -15008,10 +15157,12 @@ def _decode_fixed_public(document, limits):
                         "terminal": column_token["subject"],
                         "export": export,
                         "label": label,
+                        "as_nullable": as_nullable,
                     }
                 )
                 if peek() != "separator":
                     break
+            numbers = numbered_by(reference)
             take("syntax", "from", " FROM ", reference)
             reads = []
             if peek() == "set_namespace":
@@ -15066,21 +15217,51 @@ def _decode_fixed_public(document, limits):
                 ),
                 "a SET operand carries exactly its producer's terminal columns",
             )
+            _need(
+                numbers
+                in (
+                    None,
+                    [
+                        (item["input"], alias, item["name"], item["terminal"])
+                        for item in parsed
+                    ],
+                ),
+                "a SET row number counts the rows equal in every column",
+            )
             take("syntax", "set_operand_close", ")", reference)
             return {
                 "operand": reference,
                 "columns": parsed,
                 "reads": reads,
                 "scan": scan,
+                "numbered": numbers is not None,
             }
 
         operands.append(operand_select())
         closed = 0
+        union = None
         while peek() == "set_operator":
             token, text = take("syntax", "set_operator")
             _need(token["subject"] == block, "SET operator subject")
             _need(operator is None or text == operator, "one operator per SET body")
             operator = text
+            if peek() == "set_union_open":
+                # One number runs through the rows of every operand that is taken away.
+                _need(len(operands) == 1, "SET union place")
+                take("syntax", "set_union_open", "(", block)
+                held, distinct[0] = distinct[0], False
+                union = derived_columns(), numbered_by(block)
+                _need(not distinct[0], "SET numbered union without DISTINCT")
+                distinct[0] = held
+                take("syntax", "set_derived_open", " FROM (", block)
+                operands.append(operand_select())
+                while peek() == "set_union_operator":
+                    take("syntax", "set_union_operator", " UNION ALL ", block)
+                    operands.append(operand_select())
+                take("syntax", "set_derived_close", ") AS ", block)
+                take("identifier", "set_derived_alias", own_table, block)
+                take("syntax", "set_union_close", ")", block)
+                break
             operands.append(operand_select())
             if peek() == "set_fold_close":
                 token, _ = take("syntax", "set_fold_close", ")")
@@ -15089,10 +15270,16 @@ def _decode_fixed_public(document, limits):
         count = len(operands)
         _need(count >= 2 and operator is not None, "a SET body has two operands")
         assert operator is not None
-        _need(
-            opened == count - 2 and closed == count - 2,
-            "explicit left-fold grouping",
-        )
+        folds = count - 2 if union is None else 0
+        _need(opened == folds and closed == folds, "explicit left-fold grouping")
+        limited = False
+        if derived:
+            take("syntax", "set_derived_close", ") AS ", block)
+            take("identifier", "set_derived_alias", own_table, block)
+            limited = peek() == "set_derived_limit"
+            if limited:
+                every_row = " LIMIT 18446744073709551615"
+                take("syntax", "set_derived_limit", every_row, block)
         spelled = operator.strip().split(" ")
         _need(
             len(spelled) == 2
@@ -15101,25 +15288,89 @@ def _decode_fixed_public(document, limits):
             "SET operator spelling",
         )
         kind, quantifier = spelled[0].lower(), spelled[1].lower()
+        removing = family == "mysql" and kind != "union"
+        # MySQL loses duplicates of an INTERSECT ALL or EXCEPT ALL that outgrows its
+        # buffer, so DISTINCT compares rows that a number tells from their equals. What
+        # several operands take away adds up, so EXCEPT numbers them as one.
+        numbered = [item["numbered"] for item in operands]
+        if any(numbered):
+            _need(removing and quantifier == "distinct", "SET numbered family")
+            quantifier = "all"
+            alone = kind == "except" and count > 2
+            _need(
+                (union is not None) == alone
+                and numbered == [True] + [not alone] * (count - 1),
+                "SET numbered operands",
+            )
+        else:
+            _need(union is None, "SET union without numbers")
+            _need(not removing or quantifier == "distinct", "SET ALL without numbers")
         width = len(operands[0]["columns"])
         _need(
             width > 0 and all(len(item["columns"]) == width for item in operands),
             "SET positional arity",
         )
-        labels = [item["label"] for item in operands[0]["columns"]]
+        # A key lookup in MySQL's table of a UNION DISTINCT finds no NULL, so a CTE that may
+        # hold one takes the rows of a UNION ALL with SELECT DISTINCT.
+        unique = (
+            family == "mysql"
+            and kind == "union"
+            and not final
+            and any(
+                set(set_states([item["reads"][i] for item in operands])) != {False}
+                for i in range(width)
+            )
+        )
+        if distinct[0]:
+            _need(unique and quantifier == "all", "SET DISTINCT of a UNION ALL")
+            quantifier = "distinct"
+        else:
+            _need(not unique or quantifier == "all", "SET UNION DISTINCT with a NULL")
+        inner = [item["label"] for item in operands[0]["columns"]]
         exports = [item["export"] for item in operands[0]["columns"]]
         _need(
             all(
-                [c["label"] for c in item["columns"]] == labels
+                [c["label"] for c in item["columns"]] == inner
                 and [c["export"] for c in item["columns"]] == exports
                 for item in operands
             ),
             "every operand carries the SET-owned labels",
         )
-        _need(final or labels == [f"c{i}" for i in range(width)], "SET column labels")
+        positions = [f"c{i}" for i in range(width)]
+        _need(final or inner == positions, "SET column labels")
+        # The operands of a final numbered set name its columns by position, as its
+        # derived table does (MySQL takes labels that differ in case for one name), and
+        # the SELECT from that table gives the labels.
+        labels = inner
+        if final and any(numbered):
+            _need(inner == positions, "SET derived positions")
+            if len(derived) == width:
+                labels = [label for _, _, label, _ in derived]
         terminals = result_ports(block, "set", width, cte_terminals)
         column_base = row_counts["set_column"]
         row_counts["set_column"] += width
+        # MySQL keeps the rows that an INTERSECT or EXCEPT removed in its table, where
+        # only a full scan skips them: such a CTE copies the kept rows from a derived
+        # table, and LIMIT keeps MySQL from merging it into its readers. Numbered rows
+        # leave their number there, in a final body too.
+        own = [
+            (ref("set_column", column_base + i), inner[i], labels[i], exports[i])
+            for i in range(width)
+        ]
+        copied = removing and (any(numbered) or not final)
+        _need(derived == (own if copied or distinct[0] else []), "SET derived table")
+        _need(limited == copied, "SET derived LIMIT")
+        _need(
+            union
+            in (
+                None,
+                (
+                    [(c, name, name, e) for c, name, _, e in own],
+                    [(c, own_table, name, c) for c, name, _, _ in own],
+                ),
+            ),
+            "SET numbered union",
+        )
         if cte_terminals is not None:
             _need(cte_terminals == terminals, "declared SET terminals")
         naming_key = "naming"
@@ -15162,6 +15413,16 @@ def _decode_fixed_public(document, limits):
         for position in range(width):
             reads = [item["reads"][position] for item in operands]
             realization = set_realization(kind, quantifier, reads)
+            # Such a table reads a NULL as 0 or '' where MySQL takes another operand's
+            # column for NOT NULL, so each operand's column is nullable or none is.
+            needed = removing and set(set_states(reads)) != {False}
+            _need(
+                all(
+                    item["columns"][position]["as_nullable"] == needed
+                    for item in operands
+                ),
+                "SET operand nullable read",
+            )
             row_generated.append(
                 (
                     "set_column",
@@ -16411,12 +16672,13 @@ def _decode_fixed_public(document, limits):
             )
             membership = "not_exists" if "NOT" in token else "exists"
             kind = "semi" if membership == "exists" else "anti"
-            tests = [join_ref]
+            tests = [(join_ref, membership == "exists")]
             conditions.append(
                 (tests, [join_ref] if compared else [], condition_cte[0], False)
             )
             # The condition of the test stands in its subquery.
             cte, condition_cte[0] = condition_cte[0], None
+            begin = cursor
             take("syntax", "membership_select", "SELECT ", join_ref)
             take("literal", "membership_sentinel", "1", join_ref)
             take("syntax", "membership_from", " FROM ", join_ref)
@@ -16425,6 +16687,14 @@ def _decode_fixed_public(document, limits):
             equalities, predicate, scopes = join_condition(
                 (left, right), join_ref, join_ref
             )
+            # A test that reads no column of the left input, as MySQL compares it.
+            if not equalities and not any(
+                token["role"] == "capture_scope"
+                or token["role"] == "value_scope"
+                and text == left["alias"]
+                for token, text in lexical[begin:cursor]
+            ):
+                rowless_tests.append(join_ref)
             closing = ") = 1)" if compared else ")"
             take("syntax", "membership_close", closing, join_ref)
             condition_cte[0] = cte
@@ -16899,8 +17169,17 @@ def _decode_fixed_public(document, limits):
     extended = extended_ctes() if family == "mysql" else set()
     for tests, compared, cte, held in conditions:
         _need(
-            compared == (tests if held or cte in extended else []),
-            "tests compare with 1 exactly inside a MySQL outer JOIN",
+            compared
+            == [
+                test
+                for test, semijoin in tests
+                if held
+                or cte in extended
+                or family == "mysql"
+                and semijoin
+                and test in rowless_tests
+            ],
+            "tests compare with 1 exactly inside a MySQL outer JOIN or beside a semijoin",
         )
     # A single stage body emits no WITH, so the selected plan is not a range
     # subject there; the selected definition's own last body carries the owner.

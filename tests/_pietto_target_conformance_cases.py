@@ -1992,6 +1992,10 @@ def set_expectation(target, case, variant):
             )
         if variant == "big_int_except_all":
             return [[zero], [one]], ["k"], [i], ["Int"], False
+        if variant.startswith("nullable_"):
+            # nulls.key = [NULL, NULL] and rows.id = [BIG, BIG, 0, 1].
+            rows = [] if variant.endswith("intersect") else [[big], [zero], [one]]
+            return rows, ["k"], [i], ["Int"], False
         if variant == "bool_union_distinct":
             rows = [[_bool(target, True)], [_bool(target, False)], [null]]
             return rows, ["f"], [16 if target == "postgres" else 1], ["Bool"], False
@@ -2009,6 +2013,11 @@ def set_expectation(target, case, variant):
             return [[zero], [zero], [one], [one]], ["k"], [i], ["Int"], False
         if variant == "limit_zero_operand":
             return [[big], [big], [zero], [one]], ["k"], [i], ["Int"], False
+        if variant == "except_read_twice":
+            return [[zero], [zero]], ["k"], [i], ["Int"], False
+        if variant == "one_row_left_join":
+            rows = [[big, null], [big, null], [zero, null], [one, one]]
+            return rows, ["a", "k"], [i, i], ["Int", "Int"], False
         if variant == "distinct_operand":
             return (
                 [[big], [big], [zero], [zero], [one], [one]],

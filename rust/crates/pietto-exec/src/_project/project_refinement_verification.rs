@@ -30,8 +30,9 @@ use pietto_emit::_project::project_sql_emission_rows::{
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
 use pietto_emit::_project::project_sql_emission_windows::WindowColumn;
 use pietto_emit::py::{
-    ResultColumnOrResultGroupColumn as ResultCol, SQLColumnOrSQLLiteralColumn as SelectCol,
-    SQLScanOrSQLNamedUse as SelectScan, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
+    BoolOrStr, ResultColumnOrResultGroupColumn as ResultCol,
+    SQLColumnOrSQLLiteralColumn as SelectCol, SQLScanOrSQLNamedUse as SelectScan,
+    SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
 };
 use pietto_plan::_project::project_sql_emission_parameters::{
     NativeUse, PyValue, SQLAnchor, SQLLiteral, SQLParameter, SQLUnary, Slot, ValueNode, same_value,
@@ -1412,10 +1413,30 @@ impl<'a> _Rules<'a> {
             let fold = fold.ok_or_else(|| Raised::new("IndexError", "list index out of range"))?;
             self.cte(terminal, [public, &key_names[..]].concat(), fold)?;
         } else if quantifier == "DISTINCT" {
+            // MySQL reads a NULL as 0 or '' where another operand's column is NOT NULL, and
+            // a second reader of such a quotient sees the rows it removed. A key lookup in the
+            // table of a UNION DISTINCT finds no NULL: one that may hold one is a UNION ALL.
+            let removing = self.family == "mysql" && operation != "UNION";
+            let may_be_null = |position: usize| {
+                unit.operands.iter().any(|o| {
+                    (o.columns.get(position).and_then(|c| c.realization.as_ref()))
+                        .is_none_or(|r| r.nullable != BoolOrStr::Bool(false))
+                })
+            };
+            let unique = self.family == "mysql"
+                && operation == "UNION"
+                && (0..public.len()).any(may_be_null);
+            let mut reads = Self::reads("s", public);
+            for (position, read) in reads.iter_mut().enumerate() {
+                if removing && may_be_null(position) {
+                    let (always, null) = (expr("and", Vec::new()), expr("null", Vec::new()));
+                    *read = expr("case", vec![always, read.clone(), null]);
+                }
+            }
             let mut fold: Option<SelectOrSetQuery> = None;
             for inp in &operands {
                 let term = SelectOrSetQuery::Select(Arc::new(Select::new(
-                    zipped(public, &Self::reads("s", public))?,
+                    zipped(public, &reads)?,
                     Some(relation(&inp.relation, "s")),
                 )));
                 fold = Some(match fold {
@@ -1424,7 +1445,7 @@ impl<'a> _Rules<'a> {
                         left,
                         right: term,
                         kind: operation.clone(),
-                        quantifier: "DISTINCT".to_owned(),
+                        quantifier: if unique { "ALL" } else { "DISTINCT" }.to_owned(),
                     })),
                 });
             }
@@ -1445,7 +1466,9 @@ impl<'a> _Rules<'a> {
                 .collect();
             let mut columns = zipped(public, &Self::reads("s", public))?;
             columns.extend(zipped(&key_names, &keys)?);
-            self.select(terminal, Select::new(columns, Some(relation(&name, "s"))))?;
+            let mut select = Select::new(columns, Some(relation(&name, "s")));
+            select.distinct = removing || unique;
+            self.select(terminal, select)?;
         } else {
             _need(
                 ["INTERSECT", "EXCEPT"].contains(&operation.as_str()) && quantifier == "ALL",

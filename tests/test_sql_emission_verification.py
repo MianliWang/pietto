@@ -60,6 +60,161 @@ def test_mysql_text_navigation_checks_physical_and_logical_widths(tmp_path, defa
     assert prev["domain"]["max_characters"] == max(len(default), 64)
 
 
+@pytest.mark.parametrize(
+    ("case", "variant", "derived", "nullable"),
+    [
+        ("S_set_domains", "nullable_intersect", 1, 2),
+        ("S_set_domains", "nullable_except", 1, 2),
+        ("S_set_boundaries", "except_read_twice", 1, 0),
+        ("S_set_boundaries", "one_row_left_join", 1, 2),
+        ("S_set_nesting", "right_nested_except", 1, 4),
+        ("S_set_nesting", "left_fold_except", 0, 3),
+        ("S_set_domains", "big_int_except_all", 0, 0),
+        ("S_set_boundaries", "outer_consumer", 0, 0),
+    ],
+)
+def test_mysql_set_readers_see_no_removed_row_and_no_null_as_zero(
+    tmp_path, case, variant, derived, nullable
+):
+    """MySQL keeps the rows that an INTERSECT or EXCEPT removed in its table, where only
+    a full scan skips them, and stores a NULL as 0 or '' where another operand's column
+    is non-null. So a CTE copies its set, and every operand's column is nullable."""
+    forms = {}
+    for target in ("postgres", "mysql"):
+        item = probe.fixture(target, case, variant)
+        _, data = probe.compile_case(
+            tmp_path / target, item["source"], item["contract"], item["policy"]
+        )
+        result = probe.decode_public(data)
+        sql = result["sql"]
+        forms[target] = (
+            len(re.findall(r"\) AS `u\d` LIMIT 18446744073709551615\)", sql)),
+            sql.count("IF(TRUE, "),
+        )
+    assert forms == {"postgres": (0, 0), "mysql": (derived, nullable)}
+    for before, after in (
+        ("IF(TRUE, ", "IF(NULL, "),
+        (") AS `u", ") AS `x"),
+        (" LIMIT 18446744073709551615)", " LIMIT 18446744073709551614)"),
+    ):
+        if before in sql:
+            changed = probe.encoded({**result, "sql": sql.replace(before, after, 1)})
+            with pytest.raises(ValueError):
+                probe.decode_public(changed)
+
+
+_SETS = """table a:
+    from lhs
+    select:
+        k = {0}
+table b:
+    from rhs
+    select:
+        k = {1}
+table s:
+    {2}
+query result:
+    from lhs
+    where lhs.key in s
+    select:
+        a = lhs.id
+"""
+
+
+def _without(document, role, text):
+    """The document with each token of ``role`` spelled ``text`` taken out."""
+    sql = document["sql"].encode()
+    for token in sorted(document["ranges"], key=lambda item: -item["start"]):
+        if token["role"] == role and sql[token["start"] : token["end"]] == text:
+            end, cut = token["end"], token["end"] - token["start"]
+            sql = sql[: token["start"]] + sql[end:]
+            document["ranges"].remove(token)
+            for item in document["ranges"]:
+                item.update(
+                    {k: item[k] - cut for k in ("start", "end") if item[k] >= end}
+                )
+    return {**document, "sql": sql.decode()}
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    ("columns", "form", "numbers", "unions", "distinct"),
+    [
+        (("key", "key"), "intersect all a, b", 2, 0, 0),
+        (("key", "id"), "intersect all a, b, a", 3, 0, 0),
+        (("key", "key"), "except all a, b", 2, 0, 0),
+        (("key", "key"), "except all a, b, b", 2, 1, 0),
+        (("key", "key"), "union distinct a, b", 0, 1, 1),
+        (("id", "key"), "union distinct a, b, a", 0, 2, 1),
+        (("id", "id"), "union distinct a, b", 0, 0, 0),
+        (("key", "key"), "except distinct a, b", 0, 0, 0),
+    ],
+)
+def test_mysql_sets_number_their_copies_and_keep_none(
+    tmp_path, target, columns, form, numbers, unions, distinct
+):
+    """MySQL loses copies of a row in an INTERSECT ALL or EXCEPT ALL that outgrows its
+    buffer, so each operand numbers them and DISTINCT compares the numbered rows; what
+    the operands of EXCEPT take away adds up, so one number runs through all of them.
+    A key lookup in the table of a UNION DISTINCT finds no NULL, so such a CTE that may
+    hold one is SELECT DISTINCT over a UNION ALL."""
+    item = probe.join_witness(target, _SETS.format(*columns, form))
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = probe.decode_public(data)
+    sql = document["sql"]
+    found = (
+        sql.count("ROW_NUMBER() OVER (PARTITION BY "),
+        sql.count(" UNION ALL "),
+        sql.count("SELECT DISTINCT `u"),
+    )
+    if target == "postgres":
+        assert found == (0, 0, 0) and form.split(" ", 2)[1].upper() in sql
+        return
+    assert found == (numbers, unions, distinct)
+    assert " INTERSECT ALL " not in sql and " EXCEPT ALL " not in sql
+    assert (" UNION DISTINCT " in sql) == (form.startswith("union") and not distinct)
+    if numbers:
+        changed = sql.replace("ROW_NUMBER() OVER", "DENSE_RANK() OVER", 1)
+        with pytest.raises(ValueError):
+            probe.decode_public(probe.encoded({**document, "sql": changed}))
+    if distinct:
+        with pytest.raises(ValueError, match="SET derived table"):
+            probe.decode_public(
+                probe.encoded(_without(document, "distinct", b"DISTINCT "))
+            )
+
+
+_FINAL = """table a:
+    from lhs
+    select:
+        K = id
+        k = key
+table b:
+    from rhs
+    select:
+        K = id
+        k = key
+query result:
+    {}
+"""
+
+
+@pytest.mark.parametrize("form", ["intersect all a, b", "except all a, b, b"])
+def test_mysql_final_numbered_sets_name_their_columns_by_position(tmp_path, form):
+    """A derived table of MySQL takes labels that differ only in case for one name, so
+    a final numbered set names its columns by position there and labels them outside."""
+    item = probe.join_witness("mysql", _FINAL.format(form))
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = probe.decode_public(data)
+    assert [column["label"] for column in document["columns"]] == ["K", "k"]
+    assert "SELECT `u2`.`c0` AS `K`, `u2`.`c1` AS `k` FROM ((SELECT " in document["sql"]
+    assert " AS `K`, " not in document["sql"].split(" FROM ((SELECT ", 1)[1]
+
+
 I64_MAX = (1 << 63) - 1
 BOUNDARY_WIDE = ("PIE-B1002", "window_range_boundary_out_of_signed64_range")
 # A frame offset that is not a nonnegative Int literal up to signed64 fails the

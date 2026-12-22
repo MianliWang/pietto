@@ -256,11 +256,8 @@ pub fn render_mysql_relation(
         lines.extend(join_lines);
     }
     if let Some(filter) = &relation.filter {
-        conjuncts.push(if emission.nullable {
-            render_mysql_expression(&compared_existence(&filter.expression, false))?
-        } else {
-            render_mysql_expression(&filter.expression)?
-        });
+        let filter = compared_existence(&filter.expression, false, emission.nullable);
+        conjuncts.push(render_mysql_expression(&filter)?);
     }
     if !conjuncts.is_empty() {
         lines.push(format!("WHERE {}", render_conjunction_sql(&conjuncts)));

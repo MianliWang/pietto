@@ -17,10 +17,11 @@ use pietto_emit::_project::project_sql_emission_inspection::{
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput, NATIVE_KINDS};
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{Realization, RowValue, StageColumn};
-use pietto_emit::_project::project_sql_emission_sets::SetBody;
+use pietto_emit::_project::project_sql_emission_sets::{SetBody, SetColumn};
 use pietto_emit::py::{
-    ResultColumnOrResultGroupColumn as ResultCol, SQLColumnOrSQLLiteralColumn as SelectCol,
-    SQLScanOrSQLNamedUse as SelectScan, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
+    BoolOrStr, ResultColumnOrResultGroupColumn as ResultCol,
+    SQLColumnOrSQLLiteralColumn as SelectCol, SQLScanOrSQLNamedUse as SelectScan,
+    SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
@@ -673,10 +674,30 @@ impl Lowering<'_> {
                 query: fold(queries, "UNION", "ALL")?,
             }));
         } else if quantifier == "DISTINCT" {
+            // A MySQL INTERSECT or EXCEPT, as in the emitted SQL: a column that may be NULL is
+            // nullable in every operand, and DISTINCT below keeps the quotient at one reader.
+            // A key lookup in the table of a MySQL UNION DISTINCT finds no NULL, so one that
+            // may hold one is a UNION ALL that its one reader takes DISTINCT.
+            let removing = self.family == "mysql" && kind != "UNION";
+            let proven = |column: &SetColumn| {
+                column.inputs.iter().all(|c| {
+                    (c.realization.as_ref()).is_some_and(|r| r.nullable == BoolOrStr::Bool(false))
+                })
+            };
+            let unique = self.family == "mysql" && kind == "UNION";
+            let unique = unique && !unit.columns.iter().all(|column| proven(column));
+            let mut reads = values("s", public_names);
+            for (read, column) in reads.iter_mut().zip(&unit.columns) {
+                if removing && !proven(column) {
+                    let null = Expr::new("null", Vec::new());
+                    let parts = [conjunction([]), read.clone(), null];
+                    *read = Expr::new("case", parts.map(Arg::Expr).to_vec());
+                }
+            }
             let queries = (operands.iter())
                 .map(|inp| {
                     Ok(Select::new(
-                        pairs(public_names, values("s", public_names))?,
+                        pairs(public_names, reads.clone())?,
                         Some(relation(&inp.name, "s")),
                     ))
                 })
@@ -685,7 +706,7 @@ impl Lowering<'_> {
             self.ctes.push(Arc::new(CTE {
                 name: quotient.clone(),
                 columns: public_names.to_vec(),
-                query: fold(queries, &kind, "DISTINCT")?,
+                query: fold(queries, &kind, if unique { "ALL" } else { "DISTINCT" })?,
             }));
             let found = scalars(
                 address,
@@ -698,10 +719,9 @@ impl Lowering<'_> {
             key_exprs.extend(values("s", public_names));
             let mut columns = pairs(public_names, values("s", public_names))?;
             columns.extend(pairs(&key_names, key_exprs)?);
-            self.publish(
-                terminal,
-                Select::new(columns, Some(relation(&quotient, "s"))),
-            )?;
+            let mut select = Select::new(columns, Some(relation(&quotient, "s")));
+            select.distinct = removing || unique;
+            self.publish(terminal, select)?;
         } else {
             self.recursive = true;
             capacity = "structural_successor_pairing_native_resource_terminal";

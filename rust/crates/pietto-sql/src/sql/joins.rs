@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    BinaryIR, ComparisonIR, ExpressionIR, FieldRefIR, JoinIR, JoinKindIR, LiteralIR, RelationIR,
-    StaticValue, TypeKindIR, UnaryIR,
+    _field_refs, _input_of, BinaryIR, ComparisonIR, ExpressionIR, FieldRefIR, JoinIR, JoinKindIR,
+    LiteralIR, RelationIR, StaticValue, TypeKindIR, UnaryIR,
 };
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
@@ -115,10 +115,10 @@ pub fn render_join_sql(
         if let Some(condition) = &join.condition {
             // A latest row and an existence test hold the condition in a WHERE of their own.
             let on = join.latest.is_none() && _exists_keyword(kind).is_none();
-            conjuncts.push(if outer && on {
-                (target.render)(&compared_existence(condition, false))?
-            } else {
+            conjuncts.push(if target.native_full {
                 (target.render)(condition)?
+            } else {
+                (target.render)(&compared_existence(condition, false, outer && on))?
             });
         }
         let joined = &inputs[join.target_input as usize];
@@ -155,14 +155,21 @@ pub fn render_join_sql(
             continue;
         }
         if let Some(keyword) = _exists_keyword(kind) {
+            // A semijoin that reads no earlier input is compared too (see `compared_existence`).
+            let rowless = join.hops.is_empty()
+                && (_field_refs(&join.condition.iter().collect::<Vec<_>>()).iter())
+                    .all(|field| _input_of(field) == Some(join.target_input));
             let test = format!(
                 "(SELECT 1 FROM {joined} WHERE {})",
                 render_conjunction_sql(&conjuncts)
             );
             pending.push(match (outer, kind) {
-                (false, _) => format!("{keyword} {test}"),
                 (true, JoinKindIR::Semi) => format!("EXISTS {test} = 1"),
                 (true, _) => format!("NOT (EXISTS {test} = 1)"),
+                (false, JoinKindIR::Semi) if !target.native_full && rowless => {
+                    format!("EXISTS {test} = 1")
+                }
+                (false, _) => format!("{keyword} {test}"),
             });
             continue;
         }
@@ -182,33 +189,37 @@ pub fn render_join_sql(
     Ok((lines, pending))
 }
 
-/// A condition inside a MySQL outer JOIN, with `= 1` after each existence test that MySQL would
-/// make a semijoin or an antijoin: a conjunct, once each NOT is pushed in. There MySQL 8.4 loses
-/// the other conditions of a semijoin, repeats the rows that match more than once, or applies to
-/// the JOIN an equality that it takes from an antijoin.
-pub fn compared_existence(condition: &ExpressionIR, negated: bool) -> ExpressionIR {
+/// A MySQL condition with `= 1` after each existence test that MySQL would make a semijoin or an
+/// antijoin (a conjunct, once each NOT is pushed in) inside an outer JOIN, and after each positive
+/// one that reads no outer row anywhere. Inside an outer JOIN MySQL 8.4 loses the other conditions
+/// of a semijoin, repeats the rows that match more than once, or applies to the JOIN an equality
+/// that it takes from an antijoin; beside the semijoin of a test that reads no outer row it loses
+/// the conditions of the other semijoins.
+pub fn compared_existence(condition: &ExpressionIR, negated: bool, outer: bool) -> ExpressionIR {
     match condition {
-        ExpressionIR::ExistsIR(test) => ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
-            span: test.span.clone(),
-            value_type: test.value_type.clone(),
-            left: condition.clone(),
-            operator: "==".to_owned(),
-            right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+        ExpressionIR::ExistsIR(test) if outer || !negated && test.captures.is_empty() => {
+            ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
                 span: test.span.clone(),
                 value_type: test.value_type.clone(),
-                value: StaticValue::Int(1),
-            })),
-        })),
+                left: condition.clone(),
+                operator: "==".to_owned(),
+                right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+                    span: test.span.clone(),
+                    value_type: test.value_type.clone(),
+                    value: StaticValue::Int(1),
+                })),
+            }))
+        }
         ExpressionIR::UnaryIR(node) if node.operator == "not" => {
             ExpressionIR::UnaryIR(Arc::new(UnaryIR {
-                operand: compared_existence(&node.operand, !negated),
+                operand: compared_existence(&node.operand, !negated, outer),
                 ..(**node).clone()
             }))
         }
         ExpressionIR::BinaryIR(node) if node.operator == if negated { "or" } else { "and" } => {
             ExpressionIR::BinaryIR(Arc::new(BinaryIR {
-                left: compared_existence(&node.left, negated),
-                right: compared_existence(&node.right, negated),
+                left: compared_existence(&node.left, negated, outer),
+                right: compared_existence(&node.right, negated, outer),
                 ..(**node).clone()
             }))
         }

@@ -199,17 +199,94 @@ def test_mysql_compares_each_test_that_an_outer_join_reaches(tmp_path, target, s
     assert doc["sql"].count(") = 1)") == compared
 
 
+_ROWLESS = "any(e.key > 1 for e in rhs)"
+_ROWLESS_BODY = (
+    "table keys:\n    from lhs\n    where id > 1\n    select id\n"
+    "query result:\n    from lhs\n    where {}\n    select:\n        a = lhs.id\n"
+)
+
+
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
-    ("kind", "opening", "closing"),
-    [("left", b"EXISTS (", b")"), ("inner", b"(EXISTS (", b") = 1)")],
+    ("where", "compared"),
+    [
+        (f"{_ROWLESS} and lhs.id in keys", 1),
+        ("exists keys and lhs.id in keys", 1),
+        ("2 in keys and any(e.id == lhs.id for e in rhs)", 1),
+        (f"lhs.id in keys and not (not {_ROWLESS} or lhs.key > 1)", 1),
+        (f"not {_ROWLESS} and lhs.id in keys", 0),
+        (f"({_ROWLESS} or lhs.key > 1) and lhs.id in keys", 0),
+        ("any(e.id == lhs.id for e in rhs) and lhs.id in keys", 0),
+        (f"{_ROWLESS}\n{LATER_JOIN}    where lhs.id in keys", 1),
+        (f"any(e.id == lhs.id for e in rhs)\n{LATER_JOIN}    where lhs.id in keys", 0),
+        (f"not {_ROWLESS}\n{LATER_JOIN}    where lhs.id in keys", 0),
+    ],
+)
+def test_mysql_compares_a_test_that_reads_no_outer_row_with_one(
+    tmp_path, target, where, compared
+):
+    """Beside the semijoin of a test that reads no field of the row it tests, MySQL
+    drops the conditions of the other semijoins of the same WHERE."""
+    doc = public(emit(tmp_path, target, _ROWLESS_BODY.format(where)))
+    assert doc["status"] == "VERIFIED"
+    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+
+
+_CAPTURE_BODY = (
+    "table keys:\n    from lhs\n    where id > 1\n    select id\n"
+    "query result:\n    let u:\n        capture lhs\n        from keys\n{}"
+    "        select id\n    from lhs\n    where {} and lhs.id in keys\n"
+    "    select:\n        a = lhs.id\n"
+)
+_CAPTURED = "        where keys.id == lhs.key\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "compared"),
+    [
+        (_CAPTURE_BODY.format("", "exists u"), 1),
+        (_CAPTURE_BODY.format(_CAPTURED, "exists u"), 0),
+        (_CAPTURE_BODY.format("", "2 in u and exists keys"), 2),
+        (_CAPTURE_BODY.format(_CAPTURED, "2 in u and exists keys"), 1),
+    ],
+)
+def test_mysql_compares_a_capturing_let_that_reads_no_captured_field(
+    tmp_path, target, body, compared
+):
+    """A capturing let whose body reads none of its captured fields reads no outer row."""
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED"
+    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+
+
+_EXISTS = ("exists_open", b"EXISTS ("), ("exists_close", b")")
+_STAGE = ("membership_open", b" WHERE EXISTS ("), ("membership_close", b")")
+
+
+@pytest.mark.parametrize(
+    ("body", "opening", "closing"),
+    [
+        (kinds_body("left", predicate=f"{_PAIR} and {_HELD}"), *_EXISTS),
+        (
+            kinds_body("inner", predicate=f"{_PAIR} and {_HELD}"),
+            ("exists_open", b"(EXISTS ("),
+            ("exists_close", b") = 1)"),
+        ),
+        (_ROWLESS_BODY.format(f"{_ROWLESS} and lhs.id in keys"), *_EXISTS),
+        (_CAPTURE_BODY.format("", "exists u"), *_EXISTS),
+        (
+            _ROWLESS_BODY.format(f"{_ROWLESS}\n{LATER_JOIN}    where lhs.id > 1"),
+            *_STAGE,
+        ),
+    ],
 )
 def test_the_replay_refuses_the_other_form_of_an_existence_test(
-    tmp_path, kind, opening, closing
+    tmp_path, body, opening, closing
 ):
-    body = kinds_body(kind, predicate=f"{_PAIR} and {_HELD}")
     doc = public(emit(tmp_path, "mysql", body))
     sql = doc["sql"].encode()
-    for role, text in (("exists_open", opening), ("exists_close", closing)):
+    for role, text in (opening, closing):
         (token,) = [item for item in doc["ranges"] if item["role"] == role]
         end, cut = token["end"], token["end"] - token["start"] - len(text)
         sql = sql[: token["start"]] + text + sql[end:]
