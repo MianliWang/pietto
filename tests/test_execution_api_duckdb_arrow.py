@@ -3651,6 +3651,59 @@ def test_integer_range_offsets_follow_the_order_direction_and_keep_peers(
     ]
 
 
+def test_a_range_frame_ends_before_the_current_row_over_several_vectors(
+    tmp_path: Path,
+) -> None:
+    pa = _engine()
+    query = joined(
+        tmp_path / "frame",
+        """table result:
+    from orders
+    let earlier = window(partition by ok order by amount range between unbounded preceding and 1 preceding)
+    select:
+        id
+        n = count() window earlier
+        total = sum(id) window earlier
+        least = min(id) window earlier
+        most = max(id) window earlier
+        mean = avg(id) window earlier
+        first_key = first_value(amount) window earlier
+        second_key = nth_value(amount, 2) window earlier
+        last_key = last_value(amount) window earlier
+        upto = count() window(order by amount desc range between unbounded preceding and 0 preceding)
+        others = count() window(order by amount range between unbounded preceding and 0 preceding exclude group)
+""",
+        HEADER,
+        narrowed(contract()),
+    )
+    # DuckDB computes 2,048 rows at a time. The stale bound that it read was
+    # often a key of an earlier vector, so these keys are also row positions
+    # inside a run of equal keys, where such a bound cuts the frame short. The
+    # old SQL fails only under an allocator that returns memory it never wrote,
+    # such as jemalloc, so the test of the written SQL is the regression guard.
+    data = tuple(
+        (i % 1000, 600 + i * 7 % 4, None, i % 3 == 0, 0.0) for i in range(6000)
+    )
+
+    def expected(key: int, ok: bool) -> tuple[Any, ...]:
+        inside = [(k, i) for i, k, _, o, _ in data if o == ok and k < key]
+        ids, keys = [i for _, i in inside], sorted(k for k, _ in inside)
+        values = (
+            (sum(ids), min(ids), max(ids), sum(ids) / len(ids))
+            + (keys[0], keys[1], keys[-1])
+            if inside
+            else (None,) * 7
+        )
+        upto = sum(k >= key for _, k, *_ in data)
+        return len(inside), *values, upto, sum(k < key for _, k, *_ in data)
+
+    want = {(k, o): expected(k, o) for k in range(600, 604) for o in (False, True)}
+    rows, _ = run(pa, query, orders(pa, data))
+    assert bag(rows) == bag(
+        [dict(zip(rows[0], (i, *want[k, o]))) for i, k, _, o, _ in data]
+    )
+
+
 def test_staged_navigation_and_peer_exclusions(tmp_path: Path) -> None:
     pa = _engine()
     query = compiled(

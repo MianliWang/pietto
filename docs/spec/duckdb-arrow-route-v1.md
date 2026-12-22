@@ -533,6 +533,19 @@ verifier, and consumes `ProjectSQLPlan`).
   `max("c<k>")`. DuckDB sums a `BIGINT` exactly as a `HUGEINT`, and the cast
   fails the statement when the sum leaves signed 64 bits, so no `HUGEINT`
   reaches a result. This checked cast is the target evidence of the `Int` sum.
+- **Window frames.** Each window is written inline. A function that takes a
+  frame is given the whole frame, `<unit> BETWEEN <start> AND <end>`, and
+  its exclusion unless that is `EXCLUDE NO OTHERS`. One frame takes another
+  form. `2.0.1` computes the end of a RANGE frame from `UNBOUNDED
+  PRECEDING` to `<n> PRECEDING` from memory that it never wrote, so such a
+  frame could miss rows, depending on the memory allocator. The SQL orders
+  this window the opposite way with the frame `RANGE BETWEEN <n> FOLLOWING
+  AND UNBOUNDED FOLLOWING`, which holds the same rows, and writes
+  `last_value` for `first_value` and `first_value` for `last_value`.
+  `nth_value` counts from the first row, so it keeps the order and starts at
+  `18446744073709551615 PRECEDING`: no two signed 64-bit keys are farther
+  apart. DuckDB searches for that start again at each row, so `nth_value`
+  takes longer over a large partition.
 - **Text order.** No `COLLATE` clause is written. `Text` compares, groups
   and orders by its UTF-8 bytes, which is code point order, under `2.0.1`'s
   default collation, the empty string, which the lock keeps and the session

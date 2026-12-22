@@ -2392,6 +2392,50 @@ def test_range_boundary_requires_exact_signed_threshold(
     assert status == "BLOCKED" and SHAPE_REFUSED in blockers(doc)
 
 
+@pytest.mark.parametrize("direction", ("asc", "desc"))
+def test_a_range_frame_that_ends_before_the_current_row_is_written_in_reverse(
+    tmp_path: Path, direction: str
+) -> None:
+    """DuckDB 2.0.1 misreads a RANGE frame from UNBOUNDED PRECEDING to n
+    PRECEDING, and no other one."""
+    orders = ["ASC NULLS LAST", "DESC NULLS FIRST"]
+    same, opposite = orders if direction == "asc" else orders[::-1]
+    after = "RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING"
+    ties = "RANGE BETWEEN 0 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES"
+    wide = "RANGE BETWEEN 18446744073709551615 PRECEDING AND 1 PRECEDING"
+    nth = 'nth_value("c2", CAST(2 AS BIGINT))'
+    windows = [
+        ("count()", "1 preceding", "count(*)", opposite, after),
+        ("count()", "0 preceding exclude ties", "count(*)", opposite, ties),
+        ("first_value(note)", "1 preceding", 'last_value("c2")', opposite, after),
+        ("last_value(note)", "1 preceding", 'first_value("c2")', opposite, after),
+        ("nth_value(note, 2)", "1 preceding", nth, same, wide),
+    ]
+    windows = [
+        (c, f"range between unbounded preceding and {e}", *w) for c, e, *w in windows
+    ]
+    windows += [
+        ("first_value(note)", frame, 'first_value("c2")', same, frame.upper())
+        for frame in (
+            "range between unbounded preceding and current row",
+            "range between unbounded preceding and 1 following",
+            "range between 2 preceding and 1 preceding",
+            "range between 1 following and unbounded following",
+            "rows between unbounded preceding and 1 preceding",
+            "groups between unbounded preceding and 1 preceding",
+        )
+    ]
+    body = "table result:\n    from orders\n    select:\n" + "".join(
+        f"        v{i} = {call} window(order by id {direction} {frame})\n"
+        for i, (call, frame, *_) in enumerate(windows)
+    )
+    status, doc = emit(write(tmp_path / "p", body, narrowed(contract())), body)
+    assert status == "VERIFIED", doc
+    for _, frame, call, order, written in windows:
+        sql = f'{call} OVER (ORDER BY "c0" {order} {written})'
+        assert sql in doc["sql"], frame
+
+
 @pytest.mark.parametrize("direct", [True, False])
 def test_typed_values_need_no_physical_source(tmp_path: Path, direct: bool) -> None:
     body = (

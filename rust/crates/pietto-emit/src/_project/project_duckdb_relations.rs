@@ -658,12 +658,30 @@ impl Builder<'_> {
         ) {
             return None;
         }
+        use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as F;
+        let resolved = match &policy.specification.frame {
+            F::ValidatedFrame(f) => &f.resolved,
+            F::ValidatedFrameNotApplicable(f) => &f.resolved,
+        };
+        // DuckDB 2.0.1 computes the end of a RANGE frame from UNBOUNDED PRECEDING to n PRECEDING
+        // from memory that it never wrote. In the opposite order the same rows run from
+        // n FOLLOWING to UNBOUNDED FOLLOWING. nth_value counts from the first row, so it keeps the
+        // order and starts 2^64 - 1 PRECEDING: no two signed 64-bit keys are farther apart.
+        let kinds = [resolved.start, resolved.end].map(|b| b.map(|b| ast.get(b).kind.value()));
+        let misread = resolved.unit.is_some_and(|unit| unit.value() == "range")
+            && kinds == [Some("unbounded_preceding"), Some("offset_preceding")];
+        let reversed = misread && name != "nth_value";
         let guard = self.finite_start(id, tag == "Float" && matches!(name, "avg" | "sum"));
         let int_sum = tag == "Int" && name == "sum";
         if int_sum {
             self.syntax(id, "CAST(");
         }
-        self.part(id, "syntax", "window_function", format!("{name}("));
+        let called = match name {
+            "first_value" if reversed => "last_value",
+            "last_value" if reversed => "first_value",
+            _ => name,
+        };
+        self.part(id, "syntax", "window_function", format!("{called}("));
         if name == "count" && w.arguments.is_empty() {
             self.syntax(id, "*");
         }
@@ -773,14 +791,9 @@ impl Builder<'_> {
                 &u.r#ref,
                 "syntax",
                 "order_direction",
-                sql::DIRECTIONS[usize::from(desc)].1,
+                sql::DIRECTIONS[usize::from(desc != reversed)].1,
             );
         }
-        use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as F;
-        let resolved = match &policy.specification.frame {
-            F::ValidatedFrame(f) => &f.resolved,
-            F::ValidatedFrameNotApplicable(f) => &f.resolved,
-        };
         if let Some(unit) = resolved.unit {
             let unit = frames::UNIT_SPELLING
                 .iter()
@@ -795,16 +808,28 @@ impl Builder<'_> {
                 "window_frame",
                 format!("{unit} BETWEEN "),
             );
-            for (i, b) in [resolved.start?, resolved.end?].into_iter().enumerate() {
+            let mut bounds = [resolved.start?, resolved.end?];
+            if reversed {
+                bounds.reverse();
+            }
+            for (i, b) in bounds.into_iter().enumerate() {
                 if i > 0 {
                     self.syntax(&policy.r#ref, " AND ");
                 }
                 let b = ast.get(b);
                 let kind = b.kind.value();
                 if let Some((_, s)) = frames::BOUND_SPELLING.iter().find(|(k, _)| *k == kind) {
+                    let s = if reversed {
+                        "UNBOUNDED FOLLOWING"
+                    } else if misread {
+                        "18446744073709551615 PRECEDING"
+                    } else {
+                        s
+                    };
                     self.syntax(&policy.r#ref, s);
                 } else {
                     let suffix = frames::OFFSET_BOUNDS.iter().find(|(k, _)| *k == kind)?.1;
+                    let suffix = if reversed { "FOLLOWING" } else { suffix };
                     let Expr::LiteralExpr(l) = b.offset? else {
                         return None;
                     };
