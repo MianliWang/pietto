@@ -766,8 +766,23 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
         ]
     );
     let supported = forge::supported();
+    // MySQL now refuses a second read of a relation that picks among tied rows, which the
+    // oracle admitted: these cells have no specification to reconstruct.
+    let refused_on_mysql = [
+        "S_set_boundaries:ordered_operands",
+        "R2_repeated:tied_limit",
+    ];
+    let mut refused = 0;
     for cell in cells.iter().filter(|c| !c.excluded) {
         let label = format!("{}/{}/{}", cell.target, cell.group, cell.id);
+        if cell.target == "mysql" && refused_on_mysql.contains(&cell.id.as_str()) {
+            let blocker = ("PIE-B1003", "mysql_stored_relation_read_twice");
+            let blockers = vec![(blocker.0.to_owned(), blocker.1.to_owned())];
+            let refusal = super::families::refusal(cell);
+            assert_eq!(refusal, ("BLOCKED".to_owned(), blockers), "{label}");
+            refused += 1;
+            continue;
+        }
         let reference = super::families::fixture_reference(cell);
         let (artifact, query) = (&reference.artifact, &reference.query);
         let ArtifactFields::Project(base) = artifact.fields() else {
@@ -882,6 +897,7 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
         );
         assert_eq!(query.policy.choice, cell.choice, "{label}");
     }
+    assert_eq!(refused, refused_on_mysql.len());
 }
 
 /// tests/test_jobs_recovery.py::test_cancellation_expiry_replay_and_conflict_stop_progress

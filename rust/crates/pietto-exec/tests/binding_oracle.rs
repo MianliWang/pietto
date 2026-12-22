@@ -6,6 +6,10 @@
 //! and the refusals of `tools/exec1/dump_binding.py` (191f0eed). A binding is its specialized
 //! SQL, native arguments, fixed values and parameter uses, or the error. Also: exec's
 //! `ExecArtifactPort::inspect` gives each template artifact's inspected column labels.
+//! One SQL is kept by hand: the JOIN of `W_join_values/left_marker/mysql` fills values with NULL.
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 
 use std::path::PathBuf;
 use std::sync::Arc;

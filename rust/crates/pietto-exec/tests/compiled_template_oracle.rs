@@ -17,6 +17,9 @@
 //! binding's `describe_compiled_binding` on the three routes (fields through `_wire`) and its
 //! `compatible_compiled_values` with the original case's binding; the dump's `--plain` adds the
 //! slot- and header-free templates whose description has a collection output or a field meaning.
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 #![recursion_limit = "1024"]
 
 use std::path::PathBuf;
@@ -295,7 +298,7 @@ fn compiled_templates_match_the_oracle() {
         failures.len(),
         failures[..failures.len().min(5)].join("\n")
     );
-    assert!(cells >= 40, "{cells} cells");
+    assert!(cells >= 38, "{cells} cells");
     assert!(pending.is_empty(), "pending: {pending:?}");
 }
 

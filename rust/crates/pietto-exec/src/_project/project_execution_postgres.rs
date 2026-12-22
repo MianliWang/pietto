@@ -361,6 +361,21 @@ pub(crate) fn catalog_value(value: &Native) -> PyValue {
     }
 }
 
+/// The bytes a catalog or key-scan cell charges under the whole `max_bytes`, the only bound of
+/// these reads off `postgres_rows`: a text longer than that budget is its
+/// `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), not R2's `REFINEMENT_RESOURCE_LIMIT`.
+///
+/// # Errors
+/// `EXECUTION_RESOURCE_LIMIT`, `_size`'s other errors.
+fn catalog_size(value: &Native, limit: i64) -> Result<i64, OwnerError> {
+    match _size(&catalog_value(value), limit) {
+        Err(error) if error.0 == "REFINEMENT_RESOURCE_LIMIT" => {
+            Err(exec("EXECUTION_RESOURCE_LIMIT"))
+        }
+        size => Ok(size?),
+    }
+}
+
 /// `(c.name, c.type_code, c.null_ok)` of a description as the route's native metadata.
 fn native_meta(description: &[Column]) -> Vec<NativeMeta> {
     description
@@ -590,6 +605,9 @@ pub struct PostgresExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
+    /// The primary failure is a read past `max_bytes` at the transaction's end, before COMMIT:
+    /// `complete` raises it as such (PIE-R3004), not as a failed COMMIT (PIE-R3006).
+    _finalization_limit: bool,
     duplicate_key: Option<RelationKey>,
     _timer: Option<Timer>,
     pub control_events: Vec<(&'static str, Fact)>,
@@ -700,6 +718,7 @@ impl PostgresExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
+            _finalization_limit: false,
             duplicate_key: None,
             _timer: None,
             control_events: Vec::new(),
@@ -944,7 +963,7 @@ impl PostgresExecution {
         let mut amount = 0;
         for row in &rows {
             for value in row {
-                amount += _size(&catalog_value(value), limit)? + 8;
+                amount += catalog_size(value, limit)? + 8;
             }
         }
         self._catalog_bytes += amount;
@@ -1487,7 +1506,7 @@ impl PostgresExecution {
             let rows = self.control_statement(&sql, None, true)?;
             let limit = self.request.limits.max_bytes;
             for value in rows.iter().flatten() {
-                self._catalog_bytes += _size(&catalog_value(value), limit)? + 8;
+                self._catalog_bytes += catalog_size(value, limit)? + 8;
             }
             self._check_profile_bytes(0)?;
             if !rows.is_empty() {
@@ -1563,7 +1582,8 @@ impl PostgresExecution {
     }
 
     /// The end of a delivery: terminal COMPLETE, source EOF, COMMIT; `EXECUTION_FINALIZATION`
-    /// when anything failed on the way.
+    /// when anything failed on the way, but `EXECUTION_RESOURCE_LIMIT` when the context read
+    /// before COMMIT crossed `max_bytes`, as any read past it does.
     fn complete(&mut self, phase: &mut &'static str) -> Result<Option<ManagedBatch>, OwnerError> {
         if !self._claim_terminal("COMPLETE") {
             return Err(exec("EXECUTION_CANCELED"));
@@ -1571,6 +1591,9 @@ impl PostgresExecution {
         self.set_source("EOF");
         self._delivery = "COMPLETE";
         self._finish(true);
+        if self._finalization_limit {
+            return Err(exec("EXECUTION_RESOURCE_LIMIT"));
+        }
         if self._primary.is_some() || !self.control.lock().cleanup_errors.is_empty() {
             *phase = "finalization";
             return Err(exec("EXECUTION_FINALIZATION"));
@@ -1962,6 +1985,7 @@ impl PostgresExecution {
                     Err(error) => {
                         self.set_transaction("UNKNOWN");
                         if self._primary.is_none() {
+                            self._finalization_limit = error == exec("EXECUTION_RESOURCE_LIMIT");
                             self._primary = Some(failure(&error, "transaction"));
                         } else {
                             self.cleanup_error(failure(&error, "transaction"));

@@ -11,6 +11,9 @@
 //! and the enumeration's progress; with `PIETTO_MY_ROUTE=guarded` the owners are the guard
 //! manifest's programs on route mysql_rows (the dump's docstring), rebuilt from
 //! `fixtures/guard_preparation.jsonl`; `guarded_r2` refines them over retained requirements.
+//! With `PIETTO_MY_OWNER_GOT` it also writes the facts it got, one JSON line per record (the
+//! record's identity and `cases`), for the server cells' registered differences
+//! (`tools/mysqlowner/registered.py compare` in the Stage 2 sandbox).
 
 #![recursion_limit = "1024"]
 
@@ -652,6 +655,21 @@ const CASES: [&str; 9] = [
     "reopen",
 ];
 
+/// `PIETTO_MY_OWNER_GOT`: one record's identity and the facts of its cases as this side got them.
+fn write_got(
+    out: &mut Option<std::fs::File>,
+    mut record: Vec<(&str, Value)>,
+    cases: Vec<(&str, Value)>,
+) {
+    use std::io::Write;
+    if let Some(file) = out {
+        record.push(("cases", object(cases)));
+        let line = pyvalue::json::dumps(&object(record), &pyvalue::json::DumpsOptions::default())
+            .expect("facts as JSON");
+        writeln!(file, "{}", line.as_str().expect("UTF-8")).expect("PIETTO_MY_OWNER_GOT");
+    }
+}
+
 #[test]
 #[ignore = "needs a MySQL server (engine-slot) and its oracle facts"]
 fn my_owner_matches_the_oracle() {
@@ -698,6 +716,8 @@ fn my_owner_matches_the_oracle() {
         .expect("admin");
     let data = std::fs::read_to_string(path).expect("facts");
     let (mut cases, mut failures) = (0, Vec::new());
+    let mut got_out = std::env::var_os("PIETTO_MY_OWNER_GOT")
+        .map(|p| std::fs::File::create(p).expect("PIETTO_MY_OWNER_GOT"));
     for line in data.lines().filter(|l| !l.is_empty()) {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
         if guarded() {
@@ -724,6 +744,7 @@ fn my_owner_matches_the_oracle() {
                 Vec::new()
             };
             let want = get(&record, "cases").expect("cases");
+            let mut written = Vec::new();
             for case in CASES {
                 cases += 1;
                 let got = run(
@@ -741,7 +762,14 @@ fn my_owner_matches_the_oracle() {
                         "{name} {case}:\n  want {expected:?}\n  got  {got:?}"
                     ));
                 }
+                written.push((case, got));
             }
+            let fixture = get(&record, "fixture").expect("fixture").clone();
+            write_got(
+                &mut got_out,
+                vec![("fixture", fixture), ("name", text(&name))],
+                written,
+            );
             continue;
         }
         let project = s(get(&record, "project").expect("project"));
@@ -787,6 +815,7 @@ fn my_owner_matches_the_oracle() {
             })
             .collect();
         let want = get(&record, "cases").expect("cases");
+        let mut written = Vec::new();
         for case in CASES {
             cases += 1;
             let got = run(None, &artifact, &access, case, &compatibility, &inputs, &[]);
@@ -812,7 +841,10 @@ fn my_owner_matches_the_oracle() {
                     "{project} owner {owner} {case} {key}:\n  want {want:?}\n  got  {have:?}"
                 ));
             }
+            written.push((case, got));
         }
+        let record = vec![("project", text(&project)), ("owner", number(owner as i64))];
+        write_got(&mut got_out, record, written);
     }
     admin.close();
     let shown: Vec<&String> = failures.iter().take(8).collect();

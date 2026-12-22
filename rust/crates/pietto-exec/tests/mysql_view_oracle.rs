@@ -11,7 +11,7 @@ use pietto_exec::_project::project_mysql_view_source::{
     Node, ViewDefinition, ViewLimits, ViewSourceError, lex, recognize_view,
 };
 use pietto_exec::_project::project_mysql_view_source_verification::{
-    Key, SourceObject, security_paths, verify_closure, verify_view,
+    Key, SourceObject, security_paths, verify_closure, verify_view, verify_view_columns,
 };
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pyvalue::json::{Key as JKey, Value};
@@ -297,4 +297,75 @@ fn mysql_view_source_matches_the_oracle() {
     }
     eprintln!("mysql_view: {counts:?} equal");
     assert!(counts.len() == 4, "{counts:?}");
+}
+
+/// `verify_view_columns` beside the oracle: each output column of a view, of a union branch and of
+/// a derived table, is a column, a bare literal or an operation that is NULL when a column that it
+/// reads is; a subquery of a WHERE publishes no column.
+#[test]
+fn view_columns_are_null_in_a_missing_row() {
+    let key = ("db".to_owned(), "v".to_owned());
+    let view = |query: &str| {
+        let sql = format!(
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `v` AS {query}"
+        );
+        let lim = ViewLimits::default();
+        recognize_view(&key, &sql, "utf8mb4", "utf8mb4_0900_bin", &lim).expect(&sql)
+    };
+    let computed = Err(ViewSourceError::new("MYSQL_VIEW_COMPUTED_COLUMN"));
+    for (columns, admitted) in [
+        ("`t`.`id` AS `id`,`t`.`m` AS `m`", true),
+        ("`t`.*", true),
+        ("1 AS `x`", true),
+        ("_utf8mb4'a' AS `x`", true),
+        ("NULL AS `x`", true),
+        ("-(`t`.`m`) AS `x`", true),
+        ("(not(`t`.`m`)) AS `x`", true),
+        ("cast(`t`.`m` as signed) AS `x`", true),
+        ("((`t`.`m` + 1) * 2) AS `x`", true),
+        ("(`t`.`m` = 1) AS `x`", true),
+        ("((`t`.`m` > 0) and (`t`.`id` > 0)) AS `x`", true),
+        ("cast(1 as signed) AS `x`", false),
+        ("(1 + 0) AS `x`", false),
+        ("-(1) AS `x`", false),
+        ("(`t`.`m` is null) AS `x`", false),
+        ("(`t`.`m` is not null) AS `x`", false),
+        ("(`t`.`m` <=> 1) AS `x`", false),
+        ("((`t`.`m` > 0) or true) AS `x`", false),
+        ("((`t`.`m` > 0) and false) AS `x`", false),
+        ("current_user() AS `x`", false),
+        ("(select `u`.`id` from `u`) AS `x`", false),
+    ] {
+        let found = verify_view_columns(&view(&format!("select {columns} from `t`")));
+        assert_eq!(
+            found,
+            if admitted { Ok(()) } else { computed.clone() },
+            "{columns}"
+        );
+    }
+    for (query, admitted) in [
+        (
+            "select `t`.`id` AS `id` from `t` union all select 1 AS `id` from `u`",
+            true,
+        ),
+        (
+            "select `t`.`id` AS `id` from `t` union all select -(1) AS `id` from `u`",
+            false,
+        ),
+        (
+            "select `d`.`x` AS `x` from (select (1 + 0) AS `x` from `t`) `d`",
+            false,
+        ),
+        (
+            "select `t`.`id` AS `id` from `t` where (`t`.`id` = (select (1 + 0) from `u`))",
+            true,
+        ),
+    ] {
+        let found = verify_view_columns(&view(query));
+        assert_eq!(
+            found,
+            if admitted { Ok(()) } else { computed.clone() },
+            "{query}"
+        );
+    }
 }

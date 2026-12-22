@@ -4,8 +4,9 @@ In a single file, a table or query that reads another relation of the file
 defines it as a common table expression. MySQL 8.4 merges such a CTE into its
 reader when it has no grouping, DISTINCT, LIMIT, windows or output with an
 `any` that reads, or stands beside, a column of its row that is not a constant,
-and then misreads some of its columns; it keeps the other CTEs and may misread
-one that a statement reads more than once. `emit-sql --dialect
+as no column of the derived table of a FULL JOIN is, and then misreads some of
+its columns; it keeps the other CTEs and may misread one that a statement reads
+more than once. `emit-sql --dialect
 mysql` wrote SQL for these statements that MySQL refused or answered with other
 rows than PostgreSQL:
 

@@ -1,6 +1,11 @@
 //! `prepare_projection`/`verify_projection` against the oracle over every VERIFIED
 //! PostgreSQL/MySQL emission of the projects in pietto-emit's `verification_mutants.jsonl`; the
 //! oracle facts are `tools/exec2/dump_projection.py` (191f0eed).
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand but for
+//! `S_set_boundaries/distinct_operand/mysql`, whose query reads copies of it now, and so is the
+//! record of `O_result_sharing/order_limit_self_join/mysql`, whose other artifact its refused
+//! query was.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

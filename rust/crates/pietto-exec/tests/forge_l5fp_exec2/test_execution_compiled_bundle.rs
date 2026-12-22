@@ -89,6 +89,10 @@ const ANY_BODY: &str = "    from lhs
         matched = candidate.id
 ";
 
+/// MySQL refuses `ANY_VALUE_BODY`, which reads `ranked` three times: MySQL keeps a limited relation
+/// in one temporary table for the statement and loses rows of a second read once it leaves memory.
+const ANY_VALUE_TARGETS: [&str; 1] = ["postgres"];
+
 const ANY_VALUE_BODY: &str = "    from lhs
     let candidate = rhs
     inner join candidate on Same(lhs, candidate) and any(Same(lhs, local_row) and local_row.id == candidate.id for local_row in rhs)
@@ -378,7 +382,7 @@ fn test_compiled_any_export_refuses_omitted_authored_inventory() {
 /// tests/test_execution_compiled_bundle.py::test_compiled_any_value_scope_forgery_is_refused
 #[test]
 fn test_compiled_any_value_scope_forgery_is_refused() {
-    for target in TARGETS {
+    for target in ANY_VALUE_TARGETS {
         let (built, _) = retained_any(target, ANY_VALUE_BODY);
         let description = &built.root.description;
         let records = records(description);
@@ -627,7 +631,7 @@ fn test_compiled_any_retains_siblings_calls_and_hidden_binding_gaps() {
 #[test]
 fn test_compiled_any_values_preserve_selected_and_retained_lexical_occurrences() {
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
-    for target in TARGETS {
+    for target in ANY_VALUE_TARGETS {
         let (built, original) = retained_any(target, ANY_VALUE_BODY);
         let records = records(&built.root.description);
         let mut per_owner: Vec<(String, Vec<&Record>)> = Vec::new();

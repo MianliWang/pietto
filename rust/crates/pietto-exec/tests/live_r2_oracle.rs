@@ -18,6 +18,9 @@
 //! `verify_compiled_owner`) of a fake route owner over the fixture's first binding. A third
 //! replays `build_compiled`'s refinement refusals (`tools/compiled/dump_refined.py`,
 //! `PIETTO_COMPILED_REFINED=<file>` for the full dump, fixture every twentieth input).
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 #![recursion_limit = "1024"]
 
 use std::path::PathBuf;

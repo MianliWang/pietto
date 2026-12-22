@@ -609,6 +609,14 @@ pub const _ACTIONS: &[(&str, &str)] = &[
         "Emit this Int pstdev for PostgreSQL, or keep it in check/plan: MySQL computes an integer deviation in DOUBLE, which loses Int accuracy; casting the input does not restore it.",
     ),
     (
+        "mysql_stored_relation_read_twice",
+        "Read this relation at most twice in the statement, and once a relation that picks among tied rows (a limit, a row_number, ntile, lag, lead, first_value, last_value or nth_value window, or a rows frame), an INTERSECT or EXCEPT or a relation whose SQL holds a parameter, or emit it for PostgreSQL: MySQL 8.4.12 keeps a grouped, DISTINCT, windowed or limited relation, a set operation, VALUES, a FULL JOIN or a relation with a subquery output in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation; a third copy would cost more than twice the time, and two copies of a relation that picks among tied rows could differ.",
+    ),
+    (
+        "mysql_every_row_relation_read_twice",
+        "Select a column of this relation that is never None for a row that exists, such as its table's key, so that the outer JOIN tests that column and the relation needs no LIMIT 18446744073709551615, or read it at most twice, or emit it for PostgreSQL: MySQL 8.4.12 keeps the limited relation in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation.",
+    ),
+    (
         "window_aggregate_approved_non_support_on_mysql",
         "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL.",
     ),

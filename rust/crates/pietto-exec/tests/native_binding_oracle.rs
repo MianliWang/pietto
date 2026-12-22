@@ -16,6 +16,9 @@
 //! `tools/exec1/dump_payloads.py`'s cases (render, binding and pietto-results' output_binding
 //! projects; every route, limits that pass, cut rows or bytes, or refuse the batch builder, and a
 //! producer of another output).
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 
 use std::path::PathBuf;
 use std::sync::Arc;

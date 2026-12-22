@@ -1,6 +1,9 @@
 //! `retained_requirements` against the oracle over every VERIFIED PostgreSQL/MySQL emission of
 //! the projects in pietto-emit's `verification_mutants.jsonl`; the declarations, their variants
 //! and the oracle facts are `tools/exec2/dump_r2_inputs.py` (191f0eed).
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -1508,6 +1508,16 @@ fn live_mysql_cells() {
                 let scans = first.map_or(keys.len(), |i| i + 1);
                 for isolation in ISOLATIONS {
                     let marker = format!("p87 {case} {setting} {name} {isolation}");
+                    if *setting == "memory" {
+                        // The route refuses a session whose temporary tables are MEMORY tables.
+                        let (refused, _, _, _) =
+                            my_attempt(template, &access, isolation, true, 20.0, None);
+                        let refused = verdict(&refused);
+                        println!("CELL {marker} on {refused}");
+                        assert!(refused.contains("MYSQL_NATIVE_CONTEXT"), "{marker}");
+                        cells += 1;
+                        continue;
+                    }
                     my_run(&mut admin, &["TRUNCATE TABLE mysql.general_log"]);
                     let (off, session, _, _) =
                         my_attempt(template, &access, isolation, false, 20.0, None);

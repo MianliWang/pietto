@@ -233,6 +233,33 @@ fn test_status_precedes_public_delivery_and_receipt_is_transaction_local() {
     );
 }
 
+/// A data row's channel, status or trailing value longer than the whole `max_bytes` is that
+/// budget's `GUARD_RESOURCE_LIMIT` (PIE-R3004) from `charge_guard`, as values that only together
+/// pass it are, never R2's `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt); a row that
+/// fills the budget exactly is delivered.
+#[test]
+fn a_data_row_value_longer_than_max_bytes_is_the_budget_refusal() {
+    let server = server();
+    let (mut owner, run) = synthetic_owner("-l5fp-long-value", true, server.port);
+    run.prepare_submission(&owner).expect("a submission");
+    let status = [n(0), n(0), Value::None, Value::None];
+    (run.accept_header(&owner, &metadata(&run), Some(&status))).expect("a status header");
+    // Room for one data row's channel and status (8 + 8 bytes each) after the guard's bytes.
+    let max_bytes = owner._guard_bytes.load(Ordering::SeqCst) + 32;
+    owner.request = Arc::new(crate::_project::project_execution::ExecutionRequest {
+        limits: Arc::new(ExecutionLimits {
+            max_bytes,
+            ..ExecutionLimits::default()
+        }),
+        ..super::forge::copy_request(&owner.request)
+    });
+    let long = "x".repeat(usize::try_from(max_bytes).expect("a length") + 1);
+    let row = vec![Value::Str(long.as_str().into()), n(0), n(1), Value::None];
+    refused(run.public_rows(&owner, vec![row]), "^GUARD_RESOURCE_LIMIT$");
+    let rows = (run.public_rows(&owner, vec![data_row()])).expect("public rows");
+    assert_eq!(format!("{rows:?}"), format!("{:?}", [[n(1), Value::None]]));
+}
+
 /// tests/test_execution_guard_lifecycle.py::test_violation_and_no_additional_guard_sql_cannot_release_data
 ///
 /// `run.native = replace(native, sql=native.sql + b" ")` (GUARD_STATEMENT_CHANGED) is

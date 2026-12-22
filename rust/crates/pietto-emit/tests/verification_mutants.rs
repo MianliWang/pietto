@@ -3,13 +3,18 @@
 //! `verify_row_bytes` of the rendered SQL and of one-byte mutants, and
 //! `verify_row_generated_requirements` of the generated denominator and of one-item mutants
 //! (dropped, duplicated, swapped with the next). Fixture: `tools/emit3/dump_verification_mutants.py`
-//! (oracle 191f0eed), which also holds the mutant positions this file rebuilds. Last, the spaces
-//! that keep MySQL from binding one value for another, against the writer's and mutants.
+//! (oracle 191f0eed), which also holds the mutant positions this file rebuilds. The queries of
+//! `O_result_sharing/order_limit_self_join` and `S_set_boundaries/distinct_operand`, which read a
+//! relation that MySQL stores twice, are dropped from it by hand: MySQL refuses the first, and the
+//! second now reads a copy of that relation for each read, which the oracle's mutants do not hold.
+//! Last, the spaces that keep MySQL from binding one value for another, against the writer's and
+//! mutants.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pietto_emit::_project::project_sql_emission::EmissionArtifact;
+use pietto_emit::_project::project_sql_emission::{EmissionArtifact, EmissionOutcome};
 use pietto_emit::_project::project_sql_emission_ast::GeneratedRequirement;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
@@ -213,9 +218,10 @@ fn row_verifiers_refuse_the_oracle_mutants() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The VERIFIED artifact of `result` in a MySQL project of the tables `rows` and `others`
-/// (`id: Int`, `key: Int | None`).
-fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
+/// The outcome of `result` in a MySQL project of the tables `rows` and `others` (`id: Int`,
+/// `key: Int | None`).
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn mysql_artifact(directory: &str, query: &str) -> Arc<EmissionOutcome> {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
@@ -255,11 +261,57 @@ fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
         .find(|owner| owner.identity.declared_name == "result")
         .expect("result");
     let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
-    let Outcome::EmissionOutcome(outcome) = _emit_owner(&context, owner, "mysql", policy, false)
-    else {
-        panic!("not an emission outcome")
+    match _emit_owner(&context, owner, "mysql", policy, false) {
+        Outcome::EmissionOutcome(outcome) => outcome,
+        _ => panic!("not an emission outcome"),
+    }
+}
+
+/// The VERIFIED artifact of `result` (see `mysql_artifact`).
+fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
+    (mysql_artifact(directory, query).artifact.clone()).expect("VERIFIED")
+}
+
+/// `rendered` with another text for each token of the roles in `forms`, without the token for an
+/// empty text, every later range moved; and how many tokens that changed.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn reformed(rendered: &RenderedSQL, forms: &[(&str, &str)]) -> (RenderedSQL, usize) {
+    let at = |offset: i64| usize::try_from(offset).expect("offset");
+    let end = |sql: &Vec<u8>| i64::try_from(sql.len()).expect("offset");
+    let placed = |event: &RenderingEvent, start, end| {
+        Arc::new(RenderingEvent {
+            kind: event.kind.clone(),
+            role: event.role.clone(),
+            subject: event.subject.clone(),
+            start,
+            end,
+            origins: event.origins.clone(),
+        })
     };
-    outcome.artifact.clone().expect("VERIFIED")
+    let (mut sql, mut events, mut count) = (Vec::new(), Vec::new(), 0);
+    let mut moved = HashMap::from([(0, 0)]);
+    for event in &rendered.events {
+        let form = forms.iter().find(|(role, _)| *role == event.role);
+        count += usize::from(form.is_some());
+        let start = end(&sql);
+        sql.extend(form.map_or(
+            &rendered.sql[at(event.start)..at(event.end)],
+            |(_, text)| text.as_bytes(),
+        ));
+        moved.insert(event.end, end(&sql));
+        if start < end(&sql) {
+            events.push(placed(event, start, end(&sql)));
+        }
+    }
+    let ranges = (rendered.expression_ranges.iter())
+        .map(|range| placed(range, moved[&range.start], moved[&range.end]));
+    let statement = RenderedSQL {
+        ast: rendered.ast.clone(),
+        sql,
+        events,
+        expression_ranges: ranges.collect(),
+    };
+    (statement, count)
 }
 
 /// Whether the statement verifies once each of `edits`, the last one first, puts its text in the
@@ -339,6 +391,134 @@ fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
     let test = " WHERE NULLIF(`m1`.`c0`, `m1`.`c0`) IS NULL";
     let edits = [("lateral_row_open", "lateral_row_close", test, "")];
     assert!(!verifies_edited(&*artifact, &edits));
+}
+
+/// A MySQL statement whose FULL JOIN reads a grouped relation twice, which MySQL keeps in one
+/// temporary table, reads two copies of its SQL; read once it reads the CTE by name. The verifier
+/// refuses the two reads without copies and a copy that one read does not need, each where the
+/// renderer's own refusal is patched away, and a third read is refused before the verification and
+/// by the verifier on its own.
+#[test]
+fn row_verifier_refuses_a_stored_relation_read_twice() {
+    use pietto_emit::_project::forge_hooks::patch;
+    use pietto_emit::_project::project_sql_emission_ast::Unit;
+    use pietto_emit::_project::project_sql_emission_joins::JoinBody;
+    use pietto_emit::_project::project_sql_emission_rendering::_Writer;
+    use std::collections::HashSet;
+    type Repeated =
+        fn(&[Unit], &RenderedSQL) -> Option<(Unit, &'static str, Option<Arc<JoinBody>>)>;
+    type Copies = for<'b> fn(&[Unit], &_Writer<'b>) -> HashSet<Unit>;
+    let body = |joins: &str| {
+        format!(
+            "table totals:\n    from others\n    group by key\n    select key, n = count()\nquery result:\n    from rows\n    let t = totals\n{joins}    select id = rows.id, n = t.n\n"
+        )
+    };
+    let (once, twice) = (
+        "    left join t on t.key == rows.id\n",
+        "    full join t on t.key == rows.id\n",
+    );
+    let thrice = format!("{twice}    let u = totals\n    left join u on u.key == rows.key\n");
+    let details = |outcome: &EmissionOutcome| {
+        (outcome.blockers.iter())
+            .map(|b| (b.code.clone(), b.detail.clone()))
+            .collect::<Vec<_>>()
+    };
+    let copies = |outcome: &EmissionOutcome| {
+        let base = outcome
+            .artifact
+            .as_ref()
+            .and_then(|a| a.base())
+            .expect("VERIFIED");
+        (base.rendered.events.iter())
+            .filter(|e| e.role == "copy_open")
+            .count()
+    };
+    let read = mysql_artifact("verification_read_once", &body(once));
+    assert_eq!((read.status.as_str(), copies(&read)), ("VERIFIED", 0));
+    // The FULL JOIN's arms read the projection of `totals`, which MySQL merges into each: the
+    // projection reads one copy of the grouped stage, and MySQL computes it for each arm.
+    let read = mysql_artifact("verification_read_twice", &body(twice));
+    assert_eq!((read.status.as_str(), copies(&read)), ("VERIFIED", 1));
+    let refusal = (
+        "PIE-B1003".to_owned(),
+        "mysql_stored_relation_read_twice".to_owned(),
+    );
+    let read = mysql_artifact("verification_read_thrice", &body(&thrice));
+    assert_eq!(
+        (read.status.as_str(), details(&read)),
+        ("BLOCKED", vec![refusal])
+    );
+    let none: Repeated = |_, _| None;
+    let _patch = patch("emission.mysql_repeated_read", none);
+    let unverified = |directory: &str, joins: &str| {
+        let outcome = mysql_artifact(directory, &body(joins));
+        outcome.status == "BLOCKED"
+            && details(&outcome)
+                .iter()
+                .all(|(code, _)| code == "PIE-B1008")
+    };
+    assert!(unverified("verification_read_thrice_unrefused", &thrice));
+    let shared: Copies = |_, _| HashSet::new();
+    let shared = patch("emission.mysql_copies", shared);
+    assert!(unverified("verification_read_twice_shared", twice));
+    drop(shared);
+    let grouped: Copies = |units, _| {
+        (units.iter())
+            .filter(|unit| matches!(unit, Unit::Row(body) if body.aggregation.is_some()))
+            .cloned()
+            .collect()
+    };
+    let _forced = patch("emission.mysql_copies", grouped);
+    assert!(unverified("verification_read_once_copied", once));
+}
+
+/// A value that a MySQL outer JOIN NULL-extends verifies only as the renderer writes it: NULL by
+/// the key beside it, or out of a relation that a LIMIT keeps MySQL from merging.
+#[test]
+fn row_verifier_refuses_a_bare_value_behind_a_mysql_outer_join() {
+    let outcome = mysql_artifact(
+        "verification_outer_value",
+        "table known:\n    from others\n    select id, found = 1\ntable marks:\n    from others\n    select key, mark = key is None\nquery result:\n    from rows\n    let k = known\n    left join k on k.id == rows.id\n    let m = marks\n    left join m on True\n    select id = rows.id, found = k.found, mark = m.mark\n",
+    );
+    let base = (outcome.artifact.as_ref())
+        .and_then(|artifact| artifact.base())
+        .expect("VERIFIED");
+    let verdict =
+        |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+    let (same, _) = reformed(&base.rendered, &[]);
+    assert!(verdict(&same));
+    let value = [
+        ("null_extension_open", ""),
+        ("null_extension_scope", ""),
+        ("null_extension_qualifier", ""),
+        ("null_extension_column", ""),
+        ("null_extension_then", ""),
+        ("null_extension_close", ""),
+    ];
+    for (forms, tokens) in [(&value[..], 6), (&[("every_row", "")], 1)] {
+        let (bare, changed) = reformed(&base.rendered, forms);
+        assert!(changed == tokens && !verdict(&bare), "{forms:?}");
+    }
+}
+
+/// The values of a relation that a LIMIT keeps MySQL from merging are stored: a later outer JOIN
+/// reads them as they are, here through `j`, which reads `k` once.
+#[test]
+fn row_verifier_reads_the_values_of_a_stored_relation_as_they_are() {
+    let outcome = mysql_artifact(
+        "verification_stored_value",
+        "table k:\n    from others\n    select v = 1\ntable j:\n    from rows\n    let x = k\n    left join x on True\n    select id = rows.id, v = x.v\nquery result:\n    from rows\n    let z = j\n    left join z on z.id == rows.key\n    select id = rows.id, zv = z.v\n",
+    );
+    let base = (outcome.artifact.as_ref())
+        .and_then(|artifact| artifact.base())
+        .expect("VERIFIED");
+    let sql = String::from_utf8(base.rendered.sql.clone()).expect("UTF-8");
+    assert_eq!(
+        sql.matches(" LIMIT 18446744073709551615").count(),
+        1,
+        "{sql}"
+    );
+    assert!(!sql.contains("IF("), "{sql}");
 }
 
 /// The MySQL statement of `result` (see `mysql_result`) verifies as the renderer writes it, and

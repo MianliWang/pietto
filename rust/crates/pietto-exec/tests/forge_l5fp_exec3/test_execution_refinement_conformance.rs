@@ -73,7 +73,16 @@ fn test_complete_admitted_family_correspondence() {
         }
         let outcome = super::common::built(&key);
         if outcome.status == "BLOCKED" {
-            assert_eq!(key, "rows/A_window_groups/exclude/mysql");
+            // MySQL refuses `ordered_operands`, which reads a relation that picks among tied rows
+            // twice, as two copies of it could pick different ones.
+            assert!(
+                [
+                    "rows/A_window_groups/exclude/mysql",
+                    "rows/S_set_boundaries/ordered_operands/mysql",
+                ]
+                .contains(&key.as_str()),
+                "{key}"
+            );
             continue;
         }
         let artifact = artifact(&outcome);

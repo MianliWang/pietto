@@ -2968,7 +2968,7 @@ def check_relations(receipt_cases):
     oracle, so an oracle that agrees with a wrong result still has to satisfy it.
     Each premise is stated beside its law; it holds by the authored sources alone.
     """
-    rows = {}
+    rows, refused = {}, set()
     for case in receipt_cases:
         observed = iter(case["observations"])
         if case["id"] == "A_legacy":
@@ -2977,6 +2977,8 @@ def check_relations(receipt_cases):
             for variant in case["variants"]:
                 if variant["submission_after"] != variant["submission_before"]:
                     rows[case["id"], variant["variant"]] = next(observed)["rows"]
+                else:
+                    refused.add((case["id"], variant["variant"]))
 
     def bag(case, variant=""):
         return _bag(rows[case, variant])
@@ -3048,6 +3050,9 @@ def check_relations(receipt_cases):
                 ("S_set_producers", "satisfying_union"),
                 ("S_set_literals", "preserve"),
             )
+            # MySQL refuses ordered_operands, whose relation picks among tied rows and is
+            # read twice: a refused input of the run has no execution to relate.
+            if (case, variant) not in refused
             for count in bag(case, variant).values()
         )
         and set(bag("S_set_boundaries", "distinct_operand").values()) == {2},

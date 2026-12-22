@@ -896,6 +896,51 @@ fn discovered_dependency_cannot_widen_accepted_scope() {
     assert!(owner.qualification().is_none());
 }
 
+/// A source view with a column that MySQL may compute for a row that an outer JOIN adds without a
+/// partner, such as `cast(1 as signed)` or a NULL test, is `MYSQL_VIEW_COMPUTED_COLUMN` as the
+/// attempt opens; a view whose column is a bare literal or an operation over a column delivers.
+#[test]
+fn source_view_with_a_computed_column_is_refused() {
+    let artifact = bag();
+    let columns = world(&artifact).relations[&source_key()].columns.clone();
+    let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
+    for (form, refused) in [
+        ("cast(1 as signed)", true),
+        ("(`x`.`order.id` is null)", true),
+        ("(`x`.`order.id` + 1)", false),
+        ("1", false),
+    ] {
+        let select: Vec<String> = (columns.iter().enumerate())
+            .map(|(i, c)| {
+                let read = if i == 0 {
+                    form.to_owned()
+                } else {
+                    format!("`x`.{}", quoted(&c.name))
+                };
+                format!("{read} AS {}", quoted(&c.name))
+            })
+            .collect();
+        let body = format!("select {} from `phase66`.`t` `x`", select.join(","));
+        let mut w = view_world(&artifact, "INVOKER", &body);
+        let table = Relation {
+            kind: "BASE TABLE".to_owned(),
+            engine: Some("InnoDB".to_owned()),
+            show: vec!["CREATE TABLE `t` (`id` bigint) ENGINE=InnoDB".to_owned()],
+            columns: columns.clone(),
+        };
+        w.relations
+            .insert(("phase66".to_owned(), "t".to_owned()), table);
+        let server = Server::start(w, healthy());
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        if refused {
+            assert_eq!(code(owner.open()).1, "MYSQL_VIEW_COMPUTED_COLUMN", "{form}");
+            assert!(owner.qualification().is_none());
+        } else {
+            delivers_two_rows(&mut owner, &server);
+        }
+    }
+}
+
 /// Set when the COMMIT reaches the scripted server (the deadline-after-ACK test below).
 static COMMIT_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1580,7 +1625,10 @@ fn registered_partial_control_connection_is_closed() {
     }
 }
 
-/// `test_internal_metadata_bytes_cannot_escape_execution_budget`.
+/// `test_internal_metadata_bytes_cannot_escape_execution_budget`: one value longer than the whole
+/// `max_bytes` is refused as values that only together pass it are, `EXECUTION_RESOURCE_LIMIT`
+/// (PIE-R3004; 0.2.3 raised R2's `REFINEMENT_RESOURCE_LIMIT`, PIE-R3999, for the first), and a
+/// charge of exactly the budget is admitted.
 #[test]
 fn internal_metadata_bytes_cannot_escape_execution_budget() {
     let artifact = bag();
@@ -1588,20 +1636,105 @@ fn internal_metadata_bytes_cannot_escape_execution_budget() {
         max_bytes: 32,
         ..ExecutionLimits::default()
     };
-    let owner = owner(&artifact, 3306, limits);
     let text = |n: usize| Native::Str("x".repeat(n).as_str().into());
-    let refused = owner._charge_internal(&[vec![text(33)]]).expect_err("over");
+    for row in [vec![text(33)], vec![text(16), text(16)]] {
+        let owner = owner(&artifact, 3306, limits.clone());
+        let refused = owner._charge_internal(&[row]).expect_err("over");
+        assert_eq!(raised(&refused), exec("EXECUTION_RESOURCE_LIMIT"));
+    }
+    let owner = owner(&artifact, 3306, limits);
+    assert!(owner._charge_internal(&[vec![text(24)]]).is_ok());
+}
+
+/// MySQL 8.4.12's default `@@optimizer_switch`, 579 bytes.
+const OPTIMIZER_SWITCH: &str = "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,subquery_materialization_cost_based=on,use_index_extensions=on,condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,derived_condition_pushdown=on,hash_set_operations=on";
+
+/// The context read counts under `max_bytes` with the other qualifying reads: a budget below it,
+/// here the engine cells' 64 bytes under MySQL's default `@@optimizer_switch`, fails the attempt
+/// as it opens with `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never an unclassified error, and
+/// before any source is read; the default budget admits the same session.
+#[test]
+fn context_read_counts_under_max_bytes() {
+    let artifact = bag();
+    for max_bytes in [64, ExecutionLimits::default().max_bytes] {
+        let w = world(&artifact);
+        let base = w.clone();
+        let script = move |s: &mut Session, cmd: &Cmd| match cmd {
+            Cmd::Query(sql) if sql == CONTEXT_SQL => {
+                let mut row = base.context(s);
+                row[17] = Some(OPTIMIZER_SWITCH.to_owned());
+                let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                Some(Reply::Packets(simple_result(&names, &[row], s.status())))
+            }
+            _ => None,
+        };
+        let server = Server::start(w, script);
+        let limits = ExecutionLimits {
+            max_bytes,
+            ..ExecutionLimits::default()
+        };
+        let mut owner = owner(&artifact, server.port, limits);
+        if max_bytes == 64 {
+            assert_eq!(code(owner.open()), exec("EXECUTION_RESOURCE_LIMIT"));
+            let catalog = |sql: &String| sql.contains("information_schema");
+            assert!(!server.queries(0).iter().any(catalog));
+        } else {
+            delivers_two_rows(&mut owner, &server);
+        }
+    }
+}
+
+/// The epoch read before COMMIT counts under `max_bytes` as the other qualifying reads do: one
+/// byte below the smallest budget that completes, only that last read crosses it, and the attempt
+/// ends after its delivered batch with `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never
+/// `EXECUTION_FINALIZATION` (PIE-R3006, a failed COMMIT or ROLLBACK); COMMIT is never sent.
+#[test]
+fn the_epoch_read_before_commit_counts_under_max_bytes() {
+    let artifact = bag();
+    let attempt = |max_bytes: i64| {
+        let server = Server::start(world(&artifact), healthy());
+        let limits = ExecutionLimits {
+            max_bytes,
+            ..ExecutionLimits::default()
+        };
+        let mut owner = owner(&artifact, server.port, limits);
+        let end = loop {
+            match owner.__next__() {
+                Ok(Some(_)) => {}
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(raised(&e)),
+            }
+        };
+        (end, owner.outcome(), server.queries(0))
+    };
+    let (mut over, mut complete) = (1, ExecutionLimits::default().max_bytes);
+    while complete - over > 1 {
+        let mid = over + (complete - over) / 2;
+        if attempt(mid).0.is_ok() {
+            complete = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let (end, o, queries) = attempt(complete);
+    assert_eq!(end, Ok(()));
     assert_eq!(
-        raised(&refused),
-        (
-            "ValueError".to_owned(),
-            "REFINEMENT_RESOURCE_LIMIT".to_owned()
-        )
+        (o.transaction.as_str(), queries.last().map(String::as_str)),
+        ("COMMIT_ACK", Some("COMMIT"))
     );
-    let refused = owner
-        ._charge_internal(&[vec![text(16), text(16)]])
-        .expect_err("over");
-    assert_eq!(raised(&refused), exec("EXECUTION_RESOURCE_LIMIT"));
+    let (end, o, queries) = attempt(complete - 1);
+    assert_eq!(end, Err(exec("EXECUTION_RESOURCE_LIMIT")));
+    assert_eq!(
+        (o.source.as_str(), o.transaction.as_str(), o.rows),
+        ("EOF", "UNKNOWN", 2)
+    );
+    assert_eq!(
+        mysql_failure(o.primary.as_ref()).map(|f| (f.0, f.1)),
+        Some(("transaction".to_owned(), "ExecutionError".to_owned()))
+    );
+    assert!(o.cleanup_failures.is_empty(), "{o:?}");
+    assert!(!queries.iter().any(|q| q == "COMMIT"), "{queries:#?}");
 }
 
 // ---- test_execution_mysql_source.py ----
@@ -1652,7 +1785,7 @@ fn native_context_binds_packet_capacity_and_rejects_retry_mutation() {
             let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut row = base.context(s);
             row[15] = Some(if n == 0 { "64" } else { "63" }.to_owned());
-            let names: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
+            let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             Some(Reply::Packets(simple_result(&names, &[row], s.status())))
         }
@@ -1663,6 +1796,39 @@ fn native_context_binds_packet_capacity_and_rejects_retry_mutation() {
     assert_eq!(code(owner.open()), exec("MYSQL_PACKET_CAPACITY_CHANGED"));
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(owner.context.as_ref().map(Vec::len), Some(15));
+}
+
+/// A session whose internal temporary tables are `MEMORY` tables, or whose `optimizer_switch`
+/// has `derived_merge=off`, is `MYSQL_NATIVE_CONTEXT` before any source is read; Pietto's MySQL
+/// SQL takes `TempTable` tables and MySQL's merges.
+#[test]
+fn native_context_requires_temptable_temporary_tables() {
+    let artifact = bag();
+    for (at, value) in [
+        (16, "MEMORY"),
+        (
+            17,
+            "index_merge=on,derived_merge=off,derived_condition_pushdown=on",
+        ),
+    ] {
+        let w = world(&artifact);
+        let base = w.clone();
+        let script = move |s: &mut Session, cmd: &Cmd| match cmd {
+            Cmd::Query(sql) if sql == CONTEXT_SQL => {
+                let mut row = base.context(s);
+                row[at] = Some(value.to_owned());
+                let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                Some(Reply::Packets(simple_result(&names, &[row], s.status())))
+            }
+            _ => None,
+        };
+        let server = Server::start(w, script);
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        assert_eq!(code(owner.open()), exec("MYSQL_NATIVE_CONTEXT"), "{value}");
+        let catalog = |sql: &String| sql.contains("information_schema");
+        assert!(!server.queries(0).iter().any(catalog));
+    }
 }
 
 /// A Text operation whose result can grow past its input.

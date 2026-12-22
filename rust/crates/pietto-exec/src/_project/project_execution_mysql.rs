@@ -246,6 +246,9 @@ pub struct MySQLExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
+    /// The primary failure is a read past `max_bytes` at the transaction's end, before COMMIT:
+    /// `complete` raises it as such (PIE-R3004), not as a failed COMMIT (PIE-R3006).
+    _finalization_limit: bool,
     duplicate_key: Option<RelationKey>,
     pub guard_events: Vec<(&'static str, Vec<Native>)>,
     pub session_id: Option<i64>,
@@ -359,6 +362,7 @@ impl MySQLExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
+            _finalization_limit: false,
             duplicate_key: None,
             guard_events: Vec::new(),
             session_id: None,
@@ -561,13 +565,16 @@ impl MySQLExecution {
     /// py: line 205
     ///
     /// # Errors
-    /// `_size`'s, `EXECUTION_RESOURCE_LIMIT`.
+    /// `value_size`'s carrier errors, `EXECUTION_RESOURCE_LIMIT`.
     pub fn _charge_internal(&self, rows: &[Row]) -> Result<(), MySQLError> {
         let limit = self.request.limits.max_bytes;
         let mut charge = 0i64;
         for row in rows {
             for v in row {
-                charge += value_size(&result_value(v.clone()), limit)? + 8;
+                // No per-value ceiling: a value longer than the whole budget, such as a long
+                // `@@optimizer_switch`, is this budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004)
+                // below, not R2's `REFINEMENT_RESOURCE_LIMIT`.
+                charge += value_size(&result_value(v.clone()), i64::MAX)? + 8;
             }
         }
         let mut s = self.shared.state();
@@ -1123,7 +1130,8 @@ impl MySQLExecution {
     }
 
     /// The end of a delivery: terminal COMPLETE, source EOF, COMMIT; `EXECUTION_FINALIZATION`
-    /// when anything failed on the way.
+    /// when anything failed on the way, but `EXECUTION_RESOURCE_LIMIT` when the epoch read
+    /// before COMMIT crossed `max_bytes`, as any read past it does.
     fn complete(&mut self) -> Result<Option<ManagedBatch>, MySQLError> {
         if !self._claim_terminal("COMPLETE") {
             return Err(exec("EXECUTION_CANCELED"));
@@ -1131,6 +1139,9 @@ impl MySQLExecution {
         self.set_source("EOF");
         self._delivery = "COMPLETE";
         self._finish(true);
+        if self._finalization_limit {
+            return Err(exec("EXECUTION_RESOURCE_LIMIT"));
+        }
         if self._primary.is_some() || !self.shared.state().cleanup_errors.is_empty() {
             return Err(exec("EXECUTION_FINALIZATION"));
         }
@@ -1324,6 +1335,7 @@ impl MySQLExecution {
                     Err(error) => {
                         self.set_transaction("UNKNOWN");
                         if self._primary.is_none() {
+                            self._finalization_limit = error == exec("EXECUTION_RESOURCE_LIMIT");
                             self._primary = Some(failure(&error, "transaction"));
                         } else {
                             shared.cleanup_error(failure(&error, "transaction"));

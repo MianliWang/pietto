@@ -1991,6 +1991,18 @@ route, cursor API or whole-result materializer.
   `user`. Each attempt observes its own data and control sessions, requalifies
   its compiled sources, and treats the schemas declaration as an explicit managed
   deployment premise, not a grant or proof of compliance.
+- **Internal temporary tables.** An attempt whose session has
+  `internal_tmp_mem_storage_engine` set to `MEMORY`, or whose `optimizer_switch`
+  has `derived_merge=off`, fails as it opens, before any source is read, with
+  `PIE-R3999` and the detail `MYSQL_NATIVE_CONTEXT`. Pietto's MySQL SQL takes
+  MySQL's defaults: with `MEMORY` tables MySQL 8.4.12 lost rows of a FULL JOIN
+  over a relation that it stores, and with `derived_merge=off` it stores every
+  relation, so that a statement that reads one twice lost rows once its table
+  left memory. Its default `TempTable` tables lose such rows too once a table
+  leaves memory, as it does when it outgrows `tmp_table_size` or with
+  `big_tables` on, so Pietto writes a copy of such a relation for each of two
+  reads, and refuses more reads, when it compiles the statement
+  ([MySQL relations that a statement reads twice](language.md#mysql-relations-that-a-statement-reads-twice)).
 - **Views and tables as sources.** Each attempt reads `SHOW CREATE VIEW` for
   every source that is a view and every view that such a view reads, and
   admits the view only when MySQL reports `character_set_client` `utf8mb4` and
@@ -2001,12 +2013,18 @@ route, cursor API or whole-result materializer.
   even on a server started with `--collation-server=utf8mb4_0900_bin`. Create
   or replace such a view after `SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin`. A
   table among the sources, or read by such a view, must not have a `VIRTUAL`
-  generated column; a `STORED` one is admitted. Such a refusal fails the
-  attempt as it opens: entering the handle that `execute()` returns raises
-  `PIE-R2007` with the refusal's word as the detail, such as
-  `MYSQL_VIEW_LEXICAL_CONTEXT` for a view's recorded values or
-  `MYSQL_SOURCE_READ_TIME_GENERATED` for a `VIRTUAL` generated column, and
-  `save` and `save_recoverable` end with `terminal` `FAILED`. Reading
+  generated column; a `STORED` one is admitted. Each column of such a view
+  must be a column of what the view reads, a bare literal or an operation that
+  is NULL when such a column is: MySQL merges the view into the query and may
+  compute another column, such as `CAST(1 AS SIGNED)` or `(m IS NULL)`, for a
+  row that an outer JOIN adds without a partner, which Pietto's SQL cannot see
+  ([why](language.md#mysql-project-values-behind-an-outer-join)). Such a
+  refusal fails the attempt as it opens: entering the handle that `execute()`
+  returns raises `PIE-R2007` with the refusal's word as the detail, such as
+  `MYSQL_VIEW_LEXICAL_CONTEXT` for a view's recorded values,
+  `MYSQL_SOURCE_READ_TIME_GENERATED` for a `VIRTUAL` generated column or
+  `MYSQL_VIEW_COMPUTED_COLUMN` for such a computed column, and `save` and
+  `save_recoverable` end with `terminal` `FAILED`. Reading
   `SHOW CREATE VIEW` needs MySQL's `SHOW VIEW` privilege on each such view as
   well as `SELECT`: with `SELECT` alone, MySQL refuses it (error `1142`) and
   the attempt fails as it opens with `PIE-R3003` and SQLSTATE `42000`. Pietto

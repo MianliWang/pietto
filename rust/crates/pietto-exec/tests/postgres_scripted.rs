@@ -1286,6 +1286,68 @@ impl GuardOwner for ForgedOwner {
     }
 }
 
+/// One cell longer than the whole `max_bytes` among the owner's own reads is that budget's
+/// `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), as cells that only together pass it are, never R2's
+/// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt).
+#[test]
+fn internal_metadata_bytes_cannot_escape_execution_budget() {
+    let limits = ExecutionLimits {
+        max_bytes: 32,
+        ..ExecutionLimits::default()
+    };
+    let text = |n: usize| pietto_drivers::Value::Str("x".repeat(n).as_str().into());
+    for row in [vec![text(33)], vec![text(16), text(16)]] {
+        let owner = owner(&bag(), 5432, limits.clone());
+        assert_eq!(
+            code(owner._charge_internal(&[row], 0)),
+            exec("EXECUTION_RESOURCE_LIMIT")
+        );
+    }
+}
+
+/// A guard statement argument longer than the whole `max_bytes`, as a caller's long text
+/// parameter can be, is that budget's `GUARD_RESOURCE_LIMIT` (PIE-R3004), as arguments that only
+/// together pass it are, never R2's `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999); arguments of
+/// exactly the budget are captured.
+#[test]
+fn a_guard_argument_longer_than_max_bytes_is_the_budget_refusal() {
+    let preparation =
+        guard_fixture::edited(0, "bag_one", "postgres", "-long-argument", str::to_owned);
+    let program = prepare_program(&preparation, None, None).expect("a program");
+    let native = render_guard(&statement_for(&program, "guard", None).expect("a statement"))
+        .expect("a guard statement");
+    let text = |n: usize| PyValue::Str("x".repeat(n).as_str().into());
+    for (arguments, refused) in [
+        (vec![text(65)], true),
+        (vec![text(40), text(40)], true),
+        (vec![text(32), text(32)], false),
+    ] {
+        let request = Arc::new(ObservedGuardRequest {
+            program: program.clone(),
+            limits: Arc::new(ExecutionLimits {
+                max_bytes: 64,
+                ..ExecutionLimits::default()
+            }),
+            isolation: "repeatable read".to_owned(),
+            allow_guard_sql: true,
+        });
+        let owner = ForgedOwner(AtomicI64::new(0));
+        let context = Arc::new(ForgedContext(program.clone()));
+        let run = GuardRun::new(GuardRequest::Observed(request), context, &owner).expect("a run");
+        let submission = NativeGuardStatement {
+            statement: native.statement.clone(),
+            sql: Vec::new(),
+            uses: Vec::new(),
+            arguments,
+        };
+        let got = (run._capture_submission(&owner, Arc::new(submission)))
+            .map(|_| ())
+            .map_err(|r| (r.class.to_owned(), r.message.clone()));
+        let want = ("ValueError".to_owned(), "GUARD_RESOURCE_LIMIT".to_owned());
+        assert_eq!(got, if refused { Err(want) } else { Ok(()) });
+    }
+}
+
 /// Python's `guards=SimpleNamespace(native=native)`: a run of `program` on a forged context and
 /// owner whose submission is `native`.
 fn forged_guards(program: &Arc<GuardProgram>, native: NativeGuardStatement) -> Arc<GuardRun> {
@@ -1965,6 +2027,21 @@ fn keyed_attempt(
     on: bool,
     duplicate: bool,
 ) -> (Result<usize, (String, String)>, Vec<String>) {
+    let found = if duplicate {
+        vec![vec![big(1)]]
+    } else {
+        Vec::new()
+    };
+    keyed_attempt_under(route, on, found, limits())
+}
+
+/// [`keyed_attempt`] under `limits`, whose key scan finds the rows `found`.
+fn keyed_attempt_under(
+    route: &str,
+    on: bool,
+    found: Vec<Vec<Cell>>,
+    limits: Arc<ExecutionLimits>,
+) -> (Result<usize, (String, String)>, Vec<String>) {
     let template = keyed_template();
     let artifact = template.artifact.clone();
     let adbc = route == "postgres_adbc";
@@ -1986,16 +2063,11 @@ fn keyed_attempt(
                 w
             };
             let sql = String::from_utf8(artifact.fields().rendered().sql.clone()).expect("UTF-8");
-            let found = if duplicate {
-                vec![vec![big(1)]]
-            } else {
-                Vec::new()
-            };
             let counts = vec![vec![big(1), big(1)], vec![big(2), big(1)]];
             w.answers.splice(
                 0..0,
                 [
-                    (KEY_SCAN.to_owned(), None, rows(1, found)),
+                    (KEY_SCAN.to_owned(), None, rows(1, found.clone())),
                     (sql, None, Rows::new(&[("i", INT8), ("n", INT8)], counts)),
                 ],
             );
@@ -2008,28 +2080,11 @@ fn keyed_attempt(
     let supported = supported();
     let got = if adbc {
         read_all!(prepare_postgres_adbc_attempt(
-            &template,
-            a,
-            schemas,
-            on,
-            limits(),
-            "stable",
-            None,
-            None,
-            &supported
+            &template, a, schemas, on, limits, "stable", None, None, &supported
         ))
     } else {
         read_all!(prepare_attempt(
-            &template,
-            a,
-            route,
-            schemas,
-            on,
-            limits(),
-            "stable",
-            None,
-            None,
-            &supported
+            &template, a, route, schemas, on, limits, "stable", None, None, &supported
         ))
     };
     (got, server.sql())
@@ -2098,4 +2153,82 @@ fn verify_keys_scans_last_as_a_postgres_adbc_attempt_opens() {
         return;
     }
     keyed_statement_order("postgres_adbc", &[KEY_SCAN]);
+}
+
+/// The context read before COMMIT counts under `max_bytes` as the other qualifying reads do: one
+/// byte below the smallest budget that completes, only that last read crosses it, and the
+/// attempt on `route` ends after its rows with `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never
+/// `EXECUTION_FINALIZATION` (PIE-R3006, a failed COMMIT or ROLLBACK); COMMIT is never sent.
+fn context_read_before_commit_counts_under_max_bytes(route: &str) {
+    let attempt = |max_bytes| {
+        let limits = ExecutionLimits {
+            max_bytes,
+            ..ExecutionLimits::default()
+        };
+        keyed_attempt_under(route, false, Vec::new(), Arc::new(limits))
+    };
+    let (mut over, mut complete) = (1, ExecutionLimits::default().max_bytes);
+    while complete - over > 1 {
+        let mid = over + (complete - over) / 2;
+        if attempt(mid).0.is_ok() {
+            complete = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let (rows, sql) = attempt(complete);
+    assert_eq!(rows, Ok(2), "{sql:#?}");
+    assert!(sql.iter().any(|s| s == "COMMIT"), "{sql:#?}");
+    let (refused, refused_sql) = attempt(complete - 1);
+    assert_eq!(
+        refused,
+        Err(exec("EXECUTION_RESOURCE_LIMIT")),
+        "{refused_sql:#?}"
+    );
+    // The same statements up to the context read that COMMIT follows, then none.
+    let commit = sql.iter().position(|s| s == "COMMIT").expect("COMMIT");
+    assert_eq!(sql[commit - 1], CONTEXT_SQL);
+    assert_eq!(refused_sql, sql[..commit]);
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn the_context_read_before_commit_counts_under_max_bytes() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    context_read_before_commit_counts_under_max_bytes("postgres_rows");
+}
+
+/// The same on `postgres_adbc`, whose reads count as the driver returns them.
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn the_adbc_context_read_before_commit_counts_under_max_bytes() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    context_read_before_commit_counts_under_max_bytes("postgres_adbc");
+}
+
+/// A key-scan cell longer than the whole `max_bytes`, which off `postgres_rows` is the only bound
+/// of that read, is that budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never R2's
+/// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt): the budget lets every earlier read
+/// pass, and the scan's one row holds a text one byte longer than it.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_key_scan_cell_longer_than_max_bytes_is_the_budget_refusal() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let max_bytes = 1 << 16;
+    let limits = Arc::new(ExecutionLimits {
+        max_bytes,
+        ..ExecutionLimits::default()
+    });
+    let (read, sql) = keyed_attempt_under("postgres_rows", true, Vec::new(), limits.clone());
+    assert_eq!(read, Ok(2), "{sql:#?}");
+    let long = "x".repeat(usize::try_from(max_bytes).expect("a length") + 1);
+    let (refused, sql) =
+        keyed_attempt_under("postgres_rows", true, vec![vec![text(&long)]], limits);
+    assert_eq!(refused, Err(exec("EXECUTION_RESOURCE_LIMIT")), "{sql:#?}");
 }

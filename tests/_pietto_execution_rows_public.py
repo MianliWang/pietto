@@ -1317,11 +1317,9 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
         )
         return rows, True
     if case == "R2_repeated":
-        rows = (
-            [(0, 1, DEFAULT), (BIG, 2, 0)]
-            if target == "postgres"
-            else [(1, 1, DEFAULT), (0, 2, 1)]
-        )
+        if target != "postgres":
+            raise ValueError("MySQL refuses R2_repeated (PIE-B1003): no result rows")
+        rows = [(0, 1, DEFAULT), (BIG, 2, 0)]
         return rows + rows, False
     if case == "R2_seven":
         precision, state = variant.split("_")
@@ -1590,7 +1588,10 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             continue
         compiled = fact["compile"]
         want = (
-            "VERIFIED"
+            # MySQL refuses a second read of a relation that picks among tied rows.
+            "BLOCKED"
+            if (case, variant, target) == ("R2_repeated", "tied_limit", "mysql")
+            else "VERIFIED"
             if case.startswith("R2_")
             or case
             in {

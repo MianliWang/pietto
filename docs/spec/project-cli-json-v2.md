@@ -892,6 +892,25 @@ each of those offsets. They are one `syntax` range of role `value_space` with
 the subject of the `parameter` range right after it, and they follow from the
 text alone, never from a value.
 
+On a side that an outer JOIN fills with NULL, a MySQL project writes a value
+that the joined relation computes as `IF(<column> IS NULL, NULL, <value>)`
+([why](../language.md#mysql-project-values-behind-an-outer-join)). The
+additive `ranges` roles are the `syntax` roles `null_extension_open` (`IF(`),
+`null_extension_qualifier`, `null_extension_then` (` IS NULL, NULL, `) and
+`null_extension_close` (`)`) and the `identifier` roles `null_extension_scope`
+and `null_extension_column`. A relation that has no column to test ends in the
+`syntax` role `every_row` (` LIMIT 18446744073709551615`).
+
+A MySQL project that reads twice a relation that MySQL stores in one temporary
+table writes each read as a copy of the relation's SQL
+([why](../language.md#mysql-relations-that-a-statement-reads-twice)): the
+additive `syntax` roles `copy_open` (`(`) and `copy_close` (`)`) around tokens
+that repeat those of the relation's CTE, each with its own range, then
+`copy_limit` (` LIMIT 18446744073709551615`) unless the CTE ends in a LIMIT,
+and after the read's alias `copy_columns_open` (` (`), the CTE's
+`terminal_column` tokens and `copy_columns_close` (`)`). The CTE stays in the
+`WITH` list.
+
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,
 `NTILE(n)`), as MySQL returns each as `BIGINT UNSIGNED`, which a binary `+`,

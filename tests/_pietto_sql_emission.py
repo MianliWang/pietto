@@ -5679,7 +5679,31 @@ MIGRATED_TO_SUCCESS = (
     ("V_aggregate_blocked", "spread_float"),
     ("V_aggregate_blocked", "avg_direct"),
 )
+# Window functions whose values depend on the order of tied rows.
+MYSQL_TIED_WINDOWS = {
+    "ROW_NUMBER(",
+    "NTILE(",
+    "LAG(",
+    "LEAD(",
+    "FIRST_VALUE(",
+    "LAST_VALUE(",
+    "NTH_VALUE(",
+}
 PER_TARGET_STATUS = {
+    # MySQL keeps a relation that the statement reads twice in one temporary table and
+    # loses rows of a second read once that table leaves memory; each of two reads reads
+    # a copy of it, but no copy of a relation that picks among tied rows: refused there.
+    **{
+        key: {"postgres": "VERIFIED", "mysql": "BLOCKED"}
+        for key in (
+            ("L_let_relations", "diamond_limit"),
+            ("O_named_later", "union_dag"),
+            ("O_result_sharing", "order_limit_self_join"),
+            ("S_set_boundaries", "ordered_operands"),
+            # An EXCEPT read twice: no copy of an INTERSECT or EXCEPT either.
+            ("S_set_boundaries", "except_read_twice"),
+        )
+    },
     # D73.14: MySQL refuses each Decimal, Date, Timestamp and UUID
     # declaration of these variants, whose reads sit outside its typed cells.
     ("Q_query_parameters", "typed_timestamp"): {
@@ -6411,15 +6435,22 @@ def _scan_definitions(document, occurrences):
     reconciled occurrences were read in, so the pairing is positional and checked:
     one definition may never name two declared sources, and the counts must agree.
     """
-    # The FULL grammar checks the repeated RIGHT arm token for token.
-    # Its physical references repeat the same logical scan occurrences.
+    # The FULL grammar checks the repeated RIGHT arm token for token, and a copy of
+    # a CTE's SQL repeats that CTE's tokens. Their physical references repeat the
+    # same logical scan occurrences.
     naming = []
     repeated = False
+    copy = None
     for interval in sorted(
         _records(document["ranges"]), key=lambda item: (item["start"], item["end"])
     ):
         role = interval.get("role")
-        if role == "full_union":
+        if copy is not None:
+            if role == "copy_close" and interval["subject"] == copy:
+                copy = None
+        elif role == "copy_open":
+            copy = interval["subject"]
+        elif role == "full_union":
             _need(not repeated)
             repeated = True
         elif role == "full_orphan":
@@ -6432,7 +6463,7 @@ def _scan_definitions(document, occurrences):
             "exists_namespace",
         }:
             naming.append(interval["subject"])
-    _need(not repeated)
+    _need(not repeated and copy is None)
     _need(len(naming) == len(occurrences), "scan occurrence and relation counts")
     paired, selectors = [], {}
     for subject, (description, _) in zip(naming, occurrences, strict=True):
@@ -9173,8 +9204,25 @@ def _decode_fixed_public(document, limits):
             "side": 0,
             "reads": ([], []),
         }
+        copy, previous = None, None
         for interval, text in lexical:
-            role = interval["role"]
+            role, before, previous = interval["role"], previous, interval["role"]
+            # A copy reads its CTE as the name would; its own tokens are that CTE's.
+            if copy is not None:
+                copy = (
+                    None
+                    if (role, interval["subject"]) == ("copy_close", copy)
+                    else copy
+                )
+                continue
+            if role == "copy_open":
+                copy = interval["subject"]
+                if unit["side"] is not None and not str(before).startswith(
+                    ("exists", "in", "scalar")
+                ):
+                    name = next(c[1] for c in cte_copies if c[0] == copy)
+                    unit["reads"][unit["side"] > 0].append(name)
+                continue
             if role == "cte_name":
                 unit = units[text] = {"kind": None, "whole": set(), "side": 0}
                 unit["reads"] = ([], [])
@@ -9837,7 +9885,7 @@ def _decode_fixed_public(document, limits):
                 scan = {"description": item, "index": index}
                 source_body = None
             else:
-                _, name = take("identifier", "exists_reference", subject=producer)
+                name, copied = read_cte("exists_reference", producer)
                 source_body = row_ctes.get(name)
             _need(
                 scan is not None
@@ -9850,6 +9898,8 @@ def _decode_fixed_public(document, limits):
             _need(use["kind"] == "expression_block_use", "existence read use")
             take("syntax", "exists_alias", " AS ", use)
             _, alias = take("identifier", "exists_scope", subject=use)
+            if source_body is not None and inline is None:
+                copy_columns(name, copied)
             _need(alias == f"e{use['position']}", "existence read alias")
             correlated = None
             if peek() == "exists_where":
@@ -9917,7 +9967,7 @@ def _decode_fixed_public(document, limits):
                 # the derived relation of its own read, like an EXISTS read.
                 source_body, inline = inline_read(producer)
             else:
-                _, name = take("identifier", "scalar_reference", subject=producer)
+                name, copied = read_cte("scalar_reference", producer)
                 source_body = row_ctes.get(name)
             _need(
                 source_body is not None
@@ -9931,6 +9981,8 @@ def _decode_fixed_public(document, limits):
             take("syntax", "scalar_alias", " AS ", use)
             _, again = take("identifier", "scalar_scope", subject=use)
             _need(again == alias, "scalar read alias")
+            if inline is None:
+                copy_columns(name, copied)
             closed, _ = take("syntax", "scalar_close", ")", original)
             expected_ranges.append(("scalar", original, start, closed["end"]))
             return {
@@ -9970,7 +10022,7 @@ def _decode_fixed_public(document, limits):
                 # Phase70 S14: a let with capture lines read by `in`.
                 source_body, inline = inline_read(producer)
             else:
-                _, name = take("identifier", "in_reference", subject=producer)
+                name, copied = read_cte("in_reference", producer)
                 source_body = row_ctes.get(name)
             _need(
                 source_body is not None
@@ -9987,6 +10039,8 @@ def _decode_fixed_public(document, limits):
             take("syntax", "in_alias", " AS ", use)
             _, alias = take("identifier", "in_scope", subject=use)
             _need(alias == scope, "membership read scope")
+            if inline is None:
+                copy_columns(name, copied)
             closing = ")) = 1)" if compared else "))"
             closed, _ = take("syntax", "in_close", closing, original)
             if compared:
@@ -11839,6 +11893,38 @@ def _decode_fixed_public(document, limits):
         for role, subject, start, end in ranges:
             expected_ranges.append((role, subject, bounds[start], bounds[end]))
 
+    def read_cte(role, subject=None):
+        """A read of a CTE by its name, or on MySQL by a copy of its SQL that stands where
+        the name would: the name, and whether it was a copy."""
+        if peek() != "copy_open":
+            return take("identifier", role, subject=subject)[1], False
+        block = lexical[cursor][0]["subject"]
+        copy = [c for c in cte_copies if c[0] == block]
+        _need(family == "mysql" and len(copy) == 1, "a copy of an emitted CTE")
+        _, name, tokens, ranges, _ = copy[0]
+        take("syntax", "copy_open", "(", block)
+        repeated_tokens(tokens, ranges)
+        # A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it.
+        if tokens[-1][0]["role"] not in {"every_row", "limit_value"}:
+            take("syntax", "copy_limit", " LIMIT 18446744073709551615", block)
+        take("syntax", "copy_close", ")", block)
+        return name, True
+
+    def copy_columns(name, copied):
+        """A copy's column list after its alias: its CTE's own."""
+        if copied:
+            block, _, _, _, header = next(c for c in cte_copies if c[1] == name)
+            take("syntax", "copy_columns_open", " (", block)
+            repeated_tokens(header, [])
+            take("syntax", "copy_columns_close", ")", block)
+
+    def copy_of(producer):
+        """The CTE that a copy at the cursor repeats, by the copy's block."""
+        if peek() != "copy_open":
+            return None
+        block = lexical[cursor][0]["subject"]
+        return next((row_ctes[c[1]] for c in cte_copies if c[0] == block), None)
+
     def aggregate_parse(block):
         """One aggregate occurrence: exact spelling, DISTINCT role and argument."""
         start = lexical[cursor][0]["start"]
@@ -13222,6 +13308,10 @@ def _decode_fixed_public(document, limits):
             if peek() != "separator":
                 break
         from_token, _ = take("syntax", "from", " FROM ")
+        reads_a_block = any(
+            lexical[i][0]["role"] in {"exists_open", "scalar_open", "in_open"}
+            for i in range(body_start, cursor)
+        )
         producer = from_token["subject"]
         scan: dict[str, Any] = {}
         if peek() == "namespace":
@@ -13244,9 +13334,13 @@ def _decode_fixed_public(document, limits):
                     }
                 )
             scan = {"kind": "scan", "description": item, "index": scan_index}
-        elif peek() == "join_reference":
+        elif (
+            (copy := copy_of(producer)) is not None
+            and copy.get("join") is True
+            or peek() == "join_reference"
+        ):
             _need(producer["kind"] == "join", "joined tail producer kind")
-            _, name = take("identifier", "join_reference", subject=producer)
+            name, copied = read_cte("join_reference", producer)
             source_body = row_ctes.get(name)
             _need(
                 source_body is not None
@@ -13258,13 +13352,13 @@ def _decode_fixed_public(document, limits):
             assert source_body is not None
             incoming = source_body["outgoing"]
             scan = {"kind": "join", "body": source_body}
-        elif peek() == "cte_reference":
+        elif copy is not None and copy["projection"] or peek() == "cte_reference":
             _need(
                 producer["kind"]
                 in {"select_block", "result_boundary", "set_body", "values_body"},
                 "named producer kind",
             )
-            _, name = take("identifier", "cte_reference", subject=producer)
+            name, copied = read_cte("cte_reference", producer)
             source_body = row_ctes.get(name)
             _need(
                 source_body is not None
@@ -13298,7 +13392,7 @@ def _decode_fixed_public(document, limits):
             scan = {"kind": "stage", "body": source_body, "inline": True}
         else:
             _need(producer["kind"] == "select_block", "stage producer kind")
-            _, name = take("identifier", "stage_reference", subject=producer)
+            name, copied = read_cte("stage_reference", producer)
             source_body = row_ctes.get(name)
             _need(
                 source_body is not None
@@ -13329,6 +13423,8 @@ def _decode_fixed_public(document, limits):
             _, alias = take("identifier", "relation_scope", None, binding)
             _need(alias == f"s{binding['position']}", "relation scope spelling")
             scan["use"] = binding
+        if scan["kind"] != "scan" and not scan.get("inline"):
+            copy_columns(name, copied)
         _need(within(cause(binding), cause(block)))
         if scan["kind"] == "stage":
             owner = scan["body"]["definition"]
@@ -14298,6 +14394,15 @@ def _decode_fixed_public(document, limits):
                     "derived": (root if root is not None else read or {}).get(
                         "derived"
                     ),
+                    # MySQL computes a value where it is read once it merges its body.
+                    "value": not aggregate_body
+                    and not windows_seen
+                    and (
+                        node["kind"] == "value"
+                        if read is None
+                        else read.get("value", False)
+                    ),
+                    "limited": (read or {}).get("limited", False),
                 }
             )
             columns.append(
@@ -14383,6 +14488,12 @@ def _decode_fixed_public(document, limits):
             "deferred": deferred,
             "helpers": helpers,
             "carriers": carriers_header,
+            # MySQL stores the body (more than one row: True) instead of merging it.
+            "stored": bool(determinants)
+            if aggregate_body
+            else True
+            if windows_seen or reads_a_block
+            else None,
         }
         row_bodies.append(body)
         _need(
@@ -14468,7 +14579,7 @@ def _decode_fixed_public(document, limits):
             source_body = row_select(producer, False, None, inline=True)
             take("syntax", "inline_close", ")", producer)
         else:
-            _, name = take("identifier", "stage_reference", subject=producer)
+            name, copied = read_cte("stage_reference", producer)
             source_body = row_ctes.get(name)
         _need(
             source_body is not None
@@ -14483,6 +14594,8 @@ def _decode_fixed_public(document, limits):
         _need(alias_token["subject"] == block, "result scope binding")
         _, alias = take("identifier", "result_scope", None, block)
         _need(alias == f"t{block['position']}", "result scope spelling")
+        if not inline_source:
+            copy_columns(name, copied)
         incoming = source_body["outgoing"]
         visible = [column for column in incoming if not column["helper"]]
         _need(
@@ -14628,6 +14741,7 @@ def _decode_fixed_public(document, limits):
             _, text = take("literal", "limit_value", None, limit_ref)
             _need(re.fullmatch(r"0|[1-9][0-9]*", text) is not None, "LIMIT spelling")
             limit = {"limit": limit_ref, "value": int(text)}
+        stored = distinct is not None or limit is not None
         if ordinal is not None:
             _need(
                 distinct is None
@@ -14947,7 +15061,14 @@ def _decode_fixed_public(document, limits):
                     published=stripped,
                     bases=bases,
                 )
-            outgoing.append({**column, "name": f"c{position}", "terminal": terminal})
+            outgoing.append(
+                {
+                    **column,
+                    "name": f"c{position}",
+                    "terminal": terminal,
+                    "value": column.get("value", False) and not stored,
+                }
+            )
             columns.append(
                 {
                     "label": item["label"],
@@ -14975,6 +15096,7 @@ def _decode_fixed_public(document, limits):
             "deferred": [],
             "helpers": 0,
             "result": True,
+            "stored": True if stored else None,
             # Phase71 S08: what a Collect read of this terminal re-derives.
             "distinct": distinct,
             "order_ref": order_ref,
@@ -15267,8 +15389,8 @@ def _decode_fixed_public(document, limits):
                     )
                 scan = {"kind": "scan", "description": item, "index": index}
             else:
-                producer_token, name = take("identifier", "set_reference")
-                producer = producer_token["subject"]
+                producer = lexical[cursor][0]["subject"]
+                name, copied = read_cte("set_reference")
                 body = row_ctes.get(name)
                 _need(
                     body is not None
@@ -15284,6 +15406,8 @@ def _decode_fixed_public(document, limits):
             _need(alias_token["subject"] == reference, "SET alias subject")
             _, alias = take("identifier", "set_scope", None, reference)
             _need(alias == f"o{reference['position']}", "SET operand alias spelling")
+            if scan["kind"] == "named":
+                copy_columns(name, copied)
             _need(
                 len(parsed) == len(reads)
                 and all(
@@ -15614,6 +15738,8 @@ def _decode_fixed_public(document, limits):
             "deferred": [],
             "helpers": 0,
             "set": True,
+            "stored": True,
+            "union": kind == "union",
         }
         row_bodies.append(body)
         return body
@@ -15803,6 +15929,7 @@ def _decode_fixed_public(document, limits):
             "deferred": [],
             "helpers": 0,
             "values": True,
+            "stored": True,
         }
         row_bodies.append(body)
         return body
@@ -16068,11 +16195,15 @@ def _decode_fixed_public(document, limits):
             "deferred": [],
             "helpers": 0,
             "values": True,
+            "stored": bool(rows),
         }
         row_bodies.append(body)
         return body
 
     row_ctes: dict[str, Any] = {}
+    # Each CTE's block, name, body tokens and ranges, and column-list tokens, which a copy of
+    # its SQL repeats.
+    cte_copies: list[Any] = []
     row_scopes: list[Any] = []
     row_source_definitions: list[Any] = []
     row_scan_index: dict[str, int] = {}
@@ -16345,6 +16476,52 @@ def _decode_fixed_public(document, limits):
             "unnest": descriptor,
         }
 
+    def every_row(block, body):
+        """MySQL's largest LIMIT, which keeps MySQL from merging the relation."""
+        if peek() == "every_row":
+            take("syntax", "every_row", " LIMIT 18446744073709551615", block)
+            body["every_row"] = "no outer JOIN needs it"
+            for column in body["outgoing"]:
+                column["limited"] = True
+
+    def never_null(column):
+        nullable = column["realization"]["nullable"]
+        return (column.get("derived") if nullable is None else nullable) is False
+
+    def recomputed(column):
+        """A value that MySQL computes where it is read: no LIMIT stores it on its way."""
+        return column.get("value", False) and not column.get("limited", False)
+
+    def extension_markers(kind, inputs, nulls, equalities, predicate):
+        """By each NULL-extended side whose input publishes values that MySQL computes for a
+        missing row too, the other columns that are NULL only there. An input without one
+        is a relation that MySQL may not merge."""
+        found = {}
+        for side in nulls if family == "mysql" else ():
+            columns = [c for c in inputs[side]["columns"] if c.get("group") is None]
+            if not any(c.get("value", False) for c in columns):
+                continue
+            # Only a FULL JOIN keeps a row of the side that its ON does not match.
+            matched = (
+                []
+                if kind == "full"
+                else join_null_rejected("inner", inputs, equalities, predicate)
+            )
+
+            def telling(value):
+                return [
+                    c
+                    for c in columns
+                    if not value(c) and (never_null(c) or any(c is m for m in matched))
+                ]
+
+            if not telling(lambda c: c.get("value", False)):
+                body = inputs[side]["body"]
+                _need("every_row" in body, "a merged relation of values alone")
+                body["every_row"] = None
+            found[side] = telling(recomputed)
+        return found
+
     def join_relation(expected_kind, lateral_frame=None):
         """One JOIN input relation, its capture-free alias and pre-match columns."""
         role = peek()
@@ -16404,9 +16581,19 @@ def _decode_fixed_public(document, limits):
             del row_generated[mark:]
             _need(capture_frames.pop() is frame)
             kept = lexical[cursor - 1][0]["role"] == "limit_value"
-            if family == "mysql" and not kept and mixes_a_read(lexical[begin:cursor]):
-                take("syntax", "every_row", " LIMIT 18446744073709551615", block)
-                kept = True
+            # MySQL keeps every row of a LATERAL body with a column that mixes a field and a
+            # read, or of one whose values an outer JOIN needs stored (`every_row`).
+            mixed = (
+                family == "mysql" and not kept and mixes_a_read(lexical[begin:cursor])
+            )
+            _need(
+                not mixed or peek() == "every_row",
+                "a mixing LATERAL body keeps every row",
+            )
+            every_row(block, body)
+            if mixed:
+                body["every_row"] = None
+            kept = kept or "every_row" in body
             take("syntax", "lateral_close", ")", producer)
             columns = [
                 {**column, "nulled": column.get("nulled", False)}
@@ -16421,10 +16608,11 @@ def _decode_fixed_public(document, limits):
                 "kept": kept,
             }
         else:
-            _need(role == "join_reference", "JOIN input relation role")
+            copied = copy_of(None) is not None
             producer = lexical[cursor][0]["subject"]
-            _need(producer["kind"] == "join_input", "JOIN input subject kind")
-            _, name = take("identifier", "join_reference", subject=producer)
+            _need(role == "join_reference" or copied, "JOIN input relation role")
+            _need(copied or producer["kind"] == "join_input", "JOIN input subject kind")
+            name, copied = read_cte("join_reference", producer)
             body = row_ctes.get(name)
             _need(
                 body is not None,
@@ -16450,6 +16638,8 @@ def _decode_fixed_public(document, limits):
         _need(producer["kind"] == "join_input", "JOIN input subject kind")
         _, alias = take("identifier", "join_scope", None, producer)
         _need(alias == f"m{producer['position']}", "JOIN scope spelling")
+        if record["kind"] in {"join", "named"}:
+            copy_columns(name, copied)
         _need(alias not in join_aliases, "JOIN aliases must stay capture-free")
         join_aliases.add(alias)
         return {"input": producer, "alias": alias, "columns": columns, **record}
@@ -16576,7 +16766,8 @@ def _decode_fixed_public(document, limits):
         return proved
 
     def full_orphans(join_ref, arm_start, range_start, left, equalities, predicate):
-        """Prove disjointness using a left key that must be non-null on a match."""
+        """Prove disjointness using a left key that must be non-null on a match, or a
+        left column that is never NULL where MySQL computes the key."""
         matches = [
             side["read"]
             for item in equalities
@@ -16603,8 +16794,23 @@ def _decode_fixed_public(document, limits):
         take("identifier", "full_key_scope", left["alias"], join_ref)
         take("syntax", "full_key_qualifier", ".", join_ref)
         key, name = take("identifier", "full_key_column")
+        read = [
+            c
+            for c in left["columns"]
+            if c["name"] == name and c["terminal"] == key["subject"]
+        ]
+        markers = extension_markers("full", [left], (0,), equalities, predicate)
+        told = markers.get(0, [])
         _need(
-            any(m["name"] == name and m["terminal"] == key["subject"] for m in matches),
+            len(read) == 1
+            and (
+                any(c is read[0] for c in told)
+                or any(
+                    m["name"] == name and m["terminal"] == key["subject"]
+                    for m in matches
+                )
+                and not (told and recomputed(read[0]))
+            ),
             "FULL orphan test must read a left equality key",
         )
         take("syntax", "full_key_null", " IS NULL", join_ref)
@@ -16679,13 +16885,25 @@ def _decode_fixed_public(document, limits):
                 if peek() != "separator":
                     break
                 continue
+            marker = None
+            if peek() == "null_extension_open":
+                opened, _ = take("syntax", "null_extension_open", "IF(")
+                extended = opened["subject"]
+                _, scope = take("identifier", "null_extension_scope", None, extended)
+                take("syntax", "null_extension_qualifier", ".", extended)
+                read, column = take("identifier", "null_extension_column")
+                take("syntax", "null_extension_then", " IS NULL, NULL, ", extended)
+                marker = (scope, column, read["subject"])
             scope_token, alias = take("identifier", "join_column_scope")
             match = scope_token["subject"]
             _need(match["kind"] == "join_port", "carried pre-match port kind")
             qualifier, _ = take("syntax", "join_column_qualifier", ".")
             token, name = take("identifier", "join_column")
+            if marker is not None:
+                take("syntax", "null_extension_close", ")", extended)
             alias_token, _ = take("syntax", "alias", " AS ")
             port = alias_token["subject"]
+            _need(marker is None or extended == port, "NULL-extended port")
             _need(port["kind"] == "join_port", "published JOIN port kind")
             _need(qualifier["subject"] == port, "published port qualifier")
             _, label = take("identifier", "label", None, port)
@@ -16703,6 +16921,7 @@ def _decode_fixed_public(document, limits):
                     "terminal": token["subject"],
                     "port": port,
                     "label": label,
+                    "marker": marker,
                 }
             )
             if peek() != "separator":
@@ -16779,6 +16998,7 @@ def _decode_fixed_public(document, limits):
         carriers = [*left["columns"], *right["columns"]]
         nulls = () if membership is not None else JOIN_NULLS[kind]
         rejected = join_null_rejected(kind, inputs, equalities, predicate)
+        markers = extension_markers(kind, inputs, nulls, equalities, predicate)
         widths = (len(left["columns"]), len(right["columns"]))
         logical_width = widths[0] if membership is not None else len(carriers)
         _need(bool(parsed), "nonempty published JOIN")
@@ -16864,15 +17084,20 @@ def _decode_fixed_public(document, limits):
                 and item["terminal"] == carrier["terminal"],
                 "a published JOIN port must carry its own pre-match column",
             )
+            telling = markers.get(side, []) if recomputed(carrier) else []
+            _need(
+                item["marker"]
+                in [(item["alias"], c["name"], c["terminal"]) for c in telling]
+                or not telling
+                and item["marker"] is None,
+                "a value on MySQL's NULL-extended side is NULL by a column that tells",
+            )
             nulled = bool(carrier["nulled"]) or side in nulls
             # A computed carrier (nullable None) keeps its publication and its
             # own NON NULL proof unless this JOIN null-extends it.
             computed = carrier["realization"]["nullable"] is None and not nulled
-            narrowed = (
-                bool(carrier["realization"]["nullable"])
-                and not nulled
-                and any(carrier is item for item in rejected)
-            )
+            narrowing = not nulled and any(carrier is item for item in rejected)
+            narrowed = bool(carrier["realization"]["nullable"]) and narrowing
             realization = {
                 **carrier["realization"],
                 "nullable": None
@@ -16895,7 +17120,12 @@ def _decode_fixed_public(document, limits):
                     "origin": carrier.get("origin"),
                     "nulled": nulled,
                     "proof": computed and bool(carrier.get("proof", False)),
-                    "derived": carrier.get("derived") if computed else None,
+                    # The ON of an INNER JOIN proves a computed carrier too.
+                    "derived": (False if narrowing else carrier.get("derived"))
+                    if computed
+                    else None,
+                    "value": side not in nulls and carrier.get("value", False),
+                    "limited": carrier.get("limited", False),
                 }
             )
             columns.append({"port": item["port"], "nulled": nulled})
@@ -16946,6 +17176,7 @@ def _decode_fixed_public(document, limits):
             "scan": {"kind": "join"},
             "header": header,
             "join": True,
+            "stored": True if kind == "full" else None,
             "kind": kind,
             "inputs": inputs,
             "carriers": {
@@ -17086,6 +17317,7 @@ def _decode_fixed_public(document, limits):
             _need(name == f"p{index}" and name not in row_ctes, "stage CTE name")
             _need(separator is None or separator["subject"] == block, "CTE separator")
             take("syntax", "cte_columns_open", " (", block)
+            header_start = cursor
             header = []
             header_names = []
             header_carriers: dict[int, list[Any]] = {}
@@ -17147,7 +17379,9 @@ def _decode_fixed_public(document, limits):
                     break
                 if peek() != "terminal_separator":
                     break
+            header_tokens = lexical[header_start:cursor]
             take("syntax", "cte_body_open", ") AS (", block)
+            body_start, range_start = cursor, len(expected_ranges)
             row_scopes.append(("cte_definition", block, "R03", "naming", None))
             row_scopes.extend(
                 ("terminal_column", terminal, "R03", "naming", None)
@@ -17169,6 +17403,16 @@ def _decode_fixed_public(document, limits):
                 and row_ctes[name].get("ordinal") == header_ordinal,
                 "a CTE header declares exactly its body's nested and ordinal columns",
             )
+            every_row(block, row_ctes[name])
+            cte_copies.append(
+                (
+                    block,
+                    name,
+                    lexical[body_start:cursor],
+                    expected_ranges[range_start:],
+                    header_tokens,
+                )
+            )
             take("syntax", "cte_body_close", ")", block)
             if peek() != "cte_separator":
                 break
@@ -17188,6 +17432,89 @@ def _decode_fixed_public(document, limits):
             values_select(final_block, True, None)
         else:
             row_select(final_block, True, None)
+        _need(
+            family != "mysql" or not stored_read_twice(), "a stored relation read twice"
+        )
+
+    def stored_read_twice():
+        """Whether the statement reads a CTE that MySQL stores in one temporary table with
+        more than one row more than once, once each merged CTE stands in its readers, but
+        through two copies of its SQL: a read through a merged CTE counts once for each read
+        of it, and a copy is a read where it stands. A copied CTE is a UNION or holds no
+        parameter, and nothing reads it by name. MySQL 8.4.12 loses rows of a second read of
+        such a table once it leaves memory; it computes each copy apart."""
+
+        def stored(name):
+            body = row_ctes[name]
+            return True if "every_row" in body else body.get("stored")
+
+        reads = {name: [] for name in [*row_ctes, None]}
+        named, copied, parameters, tied = set(), set(), set(), set()
+        body = None
+        for interval, text in lexical:
+            role = interval["role"]
+            # An authored LIMIT, a window over the order of tied rows or a ROWS frame.
+            if body is not None and (
+                role == "limit"
+                or role == "window_open"
+                and text in MYSQL_TIED_WINDOWS
+                or role == "window_frame_unit"
+                and text.startswith("ROWS")
+            ):
+                tied.add(body)
+            if role == "cte_name":
+                body = text
+            elif role == "with_body":
+                body = None
+            elif role == "copy_open":
+                name = next(c[1] for c in cte_copies if c[0] == interval["subject"])
+                reads[body].append(name)
+                copied.add(name)
+            elif (
+                interval["kind"] == "identifier"
+                and role.endswith("_reference")
+                and text in row_ctes
+            ):
+                reads[body].append(text)
+                named.add(text)
+            elif interval["kind"] == "parameter" and body is not None:
+                parameters.add(body)
+        times = dict.fromkeys(row_ctes, 0)
+        for reader in [None, *reversed(row_ctes)]:
+            each = (
+                1
+                if reader is None
+                else 0
+                if reader in copied
+                else min(times[reader], 1)
+                if stored(reader) is not None
+                else times[reader]
+            )
+            for read in reads[reader]:
+                times[read] = min(times[read] + each, 3)
+
+        def reach(name):
+            seen, pending = {name}, [name]
+            while pending:
+                for read in reads[pending.pop()]:
+                    if read not in seen:
+                        seen.add(read)
+                        pending.append(read)
+            return seen
+
+        def held(name):
+            if name not in copied:
+                return stored(name) is not True or times[name] <= 1
+            body = row_ctes[name]
+            # What a copy reads is computed again for each copy: none may pick among tied rows.
+            return (
+                stored(name) is True
+                and times[name] == 2
+                and not reach(name) & tied
+                and (body.get("union") if body.get("set") else name not in parameters)
+            )
+
+        return bool(named & copied) or not all(held(name) for name in row_ctes)
 
     row_grammar = any(
         interval["role"] in {"select", "values"}
@@ -17243,6 +17570,10 @@ def _decode_fixed_public(document, limits):
         and used_slots == set(range(len(fixed)))
     )
     _need(not compared_tests, "a compared test outside a condition")
+    _need(
+        not any(body.get("every_row") for body in row_bodies),
+        "a relation keeps every row by a LIMIT only for an outer JOIN",
+    )
     extended = extended_ctes() if family == "mysql" else set()
     for tests, compared, cte, held in conditions:
         _need(

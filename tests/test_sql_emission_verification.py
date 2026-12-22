@@ -65,7 +65,7 @@ def test_mysql_text_navigation_checks_physical_and_logical_widths(tmp_path, defa
     [
         ("S_set_domains", "nullable_intersect", 1, 2),
         ("S_set_domains", "nullable_except", 1, 2),
-        ("S_set_boundaries", "except_read_twice", 1, 0),
+        # S_set_boundaries/except_read_twice: MySQL refuses an EXCEPT read twice.
         ("S_set_boundaries", "one_row_left_join", 1, 2),
         ("S_set_nesting", "right_nested_except", 1, 4),
         ("S_set_nesting", "left_fold_except", 0, 3),

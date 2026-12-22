@@ -7,6 +7,7 @@ renderer is called to decide whether a public document is acceptable.
 """
 
 import json
+import re
 
 import pytest
 
@@ -260,6 +261,22 @@ def test_mysql_compares_a_capturing_let_that_reads_no_captured_field(
     assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
 
 
+def reformed(doc, forms):
+    """The document with another text for each token of the roles in `forms`, without
+    the token for an empty text, and every later range moved."""
+    sql = doc["sql"].encode()
+    ranges = doc["ranges"]
+    for token in [item for item in ranges if item["role"] in forms]:
+        text = forms[token["role"]].encode()
+        end, cut = token["end"], token["end"] - token["start"] - len(text)
+        sql = sql[: token["start"]] + text + sql[end:]
+        if not text:
+            ranges = [item for item in ranges if item is not token]
+        for item in ranges:
+            item.update({k: item[k] - cut for k in ("start", "end") if item[k] >= end})
+    return probe.encoded({**doc, "sql": sql.decode(), "ranges": ranges})
+
+
 _EXISTS = ("exists_open", b"EXISTS ("), ("exists_close", b")")
 _STAGE = ("membership_open", b" WHERE EXISTS ("), ("membership_close", b")")
 
@@ -285,16 +302,440 @@ def test_the_replay_refuses_the_other_form_of_an_existence_test(
     tmp_path, body, opening, closing
 ):
     doc = public(emit(tmp_path, "mysql", body))
-    sql = doc["sql"].encode()
-    for role, text in (opening, closing):
-        (token,) = [item for item in doc["ranges"] if item["role"] == role]
-        end, cut = token["end"], token["end"] - token["start"] - len(text)
-        sql = sql[: token["start"]] + text + sql[end:]
-        for item in doc["ranges"]:
-            item.update({k: item[k] - cut for k in ("start", "end") if item[k] >= end})
-    doc["sql"] = sql.decode()
+    forms = {role: text.decode() for role, text in (opening, closing)}
+    assert [item["role"] for item in doc["ranges"] if item["role"] in forms] == [*forms]
     with pytest.raises(ValueError, match="compare with 1"):
-        probe.decode_public(probe.encoded(doc))
+        public(reformed(doc, forms))
+
+
+_VALUES = """table known:
+    from rhs
+    select id, key, found = 1, flag = key is None
+table marks:
+    from rhs
+    select key, mark = coalesce(key, 0)
+table totals:
+    from known
+    group by key
+    select key, n = count(), top = max(found)
+table once:
+    from known
+    select distinct id, found
+table seen:
+    from lhs
+    let k = known
+    left join k on k.id == lhs.key
+    select id = lhs.id, found = k.found, flag = k.found is None
+table halves:
+    from rhs
+    select half = nullif(rhs.key, 2)
+table counted:
+    from halves
+    group by half
+    select half, n = count()
+table proved:
+    from counted
+    let k = known
+    inner join k on k.id == counted.half
+    select half = counted.half, found = k.found
+table paired:
+    from lhs
+    let m = marks
+    inner join m on True
+    select id = lhs.id, mark = m.mark
+table marked:
+    from lhs
+    let m = marks
+    left join m on True
+    select id = lhs.id, mark = m.mark
+"""
+_READS = {
+    # A query of `_VALUES`, then each filled value of its MySQL SQL: the JOIN input, its
+    # column that tells a missing row, the value and the port.
+    "left": (
+        "from lhs\n    let k = known\n    left join k on k.key == lhs.id\n"
+        "    where k.found is None\n    select a = lhs.id, b = k.flag",
+        ["m1 c1 c2 c4", "m1 c1 c3 c5"],
+    ),
+    "right": (
+        "from known\n    let l = lhs\n    right join l on l.key == known.id\n"
+        "    select a = l.id, b = known.found",
+        ["m0 c0 c2 c2", "m0 c0 c3 c3"],
+    ),
+    "full": (
+        "from known\n    let l = lhs\n    full join l on l.id == known.found\n"
+        "    select a = l.id, b = known.flag",
+        ["m0 c0 c2 c2", "m0 c0 c3 c3"] * 2,
+    ),
+    "key": (
+        "from lhs\n    let m = marks\n    left join m on m.key == lhs.id\n"
+        "    select a = lhs.id, b = m.mark",
+        ["m1 c0 c1 c3"],
+    ),
+    # `seen` fills `found` with NULL itself; only the value above its JOIN is left.
+    "below": (
+        "from lhs\n    let s = seen\n    left join s on s.id == lhs.key\n"
+        "    select a = lhs.id, b = s.flag",
+        ["m1 c0 c2 c4", "m1 c0 c3 c5", "m3 c0 c2 c4"],
+    ),
+    "lateral": (
+        "let last:\n        capture lhs\n        from rhs\n        where rhs.key == lhs.id\n"
+        "        select key, id, mine = lhs.id\n    from lhs\n    left join last on True\n"
+        "    select a = lhs.id, b = last.mine",
+        ["m1 c1 c2 c4"],
+    ),
+    # No column of `marks` tells a missing row here, so a LIMIT keeps it from a merge.
+    "no key": (
+        "from lhs\n    let m = marks\n    left join m on True\n"
+        "    select a = lhs.id, b = m.mark",
+        [],
+    ),
+    # The INNER JOIN's ON proves `half`, which a group computes, never None.
+    "proved": (
+        "from lhs\n    let p = proved\n    left join p on True\n"
+        "    where p.found is None\n    select a = lhs.id, b = p.found",
+        ["m3 c0 c1 c3"],
+    ),
+    # That LIMIT stores `marks`, so MySQL computes its value no more behind `marked`.
+    "stored": (
+        "from lhs\n    let w = marked\n    left join w on w.id == lhs.key\n"
+        "    select a = lhs.id, b = w.mark",
+        [],
+    ),
+    "inner": (
+        "from lhs\n    let k = known\n    inner join k on k.id == lhs.key\n"
+        "    select a = lhs.id, b = k.found",
+        [],
+    ),
+    "kept": (
+        "from known\n    let l = lhs\n    left join l on l.key == known.id\n"
+        "    select a = l.id, b = known.found",
+        [],
+    ),
+    "grouped": (
+        "from lhs\n    let t = totals\n    left join t on t.key == lhs.id\n"
+        "    select a = lhs.id, b = t.n, c = t.top",
+        [],
+    ),
+    "distinct": (
+        "from lhs\n    let o = once\n    left join o on o.id == lhs.key\n"
+        "    select a = lhs.id, b = o.found",
+        [],
+    ),
+}
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _READS)
+def test_mysql_fills_the_values_of_an_outer_join_with_null(
+    tmp_path, target, shape, policy
+):
+    """MySQL merges a relation into its reader and then computes a value such as
+    `found = 1` or `coalesce(key, 0)` for a row that the JOIN did not find too."""
+    query, filled = _READS[shape]
+    body = f"{_VALUES}query result:\n    {query}\n"
+    doc = public(emit(tmp_path, target, body, policy=policy))
+    assert doc["status"] == "VERIFIED"
+    mysql = target == "mysql"
+    form = r"IF\(`(m\d)`\.`(c\d)` IS NULL, NULL, `\1`\.`(c\d)`\) AS `(c\d)`"
+    found = [" ".join(item) for item in re.findall(form, doc["sql"])]
+    assert found == (filled if mysql else [])
+    assert len(re.findall(r"\bIF\(", doc["sql"])) == len(found)
+    limits = doc["sql"].count(" LIMIT 18446744073709551615)")
+    assert limits == (mysql and shape in ("no key", "stored"))
+    # The second arm tells its rows by that column too, as its key is a value.
+    assert ("WHERE `m0`.`c0` IS NULL)" in doc["sql"]) == (mysql and shape == "full")
+
+
+@pytest.mark.parametrize("shape", ["left", "no key", "proved"])
+def test_the_replay_refuses_a_bare_value_behind_an_outer_join(tmp_path, shape):
+    body = f"{_VALUES}query result:\n    {_READS[shape][0]}\n"
+    doc = public(emit(tmp_path, "mysql", body))
+    added = {
+        item["role"]: ""
+        for item in doc["ranges"]
+        if item["role"].startswith(("null_extension_", "every_row"))
+    }
+    assert added
+    with pytest.raises(ValueError, match="NULL-extended|values alone"):
+        public(reformed(doc, added))
+
+
+def wrapped(doc, label, witness):
+    """The document with the last JOIN column published as `label` written
+    IF(<scope>.<witness> IS NULL, NULL, <column>) in the renderer's tokens."""
+    sql, ranges = doc["sql"].encode(), doc["ranges"]
+    text = [sql[item["start"] : item["end"]].decode() for item in ranges]
+    *_, end = [
+        i
+        for i, item in enumerate(ranges)
+        if item["role"] == "label"
+        and text[i] == f"`{label}`"
+        and ranges[i - 4]["role"] == "join_column_scope"
+    ]
+    port, scope = ranges[end - 1], text[end - 4]
+    (read,) = [
+        item
+        for i, item in enumerate(ranges)
+        if item["role"] == "join_column"
+        and text[i] == f"`{witness}`"
+        and text[i - 2] == scope
+    ]
+    before = {
+        end - 4: [
+            ("syntax", "null_extension_open", "IF(", port),
+            ("identifier", "null_extension_scope", scope, port),
+            ("syntax", "null_extension_qualifier", ".", port),
+            ("identifier", "null_extension_column", f"`{witness}`", read),
+            ("syntax", "null_extension_then", " IS NULL, NULL, ", port),
+        ],
+        end - 1: [("syntax", "null_extension_close", ")", port)],
+    }
+    tokens = [item for item in ranges if item["kind"] != "expression_range"]
+    out, made, offset, points = b"", [], 0, []
+    for i, item in enumerate(tokens):
+        out += sql[offset : item["start"]]
+        for kind, role, piece, owner in before.get(i, []):
+            made.append({**owner, "kind": kind, "role": role, "start": len(out)})
+            out += piece.encode()
+            made[-1]["end"] = len(out)
+            points.append((item["start"], len(piece.encode())))
+        made.append({**item, "start": len(out)})
+        out += sql[item["start"] : item["end"]]
+        made[-1]["end"], offset = len(out), item["end"]
+    out += sql[offset:]
+    # An expression keeps its own tokens: it starts after and ends before an insertion.
+    for item in ranges[len(tokens) :]:
+        start = item["start"] + sum(n for p, n in points if p <= item["start"])
+        end = item["end"] + sum(n for p, n in points if p < item["end"])
+        made.append({**item, "start": start, "end": end})
+    return probe.encoded({**doc, "sql": out.decode(), "ranges": made})
+
+
+def test_the_replay_refuses_a_filled_value_of_a_stored_relation(tmp_path):
+    """MySQL stores `marks` for its LIMIT and computes its value no more, so the IF
+    that the JOIN of `marked` wrote around it before is refused."""
+    body = f"{_VALUES}query result:\n    {_READS['stored'][0]}\n"
+    doc = public(emit(tmp_path, "mysql", body))
+    assert not re.search(r"\bIF\(", doc["sql"])
+    with pytest.raises(ValueError, match="a column that tells"):
+        public(wrapped(doc, "c3", "c0"))
+
+
+_STORED = """table limited:
+    from rhs
+    select id, key
+    limit 3
+table placed:
+    from rhs
+    select:
+        id
+        key
+        place = rank() window(order by id)
+table both:
+    union all:
+        from lhs
+        from rhs
+table seeds:
+    values(id: Int, key: Int | None):
+        1, 2
+        2, None
+table nothing:
+    values(id: Int, key: Int | None)
+table asked:
+    from rhs
+    select id, key, seen = any(o.key == rhs.id for o in rhs)
+table overall:
+    from rhs
+    select n = count(), top = max(rhs.id)
+table kept:
+    from totals
+    where totals.n > 0
+    select key, n
+table paired_full:
+    from lhs
+    let r = rhs
+    full join r on r.id == lhs.id
+    select id = lhs.id, rid = r.id
+table common:
+    intersect distinct:
+        from lhs
+        from rhs
+table rest:
+    except distinct:
+        from lhs
+        from rhs
+table bumped:
+    from rhs
+    select id, key, seen = any(o.key == rhs.id and o.id > 1 for o in rhs)
+table numbered:
+    from rhs
+    select:
+        id
+        row = row_number() window(order by key)
+"""
+# A query that reads a relation which MySQL stores in one temporary table, how often,
+# the literal policy, and on MySQL: "copied" (each read a copy of the relation's SQL),
+# None (read by name), or the refusal's detail and the relation that it names.
+_FULL = "from lhs\n    let {a} = {table}\n    full join {a} on {a}.{key} == lhs.id\n"
+_TWICE = {
+    "every_row": (
+        "from lhs\n    let m = marks\n    left join m on True\n    let p = paired\n"
+        "    left join p on p.id == lhs.key\n    select a = lhs.id, b = p.mark",
+        "copied",
+    ),
+    "limit": (
+        _FULL.format(a="x", table="limited", key="id")
+        + "    select a = lhs.id, b = x.key",
+        ("mysql_stored_relation_read_twice", "limited"),
+    ),
+    "numbered": (
+        _FULL.format(a="n", table="numbered", key="id")
+        + "    select a = lhs.id, b = n.row",
+        ("mysql_stored_relation_read_twice", "numbered"),
+    ),
+    "distinct": (
+        _FULL.format(a="o", table="once", key="id")
+        + "    select a = lhs.id, b = o.found",
+        "copied",
+    ),
+    "group": (
+        _FULL.format(a="t", table="totals", key="key")
+        + "    select a = lhs.id, b = t.n",
+        "copied",
+    ),
+    "window": (
+        _FULL.format(a="w", table="placed", key="id")
+        + "    select a = lhs.id, b = w.place",
+        "copied",
+    ),
+    "set": (
+        _FULL.format(a="u", table="both", key="id")
+        + "    select a = lhs.id, b = u.key",
+        "copied",
+    ),
+    "values": (
+        _FULL.format(a="v", table="seeds", key="id")
+        + "    select a = lhs.id, b = v.key",
+        "copied",
+    ),
+    "subquery": (
+        _FULL.format(a="q", table="asked", key="id")
+        + "    select a = lhs.id, b = q.seen",
+        "copied",
+    ),
+    "full": (
+        _FULL.format(a="f", table="paired_full", key="id")
+        + "    select a = lhs.id, b = f.rid",
+        "copied",
+    ),
+    "self": (
+        "from totals\n    let t = totals\n    inner join t on t.key == totals.key\n"
+        "    select a = totals.key, b = t.n",
+        "copied",
+    ),
+    "merged": (
+        _FULL.format(a="k", table="kept", key="key") + "    select a = lhs.id, b = k.n",
+        "copied",
+    ),
+    "three": (
+        _FULL.format(a="t", table="totals", key="key")
+        + "    let u = totals\n    left join u on u.key == lhs.key\n"
+        "    select a = lhs.id, b = t.n, c = u.n",
+        ("mysql_stored_relation_read_twice", "totals"),
+    ),
+    "intersect": (
+        _FULL.format(a="c", table="common", key="id")
+        + "    select a = lhs.id, b = c.key",
+        ("mysql_stored_relation_read_twice", "common"),
+    ),
+    "except": (
+        _FULL.format(a="e", table="rest", key="id")
+        + "    select a = lhs.id, b = e.key",
+        ("mysql_stored_relation_read_twice", "rest"),
+    ),
+    "parameter": (
+        _FULL.format(a="b", table="bumped", key="id")
+        + "    select a = lhs.id, b = b.seen",
+        ("mysql_stored_relation_read_twice", "bumped"),
+        "bind_safe_literals",
+    ),
+    "literal": (
+        _FULL.format(a="b", table="bumped", key="id")
+        + "    select a = lhs.id, b = b.seen",
+        "copied",
+    ),
+    "operands": (
+        "union all:\n        from limited\n        from limited\n        from limited",
+        ("mysql_stored_relation_read_twice", "limited"),
+    ),
+    "aggregate": (
+        _FULL.format(a="o", table="overall", key="n")
+        + "    select a = lhs.id, b = o.top",
+        None,
+    ),
+    "empty": (
+        _FULL.format(a="v", table="nothing", key="id")
+        + "    select a = lhs.id, b = v.key",
+        None,
+    ),
+    "once": (
+        "from lhs\n    let t = totals\n    left join t on t.key == lhs.id\n"
+        "    select a = lhs.id, b = t.n",
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _TWICE)
+def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
+    tmp_path, target, shape
+):
+    """MySQL keeps such a relation in one temporary table for the statement and loses
+    rows of its second read once that table leaves memory, so each of two reads reads a
+    copy of the relation's SQL, which MySQL computes apart; the definition stays, read
+    nowhere. A third read, a relation that picks among tied rows (a limit or a window
+    over the order of tied rows), which two copies could pick differently, an INTERSECT
+    or EXCEPT, or a copy that would repeat a parameter is refused at the first JOIN
+    that reads it, with the relation's own declaration beside it, or at that
+    declaration."""
+    query, expected, *policy = _TWICE[shape]
+    body = f"{_VALUES}{_STORED}query result:\n    {query}\n"
+    doc = public(
+        emit(tmp_path, target, body, policy=(policy or ["preserve_literals"])[0])
+    )
+    if target == "postgres" or expected in (None, "copied"):
+        assert doc["status"] == "VERIFIED"
+        sql, ranges = doc["sql"].encode(), doc["ranges"]
+        names = {
+            json.dumps(item["subject"]): sql[item["start"] : item["end"]]
+            for item in ranges
+            if item["role"] == "cte_name"
+        }
+        copied = {json.dumps(i["subject"]) for i in ranges if i["role"] == "copy_open"}
+        named = {
+            sql[i["start"] : i["end"]]
+            for i in ranges
+            if i["kind"] == "identifier" and i["role"].endswith("_reference")
+        }
+        # A copy stands where a read of its CTE would; nothing reads that CTE by name.
+        assert bool(copied) == (target == "mysql" and expected == "copied")
+        assert copied <= set(names) and not {names[c] for c in copied} & named
+        return
+    assert doc["status"] == "BLOCKED"
+    detail, table = expected
+    (blocker,) = doc["blockers"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1003", detail)
+    lines = probe.join_witness(target, body)["source"].splitlines()
+    declared = lines.index(f"table {table}:") + 1
+    related = [item["line"] for item in blocker["related"] if item is not None]
+    if shape == "operands":
+        assert (blocker["location"]["line"], related) == (declared, [])
+    else:
+        joined = lines.index(query.split("\n")[2]) + 1
+        assert (blocker["location"]["line"], related) == (joined, [declared])
 
 
 _UNMATCHED_HEADER = """shape Row:

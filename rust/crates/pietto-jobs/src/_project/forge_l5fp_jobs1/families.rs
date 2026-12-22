@@ -291,6 +291,35 @@ pub(super) fn fixed_values(artifact: &Artifact) -> Vec<PyValue> {
         .collect()
 }
 
+/// The emission of the cell's owner `result` (an `emission` cell's artifact before binding).
+fn result_emission(
+    context: &_EmissionContext,
+    cell: &Cell,
+) -> Arc<pietto_emit::_project::project_sql_emission::EmissionOutcome> {
+    let owners: Vec<_> = (context.owners.iter())
+        .filter(|o| occ_def_name(&context.ast, &o.definition) == Some("result"))
+        .collect();
+    let [owner] = owners[..] else {
+        panic!("{}: one result owner", cell.id)
+    };
+    let Outcome::EmissionOutcome(outcome) =
+        _emit_owner(context, owner, &cell.target, cell.policy, false)
+    else {
+        panic!("{}: not an emission outcome", cell.id)
+    };
+    outcome
+}
+
+/// The status and the blockers' `(code, detail)` of an `emission` cell that the candidate
+/// refuses where the oracle admitted it.
+pub(super) fn refusal(cell: &Cell) -> (String, Vec<(String, String)>) {
+    let outcome = result_emission(&context(cell), cell);
+    let blockers = (outcome.blockers.iter())
+        .map(|b| (b.code.clone(), b.detail.clone()))
+        .collect();
+    (outcome.status.clone(), blockers)
+}
+
 /// `probe.fixture_reference(directory, target, cell)` of an admitted cell.
 pub(super) fn fixture_reference(cell: &Cell) -> Reference {
     let context = context(cell);
@@ -328,18 +357,7 @@ pub(super) fn fixture_reference(cell: &Cell) -> Reference {
                     Some(meaning),
                 )
             } else {
-                let owners: Vec<_> = (context.owners.iter())
-                    .filter(|o| occ_def_name(&context.ast, &o.definition) == Some("result"))
-                    .collect();
-                let [owner] = owners[..] else {
-                    panic!("{}: one result owner", cell.id)
-                };
-                let Outcome::EmissionOutcome(outcome) =
-                    _emit_owner(&context, owner, &cell.target, cell.policy, false)
-                else {
-                    panic!("{}: not an emission outcome", cell.id)
-                };
-                outcome
+                result_emission(&context, cell)
             };
             assert_eq!(outcome.status, "VERIFIED", "{}", cell.id);
             let mut artifact =

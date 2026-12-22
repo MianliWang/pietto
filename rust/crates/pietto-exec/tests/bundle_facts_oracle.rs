@@ -6,6 +6,9 @@
 //! facts (pin, producer, compatibility, payload length; the pin is the payload's content pin),
 //! the accepted bundle's template facts, and five refusals of the caller's records.
 //! `PIETTO_BUNDLE_FACTS=<file>` runs the full dump; the fixture is every fifth input.
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 #![recursion_limit = "1024"]
 
 use std::path::PathBuf;

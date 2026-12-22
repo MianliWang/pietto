@@ -2,6 +2,10 @@
 //! every owner of the projects in `verification_mutants.jsonl` (its files and policy); the
 //! oracle facts are `tools/emit3/dump_inspection.py` (191f0eed): repr, ranges (count and digest),
 //! column types, parameter-token positions, `ranges_of` origin entries and the plan scope, `at`.
+//! One record is kept by hand: the JOIN of `W_join_values/left_marker/mysql` fills values with NULL.
+//! The queries of `O_result_sharing/order_limit_self_join` and `S_set_boundaries/distinct_operand`,
+//! which read a relation that MySQL stores twice, are dropped: round 4 of lane marker refused both,
+//! and the second now reads a copy of that relation for each read, which this record does not hold.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

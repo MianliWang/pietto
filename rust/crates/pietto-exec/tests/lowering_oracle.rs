@@ -5,6 +5,9 @@
 //! rendered statement (SQL digest, use count, argument reprs). The oracle facts are
 //! `tools/exec2/dump_lowering.py` (191f0eed); `PIETTO_LOWERING=<file>` reads another dump (one
 //! written with `--sql` compares the SQL text).
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
 use std::path::PathBuf;

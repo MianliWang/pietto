@@ -182,11 +182,12 @@ impl JoinBody {
     /// In a conjunction of ordinary cross-input equalities the key from
     /// the earlier input can be NULL in the RIGHT arm only on an orphan.
     /// Use the resolved scope, even when the author wrote the keys in reverse.
-    pub(super) fn mysql_full_left_key(&self) -> Option<&StageColumn> {
+    /// The port that reads the key comes with it.
+    pub(super) fn mysql_full_left_key(&self) -> Option<(&PlanRef, &StageColumn)> {
         let (a, b) = if let Some(pair) = self.equalities.first() {
             (
-                (pair.left_scope.as_ref()?, &*pair.left),
-                (pair.right_scope.as_ref()?, &*pair.right),
+                (pair.left_scope.as_ref()?, (&pair.left_port, &*pair.left)),
+                (pair.right_scope.as_ref()?, (&pair.right_port, &*pair.right)),
             )
         } else {
             let mut node = self.predicate.as_ref()?;
@@ -206,8 +207,8 @@ impl JoinBody {
                     return None;
                 };
                 break (
-                    (x.scope.as_ref()?, &*x.column),
-                    (y.scope.as_ref()?, &*y.column),
+                    (x.scope.as_ref()?, (&x.port, &*x.column)),
+                    (y.scope.as_ref()?, (&y.port, &*y.column)),
                 );
             }
         };

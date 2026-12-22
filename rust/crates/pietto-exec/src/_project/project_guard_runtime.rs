@@ -423,7 +423,7 @@ impl GuardRun {
     /// The statement is the run's from here on, even when its size is refused.
     ///
     /// # Errors
-    /// `_size`'s, `GUARD_RESOURCE_LIMIT`, `charge_guard`'s.
+    /// `_size`'s carrier errors, `GUARD_RESOURCE_LIMIT`, `charge_guard`'s.
     pub fn _capture_submission(
         &self,
         owner: &dyn GuardOwner,
@@ -433,7 +433,9 @@ impl GuardRun {
         let limit = self.request.limits().max_bytes;
         let mut size = native.sql.len() as i64;
         for value in &native.arguments {
-            size += _size(value, limit).map_err(|error| Raised::value_error(&error.0))?;
+            // No per-value ceiling: an argument longer than the whole budget is this budget's
+            // `GUARD_RESOURCE_LIMIT` (PIE-R3004) below, not R2's `REFINEMENT_RESOURCE_LIMIT`.
+            size += _size(value, i64::MAX).map_err(|error| Raised::value_error(&error.0))?;
         }
         if size > limit {
             return Err(value_error("GUARD_RESOURCE_LIMIT"));
@@ -642,8 +644,8 @@ impl GuardRun {
     ///
     /// # Errors
     /// `verify`'s, `GUARD_SUBMISSION_MISSING`, `GUARD_REFINED_ENUMERATION_REQUIRED`,
-    /// `require_fulfilled`'s, `GUARD_FULFILLMENT_REQUIRED`, `_size`'s, `charge_guard`'s,
-    /// `GUARD_DATA_CHANNEL`.
+    /// `require_fulfilled`'s, `GUARD_FULFILLMENT_REQUIRED`, `_size`'s carrier errors,
+    /// `charge_guard`'s, `GUARD_DATA_CHANNEL`.
     pub fn public_rows(
         &self,
         owner: &dyn GuardOwner,
@@ -674,14 +676,15 @@ impl GuardRun {
         };
         let width = native.statement.subjects.len();
         let public = self.request.program().output.columns.len();
-        let limit = owner.max_bytes();
         let mut result = Vec::with_capacity(rows.len());
         for row in &rows {
             let head = &row[..row.len().min(width + 1)];
             let tail = &row[row.len().min(width + 1 + public)..];
             let mut charge = 0;
             for value in head.iter().chain(tail) {
-                charge += value_size(value, limit)? + 8;
+                // As in `_capture_submission`: `charge_guard` refuses a value longer than the
+                // whole budget with `GUARD_RESOURCE_LIMIT`.
+                charge += value_size(value, i64::MAX)? + 8;
             }
             charge_guard(owner, charge)?;
             if Some(row.len()) != row_width

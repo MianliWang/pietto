@@ -299,6 +299,50 @@ fn test_new_pg_metadata_shares_the_existing_result_budget() {
     }
 }
 
+/// A catalog or key-scan cell longer than the whole `max_bytes`, which off `postgres_rows` is the
+/// only bound of those reads, is that budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never R2's
+/// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt); a cell of exactly the budget is read.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_catalog_cell_longer_than_max_bytes_is_the_budget_refusal() {
+    if forge::rerun_clean() {
+        return;
+    }
+    let accepted = forge::bind(&forge::template(), &[2]);
+    for (length, refused) in [(65, true), (64, false)] {
+        let cell = Rows::new(&[("v", TEXT)], vec![vec![text(&"x".repeat(length))]]);
+        let server = server(
+            vec![(super::CONTEXT_SQL.to_owned(), None, cell)],
+            |_, _, _| None,
+        );
+        let request =
+            forge::prepare_bound(&accepted, on(&server, "pietto_query")).expect("accepted");
+        let request = Arc::new(ExecutionRequest {
+            limits: Arc::new(ExecutionLimits {
+                max_bytes: 64,
+                ..ExecutionLimits::default()
+            }),
+            ..forge::copy_request(&request)
+        });
+        let mut owner = PostgresExecution::new(CompiledExecution::Plain(request)).expect("owner");
+        owner.__enter__().expect("open");
+        // The scripted session reply names pid 123; the profile read checks the real one.
+        let pid = owner
+            .connection()
+            .as_ref()
+            .map(|c| i64::from(c.backend_pid()));
+        owner.session_id = pid;
+        let read = owner._profile_read(super::CONTEXT_SQL, &[], false);
+        if refused {
+            let refused = forge::raised(read);
+            forge::check_raised(&refused, &["ExecutionError"], "^EXECUTION_RESOURCE_LIMIT$");
+        } else {
+            read.expect("a read");
+        }
+        owner.__exit__(None);
+    }
+}
+
 /// tests/test_execution_bound_query.py::test_cancel_during_binding_reverification_prevents_submission
 ///
 /// Python set the cancel (or moved `_started` past the deadline) inside `execution_arguments`,

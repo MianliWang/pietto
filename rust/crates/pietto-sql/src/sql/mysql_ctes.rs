@@ -5,13 +5,13 @@
 //! native: what MySQL makes of the relations that a statement defines as CTEs.
 //!
 //! MySQL merges a CTE into its reader when it has no DISTINCT, GROUP BY, LIMIT or window and no
-//! output with a subquery beside a column of its row that is not a constant. Its columns then
-//! are no columns any more, and MySQL 8.4 misreads some of them: it takes a key for an output
-//! (`Reader::names_apart`), does not find a key in a HAVING (`Reader::misreads`) and computes a
-//! column for a row that an outer JOIN left out, where the column is NULL. Such a column's CTE
-//! stays apart from a reader that reads it in another way than MySQL was seen to read right
-//! (`reads_right`). MySQL misreads a CTE that it does not merge too, by a hash key that it gives
-//! the CTE (`Ctes::hashes_apart`).
+//! output with a subquery beside a column of its row that is not a constant, as no column of the
+//! derived table of a FULL JOIN is. Its columns then are no columns any more, and MySQL 8.4
+//! misreads some of them: it takes a key for an output (`Reader::names_apart`), does not find a
+//! key in a HAVING (`Reader::misreads`) and computes a column for a row that an outer JOIN left
+//! out, where the column is NULL. Such a column's CTE stays apart from a reader that reads it in
+//! another way than MySQL was seen to read right (`reads_right`). MySQL misreads a CTE that it
+//! does not merge too, by a hash key that it gives the CTE (`Ctes::hashes_apart`).
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -166,7 +166,10 @@ impl Ctes {
         }
         let from = from(&written);
         let reader = self.reader(&written, &from);
-        let constant = |field: &FieldRefIR| reader.column(field, 0).constant.is_some();
+        // An output reads its fields after every JOIN, a field of a FULL JOIN's derived table as
+        // a column of that table, which is no constant to MySQL.
+        let joins = written.joins.len();
+        let constant = |field: &FieldRefIR| reader.column(field, joins).constant.is_some();
         let merges = merges(&written, &constant) && !self.kept.contains(&relation.symbol);
         let columns = (written.projections.iter())
             .filter_map(|item| Some((item.name.clone()?, reader.output(&item.expression, merges))))
@@ -214,6 +217,12 @@ impl Ctes {
             limited: column.limited,
             ..Column::default()
         }
+    }
+
+    /// Whether MySQL merges the CTE of `relation` into its readers, as described; a relation not
+    /// described counts as one that it stores.
+    pub fn merges(&self, relation: &SymbolId) -> bool {
+        self.described.get(relation).is_some_and(|cte| cte.merges)
     }
 
     /// The CTEs of `statement` that MySQL must materialize as they are: those kept apart, and

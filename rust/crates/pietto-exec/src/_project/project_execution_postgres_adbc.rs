@@ -237,6 +237,9 @@ pub struct PostgresADBCExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
+    /// The primary failure is a read past `max_bytes` at the transaction's end, before COMMIT:
+    /// `complete` raises it as such (PIE-R3004), not as a failed COMMIT (PIE-R3006).
+    _finalization_limit: bool,
     duplicate_key: Option<RelationKey>,
     control: Arc<AdbcControl>,
     _timer: Option<Timer>,
@@ -353,6 +356,7 @@ impl PostgresADBCExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
+            _finalization_limit: false,
             duplicate_key: None,
             control: Arc::new(AdbcControl::new()),
             _timer: None,
@@ -555,13 +559,15 @@ impl PostgresADBCExecution {
     /// py: line 218
     ///
     /// # Errors
-    /// `_size`'s, `EXECUTION_RESOURCE_LIMIT`, `_checkpoint`'s.
+    /// `value_size`'s carrier errors, `EXECUTION_RESOURCE_LIMIT`, `_checkpoint`'s.
     pub fn _charge_internal(&self, rows: &[Vec<Native>], buffers: i64) -> Result<(), OwnerError> {
         let limit = self.request.limits.max_bytes;
         let mut amount = 0;
         for row in rows {
             for v in row {
-                amount += value_size(&result_value(v.clone()), limit)? + 8;
+                // No per-value ceiling: a value longer than the whole budget is this budget's
+                // `EXECUTION_RESOURCE_LIMIT` (PIE-R3004) below, not R2's `REFINEMENT_RESOURCE_LIMIT`.
+                amount += value_size(&result_value(v.clone()), i64::MAX)? + 8;
             }
         }
         let internal = self._internal_bytes.get() + amount.max(buffers);
@@ -1192,7 +1198,8 @@ impl PostgresADBCExecution {
     }
 
     /// The end of a delivery: terminal COMPLETE, source EOF, COMMIT; `EXECUTION_FINALIZATION`
-    /// when anything failed on the way.
+    /// when anything failed on the way, but `EXECUTION_RESOURCE_LIMIT` when the context read
+    /// before COMMIT crossed `max_bytes`, as any read past it does.
     fn complete(&mut self) -> Result<Option<ManagedBatch>, OwnerError> {
         if !self._claim_terminal("COMPLETE") {
             return Err(exec("EXECUTION_CANCELED"));
@@ -1200,6 +1207,9 @@ impl PostgresADBCExecution {
         self.set_source("EOF");
         self._delivery = "COMPLETE";
         self._finish(true);
+        if self._finalization_limit {
+            return Err(exec("EXECUTION_RESOURCE_LIMIT"));
+        }
         if self._primary.is_some() || !self.control.lock().cleanup_errors.is_empty() {
             return Err(exec("EXECUTION_FINALIZATION"));
         }
@@ -1465,6 +1475,7 @@ impl PostgresADBCExecution {
                     Err(error) => {
                         self.set_transaction("UNKNOWN");
                         if self._primary.is_none() {
+                            self._finalization_limit = error == exec("EXECUTION_RESOURCE_LIMIT");
                             self._primary = Some(failure(&error, "transaction"));
                         } else {
                             self.cleanup_error(failure(&error, "transaction"));

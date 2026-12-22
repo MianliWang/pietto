@@ -696,6 +696,55 @@ pub fn _verify_columns(
     need(labels == declared, "MYSQL_VIEW_OUTPUT_SCHEMA")
 }
 
+/// Each output column of `view` is NULL in a row that an outer JOIN adds for a missing one. MySQL
+/// merges the view into the statement and computes such a column there, for that row too, and a
+/// constant one once for the statement. A column, a bare literal and an operation that is NULL when
+/// a column it reads is are; `CAST(1 AS SIGNED)`, `-(1)` and `(m IS NULL)` are not.
+///
+/// # Errors
+/// `lex`'s, `MYSQL_VIEW_COMPUTED_COLUMN`.
+pub fn verify_view_columns(view: &ViewDefinition) -> Result<(), ViewSourceError> {
+    let tokens = lex(&view.sql, &ViewLimits::default())?;
+    // NULL when every column that it reads is NULL.
+    fn strict(tokens: &[Token], node: &Node) -> bool {
+        let c = &node.children;
+        match node.rule.as_str() {
+            "name" => true,
+            "unary" | "group" | "cast" => strict(tokens, &c[0]),
+            "binary" => {
+                let (left, right) = (strict(tokens, &c[0]), strict(tokens, &c[1]));
+                let operator = tokens.get(c[0].end as usize).map(|t| upper(&t.value));
+                match operator.as_deref() {
+                    Some("AND" | "OR") => left && right,
+                    Some("<=>") => false,
+                    _ => left || right,
+                }
+            }
+            _ => false,
+        }
+    }
+    let mut pending = vec![&view.tree.children[1]];
+    while let Some(node) = pending.pop() {
+        for child in &node.children {
+            match child.rule.as_str() {
+                "select" | "union" | "query_group" => pending.push(child),
+                "derived" => pending.push(&child.children[0]),
+                "projection" => {
+                    let expression = &child.children[0];
+                    let bare =
+                        ["star", "literal", "introduced"].contains(&expression.rule.as_str());
+                    need(
+                        bare || strict(&tokens, expression),
+                        "MYSQL_VIEW_COMPUTED_COLUMN",
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A `(viewing key, reference site, read key)` edge.
 pub type Edge = (Key, i64, Key);
 

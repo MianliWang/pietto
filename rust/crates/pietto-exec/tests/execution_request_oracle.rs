@@ -7,6 +7,9 @@
 //! refusals, and the bound request. A request is its native arguments, contract field count and
 //! whether an output and a projection were prepared, or the exception. A case that reaches
 //! another lane's named `todo!()` (results' port wiring of bound outputs) is pending.
+//! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
+//! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
+//! copy of the relation for each read, which these oracle facts do not hold.
 
 use std::path::PathBuf;
 use std::sync::Arc;

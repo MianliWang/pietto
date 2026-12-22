@@ -133,6 +133,19 @@ fn compare(
                 )
             }
             None if label.starts_with("mysql")
+                && s_ref(get(&record, "id")) == "inline/f080ba69eff5fc41.pietto" =>
+            {
+                // Both branches of `full`'s FULL JOIN read `k`, which MySQL keeps for its window in
+                // one temporary table: each reads a copy of its SQL, which ends in a LIMIT.
+                let old = oracle_text(expected);
+                let (_, rest) = old.split_once("WITH `k` AS (\n").expect("k");
+                let (body, _) = rest.split_once("\n)\n").expect("k body");
+                let read = "JOIN `k` AS `kk`";
+                assert_eq!(old.matches(read).count(), 2);
+                let copy = format!("JOIN (\n{body}\nLIMIT 18446744073709551615\n) AS `kk`");
+                old.replace(read, &copy)
+            }
+            None if label.starts_with("mysql")
                 && s_ref(get(&record, "id")) == "tests/fixtures/mysql/join_mvp.pietto" =>
             {
                 // Only the existence test that enters a RIGHT JOIN's ON compares with 1.

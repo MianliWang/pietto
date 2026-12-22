@@ -675,7 +675,8 @@ the plain SQL:
   table of its QUALIFY or FULL JOIN, where MySQL would push the test. A
   relation whose outputs with an `any` read no column of its row but constants,
   such as a column `one = 1` of the relation that it reads, counts as one that
-  MySQL merges, as MySQL does.
+  MySQL merges, as MySQL does, but for a constant that it reads through the
+  derived table of its FULL JOIN, which MySQL reads as a column of that table.
 
   A column that is `None` where its fields are, such as `Text(v)`,
   `v in (1, 2)`, `lower(u)` or `lpad(u, 4, "x")`, needs no LIMIT, and neither
@@ -2505,11 +2506,14 @@ duplicate a FULL JOIN holds. It carries each field that the rest of the
 relation reads as a column `<derived table>_<n>`, and the later JOINs, WHERE,
 GROUP BY, windows, QUALIFY, ORDER BY and LIMIT read those columns. Both
 branches read each input in one statement, and a table or query of the file
-is one CTE, so a CTE that MySQL cannot merge, such as one with LIMIT, is
-materialized once and both branches see the same rows; a QUALIFY relation's
-CTE ends with such a LIMIT (see [Single files and projects](#single-files-and-projects)),
-and so may the derived table
-([Relations of a file on MySQL](#relations-of-a-file-on-mysql)).
+is one CTE, so a CTE that MySQL cannot merge, such as one with grouping or
+DISTINCT, would be read twice from one temporary table; each branch reads a
+copy of its SQL instead, but a relation with an authored `limit` that is read
+twice is refused (PIE-B1000), as its two copies could pick different tied rows
+(see [MySQL relations that a statement reads twice](#mysql-relations-that-a-statement-reads-twice)).
+A QUALIFY relation's CTE ends with `LIMIT 18446744073709551615` (see
+[Single files and projects](#single-files-and-projects)), and so may the
+derived table ([Relations of a file on MySQL](#relations-of-a-file-on-mysql)).
 Each later FULL JOIN
 writes its derived table, which holds the earlier ones, in both branches, so
 the SQL doubles with each FULL JOIN; MySQL emulates at most 8 in one relation
@@ -2542,12 +2546,94 @@ an inequality or a null-safe comparison cannot provide this proof.
 The SQL uses a LEFT JOIN followed by UNION ALL with the unmatched part of
 a RIGHT JOIN over the same inputs. A matched row must have a non-null left
 key. The second branch tests that key for NULL, even if the condition names
-the right field first. Two left rows and three right rows with the same
+the right field first; for a key that its relation computes it tests the
+column that [the next section](#mysql-project-values-behind-an-outer-join)
+describes. Two left rows and three right rows with the same
 non-null key yield six rows. A NULL key on each side adds two unmatched
 rows. Each later JOIN reads the published columns of the previous stage.
 A FULL JOIN reads it in both branches, so the SELECTs that MySQL makes of the
 SQL double, and a query with an 11th FULL JOIN is
 [too large for the server](#statements-too-large-for-the-server).
+
+### MySQL project values behind an outer JOIN
+
+Each field of the side of an outer JOIN that has no row is None. MySQL 8.4
+merges a relation without grouping, DISTINCT, LIMIT or windows into its reader
+and may then compute a value of that relation, such as `found = 1`,
+`coalesce(bonus, 0)` or `bonus is None`, for the missing row too. In a
+project, the JOIN therefore writes such a value as
+``IF(`m1`.`c0` IS NULL, NULL, `m1`.`c2`)``. The tested column is one that the
+relation passes on unchanged and that is NULL only in a missing row: one that
+the `on` of a LEFT or RIGHT JOIN compares, or else one that is never None.
+
+A relation that selects no such column ends in `LIMIT 18446744073709551615`,
+MySQL's largest, and MySQL then stores all its rows first, so a statement that
+reads it twice reads copies of it and one that reads it more often is refused
+([below](#mysql-relations-that-a-statement-reads-twice)). Select its key as well to avoid that. Other columns keep their SQL: fields
+of a source, also through other relations, and each output of a grouped,
+windowed, DISTINCT or limited relation, of a set operation or of `values`. A
+condition on a written value that drops the rows without a partner, such as
+`where k.total > 5`, no longer lets MySQL plan the JOIN as an inner JOIN;
+write `inner join` where that is meant. A written value that is a constant,
+such as `7`, also keeps MySQL from carrying a condition `id == 7` across the
+JOIN. A LATERAL let that needs the LIMIT is computed again for each row that
+it reads, which takes time quadratic in the rows without an index on the
+columns that it reads from the outer row.
+
+Pietto cannot tell a MySQL view from a table, so it writes each column of a
+source view as a field, and MySQL may compute one that the view computes for
+a missing row too. `mysql_rows` therefore refuses a source view with a column
+other than a column of what the view reads, a bare literal or an operation
+that is NULL when such a column is NULL (PIE-R2007
+`MYSQL_VIEW_COMPUTED_COLUMN`); SQL that you run yourself has no such check.
+
+### MySQL relations that a statement reads twice
+
+MySQL 8.4 at its default `derived_merge=on` merges a relation into each of its
+readers, but it stores a relation with grouping, DISTINCT, a limit or windows,
+a set operation, `values` or an output with an `any` that reads, or stands
+beside, a column of its row that is not a constant in one temporary table for
+the whole statement. Once that table leaves memory, as it does when it outgrows
+`tmp_table_size` or with `big_tables` on, MySQL 8.4.12 loses rows of a second
+read of it, fails with error 1146 or stops the server; `intersect` and `except`
+lost rows or failed with error 1030 even in memory. A project writes a FULL
+JOIN as a set operation of its own
+([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
+relation with a `sum` window in a derived table that MySQL computes for each
+read, and counts every relation with an output that reads another relation as
+stored. A single file writes a FULL JOIN as a derived table inside the SQL of
+its relation, which MySQL merges unless it has one of the forms above; to MySQL
+no column of that derived table is a constant, also one that holds a constant
+([Relations of a file on MySQL](#relations-of-a-file-on-mysql)). On MySQL, a
+statement that reads a stored relation twice, as both arms of a FULL JOIN do or
+a JOIN of a relation with itself, therefore reads a copy of the relation's SQL
+in place of each read, as
+``(SELECT ... LIMIT 18446744073709551615) AS `m3` (`c0`, `c1`)``; MySQL
+computes and stores each copy apart, and the LIMIT, MySQL's largest, keeps it
+from pushing a reader's condition into a copy, as it pushes none into a
+relation that two reads share. The relation's own CTE stays in the `WITH` list
+and nothing reads it.
+A read through a relation that MySQL merges counts once for each read of that
+relation, and the relations that a copy reads count once for each copy. Each
+copy computes the relation again, so the statement can take up to about twice
+the time.
+
+`emit-sql` refuses a statement that reads such a relation more than twice, an
+`intersect` or `except` relation twice, twice a relation whose SQL holds a
+parameter, which a copy would repeat, or twice a relation that picks among
+tied rows, by a `limit` or a `row_number`, `ntile`, `lag`, `lead`,
+`first_value`, `last_value` or `nth_value` window or a `rows` frame in it or
+in what it reads, whose two copies could pick different rows: PIE-B1003
+`mysql_stored_relation_read_twice` in a project, at the first JOIN that reads
+the relation with the relation's declaration as a related location, or at that
+declaration when no JOIN reads it; PIE-B1000 in a single file. A relation of
+at most one row, an aggregate without `group by` or an empty `values`, is read
+by name. Read the relation at most twice, or emit the statement for
+PostgreSQL. A relation that has only Pietto's own LIMIT (above) reports
+`mysql_every_row_relation_read_twice`: select its key as well, so that the
+JOIN tests that column instead. The `mysql_rows` route refuses a session with
+`derived_merge=off` ([MySQL rows](execution.md#mysql-rows));
+SQL that you run yourself has no such check.
 
 ### Backward asof JOIN
 

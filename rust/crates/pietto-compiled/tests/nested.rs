@@ -8,7 +8,10 @@
 //! `tests/fixtures/joins.jsonl` (`tools/compiled/dump_joins.py`, oracle 5233358b: the JOINs onto
 //! derived inputs of the oracle's tests/test_execution_compiled_families.py, the R-REPAIR twins
 //! of ad6b2331, 29ed2062, cb3eab0d and aec4ed83) runs the same way on each line's dialect, with
-//! the line's own `supported_compatibility()`.
+//! the line's own `supported_compatibility()`. Its two MySQL lines that read a relation that MySQL
+//! stores twice, `mysql-except_over_twice` and `mysql-intersect_over_input_key`, keep the oracle's
+//! payload; their SQL and inspection, which `tests/lowering.rs` reads, are kept by hand, as MySQL
+//! emission now reads a copy of that relation for each read.
 
 use crate::common;
 

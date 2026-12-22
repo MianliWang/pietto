@@ -651,6 +651,8 @@ impl World {
             s("1000"),
             s(&self.server_uuid),
             s(self.packet.to_string()),
+            s("TempTable"),
+            s("index_merge=on,derived_merge=on,derived_condition_pushdown=on"),
         ]
     }
 }
@@ -668,7 +670,7 @@ const EPOCH_COLUMNS: [&str; 10] = [
     "DATABASE()",
 ];
 
-const CONTEXT_COLUMNS: [&str; 16] = [
+const CONTEXT_COLUMNS: [&str; 18] = [
     "VERSION()",
     "CURRENT_USER()",
     "CURRENT_ROLE()",
@@ -685,6 +687,8 @@ const CONTEXT_COLUMNS: [&str; 16] = [
     "@@cte_max_recursion_depth",
     "@@server_uuid",
     "@@max_allowed_packet",
+    "@@internal_tmp_mem_storage_engine",
+    "@@optimizer_switch",
 ];
 
 fn answer(world: &World, session: &mut Session, sql: &str) -> Reply {

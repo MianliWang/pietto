@@ -697,6 +697,12 @@ def verify_emission_generation(value, target, expected, members):
                 "PIE-B1003"
                 if record["id"] == "O_named_later"
                 else {
+                    # MySQL refuses a stored relation that the statement reads more than
+                    # twice, or twice where it picks among tied rows or is an EXCEPT.
+                    "diamond_limit": "PIE-B1003",
+                    "order_limit_self_join": "PIE-B1003",
+                    "ordered_operands": "PIE-B1003",
+                    "except_read_twice": "PIE-B1003",
                     "missing_source": "PIE-B1001",
                     "bool_domain": "PIE-B1002",
                     "decimal_mismatch": "PIE-B1002",

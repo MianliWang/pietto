@@ -1327,6 +1327,11 @@ impl<'a> Tokens<'a> {
         Ok((token, event.start, event.end))
     }
 
+    /// The role of the next token, if any.
+    pub(crate) fn peek(&self) -> Option<&str> {
+        self.events.clone().next().map(|event| event.role.as_str())
+    }
+
     /// `next(events, None) is None and offset == len(data)`, and the `value_space` tokens are those
     /// that MySQL needs.
     pub(crate) fn finished(&mut self) -> bool {
@@ -11695,12 +11700,14 @@ mod row_bytes {
     use super::*;
     use crate::_project::project_sql_emission_aggregation::{AggregateValueColumn, StageKey};
     use crate::_project::project_sql_emission_ast::{RowBody, RowColumn, Scan};
-    use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL};
+    use crate::_project::project_sql_emission_joins::{
+        NATIVE_KINDS, SENTINEL, null_rejected_ports,
+    };
     use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
     use crate::_project::project_sql_emission_rendering::{OPERATORS, operator_token};
     use crate::_project::project_sql_emission_results::RowResultBody;
     use crate::_project::project_sql_emission_rows::{
-        SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
+        PlanRef, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
     };
     use crate::_project::project_sql_emission_sets::{SetBody, SetOperandBody};
     use crate::_project::project_sql_emission_unnest as unnesting;
@@ -11917,12 +11924,28 @@ mod row_bytes {
             },
             outer: false,
             compared: Vec::new(),
+            markers: HashMap::new(),
             stored: HashSet::new(),
+            body: 0,
+            names: HashMap::new(),
+            reads: Vec::new(),
+            extended: HashSet::new(),
+            named: HashSet::new(),
+            copied: HashSet::new(),
         };
         let (last, ctes) = units.split_last().ok_or("IndexError")?;
-        let extended = extended_units(units);
+        r.names = (ctes.iter().enumerate())
+            .filter_map(|(i, unit)| Some((unit.symbol()?.name.clone(), i)))
+            .collect();
+        r.reads = vec![Vec::new(); units.len()];
+        r.extended = extended_units(units);
         if family == "mysql" {
-            r.stored = unmerged_bodies(units);
+            let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
+            // The LATERAL bodies that MySQL keeps apart end in the same LIMIT, so MySQL computes
+            // none of their values again either.
+            stored.extend(unmerged_bodies(units));
+            (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
+            r.stored = stored;
         }
         if !ctes.is_empty() {
             let scope = match request {
@@ -11936,11 +11959,12 @@ mod row_bytes {
                     r.syn("cte_separator", &reference, ", ")?;
                 }
                 let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
+                r.body = index;
                 r.ident("cte_name", &reference, &symbol.name)?;
                 r.syn("cte_columns_open", &reference, " (")?;
                 r.cte_columns(unit)?;
                 r.syn("cte_body_open", &reference, ") AS (")?;
-                r.outer = family == "mysql" && extended.contains(unit);
+                r.outer = family == "mysql" && r.extended.contains(unit);
                 r.unit_select(unit)?;
                 r.syn("cte_body_close", &reference, ")")?;
             }
@@ -11951,8 +11975,129 @@ mod row_bytes {
             // Python's `select(units[-1])` of a JOIN unit: it has no scan.
             return Err("AttributeError: scan");
         }
+        r.body = ctes.len();
         r.unit_select(last)?;
+        let stored = |i: usize| stored_rows(&ctes[i], r.stored.contains(&ctes[i]));
+        if family == "mysql" {
+            let (parameters, tied) = body_facts(ctes, rendered);
+            let copyable = |i: usize| {
+                // What a copy reads is computed again for each copy: none may pick among tied rows.
+                let mut pending = vec![i];
+                let mut seen = HashSet::from([i]);
+                while let Some(body) = pending.pop() {
+                    pending.extend(r.reads[body].iter().filter(|&&read| seen.insert(read)));
+                }
+                seen.is_disjoint(&tied)
+                    && match &ctes[i] {
+                        Unit::Set(set) => {
+                            set.kind == pietto_ast::ast_nodes::SetOperationKind::Union
+                        }
+                        _ => !parameters.contains(&i),
+                    }
+            };
+            if !r.named.is_disjoint(&r.copied) || !reads_hold(&r.reads, &r.copied, stored, copyable)
+            {
+                return Ok(false);
+            }
+        }
         Ok(r.t.finished() && r.t.ranges_match(rendered))
+    }
+
+    /// The CTEs whose own SQL in the WITH list holds a parameter token, and those whose SQL picks
+    /// among tied rows: an authored LIMIT, a window over the order of tied rows or a ROWS frame.
+    fn body_facts(ctes: &[Unit], rendered: &RenderedSQL) -> (HashSet<usize>, HashSet<usize>) {
+        use crate::_project::project_sql_emission_rendering::MYSQL_TIED_WINDOWS;
+        let names: HashMap<&str, usize> = (ctes.iter().enumerate())
+            .filter_map(|(i, unit)| Some((unit.symbol()?.name.as_str(), i)))
+            .collect();
+        let (mut body, mut parameters, mut tied) = (None, HashSet::new(), HashSet::new());
+        for event in &rendered.events {
+            let text = rendered.sql.get(event.start as usize..event.end as usize);
+            let text = text
+                .and_then(|text| std::str::from_utf8(text).ok())
+                .unwrap_or("");
+            match event.role.as_str() {
+                "cte_name" => body = names.get(text.trim_matches('`')).copied(),
+                "with_body" => body = None,
+                _ if event.kind == "parameter" => parameters.extend(body),
+                "limit" => tied.extend(body),
+                "window_open" | "window_frame_unit"
+                    if MYSQL_TIED_WINDOWS.contains(&text) || text.starts_with("ROWS") =>
+                {
+                    tied.extend(body)
+                }
+                _ => {}
+            }
+        }
+        (parameters, tied)
+    }
+
+    /// Whether MySQL stores a CTE unit in a temporary table: None when it merges the unit into
+    /// its readers, else whether the table can hold more than one row (`every_row`: the unit ends
+    /// in that LIMIT).
+    fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
+        let reads_a_block = |column: &RowColumn| match column {
+            RowColumn::Value(c) => {
+                (crate::_project::project_sql_emission_rows::value_nodes(&c.value))
+                    .iter()
+                    .any(|node| matches!(node, RowValue::SQLBlockRead(_)))
+            }
+            _ => false,
+        };
+        match unit {
+            _ if every_row => Some(true),
+            Unit::Row(body) => match &body.aggregation {
+                Some(aggregation) => Some(!aggregation.keys.is_empty()),
+                // A SUM window is written in a derived table of its own, which MySQL keeps
+                // apart for each read of its merged CTE: b-marker-r4check/out/acc-sum.jsonl,
+                // right under every accelerant.
+                None => (body.window.is_some()
+                    && !(body.columns.iter())
+                        .any(|c| matches!(c, RowColumn::Window(c) if c.function == "sum"))
+                    || body.columns.iter().any(reads_a_block))
+                .then_some(true),
+            },
+            Unit::Result(body) => (body.distinct.is_some() || body.limit.is_some()).then_some(true),
+            Unit::Join(body) => (body.kind() == AuthoredJoinKind::Full).then_some(true),
+            Unit::Set(_) => Some(true),
+            Unit::Values(body) => Some(!body.rows.is_empty()),
+        }
+    }
+
+    /// Whether no CTE that MySQL stores with more than one row is read more than once once the
+    /// merged CTEs stand in their readers, but through copies of its SQL, each a read where it
+    /// stands: then the statement reads it twice, by copies only, it is a UNION or a relation
+    /// whose SQL holds no parameter, nothing it reads picks among tied rows, and a CTE that copies
+    /// stand for is itself read nowhere. `reads` lists the CTEs that each body reads, the final
+    /// body last. MySQL 8.4.12 loses rows of a second read of such a table once it leaves memory;
+    /// two copies were right where it did, at about twice the time at most (the lane's REPORT.md,
+    /// rounds 4 and 5).
+    fn reads_hold(
+        reads: &[Vec<usize>],
+        copied: &HashSet<usize>,
+        stored: impl Fn(usize) -> Option<bool>,
+        copyable: impl Fn(usize) -> bool,
+    ) -> bool {
+        let last = reads.len() - 1;
+        let mut times = vec![0usize; reads.len()];
+        times[last] = 1;
+        for reader in (0..reads.len()).rev() {
+            let each = if copied.contains(&reader) {
+                0
+            } else if reader == last || stored(reader).is_some() {
+                times[reader].min(1)
+            } else {
+                times[reader]
+            };
+            for &read in &reads[reader] {
+                times[read] = (times[read] + each).min(3);
+            }
+        }
+        (0..last).all(|i| match stored(i) {
+            Some(true) if copied.contains(&i) => times[i] == 2 && copyable(i),
+            Some(true) => times[i] <= 1,
+            _ => !copied.contains(&i),
+        })
     }
 
     /// The units whose rows an outer JOIN NULL-extends once MySQL has merged each CTE that it can:
@@ -12053,6 +12198,117 @@ mod row_bytes {
         found
     }
 
+    /// The values that an outer JOIN NULL-extends. MySQL computes one of a unit that it merges for
+    /// a missing row as for any other, and a constant one only once. Each stands under the port
+    /// that reads it, with the first column of its input that is NULL in no other row, because the
+    /// ON compares it or else as declared; an input without such a column is in the set, and a
+    /// LIMIT keeps its unit from a merge. The units of `materialized` have such a LIMIT, and MySQL
+    /// computes none of their values again.
+    fn extended_values(
+        ast: &Ast,
+        units: &[Unit],
+        extended: &HashSet<Unit>,
+        materialized: &HashSet<Unit>,
+    ) -> (HashMap<PlanRef, Arc<StageColumn>>, HashSet<Unit>) {
+        use crate::py::ResultColumnOrResultGroupColumn as R;
+        use AuthoredJoinKind as Kind;
+        // What each column of an extended unit reads, None for a value.
+        let mut reads = HashMap::new();
+        let mut reading = |column: &StageColumn, read: Option<&Arc<StageColumn>>| {
+            let read = read.map(|read| read.terminal.clone());
+            reads.insert(column.terminal.clone(), read);
+        };
+        for unit in extended.difference(materialized) {
+            match unit {
+                Unit::Row(body) => {
+                    for column in &body.columns {
+                        match column {
+                            RowColumn::Carry(c) => reading(&c.column, Some(&c.read)),
+                            RowColumn::Value(c) => match &c.value {
+                                RowValue::SQLStageReference(r) => {
+                                    reading(&c.column, Some(&r.column))
+                                }
+                                _ => reading(&c.column, None),
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+                Unit::Result(body) => {
+                    for column in &body.columns {
+                        if let R::ResultColumn(c) = column {
+                            reading(&c.column, Some(&c.read));
+                        }
+                    }
+                }
+                Unit::Join(body) => {
+                    let width = body.inputs.0.columns.len();
+                    for (position, column) in body.columns.iter().enumerate() {
+                        let filled = if position < width {
+                            Kind::Right
+                        } else {
+                            Kind::Left
+                        };
+                        if let JoinOutput::Column(c) = column
+                            && body.kind() != filled
+                        {
+                            reading(&c.column, Some(&c.read));
+                        }
+                    }
+                }
+                Unit::Set(_) | Unit::Values(_) => {}
+            }
+        }
+        let (mut markers, mut stored) = (HashMap::new(), HashSet::new());
+        for unit in units {
+            let Unit::Join(join) = unit else { continue };
+            let (left, right) = &join.inputs;
+            let kept = match join.kind() {
+                Kind::Left => vec![right],
+                Kind::Right => vec![left],
+                Kind::Full => vec![left, right],
+                _ => continue,
+            };
+            // Only a FULL JOIN keeps a row of the side that its ON does not match.
+            let matched = match join.kind() {
+                Kind::Full => HashSet::new(),
+                _ => {
+                    let predicate = join.predicate.as_ref();
+                    null_rejected_ports(ast, Kind::Inner, &join.equalities, predicate)
+                }
+            };
+            for input in kept {
+                let (mut values, mut compared, mut declared) = (Vec::new(), None, None);
+                for (port, column) in input.ports.iter().zip(&input.columns) {
+                    let ReadColumn::StageColumn(column) = column else {
+                        continue;
+                    };
+                    let mut terminal = &column.terminal;
+                    while let Some(Some(read)) = reads.get(terminal) {
+                        terminal = read;
+                    }
+                    if reads.contains_key(terminal) {
+                        values.push(port.clone());
+                    } else if matched.contains(port) {
+                        compared.get_or_insert(column.clone());
+                    } else if column.realization().nullable == BoolOrStr::Bool(false) {
+                        declared.get_or_insert(column.clone());
+                    }
+                }
+                match (compared.or(declared), &input.producer) {
+                    (Some(marker), _) => {
+                        markers.extend(values.into_iter().map(|port| (port, marker.clone())));
+                    }
+                    (None, Producer::Unit(unit)) if !values.is_empty() => {
+                        stored.insert(unit.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (markers, stored)
+    }
+
     struct RowBytes<'a> {
         ast: &'a Ast,
         family: &'a str,
@@ -12063,8 +12319,20 @@ mod row_bytes {
         /// membership tests of such a condition, which must compare with 1.
         outer: bool,
         compared: Vec<Arc<SQLBlockRead>>,
-        /// The units that end in a LIMIT which keeps every row.
+        /// `extended_values` of a MySQL statement.
+        markers: HashMap<PlanRef, Arc<StageColumn>>,
+        /// The units that end in a LIMIT which keeps every row: those of `extended_values` and
+        /// the LATERAL bodies of `unmerged_bodies`.
         stored: HashSet<Unit>,
+        /// The CTE whose body is read (the final body: the CTE count), each CTE's position by its
+        /// name, and the CTEs that each body reads by name or by a copy of their SQL.
+        body: usize,
+        names: HashMap<String, usize>,
+        reads: Vec<Vec<usize>>,
+        /// `extended_units`; the CTEs read by name, and those read by copies.
+        extended: HashSet<Unit>,
+        named: HashSet<usize>,
+        copied: HashSet<usize>,
     }
 
     impl RowBytes<'_> {
@@ -12075,6 +12343,52 @@ mod row_bytes {
 
         fn ident(&mut self, role: &str, subject: &RenderSubject, name: &str) -> Check<()> {
             self.t.take("identifier", role, subject, Some(name), true)?;
+            if role.ends_with("_reference")
+                && let Some(&read) = self.names.get(name)
+            {
+                self.reads[self.body].push(read);
+                self.named.insert(read);
+            }
+            Ok(())
+        }
+
+        /// A read of a CTE unit by its name, or on MySQL by a copy of its SQL, which tells
+        /// whether it was a copy.
+        fn unit_read(&mut self, unit: &Unit, role: &str, subject: &RenderSubject) -> Check<bool> {
+            let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
+            if self.family != "mysql" || self.t.peek() != Some("copy_open") {
+                self.ident(role, subject, &symbol.name)?;
+                return Ok(false);
+            }
+            let read = *self
+                .names
+                .get(&symbol.name)
+                .ok_or("ValueError: copied CTE")?;
+            self.reads[self.body].push(read);
+            self.copied.insert(read);
+            let block = unit_subject(unit)?;
+            self.syn("copy_open", &block, "(")?;
+            let outer = std::mem::replace(&mut self.outer, self.extended.contains(unit));
+            let compared = std::mem::take(&mut self.compared);
+            self.unit_select(unit)?;
+            (self.outer, self.compared) = (outer, compared);
+            // A copy ends in a LIMIT, so that MySQL pushes no reader's condition into it.
+            if !(self.stored.contains(unit) || matches!(unit, Unit::Result(u) if u.limit.is_some()))
+            {
+                self.syn("copy_limit", &block, " LIMIT 18446744073709551615")?;
+            }
+            self.syn("copy_close", &block, ")")?;
+            Ok(true)
+        }
+
+        /// A copy's column list, after its alias.
+        fn copy_columns(&mut self, unit: &Unit, copied: bool) -> Check<()> {
+            if copied {
+                let block = unit_subject(unit)?;
+                self.syn("copy_columns_open", &block, " (")?;
+                self.cte_columns(unit)?;
+                self.syn("copy_columns_close", &block, ")")?;
+            }
             Ok(())
         }
 
@@ -12414,6 +12728,7 @@ mod row_bytes {
             self.syn("in_select", &reference, "SELECT ")?;
             self.ident("in_column_scope", &use_ref, &target.symbol.name)?;
             self.syn("in_column_qualifier", &use_ref, ".")?;
+            let mut copied = false;
             match (&target.source, &target.producer) {
                 (Some(source), Producer::Source(bound)) => {
                     let relation = sub(&source.r#ref());
@@ -12439,15 +12754,17 @@ mod row_bytes {
                 }
                 (None, Producer::Unit(unit)) => {
                     let binding = &unit.cte_columns().first().ok_or("IndexError")?.binding;
-                    let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
                     self.ident("in_column", &sub(binding), &name)?;
                     self.syn("in_from", &reference, " FROM ")?;
-                    self.ident("in_reference", &unit_subject(unit)?, &symbol.name)?;
+                    copied = self.unit_read(unit, "in_reference", &unit_subject(unit)?)?;
                 }
                 _ => return Err("AttributeError: producer"),
             }
             self.syn("in_alias", &use_ref, " AS ")?;
             self.ident("in_scope", &use_ref, &target.symbol.name)?;
+            if let Producer::Unit(unit) = &target.producer {
+                self.copy_columns(unit, copied)?;
+            }
             self.syn("in_close", &reference, close)?;
             self.span("relation_membership", &reference, start);
             Ok(())
@@ -12568,6 +12885,7 @@ mod row_bytes {
                 _ => return Err("ValueError: block read kind"),
             };
             self.syn(&format!("{kind}_from"), &reference, " FROM ")?;
+            let mut copied = false;
             match (&target.source, &target.producer) {
                 (Some(source), Producer::Source(bound)) => {
                     let relation = sub(&source.r#ref());
@@ -12584,14 +12902,16 @@ mod row_bytes {
                     self.syn("inline_close", &producer, ")")?;
                 }
                 (None, Producer::Unit(unit)) => {
-                    let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
                     let producer = unit_subject(unit)?;
-                    self.ident(&format!("{kind}_reference"), &producer, &symbol.name)?;
+                    copied = self.unit_read(unit, &format!("{kind}_reference"), &producer)?;
                 }
                 _ => return Err("AttributeError: producer"),
             }
             self.syn(&format!("{kind}_alias"), &use_ref, " AS ")?;
             self.ident(&format!("{kind}_scope"), &use_ref, &target.symbol.name)?;
+            if let Producer::Unit(unit) = &target.producer {
+                self.copy_columns(unit, copied)?;
+            }
             if let Some(predicate) = &value.predicate {
                 self.syn("exists_where", &reference, " WHERE ")?;
                 self.scalar(predicate, alias)?;
@@ -13581,34 +13901,38 @@ mod row_bytes {
                 Scan::Named(scan) => {
                     let reference = unit_subject(&scan.body)?;
                     let use_ref = sub(&scan.r#use.r#ref());
-                    let symbol = scan.body.symbol().ok_or("AttributeError: symbol")?;
                     self.syn("from", &reference, " FROM ")?;
-                    self.ident("cte_reference", &reference, &symbol.name)?;
+                    let copied = self.unit_read(&scan.body, "cte_reference", &reference)?;
                     self.syn("alias", &use_ref, " AS ")?;
-                    self.ident("relation_scope", &use_ref, alias)
+                    self.ident("relation_scope", &use_ref, alias)?;
+                    self.copy_columns(&scan.body, copied)
                 }
                 Scan::Join(scan) => {
                     let reference = sub(&scan.body.join.r#ref());
                     let tail = sub(&scan.tail.r#ref());
+                    let unit = Unit::Join(scan.body.clone());
                     self.syn("from", &reference, " FROM ")?;
-                    self.ident("join_reference", &reference, &scan.body.symbol.name)?;
+                    let copied = self.unit_read(&unit, "join_reference", &reference)?;
                     self.syn("alias", &tail, " AS ")?;
-                    self.ident("join_scope", &tail, alias)
+                    self.ident("join_scope", &tail, alias)?;
+                    self.copy_columns(&unit, copied)
                 }
                 Scan::Stage(scan) => {
                     let reference = sub(&scan.body.block.r#ref());
                     let block = sub(&scan.block.r#ref());
+                    let unit = Unit::Row(scan.body.clone());
                     self.syn("from", &reference, " FROM ")?;
-                    if _inline_body(&Unit::Row(scan.body.clone())) {
+                    let mut copied = false;
+                    if _inline_body(&unit) {
                         self.syn("inline_open", &reference, "(")?;
                         self.select(&scan.body)?;
                         self.syn("inline_close", &reference, ")")?;
                     } else {
-                        let symbol = scan.body.symbol.as_ref().ok_or("AttributeError: symbol")?;
-                        self.ident("stage_reference", &reference, &symbol.name)?;
+                        copied = self.unit_read(&unit, "stage_reference", &reference)?;
                     }
                     self.syn("alias", &block, " AS ")?;
-                    self.ident("stage_scope", &block, alias)
+                    self.ident("stage_scope", &block, alias)?;
+                    self.copy_columns(&unit, copied)
                 }
                 Scan::Result(_) => Err("ValueError: unknown SQL relation"),
             }
@@ -14259,18 +14583,20 @@ mod row_bytes {
                 self.ordinal(ordinal)?;
             }
             let stage = sub(&scan.body.block.r#ref());
+            let unit = Unit::Row(scan.body.clone());
             self.syn("from", &stage, " FROM ")?;
-            if _inline_body(&Unit::Row(scan.body.clone())) {
+            let mut copied = false;
+            if _inline_body(&unit) {
                 self.syn("inline_open", &stage, "(")?;
                 self.select(&scan.body)?;
                 self.syn("inline_close", &stage, ")")?;
             } else {
-                let symbol = scan.body.symbol.as_ref().ok_or("AttributeError: symbol")?;
-                self.ident("stage_reference", &stage, &symbol.name)?;
+                copied = self.unit_read(&unit, "stage_reference", &stage)?;
             }
             let boundary = sub(&scan.boundary.r#ref());
             self.syn("alias", &boundary, " AS ")?;
             self.ident("result_scope", &boundary, alias)?;
+            self.copy_columns(&unit, copied)?;
             if let Some(order) = &body.order {
                 self.syn("order_by", &sub(&order.order.r#ref()), " ORDER BY ")?;
                 for item in &order.items {
@@ -14385,6 +14711,7 @@ mod row_bytes {
                 self.syn("set_number_close", &reference, ")")?;
             }
             self.syn("from", &reference, " FROM ")?;
+            let mut copied = false;
             match &operand.producer {
                 Producer::Source(bound) => {
                     let source = operand.source.as_ref().ok_or("AttributeError: source")?;
@@ -14394,14 +14721,16 @@ mod row_bytes {
                     self.ident("set_relation", &relation, &bound.name)?;
                 }
                 Producer::Unit(producer) => {
-                    let symbol = producer.symbol().ok_or("AttributeError: symbol")?;
                     let block = unit_subject(producer)?;
-                    self.ident("set_reference", &block, &symbol.name)?;
+                    copied = self.unit_read(producer, "set_reference", &block)?;
                 }
                 Producer::Unnest(_) => return Err("AttributeError: block"),
             }
             self.syn("set_alias", &reference, " AS ")?;
             self.ident("set_scope", &reference, alias)?;
+            if let Producer::Unit(producer) = &operand.producer {
+                self.copy_columns(producer, copied)?;
+            }
             self.syn("set_operand_close", &reference, ")")
         }
 
@@ -14695,6 +15024,7 @@ mod row_bytes {
 
         fn join_relation(&mut self, item: &JoinInput) -> Check<()> {
             let reference = sub(&item.original.r#ref());
+            let mut copied = false;
             match &item.producer {
                 Producer::Unnest(_) => return self.unnest_rows(item),
                 Producer::Source(bound) => {
@@ -14709,12 +15039,15 @@ mod row_bytes {
                     self.syn("lateral_close", &reference, ")")?;
                 }
                 Producer::Unit(unit) => {
-                    let symbol = unit.symbol().ok_or("AttributeError: symbol")?;
-                    self.ident("join_reference", &reference, &symbol.name)?;
+                    copied = self.unit_read(unit, "join_reference", &reference)?
                 }
             }
             self.syn("join_alias", &reference, " AS ")?;
-            self.ident("join_scope", &reference, &item.symbol.name)
+            self.ident("join_scope", &reference, &item.symbol.name)?;
+            match &item.producer {
+                Producer::Unit(unit) => self.copy_columns(unit, copied),
+                _ => Ok(()),
+            }
         }
 
         fn join_condition(&mut self, unit: &JoinBody) -> Check<()> {
@@ -14764,7 +15097,9 @@ mod row_bytes {
                 return self.join_arm(unit, unit.kind());
             }
             let reference = sub(&unit.join.r#ref());
-            let key = unit.mysql_full_left_key().ok_or("missing FULL key")?;
+            let (port, key) = unit.mysql_full_left_key().ok_or("missing FULL key")?;
+            let marker = self.markers.get(port).cloned();
+            let key = marker.as_deref().unwrap_or(key);
             self.join_arm(unit, AuthoredJoinKind::Left)?;
             self.syn("full_union", &reference, " UNION ALL ")?;
             self.join_arm(unit, AuthoredJoinKind::Right)?;
@@ -14844,9 +15179,21 @@ mod row_bytes {
                         }
                         written += 1;
                         let scope = c.scope.as_ref().ok_or("AttributeError: scope")?;
+                        let marker = self.markers.get(&c.r#match.r#ref()).cloned();
+                        if let Some(marker) = &marker {
+                            let read = sub(&marker.terminal);
+                            self.syn("null_extension_open", &port, "IF(")?;
+                            self.ident("null_extension_scope", &port, &scope.name)?;
+                            self.syn("null_extension_qualifier", &port, ".")?;
+                            self.ident("null_extension_column", &read, &marker.name)?;
+                            self.syn("null_extension_then", &port, " IS NULL, NULL, ")?;
+                        }
                         self.ident("join_column_scope", &sub(&c.r#match.r#ref()), &scope.name)?;
                         self.syn("join_column_qualifier", &port, ".")?;
                         self.ident("join_column", &sub(&c.read.terminal), &c.read.name)?;
+                        if marker.is_some() {
+                            self.syn("null_extension_close", &port, ")")?;
+                        }
                         self.syn("alias", &port, " AS ")?;
                         self.ident("label", &port, &c.label)?;
                     }
