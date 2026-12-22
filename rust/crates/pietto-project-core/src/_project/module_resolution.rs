@@ -1039,41 +1039,44 @@ pub fn _build_project_type_source_resolution_set(
 pub fn _dependency_first_vertices(
     graph: &std::sync::Arc<crate::_project::module_graph::ProjectModuleGraph>,
 ) -> Result<Vec<std::sync::Arc<crate::_project::module_graph::ProjectModuleGraphVertex>>, PyError> {
-    let cyclic: HashSet<&Arc<ProjectModuleGraphVertex>> = graph
-        .cycles
-        .iter()
-        .flat_map(|cycle| &cycle.component.members)
-        .collect();
+    // Each import cycle is one position before those of the other modules, and is not returned.
+    // A module may import, through a facade in a cycle, a declaration of a module behind it:
+    // that module comes first.
+    let cycles = graph.cycles.len();
+    let mut index: HashMap<&Arc<ProjectModuleGraphVertex>, usize> = HashMap::new();
+    for (position, cycle) in graph.cycles.iter().enumerate() {
+        index.extend(cycle.component.members.iter().map(|m| (m, position)));
+    }
     let valid: Vec<&Arc<ProjectModuleGraphVertex>> = graph
         .vertices
         .iter()
-        .filter(|vertex| !cyclic.contains(vertex))
+        .filter(|vertex| !index.contains_key(vertex))
         .collect();
     // Python scans the vertices of `valid` in order, each step, for the first that is not
     // emitted and whose targets all are: cubic in their number. The heap gives the same order.
     let failed = || value_error("Acyclic module graph must have a dependency-first order.");
-    let index: HashMap<&Arc<ProjectModuleGraphVertex>, usize> = valid
-        .iter()
-        .enumerate()
-        .map(|(position, vertex)| (*vertex, position))
-        .collect();
-    if index.len() != valid.len() {
+    index.extend((valid.iter().enumerate()).map(|(position, vertex)| (*vertex, cycles + position)));
+    if index.len() != graph.vertices.len() {
         // Equal vertices: the scan takes one for the other and never emits both.
         return Err(failed());
     }
-    let targets: Vec<Vec<usize>> = valid
-        .iter()
-        .map(|vertex| {
-            graph
-                .outgoing(vertex)
-                .iter()
-                .filter_map(|edge| index.get(&edge.target).copied())
-                .collect()
-        })
-        .collect();
+    let mut targets: Vec<Vec<usize>> = vec![Vec::new(); cycles + valid.len()];
+    for vertex in &graph.vertices {
+        let &position = index.get(vertex).ok_or_else(failed)?;
+        let wanted = targets.get_mut(position).ok_or_else(failed)?;
+        for edge in graph.outgoing(vertex) {
+            // An edge inside a cycle is no order.
+            wanted.extend(
+                index
+                    .get(&edge.target)
+                    .filter(|&&target| target != position),
+            );
+        }
+    }
     _dependency_first_positions(&targets)
         .ok_or_else(failed)?
         .into_iter()
+        .filter_map(|position| position.checked_sub(cycles))
         .map(|position| {
             valid
                 .get(position)

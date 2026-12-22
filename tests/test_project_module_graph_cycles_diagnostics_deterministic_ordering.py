@@ -116,6 +116,70 @@ def test_an_ambiguous_export_in_an_import_cycle_reports_both_errors(
     ]
 
 
+_BEHIND_THE_CYCLE = """\
+shape S:
+    id: Int
+source s: S = postgres.table("s")
+enum E:
+    A
+type T = Int
+def f(x: Int) -> Bool:
+    return x > 0
+relationship R(a: S, b: S): a.id == b.id
+query q:
+    from s
+    select:
+        id
+table t:
+    from s
+    select:
+        id
+"""
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "shape S",
+        "source s",
+        "enum E",
+        "type T",
+        "def f",
+        "relationship R",
+        "query q",
+        "table t",
+    ),
+)
+def test_a_declaration_behind_an_import_cycle_imports_through_a_facade(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """a imports, through b, what c re-exports from d, and c is in an import
+    cycle. Only the cycle joins a to d, so a was checked before d and the
+    command crashed with a ValueError. Now the cycle is the only diagnostic."""
+
+    root = _configured_project(
+        tmp_path,
+        {
+            "a.pietto": f'from "b.pietto" import {name}\n',
+            "b.pietto": f'from "c.pietto" import {name}\nexport ({name})\n',
+            "c.pietto": (
+                'from "x.pietto" import shape X\n'
+                f'from "d.pietto" import {name}\nexport ({name})\n'
+            ),
+            "d.pietto": f"{_BEHIND_THE_CYCLE}export ({name})\n",
+            "x.pietto": (
+                f'from "c.pietto" import {name}\n'
+                "shape X:\n    id: Int\nexport (shape X)\n"
+            ),
+        },
+    )
+    assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
+    document = json.loads(capsys.readouterr().out)
+    assert [item["message"] for item in document["diagnostics"]] == [
+        "Module import cycle detected: c.pietto -> x.pietto -> c.pietto"
+    ]
+
+
 _UNKNOWN_NOPE = ("PIE-S2102", "Unknown field: nope", "c.pietto", 3)
 
 
