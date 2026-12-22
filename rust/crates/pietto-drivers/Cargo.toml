@@ -71,6 +71,6 @@ rustls = { version = "=0.23.46", optional = true, default-features = false, feat
 # The digests of the MySQL scramble and of channel binding, from the TLS provider's crypto library.
 aws-lc-rs = { version = "=1.19.0", optional = true, default-features = false, features = ["aws-lc-sys"] }
 bytes = { version = "=1.12.2", optional = true }
-fallible-iterator = { version = "=0.2.0", optional = true }
+fallible-iterator = { version = "=0.3.0", optional = true }
 rusqlite = { version = "=0.40.0", optional = true, default-features = false, features = ["bundled", "hooks", "limits"] }
 duckdb = { version = "=1.20001.0", optional = true, default-features = false, features = ["bundled", "bundled-icu", "json", "parquet", "vtab-arrow"] }
