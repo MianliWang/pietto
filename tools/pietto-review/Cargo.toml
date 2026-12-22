@@ -14,7 +14,7 @@ hmac = "=0.13.0"
 getrandom = "=0.4.4"
 pietto-cli-core = { path = "../../rust/crates/pietto-cli-core" }
 pietto-cli-text = { path = "../../rust/crates/pietto-cli-text" }
-serde = "=1.0.229"
+serde = "=1.0.230"
 serde_json = "=1.0.157"
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
 sha2 = "=0.11.3"
