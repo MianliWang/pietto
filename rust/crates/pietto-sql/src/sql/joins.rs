@@ -138,11 +138,19 @@ pub fn render_join_sql(
             }
             // The latest matching row: the declared unique of the keys and the time makes it one row.
             let alias = (target.quote)(&relation.inputs[join.target_input as usize].binding)?;
+            let time = (target.render)(&ExpressionIR::FieldRefIR(latest.clone()))?;
+            // MySQL pushes the LIMIT of the statement below an inner JOIN whose ON reads nothing of
+            // the joined row, and so counts rows that the JOIN drops. Every row passes this test. A
+            // paired form has no LIMIT.
+            let on = if kind != JoinKindIR::Inner || target.native_full || asof_beside_full {
+                "TRUE".to_owned()
+            } else {
+                format!("NULLIF({time}, {time}) IS NULL")
+            };
             lines.push(format!(
-                "{} LATERAL (SELECT * FROM {joined} WHERE {} ORDER BY {} DESC LIMIT 1) AS {alias} ON TRUE",
+                "{} LATERAL (SELECT * FROM {joined} WHERE {} ORDER BY {time} DESC LIMIT 1) AS {alias} ON {on}",
                 keyword(kind)?,
-                render_conjunction_sql(&conjuncts),
-                (target.render)(&ExpressionIR::FieldRefIR(latest.clone()))?
+                render_conjunction_sql(&conjuncts)
             ));
             continue;
         }

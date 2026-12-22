@@ -121,6 +121,34 @@ def test_contains_searches_a_literal_under_the_collation_of_the_column(
     )
 
 
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("nullif(-1.5, ratio) is None", "COALESCE(NULLIF((-1.5), `ratio`)) IS NULL"),
+        (
+            "same_value(ratio, nullif(1.0 + 0.5, ratio))",
+            "(`ratio` <=> COALESCE(NULLIF((1.0 + 0.5), `ratio`)))",
+        ),
+        (
+            'nullif(len("ab"), count) is not None',
+            "COALESCE(NULLIF(CHAR_LENGTH('ab'), `count`)) IS NOT NULL",
+        ),
+        # A literal, a value of the row and a value that is no number need no COALESCE.
+        ("nullif(1.5, ratio) is None", "NULLIF(1.5, `ratio`) IS NULL"),
+        ("nullif(ratio, -1.5) is None", "NULLIF(`ratio`, (-1.5)) IS NULL"),
+        ("nullif(-count, age) is None", "NULLIF((-`count`), `age`) IS NULL"),
+        ('nullif(lower("A"), email) is None', "NULLIF(LOWER('A'), `email`) IS NULL"),
+    ],
+)
+def test_a_nullif_of_a_computed_constant_number_is_read_through_coalesce(
+    condition: str, expected: str, tmp_path: Path
+) -> None:
+    """MySQL computes a constant once, and IS NULL of a NULLIF that compares it with a
+    number of another MySQL type then takes it for NULL in every row."""
+    sql = _where(tmp_path, condition)
+    assert sql == f"SELECT\n    `id` AS `id`\nFROM `t`\nWHERE {expected}"
+
+
 # The checker refuses each shape before any backend sees it; the backend's own
 # messages for hand-built IR are pietto-sql's handbuilt oracle records.
 ROUND_HINT = (

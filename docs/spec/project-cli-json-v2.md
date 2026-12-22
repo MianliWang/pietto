@@ -845,6 +845,16 @@ WHERE test. The key uses `full_key_scope`, `full_key_qualifier`,
 `full_key_column` and `full_key_null`. Each repeated token has its own
 range. The arms share the original logical inputs.
 
+A MySQL CROSS or INNER JOIN of a let with `capture` lines and a `limit` ends in
+` WHERE NULLIF(m.c, m.c) IS NULL` over the first column of the let, which every
+row passes ([why](../language.md#relation-blocks-in-projects)). Its additive
+`ranges` roles are the `syntax` roles `lateral_row_open` (` WHERE NULLIF(`),
+`lateral_row_qualifier`, `lateral_row_separator` and `lateral_row_close`
+(`) IS NULL`) and the `identifier` roles `lateral_row_scope` and
+`lateral_row_column`. Such a let without `limit` that selects a value from a
+field and another relation ends in the `syntax` role `every_row`
+(` LIMIT 18446744073709551615`), and its JOIN in the same test.
+
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,
 `NTILE(n)`), as MySQL returns each as `BIGINT UNSIGNED`, which a binary `+`,

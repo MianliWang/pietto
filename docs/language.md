@@ -2424,12 +2424,15 @@ query order_prices:
   whose `on` has the keys and both tests,
   `orders.ordered_at >= price.valid_from and orders.ordered_at < price.valid_to`.
 - **MySQL.** MySQL writes the same SQL with its own quotes: the `LATERAL`
-  latest row in a single file, the latest-row test in a project. In a single
-  file a `Text` key compares under the column's collation, as in any MySQL
-  JOIN, so the declared unique must hold under it (a MySQL `UNIQUE` index on
-  those columns ensures that). A single file refuses an asof JOIN in a
-  relation with a FULL JOIN, which MySQL emulates with UNION ALL
-  (PIE-B1000), except in a file that is one of seven qualified forms with
+  latest row in a single file, the latest-row test in a project. The
+  `asof inner join` of a single file, outside the seven qualified forms below,
+  adds a test of the joined time that every row passes, ``NULLIF(`price`.`valid_from`, `price`.`valid_from`) IS NULL``:
+  without one MySQL 8.4 applies a later `order by` and `limit` before the JOIN
+  drops rows. In a single file a `Text` key compares under the column's
+  collation, as in any MySQL JOIN, so the declared unique must hold under it (a
+  MySQL `UNIQUE` index on those columns ensures that). A single file refuses
+  an asof JOIN in a relation with a FULL JOIN, which MySQL emulates with UNION
+  ALL (PIE-B1000), except in a file that is one of seven qualified forms with
   changes limited to names, blank lines, whole-line comments, repeated
   spaces between words on unquoted lines, trailing whitespace, an initial
   byte order mark or CRLF line endings
@@ -3090,6 +3093,14 @@ keeps both inside that JOIN's derived relation as one more derived table over
 the let's SELECT, which carries each ORDER BY key as an extra column:
 `LATERAL (SELECT ... FROM (SELECT ... FROM (SELECT ... WHERE ...) AS t<n>) AS
 t<n> ORDER BY ... LIMIT <n>) AS m<n>`.
+
+MySQL 8.4 applies the ORDER BY and LIMIT of a later reader before a JOIN drops
+the left rows without a row of the let, unless a condition reads the let. After
+the CROSS or INNER JOIN of a let with LIMIT, MySQL SQL therefore tests its first
+column, `WHERE NULLIF(m<n>.c0, m<n>.c0) IS NULL`, which every row passes. A let
+without LIMIT needs it only where a selected value reads both a field and another
+relation, such as `known = customer_id in known_ids`: MySQL SQL then also ends
+the let in `LIMIT 18446744073709551615`, which keeps every row.
 
 A let read by `scalar`, `in` or `not in` may end in `order by` and `limit` the
 same way, on PostgreSQL only: for each outer row, duplicates included, the read
@@ -4789,6 +4800,16 @@ and a single file writes one of `Date` values as
 `CAST(CAST(NULLIF(a, b) AS CHAR) AS DATE)`: the text is exact, while a
 `CAST` of the `NULLIF` itself would read it as a number too. A MySQL
 project refuses a `nullif` of `Date` values (PIE-B1003).
+
+MySQL 8.4 computes a constant expression once, and in a condition the `IS NULL`
+of a `NULLIF` takes a first value so computed for NULL when the second is a
+number of another MySQL type. A single file therefore writes a `nullif` whose
+first value is a number computed from constants, such as `-1.5` or `len("ab")`,
+as `COALESCE(NULLIF(a, b))`, which is the same value. A project needs no such
+form, as it casts both values to one type. A single file does not yet repair a
+first value that reads such a constant through a field of an earlier table, as
+in `k = -1.5`: MySQL merges that table into the query.
+
 `in`/`not in`, `not`,
 conditional expressions, `like`/`not like` with `ESCAPE '!'`, and inclusive comparison chains
 retain their ordinary SQL NULL behavior. In a single file, a nonempty `not in` list

@@ -11756,9 +11756,13 @@ mod row_bytes {
             },
             outer: false,
             compared: Vec::new(),
+            stored: HashSet::new(),
         };
         let (last, ctes) = units.split_last().ok_or("IndexError")?;
         let extended = extended_units(units);
+        if family == "mysql" {
+            r.stored = unmerged_bodies(units);
+        }
         if !ctes.is_empty() {
             let scope = match request {
                 Some(request) => sub(&request.plan().map_err(|_| "ValueError")?.scope),
@@ -11848,6 +11852,46 @@ mod row_bytes {
         extend(&Producer::Unit(input), found);
     }
 
+    /// The LATERAL bodies that MySQL keeps as tables of their own although the let has no LIMIT: a
+    /// column of them holds a field and the read of another relation. MySQL pushes conditions into
+    /// such a table, out of the sight of its JOIN, unless it has a LIMIT.
+    fn unmerged_bodies(units: &[Unit]) -> HashSet<Unit> {
+        let mut found = HashSet::new();
+        for unit in units {
+            let Unit::Join(join) = unit else { continue };
+            let Producer::Unit(body) = &join.inputs.1.producer else {
+                continue;
+            };
+            let limit = matches!(body, Unit::Result(result) if result.limit.is_some());
+            if !_inline_body(body) || limit {
+                continue;
+            }
+            let mut level = Some(body.clone());
+            while let Some(unit) = level {
+                if let Unit::Row(row) = &unit {
+                    for column in &row.columns {
+                        let RowColumn::Value(column) = column else {
+                            continue;
+                        };
+                        let (mut field, mut read) = (false, false);
+                        for node in rows::rendered_value_nodes(&column.value) {
+                            read |= matches!(node, RowValue::SQLBlockRead(_));
+                            field |= matches!(
+                                node,
+                                RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_)
+                            );
+                        }
+                        if field && read {
+                            found.insert(body.clone());
+                        }
+                    }
+                }
+                level = _inline_reads(&unit).map(Unit::Row);
+            }
+        }
+        found
+    }
+
     struct RowBytes<'a> {
         ast: &'a Ast,
         family: &'a str,
@@ -11858,6 +11902,8 @@ mod row_bytes {
         /// membership tests of such a condition, which must compare with 1.
         outer: bool,
         compared: Vec<Arc<SQLBlockRead>>,
+        /// The units that end in a LIMIT which keeps every row.
+        stored: HashSet<Unit>,
     }
 
     impl RowBytes<'_> {
@@ -11958,14 +12004,18 @@ mod row_bytes {
                 Unit::Set(u) => self.set_select(u),
                 Unit::Values(u) => self.values_select(u),
                 Unit::Row(u) => self.select(u),
+            }?;
+            if self.stored.contains(unit) {
+                let limit = " LIMIT 18446744073709551615";
+                self.syn("every_row", &unit_subject(unit)?, limit)?;
             }
+            Ok(())
         }
 
         /// An inline producer: `result_select` of a result body, else `select`.
         fn inline_select(&mut self, unit: &Unit) -> Check<()> {
             match unit {
-                Unit::Result(u) => self.result_select(u),
-                Unit::Row(u) => self.select(u),
+                Unit::Result(_) | Unit::Row(_) => self.unit_select(unit),
                 _ => Err("AttributeError: scan"),
             }
         }
@@ -14413,6 +14463,41 @@ mod row_bytes {
             self.syn("full_key_null", &reference, " IS NULL")
         }
 
+        /// A CROSS or INNER JOIN reads a column of a LATERAL body that MySQL keeps: else a LIMIT
+        /// above the JOIN, which MySQL pushes below it, counts left rows without a pair.
+        /// `NULLIF(x, x)` is NULL for every x.
+        fn lateral_row(&mut self, unit: &JoinBody) -> Check<()> {
+            let right = &unit.inputs.1;
+            let kept = match &right.producer {
+                Producer::Unit(body) if _inline_body(body) => {
+                    self.stored.contains(body)
+                        || matches!(body, Unit::Result(result) if result.limit.is_some())
+                }
+                _ => false,
+            };
+            let pairs = matches!(
+                unit.kind(),
+                AuthoredJoinKind::Cross | AuthoredJoinKind::Inner
+            );
+            if self.family != "mysql" || !kept || !pairs {
+                return Ok(());
+            }
+            let Some(ReadColumn::StageColumn(column)) = right.columns.first() else {
+                return Err("AttributeError: LATERAL column");
+            };
+            let reference = sub(&unit.join.r#ref());
+            let terminal = sub(&column.terminal);
+            self.syn("lateral_row_open", &reference, " WHERE NULLIF(")?;
+            self.ident("lateral_row_scope", &reference, &right.symbol.name)?;
+            self.syn("lateral_row_qualifier", &reference, ".")?;
+            self.ident("lateral_row_column", &terminal, &column.name)?;
+            self.syn("lateral_row_separator", &reference, ", ")?;
+            self.ident("lateral_row_scope", &reference, &right.symbol.name)?;
+            self.syn("lateral_row_qualifier", &reference, ".")?;
+            self.ident("lateral_row_column", &terminal, &column.name)?;
+            self.syn("lateral_row_close", &reference, ") IS NULL")
+        }
+
         fn join_arm(&mut self, unit: &JoinBody, kind: AuthoredJoinKind) -> Check<()> {
             let reference = sub(&unit.join.r#ref());
             let (left, right) = &unit.inputs;
@@ -14474,7 +14559,7 @@ mod row_bytes {
                     self.join_condition(unit)?;
                 }
                 self.outer = inside;
-                return Ok(());
+                return self.lateral_row(unit);
             };
             let (open, close) = match (membership, std::mem::take(&mut self.outer)) {
                 ("exists", true) => (" WHERE (EXISTS (", ") = 1)"),

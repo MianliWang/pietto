@@ -79,10 +79,14 @@ def test_swapped_asof_tests_keep_the_latest_matching_price(
             )
             assert single.code == 0, single.err
             assert _for(dialect, f"{kind.upper()} JOIN LATERAL") in single.text
-            assert (
-                _for(dialect, 'ORDER BY "price"."valid_from" DESC LIMIT 1')
-                in single.text
+            # MySQL loses rows under a LIMIT unless an inner JOIN's ON reads the latest row.
+            on = (
+                "NULLIF(`price`.`valid_from`, `price`.`valid_from`) IS NULL"
+                if (dialect, kind) == ("mysql", "inner")
+                else "TRUE"
             )
+            latest = 'ORDER BY "price"."valid_from" DESC LIMIT 1) AS "price" ON '
+            assert f"{_for(dialect, latest)}{on}" in single.text
 
             project = cli_public.run(
                 "emit-sql",

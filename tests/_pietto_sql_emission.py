@@ -16044,6 +16044,7 @@ def _decode_fixed_public(document, limits):
             producer = lexical[cursor][0]["subject"]
             _need(producer["kind"] == "join_input", "LATERAL input subject kind")
             take("syntax", "lateral_open", "LATERAL (", producer)
+            begin = cursor
             block = lexical[cursor][0]["subject"]
             _need(
                 block["kind"] in {"select_block", "result_boundary"},
@@ -16064,6 +16065,10 @@ def _decode_fixed_public(document, limits):
             generated = row_generated[mark:]
             del row_generated[mark:]
             _need(capture_frames.pop() is frame)
+            kept = lexical[cursor - 1][0]["role"] == "limit_value"
+            if family == "mysql" and not kept and mixes_a_read(lexical[begin:cursor]):
+                take("syntax", "every_row", " LIMIT 18446744073709551615", block)
+                kept = True
             take("syntax", "lateral_close", ")", producer)
             columns = [
                 {**column, "nulled": column.get("nulled", False)}
@@ -16075,6 +16080,7 @@ def _decode_fixed_public(document, limits):
                 "index": None,
                 "body": body,
                 "generated": generated,
+                "kept": kept,
             }
         else:
             _need(role == "join_reference", "JOIN input relation role")
@@ -16265,6 +16271,36 @@ def _decode_fixed_public(document, limits):
         )
         take("syntax", "full_key_null", " IS NULL", join_ref)
 
+    def mixes_a_read(tokens):
+        """Whether a column holds a field and a subquery: MySQL merges a LATERAL body
+        without LIMIT into its JOIN, conditions and all, but not one with such a column."""
+        item: set[str] | None = None
+        for interval, _ in tokens:
+            role = interval["role"]
+            if role in {"select", "separator"}:
+                item = set()
+            elif role == "from":
+                item = None
+            elif item is not None:
+                item.add(role)
+                reads = item & {"exists_open", "in_open", "scalar_open"}
+                if reads and item & {"value_scope", "capture_scope"}:
+                    return True
+        return False
+
+    def lateral_row(join_ref, right):
+        """MySQL pushes a LIMIT above this JOIN below it unless a condition reads the
+        LATERAL body that it keeps: ``NULLIF(c, c) IS NULL`` holds for each row."""
+        if not right.get("kept"):
+            return
+        column = right["columns"][0]
+        take("syntax", "lateral_row_open", " WHERE NULLIF(", join_ref)
+        for role, text in (("separator", ", "), ("close", ") IS NULL")):
+            take("identifier", "lateral_row_scope", right["alias"], join_ref)
+            take("syntax", "lateral_row_qualifier", ".", join_ref)
+            take("identifier", "lateral_row_column", column["name"], column["terminal"])
+            take("syntax", f"lateral_row_{role}", text, join_ref)
+
     def join_select(join_ref, header, header_names):
         """One JOIN occurrence's own generated SELECT, independently reconciled."""
         arm_start, range_start = cursor, len(expected_ranges)
@@ -16364,6 +16400,8 @@ def _decode_fixed_public(document, limits):
                         join_ref, arm_start, range_start, left, equalities, predicate
                     )
                     kind = "full"
+            if family == "mysql" and kind in {"cross", "inner"}:
+                lateral_row(join_ref, right)
         else:
             token_event, token = take("syntax", "membership_open", subject=join_ref)
             compared = token in {" WHERE (EXISTS (", " WHERE NOT (EXISTS ("}

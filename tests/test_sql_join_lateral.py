@@ -153,6 +153,69 @@ def _top_k(tmp_path: Path, target: str, kind: str, policy="bind_safe_literals"):
     )
 
 
+# MySQL counts the left rows that a CROSS or INNER JOIN drops against a LIMIT above it,
+# unless a condition reads the right input. It merges a let into its JOIN, conditions and
+# all, but one with LIMIT and one with a column that reads a relation beside a field: the
+# JOIN of these tests a column, and the second needs a LIMIT to keep conditions out of it.
+ROW_TEST = " WHERE NULLIF(`m1`.`c0`, `m1`.`c0`) IS NULL"
+EVERY_ROW = " LIMIT 18446744073709551615) AS `m1`"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("kind", TOP_K_SHAPES)
+@pytest.mark.parametrize(
+    ("value", "limit", "kept", "every"),
+    [
+        ("rhs.key", True, True, False),
+        ("rhs.key", False, False, False),
+        ("exists known", False, False, False),
+        ("rhs.key in known", False, True, True),
+        ("rhs.key if exists known else 1", False, True, True),
+        ("rhs.key in known", True, True, False),
+    ],
+)
+def test_a_mysql_join_tests_a_row_of_a_let_that_mysql_keeps_apart(
+    tmp_path: Path,
+    target: str,
+    kind: str,
+    value: str,
+    limit: bool,
+    kept: bool,
+    every: bool,
+) -> None:
+    body = TOP_K_SHAPES[kind].replace("v = rhs.key\n", f"v = {value}\n")
+    if not limit:
+        body = body.replace("        limit 2\n", "")
+    known = "table known:\n    from lhs\n    select id\n"
+    item = probe.join_witness(target, known + body)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = json.loads(raw)
+    assert document["status"] == "VERIFIED", document
+    mysql = target == "mysql"
+    assert document["sql"].count(EVERY_ROW) == (mysql and every)
+    assert document["sql"].count(f"{ROW_TEST})") == (mysql and kept and kind != "left")
+    assert probe.decode_public(raw) == document
+
+
+def test_the_replay_refuses_a_mysql_join_without_its_row_test(tmp_path: Path) -> None:
+    _, raw = _top_k(tmp_path, "mysql", "cross")
+    document = json.loads(raw)
+    tokens = [r for r in document["ranges"] if r["role"].startswith("lateral_row_")]
+    start, end = tokens[0]["start"], tokens[-1]["end"]
+    sql = document["sql"].encode()
+    assert sql[start:end].decode() == ROW_TEST
+    document["sql"] = (sql[:start] + sql[end:]).decode()
+    document["ranges"] = [
+        {**r, **{k: r[k] - (end - start) for k in ("start", "end") if r[k] >= end}}
+        for r in document["ranges"]
+        if r not in tokens
+    ]
+    with pytest.raises(ValueError):
+        probe.decode_public(probe.encoded(document))
+
+
 # Phase70 S11 x S12/S13: a let joined LATERAL reads the entry query's header
 # like any other let of it, also when it ends in ORDER BY and LIMIT (a top-k
 # per left row) and in the ON of a LEFT join. Each read renders where it is

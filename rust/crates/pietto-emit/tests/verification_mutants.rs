@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pietto_emit::_project::project_sql_emission::EmissionArtifact;
 use pietto_emit::_project::project_sql_emission_ast::GeneratedRequirement;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
@@ -211,12 +212,9 @@ fn row_verifiers_refuse_the_oracle_mutants() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A MySQL outer JOIN's ON with an existence test as the renderer writes it verifies; the same
-/// statement with the bare test, each later token moved, does not.
-#[test]
-#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
-fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("verification_outer_existence");
+/// The VERIFIED artifact of `result` in a MySQL project of the tables `rows` and `others`.
+fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
     let source = |name: &str| {
@@ -229,13 +227,15 @@ fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
         source("rows"),
         source("others")
     );
-    let main = "shape Row:\n    id: Int\nsource rows: Row = mysql.table(\"rows\")\nsource others: Row = mysql.table(\"others\")\nquery result:\n    from rows\n    let o = others\n    left join o on o.id == rows.id and any(e.id == o.id for e in rows)\n    select id = rows.id, other = o.id\n";
+    let main = format!(
+        "shape Row:\n    id: Int\nsource rows: Row = mysql.table(\"rows\")\nsource others: Row = mysql.table(\"others\")\n{query}"
+    );
     for (file, text) in [
         (
             "pietto.toml",
             "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
         ),
-        ("main.pietto", main),
+        ("main.pietto", &main),
         ("contract.json", &contract),
     ] {
         std::fs::write(root.join(file), text).expect("file");
@@ -250,35 +250,40 @@ fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
     else {
         panic!("not an emission outcome")
     };
-    let base = (outcome.artifact.as_ref())
-        .and_then(|artifact| artifact.base())
-        .expect("VERIFIED");
+    outcome.artifact.clone().expect("VERIFIED")
+}
+
+/// Whether the statement verifies once each of `edits`, the last one first, puts its text in the
+/// place of the tokens from one role to another. Tokens without text are gone; the others move.
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn verifies_edited(artifact: &dyn EmissionArtifact, edits: &[(&str, &str, &str, &str)]) -> bool {
+    let base = artifact.base().expect("base");
     let (ast, rendered) = (&*base.arena, &base.rendered);
     assert!(verify_row_bytes(ast, &base.ast, rendered).expect("verdict"));
     let mut sql = rendered.sql.clone();
     let mut cuts = Vec::new();
-    for (role, form, bare) in [
-        ("exists_close", ") = 1)", ")"),
-        ("exists_open", "(EXISTS (", "EXISTS ("),
-    ] {
-        let event = (rendered.events.iter())
-            .find(|event| event.role == role)
-            .expect(role);
+    for (first, last, form, text) in edits {
+        let event = |role: &str| rendered.events.iter().find(|event| event.role == role);
+        let (first, last) = (event(first).expect(first), event(last).expect(last));
         let range =
-            usize::try_from(event.start).expect("start")..usize::try_from(event.end).expect("end");
-        let written: Vec<u8> = sql.splice(range, bare.bytes()).collect();
+            usize::try_from(first.start).expect("start")..usize::try_from(last.end).expect("end");
+        let written: Vec<u8> = sql.splice(range, text.bytes()).collect();
         assert_eq!(written, form.as_bytes());
-        cuts.push((
-            event.end,
-            i64::try_from(form.len() - bare.len()).expect("cut"),
-        ));
+        let cut = i64::try_from(form.len() - text.len()).expect("cut");
+        cuts.push((first.start, last.end, cut));
     }
     let moved = |events: &[Arc<RenderingEvent>]| {
         let at = |offset: i64| {
-            let cut = |(end, length): &(i64, i64)| if offset >= *end { *length } else { 0 };
+            let cut = |(_, end, length): &(i64, i64, i64)| if offset >= *end { *length } else { 0 };
             offset - cuts.iter().map(cut).sum::<i64>()
         };
+        let gone = |event: &RenderingEvent| {
+            (cuts.iter()).any(|(start, end, cut)| {
+                end - start == *cut && event.start >= *start && event.end <= *end
+            })
+        };
         (events.iter())
+            .filter(|event| !gone(event))
             .map(|event| {
                 Arc::new(RenderingEvent {
                     kind: event.kind.clone(),
@@ -291,13 +296,40 @@ fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
             })
             .collect::<Vec<_>>()
     };
-    let bare = RenderedSQL {
+    let edited = RenderedSQL {
         ast: base.ast.clone(),
         sql,
         events: moved(&rendered.events),
         expression_ranges: moved(&rendered.expression_ranges),
     };
-    assert!(!verify_row_bytes(ast, &base.ast, &bare).expect("verdict"));
+    verify_row_bytes(ast, &base.ast, &edited).expect("verdict")
+}
+
+/// A MySQL outer JOIN's ON with an existence test as the renderer writes it verifies; the same
+/// statement with the bare test, each later token moved, does not.
+#[test]
+fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
+    let artifact = mysql_result(
+        "verification_outer_existence",
+        "query result:\n    from rows\n    let o = others\n    left join o on o.id == rows.id and any(e.id == o.id for e in rows)\n    select id = rows.id, other = o.id\n",
+    );
+    let edits = [
+        ("exists_close", "exists_close", ") = 1)", ")"),
+        ("exists_open", "exists_open", "(EXISTS (", "EXISTS ("),
+    ];
+    assert!(!verifies_edited(&*artifact, &edits));
+}
+
+/// A MySQL CROSS JOIN of a let with LIMIT verifies with the test of its row, and not without it.
+#[test]
+fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
+    let artifact = mysql_result(
+        "verification_lateral_row",
+        "query result:\n    let last:\n        capture rows\n        from others\n        where others.id == rows.id\n        select id\n        limit 1\n    from rows\n    let o = last\n    cross join o\n    select id = rows.id, other = o.id\n",
+    );
+    let test = " WHERE NULLIF(`m1`.`c0`, `m1`.`c0`) IS NULL";
+    let edits = [("lateral_row_open", "lateral_row_close", test, "")];
+    assert!(!verifies_edited(&*artifact, &edits));
 }
 
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with

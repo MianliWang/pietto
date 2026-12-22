@@ -1300,6 +1300,11 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                     format!("CAST(CAST(NULLIF({first}, {second}) AS CHAR) AS DATETIME(6))")
                 }
                 Some("Date") => format!("CAST(CAST(NULLIF({first}, {second}) AS CHAR) AS DATE)"),
+                // Where the numbers have two MySQL types, `IS NULL` of this NULLIF takes a constant
+                // that MySQL computes once for NULL. COALESCE reads the value instead.
+                Some("Int" | "Float") if is_computed_once(&expression.arguments[0]) => {
+                    format!("COALESCE(NULLIF({first}, {second}))")
+                }
                 _ => format!("NULLIF({first}, {second})"),
             }
         }
@@ -1350,6 +1355,22 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         ),
         _ => return Err(unsupported()),
     })
+}
+
+/// Whether MySQL computes an expression once for all rows: it reads none, and is no bare literal.
+fn is_computed_once(expression: &ExpressionIR) -> bool {
+    !matches!(expression, ExpressionIR::LiteralIR(_))
+        && !_ir_nodes(vec![expression.clone()]).iter().any(|node| {
+            matches!(
+                node,
+                ExpressionIR::FieldRefIR(_)
+                    | ExpressionIR::AnyFieldIR(_)
+                    | ExpressionIR::ExistsIR(_)
+                    | ExpressionIR::AggregateCallIR(_)
+                    | ExpressionIR::AggregateWindowCallIR(_)
+                    | ExpressionIR::WindowCallIR(_)
+            )
+        })
 }
 
 /// Whether a Text value has a column's collation on MySQL.

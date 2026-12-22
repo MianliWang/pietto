@@ -31,7 +31,7 @@ use crate::_project::project_sql_emission_aggregation::{
     self as grouping, AggregateStage, AggregateValueColumn, StageKey,
 };
 use crate::_project::project_sql_emission_ast::{
-    Producer, RowBody, RowColumn, Scan, Unit, inline_body, unit_column,
+    Producer, RowBody, RowColumn, Scan, Unit, inline_body, inline_chain, unit_column,
 };
 use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
@@ -51,6 +51,7 @@ use crate::_project::project_sql_emission_values::{self as valuing, ValuesBody};
 use crate::_project::project_sql_emission_windows::{
     self as windowing, WindowColumn, WindowSpecification, WindowStage,
 };
+use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
 
 /// A raised Python exception (`SQLSizeLimit`, `ValueError`, ...).
@@ -395,6 +396,8 @@ pub struct _Writer<'a> {
     outer: bool,
     /// The existence and membership tests of such a condition that compare with 1.
     compared: Vec<Arc<SQLBlockRead>>,
+    /// The units that a LIMIT keeps MySQL from pushing conditions into.
+    stored: HashSet<Unit>,
 }
 
 impl<'a> _Writer<'a> {
@@ -449,6 +452,7 @@ impl<'a> _Writer<'a> {
             clock_reads: 0,
             outer: false,
             compared: Vec::new(),
+            stored: HashSet::new(),
         }
     }
 
@@ -3062,7 +3066,16 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
         Unit::Set(unit) => _set_select(w, unit),
         Unit::Values(unit) => _values_select(w, unit),
         Unit::Row(unit) => _row_select(w, unit),
+    }?;
+    if w.stored.contains(unit) {
+        // MySQL's largest LIMIT keeps every row, and MySQL merges no relation with a LIMIT.
+        w.syntax(
+            " LIMIT 18446744073709551615",
+            "every_row",
+            &unit_subject(unit)?,
+        )?;
     }
+    Ok(())
 }
 
 fn unit_subject(unit: &Unit) -> Raises<Subject> {
@@ -3124,16 +3137,60 @@ fn nullable_units(units: &[Unit]) -> HashSet<Unit> {
     found
 }
 
+/// The LATERAL bodies without LIMIT that MySQL does not merge into their JOIN, as a column reads
+/// both a field and a subquery. It pushes the conditions of a reader into them.
+fn unmerged_lets(units: &[Unit]) -> HashSet<Unit> {
+    let mixed = |column: &RowColumn| {
+        let RowColumn::Value(column) = column else {
+            return false;
+        };
+        let nodes = rows::rendered_value_nodes(&column.value);
+        let has = |wanted: fn(&RowValue) -> bool| nodes.iter().any(wanted);
+        has(|node| matches!(node, RowValue::SQLBlockRead(_)))
+            && has(|node| {
+                matches!(
+                    node,
+                    RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_)
+                )
+            })
+    };
+    (units.iter())
+        .filter_map(|unit| match unit {
+            Unit::Join(join) => lateral_body(join),
+            _ => None,
+        })
+        .filter(|body| {
+            let levels = inline_chain(body);
+            !limited(body)
+                && (levels.iter())
+                    .any(|unit| matches!(unit, Unit::Row(u) if u.columns.iter().any(mixed)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The let body that a JOIN reads LATERAL.
+fn lateral_body(join: &JoinBody) -> Option<&Unit> {
+    match &join.inputs.1.producer {
+        Producer::Unit(unit) if inline_body(unit) => Some(unit),
+        _ => None,
+    }
+}
+
+fn limited(unit: &Unit) -> bool {
+    matches!(unit, Unit::Result(body) if body.limit.is_some())
+}
+
 /// The ordered CTE units, then the selected body, under one `WITH`.
 fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     let (final_body, cte_units) = units
         .split_last()
         .ok_or_else(|| unrenderable("empty query"))?;
-    let nullable = if w.family() == "mysql" {
-        nullable_units(units)
-    } else {
-        HashSet::new()
-    };
+    let mut nullable = HashSet::new();
+    if w.family() == "mysql" {
+        nullable = nullable_units(units);
+        w.stored = unmerged_lets(units);
+    }
     if !cte_units.is_empty() {
         let scope = w.scope()?;
         w.syntax("WITH ", "with", &scope)?;
@@ -3350,6 +3407,33 @@ pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
     w.syntax(" IS NULL", "full_key_null", &reference)
 }
 
+/// MySQL pushes a LIMIT above a CROSS or INNER JOIN into the sort of its left input, and so counts
+/// the left rows that the JOIN drops, unless a condition reads the right input. It keeps the
+/// conditions of some lets inside: their JOIN tests a column of the let, and each row passes.
+fn lateral_row(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    let apart = lateral_body(unit).is_some_and(|body| limited(body) || w.stored.contains(body));
+    if w.family() != "mysql" || unit.kind() == AuthoredJoinKind::Left || !apart {
+        return Ok(());
+    }
+    let right = &unit.inputs.1;
+    let Some(StageColumnOrNestedRead::StageColumn(column)) = right.columns.first() else {
+        return Err(unrenderable("LATERAL column"));
+    };
+    let reference = Subject::from(&unit.join.r#ref());
+    w.syntax(" WHERE NULLIF(", "lateral_row_open", &reference)?;
+    for (text, role) in [
+        (", ", "lateral_row_separator"),
+        (") IS NULL", "lateral_row_close"),
+    ] {
+        w.identifier(&right.symbol.name, "lateral_row_scope", &reference)?;
+        w.syntax(".", "lateral_row_qualifier", &reference)?;
+        let terminal = Subject::from(&column.terminal);
+        w.identifier(&column.name, "lateral_row_column", &terminal)?;
+        w.syntax(text, role, &reference)?;
+    }
+    Ok(())
+}
+
 fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Raises<()> {
     let reference = Subject::from(&unit.join.r#ref());
     let (left, right) = &unit.inputs;
@@ -3416,7 +3500,7 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
             _join_condition(w, unit)?;
         }
         w.outer = nullable;
-        return Ok(());
+        return lateral_row(w, unit);
     };
     // The test of a semi or anti JOIN; its own condition stands in the subquery.
     let compared = std::mem::take(&mut w.outer);
