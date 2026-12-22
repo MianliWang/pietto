@@ -1037,7 +1037,10 @@ MySQL a single-file GROUP BY that groups a Float together with a wide Text key
 can put `-0.0` and `0.0` in different groups (observed on MySQL 8.4.12 beside
 a `VARCHAR(1000)` or wider key; a `VARCHAR(64)` key merged them). Project
 emission refuses those MySQL forms instead (see
-[project SQL emission](project-package.md#project-sql-emission)).
+[project SQL emission](project-package.md#project-sql-emission)). In both
+modes a MySQL session that sets `internal_tmp_mem_storage_engine` to `MEMORY`,
+which is not the default, keeps `-0.0` and `0.0` apart in GROUP BY, DISTINCT
+and tests such as `x in r`.
 
 MySQL plans its own joins and semijoins for a Float `==` whose two operands
 read rows, and a materialized semijoin beside a `VARCHAR(1000)` key returned
