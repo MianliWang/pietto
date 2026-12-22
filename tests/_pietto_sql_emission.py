@@ -8494,6 +8494,12 @@ def _decode_fixed_public(document, limits):
     specialized = [False]
     call_argument_depth = [0]
     any_frames: list[dict[str, Any]] = []
+    # The existence and membership tests read as compared with 1; each condition with
+    # its tests, those compared, its CTE and whether an outer JOIN's ON holds it.
+    compared_tests: list[dict[str, Any]] = []
+    conditions: list[tuple[Any, Any, str | None, bool]] = []
+    condition_cte: list[str | None] = [None]
+    outer_on = [False]
 
     def inline_read(producer):
         """A let with capture lines read inline: its parsed final body and its
@@ -8506,6 +8512,9 @@ def _decode_fixed_public(document, limits):
             inline_owners.append(next_row_definition())
             capture_frames.append(projection_frame)
         take("syntax", "inline_open", "(", producer)
+        # The conditions of a subquery are in no JOIN of the block that reads it.
+        held = condition_cte[0], outer_on[0]
+        condition_cte[0], outer_on[0] = None, False
         mark, outer_block = len(row_generated), row_block[0]
         body = (
             result_select(producer, False, None, inline=True)
@@ -8513,6 +8522,7 @@ def _decode_fixed_public(document, limits):
             else row_select(producer, False, None, inline=True)
         )
         row_block[0] = outer_block
+        condition_cte[0], outer_on[0] = held
         inline = row_generated[mark:]
         del row_generated[mark:]
         take("syntax", "inline_close", ")", producer)
@@ -8998,6 +9008,82 @@ def _decode_fixed_public(document, limits):
                     "shared expression structure",
                 )
         return node
+
+    def semijoins(node, negated=False):
+        """The tests of a subquery that are conjuncts of a condition, each NOT pushed in:
+        MySQL makes a semijoin or an antijoin of each, with wrong rows inside an outer
+        JOIN."""
+        if node["kind"] in {"exists", "relation_membership"}:
+            return [node["expression"]]
+        if node["kind"] == "not":
+            return semijoins(node["operands"][0], not negated)
+        if node["kind"] == "logical" and node["operator"] == (
+            " OR " if negated else " AND "
+        ):
+            return [
+                test for item in node["operands"] for test in semijoins(item, negated)
+            ]
+        return []
+
+    def condition_parse(block, port_kind="stage_port"):
+        """The condition of an ON or a WHERE."""
+        node = row_parse(block, port_kind)
+        conditions.append(
+            (semijoins(node), [*compared_tests], condition_cte[0], outer_on[0])
+        )
+        compared_tests.clear()
+        return node
+
+    def extended_ctes():
+        """The CTEs whose rows an outer JOIN NULL-extends once MySQL has merged each
+        CTE that it can: one without UNION ALL, grouping, window, DISTINCT or LIMIT."""
+        units: dict[str, dict[str, Any]] = {}
+        # What stands before the first CTE, as in a statement without one, is no CTE.
+        unit: dict[str, Any] = {
+            "kind": None,
+            "whole": set(),
+            "side": 0,
+            "reads": ([], []),
+        }
+        for interval, text in lexical:
+            role = interval["role"]
+            if role == "cte_name":
+                unit = units[text] = {"kind": None, "whole": set(), "side": 0}
+                unit["reads"] = ([], [])
+            elif role == "with_body":
+                break
+            elif role == "join_kind" and unit["kind"] != "FULL":
+                unit["kind"], unit["side"] = text.split()[0], 1
+            elif role == "membership_open" and text.startswith(" WHERE"):
+                unit["side"] = None
+            elif role in {"lateral_open", "lateral_close"}:
+                unit["side"] = 2 if role == "lateral_open" else 1
+            elif role.endswith("_reference") and unit["side"] is not None:
+                if not role.startswith(("exists", "in", "scalar")):
+                    unit["reads"][unit["side"] > 0].append(text)
+            elif role == "full_union":
+                unit["kind"] = "FULL"
+                unit["whole"].add(0)
+            elif role in {"group_by", "distinct", "limit"} or role.startswith(
+                ("aggregate_", "window_", "set_", "values")
+            ):
+                unit["whole"].add(unit["side"])
+        pending = []
+        for unit in units.values():
+            # A LATERAL body that stays a table of its own hides what it reads.
+            right = [] if 2 in unit["whole"] else unit["reads"][1]
+            unit["reads"] = (unit["reads"][0], right)
+            if unit["kind"] in {"RIGHT", "FULL"}:
+                pending += unit["reads"][0]
+            if unit["kind"] in {"LEFT", "FULL"}:
+                pending += right
+        found = set()
+        while pending:
+            name = pending.pop()
+            if name not in found and not units[name]["whole"] - {2}:
+                found.add(name)
+                pending += [*units[name]["reads"][0], *units[name]["reads"][1]]
+        return found
 
     def _row_parse(block, port_kind="stage_port", repeated=False):
         """Parse one admitted value; a matching scope reads pre-match JOIN ports."""
@@ -9573,7 +9659,9 @@ def _decode_fixed_public(document, limits):
         if role == "exists_open":
             # An existence read of one complete named producer terminal; a
             # physical source target is not part of this grammar.
-            take("syntax", "exists_open", "EXISTS (", original)
+            _, opening = take("syntax", "exists_open", subject=original)
+            compared = opening == "(EXISTS ("
+            _need(compared or opening == "EXISTS (", "existence read spelling")
             take("syntax", "exists_select", "SELECT ", original)
             take("literal", "exists_sentinel", "1", original)
             take("syntax", "exists_from", " FROM ", original)
@@ -9640,14 +9728,17 @@ def _decode_fixed_public(document, limits):
                         "port_kind": "source_port" if scan else "result_port",
                     }
                 )
-                predicate = row_parse(block)
+                predicate = row_parse(block, port_kind)
                 any_frames.pop()
                 correlated = {"scan": scan, "predicate": predicate}
             _need(
                 scan is None or correlated is not None,
                 "a source read by an existence value is correlated",
             )
-            closed, _ = take("syntax", "exists_close", ")", original)
+            closing = ") = 1)" if compared else ")"
+            closed, _ = take("syntax", "exists_close", closing, original)
+            if compared:
+                compared_tests.append(original)
             expected_ranges.append(("exists", original, start, closed["end"]))
             return {
                 "kind": "exists",
@@ -9702,7 +9793,9 @@ def _decode_fixed_public(document, limits):
             # Phase70 S09: a three-valued membership in the one column of one
             # complete named producer terminal; a source target is not part of
             # this independent grammar.
-            take("syntax", "in_open", "(", original)
+            _, opening = take("syntax", "in_open", subject=original)
+            compared = opening == "(("
+            _need(compared or opening == "(", "membership read opening")
             operand = row_parse(block, port_kind)
             _, token = take("syntax", "in_operator", subject=original)
             _need(token in {" IN (", " NOT IN ("}, "membership read spelling")
@@ -9736,7 +9829,10 @@ def _decode_fixed_public(document, limits):
             take("syntax", "in_alias", " AS ", use)
             _, alias = take("identifier", "in_scope", subject=use)
             _need(alias == scope, "membership read scope")
-            closed, _ = take("syntax", "in_close", "))", original)
+            closing = ")) = 1)" if compared else "))"
+            closed, _ = take("syntax", "in_close", closing, original)
+            if compared:
+                compared_tests.append(original)
             expected_ranges.append(
                 ("relation_membership", original, start, closed["end"])
             )
@@ -14083,7 +14179,7 @@ def _decode_fixed_public(document, limits):
             outer_having = having_context[0]
             having_context[0] = (predicate, owner) if satisfying else None
             predicate_start = lexical[cursor][0]["start"]
-            parsed_predicate = row_parse(block)
+            parsed_predicate = condition_parse(block)
             if satisfying:
                 root_reference = node_expression(parsed_predicate)
                 if root_reference is not None and not within(
@@ -16056,9 +16152,9 @@ def _decode_fixed_public(document, limits):
         if equalities:
             if peek() == "condition_separator":
                 take("syntax", "condition_separator", " AND ")
-                predicate = row_parse(owner, "join_port")
+                predicate = condition_parse(owner, "join_port")
         else:
-            predicate = row_parse(owner, "join_port")
+            predicate = condition_parse(owner, "join_port")
         _need(
             bool(equalities) or predicate is not None,
             "an emitted JOIN condition needs one component",
@@ -16245,6 +16341,8 @@ def _decode_fixed_public(document, limits):
             _need(token in NATIVE_JOIN_KINDS, "native JOIN kind spelling")
             kind = NATIVE_JOIN_KINDS[token]
             _need(kind != "full" or family == "postgres", "native FULL target")
+            # MySQL merges the WHERE of a LATERAL input into the ON of its LEFT JOIN.
+            outer_on[0] = family == "mysql" and kind in {"left", "right"}
             right = join_relation(
                 "right", left if kind in {"cross", "inner", "left"} else None
             )
@@ -16259,6 +16357,7 @@ def _decode_fixed_public(document, limits):
                 equalities, predicate, scopes = join_condition(
                     (left, right), join_ref, join_ref
                 )
+                outer_on[0] = False
                 if peek() == "full_union":
                     _need(family == "mysql" and kind == "left")
                     full_orphans(
@@ -16267,12 +16366,19 @@ def _decode_fixed_public(document, limits):
                     kind = "full"
         else:
             token_event, token = take("syntax", "membership_open", subject=join_ref)
+            compared = token in {" WHERE (EXISTS (", " WHERE NOT (EXISTS ("}
             _need(
-                token in {" WHERE EXISTS (", " WHERE NOT EXISTS ("},
+                compared or token in {" WHERE EXISTS (", " WHERE NOT EXISTS ("},
                 "membership wrapper spelling",
             )
-            membership = "exists" if token == " WHERE EXISTS (" else "not_exists"
+            membership = "not_exists" if "NOT" in token else "exists"
             kind = "semi" if membership == "exists" else "anti"
+            tests = [join_ref]
+            conditions.append(
+                (tests, [join_ref] if compared else [], condition_cte[0], False)
+            )
+            # The condition of the test stands in its subquery.
+            cte, condition_cte[0] = condition_cte[0], None
             take("syntax", "membership_select", "SELECT ", join_ref)
             take("literal", "membership_sentinel", "1", join_ref)
             take("syntax", "membership_from", " FROM ", join_ref)
@@ -16281,7 +16387,9 @@ def _decode_fixed_public(document, limits):
             equalities, predicate, scopes = join_condition(
                 (left, right), join_ref, join_ref
             )
-            take("syntax", "membership_close", ")", join_ref)
+            closing = ") = 1)" if compared else ")"
+            take("syntax", "membership_close", closing, join_ref)
+            condition_cte[0] = cte
         inputs = (left, right)
         carriers = [*left["columns"], *right["columns"]]
         nulls = () if membership is not None else JOIN_NULLS[kind]
@@ -16577,6 +16685,7 @@ def _decode_fixed_public(document, limits):
             if index:
                 separator, _ = take("syntax", "cte_separator", ", ")
             name_token, name = take("identifier", "cte_name")
+            condition_cte[0] = name
             block = name_token["subject"]
             _need(
                 block["kind"]
@@ -16678,6 +16787,7 @@ def _decode_fixed_public(document, limits):
             take("syntax", "cte_body_close", ")", block)
             if peek() != "cte_separator":
                 break
+        condition_cte[0] = None
         final_token, _ = take("syntax", "with_body", " ")
         final_block = final_token["subject"]
         _need(
@@ -16747,6 +16857,13 @@ def _decode_fixed_public(document, limits):
         and used == len(uses)
         and used_slots == set(range(len(fixed)))
     )
+    _need(not compared_tests, "a compared test outside a condition")
+    extended = extended_ctes() if family == "mysql" else set()
+    for tests, compared, cte, held in conditions:
+        _need(
+            compared == (tests if held or cte in extended else []),
+            "tests compare with 1 exactly inside a MySQL outer JOIN",
+        )
     # A single stage body emits no WITH, so the selected plan is not a range
     # subject there; the selected definition's own last body carries the owner.
     _need(

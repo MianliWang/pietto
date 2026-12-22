@@ -205,7 +205,7 @@ pub(crate) fn render_file_relation(
             .zip(&names)
             .map(|(item, name)| _render_input(name, Some(&item.binding)))
             .collect::<SqlResultOf<Vec<_>>>()?;
-        render_join_sql(relation, &inputs, &POSTGRESQL, None, false)?
+        render_join_sql(relation, &inputs, &POSTGRESQL, None, false, false)?
     };
     if relation.projections.is_empty() {
         return Err(value_error(

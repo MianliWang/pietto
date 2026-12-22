@@ -8,7 +8,9 @@
     deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
 )]
 #![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
+#![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -389,6 +391,10 @@ pub struct _Writer<'a> {
     pub subjects: Option<&'a IndexMap<MapSubject, Arc<ProjectSQLMappedSubject>>>,
     pub clock_index: Option<i64>,
     pub clock_reads: i64,
+    /// Whether MySQL reads the conditions being written inside an outer JOIN.
+    outer: bool,
+    /// The existence and membership tests of such a condition that compare with 1.
+    compared: Vec<Arc<SQLBlockRead>>,
 }
 
 impl<'a> _Writer<'a> {
@@ -441,6 +447,8 @@ impl<'a> _Writer<'a> {
             subjects,
             clock_index: None,
             clock_reads: 0,
+            outer: false,
+            compared: Vec::new(),
         }
     }
 
@@ -622,8 +630,12 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
-    /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)` or, for a scalar read,
-    /// `(SELECT <alias>.<column> FROM <producer> AS <alias>)`.
+    fn compares(&self, value: &SQLBlockRead) -> bool {
+        (self.compared.iter()).any(|read| std::ptr::eq(&**read, value))
+    }
+
+    /// py: line 379: `EXISTS (SELECT 1 FROM <producer> AS <alias>)`, `(EXISTS (...) = 1)` when
+    /// `compared`, or, for a scalar read, `(SELECT <alias>.<column> FROM <producer> AS <alias>)`.
     pub fn block_read(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
         if matches!(value.kind.as_str(), "in" | "not_in") {
             return self.block_membership(value, alias);
@@ -633,6 +645,7 @@ impl<'a> _Writer<'a> {
         let target = &value.target;
         let kind = value.kind.as_str();
         let use_ref = Subject::from(&target.r#use.r#ref());
+        let compared = self.compares(value);
         if kind == "scalar" {
             let (name, _) = value
                 .column
@@ -644,7 +657,8 @@ impl<'a> _Writer<'a> {
             self.syntax(".", "scalar_column_qualifier", &reference)?;
             self.identifier(&name, "scalar_column", &reference)?;
         } else if kind == "exists" {
-            self.syntax("EXISTS (", "exists_open", &reference)?;
+            let open = if compared { "(EXISTS (" } else { "EXISTS (" };
+            self.syntax(open, "exists_open", &reference)?;
             self.syntax("SELECT ", "exists_select", &reference)?;
             self.emit(SENTINEL, "literal", "exists_sentinel", &reference)?;
         } else {
@@ -656,7 +670,8 @@ impl<'a> _Writer<'a> {
             self.syntax(" WHERE ", "exists_where", &reference)?;
             self.scalar(predicate, alias)?;
         }
-        self.syntax(")", &format!("{kind}_close"), &reference)?;
+        let close = if compared { ") = 1)" } else { ")" };
+        self.syntax(close, &format!("{kind}_close"), &reference)?;
         self.enclose(kind, &reference, start);
         Ok(())
     }
@@ -680,7 +695,9 @@ impl<'a> _Writer<'a> {
                 // A capturing let is the derived relation of its own read.
                 let producer = unit_subject(unit)?;
                 self.syntax("(", "inline_open", &producer)?;
+                let outer = std::mem::take(&mut self.outer);
                 _unit_select(self, unit)?;
+                self.outer = outer;
                 self.syntax(")", "inline_close", &producer)?;
             }
             (None, Producer::Unit(unit)) => {
@@ -720,8 +737,9 @@ impl<'a> _Writer<'a> {
         Ok((name, role, subject))
     }
 
-    /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`; the producer
-    /// is a top-level CTE, a qualified source or a capturing let's inline chain.
+    /// py: line 424: `(<v> [NOT] IN (SELECT <e>.<c> FROM <producer> AS <e>))`, in `(... = 1)` when
+    /// `compared`; the producer is a top-level CTE, a qualified source or a capturing let's
+    /// inline chain.
     pub fn block_membership(&mut self, value: &SQLBlockRead, alias: &str) -> Raises<()> {
         if matches!(self.request, WriterRequest::Project(request) if value.guarded(request)) {
             return self.guarded_not_in(value, alias);
@@ -734,7 +752,8 @@ impl<'a> _Writer<'a> {
             return Err(Raised::value_error("unrenderable membership read"));
         };
         let use_ref = Subject::from(&target.r#use.r#ref());
-        self.syntax("(", "in_open", &reference)?;
+        let compared = self.compares(value);
+        self.syntax(if compared { "((" } else { "(" }, "in_open", &reference)?;
         self.scalar(operand, alias)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
@@ -748,7 +767,8 @@ impl<'a> _Writer<'a> {
         self.identifier(&name, role, &subject)?;
         self.syntax(" FROM ", "in_from", &reference)?;
         self.block_producer(target, "in", &use_ref)?;
-        self.syntax("))", "in_close", &reference)?;
+        let close = if compared { ")) = 1)" } else { "))" };
+        self.syntax(close, "in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
         Ok(())
     }
@@ -945,6 +965,14 @@ impl<'a> _Writer<'a> {
         self.enclose("scalar_call", &reference, start);
         self.clock_reads += 1;
         Ok(())
+    }
+
+    /// The condition of an ON or a WHERE.
+    fn condition(&mut self, value: &RowValue, alias: &str) -> Raises<()> {
+        if self.outer {
+            self.compared = semijoins(self.ast, value, false);
+        }
+        self.scalar(value, alias)
     }
 
     /// py: line 563: one admitted tree; a reference with its own scope reads that relation.
@@ -2414,7 +2442,7 @@ pub fn _grouping_tail(w: &mut _Writer<'_>, body: &RowBody, alias: &str) -> Raise
             if satisfying { "satisfying" } else { "where" },
             &Subject::from(&predicate.original.r#ref()),
         )?;
-        w.scalar(&predicate.value, alias)?;
+        w.condition(&predicate.value, alias)?;
     }
     Ok(())
 }
@@ -3044,11 +3072,68 @@ fn unit_subject(unit: &Unit) -> Raises<Subject> {
     Ok(Subject::from(&block))
 }
 
+/// The units that MySQL may merge into the NULL-extended side of an outer JOIN, at once or through
+/// another such unit. It merges no UNION ALL, grouping, window, DISTINCT or LIMIT.
+fn nullable_units(units: &[Unit]) -> HashSet<Unit> {
+    use AuthoredJoinKind as Kind;
+    let mut pending = Vec::new();
+    for unit in units {
+        if let Unit::Join(join) = unit {
+            let (left, right) = &join.inputs;
+            if matches!(join.kind(), Kind::Right | Kind::Full) {
+                pending.push(left.producer.clone());
+            }
+            if matches!(join.kind(), Kind::Left | Kind::Full) {
+                pending.push(right.producer.clone());
+            }
+        }
+    }
+    let mut found = HashSet::new();
+    while let Some(producer) = pending.pop() {
+        let Producer::Unit(unit) = producer else {
+            continue;
+        };
+        let inputs = match &unit {
+            Unit::Row(body) if body.aggregation.is_none() && body.window.is_none() => {
+                match &body.scan {
+                    Scan::Named(scan) => vec![Producer::Unit(scan.body.clone())],
+                    Scan::Stage(scan) => vec![Producer::Unit(Unit::Row(scan.body.clone()))],
+                    Scan::Join(scan) => vec![Producer::Unit(Unit::Join(scan.body.clone()))],
+                    Scan::Result(scan) => vec![Producer::Unit(Unit::Row(scan.body.clone()))],
+                    Scan::Source(_) => Vec::new(),
+                }
+            }
+            Unit::Result(body) if body.distinct.is_none() && body.limit.is_none() => {
+                vec![Producer::Unit(Unit::Row(body.scan.body.clone()))]
+            }
+            Unit::Join(join) if join.kind() != Kind::Full => {
+                let (left, right) = &join.inputs;
+                let mut inputs = vec![left.producer.clone()];
+                // The right input of a semi JOIN stands in its subquery.
+                if join.membership.is_none() {
+                    inputs.push(right.producer.clone());
+                }
+                inputs
+            }
+            _ => continue,
+        };
+        if found.insert(unit) {
+            pending.extend(inputs);
+        }
+    }
+    found
+}
+
 /// The ordered CTE units, then the selected body, under one `WITH`.
 fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     let (final_body, cte_units) = units
         .split_last()
         .ok_or_else(|| unrenderable("empty query"))?;
+    let nullable = if w.family() == "mysql" {
+        nullable_units(units)
+    } else {
+        HashSet::new()
+    };
     if !cte_units.is_empty() {
         let scope = w.scope()?;
         w.syntax("WITH ", "with", &scope)?;
@@ -3062,10 +3147,12 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             w.syntax(" (", "cte_columns_open", &reference)?;
             _cte_columns(w, unit)?;
             w.syntax(") AS (", "cte_body_open", &reference)?;
+            w.outer = nullable.contains(unit);
             _unit_select(w, unit)?;
             w.syntax(")", "cte_body_close", &reference)?;
         }
         w.syntax(" ", "with_body", &unit_subject(final_body)?)?;
+        w.outer = false;
     }
     _unit_select(w, final_body)
 }
@@ -3204,7 +3291,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
             w.syntax(" AND ", "condition_separator", &Subject::from(&on))?;
         }
-        w.scalar(predicate, "")?;
+        w.condition(predicate, "")?;
         written += 1;
     }
     if written == 0 {
@@ -3213,6 +3300,32 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
         ));
     }
     Ok(())
+}
+
+/// The existence and membership tests that MySQL would make semijoins or antijoins: each
+/// conjunct of a condition, once its NOTs are pushed in. Inside an outer JOIN, MySQL 8.4 loses the
+/// other conditions of a semijoin, repeats the rows that match more than once, or applies to the
+/// JOIN an equality that it takes from an antijoin.
+fn semijoins(ast: &Ast, condition: &RowValue, negated: bool) -> Vec<Arc<SQLBlockRead>> {
+    match condition {
+        RowValue::SQLBlockRead(read)
+            if matches!(read.kind.as_str(), "exists" | "in" | "not_in") =>
+        {
+            vec![read.clone()]
+        }
+        RowValue::SQLOperation(operation)
+            if operation.kind == "not"
+                || operation.kind == "logical"
+                    && operation.original.operator(ast)
+                        == Some(if negated { "or" } else { "and" }) =>
+        {
+            let negated = negated != (operation.kind == "not");
+            (operation.operands.iter())
+                .flat_map(|operand| semijoins(ast, operand, negated))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// py: `_project/project_sql_emission_rendering.py:2151`: one JOIN occurrence's own SELECT:
@@ -3289,17 +3402,29 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
         let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
             .ok_or_else(|| unrenderable("JOIN kind"))?;
         w.syntax(&format!(" {kind} "), "join_kind", &reference)?;
+        // MySQL merges the WHERE of a LATERAL input into the ON of its LEFT JOIN.
+        let nullable = w.outer;
+        w.outer = nullable
+            || w.family() == "mysql"
+                && matches!(
+                    unit.kind(),
+                    AuthoredJoinKind::Left | AuthoredJoinKind::Right
+                );
         _join_relation(w, right)?;
         if unit.kind() != AuthoredJoinKind::Cross {
             w.syntax(" ON ", "join_on", &reference)?;
             _join_condition(w, unit)?;
         }
+        w.outer = nullable;
         return Ok(());
     };
-    let open = if membership == "exists" {
-        " WHERE EXISTS ("
-    } else {
-        " WHERE NOT EXISTS ("
+    // The test of a semi or anti JOIN; its own condition stands in the subquery.
+    let compared = std::mem::take(&mut w.outer);
+    let open = match membership {
+        "exists" if compared => " WHERE (EXISTS (",
+        "exists" => " WHERE EXISTS (",
+        _ if compared => " WHERE NOT (EXISTS (",
+        _ => " WHERE NOT EXISTS (",
     };
     w.syntax(open, "membership_open", &reference)?;
     w.syntax("SELECT ", "membership_select", &reference)?;
@@ -3308,7 +3433,8 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
     _join_relation(w, right)?;
     w.syntax(" WHERE ", "correlation", &reference)?;
     _join_condition(w, unit)?;
-    w.syntax(")", "membership_close", &reference)
+    let close = if compared { ") = 1)" } else { ")" };
+    w.syntax(close, "membership_close", &reference)
 }
 
 /// py: `_project/project_sql_emission_rendering.py:2204`: ordered JOIN units and their row

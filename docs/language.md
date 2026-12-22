@@ -1763,6 +1763,21 @@ support to that predicate, or admit Bool aggregate arguments that were
 previously refused. The existing whole-relation `exists name` syntax and its
 project limits remain separate.
 
+SQL writes the test as `EXISTS (...)`. MySQL 8.4 makes a semijoin of one that
+must hold for an ON or a WHERE to hold, and an antijoin of such a
+`not any(...)`. Where an outer JOIN NULL-extends the rows, the semijoin loses
+the other conditions of the test or repeats rows, and the antijoin can apply to
+the JOIN an equality that its test holds, such as `lhs.id = r.id` from
+`e.id == r.id and e.id == lhs.id`. MySQL also merges a relation without
+grouping, DISTINCT, LIMIT or windows into its reader. MySQL SQL therefore
+writes such a test as `EXISTS (...) = 1`, or `NOT (EXISTS (...) = 1)`, in the
+ON of a LEFT or RIGHT JOIN and in each ON and WHERE whose rows an outer JOIN can
+NULL-extend there. A `value in name` of the same places is written
+`(value IN (...)) = 1`, and a `value not in name` `(value NOT IN (...)) = 1`.
+MySQL evaluates a test in these forms once for each row whose values it reads,
+so index the columns that a large subquery compares. A test under `or` and
+every other place keep the plain form.
+
 Before a later JOIN, WHERE is restricted to ordered conjunctions of positive
 or negative ANY tests:
 
@@ -2268,7 +2283,8 @@ WHERE EXISTS (SELECT 1 FROM "orders" AS "_pietto_any_1" WHERE "_pietto_any_1"."c
 ```
 
 MySQL `emit-sql` writes the same FROM and JOIN lines with backticks, and the
-same pending filters. MySQL compares Text under the column's collation, as all
+same pending filters; it adds `= 1` to [an existence test of an outer
+JOIN](#boolean-existence-with-any). MySQL compares Text under the column's collation, as all
 emitted MySQL SQL does. Its 8.4 default, `utf8mb4_0900_ai_ci`, ignores case
 and accents, so `'Toronto'`, `'toronto'` and `'tóronto'` are equal there: a
 Text equality in `on` or in an `any(...)` predicate may match rows that
@@ -2811,7 +2827,8 @@ rule, a shape `check`, a type argument or a VALUES row, a read keeps that
 pre-admission code.
 
 `exists r` is a `Bool` that is never None: true when `r` has at least one row.
-Project SQL renders it as `EXISTS (SELECT 1 FROM <block> AS e<n>)`.
+Project SQL renders it as `EXISTS (SELECT 1 FROM <block> AS e<n>)`, and on MySQL
+[compares it with 1](#boolean-existence-with-any) where an outer JOIN needs it.
 
 `scalar r.c` has the type of the column `c` and is always nullable: a read of
 no row is NULL, a read of one row is that row's value, and a read of more than

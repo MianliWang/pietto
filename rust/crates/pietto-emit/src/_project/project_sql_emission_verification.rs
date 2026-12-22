@@ -11578,6 +11578,8 @@ pub fn verify_row_bytes(
 
 /// `verify_row_bytes`' nested functions over one token reader (Python's closure state).
 mod row_bytes {
+    #![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
+
     use super::*;
     use crate::_project::project_sql_emission_aggregation::{AggregateValueColumn, StageKey};
     use crate::_project::project_sql_emission_ast::{RowBody, RowColumn, Scan};
@@ -11752,8 +11754,11 @@ mod row_bytes {
                 Some(request) => Tokens::new(request, rendered),
                 None => Tokens::compiled(family, rendered),
             },
+            outer: false,
+            compared: Vec::new(),
         };
         let (last, ctes) = units.split_last().ok_or("IndexError")?;
+        let extended = extended_units(units);
         if !ctes.is_empty() {
             let scope = match request {
                 Some(request) => sub(&request.plan().map_err(|_| "ValueError")?.scope),
@@ -11770,9 +11775,11 @@ mod row_bytes {
                 r.syn("cte_columns_open", &reference, " (")?;
                 r.cte_columns(unit)?;
                 r.syn("cte_body_open", &reference, ") AS (")?;
+                r.outer = family == "mysql" && extended.contains(unit);
                 r.unit_select(unit)?;
                 r.syn("cte_body_close", &reference, ")")?;
             }
+            r.outer = false;
             r.syn("with_body", &unit_subject(last)?, " ")?;
         }
         if let Unit::Join(_) = last {
@@ -11783,12 +11790,74 @@ mod row_bytes {
         Ok(r.t.finished() && r.t.ranges_match(rendered))
     }
 
+    /// The units whose rows an outer JOIN NULL-extends once MySQL has merged each CTE that it can:
+    /// one without UNION ALL, grouping, window, DISTINCT and LIMIT. From the last unit back, each
+    /// unit is judged before the units that it reads.
+    fn extended_units(units: &[Unit]) -> HashSet<Unit> {
+        let mut found = HashSet::new();
+        for unit in units.iter().rev() {
+            let inside = found.contains(unit);
+            match unit {
+                Unit::Join(join) => {
+                    let kind = join.kind();
+                    let full = kind == AuthoredJoinKind::Full;
+                    let (left, right) = &join.inputs;
+                    if inside && !full || full || kind == AuthoredJoinKind::Right {
+                        extend(&left.producer, &mut found);
+                    }
+                    let row = join.membership.is_none();
+                    if inside && row || full || kind == AuthoredJoinKind::Left {
+                        extend(&right.producer, &mut found);
+                    }
+                }
+                unit if inside => extend_scan(unit, &mut found),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn extend(producer: &Producer, found: &mut HashSet<Unit>) {
+        let Producer::Unit(unit) = producer else {
+            return;
+        };
+        let merged = match unit {
+            Unit::Row(body) => body.aggregation.is_none() && body.window.is_none(),
+            Unit::Result(body) => body.distinct.is_none() && body.limit.is_none(),
+            Unit::Join(body) => body.kind() != AuthoredJoinKind::Full,
+            Unit::Set(_) | Unit::Values(_) => false,
+        };
+        // An inline body is none of the ordered units.
+        if merged && found.insert(unit.clone()) && _inline_body(unit) {
+            extend_scan(unit, found);
+        }
+    }
+
+    fn extend_scan(unit: &Unit, found: &mut HashSet<Unit>) {
+        let input = match unit {
+            Unit::Result(body) => Unit::Row(body.scan.body.clone()),
+            Unit::Row(body) => match &body.scan {
+                Scan::Named(scan) => scan.body.clone(),
+                Scan::Stage(scan) => Unit::Row(scan.body.clone()),
+                Scan::Join(scan) => Unit::Join(scan.body.clone()),
+                Scan::Result(scan) => Unit::Row(scan.body.clone()),
+                Scan::Source(_) => return,
+            },
+            _ => return,
+        };
+        extend(&Producer::Unit(input), found);
+    }
+
     struct RowBytes<'a> {
         ast: &'a Ast,
         family: &'a str,
         /// Phase88 88A: a rewritten statement's checked records; each site reads as its form.
         rewrite: Option<&'a ProjectSQLRewrite>,
         t: Tokens<'a>,
+        /// Whether MySQL reads the conditions at hand inside an outer JOIN, and the existence and
+        /// membership tests of such a condition, which must compare with 1.
+        outer: bool,
+        compared: Vec<Arc<SQLBlockRead>>,
     }
 
     impl RowBytes<'_> {
@@ -11942,6 +12011,34 @@ mod row_bytes {
             Ok(())
         }
 
+        /// The condition of an ON or a WHERE. Inside an outer JOIN a MySQL semijoin or antijoin
+        /// gives wrong rows, and MySQL makes one of each existence or membership test that is a
+        /// conjunct of the condition once each NOT is pushed in.
+        fn condition(&mut self, value: &RowValue, alias: &str) -> Check<()> {
+            let mut pending: Vec<_> = self.outer.then_some((value, true)).into_iter().collect();
+            while let Some((value, holds)) = pending.pop() {
+                match value {
+                    RowValue::SQLBlockRead(read) => {
+                        if ["exists", "in", "not_in"].contains(&read.kind.as_str()) {
+                            self.compared.push(read.clone());
+                        }
+                    }
+                    RowValue::SQLOperation(v) if v.kind == "not" => {
+                        pending.extend(v.operands.iter().map(|operand| (operand, !holds)));
+                    }
+                    RowValue::SQLOperation(v)
+                        if v.kind == "logical"
+                            && v.original.operator(self.ast)
+                                == Some(if holds { "and" } else { "or" }) =>
+                    {
+                        pending.extend(v.operands.iter().map(|operand| (operand, holds)));
+                    }
+                    _ => {}
+                }
+            }
+            self.scalar(value, alias)
+        }
+
         fn scalar(&mut self, value: &RowValue, alias: &str) -> Check<()> {
             let _frame = crate::frames::enter("scalar");
             let start = self.t.offset;
@@ -12080,7 +12177,12 @@ mod row_bytes {
                 return Err("ValueError: membership read shape");
             };
             let use_ref = sub(&target.r#use.r#ref());
-            self.syn("in_open", &reference, "(")?;
+            let (open, close) = if self.compares(value) {
+                ("((", ")) = 1)")
+            } else {
+                ("(", "))")
+            };
+            self.syn("in_open", &reference, open)?;
             self.scalar(operand, alias)?;
             let operator = if value.kind == "not_in" {
                 " NOT IN ("
@@ -12109,7 +12211,9 @@ mod row_bytes {
                     self.ident("in_column", &terminal, &name)?;
                     self.syn("in_from", &reference, " FROM ")?;
                     self.syn("inline_open", &producer, "(")?;
+                    let outer = std::mem::take(&mut self.outer);
                     self.inline_select(unit)?;
+                    self.outer = outer;
                     self.syn("inline_close", &producer, ")")?;
                 }
                 (None, Producer::Unit(unit)) => {
@@ -12123,7 +12227,7 @@ mod row_bytes {
             }
             self.syn("in_alias", &use_ref, " AS ")?;
             self.ident("in_scope", &use_ref, &target.symbol.name)?;
-            self.syn("in_close", &reference, "))")?;
+            self.syn("in_close", &reference, close)?;
             self.span("relation_membership", &reference, start);
             Ok(())
         }
@@ -12202,10 +12306,15 @@ mod row_bytes {
             Ok(())
         }
 
+        fn compares(&self, value: &SQLBlockRead) -> bool {
+            (self.compared.iter()).any(|read| std::ptr::eq(&**read, value))
+        }
+
         fn block_read(&mut self, value: &SQLBlockRead, alias: &str, start: i64) -> Check<()> {
             let reference = sub(value.original.original_ref());
             let target = &value.target;
             let use_ref = sub(&target.r#use.r#ref());
+            let mut close = ")";
             let kind: &'static str = match value.kind.as_str() {
                 "scalar" => {
                     let (name, _) = value
@@ -12220,7 +12329,11 @@ mod row_bytes {
                     "scalar"
                 }
                 "exists" => {
-                    self.syn("exists_open", &reference, "EXISTS (")?;
+                    let mut open = "EXISTS (";
+                    if self.compares(value) {
+                        (open, close) = ("(EXISTS (", ") = 1)");
+                    }
+                    self.syn("exists_open", &reference, open)?;
                     self.syn("exists_select", &reference, "SELECT ")?;
                     self.t.take(
                         "literal",
@@ -12244,7 +12357,9 @@ mod row_bytes {
                 (None, Producer::Unit(unit)) if _inline_body(unit) => {
                     let producer = unit_subject(unit)?;
                     self.syn("inline_open", &producer, "(")?;
+                    let outer = std::mem::take(&mut self.outer);
                     self.inline_select(unit)?;
+                    self.outer = outer;
                     self.syn("inline_close", &producer, ")")?;
                 }
                 (None, Producer::Unit(unit)) => {
@@ -12260,7 +12375,7 @@ mod row_bytes {
                 self.syn("exists_where", &reference, " WHERE ")?;
                 self.scalar(predicate, alias)?;
             }
-            self.syn(&format!("{kind}_close"), &reference, ")")?;
+            self.syn(&format!("{kind}_close"), &reference, close)?;
             self.span(kind, &reference, start);
             Ok(())
         }
@@ -13353,7 +13468,7 @@ mod row_bytes {
                 let satisfying = body.block.kind().value() == "satisfying";
                 let role = if satisfying { "satisfying" } else { "where" };
                 self.syn(role, &sub(&predicate.original.r#ref()), " WHERE ")?;
-                self.scalar(&predicate.value, alias)?;
+                self.condition(&predicate.value, alias)?;
             }
             Ok(())
         }
@@ -14273,7 +14388,7 @@ mod row_bytes {
                     let on = unit.join.on.as_ref().ok_or("ValueError: ON")?;
                     self.syn("condition_separator", &sub(on), " AND ")?;
                 }
-                self.scalar(predicate, "")?;
+                self.condition(predicate, "")?;
                 written += 1;
             }
             if written == 0 {
@@ -14345,17 +14460,27 @@ mod row_bytes {
             let Some(membership) = unit.membership else {
                 let kind = NATIVE_KINDS(kind).ok_or("KeyError: join kind")?;
                 self.syn("join_kind", &reference, &format!(" {kind} "))?;
+                // The WHERE of a LATERAL input becomes part of its LEFT JOIN's ON.
+                let inside = self.outer;
+                self.outer = inside
+                    || self.family == "mysql"
+                        && matches!(
+                            unit.kind(),
+                            AuthoredJoinKind::Left | AuthoredJoinKind::Right
+                        );
                 self.join_relation(right)?;
                 if unit.kind() != AuthoredJoinKind::Cross {
                     self.syn("join_on", &reference, " ON ")?;
                     self.join_condition(unit)?;
                 }
+                self.outer = inside;
                 return Ok(());
             };
-            let open = if membership == "exists" {
-                " WHERE EXISTS ("
-            } else {
-                " WHERE NOT EXISTS ("
+            let (open, close) = match (membership, std::mem::take(&mut self.outer)) {
+                ("exists", true) => (" WHERE (EXISTS (", ") = 1)"),
+                ("exists", false) => (" WHERE EXISTS (", ")"),
+                (_, true) => (" WHERE NOT (EXISTS (", ") = 1)"),
+                (_, false) => (" WHERE NOT EXISTS (", ")"),
             };
             self.syn("membership_open", &reference, open)?;
             self.syn("membership_select", &reference, "SELECT ")?;
@@ -14370,7 +14495,7 @@ mod row_bytes {
             self.join_relation(right)?;
             self.syn("correlation", &reference, " WHERE ")?;
             self.join_condition(unit)?;
-            self.syn("membership_close", &reference, ")")
+            self.syn("membership_close", &reference, close)
         }
     }
 

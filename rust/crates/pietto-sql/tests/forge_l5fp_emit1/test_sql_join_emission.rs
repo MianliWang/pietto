@@ -308,7 +308,7 @@ fn sql(relation: &RelationIR, dialect: &str) -> SqlResultOf<String> {
         })
         .collect();
     let target = if postgres { &POSTGRESQL } else { &MYSQL };
-    let (mut lines, filters) = render_join_sql(relation, &inputs, target, None, false)?;
+    let (mut lines, filters) = render_join_sql(relation, &inputs, target, None, false, false)?;
     if !filters.is_empty() {
         lines.push(format!("WHERE {}", render_conjunction_sql(&filters)));
     }
@@ -342,6 +342,8 @@ const HAS_ORDERS: &str = "EXISTS (SELECT 1 FROM \"shop\".\"orders\" AS \"o\" \
 WHERE \"customers\".\"id\" = \"o\".\"customer_id\")";
 const HAS_NO_BIG_ORDERS: &str = "NOT EXISTS (SELECT 1 FROM \"shop\".\"orders\" AS \"o\" \
 WHERE (\"customers\".\"id\" = \"o\".\"customer_id\") AND (\"o\".\"amount\" > 100))";
+const NO_SECOND_ORDER: &str = "NOT EXISTS (SELECT 1 FROM \"shop\".\"orders\" AS \"o2\" \
+WHERE \"customers\".\"id\" = \"o2\".\"customer_id\")";
 
 fn customer_order() -> Pair {
     pair("customers.id", "o.customer_id")
@@ -445,8 +447,7 @@ fn test_pending_filters_enter_the_next_right_join_in_join_order() {
                 ),
                 format!(
                     "RIGHT JOIN {PEER} ON ({PEER_IS_CUSTOMER_SQL}) AND ({HAS_ORDERS}) AND \
-                     (NOT EXISTS (SELECT 1 FROM \"shop\".\"orders\" AS \"o2\" \
-                     WHERE \"customers\".\"id\" = \"o2\".\"customer_id\"))"
+                     ({NO_SECOND_ORDER})"
                 ),
             ),
             (
@@ -470,9 +471,19 @@ fn test_pending_filters_enter_the_next_right_join_in_join_order() {
                 assert_eq!(error.message, "MySQL has no FULL JOIN", "{id}");
                 continue;
             }
+            let mut expected = format!("{CUSTOMERS_FROM}\n{expected}");
+            if dialect == "mysql" {
+                // MySQL reads a semijoin or an antijoin in an outer JOIN's ON wrongly.
+                let test = format!("({HAS_ORDERS})");
+                expected = expected.replace(&test, &format!("({HAS_ORDERS} = 1)"));
+                for anti in [HAS_NO_BIG_ORDERS.to_owned(), NO_SECOND_ORDER.to_owned()] {
+                    let exists = anti.strip_prefix("NOT ").expect("an antijoin");
+                    expected = expected.replace(&anti, &format!("NOT ({exists} = 1)"));
+                }
+            }
             assert_eq!(
                 sql(&relation, dialect).expect(id),
-                for_(dialect, &format!("{CUSTOMERS_FROM}\n{expected}")),
+                for_(dialect, &expected),
                 "{id} {dialect}"
             );
         }

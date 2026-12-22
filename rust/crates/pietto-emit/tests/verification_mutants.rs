@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_ast::GeneratedRequirement;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
-use pietto_emit::_project::project_sql_emission_rendering::RenderedSQL;
+use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
 use pietto_emit::_project::project_sql_emission_verification::{
     verify_row_bytes, verify_row_generated_requirements,
 };
@@ -209,6 +209,95 @@ fn row_verifiers_refuse_the_oracle_mutants() {
         failures.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A MySQL outer JOIN's ON with an existence test as the renderer writes it verifies; the same
+/// statement with the bare test, each later token moved, does not.
+#[test]
+#[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
+fn row_verifier_refuses_a_bare_existence_test_in_a_mysql_outer_join() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("verification_outer_existence");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("dir");
+    let source = |name: &str| {
+        format!(
+            r#"{{"fields":[{{"column":"id","name":"id","ordinal":0,"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":false,"storage":{{"kind":"my_bigint"}}}}}}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"{name}","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"{name}"}}}}"#
+        )
+    };
+    let contract = format!(
+        r#"{{"environment":[{{"key":"client_encoding","scope":"statement","value":"utf8mb4"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}},{{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"}}],"format":"pietto.emission-contract.v1","sources":[{},{}],"target":{{"family":"mysql","release":"8.4.12"}}}}"#,
+        source("rows"),
+        source("others")
+    );
+    let main = "shape Row:\n    id: Int\nsource rows: Row = mysql.table(\"rows\")\nsource others: Row = mysql.table(\"others\")\nquery result:\n    from rows\n    let o = others\n    left join o on o.id == rows.id and any(e.id == o.id for e in rows)\n    select id = rows.id, other = o.id\n";
+    for (file, text) in [
+        (
+            "pietto.toml",
+            "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
+        ),
+        ("main.pietto", main),
+        ("contract.json", &contract),
+    ] {
+        std::fs::write(root.join(file), text).expect("file");
+    }
+    let context = _prepare_emission_context(&root, &"contract.json".into())
+        .unwrap_or_else(|_| panic!("context"));
+    let owner = (context.owners.iter())
+        .find(|owner| owner.identity.declared_name == "result")
+        .expect("result");
+    let policy = ProjectSQLLiteralPolicy::PreserveLiterals;
+    let Outcome::EmissionOutcome(outcome) = _emit_owner(&context, owner, "mysql", policy, false)
+    else {
+        panic!("not an emission outcome")
+    };
+    let base = (outcome.artifact.as_ref())
+        .and_then(|artifact| artifact.base())
+        .expect("VERIFIED");
+    let (ast, rendered) = (&*base.arena, &base.rendered);
+    assert!(verify_row_bytes(ast, &base.ast, rendered).expect("verdict"));
+    let mut sql = rendered.sql.clone();
+    let mut cuts = Vec::new();
+    for (role, form, bare) in [
+        ("exists_close", ") = 1)", ")"),
+        ("exists_open", "(EXISTS (", "EXISTS ("),
+    ] {
+        let event = (rendered.events.iter())
+            .find(|event| event.role == role)
+            .expect(role);
+        let range =
+            usize::try_from(event.start).expect("start")..usize::try_from(event.end).expect("end");
+        let written: Vec<u8> = sql.splice(range, bare.bytes()).collect();
+        assert_eq!(written, form.as_bytes());
+        cuts.push((
+            event.end,
+            i64::try_from(form.len() - bare.len()).expect("cut"),
+        ));
+    }
+    let moved = |events: &[Arc<RenderingEvent>]| {
+        let at = |offset: i64| {
+            let cut = |(end, length): &(i64, i64)| if offset >= *end { *length } else { 0 };
+            offset - cuts.iter().map(cut).sum::<i64>()
+        };
+        (events.iter())
+            .map(|event| {
+                Arc::new(RenderingEvent {
+                    kind: event.kind.clone(),
+                    role: event.role.clone(),
+                    subject: event.subject.clone(),
+                    start: at(event.start),
+                    end: at(event.end),
+                    origins: event.origins.clone(),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let bare = RenderedSQL {
+        ast: base.ast.clone(),
+        sql,
+        events: moved(&rendered.events),
+        expression_ranges: moved(&rendered.expression_ranges),
+    };
+    assert!(!verify_row_bytes(ast, &base.ast, &bare).expect("verdict"));
 }
 
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with

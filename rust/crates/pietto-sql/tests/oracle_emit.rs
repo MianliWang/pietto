@@ -132,6 +132,15 @@ fn compare(
                     "A first_bad relation\nSELECT\n    `email` AS `email`\nFROM `users`\nWHERE REGEXP_LIKE(`email`, '@', 'c')\n{artifacts}"
                 )
             }
+            None if label.starts_with("mysql")
+                && s_ref(get(&record, "id")) == "tests/fixtures/mysql/join_mvp.pietto" =>
+            {
+                // Only the existence test that enters a RIGHT JOIN's ON compares with 1.
+                let old = oracle_text(expected);
+                let test = "AND (EXISTS (SELECT 1 FROM `shop`.`orders` AS `_pietto_any_1` WHERE `customers`.`id` = `_pietto_any_1`.`customer_id`)";
+                assert_eq!(old.matches(test).count(), 1);
+                old.replace(test, &format!("{test} = 1"))
+            }
             None => oracle_text(expected),
         };
         let actual = match actual {

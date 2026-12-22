@@ -17,7 +17,10 @@ use pietto_ir::ir::model::{
 };
 use pietto_semantic::_generated_names::generated_name;
 
-use crate::sql::joins::{MYSQL, full_join_key, render_conjunction_sql, render_join_sql};
+use crate::sql::joins::{
+    _exists_keyword, MYSQL, compared_existence, full_join_key, render_conjunction_sql,
+    render_join_sql,
+};
 use crate::sql::mysql_expressions::{
     has_inexact_float_arithmetic, is_mysql_double, mysql_float_fields, mysql_rounded_float_fields,
     render_mysql_aggregate_window_call, render_mysql_expression, render_mysql_window_call,
@@ -58,9 +61,11 @@ pub struct MySqlEmission {
     /// Each relation output decided so far, or being decided (None), and whether both targets
     /// hold it as a DOUBLE.
     pub proved: HashMap<OutputKey, Option<bool>>,
-    /// Each relation rendered as a CTE, by identity, with its SQL or refusal and whether it
-    /// refused; holding the relation keeps its identity unique.
-    pub ctes: HashMap<usize, (Arc<RelationIR>, String, bool)>,
+    /// Each relation rendered as a CTE, by identity and `nullable`, with its SQL or refusal and
+    /// whether it refused; holding the relation keeps its identity unique.
+    pub ctes: HashMap<(usize, bool), (Arc<RelationIR>, String, bool)>,
+    /// Whether the CTE being rendered is one of `nullable_ctes`.
+    pub nullable: bool,
     /// `joins.ASOF_BESIDE_FULL`, which `mysql_paired.emit_paired` sets for its emission.
     pub asof_beside_full: bool,
 }
@@ -148,6 +153,7 @@ pub fn render_mysql_relation(
             &MYSQL,
             Some(JoinKindIR::Left),
             emission.asof_beside_full,
+            false,
         )?;
         if relation
             .joins
@@ -186,6 +192,7 @@ pub fn render_mysql_relation(
             &MYSQL,
             None,
             emission.asof_beside_full,
+            emission.nullable,
         )?
     };
     if relation.projections.is_empty() {
@@ -249,7 +256,11 @@ pub fn render_mysql_relation(
         lines.extend(join_lines);
     }
     if let Some(filter) = &relation.filter {
-        conjuncts.push(render_mysql_expression(&filter.expression)?);
+        conjuncts.push(if emission.nullable {
+            render_mysql_expression(&compared_existence(&filter.expression, false))?
+        } else {
+            render_mysql_expression(&filter.expression)?
+        });
     }
     if !conjuncts.is_empty() {
         lines.push(format!("WHERE {}", render_conjunction_sql(&conjuncts)));
@@ -383,11 +394,13 @@ pub fn _with_dependencies(
     // LIMIT keeps every row and stops the merge, so the CTE is materialized once.
     // A grouped reader can need the same (`group_read_ctes`).
     let read = group_read_ctes(dependencies.iter().chain([relation]), relations);
+    let nullable = nullable_ctes(dependencies.iter().chain([relation]), relations);
     let mut definitions = Vec::new();
     for (item, cte) in dependencies
         .iter()
         .zip(alias_cte_outputs(dependencies, relation)?)
     {
+        emission.nullable = nullable.contains(&item.symbol);
         // A relation that refuses an output without an alias refuses here.
         let mut sql_text = _cte_sql(item, sources, relations, emission)?;
         if !Arc::ptr_eq(&cte, item) {
@@ -399,6 +412,7 @@ pub fn _with_dependencies(
         let name = quote(&item.name, "relation identifier")?;
         definitions.push(format!("{name} AS (\n{sql_text}\n)"));
     }
+    emission.nullable = false;
     if let Some((cte, table)) = hidden_table_read(relation, dependencies, sources, relations, true)
     {
         return Err(mysql_error(format!(
@@ -438,7 +452,7 @@ pub fn _cte_sql(
     relations: &Relations,
     emission: &mut MySqlEmission,
 ) -> SqlResultOf<String> {
-    let key = Arc::as_ptr(relation).addr();
+    let key = (Arc::as_ptr(relation).addr(), emission.nullable);
     let (sql, refused) = match emission.ctes.get(&key) {
         Some((_, sql, refused)) => (sql.clone(), *refused),
         None => {
@@ -460,6 +474,35 @@ pub fn _cte_sql(
         return Err(mysql_error(sql));
     }
     Ok(sql)
+}
+
+/// native: the CTEs that MySQL may merge into the NULL-extended side of an outer JOIN of one of
+/// `readers`, at once or through another such CTE. Each reader comes after the CTEs it reads.
+fn nullable_ctes<'a>(
+    readers: impl DoubleEndedIterator<Item = &'a Arc<RelationIR>>,
+    relations: &Relations,
+) -> HashSet<Arc<SymbolId>> {
+    let outer = |kind| matches!(kind, JoinKindIR::Right | JoinKindIR::Full);
+    let mut found = HashSet::new();
+    for reader in readers.rev() {
+        let nullable = found.contains(&reader.symbol);
+        let from = std::iter::once((&reader.source.target, None));
+        let joined = reader.joins.iter().map(|join| {
+            let input = &reader.inputs[join.target_input as usize];
+            (&input.target, Some(join.kind))
+        });
+        for (position, (target, kind)) in from.chain(joined).enumerate() {
+            let extended = kind == Some(JoinKindIR::Left)
+                || kind == Some(JoinKindIR::Full)
+                || reader.joins[position..].iter().any(|join| outer(join.kind));
+            let row = kind.is_none_or(|kind| _exists_keyword(kind).is_none());
+            if row && (nullable || extended) && relations.get(target).is_some_and(|cte| merges(cte))
+            {
+                found.insert(target.clone());
+            }
+        }
+    }
+    found
 }
 
 /// native: the CTEs that a grouped relation among `readers` needs materialized. MySQL may merge
@@ -856,6 +899,7 @@ pub fn _render_mysql_full_relation(
         &MYSQL,
         Some(JoinKindIR::Left),
         asof_beside_full,
+        false,
     )?;
     let (right, _) = render_join_sql(
         &prefix,
@@ -863,6 +907,7 @@ pub fn _render_mysql_full_relation(
         &MYSQL,
         Some(JoinKindIR::Right),
         asof_beside_full,
+        false,
     )?;
     let key = full_join_key(full).expect("a FULL JOIN has a key");
     let binding = &relation.inputs[ordinal].binding;

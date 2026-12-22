@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use pietto_ir::ir::model::{ExpressionIR, FieldRefIR, JoinIR, JoinKindIR, RelationIR, TypeKindIR};
+use pietto_ir::ir::model::{
+    BinaryIR, ComparisonIR, ExpressionIR, FieldRefIR, JoinIR, JoinKindIR, LiteralIR, RelationIR,
+    StaticValue, TypeKindIR, UnaryIR,
+};
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
 use crate::sql::render::{SqlError, SqlResultOf, quote_identifier, value_error};
@@ -56,17 +59,19 @@ pub const POSTGRESQL: JoinTarget = JoinTarget {
     quote: quote_identifier,
 };
 
-/// py: `sql/joins.py:69`: the FROM line, one line per row JOIN and the pending filters.
+/// py: `sql/joins.py:69`: the FROM line, one line per row JOIN and the pending filters. On MySQL,
+/// `nullable` says that an outer JOIN of a reader NULL-extends these rows.
 pub fn render_join_sql(
     relation: &RelationIR,
     inputs: &[String],
     target: &JoinTarget,
     full_as: Option<JoinKindIR>,
     asof_beside_full: bool,
+    nullable: bool,
 ) -> SqlResultOf<(Vec<String>, Vec<String>)> {
     let mut lines = vec![format!("FROM {}", inputs[0])];
     let mut pending: Vec<String> = Vec::new();
-    for join in &relation.joins {
+    for (position, join) in relation.joins.iter().enumerate() {
         let mut kind = join.kind;
         if kind == JoinKindIR::Full {
             let binding = &relation.inputs[join.target_input as usize].binding;
@@ -90,6 +95,12 @@ pub fn render_join_sql(
                 kind = full_as;
             }
         }
+        // On MySQL: whether an outer JOIN, this one or a later one, takes this JOIN's tests.
+        let outer = !target.native_full
+            && (nullable
+                || matches!(kind, JoinKindIR::Left | JoinKindIR::Right)
+                || (relation.joins[position + 1..].iter())
+                    .any(|later| matches!(later.kind, JoinKindIR::Right | JoinKindIR::Full)));
         if let Some(condition) = &join.condition {
             (target.refuse_condition)(condition)?;
         }
@@ -102,7 +113,13 @@ pub fn render_join_sql(
             }
         }
         if let Some(condition) = &join.condition {
-            conjuncts.push((target.render)(condition)?);
+            // A latest row and an existence test hold the condition in a WHERE of their own.
+            let on = join.latest.is_none() && _exists_keyword(kind).is_none();
+            conjuncts.push(if outer && on {
+                (target.render)(&compared_existence(condition, false))?
+            } else {
+                (target.render)(condition)?
+            });
         }
         let joined = &inputs[join.target_input as usize];
         if let Some(latest) = &join.latest {
@@ -130,10 +147,15 @@ pub fn render_join_sql(
             continue;
         }
         if let Some(keyword) = _exists_keyword(kind) {
-            pending.push(format!(
-                "{keyword} (SELECT 1 FROM {joined} WHERE {})",
+            let test = format!(
+                "(SELECT 1 FROM {joined} WHERE {})",
                 render_conjunction_sql(&conjuncts)
-            ));
+            );
+            pending.push(match (outer, kind) {
+                (false, _) => format!("{keyword} {test}"),
+                (true, JoinKindIR::Semi) => format!("EXISTS {test} = 1"),
+                (true, _) => format!("NOT (EXISTS {test} = 1)"),
+            });
             continue;
         }
         if kind == JoinKindIR::Cross {
@@ -150,6 +172,40 @@ pub fn render_join_sql(
         ));
     }
     Ok((lines, pending))
+}
+
+/// A condition inside a MySQL outer JOIN, with `= 1` after each existence test that MySQL would
+/// make a semijoin or an antijoin: a conjunct, once each NOT is pushed in. There MySQL 8.4 loses
+/// the other conditions of a semijoin, repeats the rows that match more than once, or applies to
+/// the JOIN an equality that it takes from an antijoin.
+pub fn compared_existence(condition: &ExpressionIR, negated: bool) -> ExpressionIR {
+    match condition {
+        ExpressionIR::ExistsIR(test) => ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+            span: test.span.clone(),
+            value_type: test.value_type.clone(),
+            left: condition.clone(),
+            operator: "==".to_owned(),
+            right: ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+                span: test.span.clone(),
+                value_type: test.value_type.clone(),
+                value: StaticValue::Int(1),
+            })),
+        })),
+        ExpressionIR::UnaryIR(node) if node.operator == "not" => {
+            ExpressionIR::UnaryIR(Arc::new(UnaryIR {
+                operand: compared_existence(&node.operand, !negated),
+                ..(**node).clone()
+            }))
+        }
+        ExpressionIR::BinaryIR(node) if node.operator == if negated { "or" } else { "and" } => {
+            ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+                left: compared_existence(&node.left, negated),
+                right: compared_existence(&node.right, negated),
+                ..(**node).clone()
+            }))
+        }
+        _ => condition.clone(),
+    }
 }
 
 /// `_JOIN_KEYWORDS[kind]`; a KeyError in Python, which no emitted IR reaches.

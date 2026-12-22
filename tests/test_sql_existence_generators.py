@@ -222,6 +222,134 @@ def test_any_on_is_scalar_and_keeps_current_target_inside_join_scope(
     assert "\nWHERE" not in sql[: sql.index("EXISTS (")]
 
 
+_HELD = "any(held.id == rows.id and held.active for held in others)"
+_HELD_SQL = (
+    "EXISTS (SELECT 1 FROM `shop`.`others` AS `_pietto_value_1` WHERE "
+    "(`_pietto_value_1`.`id` = `rows`.`id`) AND `_pietto_value_1`.`active`)"
+)
+
+
+@pytest.mark.parametrize(
+    ("on", "mysql"),
+    [
+        ("{any}", "{exists} = 1"),
+        ("t.id == 1 and {any}", "(`t`.`id` = 1) AND ({exists} = 1)"),
+        ("not (not {any})", "NOT (NOT ({exists} = 1))"),
+        (
+            "not (not {any} or t.active)",
+            "NOT ((NOT ({exists} = 1)) OR `t`.`active`)",
+        ),
+        # An antijoin applies to the JOIN an equality that its subquery holds.
+        ("not {any}", "NOT ({exists} = 1)"),
+        ("{any} or t.active", "{exists} OR `t`.`active`"),
+        ("not (not {any} and t.active)", "NOT ((NOT {exists}) AND `t`.`active`)"),
+        ("{any} == t.active", "{exists} = `t`.`active`"),
+        (
+            "(t.active if {any} else False)",
+            "CASE WHEN {exists} THEN `t`.`active` ELSE FALSE END",
+        ),
+    ],
+)
+@pytest.mark.parametrize("kind", ("left", "right", "inner"))
+def test_mysql_compares_an_existence_test_of_an_outer_join_on_with_one(
+    tmp_path: Path, kind: str, on: str, mysql: str
+) -> None:
+    """MySQL makes a semijoin of an existence test that holds whenever the ON does, and
+    inside an outer JOIN drops its other conditions or repeats rows. `= 1` prevents it;
+    an INNER JOIN and PostgreSQL keep the bare test."""
+    body = (
+        f"query q:\n    from rows\n    let t = others\n"
+        f"    {kind} join t on {on.format(any=_HELD)}\n    select id = rows.id\n"
+    )
+    sql = {
+        dialect: cli_public.emit_sql(
+            tmp_path,
+            (_PREFIX + body).replace("postgres.table", f"{dialect}.table"),
+            dialect,
+            "--format",
+            "json",
+        ).json["artifacts"][0]["sql"]
+        for dialect in ("postgres", "mysql")
+    }
+    bare = mysql.replace("{exists} = 1", "{exists}").replace("({exists})", "{exists}")
+    want = mysql if kind != "inner" else bare
+    line = sql["mysql"].splitlines()[-1]
+    assert line.split(" ON ")[1] == want.format(exists=_HELD_SQL)
+    assert sql["postgres"].splitlines()[-1].replace('"', "`").split(" ON ")[1] == (
+        bare.format(exists=_HELD_SQL)
+    )
+
+
+_INNER = "inner join b on b.id == rows.id and {any}"
+_LEFT = "left join b on b.id == rows.id"
+
+
+@pytest.mark.parametrize(
+    ("steps", "compared"),
+    [
+        # The ON of an INNER JOIN that a later RIGHT or FULL JOIN NULL-extends.
+        ([_INNER, "right join c on c.id == rows.id"], 1),
+        ([_INNER, "full join c on c.id == rows.id"], 2),
+        ([_INNER, "left join c on c.id == rows.id"], 0),
+        # A filter that a RIGHT JOIN takes into its ON, or that stays in WHERE.
+        (["where {any}", _LEFT, "right join c on c.id == rows.id"], 1),
+        (["where not {any}", _LEFT, "right join c on c.id == rows.id"], 1),
+        (["where {any}", _LEFT, "left join c on c.id == rows.id"], 0),
+    ],
+)
+def test_mysql_compares_each_existence_test_that_an_outer_join_holds(
+    tmp_path: Path, steps: list[str], compared: int
+) -> None:
+    body = "".join(f"    {step}\n" for step in steps).format(any=_HELD)
+    source = (
+        f"{_PREFIX}query q:\n    from rows\n    let b = others\n    let c = others\n"
+        f"{body}    select id = rows.id, other = c.id\n"
+    )
+    sql = cli_public.emit_sql(
+        tmp_path, source.replace("postgres.table", "mysql.table"), "mysql"
+    ).text
+    assert sql.count("EXISTS (SELECT 1 ") == max(compared, 1)
+    assert sql.count(") = 1") == compared
+
+
+_READS = (
+    "table held:\n    from rows\n    where {any}\n    select id{tail}\n"
+    "table pair:\n    from others\n    let h = held\n    inner join h on h.id == others.id\n"
+    "    select id = others.id, other = h.id\n"
+    "query q:\n    from others\n    let x = {read}\n    {join}\n"
+    "    select id = others.id, other = x.id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("read", "join", "tail", "compared"),
+    [
+        ("held", "left join x on x.id == others.id", "", True),
+        ("pair", "left join x on x.id == others.id", "", True),
+        ("held", "inner join x on x.id == others.id", "", False),
+        ("held", "right join x on x.id == others.id", "", False),
+        # MySQL keeps a relation with a LIMIT as a table of its own.
+        ("held", "left join x on x.id == others.id", "\n    limit 3", False),
+    ],
+)
+def test_mysql_compares_the_tests_of_a_relation_that_an_outer_join_extends(
+    tmp_path: Path, read: str, join: str, tail: str, compared: bool
+) -> None:
+    """MySQL merges the CTE of `held` into its reader, where an outer JOIN holds its WHERE."""
+    source = _PREFIX + _READS.format(any=_HELD, read=read, join=join, tail=tail)
+    artifacts = cli_public.emit_sql(
+        tmp_path,
+        source.replace("postgres.table", "mysql.table"),
+        "mysql",
+        "--format",
+        "json",
+    ).json["artifacts"]
+    held, pair, query = (item["sql"] for item in artifacts)
+    assert ") = 1" not in held + pair
+    assert query.count(f"WHERE {_HELD_SQL} = 1") == compared
+    assert query.count("EXISTS (SELECT 1 ") == 1
+
+
 def test_nested_any_let_capture_and_shadow_keep_exact_sql_aliases(
     tmp_path: Path,
 ) -> None:

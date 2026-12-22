@@ -104,7 +104,9 @@ def test_swapped_asof_tests_keep_the_latest_matching_price(
             assert project.code == 0, project.out
             sql = project.json["sql"]
             assert f"{kind.upper()} JOIN" in sql
-            assert "NOT EXISTS" in sql
+            # MySQL compares a test inside an outer JOIN with 1.
+            outer = (dialect, kind) == ("mysql", "left")
+            assert ("NOT (EXISTS" if outer else "NOT EXISTS") in sql
             assert _for(dialect, '"m0"."product_id" = "e0"."product_id"') in sql
             assert _for(dialect, '"m0"."ordered_at" >= "e0"."valid_from"') in sql
             assert _for(dialect, '"e0"."valid_from" > "m1"."valid_from"') in sql

@@ -96,6 +96,130 @@ def test_each_join_kind_emits_inside_its_own_approved_domain(tmp_path, target, k
         assert NATIVE[kind] in doc["sql"]
 
 
+_HELD = "any(e.id == r.id and e.key > 1 for e in rhs)"
+_PAIR = "lhs.id == r.id"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("kind", "on", "compared"),
+    [
+        ("left", f"{_PAIR} and {_HELD}", 1),
+        ("right", _HELD, 1),
+        ("left", f"{_PAIR} and not (not {_HELD} or r.key > 1)", 1),
+        ("right", f"{_HELD} and {_HELD.replace('rhs', 'lhs')}", 2),
+        (
+            "left",
+            "any(e.id == r.id and any(f.id == e.id for f in lhs) for e in rhs)",
+            1,
+        ),
+        ("left", f"{_PAIR} and not {_HELD}", 1),
+        # MySQL took `lhs.id = r.id` from the antijoin and applied it to the JOIN.
+        (
+            "left",
+            f"{_PAIR} and not any(e.id == r.id and e.id == lhs.id for e in rhs)",
+            1,
+        ),
+        ("right", f"not {_HELD}", 1),
+        ("left", f"{_PAIR} and ({_HELD} or r.key > 1)", 0),
+        ("inner", f"{_PAIR} and {_HELD}", 0),
+    ],
+)
+def test_mysql_compares_an_outer_join_existence_test_with_one(
+    tmp_path, target, kind, on, compared
+):
+    """MySQL makes a semijoin of an existence test that holds whenever the ON does, and
+    inside an outer JOIN drops its other conditions or repeats rows."""
+    doc = public(emit(tmp_path, target, kinds_body(kind, predicate=on)))
+    assert doc["status"] == "VERIFIED"
+    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+
+
+_EXTENDED = {
+    # A filter before a RIGHT JOIN, an INNER JOIN's ON and a WHERE below it.
+    "pending": f"    from lhs\n    let r = rhs\n    where {_HELD.replace('r.id', 'lhs.id')}\n    right join r on {_PAIR}\n",
+    "anti": f"    from lhs\n    let r = rhs\n    where not {_HELD.replace('r.id', 'lhs.id')}\n    right join r on {_PAIR}\n",
+    "unheld": f"    from lhs\n    let r = unheld\n    left join r on {_PAIR}\n",
+    "inner": f"    from lhs\n    let s = rhs\n    inner join s on s.id == lhs.id and {_HELD.replace('r.id', 's.id')}\n    let r = rhs\n    right join r on {_PAIR}\n",
+    "left": f"    from lhs\n    let r = held\n    left join r on {_PAIR}\n",
+    "member": f"    from lhs\n    let r = member\n    left join r on {_PAIR}\n",
+    "nested": f"    from lhs\n    let r = pair\n    left join r on {_PAIR}\n",
+    "lateral": "    from lhs\n    let r = last\n    left join r on True\n",
+    "plain": f"    from lhs\n    let r = held\n    inner join r on {_PAIR}\n",
+    "limit": f"    from lhs\n    let r = few\n    left join r on {_PAIR}\n",
+}
+_EXTENDED_READS = """table keys:
+    from lhs
+    where id > 1
+    select id
+table held:
+    from rhs
+    where any(e.id == rhs.id and e.key > 1 for e in lhs)
+    select id, key
+table unheld:
+    from rhs
+    where not any(e.id == rhs.id and e.key > 1 for e in lhs)
+    select id, key
+table member:
+    from rhs
+    where id in keys and key > 1
+    select id, key
+table pair:
+    from rhs
+    let h = held
+    inner join h on h.id == rhs.id
+    select id = rhs.id, key = h.key
+table few:
+    from rhs
+    where any(e.id == rhs.id and e.key > 1 for e in lhs)
+    select id, key
+    order by id
+    limit 3
+"""
+_LAST = """    let last:
+        capture lhs
+        from rhs
+        where rhs.key == lhs.id and exists keys
+        select id, key
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", _EXTENDED)
+def test_mysql_compares_each_test_that_an_outer_join_reaches(tmp_path, target, shape):
+    """MySQL merges a CTE and a LATERAL body into their reader, where an outer JOIN
+    holds their WHERE and their ON."""
+    body = (
+        f"{_EXTENDED_READS}query result:\n{_LAST if shape == 'lateral' else ''}"
+        f"{_EXTENDED[shape]}    select:\n        a = lhs.id\n        b = r.id\n"
+    )
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED"
+    compared = target == "mysql" and shape not in {"plain", "limit"}
+    assert doc["sql"].count(") = 1)") == compared
+
+
+@pytest.mark.parametrize(
+    ("kind", "opening", "closing"),
+    [("left", b"EXISTS (", b")"), ("inner", b"(EXISTS (", b") = 1)")],
+)
+def test_the_replay_refuses_the_other_form_of_an_existence_test(
+    tmp_path, kind, opening, closing
+):
+    body = kinds_body(kind, predicate=f"{_PAIR} and {_HELD}")
+    doc = public(emit(tmp_path, "mysql", body))
+    sql = doc["sql"].encode()
+    for role, text in (("exists_open", opening), ("exists_close", closing)):
+        (token,) = [item for item in doc["ranges"] if item["role"] == role]
+        end, cut = token["end"], token["end"] - token["start"] - len(text)
+        sql = sql[: token["start"]] + text + sql[end:]
+        for item in doc["ranges"]:
+            item.update({k: item[k] - cut for k in ("start", "end") if item[k] >= end})
+    doc["sql"] = sql.decode()
+    with pytest.raises(ValueError, match="compare with 1"):
+        probe.decode_public(probe.encoded(doc))
+
+
 _UNMATCHED_HEADER = """shape Row:
     id: Int
     key: Int | None
