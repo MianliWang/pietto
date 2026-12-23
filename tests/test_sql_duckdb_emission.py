@@ -1958,6 +1958,21 @@ INLINED = {
 
 
 @pytest.mark.parametrize(
+    "test", ["year(day) < 9999", "({} < day) if year(day) < 9999 else False"]
+)
+def test_a_let_opens_the_where_of_a_source_read(tmp_path: Path, test: str) -> None:
+    """Without the `let` a query that reads the source itself takes no such `where`."""
+    head = "query result:\n    from orders\n"
+    tail = f"    where {test}\n    select id\n"
+    body = head + tail.format("add_months(day, 1)")
+    status, document = emit(_typed(tmp_path / "bare", body), body)
+    assert (status, blockers(document)) == ("BLOCKED", FILTER)
+    body = head + "    let other = id\n" + tail.format("add_months(day, 1)")
+    status, _document = emit(_typed(tmp_path / "let", body), body)
+    assert status == "VERIFIED"
+
+
+@pytest.mark.parametrize(
     "literal,cast",
     (
         ("5", "CAST('5' AS DECIMAL(1,0))"),

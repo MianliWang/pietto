@@ -987,7 +987,11 @@ impl<'a> Scan<'a> {
         .then(|| (self.find(at..self.after(at - 1) - 1, &[b","]), 2, false));
         let end = self.operand(at);
         let not = end + usize::from(self.is(end, b"NOT"));
+        // The parentheses of a call's arguments end where the call does, which is the operand.
+        let arguments =
+            self.kind(at) == Some(Kind::Open) && at > 0 && self.kind(at - 1) == Some(Kind::Call);
         let test = match self.text(not) {
+            _ if arguments => None,
             // PostgreSQL's parser writes `v BETWEEN a AND b` as `v >= a AND v <= b`, and
             // `v IN (a, b)` as `v = a OR v = b`, each with its own copy of `v`.
             b"BETWEEN" if !self.mysql => Some((end, 2, false)),

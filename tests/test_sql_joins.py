@@ -679,6 +679,12 @@ _TWICE = {
         + "    select a = lhs.id, b = c.part",
         "copied",
     ),
+    "float intersect three": (
+        _FULL.format(a="c", table="common_part", key="id")
+        + "    let d = common_part\n    left join d on d.id == lhs.key\n"
+        "    select a = lhs.id, b = c.part, e = d.part",
+        ("relation_read_limit_exceeded", "common_part"),
+    ),
     "parameter": (
         _FULL.format(a="b", table="bumped", key="id")
         + "    select a = lhs.id, b = b.seen",
@@ -2064,6 +2070,30 @@ _FULL = _LEFT.replace("left join", "full join")
 )
 def test_a_form_stands_beside_a_full_join_but_not_in_its_on(tmp_path, target, body):
     assert public(emit(tmp_path, target, body))["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "test",
+    [
+        "1 <= n <= 3",
+        "n in (1, 2)",
+        "abs(n) == 1",
+        "(1 if n > 1 else 2) == 1",
+        'Text(n) == "1"',
+    ],
+    ids=["chain", "list", "call", "conditional", "cast"],
+)
+def test_check_refuses_each_such_form_in_a_having(tmp_path, target, test):
+    """So `group_test_not_admitted` names no `having` of a current query. Of the chains
+    only the inclusive one is such a form: the case `having` below has a strict one."""
+    body = (
+        f"{_LEFT}\n    group by lhs.id\n    select:\n        a = lhs.id\n"
+        f"        n = count()\n    having {test}\n"
+    )
+    outcome = public(emit(tmp_path, target, body))
+    assert outcome["status"] == "BLOCKED" and not outcome["blockers"]
+    assert {item["code"] for item in outcome["diagnostics"]} == {"PIE-S2327"}
 
 
 @pytest.mark.parametrize("target", TARGETS)

@@ -17,7 +17,8 @@ since a second condition is not always tested first: an `any` or `in` in the sam
 before an earlier one's. A row beyond a `limit` can reach the call too, and does on
 DuckDB where the query sorts: put `order by` and `limit` in an earlier table than
 the shift. Over a DuckDB source, read `invoices` below through a table: both queries
-are refused where they read such a source themselves (PIE-B1003). The language page
+are refused where they read such a source themselves and have no `let`
+(PIE-B1003). The language page
 says [which forms hold](../language.md#dates-out-of-range).
 
 ```pietto
@@ -53,10 +54,11 @@ On both a call counts as about 30 expression nodes toward the
 counted as 2. Only a value that each step's SQL reads more than once comes near it.
 With each `let` reading the one before, `let next = add_months(last, 1) if n > 0
 else last` is refused from the 12th on, not from the 14th, and `let next =
-month(add_months(due, last))` from the 6th on, or the 8th in a PostgreSQL project,
-where 28 compiled before: the check reads the months about five times. A chain of
-191 `let`s that each shift the date before now exceeds MySQL's thread stack (error
-1436), and one of 400 tables PostgreSQL's `max_stack_depth`.
+month(add_months(due, last))` from the 6th on on MySQL, whose check reads the months
+five times, and from the 8th on on PostgreSQL, whose check reads them three times;
+28 compiled before. A chain of 191 `let`s that each shift the date
+before now exceeds MySQL's thread stack (error 1436), and one of 400 tables
+PostgreSQL's `max_stack_depth`.
 
 `add_months` of a `Timestamp` still checks and emits no SQL.
 

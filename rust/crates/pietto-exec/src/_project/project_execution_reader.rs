@@ -957,15 +957,18 @@ pub fn decode_native_rows(
                 ("postgres_adbc", "Decimal", Value::Str(text)) => {
                     use pyvalue::decimal::DecimalValue as Parsed;
                     let plain = plain_decimal(text);
-                    // What a numeric column can hold and no declared one admits: more digits, NaN
-                    // and the infinities.
-                    if plain && text.len() > 256 {
+                    // More digits before the point than any declaration admits, zeros too: the
+                    // driver writes zeros for a number of 131,072 digits.
+                    let whole = |text: &str| text.find('.').unwrap_or(text.len());
+                    if plain && text.as_str().map_or(0, whole) > 256 {
                         return fail("VALUE_DOMAIN");
                     }
                     match Parsed::parse(text) {
                         Ok(Parsed::Finite(decimal)) if plain => {
                             Value::Decimal(DecimalValue::Finite(decimal))
                         }
+                        // NaN and the infinities, which a numeric column can hold and no declared
+                        // one admits.
                         Ok(number) if !number.is_finite() => return fail("VALUE_DOMAIN"),
                         _ => return carrier(),
                     }

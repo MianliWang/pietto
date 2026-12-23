@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use pietto_execution::execution::_access::{ExecutionLimits, MySQLAccess, MySQLDeploymentPremise};
-use pietto_execution::execution::_handle::execute;
+use pietto_execution::execution::_errors::failure;
+use pietto_execution::execution::_handle::{_end, execute};
 use pietto_execution::py::{Instance, Value};
 
 use super::{CHILD, child, compile, int, object, project, refusal, s, supported};
@@ -452,4 +453,19 @@ fn test_mysql_route_binds_parameters_with_one_marker_per_read() {
         let submitted = ex::execution_arguments(&owner.request).expect("arguments");
         assert_eq!(format!("{submitted:?}"), format!("{arguments:?}"));
     }
+}
+
+/// A consumer that closes after the one batch that held every row stopped early: `mysql_rows`
+/// saw the source's end with that batch (`mysql_scripted.rs`,
+/// `observed_source_eof_does_not_complete_early_consumer_delivery`), delivery did not reach it,
+/// and `FAILED` needs a `primary` that says which failure it was.
+#[test]
+fn test_mysql_close_after_the_batch_with_every_row_stops_early() {
+    let end = |terminal, primary, states| _end(true, false, Some(terminal), primary, states, false);
+    let stopped = ("EOF", "ROLLBACK_ACK", "INCOMPLETE", "CLOSED");
+    assert_eq!(end("STOPPED_EARLY", None, stopped), "STOPPED_EARLY");
+    // The budget's refusal of the read before that ROLLBACK stays the failure that ended it.
+    let budget = failure("PIE-R3004", None, Some("transaction"), None, None);
+    let refused = ("EOF", "UNKNOWN", "INCOMPLETE", "CLOSED");
+    assert_eq!(end("STOPPED_EARLY", Some(&budget), refused), "FAILED");
 }

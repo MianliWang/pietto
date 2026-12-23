@@ -830,7 +830,10 @@ and fresh trust, source, value and deployment inputs.
   reads, and on the PostgreSQL routes each statement runs with a server-side
   timeout of at most 10 seconds that Pietto sets itself; `mysql_rows` sets no
   server-side timeout and waits at most 10 seconds for each read from the
-  server. It is the read-limit contract: Pietto has no other read limit that
+  server. While a PostgreSQL server compiles a very large expression with JIT it
+  holds to neither the timeout nor the deadline, and the call waits for it
+  ([when, and how to turn JIT off](language.md#statements-too-large-for-the-server)).
+  `ExecutionLimits` is the read-limit contract: Pietto has no other read limit that
   you set, and [Results](#results) states what each limit bounds and what it
   does not.
 - `execute(query, *, route, access, premise, limits=ExecutionLimits(),
@@ -1797,6 +1800,10 @@ this result format, flat and nested, is frozen within `0.2.x`.
 the whole attempt. All are finite positive integers; their defaults are 256
 rows, 1 MiB, 1,048,576 rows and 64 MiB. `batch_rows` is at most 4096 and
 `batch_bytes` at most 8 MiB; `max_rows` and `max_bytes` have no upper cap.
+`max_rows` counts the rows of the result and none of a catalog read. For a query
+that returns or expands a collection it applies to a bound on those rows, which the
+attempt takes from its sources before the statement runs and which can be higher
+([Bounded Collect and Unnest](#bounded-collect-and-unnest)).
 `max_bytes` includes the route's qualifying profile and catalog reads plus every
 delivered batch, including one you have closed. A batch that would cross a bound
 is refused whole (`PIE-R3004`); it is never truncated, and batches already

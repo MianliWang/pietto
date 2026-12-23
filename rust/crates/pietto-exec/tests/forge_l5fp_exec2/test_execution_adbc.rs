@@ -181,12 +181,17 @@ fn test_qualified_adbc_carriers_and_coordinated_damage() {
     }
     // A number that the column holds and its declaration does not admit is the data's fault, as on
     // the other routes; the driver writes the first three. A text that is no number is not.
+    // The driver writes zeros for a number of 131,072 digits or more: never the value 0.
     let long = "1".repeat(257);
+    let zeros = format!("{}.{}", "0".repeat(131_069), "0".repeat(16_383));
+    let tiny = format!("0.{}1", "0".repeat(500));
     for (value, label) in [
         ("nan", "^VALUE_DOMAIN$"),
         ("inf", "^VALUE_DOMAIN$"),
         ("-inf", "^VALUE_DOMAIN$"),
         (&*long, "^VALUE_DOMAIN$"),
+        (&*zeros, "^VALUE_DOMAIN$"),
+        (&*tiny, "^VALUE_DOMAIN$"),
         ("1e100", "^EXECUTION_CARRIER$"),
     ] {
         let mut damaged = raw.clone();
@@ -197,6 +202,12 @@ fn test_qualified_adbc_carriers_and_coordinated_damage() {
             label
         );
     }
+    // The declaration judges the number, not the length of its text: these zeros change nothing.
+    let mut padded = raw.clone();
+    padded[8] = Value::Str(PyStr::from(format!("{amount}{}", "0".repeat(300)).as_str()));
+    assert!(amount.contains('.'), "{amount}");
+    let read = decode_native_rows(&output, "postgres_adbc", Some(&meta), &[padded]);
+    assert_eq!(read.expect("a number of its domain").1.len(), 1);
     type Edit = Box<dyn Fn(&mut AdbcColumnMeta)>;
     let typed = |t: &'static str| -> Edit { Box::new(move |m| m.r#type = t.to_owned()) };
     let metadata = |pairs: &'static [(&'static [u8], &'static [u8])]| -> Edit {

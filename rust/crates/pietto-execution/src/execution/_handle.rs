@@ -144,7 +144,8 @@ pub fn _end(
     if transaction == "NOT_STARTED" {
         return "NOT_STARTED";
     }
-    if source == "EARLY_CLOSE" {
+    // `mysql_rows` sees the source's end with its last batch: a close before delivery's end keeps EOF.
+    if source == "EARLY_CLOSE" || terminal == Some("STOPPED_EARLY") {
         return "STOPPED_EARLY";
     }
     "FAILED"

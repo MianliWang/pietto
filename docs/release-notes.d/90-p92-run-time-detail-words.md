@@ -20,6 +20,8 @@ gives each word's codes, its meaning, where the value or setting is that it name
   the word of its own cause, such as `finalization_failed`.
 - `load_bundle` names what is wrong with the bytes of a bundle by the `bundle_*` words
   that the note on query bundles in this release lists.
+- `postgres_adbc` now returns a number of more than 256 characters that the column's declaration admits, such as
+  `1.00` written with 300 zeros, as `postgres_rows` does. `0.2.7` refused each one with `EXECUTION_CARRIER`.
 - Any other former word that the table below does not list is now `internal_` and that word in lowercase, without the
   first of these beginnings that it has: `PUBLIC_`, `POSTGRES_ADBC_`, `POSTGRES_`, `MYSQL_`, `DUCKDB_ARROW_`,
   `DUCKDB_`, `SQLITE_`, `EXECUTION_`. In the rest, `R2` is written `recovery`, `REALIZATION` `lowering` and
@@ -61,7 +63,7 @@ gives each word's codes, its meaning, where the value or setting is that it name
 | `EXECUTION_AMBIENT_CONNECTION_PROFILE` | `ambient_connection_profile_conflict` |
 | `EXECUTION_ARTIFACT` | `query_artifact_mismatch` |
 | `EXECUTION_CANCELED` | `deadline_limit_exceeded` with `PIE-R3001`, else `internal_canceled` |
-| `EXECUTION_CARRIER` | `internal_carrier`; `result_value_out_of_range` for NaN, an infinity or a number of more than 256 characters in a numeric column on `postgres_adbc` |
+| `EXECUTION_CARRIER` | `internal_carrier`; `result_value_out_of_range` for NaN, an infinity or a number of more than 256 characters that the column's declaration does not admit, in a numeric column on `postgres_adbc` |
 | `EXECUTION_CONNECTION` | `session_connection_mismatch` |
 | `EXECUTION_CONTEXT` | `session_context_mismatch` |
 | `EXECUTION_DEADLINE` | `deadline_limit_exceeded` |

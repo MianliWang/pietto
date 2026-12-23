@@ -293,8 +293,7 @@ pub fn read_control(
         owner._checkpoint()?;
     }
     let mut cursor = connection.cursor(Some(if cleanup { 2 } else { 10 }), Some(2))?;
-    let limits = &owner.request.limits;
-    let batch = usize::try_from(limits.batch_rows).unwrap_or(0);
+    let batch = usize::try_from(owner.request.limits.batch_rows).unwrap_or(0);
     let result = (|| {
         cursor.execute(connection, sql, arguments)?;
         let metadata = (cursor.description())
@@ -308,10 +307,8 @@ pub fn read_control(
                     break;
                 }
                 rows.extend(fetched.iter().cloned());
+                // `max_bytes` bounds these rows; `max_rows` counts only what is delivered.
                 owner._charge_internal(&fetched)?;
-                if rows.len() as i64 > limits.max_rows {
-                    return Err(exec("EXECUTION_RESOURCE_LIMIT"));
-                }
                 if !cleanup {
                     owner._checkpoint()?;
                 }
@@ -323,8 +320,7 @@ pub fn read_control(
                 return Err(exec("MYSQL_CONTROL_WARNING"));
             }
             cursor.execute(connection, "SHOW WARNINGS", &[])?;
-            let size = i64::from(count).min(limits.max_rows) + 1;
-            let diagnostics = cursor.fetchmany(connection, usize::try_from(size).unwrap_or(0))?;
+            let diagnostics = cursor.fetchmany(connection, usize::from(count) + 1)?;
             owner._charge_internal(&diagnostics)?;
             let note = |row: &Row| {
                 matches!(row.first(), Some(Native::Str(s)) if *s == "Note")

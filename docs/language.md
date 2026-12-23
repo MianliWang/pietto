@@ -598,12 +598,11 @@ SQL of `round` of a Float holds its operand five times, so a chain of
 file hold theirs seven times, so a chain of `v = lower(v)` stops after five and
 one of `v = lower(upper(v))` after two; in a project `upper` of a column holds
 the column four times, and `v = upper(v)` stops after six. That of
-`add_months(d, n)` counts as
-about 30 nodes and `d` once, but `n` about five times, so a chain of
-`v = month(add_months(d, v))` stops after five on MySQL and after seven on
-PostgreSQL, or five where the steps are `let`s of a single file. A subquery that
-such a value holds counts as 100 nodes on PostgreSQL. In a project each `let` that
-computes a value, and each `where`, is a step like a table of its own. PostgreSQL also
+`add_months(d, n)` counts as about 30 nodes and `d` once, but `n` three times on
+PostgreSQL and five times on MySQL, so a chain of `v = month(add_months(d, v))`
+stops after seven on PostgreSQL and after five on MySQL. A subquery that such a value
+holds counts as 100 nodes on PostgreSQL. In a project each `let` that computes a
+value, and each `where`, is a step like a table of its own. PostgreSQL also
 copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
 each option that reads a column and once for all the others, so
 `v = 1 if 0 <= v <= 10 else 2` doubles at each step there. MySQL computes the
@@ -635,6 +634,17 @@ Float, and `/` and `%` of an Int whose divisor is tested for 0. PostgreSQL also
 keeps a relation apart that the statement reads more than once. MySQL writes it
 again for each read, so its SELECTs double where each step joins the one before
 to itself, or reads it in a FULL JOIN, whose SQL holds both inputs twice.
+
+A statement below the limit can still be too much for PostgreSQL's JIT compiler.
+The server uses it by default for a statement whose cost it estimates as high, as it
+does for a long chain over a few thousand rows. While it compiles it obeys neither
+`statement_timeout` nor a cancel. On PostgreSQL 18.6 with a timeout of 10 s, chains of
+up to 36,000 nodes over 5,000 rows took at most 7 s and 0.9 GB of memory. Most of more
+than 57,000 timed out, some only after 3 to 8 minutes and with up to 4.6 GB, such as
+14 steps of `v = 1 if abs(v) in (1, n) else 2`. With JIT off all ran, in at most 9 s and
+0.4 GB. For such a statement run `SET jit = off` first, or set it for the account of
+`postgres_rows` and `postgres_adbc` (`ALTER ROLE reader SET jit = off`): these routes
+run a query with the account's setting.
 
 Read a repeated value once, aggregate between the steps, or store one of them
 as a table to split the query. DuckDB does not repeat relations in this way

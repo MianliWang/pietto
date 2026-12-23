@@ -726,7 +726,8 @@ fn native_epoch_requires_same_server_and_explicit_control_context() {
 
 /// `test_observed_source_eof_does_not_complete_early_consumer_delivery`: the source's EOF was
 /// read with the first batch, then the consumer closes: source EOF, delivery INCOMPLETE (the
-/// open transaction is rolled back, where the offline Python owner had none).
+/// open transaction is rolled back, where the offline Python owner had none). The terminal
+/// STOPPED_EARLY without a primary failure is what the public `end` says.
 #[test]
 fn observed_source_eof_does_not_complete_early_consumer_delivery() {
     let artifact = bag();
@@ -749,6 +750,41 @@ fn observed_source_eof_does_not_complete_early_consumer_delivery() {
         ),
         ("EOF", "INCOMPLETE", "ROLLBACK_ACK")
     );
+    assert_eq!(owner.terminal(), Some("STOPPED_EARLY"));
+    assert!(
+        o.primary.is_none() && o.cleanup_failures.is_empty(),
+        "{o:?}"
+    );
+}
+
+/// `max_rows` counts the rows that are delivered, not those of the catalog: an attempt whose
+/// catalog reads give more rows than that delivers its two rows under a limit of two, and a limit
+/// of one refuses the batch, not the admission.
+#[test]
+fn max_rows_does_not_count_catalog_rows() {
+    let artifact = bag();
+    let attempt = |max_rows: i64| {
+        let server = Server::start(world(&artifact), healthy());
+        let limits = ExecutionLimits {
+            max_rows,
+            ..ExecutionLimits::default()
+        };
+        let owner = owner(&artifact, server.port, limits);
+        (owner, server)
+    };
+    let (mut two, server) = attempt(2);
+    delivers_two_rows(&mut two, &server);
+    let (mut one, _server) = attempt(1);
+    assert_eq!(one.open().map_err(|e| raised(&e)), Ok(()));
+    let refused = one.__next__().map(|b| b.is_some());
+    assert_eq!(
+        refused.map_err(|e| raised(&e)),
+        Err((
+            "ResultError".to_owned(),
+            "EXECUTION_RESOURCE_LIMIT".to_owned()
+        ))
+    );
+    assert_eq!(one.outcome().rows, 0);
 }
 
 /// A last batch that its checks refuse leaves its rows out, so the attempt records no source EOF:
