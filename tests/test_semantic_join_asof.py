@@ -694,6 +694,13 @@ _UNLOWERED = {
         "    from generate_series(1, 31, 1) as n\n    let rate = rates\n"
         "    asof left join rate on n.n >= rate.valid_from\n    select x = n.n\n"
     ),
+    "table_function_joined": (
+        "    from generate_series(1, 31, 1) as n\n"
+        "    inner join orders on orders.id == n.n\n    let price = prices\n"
+        "    asof left join price on "
+        + _ON.format(e="orders")
+        + "\n    select order_id = orders.id\n"
+    ),
     "target_let_block": (
         _LET_BLOCK.format(capture="", where="")
         + "    from orders\n    asof left join price on "
@@ -722,7 +729,12 @@ _UNLOWERED = {
         + "    where orders.product_id in other\n    select order_id = orders.id\n"
     ),
 }
-_NOT_YET = ("PIE-S2336", "asof JOIN is not available in projects yet.")
+_NOT_YET = (
+    "PIE-S2336",
+    "A project takes an asof JOIN only in a table or query without a `let NAME:` "
+    "block whose FROM is not a table function: do the asof JOIN in one first, and "
+    "read it with `from`.",
+)
 _SOURCE_ONLY = (
     "PIE-S2386",
     "asof JOIN joins only a source: one latest row is proved by the source "
@@ -748,6 +760,8 @@ _CROSS = (
         ("values_earlier", False, _VALUES_TYPE),
         ("table_function", False, (_CROSS[0], _CROSS[1].format(">="))),
         ("table_function", True, (_CROSS[0], _CROSS[1].format(">"))),
+        ("table_function_joined", False, _NOT_YET),
+        ("table_function_joined", True, ("PIE-S2336", _STRICT)),
         ("target_let_block", False, _SOURCE_ONLY),
         ("target_let_block", True, ("PIE-S2336", _STRICT)),
         ("target_capture_let", False, _SOURCE_ONLY),

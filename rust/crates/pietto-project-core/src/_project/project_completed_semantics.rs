@@ -3962,7 +3962,7 @@ impl std::hash::Hash for CompiledCompletedSemanticResult {
 }
 
 /// py: `_project/project_completed_semantics.py:2492`. A captured field read widened to
-/// nullable by the capture rule. `plain` is `records` as `_plain_records` gives them.
+/// nullable or unknown by the capture rule. `plain` is `records` as `_plain_records` gives them.
 pub fn _captured(
     plain: &pietto_project_base::_project::project_compiled_schema::Records,
     read: &Address,
@@ -3972,24 +3972,32 @@ pub fn _captured(
     Arc<pietto_semantic::semantic::model::ValueType>,
     Option<Arc<crate::ports::Realization>>,
 )> {
+    use crate::py::BoolOrStr;
     use pietto_semantic::semantic::model::{EffectiveNullability, ValueType, ValueTypeKind};
     let (_, nullability) =
         pietto_project_base::_project::project_compiled_schema::captured_logical(
             plain,
             &Value::Address(read.clone()),
         )?;
-    if !_is_str(&nullability, "nullable") {
+    let (nullability, nullable) = if _is_str(&nullability, "nullable") {
+        (EffectiveNullability::Nullable, BoolOrStr::Bool(true))
+    } else if _is_str(&nullability, "unknown") {
+        (
+            EffectiveNullability::Unknown,
+            BoolOrStr::Str("unknown".to_owned()),
+        )
+    } else {
         return Ok((typed, realized));
-    }
+    };
     Ok((
         Arc::new(ValueType {
             resolved_type: Arc::clone(&typed.resolved_type),
-            nullability: EffectiveNullability::Nullable,
+            nullability,
             kind: ValueTypeKind::Known,
         }),
         realized.map(|realized| {
             Arc::new(crate::ports::Realization {
-                nullable: crate::py::BoolOrStr::Bool(true),
+                nullable,
                 ..(*realized).clone()
             })
         }),

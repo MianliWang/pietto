@@ -27,3 +27,14 @@ imports a `relationship` had a window over a computed key, such as
 Every table and query of the project was then refused with
 `Project planning roots are unavailable.` The window key keeps its place
 beside the relationship now, in `select` and in `qualify`.
+
+### Unnest a collection that another relation hands on
+
+`check --project` ended in an internal error (`Unnest nested fields require one
+exact Collect authority`) when a query unnested a collected field that its
+relation only selects from another one, such as `rows = parent.nested`. It
+checks now, and PostgreSQL emits it by the rules of any other Unnest.
+
+`emit-sql` also emits the Unnest of a relation with two collections behind
+another JOIN, which was PIE-B1008 `internal_plan_ast_correspondence`, and
+`compile_query` takes an Unnest in a `table`, which `emit-sql` had verified.

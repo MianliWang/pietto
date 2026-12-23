@@ -1558,6 +1558,88 @@ def test_an_inner_join_on_a_computed_test_proves_its_column(tmp_path, target):
         assert doc["columns"][1]["nullable"] is False, name
 
 
+@pytest.mark.parametrize(
+    ("target", "case", "variant"),
+    [
+        ("postgres", "V_join_nullsafe", "inner_nulls"),
+        ("mysql", "V_join_nullsafe", "inner_nulls"),
+        ("mysql", "V_row_blocked", "float_arithmetic"),
+    ],
+)
+def test_a_structure_limit_is_named_before_a_form_of_the_older_sql(
+    tmp_path, target, case, variant
+):
+    """The older SQL of these statements is refused, but they are emitted, so a
+    contract that allows fewer nodes is what the author must hear of."""
+    item = probe.fixture(target, case, variant)
+
+    def limited(name, **limits):
+        contract = json.loads(item["contract"])
+        contract["environment"].append(
+            {"key": "resource_limits", "scope": "statement", "value": limits}
+        )
+        _, outcome = probe.compile_case(
+            tmp_path / name, item["source"], json.dumps(contract), item["policy"]
+        )
+        doc = public(outcome)
+        return doc["status"], [
+            (b["code"], b["subject"]["detail"]) for b in doc.get("blockers", [])
+        ]
+
+    assert limited("wide", nodes=1000) == ("VERIFIED", [])
+    refused = ("BLOCKED", [("PIE-B1007", "generated_structure_limit_exceeded")])
+    assert limited("nodes", nodes=8) == refused
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("read", "nullable"),
+    [
+        ("    where exists near\n    select a = lhs.id, b = r.v\n", False),
+        ("    cross join near\n    select a = lhs.id, b = near.mine\n", "unknown"),
+        ("    left join near on True\n    select a = lhs.id, b = near.mine\n", True),
+    ],
+    ids=["exists", "cross", "left"],
+)
+def test_a_let_captures_a_computed_column_that_an_inner_join_proves(
+    tmp_path, target, read, nullable
+):
+    """The JOIN proves `v` for the rows after it; the captured field keeps the
+    nullability that its own relation gives it."""
+    from pietto import execution
+
+    for name, value, test in (
+        ("sum", "key + 1", "r.v == lhs.id"),
+        ("comparison", "key > 1", "r.v"),
+        ("chain", "1 <= key <= 3", "r.v"),
+        ("not", "not (key > 1)", "r.v"),
+    ):
+        body = (
+            f"table computed:\n    from rhs\n    select id, v = {value}\n"
+            "query result:\n    let near:\n        capture r\n        from rhs\n"
+            "        where rhs.id == r.id and r.v is not None\n"
+            "        select id, mine = r.v\n    from lhs\n    let r = computed\n"
+            f"    inner join r on r.id == lhs.id and {test}\n{read}"
+        )
+        item = probe.join_witness(target, body)
+        root = tmp_path / name
+        _, outcome = probe.compile_case(
+            root, item["source"], item["contract"], item["policy"]
+        )
+        doc = public(outcome)
+        assert doc["status"] == "VERIFIED", (name, doc["blockers"])
+        assert doc["columns"][1]["nullable"] == nullable, name
+        query = execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query",
+            name="result",
+            dialect=target,
+            emission_contract="contract.json",
+        )
+        assert query.emission == outcome, name
+
+
 _TYPED_FIELDS = (
     ("id", "Int", False),
     ("qty", "Int", True),

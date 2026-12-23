@@ -58,8 +58,9 @@ its limit (16 MiB, or the contract's `artifact_bytes`) in canonical form only.
 again: this is a defect in Pietto, please report it. `PUBLIC_BUNDLE_UNSUPPORTED`
 is gone, because no bundle can hold a guard program or a refinement.
 
-A query whose SQL or emission document is over its byte limit is refused with
-`PIE-B1007` when it is compiled, too. For some MySQL queries, such as a sum of
-`Float` fields, and for a JOIN on `same_value` on PostgreSQL as well, the
-refusal named a form that Pietto does not emit, such as `PIE-B1003`
+A query whose SQL or emission document is over its byte limit, or whose SQL has
+more nodes, columns or parameters than the contract's `resource_limits` allow,
+is refused with `PIE-B1007` when it is compiled, too. For some MySQL queries,
+such as a sum of `Float` fields, and for a JOIN on `same_value` on PostgreSQL as
+well, the refusal named a form that Pietto does not emit, such as `PIE-B1003`
 `join_on_expression_not_admitted`.

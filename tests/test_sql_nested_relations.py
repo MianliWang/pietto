@@ -109,7 +109,7 @@ def _project(tmp_path, shape, dialect):
     return root
 
 
-def _emit(root, dialect, capsys, *extra):
+def _emit(root, dialect, capsys, *extra, kind="query"):
     code = cli_main(
         [
             "emit-sql",
@@ -118,7 +118,7 @@ def _emit(root, dialect, capsys, *extra):
             "--module",
             "main.pietto",
             "--kind",
-            "query",
+            kind,
             "--name",
             "result",
             "--dialect",
@@ -649,6 +649,102 @@ def test_a_direct_unnest_cli_and_public_compile_share_the_verified_artifact(
     )
     assert query.emission == out.encode()
     assert emission_public.decode_public(out.encode()) == document
+
+
+_TWO_LISTS = """query pair:
+    let first:
+        from orders
+        select:
+            id
+        order by id
+    let second:
+        capture rows
+        from orders
+        where orders.customer_id == rows.id
+        select:
+            total
+        order by orders.id
+    from rows
+    select:
+        id
+        firsts = collect first
+        seconds = collect second
+"""
+_HELD = """table held:
+    from rows
+    inner join parent on parent.id == rows.id
+    select:
+        id = rows.id
+        kept = parent.nested
+        again = parent.nested
+"""
+
+
+def _unnested(relation, field, column="total", *, kind="query", before=""):
+    return (
+        f"{kind} result:\n    from {relation}\n{before}"
+        f"    let o = unnest({relation}.{field})\n    cross join o\n"
+        f"    select:\n        id = {relation}.id\n        v = o.{column}\n"
+    )
+
+
+_HANDED_ON = {
+    # A program, its relation `result`, and the child array that its UNNEST reads.
+    "by one name": (UNNEST_PARENT + _HELD + _unnested("held", "kept"), "c1_1"),
+    "by another name": (UNNEST_PARENT + _HELD + _unnested("held", "again"), "c2_1"),
+    "twice": (
+        UNNEST_PARENT
+        + _HELD
+        + "query third:\n    from rows\n    left join held on held.id == rows.id\n"
+        + "    select:\n        id = rows.id\n        last = held.again\n"
+        + _unnested("third", "last"),
+        "c1_1",
+    ),
+    # A table's Unnest: compile_query refused what emit-sql verified.
+    "by a table": (UNNEST_PARENT + _unnested("parent", "nested", kind="table"), "c1_1"),
+    # Two collections of one relation behind another JOIN; `result` reads one of them.
+    "beside the first": (
+        _TWO_LISTS
+        + _unnested(
+            "pair", "seconds", before="    inner join rows on rows.id == pair.id\n"
+        ),
+        "c2_0",
+    ),
+    "beside the second": (
+        _TWO_LISTS
+        + _unnested(
+            "pair", "firsts", "id", before="    inner join rows on rows.id == pair.id\n"
+        ),
+        "c1_0",
+    ),
+}
+
+
+@pytest.mark.parametrize(("body", "array"), _HANDED_ON.values(), ids=_HANDED_ON.keys())
+def test_every_unnest_that_emits_compiles(tmp_path, capsys, body, array):
+    root = project(
+        tmp_path / "project", {"main.pietto": HEAD.format(target="postgres") + body}
+    )
+    contract = json.loads(emission_contract("postgres"))
+    contract["environment"].append(
+        {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"}
+    )
+    (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    kind = "table" if "table result:" in body else "query"
+    code, out, _ = _emit(root, "postgres", capsys, "--format", "json", kind=kind)
+    assert code == 0, out
+    document = json.loads(out)
+    assert document["status"] == "VERIFIED"
+    assert re.search(rf'LATERAL ROWS FROM \(.*"{array}"\)', document["sql"])
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind=kind,
+        name="result",
+        dialect="postgres",
+        emission_contract="contract.json",
+    )
+    assert query.emission == out.encode()
 
 
 # A Timestamp JOIN port beside a CROSS JOIN fails the scalar meaning admission;

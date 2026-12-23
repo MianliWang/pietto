@@ -1740,10 +1740,13 @@ pub fn _verify_row_value(
             };
             let read = column.realization.clone().ok_or("AttributeError")?;
             let mut expected = read.clone();
-            if Some(&expected.nullable) != nullable.as_ref()
-                && nullable == Some(BoolOrStr::Bool(true))
+            if expected.nullable == BoolOrStr::Bool(false)
+                && let Some(wider) = &nullable
             {
-                expected = widened(&expected);
+                expected = Arc::new(Realization {
+                    nullable: wider.clone(),
+                    ..(*expected).clone()
+                });
             }
             if !_same_read(&captured.column, column)
                 || Some(&expected.tag) != tag.as_ref()

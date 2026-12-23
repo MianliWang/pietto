@@ -365,11 +365,14 @@ pub fn _validate_unnest_sources(
         let Some(source_field) = &unnest.source_field else {
             continue;
         };
+        // The field is the Collect's own output, or another relation's that hands it on.
         let matches = collect_facts
             .iter()
             .filter(|collect| {
                 collect.status == ProjectNestedRelationFactStatus::Available
-                    && collect.output.as_ref() == Some(source_field)
+                    && collect.output.as_ref().is_some_and(|output| {
+                        output == source_field || output.owner != source_field.owner
+                    })
                     && unnest
                         .collect_read
                         .as_ref()

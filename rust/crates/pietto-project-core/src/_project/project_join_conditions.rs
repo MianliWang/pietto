@@ -1222,7 +1222,9 @@ pub fn _asof_diagnostic(
         // Only the latest-row test keeps one joined row; fail closed without it.
         return Some(_diagnostic(
             &clause.span,
-            "asof JOIN is not available in projects yet.",
+            "A project takes an asof JOIN only in a table or query without a `let NAME:` block \
+             whose FROM is not a table function: do the asof JOIN in one first, and read it \
+             with `from`.",
             "PIE-S2336",
         ));
     }

@@ -50,17 +50,14 @@ fn test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list() {
             "{id}: {alone:?}"
         );
         let reported = details(&build_case(&calls[1]));
-        assert!(
-            reported
-                .iter()
-                .any(|d| d == "join_on_expression_not_admitted"),
-            "{id}: {reported:?}"
-        );
-        assert_eq!(
-            reported.iter().any(|d| d == detail),
-            name != "node_limit",
-            "{id}: {reported:?}"
-        );
+        if name == "node_limit" {
+            // Pietto emits the cell, so the contract's limit is the one reason.
+            assert_eq!(reported, [detail], "{id}");
+            continue;
+        }
+        for expected in ["join_on_expression_not_admitted", detail] {
+            assert!(reported.iter().any(|d| d == expected), "{id}: {reported:?}");
+        }
     }
 }
 

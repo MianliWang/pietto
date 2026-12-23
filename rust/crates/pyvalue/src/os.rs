@@ -64,7 +64,10 @@ pub fn fs_codec() -> FsCodec {
 /// `sys.getfilesystemencodeerrors()` (the native module's init): a pair this crate serves stays
 /// in Rust, any other goes through `host`, CPython's own codec.
 ///
-/// ```
+/// `standalone_crate`: the codec is the process's, and in the one process that the merged
+/// examples share, this hook would answer the reads of the others.
+///
+/// ```standalone_crate
 /// # #[cfg(unix)] {
 /// fn decode(_: &[u8]) -> pyvalue::PyStr { unreachable!() }
 /// fn encode(_: &pyvalue::PyStr) -> Result<Vec<u8>, pyvalue::PyError> { unreachable!() }

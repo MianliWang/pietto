@@ -2910,6 +2910,21 @@ reproducer = "tests/test_sql_project_scalar_expressions.py::test_a_key_that_name
 reason = "Message text only: PIE-S2102 for an ORDER BY key that names a SELECT output which a project cannot order by yet, over a JOIN or in a relation that the project completes itself. 0.2.3 told the reader to restate the output's expression, or to bind it with `let`. The first is refused with PIE-B1003 order_expression_not_admitted unless the SELECT also lists each field that the expression reads. The second is refused on DuckDB over a JOIN (order_key_not_admitted), and in check where the value reads a relation by `scalar`, `exists` or `in` (PIE-S2348 to PIE-S2350). The candidate names the way that emits, on PostgreSQL, MySQL and DuckDB for every such output without a header parameter and on PostgreSQL and MySQL for one with it, but not for an output that reads a captured field: compute it in an earlier query, or in a `let` block where it reads a header parameter, and order by its column. Code, severity, location, order and exit code are unchanged; each of the 37 cells grows by the one sentence."
 
 [[row]]
+id = "RG-MSGS-ASOF"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-tree::harvest-project/2b9b82c9ae18a38e::E0",
+    "project.check.check::text-tree::harvest-project/2b9b82c9ae18a38e::E0",
+    "project.explain::json-tree::harvest-project/2b9b82c9ae18a38e::E0",
+    "project.explain::text-tree::harvest-project/2b9b82c9ae18a38e::E0",
+]
+match = { count = 4, ids_sha256 = "5e2b1388128dcbc62ee06f7ccb2f4518234bb05854fb9d59b9a6b766742e137b" }
+approved = { by = "lead", record = "c1 landing dispatch trainr1 2026-12-22: approved for the integration tree (lane lows3, item 52 of LOWS.md, b-lows3/register-rows.toml)" }
+reproducer = "tests/test_semantic_join_asof.py::test_a_project_lowers_an_asof_join_only_where_normalization_takes_its_any"
+reason = "PIE-S2336 of a project's asof JOIN beside a `let NAME:` block or over the rows of a table function said that asof JOIN is not available in projects yet, which was false. The message now says which project table or query takes one and the way: do the asof JOIN in one first and read it with `from` (130 more bytes). Code, position, exit code and verdict are unchanged."
+
+[[row]]
 id = "RG-N03-1"
 category = "R-OPEN"
 between = "anchor~current"

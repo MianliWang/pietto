@@ -212,6 +212,73 @@ def test_an_unnest_of_an_imported_relation_and_of_a_joined_producer(
     assert diagnostics == []
 
 
+_HANDED = {
+    # The relations between `parent` and its reader, and the nested field that they
+    # hand on to it.
+    "once": (("from parent", "select:", "    id", "    nested"), ("nested",)),
+    "renamed": (
+        ("from parent", "select:", "    id = parent.id", "    rows = parent.nested"),
+        ("rows",),
+    ),
+    "two names": (
+        ("from parent", "select:", "    id", "    nested", "    rows = parent.nested"),
+        ("rows", "nested"),
+    ),
+    "joined": (
+        (
+            "from customers",
+            "inner join parent on parent.id == customers.id",
+            "select:",
+            "    id = customers.id",
+            "    rows = parent.nested",
+        ),
+        ("rows",),
+    ),
+}
+
+
+@pytest.mark.parametrize("twice", [False, True], ids=["one", "two"])
+@pytest.mark.parametrize("imported", [False, True], ids=["local", "imported"])
+@pytest.mark.parametrize(("body", "fields"), _HANDED.values(), ids=_HANDED.keys())
+def test_an_unnest_of_a_collection_that_another_relation_hands_on(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    body: tuple[str, ...],
+    fields: tuple[str, ...],
+    imported: bool,
+    twice: bool,
+) -> None:
+    """The reader's field is the Collect's own output under another owner, and
+    under each name that its relations gave it."""
+
+    parts = [HEAD, _query(*body, name="held")]
+    last = "held"
+    if twice:
+        carried = tuple(f"    {field}" for field in fields)
+        parts.append(_query("from held", "select:", "    id", *carried, name="again"))
+        last = "again"
+    readers = [
+        _query(
+            f"from {last}",
+            f"let o = unnest({last}.{field})",
+            "cross join o",
+            "select:",
+            f"    id = {last}.id",
+            "    total = o.total",
+            name=f"reader_{field}",
+        )
+        for field in fields
+    ]
+    sources = {"main.pietto": "".join(parts + readers)}
+    if imported:
+        port = f"(\n    query {last},\n)\n"
+        sources = {
+            "main.pietto": "".join(parts) + f"export {port}",
+            "reader.pietto": f'from "main.pietto" import {port}' + "".join(readers),
+        }
+    assert _checked(capsys, tmp_path, sources) == []
+
+
 def test_the_language_example_checks(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

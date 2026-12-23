@@ -1462,7 +1462,8 @@ fn second_is_nullable(value: &Value) -> Result<bool, SchemaError> {
 }
 
 /// py: `_project/project_compiled_schema.py:752`: a captured field read's type: its port's,
-/// nullable when any port that carries the field from its binding's input is.
+/// nullable, else unknown, when any port that carries the field from its binding's input is: no
+/// JOIN condition narrows a captured field.
 pub fn captured_logical(records: &Records, read: &Value) -> Result<(Value, Value), SchemaError> {
     let read_record = at(records, read)?;
     let used = at(records, read_record.get("use")?)?;
@@ -1473,9 +1474,13 @@ pub fn captured_logical(records: &Records, read: &Value) -> Result<(Value, Value
         _ => return Err(SchemaError::Python("ValueError")),
     };
     for p in chain {
-        if second_is_nullable(p.get("logical")?)? {
+        let logical = p.get("logical")?;
+        if second_is_nullable(logical)? {
             nullability = Value::str("nullable");
             break;
+        }
+        if logical.tuple().and_then(|pair| pair.get(1)) == Some(&Value::str("unknown")) {
+            nullability = Value::str("unknown");
         }
     }
     Ok((tag, nullability))

@@ -1280,14 +1280,8 @@ pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<
     let mut ok = join.address.kind == "join";
     if ok {
         let join_owner = at(records, join.get("owner")?)?;
-        for key in [
-            "module",
-            "module_position",
-            "position",
-            "namespace",
-            "kind",
-            "let",
-        ] {
+        // Not `kind`: an Unnest is recorded as a query, and its JOIN's owner may be a table.
+        for key in ["module", "module_position", "position", "namespace", "let"] {
             if join_owner.get(key)? != owner.get(key)? {
                 ok = false;
                 break;

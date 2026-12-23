@@ -3300,7 +3300,8 @@ query order_prices:
   without a relation `let NAME:` block whose FROM is not a table function;
   elsewhere, such as a query whose earlier input is a `let NAME:`
   block or whose asof JOIN is inside one, the JOIN is checked and then
-  refused with `asof JOIN is not available in projects yet.` (PIE-S2336).
+  refused with PIE-S2336: do the asof JOIN in a table or query without such a
+  block first, and read that one with `from`.
   An aggregate after an asof JOIN is accepted only where its `on` keys match
   a `unique(...)` of the joined source, as after any JOIN, and is otherwise
   refused (PIE-S2333): do the asof JOIN in one query and aggregate in a query
@@ -4360,9 +4361,11 @@ body names it, the body declares `o` only once and the module defines no
 `any(... for x in o)` reads `o` as a relation. The argument is no expression:
 `binding` is the FROM input or a CROSS, INNER or LEFT JOIN written before the
 let, and `field` is a nested field that a `collect` SELECT item of its relation
-outputs. After `let p = parent` and `from p`, write `unnest(p.nested)`, since
-`parent` is no binding of the body. Another binding, a field of another type or
-one of unknown type is PIE-S2806, and an unknown field PIE-S2102.
+outputs, or one that its relation selects from another (`rows = parent.nested`),
+which expands to the same rows as in `parent`. After `let p = parent` and
+`from p`, write `unnest(p.nested)`, since `parent` is no binding of the body.
+Another binding, a field of another type or one of unknown type is PIE-S2806,
+and an unknown field PIE-S2102.
 
 `o` has the fields of the collected let, with their types and nullability, and
 `o.total` reads one after the JOIN, in `on`, `where`, the SELECT and

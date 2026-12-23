@@ -9604,14 +9604,14 @@ mod builder {
             })
     }
 
-    /// A join port's field `evidence.resolved_type.nested`.
-    fn port_nested(
+    /// A join port's field `evidence`.
+    fn port_evidence(
         port: &joining::ProjectSQLJoinPort,
-    ) -> Option<Arc<pietto_project_core::_project::model::ProjectNestedRelationType>> {
+    ) -> &pietto_project_core::_project::model::ProjectRowField {
         use crate::py::ProjectIROutputFieldOccurrenceOrProjectIRJoinedRowField as F;
         match &port.field {
-            F::ProjectIROutputFieldOccurrence(f) => f.evidence.resolved_type.nested.clone(),
-            F::ProjectIRJoinedRowField(f) => f.evidence.resolved_type.nested.clone(),
+            F::ProjectIROutputFieldOccurrence(f) => &f.evidence,
+            F::ProjectIRJoinedRowField(f) => &f.evidence,
         }
     }
 
@@ -9807,12 +9807,19 @@ mod builder {
                         continue;
                     }
                     let image = self.join_ports_by_ref.get(port).ok_or_else(key_error)?;
-                    let same = match (port_nested(image), &semantic.nested_type) {
+                    let field = port_evidence(image);
+                    let same = match (&field.resolved_type.nested, &semantic.nested_type) {
                         (None, None) => true,
-                        (Some(a), Some(b)) => Arc::ptr_eq(&a, b),
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         _ => false,
                     };
-                    if same {
+                    // One relation may hand the same collection on under two names.
+                    if same
+                        && semantic
+                            .source_field
+                            .as_ref()
+                            .is_some_and(|f| f.name == field.name)
+                    {
                         candidates.push(port.clone());
                     }
                 }

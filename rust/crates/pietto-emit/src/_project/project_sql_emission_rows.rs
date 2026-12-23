@@ -47,12 +47,14 @@ thread_local! {
 /// `derive()`; when `refused` holds of it for a MySQL statement or a null-safe JOIN cell,
 /// `derive()` once more as main (AS_MAIN), unless it already is. When main does not refuse it
 /// and its plan holds an R01 Float membership (mysql_float_memberships), the first derivation
-/// stands: that refusal.
+/// stands: that refusal. So does one that is `limited`, a limit of the contract, where main
+/// refuses too: main's words would name a form that Pietto does emit.
 pub fn as_main_if_refused<T>(
     ast: &Ast,
     request: &PreparedEmission,
     derive: impl Fn() -> T,
     refused: impl Fn(&T) -> bool,
+    limited: impl Fn(&T) -> bool,
 ) -> T {
     let _frame = crate::frames::enter("as_main_if_refused");
     // Test seam: installed, the rule answers its own derivation (Python's
@@ -81,10 +83,12 @@ pub fn as_main_if_refused<T>(
         crate::frames::genexpr(&derive)
     };
     let plan = request.plan().unwrap_or_else(|error| raise(error));
-    if !refused(&main) && !mysql_float_memberships(&plan).is_empty() {
-        return result;
-    }
-    main
+    let stands = if refused(&main) {
+        limited(&result)
+    } else {
+        !mysql_float_memberships(&plan).is_empty()
+    };
+    if stands { result } else { main }
 }
 
 thread_local! {
@@ -10634,7 +10638,8 @@ pub fn build_row_value(
         ),
         PlanExpr::ProjectSQLCapturedField(field) => {
             // An inline let's scope carries each capture record's outer row; a captured field
-            // may be typed wider (nullable) than the outer column.
+            // may be typed wider (nullable or unknown) than the outer column, which a JOIN
+            // condition narrowed.
             const OUTSIDE: Problem = ("PIE-B1001", "internal_captured_field_outside_scope");
             let Some(Scoped::Capture(scope)) = scoped(columns, &field.capture) else {
                 return Err(OUTSIDE);
@@ -10658,10 +10663,10 @@ pub fn build_row_value(
                 return Err(("PIE-B1002", "internal_captured_field_logical_type_drift"));
             }
             if realization.nullable != nullable {
-                if nullable != BoolOrStr::Bool(true) || realization.nullable != bool_false {
+                if realization.nullable != bool_false {
                     return Err(("PIE-B1002", "internal_captured_field_null_drift"));
                 }
-                realization = with_nullable(&realization, BoolOrStr::Bool(true));
+                realization = with_nullable(&realization, nullable.clone());
             }
             Ok(RowValue::SQLCapturedReference(Arc::new(
                 SQLCapturedReference {

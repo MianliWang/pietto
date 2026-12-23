@@ -1587,7 +1587,18 @@ pub fn emission_blockers(
                 .iter()
                 .any(|b| guarded.is_none() || b.detail != "requirement_enforcement_missing")
         },
+        |blockers| structure_limited(blockers),
     )
+}
+
+/// Whether a refusal is only the contract's limits on a statement not yet written.
+pub fn structure_limited(blockers: &[Arc<Blocker>]) -> bool {
+    blockers.iter().all(|blocker| {
+        matches!(
+            blocker.detail.as_str(),
+            "generated_structure_limit_exceeded" | "parameter_occurrence_limit_exceeded"
+        )
+    })
 }
 
 /// `(span.path or "", span.line, span.column)`: a source-order key.

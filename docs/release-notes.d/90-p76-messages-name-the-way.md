@@ -84,7 +84,13 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   place of a literal.
 - An INNER JOIN whose `on` tests a column that an earlier query computes by a
   comparison, `and`, `or`, `matches(...)` or a conditional of tests now emits
-  in a project. It was PIE-B1002 `join_output_nullability_drift`.
+  in a project. It was PIE-B1002 `join_output_nullability_drift`. So does one
+  whose `on` tests such a column, or an arithmetic one, that a `let` with
+  `capture` lines reads (PIE-B1002 `internal_captured_field_null_drift`).
+- PIE-S2336 for an asof JOIN in a project query with a `let NAME:` block, or
+  over the rows of a table function, names the way: do the asof JOIN in one
+  table or query first and read it with `from`. It said that projects have no
+  asof JOIN.
 - PIE-B1003 `field_meaning_not_admitted` is located at the
   CROSS JOIN, or the `where any(...)` or `not any(...)` filter before a JOIN,
   that it refuses, says that the statement reads a `Date`, `Timestamp` or `UUID`

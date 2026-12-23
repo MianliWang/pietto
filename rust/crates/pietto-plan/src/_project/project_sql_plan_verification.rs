@@ -10516,6 +10516,7 @@ pub fn _unnest_structure(plan: &ProjectSQLPlan) -> Result<bool, Raised> {
                 .nested
                 .as_ref()
                 .is_some_and(|n| Arc::ptr_eq(n, nested_type))
+                && (semantic.source_field.as_ref()).is_some_and(|field| field.name == evidence.name)
             {
                 sources.push(port.clone());
             }

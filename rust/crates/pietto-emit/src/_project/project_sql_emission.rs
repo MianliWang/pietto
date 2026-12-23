@@ -242,6 +242,7 @@ pub fn realize_project_sql(
         "project_sql_emission.realize_project_sql",
     );
     let _frame = crate::frames::enter("realize_project_sql");
+    use crate::_project::project_sql_emission_ast::structure_limited;
     use crate::_project::project_sql_emission_verification::prepared_current;
     let current = prepared_current(ast, request)
         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
@@ -269,6 +270,7 @@ pub fn realize_project_sql(
                 if STATEMENT_LIMITS.contains(&blocker.detail.as_str()));
             outcome.status == "BLOCKED" && !limited
         },
+        |outcome| structure_limited(&outcome.blockers),
     );
     Arc::new(EmissionOutcome {
         status: outcome.status.clone(),

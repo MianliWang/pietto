@@ -716,12 +716,19 @@ fn unnest_problems(
     let width = collected.lateral.arrays.len();
     // Exactly one group's arrays, in child order: the producer's header names them after the
     // group's count column, c<i>_<j>.
-    let header = producer.cte_columns().len() == unit_len(producer);
+    // The header leaves out what a producing JOIN withheld.
+    let hidden = |end: usize| match producer {
+        Unit::Join(unit) => (unit.columns.iter().take(end))
+            .filter(|column| matches!(column, JoinOutput::Withheld(_)))
+            .count(),
+        _ => 0,
+    };
+    let header = producer.cte_columns().len() + hidden(unit_len(producer)) == unit_len(producer);
     let name = if header {
         Some(
             producer
                 .cte_columns()
-                .get(position)
+                .get(position - hidden(position))
                 .ok_or("IndexError")?
                 .name
                 .clone(),
@@ -851,6 +858,13 @@ fn unnest_problems(
     let mut nested_positions = HashSet::new();
     let mut carried = HashSet::new();
     for i in 0..split {
+        // What an earlier JOIN withheld, for no later reader, stays withheld.
+        if let Unit::Join(earlier) = producer
+            && matches!(earlier.columns.get(i), Some(JoinOutput::Withheld(_)))
+        {
+            nested_positions.insert(i);
+            continue;
+        }
         let Some(group) = unit_group_at(producer, i)?.and_then(|g| nested::original_group(&g))
         else {
             continue;
