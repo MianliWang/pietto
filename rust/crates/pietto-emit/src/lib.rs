@@ -34,15 +34,3 @@ pub mod py;
 /// ```
 #[cfg(doctest)]
 pub struct TypeEnforcedForges;
-
-// The emit group's forge builders (tests/forge/mod.rs) and the in-crate ports that need the
-// crate's test-only `_project::seam` (L5 forge ports, ruling Q2); test builds only.
-#[cfg(test)]
-extern crate self as pietto_emit;
-#[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
-#[path = "../tests/forge/mod.rs"]
-mod forge;
-#[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
-mod forge_tests;

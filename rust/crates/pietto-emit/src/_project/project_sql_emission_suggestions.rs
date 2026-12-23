@@ -269,7 +269,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
             "aggregate_composition_not_admitted",
             "collect_not_admitted",
             "list_operation_not_admitted",
-            "correlated_read_not_admitted",
             "parameter_type_not_admitted",
             "table_function_not_admitted",
             "unnest_not_admitted",

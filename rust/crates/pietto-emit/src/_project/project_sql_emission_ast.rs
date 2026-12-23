@@ -1800,19 +1800,6 @@ pub fn _emission_blockers(
     let admitted = projection_only;
     let mut realization = None;
     let refused = result.len() > refused_start;
-    let reads = if refused {
-        ordered_inline_read_blockers(ast, &plan, family)
-    } else {
-        Vec::new()
-    };
-    if !reads.is_empty() {
-        // A refused call is not realized; the reads refused before any realization still
-        // are, each at its own read, in one source order.
-        let mut tail: Vec<Arc<Blocker>> = result.split_off(refused_start);
-        tail.extend(reads);
-        tail.sort_by_key(|b| source_order(b.location.as_ref().expect("a located refusal")));
-        result.extend(tail);
-    }
     if admitted && !refused {
         // A projection chain realizes no rows: its header declarations are refused here,
         // where realize_rows refuses them on the rows route.
@@ -2770,9 +2757,6 @@ pub fn INLINE_READS(expression: &ProjectSQLExpression) -> bool {
             | E::ProjectSQLRelationMembership(_)
     )
 }
-
-/// py: `_project/project_sql_emission_ast.py:1197`
-pub const ORDERED_INLINE_READ_TARGETS: &[&str] = &["postgres"];
 
 /// py: `_project/project_sql_emission_ast.py:1233`
 #[allow(non_snake_case)] // the Python tuple, as its isinstance test
@@ -4166,68 +4150,6 @@ fn scoped_read(read: &StageColumnOrNestedRead) -> rows::Scoped {
     }
 }
 
-/// py: `_project/project_sql_emission_ast.py:1200`
-/// D70.05: MySQL takes a capturing let's ORDER BY and LIMIT only LATERAL; every scalar or IN
-/// read of such a let is refused at its own read, in source order.
-pub fn ordered_inline_read_blockers(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    family: &str,
-) -> Vec<Arc<Blocker>> {
-    #[cfg(test)]
-    if crate::_project::seam::ORDERED_INLINE_READ_EVERYWHERE.get() {
-        return Vec::new();
-    }
-    #[cfg(feature = "forge-hooks")]
-    let targets = crate::_project::forge_hooks::hook::<fn() -> &'static [&'static str]>(
-        "sql_ast.ORDERED_INLINE_READ_TARGETS",
-    )
-    .map_or(ORDERED_INLINE_READ_TARGETS, |targets| targets());
-    #[cfg(not(feature = "forge-hooks"))]
-    let targets = ORDERED_INLINE_READ_TARGETS;
-    if targets.contains(&family) {
-        return Vec::new();
-    }
-    let inline: HashSet<&Arc<Ref>> = plan.captures.iter().map(|c| &c.inner).collect();
-    let result_groups = resulting::boundaries_by_definition(plan);
-    let span = |u: &ProjectSQLExpressionBlockUse| {
-        ast.node(u.expression(ast).raw())
-            .span()
-            .cloned()
-            .expect("an expression has a span")
-    };
-    let mut reads: Vec<(&Arc<ProjectSQLExpressionBlockUse>, Span)> = plan
-        .expression_block_uses
-        .iter()
-        .filter(|u| {
-            inline.contains(&u.producer)
-                && result_groups
-                    .get(&u.producer)
-                    .is_some_and(|b| !b.is_empty())
-        })
-        .map(|u| (u, span(u)))
-        .collect();
-    let no_path = pyvalue::PyStr::new();
-    reads.sort_by(|(_, a), (_, b)| {
-        (a.path.as_deref().unwrap_or(&no_path), a.line, a.column).cmp(&(
-            b.path.as_deref().unwrap_or(&no_path),
-            b.line,
-            b.column,
-        ))
-    });
-    reads
-        .into_iter()
-        .map(|(block_use, span)| {
-            problem(
-                "PIE-B1003",
-                "correlated_read_not_admitted",
-                &block_use.r#ref,
-                Some(span),
-            )
-        })
-        .collect()
-}
-
 /// py: `_project/project_sql_emission_ast.py:2081`
 pub fn _join_node_count(unit: &joining::JoinBody) -> i64 {
     let count = |n: usize| i64::try_from(n).expect("fits i64");
@@ -4834,16 +4756,18 @@ impl Realizer<'_> {
                     }))
                 }
             } else {
+                // `t<n>` counts blocks here and JOIN tails above: a stage of a let whose captured
+                // fields read a row of that name is `b<n>`, or it would hide the row from them.
+                let mut name = format!("t{}", block.r#ref.position);
+                if captures.is_some_and(|c| c.values().any(|scope| scope.alias.name == name)) {
+                    name = format!("b{}", block.r#ref.position);
+                }
                 Scan::Stage(Arc::new(RowStageUse {
                     body: previous
                         .clone()
                         .expect("AssertionError: a later stage has a previous"),
                     block: block.clone().into(),
-                    symbol: SQLSymbol::new(
-                        0,
-                        block.r#ref.clone(),
-                        format!("t{}", block.r#ref.position),
-                    ),
+                    symbol: SQLSymbol::new(0, block.r#ref.clone(), name),
                 }))
             };
             let reference_type = if joined.is_empty() {
@@ -5944,8 +5868,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
     let plan = request_plan(request);
     let family = request.family.as_str();
     let groups = definition_blocks(request);
-    let mut problems = _header_parameter_blockers(ast, &plan, family);
-    problems.extend(ordered_inline_read_blockers(ast, &plan, family));
+    let problems = _header_parameter_blockers(ast, &plan, family);
     if !problems.is_empty() {
         return refused(problems);
     }

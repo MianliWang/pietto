@@ -372,6 +372,28 @@ def _correlated(target):
     return probe.exists_fixture(target, "correlated")
 
 
+# The clauses of `other` are counted before those of `last`, whose last SELECT so has the
+# alias of the one inside it.
+_LAST = (
+    "table other:\n    from rows\n    select oid = id\n    order by id\n    limit 9\n"
+    "query result:\n    let last:\n        capture rows\n        from other\n"
+    "        where other.oid >= rows.id\n        select oid\n        order by oid desc\n"
+    "        limit 1\n    from rows\n"
+)
+_NEWEST = _LAST + "    select id, x = scalar last.oid\n"
+_JOINED = _LAST + "    cross join last\n    select id = rows.id, x = last.oid\n"
+# The last SELECT of `last` and the JOIN that `result` reads are both number 2.
+_CAPTURED = (
+    "query result:\n    let last:\n        capture rows\n        from other\n"
+    "        where other.oid >= rows.id\n        select v = other.oid + rows.id\n"
+    "        order by oid desc\n        limit 1\n    from rows\n    let s = second\n"
+    "    left join s on s.id == rows.id\n    select id = rows.id, x = scalar last.v\n"
+    "table other:\n    from rows\n    select oid = id\n"
+    "table first:\n    from rows\n    let o = other\n    left join o on o.oid == 1\n"
+    "    select id = rows.id\n"
+    "table second:\n    from first\n    let o = other\n    left join o on o.oid == 2\n"
+    "    select id = first.id\n"
+)
 _SELECTED = (
     "query result(low: Int):\n    from rows\n    select:\n        id\n"
     "        x = id + 1\n        p = low\n    order by x\n"
@@ -385,7 +407,7 @@ _SELECTED = (
         (target, body)
         for target in ("postgres", "mysql")
         for body in (_COPIES, _ORDERED, _LIMITED, _CONSTANT, _KEPT, _VALUES)
-        + (_correlated, _SELECTED)
+        + (_correlated, _SELECTED, _NEWEST, _JOINED, _CAPTURED)
     ]
     # PostgreSQL alone has table functions, and a grouped DISTINCT with now() and
     # a HAVING over a SELECT calculation.
@@ -650,6 +672,20 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     source = json.loads(item["contract"])["sources"][0]
     _assert_order_unqualified(
         tmp_path, query, bundle, source, word="recovery_form_not_admitted"
+    )
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_an_ordered_correlated_read_is_not_recovered(tmp_path, target):
+    """R2 has no key for the rows that such a read keeps."""
+    query, bundle = _replayed(tmp_path, target, _NEWEST, "preserve")
+    contract = json.loads((tmp_path / "contract.json").read_text(encoding="utf-8"))
+    _assert_order_unqualified(
+        tmp_path,
+        query,
+        bundle,
+        *contract["sources"],
+        word="refinement_relation_read_not_admitted",
     )
 
 

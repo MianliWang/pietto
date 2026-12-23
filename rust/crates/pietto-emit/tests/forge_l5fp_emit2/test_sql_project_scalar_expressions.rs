@@ -288,15 +288,6 @@ fn mysql_scalar_calls_use_their_own_arguments() {
         "test_mysql_lpad_and_now_cell_laws_keep_their_own_conditions",
     ) {
         let case = build_case(&calls[0]);
-        if id.contains("_capture_body-") {
-            assert!(case.outcome.artifact.is_none(), "{id}");
-            let [blocker] = case.outcome.blockers.as_slice() else {
-                panic!("{id}: {:?}", case.outcome.blockers);
-            };
-            assert_eq!(blocker.code, "PIE-B1003");
-            assert_eq!(blocker.detail, "correlated_read_not_admitted", "{id}");
-        } else {
-            assert!(verified(&case), "{id}: {:?}", case.outcome.blockers);
-        }
+        assert!(verified(&case), "{id}: {:?}", case.outcome.blockers);
     }
 }

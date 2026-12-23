@@ -265,6 +265,84 @@ def test_mysql_compares_a_capturing_let_that_reads_no_captured_field(
     assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
 
 
+_STORED_BODY = (
+    "table keys:\n    from lhs\n    where id > 1\n    select id\n"
+    "query result:\n    let u:\n        capture lhs\n        from keys\n"
+    "        where keys.id == lhs.key\n        select {}\n    from lhs\n    where {}\n"
+    "    select:\n        a = lhs.id\n"
+)
+_NEWEST_ID = "id\n        order by id desc\n        limit 1"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("select", "where", "compared"),
+    [
+        (_NEWEST_ID, "lhs.id in u and exists keys", 2),
+        (_NEWEST_ID, "lhs.id not in u", 1),
+        (_NEWEST_ID, "not (lhs.id in u or lhs.key > 1)", 1),
+        (_NEWEST_ID, "lhs.id in u or lhs.key > 1", 0),
+        (_NEWEST_ID, "lhs.id == scalar u.id", 0),
+        ("id\n        order by id desc", "lhs.id in u", 0),
+        ("v = 2 in keys", "exists u", 1),
+        ("v = 2 in keys", "not exists u", 1),
+        ("v = id > 2", "exists u", 0),
+    ],
+)
+def test_mysql_compares_a_let_that_it_stores_for_each_row_with_one(
+    tmp_path, target, select, where, compared
+):
+    """In a semijoin over a hash join that has left memory, MySQL tests a row by the
+    stored rows of another."""
+    doc = public(emit(tmp_path, target, _STORED_BODY.format(select, where)))
+    assert doc["status"] == "VERIFIED"
+    assert doc["sql"].count(") = 1)") == (compared if target == "mysql" else 0)
+
+
+_HIDDEN_BODY = (
+    "query result:\n    let u:\n        capture lhs\n        from rhs\n"
+    "        where rhs.id == lhs.key\n        select w = rhs.key + lhs.id\n{}"
+    "    from lhs\n    let s = seen\n    left join s on s.id == lhs.id\n{}"
+    "    select:\n        a = lhs.id\n{}"
+    "table seen:\n    from lhs\n{}    select id = lhs.id\n"
+)
+_FIRST_ROW = "        order by id\n        limit 1\n"
+_SCALAR_READ, _IN_READ = (
+    ("", "        w = scalar u.w\n"),
+    ("    where lhs.id in u\n", ""),
+)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("tail", ("", _FIRST_ROW))
+@pytest.mark.parametrize("read", (_SCALAR_READ, _IN_READ))
+@pytest.mark.parametrize(
+    ("joined", "names"),
+    [
+        ("    let r = rhs\n    left join r on r.id == lhs.id\n", ("b1", "t1")),
+        ("", ("t2", "t0")),
+    ],
+)
+def test_no_select_of_a_let_hides_the_row_that_its_captured_fields_read(
+    tmp_path, target, tail, read, joined, names
+):
+    """With a JOIN in `seen` too, the last SELECT of `u` and the JOIN that `result` reads
+    have the same number, and that SELECT reads a row of each."""
+    body = _HIDDEN_BODY.format(tail, *read, joined)
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED"
+    added = re.findall(
+        r'\(SELECT \("(\w+)"\."c1" \+ "(\w+)"\."c0"\)', doc["sql"].replace("`", '"')
+    )
+    assert added == [names]
+    if joined:
+        quote = "`" if target == "mysql" else '"'
+        own, row = (f"{quote}{name}{quote}" for name in names)
+        hidden = {**doc, "sql": doc["sql"].replace(own, row)}
+        with pytest.raises(ValueError, match="stage scope spelling"):
+            public(probe.encoded(hidden))
+
+
 def reformed(doc, forms):
     """The document with another text for each token of the roles in `forms`, without
     the token for an empty text, and every later range moved."""
@@ -661,6 +739,12 @@ _EQUAL_FLOATS = {
         "        select:\n            z = ratio\n"
         "    from sa\n    where ratio in u\n    select:\n        r = ratio\n",
         2,
+    ),
+    "captured, limited": (
+        "    let u:\n        capture sa\n        from sb\n        where sb.ratio == sa.ratio\n"
+        "        select:\n            z = ratio\n        order by:\n            rid\n        limit 1\n"
+        "    from sa\n    where ratio in u\n    select:\n        r = ratio\n",
+        4,
     ),
     # Rows of a relation that MySQL stores, here for its LIMIT, also through one it merges.
     "stored": (
@@ -1066,6 +1150,8 @@ table asking:
     let r = rhs
     inner join r on lhs.id == r.id
     select id = lhs.id, xid = r.id
+table shared:
+    intersect distinct both, both
 """
 _LEFT = "from lhs\n    let c = {}\n    left join c on c.id == lhs.key\n"
 _READ = "    select a = lhs.id, b = c.xid"
@@ -1080,6 +1166,11 @@ _LET = (
     cross join c
 """
     + _READ
+)
+# A let that reads the relation once per outer row, up to its own LIMIT.
+_TOP = (
+    "let {0}:\n        capture lhs\n        from {1}\n        where {1}.id == lhs.key\n"
+    "        select id\n        order by id desc\n        limit 1\n    "
 )
 # A query that reads a relation, and how many of its SQL's relations end in MySQL's largest
 # LIMIT, a copy for each of two reads among them, or the relation that it refuses.
@@ -1098,6 +1189,19 @@ _RERUN = {
     "let": (
         _LET.replace(" and {}", "").replace("outer", "chained"),
         1,
+    ),
+    "in an ordered let": (
+        _TOP.format("m", "chained") + "from lhs\n    where lhs.id in m\n    select id",
+        1,
+    ),
+    "not in an ordered let": (
+        _TOP.format("m", "chained")
+        + "from lhs\n    where lhs.id not in m\n    select id",
+        1,
+    ),
+    "ordered let over an outer join alone": (
+        _TOP.format("m", "outer") + "from lhs\n    where lhs.id in m\n    select id",
+        0,
     ),
     # MySQL merges a relation whose output is a subquery that reads no column of its row.
     "subquery output": (_LEFT.format("asked") + _READ, 1),
@@ -1151,6 +1255,26 @@ _RERUN = {
         + "    where any(e.id == lhs.id for e in chained)\n"
         + _READ,
         3,
+    ),
+    "two ordered lets": (
+        _TOP.format("m", "chained")
+        + _TOP.format("n", "chained")
+        + "from lhs\n    where lhs.id in m\n    select id, last = lhs.id in n",
+        3,
+    ),
+    "three ordered lets": (
+        _TOP.format("m", "chained")
+        + _TOP.format("n", "chained")
+        + _TOP.format("o", "chained")
+        + "from lhs\n    where lhs.id in m and lhs.id not in n\n"
+        "    select id, last = lhs.id in o",
+        "chained",
+    ),
+    "two ordered lets over an intersection": (
+        _TOP.format("m", "shared")
+        + _TOP.format("n", "shared")
+        + "from lhs\n    where lhs.id in m\n    select id, last = lhs.id in n",
+        "shared",
     ),
     "three joins": (
         _LEFT.format("chained")
@@ -1207,15 +1331,15 @@ def test_mysql_computes_once_a_relation_that_it_would_run_again(
     assert (blocker["code"], blocker["subject"]["detail"]) == (
         "PIE-B1003",
         "relation_read_limit_exceeded"
-        if expected == "asked"
+        if expected in {"asked", "shared"}
         else "outer_join_chain_read_limit_exceeded",
     )
-    if expected != "asked":
+    if expected not in {"asked", "shared"}:
         assert "MySQL compute the relation once" in blocker["suggestion"]
     lines = probe.join_witness(target, body)["source"].splitlines()
     declared = lines.index(f"table {expected}:") + 1
     related = [item["line"] for item in blocker["related"] if item is not None]
-    if shape == "three tests":
+    if "ordered let" in shape or shape == "three tests":
         assert (blocker["location"]["line"], related) == (declared, [])
     else:
         joined = lines.index(query.split("\n")[2]) + 1

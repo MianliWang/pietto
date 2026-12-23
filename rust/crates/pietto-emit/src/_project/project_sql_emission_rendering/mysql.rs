@@ -221,7 +221,8 @@ pub(super) fn where_place(body: &RowBody) -> Place {
 /// The tests of a condition that MySQL would make semijoins or antijoins, as `semijoins` gives
 /// them: those that compare with 1, so that it makes none, and the others. Beside a semijoin of a
 /// test that reads no outer row, MySQL 8.4 loses the conditions of other semijoins; and where it
-/// runs an antijoin beside a semijoin once per outer row, it `misruns` them.
+/// runs an antijoin beside a semijoin once per outer row, it `misruns` them. `stored_each_row` has
+/// its own reason.
 pub(super) fn split_tests(
     ast: &Ast,
     condition: Option<&RowValue>,
@@ -229,7 +230,7 @@ pub(super) fn split_tests(
 ) -> (Vec<Arc<SQLBlockRead>>, Tests) {
     let (mut compared, mut joined) = (Vec::new(), Vec::new());
     for (read, semijoin) in condition.map_or(Vec::new(), |item| semijoins(ast, item, false)) {
-        if semijoin && place != Place::Test && uncorrelated(&read) {
+        if place != Place::Test && (semijoin && uncorrelated(&read) || stored_each_row(&read)) {
             compared.push(read);
         } else {
             joined.push((read, semijoin));
@@ -855,6 +856,17 @@ pub(super) fn semijoins(
 pub(super) fn uncorrelated(read: &SQLBlockRead) -> bool {
     let values = read.operands.iter().chain(&read.predicate);
     !captures(&read.target.producer) && reads_only(&read.target.symbol, values)
+}
+
+/// Whether a test reads a capturing let whose rows MySQL stores for each tested row. In a semijoin
+/// or an antijoin, MySQL 8.4.12 drops the stored rows when it reads the next row of the tested
+/// table. A hash join that has left memory reads those rows back from its files without that step,
+/// and each is then tested by the rows of another: b-k4/live.
+fn stored_each_row(read: &SQLBlockRead) -> bool {
+    let producer = &read.target.producer;
+    captures(producer)
+        && matches!(producer, Producer::Unit(unit)
+            if (inline_chain(unit).iter()).any(|level| mysql_stored(level, false).is_some()))
 }
 
 /// Whether these values read no row but that of `own` and those of the tests inside them.

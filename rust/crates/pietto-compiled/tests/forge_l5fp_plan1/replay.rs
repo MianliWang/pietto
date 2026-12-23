@@ -431,6 +431,11 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
         let statistic = function == "test_a_compiled_mysql_statistic_is_judged_by_its_records";
         let grouped_sum =
             function == "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own";
+        // The ORDER BY and LIMIT wrapper of a let may now repeat the alias of a unit inside it.
+        // The original build refused that, as the last two calls recorded.
+        let wrapper_alias = |call: usize| {
+            function == "test_a_lateral_lets_inline_units_name_no_input_of_its_join" && call >= 15
+        };
         // Every site of these cases, in a statement with a JOIN, now admits the same
         // expression as a reader of a single source. The original build recorded the SQL
         // even though replay used to refuse it.
@@ -546,7 +551,8 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                     let loaded = rooted(forged);
                     let outcome = get(event, "outcome");
                     if call == "load" {
-                        let (found, wanted) = (raised(&loaded), expected(outcome));
+                        let wanted = expected(outcome).filter(|_| !wrapper_alias(i));
+                        let found = raised(&loaded);
                         assert!(
                             same(&found, &wanted),
                             "{at}: load: rust {found:?} oracle {wanted:?}"
@@ -582,7 +588,7 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                     {
                         Some(("CompiledError".into(), "COMPILED_ROW_SHAPE".into()))
                     } else {
-                        expected(get(event, "outcome"))
+                        expected(get(event, "outcome")).filter(|_| !wrapper_alias(i))
                     };
                     assert!(
                         same(&found, &wanted),

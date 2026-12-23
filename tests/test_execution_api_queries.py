@@ -925,11 +925,6 @@ def test_compile_query_refuses_a_two_column_membership_read(tmp_path):
 # capture_use record names that read's expression block use.
 
 
-# Owner decision 2026-10-15 (D70.05): both lets end in ORDER BY and LIMIT. On
-# PostgreSQL each read wraps its let's inline chain, result body included, in
-# its own derived table; MySQL refuses the read before any SQL or connection.
-
-
 # Phase70 S11 x S10/S12/S14: an entry query's lets with capture lines read its
 # header, one joined LEFT LATERAL with its ORDER BY and LIMIT, one read by a
 # correlated scalar; the bundle carries the unbound template.

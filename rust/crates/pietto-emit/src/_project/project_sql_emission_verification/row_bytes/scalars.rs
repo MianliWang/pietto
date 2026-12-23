@@ -155,7 +155,8 @@ impl RowBytes<'_> {
     /// gives wrong rows, and MySQL makes one of each existence or membership test that is a
     /// conjunct of the condition once each NOT is pushed in. Beside the semijoin of a test
     /// that reads no outer row, the other semijoins lose their conditions. In SQL that MySQL may
-    /// run again for each outer row, an antijoin beside a semijoin repeats and loses rows.
+    /// run again for each outer row, an antijoin beside a semijoin repeats and loses rows. One over
+    /// rows that MySQL keeps for each tested row can read those of another (`keeps_rows_of_each`).
     pub(super) fn condition(&mut self, value: &RowValue, alias: &str, of: Of) -> Check<()> {
         if self.family == "mysql" {
             let outer = self.outer && of != Of::Test;

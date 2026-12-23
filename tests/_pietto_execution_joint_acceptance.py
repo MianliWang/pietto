@@ -556,7 +556,7 @@ SHAPES = (
 """,
         other=True,
     ),
-    # S14: positive IN over correlated top-1 lets, PostgreSQL only. Over
+    # S14: positive IN over correlated top-1 lets. Over
     # `other` where other.id >= rows.id, `a` reads the DESC pick and `b` the
     # ASC pick: without the LIMIT `a` would always be TRUE, and a LIMIT taken
     # before the correlation would make `b` FALSE for BIG and 1.

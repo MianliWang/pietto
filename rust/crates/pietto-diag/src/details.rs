@@ -239,7 +239,6 @@ pub const WORDS: &[Word] = &[
     word("contract_nullability_mismatch", &["PIE-B1002"], &[]),
     word("contract_relation_mismatch", &["PIE-B1001"], &[]),
     word("contract_storage_mismatch", &["PIE-B1002"], &[]),
-    word("correlated_read_not_admitted", &["PIE-B1003"], &[]),
     word("count_argument_type_not_admitted", &["PIE-B1003"], &[]),
     word(
         "count_distinct_argument_type_not_admitted",

@@ -81,14 +81,16 @@ class _Mysql(_State):
 
     def rule_compared(self, tests, nullable, place):
         """The tests of a condition that compare with 1, so that MySQL joins them not: all
-        of them inside an outer JOIN; a semijoin that reads no row, but in a test; and an
-        antijoin beside another semijoin in SQL that MySQL may run once per outer row."""
+        of them inside an outer JOIN; but in a test, a semijoin that reads no row and any
+        test over rows that MySQL stores for each tested row; and an antijoin beside
+        another semijoin in SQL that MySQL may run once per outer row."""
         if self.family != "mysql":
             return []
         alone = [
             test
             for test, semijoin in tests
-            if semijoin and place != "test" and test in self.rowless_tests
+            if place != "test"
+            and (semijoin and test in self.rowless_tests or test in self.stored_tests)
         ]
         beside = place != "once" and any(
             semijoin and test not in alone for test, semijoin in tests
@@ -96,7 +98,7 @@ class _Mysql(_State):
         return [
             test
             for test, semijoin in tests
-            if nullable or (test in alone if semijoin else beside)
+            if nullable or test in alone or not semijoin and beside
         ]
 
     def rerun_ctes(self):

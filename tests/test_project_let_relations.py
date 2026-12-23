@@ -1321,7 +1321,7 @@ CORRELATED_READS = {
     # Owner decision 2026-10-15 (D70.05): a scalar, IN or NOT IN read takes
     # the let's ORDER BY and LIMIT, a top-k per outer row whose ORDER BY reads
     # no captured field and no aggregate; an EXISTS read never does. The
-    # program is valid on both targets (MySQL emission refuses the read).
+    # program is valid on both targets.
     "ordered_read_by_in": (_ordered("lhs.id in m"), []),
     "ordered_read_by_scalar": (
         _ordered("lhs.id == scalar m.id", "        limit 1\n"),

@@ -161,7 +161,6 @@
 {"code": "PIE-B1001", "detail": "membership_null_type_missing", "family": null, "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "min_argument_type_not_admitted", "family": null, "ok": "Use the aggregate's reviewed direct argument carrier, or keep it in check/plan; do not coerce its input to force emission."}
 {"code": "PIE-B1001", "detail": "window_bool_result_not_admitted", "family": null, "ok": "Keep this Bool window result in check/plan; the current MySQL window path does not establish its required Bool representation."}
-{"code": "PIE-B1001", "detail": "correlated_read_not_admitted", "family": null, "ok": "Keep this declaration in check/plan or select an artifact using the forms reviewed for the requested target. Do not relabel the target or source carrier to bypass this refusal."}
 {"code": "PIE-B1001", "detail": "full_join_not_admitted", "family": null, "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "window_count_limit_exceeded", "family": null, "ok": "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission."}
 {"code": "PIE-B1001", "detail": "window_int_argument_not_admitted", "family": null, "ok": "Use a reviewed direct-source Int argument for this MySQL window, or keep the computed argument in check/plan; its result carrier has not been established."}
@@ -526,7 +525,6 @@
 {"code": "PIE-B1001", "detail": "membership_null_type_missing", "family": "postgres", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "min_argument_type_not_admitted", "family": "postgres", "ok": "Use the aggregate's reviewed direct argument carrier, or keep it in check/plan; do not coerce its input to force emission."}
 {"code": "PIE-B1001", "detail": "window_bool_result_not_admitted", "family": "postgres", "ok": "Keep this Bool window result in check/plan; the current MySQL window path does not establish its required Bool representation."}
-{"code": "PIE-B1001", "detail": "correlated_read_not_admitted", "family": "postgres", "ok": "Keep this declaration in check/plan or select an artifact using the forms reviewed for the requested target. Do not relabel the target or source carrier to bypass this refusal."}
 {"code": "PIE-B1001", "detail": "full_join_not_admitted", "family": "postgres", "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "window_count_limit_exceeded", "family": "postgres", "ok": "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission."}
 {"code": "PIE-B1001", "detail": "window_int_argument_not_admitted", "family": "postgres", "ok": "Use a reviewed direct-source Int argument for this MySQL window, or keep the computed argument in check/plan; its result carrier has not been established."}
@@ -891,7 +889,6 @@
 {"code": "PIE-B1001", "detail": "membership_null_type_missing", "family": "mysql", "ok": "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract."}
 {"code": "PIE-B1001", "detail": "min_argument_type_not_admitted", "family": "mysql", "ok": "Use the aggregate's reviewed direct argument carrier, or keep it in check/plan; do not coerce its input to force emission."}
 {"code": "PIE-B1001", "detail": "window_bool_result_not_admitted", "family": "mysql", "ok": "Keep this Bool window result in check/plan; the current MySQL window path does not establish its required Bool representation."}
-{"code": "PIE-B1001", "detail": "correlated_read_not_admitted", "family": "mysql", "ok": "Keep this declaration in check/plan or select an artifact using the forms reviewed for the requested target. Do not relabel the target or source carrier to bypass this refusal."}
 {"code": "PIE-B1001", "detail": "full_join_not_admitted", "family": "mysql", "ok": "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted."}
 {"code": "PIE-B1001", "detail": "window_count_limit_exceeded", "family": "mysql", "ok": "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission."}
 {"code": "PIE-B1001", "detail": "window_int_argument_not_admitted", "family": "mysql", "ok": "Use a reviewed direct-source Int argument for this MySQL window, or keep the computed argument in check/plan; its result carrier has not been established."}
@@ -1256,7 +1253,6 @@
 {"code": "PIE-B1001", "detail": "membership_null_type_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "min_argument_type_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "window_bool_result_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1001", "detail": "correlated_read_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "full_join_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "window_count_limit_exceeded", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1001", "detail": "window_int_argument_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -1621,7 +1617,6 @@
 {"code": "PIE-B1008", "detail": "membership_null_type_missing", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "min_argument_type_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_bool_result_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "correlated_read_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "full_join_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_count_limit_exceeded", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_int_argument_not_admitted", "family": null, "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -1986,7 +1981,6 @@
 {"code": "PIE-B1008", "detail": "membership_null_type_missing", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "min_argument_type_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_bool_result_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "correlated_read_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "full_join_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_count_limit_exceeded", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_int_argument_not_admitted", "family": "postgres", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2351,7 +2345,6 @@
 {"code": "PIE-B1008", "detail": "membership_null_type_missing", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "min_argument_type_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_bool_result_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
-{"code": "PIE-B1008", "detail": "correlated_read_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "full_join_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_count_limit_exceeded", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
 {"code": "PIE-B1008", "detail": "window_int_argument_not_admitted", "family": "mysql", "ok": "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements."}
@@ -2716,7 +2709,6 @@
 {"code": "PIE-B1008", "detail": "membership_null_type_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "min_argument_type_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "window_bool_result_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B1008", "detail": "correlated_read_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "full_join_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "window_count_limit_exceeded", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B1008", "detail": "window_int_argument_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
@@ -3081,7 +3073,6 @@
 {"code": "PIE-B9999", "detail": "membership_null_type_missing", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "min_argument_type_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_bool_result_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "correlated_read_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "full_join_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_count_limit_exceeded", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_int_argument_not_admitted", "error": "ValueError", "family": null, "message": "invalid blocker suggestion context"}
@@ -3446,7 +3437,6 @@
 {"code": "PIE-B9999", "detail": "membership_null_type_missing", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "min_argument_type_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_bool_result_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "correlated_read_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "full_join_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_count_limit_exceeded", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_int_argument_not_admitted", "error": "ValueError", "family": "postgres", "message": "invalid blocker suggestion context"}
@@ -3811,7 +3801,6 @@
 {"code": "PIE-B9999", "detail": "membership_null_type_missing", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "min_argument_type_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_bool_result_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "correlated_read_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "full_join_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_count_limit_exceeded", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_int_argument_not_admitted", "error": "ValueError", "family": "mysql", "message": "invalid blocker suggestion context"}
@@ -4176,7 +4165,6 @@
 {"code": "PIE-B9999", "detail": "membership_null_type_missing", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "min_argument_type_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_bool_result_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
-{"code": "PIE-B9999", "detail": "correlated_read_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "full_join_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_count_limit_exceeded", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}
 {"code": "PIE-B9999", "detail": "window_int_argument_not_admitted", "error": "ValueError", "family": "duckdb", "message": "invalid blocker suggestion context"}

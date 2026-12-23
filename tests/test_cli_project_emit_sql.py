@@ -1343,12 +1343,12 @@ def test_correlated_scalar_and_in_reads_emit_through_the_project_command(
 
 
 @pytest.mark.parametrize("target", TARGETS)
-def test_a_correlated_order_and_limit_read_emits_only_for_postgres(
+def test_a_correlated_order_and_limit_read_emits_for_both_targets(
     tmp_path: Path, target: str
 ) -> None:
-    # Owner decision 2026-10-15 (D70.05): a scalar read of a let ending in
-    # ORDER BY and LIMIT wraps the let's result body in its own derived table
-    # on PostgreSQL; the MySQL command refuses it with one PIE-B1003 blocker.
+    # Owner decisions 2026-10-15 (D70.05) and 2026-12-21: a scalar read of a let
+    # ending in ORDER BY and LIMIT wraps the let's result body in its own
+    # derived table, on MySQL too.
     item = probe.join_witness(
         target,
         "query result:\n    let last:\n        capture lhs\n        from rhs\n"
@@ -1366,32 +1366,10 @@ def test_a_correlated_order_and_limit_read_emits_only_for_postgres(
     expected = api_bytes(tmp_path, item)
     code, out, err = run(argv(root, target, kind="query", literal_policy="bind-safe"))
     assert (out, err) == (expected, "")
-    if target == "postgres":
-        document = json.loads(out)
-        assert (code, document["status"]) == (0, "VERIFIED")
-        assert document["sql"].count(' ORDER BY "t0"."c1" DESC LIMIT 1) AS "e0")') == 1
-        return
-    document = failure(out)
-    assert (code, document["status"], document["cli_errors"]) == (1, "BLOCKED", [])
-    lines = (root / "main.pietto").read_text(encoding="utf-8").splitlines()
-    line = lines.index("        k = scalar last.id") + 1
-    assert document["diagnostics"] == []
-    assert [
-        (
-            b["code"],
-            b["subject"]["detail"],
-            b["location"]["line"],
-            b["location"]["column"],
-        )
-        for b in document["blockers"]
-    ] == [
-        (
-            "PIE-B1003",
-            "correlated_read_not_admitted",
-            line,
-            13,
-        )
-    ]
+    document = json.loads(out)
+    assert (code, document["status"]) == (0, "VERIFIED")
+    sql = document["sql"].replace("`", '"')
+    assert sql.count(' ORDER BY "t0"."c1" DESC LIMIT 1) AS "e0")') == 1
 
 
 # --- contract read boundary ------------------------------------------------------

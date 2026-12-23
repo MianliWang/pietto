@@ -3650,3 +3650,32 @@ It replaces, for these comparisons, D77.08, which refused a canonical zero;
 every form that the sheet opens, the sentence of D77.21, D77.24 and D77.29
 that asks for paired qualification cells and the owner. Their text stays as it
 was written.
+
+## MySQL reads of a correlated let that ends in a limit, 2026-12-21
+
+On 2026-12-21 at 15:16Z the owner approved the recommendation to lift, on MySQL,
+the refusal of a `scalar`, `in` or `not in` read of a `let` with `capture` lines
+that ends in `order by`, `limit` or both.
+
+- This changes D70.05 (2026-10-14) in one point. It had MySQL refuse an `in` or
+  `not in` read of such a `let` with a `limit`, and PostgreSQL take it; the
+  refusal of the `scalar` read followed the same rule. Both targets now take all
+  three. The rest of D70.05 and its text stay, among them that no
+  `IN (... LIMIT ...)` is written: the `limit` stands in a derived table.
+- PL.102 (2) had kept the refusal with a hint toward a JOIN of the `let` until a
+  probe. The hint goes with the refusal.
+- The evidence is a test whose cells and pass rule were fixed before it ran.
+  MySQL 8.4.12 gave the rows of PostgreSQL 18.6 for 27 refused shapes in 307,695
+  cells, under 26 optimizer and temporary table settings.
+- In a WHERE the `in` and `not in` tests are compared with 1. A second
+  test, over 3,000 rows and a small join buffer, had shown that MySQL otherwise
+  makes a semijoin or an antijoin of them, and reads the rows that it stored for
+  another outer row once a hash join has left memory. With the comparison no cell
+  of 301,470 under 30 settings had other rows. The rule covers every test of a
+  `let` that reads a captured field and that MySQL does not merge.
+- Such a read counts as one read of the relation that the `let` reads, so the
+  limits on relations that MySQL stores apply to it, and a relation with an
+  outer JOIN and another JOIN is computed once, as for any other read ([MySQL relations](language.md#mysql-relations-that-a-statement-reads-twice)).
+- The detail word `correlated_read_not_admitted` goes, as nothing reports it.
+- R2 still refuses a query with a relation read in an expression.
+- Not taken: lifting the `scalar` read alone.

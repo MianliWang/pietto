@@ -145,15 +145,7 @@ pub struct Case {
 pub fn build_case(record: &Record) -> Case {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    // A lib unit test (the crate's `forge_tests`) has no CARGO_TARGET_TMPDIR: `<target>/tmp`
-    // from `<target>/<profile>/deps/<test binary>`.
-    let tmp = option_env!("CARGO_TARGET_TMPDIR").map_or_else(
-        || {
-            let exe = std::env::current_exe().expect("test binary");
-            exe.ancestors().nth(3).expect("target dir").join("tmp")
-        },
-        PathBuf::from,
-    );
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let root = tmp.join(format!("forge_emit_{}_{call}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");

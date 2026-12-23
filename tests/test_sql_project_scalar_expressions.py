@@ -1979,12 +1979,6 @@ query result:
 LPAD_NOW_CASES = probe.LPAD_NOW_CASES
 LPAD_NOW_REFUSAL_BLOCKERS = {
     "order_names_the_item": [("order", 13, 5, 13, 15, "selected_plan", 0)],
-    "capture_body_order_limit": [
-        ("correlated", 21, 13, 21, 33, "expression_block_use", 0)
-    ],
-    "capture_body_limit_only": [
-        ("correlated", 20, 13, 20, 33, "expression_block_use", 0)
-    ],
 }
 # The PostgreSQL refusals of the same bodies (every other one is VERIFIED).
 LPAD_NOW_REFUSAL_POSTGRES = {
@@ -2022,11 +2016,6 @@ LPAD_NOW_REFUSAL_DIAGNOSTICS = {
     "global_aggregate_window": [("PIE-S2312", 11, 13)],
     "grouped_window": [("PIE-S2319", 14, 13)],
 }
-_KEEP = (
-    "Keep this declaration in check/plan or select an artifact using the "
-    "forms reviewed for the requested target. Do not relabel the target or "
-    "source carrier to bypass this refusal."
-)
 _RERUN = (
     "Run check --project and resolve the declaration diagnostics or missing "
     "planning prerequisite, then emit again. Keep a still-unsupported "
@@ -2034,11 +2023,6 @@ _RERUN = (
 )
 # Each PIE-B1003 blocker's detail, reason and suggestion.
 _LPAD_NOW_BLOCKERS = {
-    "correlated": (
-        "correlated_read_not_admitted",
-        "UNSUPPORTED_RULE",
-        _KEEP,
-    ),
     "order": (
         "order_by_evidence_missing",
         "UNSUPPORTED_RULE",

@@ -1332,10 +1332,6 @@
 ],
 [
 "PIE-B1003",
-"correlated_read_not_admitted"
-],
-[
-"PIE-B1003",
 "full_join_not_admitted"
 ],
 [

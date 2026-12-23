@@ -474,7 +474,11 @@ class _Stages(_State):
                 source_body is not None
                 and source_body.get("join") is True
                 and source_body["block"] == producer
-                and source_body is self.row_bodies[-1],
+                and (
+                    source_body is self.row_bodies[-1]
+                    or projection_input is not None
+                    and source_body is projection_input.get("body")
+                ),
                 "a joined tail must read its own final JOIN",
             )
             assert source_body is not None
@@ -545,7 +549,10 @@ class _Stages(_State):
         elif scan["kind"] == "stage":
             _need(binding == block, "stage scope binding")
             _, alias = self.take("identifier", "stage_scope", None, binding)
-            _need(alias == f"t{block['position']}", "stage scope spelling")
+            # A stage of a let does not hide the row that its captured fields read.
+            number = block["position"]
+            hides = inline and self.capture_frames[-1]["alias"] == f"t{number}"
+            _need(alias == f"{'b' if hides else 't'}{number}", "stage scope spelling")
         else:
             _need(binding["kind"] == "input_use", "relation scope binding")
             _, alias = self.take("identifier", "relation_scope", None, binding)

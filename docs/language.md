@@ -2275,7 +2275,12 @@ MySQL evaluates it once. A `not any(...)` or `not in` has that form too where an
 condition of another test or in the `where` of a `let` that captures a row:
 MySQL can run such a condition again for each outer row, and then gives wrong
 rows for an antijoin beside a semijoin
-([why](#mysql-relations-with-an-outer-join-and-another-join)). A test under `or`
+([why](#mysql-relations-with-an-outer-join-and-another-join)). Project SQL for MySQL also writes in that form, in a WHERE, each
+`exists`, `in`, `not exists` and `not in` test of a let that reads a captured
+field and that MySQL does not merge: one that ends in `limit`, or that selects a
+value with a relation read in it. As a semijoin or an antijoin, such a test
+reads the rows that the let has for another tested row once a hash join of the
+tested rows is larger than `join_buffer_size` (256 KiB by default). A test under `or`
 and every other place keep the plain form, and so does every other
 `not any(...)` and `not in`.
 
@@ -3731,7 +3736,9 @@ outer row.
 no row is NULL, a read of one row is that row's value, and a read of more than
 one row is the database's own runtime error, PIE-R3003 with SQLSTATE 21000; no
 LIMIT is added. The database raises it only when it evaluates the read: MySQL
-skips a read that is compared with a value that is NULL in every row. An
+skips a read that is compared with a value that is NULL in every row, and under
+the query's own `order by` and `limit` PostgreSQL evaluates a read only for the
+rows that it keeps, MySQL for every row. An
 ungrouped `count()` always has one row, so its read is never NULL at runtime,
 but the type stays nullable. A set, an authored JOIN, a
 relation reading one of them, a typed VALUES body or a table function (directly
@@ -3863,7 +3870,9 @@ Project SQL emits it inside that read as nested derived tables, `EXISTS (SELECT
 e<n>.c<k> FROM (SELECT ...) AS e<n>)` for `scalar` and `(value [NOT] IN (SELECT
 e<n>.c0 FROM (SELECT ...) AS e<n>))` for `in`, in the default compile and under
 `--rewrite-rules v1` alike, whose correlated references name
-the reading SELECT's own relation alias and column; the left value of `in`
+the reading SELECT's own relation alias and column. Where that alias is the
+`t<n>` of the let's own derived table, which would hide it, the derived table is
+`b<n>` instead. The left value of `in`
 renders, and takes its placeholders, before the let. A correlated block is never
 a CTE, while capture-free lets and relations stay top-level CTEs, including lets
 the correlated let reads. No let reads a let with capture lines (no nested
@@ -3998,21 +4007,21 @@ calculated text or width: MySQL SQL then also ends
 the let in `LIMIT 18446744073709551615`, which keeps every row.
 
 A let read by `scalar`, `in` or `not in` may end in `order by` and `limit` the
-same way, on PostgreSQL only: for each outer row, duplicates included, the read
+same way: for each outer row, duplicates included, the read
 sees at most that many of the let's rows for it, the first ones in that order,
 under the ORDER BY, LIMIT and tie rules above. A `scalar` read of such a let
 with `limit 1` is NULL for an outer row without a row and otherwise the value
 of its first row, the one the database picks among rows that tie; a larger limit keeps the runtime error for more than one row
-(PIE-R3003). Project SQL wraps the let's derived tables, ORDER BY and LIMIT
+(PIE-R3003). Ascending keys put NULL first on MySQL and last on PostgreSQL, so
+with a key that may be NULL the first rows can differ. Project SQL wraps the let's derived tables, ORDER BY and LIMIT
 included, in the read's own derived table, so no subquery that `in` reads
 carries a LIMIT itself: `(SELECT e<n>.c<k> FROM (SELECT ... FROM (SELECT ...
 FROM (SELECT ... WHERE ...) AS t<n>) AS t<n> ORDER BY ... LIMIT <n>) AS e<n>)`
 and `(value [NOT] IN (SELECT e<n>.c0 FROM (SELECT ... ORDER BY ... LIMIT <n>)
-AS e<n>))`. MySQL does not take this form: `check --project` accepts the
-program, and `emit-sql --project` and `compile_query` for MySQL refuse the
-query with PIE-B1003 `correlated_read_not_admitted` at
-each such read, in source order, before any connection; a let joined LATERAL
-keeps its ORDER BY and LIMIT on both targets.
+AS e<n>))`. In a WHERE, MySQL SQL compares such an `in` or `not in` with 1
+([Boolean existence](#boolean-existence-with-any)). On MySQL such a read counts as one read of the relation that the let
+reads, as any other read does: a statement reads a relation that MySQL stores
+[at most twice](#mysql-relations-that-a-statement-reads-twice).
 
 In an EXPLICIT_MODULES project a table or query body, or a let body, may read
 one bounded table function: `from generate_series(start, stop, step) as n`.

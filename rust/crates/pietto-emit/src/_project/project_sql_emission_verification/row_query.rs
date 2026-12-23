@@ -427,12 +427,6 @@ impl RowCheck<'_> {
         let [terminal] = reads.as_slice() else {
             return Err("inline read count");
         };
-        // D70.05: MySQL reads a capturing let's ORDER BY and LIMIT only LATERAL, never inside an
-        // expression read.
-        ensure(
-            self.request.family == "postgres" || matches!(terminal, Producer::Unit(Unit::Row(_))),
-            "inline terminal",
-        )?;
         self.verify_inline_chain(
             &block_use.producer,
             terminal,

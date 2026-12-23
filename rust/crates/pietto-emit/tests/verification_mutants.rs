@@ -413,6 +413,43 @@ fn row_verifier_refuses_a_mysql_join_without_the_test_of_its_lateral_row() {
     assert!(!verifies_edited(&*artifact, &edits));
 }
 
+/// A MySQL scalar read of a let with capture lines verifies with the ORDER BY and the LIMIT that
+/// choose its row, and without neither.
+#[test]
+fn row_verifier_refuses_a_mysql_scalar_read_without_the_clauses_that_choose_its_row() {
+    let artifact = mysql_result(
+        "verification_scalar_choice",
+        "query result:\n    let last:\n        capture rows\n        from others\n        where others.key == rows.id\n        select id\n        order by id desc\n        limit 1\n    from rows\n    select id, newest = scalar last.id\n",
+    );
+    for edit in [
+        (
+            "order_by",
+            "order_direction",
+            " ORDER BY `t0`.`c1` DESC",
+            "",
+        ),
+        ("order_direction", "order_direction", " DESC", " ASC"),
+        ("limit", "limit_value", " LIMIT 1", ""),
+    ] {
+        assert!(!verifies_edited(&*artifact, &[edit]), "{edit:?}");
+    }
+}
+
+/// A MySQL WHERE that tests membership in a let which MySQL stores for each row verifies with the
+/// test as the renderer writes it, and not with the bare test, of which MySQL makes a semijoin.
+#[test]
+fn row_verifier_refuses_a_bare_membership_test_in_rows_that_mysql_stores_for_each_row() {
+    let artifact = mysql_result(
+        "verification_stored_membership",
+        "query result:\n    let last:\n        capture rows\n        from others\n        where others.key == rows.id\n        select id\n        order by id desc\n        limit 1\n    from rows\n    where id in last\n    select id\n",
+    );
+    let edits = [
+        ("in_close", "in_close", ")) = 1)", "))"),
+        ("in_open", "in_open", "((", "("),
+    ];
+    assert!(!verifies_edited(&*artifact, &edits));
+}
+
 /// A MySQL Float `*` or `/` verifies under its guard, neither bare nor, for `/`, with a zero
 /// divisor that raises as an underflow does.
 #[test]

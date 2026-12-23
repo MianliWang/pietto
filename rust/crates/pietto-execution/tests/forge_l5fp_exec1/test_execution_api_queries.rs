@@ -5129,50 +5129,6 @@ fn test_correlated_order_and_limit_reads_compile_and_prepare_on_postgres() {
     }
 }
 
-/// tests/test_execution_api_queries.py::test_a_mysql_correlated_order_and_limit_read_is_refused_before_any_route
-///
-/// The CLI `check` half (the program is valid) is the public `check` command's; here the
-/// project's parse and semantic check report no diagnostic, then compile_query refuses.
-#[test]
-fn test_a_mysql_correlated_order_and_limit_read_is_refused_before_any_route() {
-    let body = "query result:\n    let m:\n        capture lhs\n        from rhs\n        where rhs.key == lhs.key\n        select:\n            id\n        order by:\n            id desc\n        limit 1\n    from lhs\n    where lhs.id in m\n    select:\n        a = lhs.id\n";
-    let key = "mysql/preserve_literals";
-    let source = recorded(&["join_witness", key, "header"]) + body;
-    let root = write_project(
-        "mysql-ordered",
-        &source,
-        &recorded(&["join_witness", key, "contract"]),
-    );
-    let read_line = source
-        .lines()
-        .position(|l| l == "    where lhs.id in m")
-        .expect("the read")
-        + 1;
-    let Err(CompileQueryError::CompileRejected(error)) =
-        compile(&root, "query", "result", "mysql", "preserve")
-    else {
-        panic!("a CompileRejected")
-    };
-    let document = String::from_utf8(error.emission.clone()).expect("UTF-8");
-    assert_eq!(error.status, "BLOCKED");
-    assert_eq!(json_at(&document, &["status"]), "BLOCKED");
-    let compact = document.replace(' ', "");
-    assert!(
-        !compact.contains("\"sql\":") && compact.contains("\"diagnostics\":[]"),
-        "{document}"
-    );
-    for needle in [
-        "\"code\":\"PIE-B1003\"".to_owned(),
-        "\"reason\":\"UNSUPPORTED_RULE\"".to_owned(),
-        "\"detail\":\"correlated_read_not_admitted\"".to_owned(),
-        format!("\"line\":{read_line}"),
-        "\"column\":11".to_owned(),
-    ] {
-        assert!(compact.contains(&needle), "{needle}: {document}");
-    }
-    assert_eq!(compact.matches("\"code\":\"PIE-B").count(), 1);
-}
-
 const HEADER_CAPTURE_TAGS: &str = "
 source tags: Item = postgres.table(\"fixture.tags\")
 

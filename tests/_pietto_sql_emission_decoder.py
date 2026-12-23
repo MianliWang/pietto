@@ -371,6 +371,8 @@ class _FixedDecoder(
         # those that read none, which MySQL compares too.
         self.open_tests: list[dict[str, Any]] = []
         self.rowless_tests: list[dict[str, Any]] = []
+        # Those over a let that reads the tested row and that MySQL does not merge.
+        self.stored_tests: list[dict[str, Any]] = []
         self.inline_depth = [0]
         self.conditions: list[tuple[Any, Any, str | None, bool, str]] = []
         # The types of two columns that `=` or `<>` compares, one of which can be NULL, and
@@ -555,7 +557,8 @@ class _FixedDecoder(
                 == self.rule_compared(
                     self.tests, self.held or self.cte in self.extended, self.place
                 ),
-                "tests compare with 1 exactly inside a MySQL outer JOIN or beside a semijoin",
+                "tests compare with 1 exactly inside a MySQL outer JOIN, beside a semijoin "
+                "or over rows that MySQL stores for each tested row",
             )
         for self.name in self.rerun_ctes() if self.family == "mysql" else ():
             _need(
@@ -1204,20 +1207,19 @@ class _FixedDecoder(
             lookahead = index + 1
             next_token, name = self.lexical[lookahead]
             next_role = next_token["role"]
-            if next_role in {"cte_reference", "stage_reference"}:
+            scopes = {
+                "cte_reference": "relation_scope",
+                "stage_reference": "stage_scope",
+                "join_reference": "join_scope",
+            }
+            if next_role in scopes:
                 lookahead += 1
                 body = self.row_ctes.get(name)
                 _need(self.lexical[lookahead][0]["role"] == "alias")
                 lookahead += 1
                 alias_token, alias = self.lexical[lookahead]
                 _need(
-                    body is not None
-                    and alias_token["role"]
-                    == (
-                        "relation_scope"
-                        if next_role == "cte_reference"
-                        else "stage_scope"
-                    ),
+                    body is not None and alias_token["role"] == scopes[next_role],
                     "projected correlated named row",
                 )
                 assert body is not None

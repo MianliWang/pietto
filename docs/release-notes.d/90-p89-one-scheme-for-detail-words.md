@@ -159,7 +159,7 @@ unless a table of former words has it on the left.
 | `membership_typed_null_context_missing` | `membership_null_type_missing` |
 | `min_argument_outside_reviewed_int_domain` | `min_argument_type_not_admitted` |
 | `mysql_bool_window_result_representation_not_supported_in_phase66` | `window_bool_result_not_admitted` |
-| `mysql_correlated_order_or_limit_read_not_admitted` | `correlated_read_not_admitted` |
+| `mysql_correlated_order_or_limit_read_not_admitted` | none: MySQL emits such a read |
 | `mysql_full_join_approved_non_support` | `full_join_not_admitted` |
 | `mysql_window_count_exceeds_target_resource_limit` | `window_count_limit_exceeded` |
 | `mysql_window_integer_result_origin_not_supported_in_phase66` | `window_int_argument_not_admitted` |

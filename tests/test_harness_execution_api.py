@@ -3359,9 +3359,9 @@ OFFLINE_DAMAGES = {
         "values_only",
         lambda r: r["routes"].pop("mysql_rows"),
     ),
-    # MySQL BLOCKS each ordered correlated read, in source order.
-    "COMPILE_in_limit_mysql": (
-        "in_limit",
+    # MySQL BLOCKS the table function itself.
+    "COMPILE_series_only_mysql": (
+        "series_only",
         lambda r: r["dialects"]["mysql"]["compile"]["details"].pop(),
     ),
     "PROBE_lateral_left_mysql_rows_recover": (

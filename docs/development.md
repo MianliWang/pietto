@@ -1641,7 +1641,7 @@ S04r and S04w positions, computed group keys without and with JOIN, typed VALUES
 beside a source and alone (MySQL BLOCKED), closed `exists`, `scalar` (no row,
 one row, several rows) and `in`/`not in` reads, correlated `exists`, `scalar`
 and `in`/`not in` reads, CROSS, INNER and LEFT LATERAL joins (with a top-1 let),
-`in` over correlated ORDER BY/LIMIT lets (MySQL BLOCKED at each read),
+`in` over correlated ORDER BY/LIMIT lets,
 `generate_series` alone and joined with a source (MySQL BLOCKED), header
 parameters read inside lets with capture lines, and one parameterized query
 that R2 recovers. `tests/test_harness_execution_api.py` runs each shape's

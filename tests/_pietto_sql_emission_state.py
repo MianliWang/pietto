@@ -246,6 +246,7 @@ class _State:
     start: Any
     statements: Any
     stored_read_twice: Any
+    stored_tests: Any
     subject: Any
     subjects: Any
     tag: Any

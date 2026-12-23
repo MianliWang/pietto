@@ -71,7 +71,7 @@ CORRELATED = "S10 docs/language.md capture lines; docs/execution.md R2"
 LATERAL_JOINS = "S12 docs/language.md LATERAL joins; docs/execution.md R2"
 LEFT_LATERAL = "S13 docs/language.md LEFT LATERAL joins; docs/execution.md R2"
 CORRELATED_READS = "S14 docs/language.md correlated scalar/IN; docs/execution.md R2"
-ORDERED_READS = "S14 docs/language.md ORDER BY/LIMIT reads (PostgreSQL only)"
+ORDERED_READS = "S14 docs/language.md ORDER BY/LIMIT reads"
 SERIES = "S15 docs/language.md generate_series; docs/execution.md R2 and MySQL"
 SAVED_PARAMETERS = "S11 docs/execution.md#parameters (saved bindings, R2)"
 CAPTURED_PARAMETERS = "S11 docs/language.md header reads in lets with capture lines"
@@ -405,10 +405,9 @@ ORACLES: dict[str, dict[str, Any]] = {
         "vectors": {},
     },
     # p0 ids at least the row's own: the DESC pick is BIG, the ASC pick the
-    # row's own id. MySQL BLOCKS each such read, in source order.
+    # row's own id.
     "in_limit": {
         "compile": (V1, [], [], 0, 0),
-        "blocked": {"mysql": ["correlated_read_not_admitted"] * 2},
         "bundle": _cell(OK, ORDERED_READS),
         "routes": _plain_routes(ORDERED_READS, r2=BLOCK_READ),
         "rows": [

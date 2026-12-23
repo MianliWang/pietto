@@ -2058,14 +2058,6 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     && ["row", "result"].contains(&inner.address.kind.as_str())
                     && unit_position(inner)?.is_none();
                 need(ok, "CAPTURE_USE")?;
-                // MySQL reads a let's ORDER BY and LIMIT only LATERAL, never in a scalar or IN
-                // read, as at emission (D70.05).
-                need(
-                    family == "postgres"
-                        || block.address.kind == "use"
-                        || inner.address.kind == "row",
-                    "MYSQL_CORRELATED_ORDER",
-                )?;
             }
             "literal" => {
                 need(
@@ -3657,10 +3649,11 @@ fn verify_description_closure(
     // units, so no inline unit of a read is named like a relation of that unit (its scan or JOIN
     // inputs, or the e<n> of a block read it makes) or like another unit of the same let; the
     // inputs of one JOIN or set have distinct aliases. The one exception is the ORDER BY and
-    // LIMIT wrapper of a `scalar` or `in` read, holding no reference: it names the derived table
-    // every reference lies inside, never in scope there, and PostgreSQL's wrapper of a JOIN
-    // reader repeats the reader's alias. Any other unit is another scope, where an alias may
-    // repeat, and a retained unit is never rendered.
+    // LIMIT wrapper of the let, holding no reference: it names the derived table every reference
+    // lies inside, never in scope there. Its t<n> counts ORDER BY and LIMIT clauses where that of
+    // another unit counts blocks, so it repeats the alias of a unit inside it after a relation
+    // with such clauses, and in a `scalar` or `in` read that of a JOIN reader. Any other unit is
+    // another scope, where an alias may repeat, and a retained unit is never rendered.
     let executed_in_order: Vec<&Address> = records
         .keys()
         .filter(|a| execution.contains(&addressed(a)))
@@ -3724,14 +3717,17 @@ fn verify_description_closure(
         for unit in &chain {
             names.push(nth(records[*unit].get("layout")?, 2)?);
         }
-        let wrapper = kind_of(read)? == "expression_block_use"
-            && !chain.is_empty()
+        let wrapper = !chain.is_empty()
             && chain[0].kind == "result"
             && unit_captured_reads(records, &addressed(chain[0]))?.is_empty();
-        let checked = if wrapper { &names[1..] } else { &names[..] };
+        let inner = if wrapper { &names[1..] } else { &names[..] };
+        let checked = match kind_of(read)? {
+            "expression_block_use" => inner,
+            _ => &names[..],
+        };
         need(
             names.iter().all(|n| text(n).is_some())
-                && names.iter().collect::<HashSet<_>>().len() == names.len()
+                && inner.iter().collect::<HashSet<_>>().len() == inner.len()
                 && !checked.iter().any(|n| visible.contains(n)),
             "ALIASES",
         )?;

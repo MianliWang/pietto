@@ -804,6 +804,21 @@ class _Scalars(_State):
             self.reads_relation(item) for item in node.get("operands", ())
         )
 
+    def test_inline_read(self, producer, test):
+        """``inline_read`` of an existence or membership test. MySQL stores the rows of a
+        let that it does not merge, for each tested row where the let reads that row."""
+        start = self.cursor
+        source_body, inline = self.inline_read(producer)
+        roles = {interval["role"] for interval, _ in self.lexical[start : self.cursor]}
+        body, stored = source_body, False
+        while body is not None:
+            stored |= body["stored"] is not None
+            scan = body["scan"]
+            body = scan["body"] if scan["kind"] in {"result", "stage"} else None
+        if stored and "capture_scope" in roles:
+            self.stored_tests.append(test)
+        return source_body, inline
+
     def node_expression(self, node):
         return (
             node.get("expression")
@@ -1594,7 +1609,7 @@ class _Scalars(_State):
             if self.peek() == "inline_open":
                 # Phase70 S10: a let with capture lines is the derived relation
                 # of its own read; its obligations follow the read's own.
-                source_body, inline = self.inline_read(producer)
+                source_body, inline = self.test_inline_read(producer, original)
             elif self.peek() == "exists_namespace":
                 # S6: an `any` over a source scans that source again, under
                 # its own alias; only a correlated read (below) may.
@@ -1750,7 +1765,7 @@ class _Scalars(_State):
             inline = name = copied = None
             if self.peek() == "inline_open":
                 # Phase70 S14: a let with capture lines read by `in`.
-                source_body, inline = self.inline_read(producer)
+                source_body, inline = self.test_inline_read(producer, original)
             else:
                 name, copied = self.read_cte("in_reference", producer)
                 source_body = self.row_ctes.get(name)

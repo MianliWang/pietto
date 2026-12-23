@@ -198,13 +198,22 @@ impl RowCheck<'_> {
             let Scan::Stage(scan) = scan else {
                 return Err("stage scan");
             };
+            // No stage of a let hides the row that its captured fields read.
+            let number = block.r#ref.position;
+            let hides = captures.is_some_and(|captures| {
+                captures.values().any(|read| {
+                    matches!(read, Readable::Capture(image)
+                        if image.alias.name == format!("t{number}"))
+                })
+            });
+            let name = format!("{}{number}", if hides { "b" } else { "t" });
             ensure(
                 scan.block.is(block)
                     && predecessor
                         .is_some_and(|p| matches!(p, Unit::Row(p) if Arc::ptr_eq(p, &scan.body)))
                     && Arc::ptr_eq(&scan.body.definition, definition)
                     && scan.symbol.binding.is(&block.r#ref)
-                    && scan.symbol.name == format!("t{}", block.r#ref.position),
+                    && scan.symbol.name == name,
                 "stage scan",
             )?;
         }

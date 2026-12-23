@@ -9,6 +9,23 @@ pub(super) fn reads_no_row(read: &SQLBlockRead) -> bool {
     !captures(&read.target.producer) && reads_only(&read.target.symbol, values)
 }
 
+/// Whether a test reads the row that it tests through a capturing let that MySQL does not merge.
+/// As a semijoin or an antijoin, such a test reads the let's rows of another tested row once a
+/// hash join of the tested rows has left memory.
+fn keeps_rows_of_each(read: &SQLBlockRead) -> bool {
+    let mut level = match &read.target.producer {
+        Producer::Unit(unit) if captures(&read.target.producer) => Some(unit.clone()),
+        _ => None,
+    };
+    while let Some(unit) = level {
+        if stored_rows(&unit, false).is_some() {
+            return true;
+        }
+        level = scan_input(&unit).filter(_inline_body);
+    }
+    false
+}
+
 /// Whether these values read no row but that of `own` and those of the tests inside them.
 pub(super) fn reads_only<'a>(
     own: &Arc<SQLSymbol>,
@@ -263,8 +280,8 @@ pub(super) enum Of {
 }
 
 /// `conjunct_tests` outside an outer JOIN, each with whether it compares with 1 as well: a semijoin
-/// that reads no row does in an ON or a WHERE, and an antijoin beside a semijoin does where MySQL
-/// may run the two again.
+/// that reads no row does in an ON or a WHERE, as does a test of which MySQL keeps rows for each
+/// row, and an antijoin beside a semijoin does where MySQL may run the two again.
 pub(super) fn compared_tests(
     ast: &Ast,
     condition: &RowValue,
@@ -273,7 +290,8 @@ pub(super) fn compared_tests(
     let mut beside = false;
     let mut found: Vec<_> = (conjunct_tests(ast, condition).into_iter())
         .map(|(read, semijoin)| {
-            let compared = semijoin && of != Of::Test && reads_no_row(&read);
+            let compared =
+                of != Of::Test && (semijoin && reads_no_row(&read) || keeps_rows_of_each(&read));
             beside |= semijoin && !compared;
             (read, semijoin, compared)
         })
