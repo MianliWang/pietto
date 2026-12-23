@@ -66,7 +66,9 @@ pub fn _window_specification(
 /// py: `_project/project_sql_emission_rendering.py:1452`: one generated WINDOW clause listing
 /// every named definition in order.
 pub fn _window_clause(w: &mut _Writer<'_>, stage: Option<&WindowStage>, alias: &str) -> Raises<()> {
-    let Some(stage) = stage.filter(|stage| !stage.definitions.is_empty()) else {
+    let totals = windowing::total_windows(w.family(), stage);
+    let Some(stage) = stage.filter(|stage| !(stage.definitions.is_empty() && totals.is_empty()))
+    else {
         return Ok(());
     };
     let stage_ref = Subject::from(&stage.r#ref);
@@ -84,14 +86,86 @@ pub fn _window_clause(w: &mut _Writer<'_>, stage: Option<&WindowStage>, alias: &
         w.syntax(")", "window_spec_close", &reference)?;
         w.enclose("window_specification", &reference, start);
     }
+    for (position, (column, name)) in totals.iter().enumerate() {
+        if position != 0 || !stage.definitions.is_empty() {
+            w.syntax(", ", "window_clause_separator", &stage_ref)?;
+        }
+        let reference = Subject::from(&column.window.r#ref());
+        w.identifier(name, "window_definition", &reference)?;
+        w.syntax(" AS ", "window_definition_as", &reference)?;
+        inline_window(w, &column.specification, &reference, alias)?;
+    }
     Ok(())
+}
+
+/// `(<specification>)`, enclosed.
+fn inline_window(
+    w: &mut _Writer<'_>,
+    specification: &WindowSpecification,
+    reference: &Subject,
+    alias: &str,
+) -> Raises<()> {
+    let start = w.offset;
+    w.syntax("(", "window_spec_open", reference)?;
+    _window_specification(w, specification, reference, alias)?;
+    w.syntax(")", "window_spec_close", reference)?;
+    w.enclose("window_specification", reference, start);
+    Ok(())
+}
+
+/// The OVER clause of one call: the window's name, authored or of `total_windows`, or itself.
+fn window_over(
+    w: &mut _Writer<'_>,
+    column: &WindowColumn,
+    reference: &Subject,
+    alias: &str,
+    total: Option<&str>,
+) -> Raises<()> {
+    w.syntax(" OVER ", "window_over", reference)?;
+    let specification = &column.specification;
+    let name = (specification.symbol.as_ref()).map(|symbol| symbol.name.as_str());
+    match name.or(total) {
+        Some(name) => w.identifier(name, "window_reference", reference),
+        None => inline_window(w, specification, reference, alias),
+    }
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1471`: one window occurrence: its
 /// spelling, then its exact OVER specification.
-pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) -> Raises<()> {
+/// `total` names the window of a MySQL Float total (`windowing::total_windows`).
+pub fn _window_value(
+    w: &mut _Writer<'_>,
+    column: &WindowColumn,
+    alias: &str,
+    total: Option<&str>,
+) -> Raises<()> {
     let reference = Subject::from(&column.window.r#ref());
     let start = w.offset;
+    w.adds_doubles |= w.family() == "mysql" && windowing::adds_doubles(column);
+    if windowing::totals_float(column) {
+        let [argument] = column.arguments.as_slice() else {
+            return Err(unrenderable("Float total"));
+        };
+        let (Some(read), None, None) = (&argument.read, &column.argument_cast, &column.result_cast)
+        else {
+            return Err(unrenderable("Float total"));
+        };
+        let terminal = Subject::from(&read.terminal);
+        let function = column.function.as_str();
+        super::aggregates::float_total(w, function, &reference, &mut |w, spelling, half| {
+            w.syntax(spelling, "window_open", &reference)?;
+            w.identifier(alias, "window_argument_scope", &terminal)?;
+            w.syntax(".", "window_argument_qualifier", &reference)?;
+            w.identifier(&read.name, "window_argument_column", &terminal)?;
+            if half {
+                w.syntax(" * 0.5e0", "total_guard_half", &reference)?;
+            }
+            w.syntax(")", "window_close", &reference)?;
+            window_over(w, column, &reference, alias, total)
+        })?;
+        w.enclose("window", &reference, start);
+        return Ok(());
+    }
     if column.result_cast.is_some() {
         w.syntax("CAST(", "window_result_cast_open", &reference)?;
     }
@@ -161,17 +235,7 @@ pub fn _window_value(w: &mut _Writer<'_>, column: &WindowColumn, alias: &str) ->
         }
     }
     w.syntax(")", "window_close", &reference)?;
-    w.syntax(" OVER ", "window_over", &reference)?;
-    let specification = &column.specification;
-    if let Some(symbol) = &specification.symbol {
-        w.identifier(&symbol.name, "window_reference", &reference)?;
-    } else {
-        let inner = w.offset;
-        w.syntax("(", "window_spec_open", &reference)?;
-        _window_specification(w, specification, &reference, alias)?;
-        w.syntax(")", "window_spec_close", &reference)?;
-        w.enclose("window_specification", &reference, inner);
-    }
+    window_over(w, column, &reference, alias, None)?;
     if let Some(cast) = &column.result_cast {
         w.syntax(
             &format!(" AS {cast})"),
@@ -205,6 +269,7 @@ pub(super) fn window_guard_projection(
         };
         if let RowColumn::Window(c) = column
             && c.function == "sum"
+            && !windowing::totals_float(c)
         {
             let subject = Subject::from(&c.window.r#ref());
             w.syntax("CASE WHEN ", "frame_guard_open", &subject)?;

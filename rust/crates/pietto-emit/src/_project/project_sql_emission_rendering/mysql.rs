@@ -133,14 +133,17 @@ fn mysql_stored(unit: &Unit, limited: bool) -> Option<bool> {
             .iter()
             .any(|node| matches!(node, RowValue::SQLBlockRead(_)))
     };
-    let summed = |column: &RowColumn| matches!(column, RowColumn::Window(c) if c.function == "sum");
+    let summed = |column: &RowColumn| {
+        matches!(column, RowColumn::Window(c)
+            if c.function == "sum" && !windowing::totals_float(c))
+    };
     match unit {
         _ if limited => Some(true),
         // One row whatever it reads: r4-memmin2b.out, right under every accelerant.
         Unit::Row(body) if body.aggregation.as_ref().is_some_and(|a| a.keys.is_empty()) => {
             Some(false)
         }
-        // A MySQL SUM window stands in a derived table of its own, and MySQL merges its CTE:
+        // A MySQL SUM window of Int stands in a derived table of its own, and MySQL merges its CTE:
         // b-marker-r4check/out/acc-sum.jsonl, right under every accelerant.
         Unit::Row(body) => (body.aggregation.is_some()
             || body.window.is_some() && !body.columns.iter().any(summed)

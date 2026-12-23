@@ -1,27 +1,7 @@
-### Fail a MySQL Float total that overflows, and refuse sums MySQL clamps
+### Refuse MySQL sums and averages of `Decimal` values that MySQL clamps
 
-MySQL 8.4 sends a `Float` sum or average that leaves binary64 to the
-client as `0.0`. A MySQL single file's `sum` or `avg` of a `Float` therefore
-returned `0.0` for two values of `1.7976931348623157e308`. MySQL SQL now
-writes `SUM(x) * 1e0` and `AVG(x) * 1e0`, in parentheses inside an
-expression, and such a total fails the statement with error 1690 (SQLSTATE
-22003). A finite total keeps its value:
-
-```pietto
-query totals:
-    from readings
-    group by station
-    select:
-        station
-        total = sum(level)
-```
-
-Over a window MySQL keeps such a total at the largest DOUBLE, which no
-check can tell from a value, so a window `sum` or `avg` of a `Float` is now
-refused with PIE-B1000.
-
-MySQL also keeps a `DECIMAL` that it stores in at most 65 digits and clamps
-a larger one without an error: the running total of a grouped `SUM` or
+MySQL keeps a `DECIMAL` that it stores in at most 65 digits and clamps a
+larger one without an error: the running total of a grouped `SUM` or
 `AVG`, a window `SUM`, a `SUM` that a CTE, a derived table or a UNION ALL
 holds, and an `AVG`, which has 4 more decimal places than its values. On
 MySQL 8.4.12 a grouped `sum` of a `Decimal(60, 0)` field gave a wrong total,
@@ -44,7 +24,7 @@ average of a value that reads one, such as `coalesce(plain, a)`, keeps its
 SQL unless the rest of the value already passes these limits, as it does
 for a `Decimal(60, 0)` field `a`; MySQL can still clamp the SQL it keeps
 where the bare field's own digits pass them. These refusals come after every
-other refusal of a relation, and like the Float one they say that no MySQL
-form exists yet.
+other refusal of a relation and say that no MySQL form exists yet.
 
-PostgreSQL, SQLite and project SQL are unchanged.
+For `Decimal` sums and averages PostgreSQL, SQLite and project SQL are
+unchanged.

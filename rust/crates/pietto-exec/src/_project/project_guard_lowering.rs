@@ -52,6 +52,18 @@ impl std::hash::Hash for OriginalFragment {
 /// An extra ORDER BY read of the final unit: `(name, alias, read, item)`.
 pub type OrderRead = (String, String, String, Arc<ResultOrderItem>);
 
+/// The hint of the original's own SELECT, which a statement of its fragments takes too: its
+/// windows are among them. Empty on PostgreSQL.
+pub fn original_hint(program: &GuardProgram) -> Result<&str, Raised> {
+    let rendered = program.preparation.artifact.fields().rendered();
+    let hint = (rendered.events.iter()).find(|event| event.role == "statement_hint");
+    let text = hint.map_or(Some(&[][..]), |event| {
+        (rendered.sql).get(event.start as usize..event.end as usize)
+    });
+    (text.and_then(|text| std::str::from_utf8(text).ok()))
+        .ok_or_else(|| value_error("GUARD_ORIGINAL_HINT"))
+}
+
 /// py: `_project/project_guard_lowering.py:22`
 pub fn original_fragments(program: &GuardProgram) -> Result<Vec<OriginalFragment>, Raised> {
     let rendered = program.preparation.artifact.fields().rendered();

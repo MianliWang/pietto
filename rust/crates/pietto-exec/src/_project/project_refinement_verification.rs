@@ -26,7 +26,7 @@ use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
 use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
-    Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, int_of,
+    Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, int_of, realization_of,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
 use pietto_emit::_project::project_sql_emission_verification::value_spaces;
@@ -2493,6 +2493,24 @@ impl<'a> _Bytes<'a> {
                 else {
                     return Err(shape());
                 };
+                let arena = self.arena.clone();
+                if let Some(argument) = original.argument.as_ref().filter(|argument| {
+                    self.family == "postgres"
+                        && matches!(original.function.as_str(), "sum" | "avg")
+                        && realization_of(&arena, argument, "postgres").tag == "Float"
+                }) {
+                    // A Float total: one sign of zero, and SUM / COUNT for AVG.
+                    let mean = original.function == "avg";
+                    self.take(if mean { "(SUM(" } else { "SUM(" })?;
+                    self.scalar(ScalarNode::Row(argument), alias)?;
+                    self.take(") + 0.0")?;
+                    if mean {
+                        self.take(") / COUNT(")?;
+                        self.scalar(ScalarNode::Row(argument), alias)?;
+                        self.take(")")?;
+                    }
+                    return Ok(());
+                }
                 self.take(&format!("{}(", original.spelling))?;
                 match &original.argument {
                     None => self.take("*")?,

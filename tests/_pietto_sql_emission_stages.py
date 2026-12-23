@@ -17,7 +17,6 @@ from _pietto_sql_emission import (
     range_thresholds_exact,
     SPREAD_FUNCTIONS,
     TARGET_CHECKED,
-    TARGET_CHECKED_BINARY64,
     WINDOW_NAVIGATION_FUNCTIONS,
     WINDOW_NUMERIC_AGGREGATES,
     WINDOW_SPELLINGS,
@@ -389,6 +388,16 @@ class _Stages(_State):
                     "qualifier": qualifier["subject"],
                 }
                 self.row_stage_ports.add(encoded(port).decode())
+            elif self.lexical[self.cursor][0]["subject"]["kind"] == "window" and (
+                self.peek()
+                in (
+                    "window_open",
+                    "window_result_cast_open",
+                    "total_guard_open",
+                    "mean_open",
+                )
+            ):
+                node = {"kind": "window", **self.window_parse(block)}
             elif self.peek() in (
                 "aggregate_open",
                 "aggregate_result_cast_open",
@@ -397,10 +406,10 @@ class _Stages(_State):
                 "aggregate_test_open",
                 "aggregate_element_open",
                 "aggregate_guard_open",
+                "total_guard_open",
+                "mean_open",
             ):
                 node = {"kind": "aggregate", **self.aggregate_parse(block)}
-            elif self.peek() in ("window_open", "window_result_cast_open"):
-                node = {"kind": "window", **self.window_parse(block)}
             else:
                 node = {"kind": "value", "value": self.row_parse(block)}
             alias_token, _ = self.take("syntax", "alias", " AS ")
@@ -1052,6 +1061,14 @@ class _Stages(_State):
                             == (argument["tag"] == "Decimal"),
                             "unguarded MySQL SUM",
                         )
+                    _need(
+                        node.get("total", False)
+                        == (
+                            node["function"] in {"sum", "avg"}
+                            and argument["tag"] == "Float"
+                        ),
+                        "a Float total in its own form",
+                    )
                     if node["function"] == "string_agg":
                         _need(
                             "read" in argument and argument["tag"] == "Text",
@@ -1077,12 +1094,6 @@ class _Stages(_State):
                             or (
                                 node["function"]
                                 in {"sum", "avg", *SPREAD_FUNCTIONS.values()}
-                                and self.family == "postgres"
-                                and argument["tag"] == "Float"
-                            )
-                            or (
-                                node["function"] in SPREAD_FUNCTIONS.values()
-                                and self.family == "mysql"
                                 and argument["tag"] == "Float"
                             )
                             or (
@@ -1195,7 +1206,7 @@ class _Stages(_State):
                     if argument["tag"] == "Float":
                         self.row_generated[requirement] = (
                             *self.row_generated[requirement][:4],
-                            [{"overflow": TARGET_CHECKED_BINARY64}],
+                            self.float_failures(node["function"]),
                         )
                     elif node["function"] == "sum" and argument["tag"] == "Decimal":
                         self.row_generated[requirement] = (
@@ -1381,23 +1392,26 @@ class _Stages(_State):
                         or tag in {"Decimal", "Float"}
                         and (
                             function in {"count", "min", "max"}
+                            or tag == "Float"
                             or self.family == "postgres"
-                            and (function == "sum" or tag == "Float")
+                            and function == "sum"
                         ),
                         "window numeric carrier",
+                    )
+                    _need(
+                        node.get("total", False)
+                        == (function in {"sum", "avg"} and tag == "Float"),
+                        "a Float total in its own form",
                     )
                     realization = self.aggregate_realization(
                         function, field_value, None, result_cast=node["result_cast"]
                     )
                     if function in {"sum", "avg"}:
-                        overflow = (
-                            TARGET_CHECKED_BINARY64
-                            if tag == "Float"
-                            else "target_checked_decimal_overflow"
-                        )
                         self.row_generated[window_requirement] = (
                             *self.row_generated[window_requirement][:4],
-                            [{"overflow": overflow}],
+                            self.float_failures(function)
+                            if tag == "Float"
+                            else [{"overflow": "target_checked_decimal_overflow"}],
                         )
                 else:
                     realization = self.window_realization(

@@ -148,13 +148,18 @@ pub fn _aggregate_result_realization(
         ));
     }
     if matches!(function, "sum" | "avg") && grouping::float_argument(argument) {
-        // A PostgreSQL float8 SUM or AVG, checked for overflow by the target.
-        if family != "postgres" || tag != "Float" || !nullable_true {
+        // A Float total, checked for overflow by the target or by its SQL.
+        if tag != "Float" || !nullable_true {
             return Err("float sum or avg result domain");
         }
+        let kind = if family == "postgres" {
+            "pg_float8"
+        } else {
+            "my_double"
+        };
         return Ok(Realization::new(
             "Float",
-            dict(&[("kind", "pg_float8")]),
+            dict(&[("kind", kind)]),
             BoolOrStr::Bool(true),
             float(),
             None,

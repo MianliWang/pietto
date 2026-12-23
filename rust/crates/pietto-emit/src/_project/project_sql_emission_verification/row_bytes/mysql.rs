@@ -88,12 +88,12 @@ pub(super) fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
         _ if every_row => Some(true),
         Unit::Row(body) => match &body.aggregation {
             Some(aggregation) => Some(!aggregation.keys.is_empty()),
-            // A SUM window is written in a derived table of its own, which MySQL keeps
+            // A SUM window of Int is written in a derived table of its own, which MySQL keeps
             // apart for each read of its merged CTE: b-marker-r4check/out/acc-sum.jsonl,
             // right under every accelerant.
             None => (body.window.is_some()
                 && !(body.columns.iter())
-                    .any(|c| matches!(c, RowColumn::Window(c) if c.function == "sum"))
+                    .any(|c| matches!(c, RowColumn::Window(c) if checked_outside(c)))
                 || body.columns.iter().any(reads_a_block))
             .then_some(true),
         },

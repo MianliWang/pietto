@@ -32,8 +32,8 @@ BASE_SHAPE = (
         ),
         (
             "weighted = avg(score * weight)",
-            'AVG(("score" * "weight"))',
-            "AVG((`score` * `weight`)) * 1e0",
+            'SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight"))',
+            "CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`))",
         ),
         (
             "decimal_total = sum(price + price)",
@@ -106,7 +106,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "postgres",
             "SELECT\n"
             '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-            '    AVG(("score" * "weight")) AS "weighted",\n'
+            '    SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "weighted",\n'
             '    SUM(("price" + "price")) AS "decimal_total",\n'
             '    AVG(("price" - "price")) AS "decimal_average",\n'
             '    COUNT(DISTINCT lower("status")) AS "normalized"\n'
@@ -117,7 +117,7 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
-            "    AVG((`score` * `weight`)) * 1e0 AS `weighted`,\n"
+            "    CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `weighted`,\n"
             "    SUM((`price` + `price`)) AS `decimal_total`,\n"
             "    AVG((`price` - `price`)) AS `decimal_average`,\n"
             "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`\n"

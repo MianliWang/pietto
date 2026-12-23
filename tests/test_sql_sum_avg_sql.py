@@ -212,12 +212,25 @@ _MYSQL_READINGS = (
 )
 
 
+def _total(argument: str, over: str = "") -> str:
+    """MySQL's guarded sum of a Float."""
+    return (
+        f"CASE WHEN ABS(SUM({argument}){over}) < 1e300 THEN SUM({argument}){over} "
+        f"+ 0e0 ELSE SUM({argument} * 0.5e0){over} * 2e0 END"
+    )
+
+
+HINT = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
+WINDOW_HINT = HINT.replace(" */", " SET_VAR(windowing_use_high_precision=ON) */")
+
+
 def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
     tmp_path: Path,
 ) -> None:
-    # MySQL 8.4 gives an overflowed DOUBLE SUM or AVG to the client as 0.0, and `* 1e0` raises
-    # error 1690 for it; inside an expression the guarded total is one operand. avg(Int)
-    # cannot overflow and keeps its SQL.
+    # MySQL 8.4 raises no error where a DOUBLE SUM or AVG overflows: the client reads 0.0, or
+    # the largest DOUBLE once a temporary table has held the total, as for this ORDER BY.
+    # Twice the sum of the halves raises error 1690 in both cases. Inside an expression the
+    # guarded total is one operand. avg(Int) cannot overflow and keeps its SQL.
     path = cli_public.source(
         tmp_path,
         _MYSQL_READINGS + "query station_levels:\n"
@@ -226,7 +239,7 @@ def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
         "    select:\n"
         "        station\n"
         "        total = sum(level)\n"
-        "        share = 2.0 / sum(level)\n"
+        "        rest = 2.0 - sum(level)\n"
         "        lowered = -avg(level)\n"
         "        mean_hits = avg(hits)\n"
         "        lowest = min(level)\n"
@@ -236,85 +249,166 @@ def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
 
     run = cli_public.run("emit-sql", path, "--dialect", "mysql")
 
+    total = _total("`level`")
     assert (run.code, run.err) == (0, b"")
     assert run.text == (
         "-- station_levels\n"
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
+        f"SELECT {HINT}\n"
         "    `station` AS `station`,\n"
-        "    SUM(`level`) * 1e0 AS `total`,\n"
-        "    2.0 / (SUM(`level`) * 1e0) AS `share`,\n"
-        "    -(AVG(`level`) * 1e0) AS `lowered`,\n"
+        f"    {total} AS `total`,\n"
+        f"    2.0 - ({total}) AS `rest`,\n"
+        f"    -({total} / COUNT(`level`)) AS `lowered`,\n"
         "    AVG(CAST(`hits` AS DOUBLE)) AS `mean_hits`,\n"
         "    MIN(`level`) AS `lowest`\n"
         "FROM `readings`\n"
         "GROUP BY\n"
         "    `station`\n"
         "HAVING\n"
-        "    (SUM(`level`) * 1e0) > 1.0\n"
+        f"    ({total}) > 1.0\n"
         "ORDER BY\n"
-        "    SUM(`level`) * 1e0 DESC;\n"
+        f"    {total} DESC;\n"
     )
 
 
-@pytest.mark.parametrize("function", ["sum", "avg"])
-def test_mysql_float_window_total_is_refused(function: str, tmp_path: Path) -> None:
-    # Over a window MySQL 8.4 keeps an overflowed DOUBLE total at the largest DOUBLE, which no
-    # guard can tell from a value; PostgreSQL raises SQLSTATE 22003 and emits it.
-    query = (
+def test_postgres_float_totals_have_one_zero_and_no_sum_of_squares(
+    tmp_path: Path,
+) -> None:
+    # PostgreSQL gives -0.0 for a sum of -0.0 only, and its AVG fails once the sum of the
+    # squares overflows, as for two values of 1e200. avg(Int) and a Decimal have neither.
+    # The zero is inside the call: a `real` column plus 0.0 adds up in double precision.
+    path = cli_public.source(
+        tmp_path,
+        _MYSQL_READINGS.replace("mysql.table", "postgres.table")
+        + "query station_levels:\n"
+        "    from readings\n"
+        "    group by station\n"
+        "    select:\n"
+        "        station\n"
+        "        total = sum(level)\n"
+        "        rest = 2.0 - sum(level)\n"
+        "        lowered = -avg(level)\n"
+        "        mean_hits = avg(hits)\n"
+        "    having total > 1.0\n"
         "query running:\n"
         "    from readings\n"
         "    select:\n"
         "        id\n"
-        f"        total = {function}(level) window(order by id)\n"
+        "        total = sum(level) window(order by id)\n"
+        "        mean = avg(level) window(order by id)\n",
     )
-    path = cli_public.source(tmp_path, _MYSQL_READINGS + query)
 
-    run = cli_public.run("emit-sql", path, "--dialect", "mysql", "--format", "json")
+    run = cli_public.run("emit-sql", path, "--dialect", "postgres")
 
-    assert run.code == 1
-    assert run.codes == ["PIE-B1000"]
-    assert run.json["artifacts"] == []
-    assert run.json["diagnostics"][0]["message"] == (
-        "MySQL SQL emission is not implemented for RelationIR: running. MySQL clamps the "
-        f"running total of a Float {function} over a window at the largest DOUBLE instead of "
-        "failing; no MySQL form of it exists yet"
-    )
-    postgres = cli_public.source(
-        tmp_path,
-        _MYSQL_READINGS.replace("mysql.table", "postgres.table") + query,
-        "postgres.pietto",
-    )
-    run = cli_public.run("emit-sql", postgres, "--dialect", "postgres")
     assert (run.code, run.err) == (0, b"")
-    assert (
-        f'{function.upper()}("level") OVER (ORDER BY "id" ASC) AS "total"' in run.text
+    grouped, _, windows = run.text.partition("-- running\n")
+    assert '    SUM("level" + 0.0) AS "total",\n' in grouped
+    assert '    2.0 - SUM("level" + 0.0) AS "rest",\n' in grouped
+    mean = 'SUM("level" + 0.0) / COUNT("level")'
+    assert f'    -({mean}) AS "lowered",\n' in grouped
+    assert 'AVG(CAST("hits" AS double precision)) AS "mean_hits"\n' in grouped
+    assert '    SUM("level" + 0.0) > 1.0;\n' in grouped
+    over = 'OVER (ORDER BY "id" ASC)'
+    assert windows == (
+        "SELECT\n"
+        '    "id" AS "id",\n'
+        f'    SUM("level" + 0.0) {over} AS "total",\n'
+        f'    SUM("level" + 0.0) {over} / COUNT("level") {over} AS "mean"\n'
+        'FROM "readings";\n'
     )
 
 
-def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
+def test_mysql_float_window_totals_read_one_named_window(tmp_path: Path) -> None:
+    # MySQL computes each OVER clause apart, 30 times as slow for a guard of three, so equal
+    # windows of Float totals are declared once, beside the authored ones. The statement fixes
+    # the setting without which MySQL loses small values beside large ones in a sliding frame.
     path = cli_public.source(
         tmp_path,
         _MYSQL_READINGS + "query running:\n"
         "    from readings\n"
+        "    let __pietto_window = window(partition by station order by id)\n"
         "    select:\n"
         "        id\n"
-        "        lowest = min(level) window(order by id)\n"
-        "        mean_hits = avg(hits) window(order by id)\n"
-        "        hit_total = sum(hits) window(order by id)\n",
+        "        own = sum(level) window __pietto_window\n"
+        "        total = sum(level) window(order by id)\n"
+        "        mean = avg(level) window(order by id)\n"
+        "        near = avg(level * 2.0) window(order by id rows 2 preceding)\n"
+        "        place = row_number() window(order by id)\n",
+    )
+
+    run = cli_public.run("emit-sql", path, "--dialect", "mysql")
+
+    first, second = " OVER `__pietto_window2`", " OVER `__pietto_window3`"
+    near = "(`level` * 2.0)"
+    assert (run.code, run.err) == (0, b"")
+    assert run.text == (
+        "-- running\n"
+        f"SELECT {WINDOW_HINT}\n"
+        "    `id` AS `id`,\n"
+        f"    {_total('`level`', ' OVER `__pietto_window`')} AS `own`,\n"
+        f"    {_total('`level`', first)} AS `total`,\n"
+        f"    {_total('`level`', first)} / COUNT(`level`){first} AS `mean`,\n"
+        f"    {_total(near, second)} / COUNT({near}){second} AS `near`,\n"
+        "    CAST(ROW_NUMBER() OVER (ORDER BY `id` ASC) AS SIGNED) AS `place`\n"
+        "FROM `readings`\n"
+        "WINDOW\n"
+        "    `__pietto_window` AS (PARTITION BY `station` ORDER BY `id` ASC),\n"
+        "    `__pietto_window2` AS (ORDER BY `id` ASC),\n"
+        "    `__pietto_window3` AS (ORDER BY `id` ASC ROWS 2 PRECEDING);\n"
+    )
+
+
+def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
+    # An average of Int adds up DOUBLE values too, so its statement fixes the setting.
+    fields = (
+        ("lowest = min(level)", "MIN(`level`)", "lowest", HINT),
+        ("hit_total = sum(hits)", "SUM(`hits`)", "hit_total", HINT),
+        ("mean = avg(hits)", "AVG(CAST(`hits` AS DOUBLE))", "mean", WINDOW_HINT),
+    )
+    for field, sql, name, hint in fields:
+        path = cli_public.source(
+            tmp_path,
+            _MYSQL_READINGS + "query running:\n"
+            "    from readings\n"
+            f"    select {field} window(order by id)\n",
+        )
+
+        run = cli_public.run("emit-sql", path, "--dialect", "mysql")
+
+        assert (run.code, run.err) == (0, b"")
+        assert run.text == (
+            "-- running\n"
+            f"SELECT {hint}\n"
+            f"    {sql} OVER (ORDER BY `id` ASC) AS `{name}`\n"
+            "FROM `readings`;\n"
+        )
+
+
+def test_a_mysql_statement_fixes_the_setting_for_a_relation_that_it_reads(
+    tmp_path: Path,
+) -> None:
+    path = cli_public.source(
+        tmp_path,
+        _MYSQL_READINGS + "table running:\n"
+        "    from readings\n"
+        "    select:\n"
+        "        id\n"
+        "        total = sum(level) window(order by id)\n"
+        "query high:\n"
+        "    from running\n"
+        "    where total > 1.0\n"
+        "    select id\n"
+        "query other:\n"
+        "    from readings\n"
+        "    select id\n",
     )
 
     run = cli_public.run("emit-sql", path, "--dialect", "mysql")
 
     assert (run.code, run.err) == (0, b"")
-    assert run.text == (
-        "-- running\n"
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-        "    `id` AS `id`,\n"
-        "    MIN(`level`) OVER (ORDER BY `id` ASC) AS `lowest`,\n"
-        "    AVG(CAST(`hits` AS DOUBLE)) OVER (ORDER BY `id` ASC) AS `mean_hits`,\n"
-        "    SUM(`hits`) OVER (ORDER BY `id` ASC) AS `hit_total`\n"
-        "FROM `readings`;\n"
-    )
+    _, high = run.text.split("-- high\n")
+    high, other = high.split("-- other\n")
+    assert f")\nSELECT {WINDOW_HINT}\n" in high and high.count("SET_VAR(") == 2
+    assert WINDOW_HINT not in other and HINT in other
 
 
 def _golden_text(name: str) -> str:

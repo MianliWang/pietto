@@ -10,14 +10,15 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ir::ir::model::{
-    _field_refs, AggregateCallIR, ExpressionIR, FieldId, FieldRefIR, JoinIR, JoinKindIR,
-    NamedWindowDeclarationIR, RelationIR, RelationInputIR, RelationInputRoleIR, RelationSourceIR,
-    SourceIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowUseKindIR,
+    _field_refs, AggregateCallIR, AggregateWindowCallIR, ExpressionIR, FieldId, FieldRefIR, JoinIR,
+    JoinKindIR, NamedWindowDeclarationIR, RelationIR, RelationInputIR, RelationInputRoleIR,
+    RelationSourceIR, SourceIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR,
+    WindowUseKindIR,
 };
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::model::DeclaredDigits;
 
-use crate::sql::expressions::{_builtin_type_name, _signed_int_literal};
+use crate::sql::expressions::{_builtin_type_name, _signed_int_literal, totals_float};
 use crate::sql::joins::{
     MYSQL, compared_existence, full_join_key, render_conjunction_sql, render_join_sql,
 };
@@ -33,7 +34,7 @@ use crate::sql::mysql_render::{
 };
 use crate::sql::relations::{
     _exists_reads, _qualify_outer_stage, _relation_dependencies, _relation_uses_qualified_fields,
-    _validate_exists_targets, Relations, Sources, alias_cte_outputs, casefold,
+    _validate_exists_targets, Relations, Sources, alias_cte_outputs, casefold, generated,
     has_untyped_result_predicate, hidden_table_read, is_window, order_output_positions,
     qualify_alias_captured_order_fields, relation_expressions, render_group_key, render_limit,
     render_order_item, select_keyword, source_order, unnamed_output_read,
@@ -167,6 +168,18 @@ pub fn refuse_clamped_sums(
         }
     }
     Ok(())
+}
+
+/// Whether the SQL of `relation` has a window that adds up DOUBLE values (`MYSQL_WINDOW_HINT`).
+pub fn adds_window_doubles(relation: &Arc<RelationIR>, relations: &Relations) -> SqlResultOf<bool> {
+    let read = _relation_dependencies(relation, relations).map_err(as_mysql)?;
+    Ok(read.iter().chain([relation]).any(|item| {
+        source_order(relation_expressions(item)).iter().any(|item| {
+            matches!(item, ExpressionIR::AggregateWindowCallIR(call)
+                if matches!(call.function.as_str(), "sum" | "avg"))
+                && _builtin_type_name(item) == Some("Float")
+        })
+    }))
 }
 
 /// What `value_digits` finds: (p, s), or Err for a value that it does not count.
@@ -456,6 +469,7 @@ pub fn render_mysql_relation(
         relation = qualify_alias_captured_order_fields(&relation, &qualifier, true)?;
     }
     let positions = order_output_positions(&relation, true);
+    let mut windows = TotalWindows::new(named_decision.as_deref());
     let projection_sql = relation
         .projections
         .iter()
@@ -465,7 +479,8 @@ pub fn render_mysql_relation(
                 _render_projection(
                     &projection.expression,
                     projection.name.as_deref(),
-                    named_decision.as_deref()
+                    named_decision.as_deref(),
+                    &mut windows
                 )?
             ))
         })
@@ -501,6 +516,7 @@ pub fn render_mysql_relation(
             format!("    {}", render_mysql_expression(&predicate.expression)?),
         ]);
     }
+    let mut declarations = Vec::new();
     if let Some(decision) = &named_decision
         && matches!(
             decision.strategy,
@@ -508,11 +524,14 @@ pub fn render_mysql_relation(
                 | NamedWindowLoweringStrategy::NativeReorder
         )
     {
-        let declarations = decision
-            .emission_declarations
-            .iter()
-            .map(|declaration| Ok(format!("    {}", _render_named_declaration(declaration)?)))
-            .collect::<SqlResultOf<Vec<_>>>()?;
+        for declaration in &decision.emission_declarations {
+            declarations.push(format!("    {}", _render_named_declaration(declaration)?));
+        }
+    }
+    for (name, over) in &windows.declared {
+        declarations.push(format!("    `{name}` AS {over}"));
+    }
+    if !declarations.is_empty() {
         lines.extend(["WINDOW".to_owned(), declarations.join(",\n")]);
     }
     if !relation.order_by.is_empty() {
@@ -1481,11 +1500,66 @@ pub fn _mysql_table_name(source: &SourceIR) -> SqlResultOf<Vec<String>> {
     Ok(parts)
 }
 
+/// The windows of one SELECT that its Float totals read by name, each declared once.
+pub struct TotalWindows {
+    used: BTreeSet<String>,
+    declared: Vec<(String, String)>,
+}
+
+impl TotalWindows {
+    fn new(decision: Option<&NamedWindowLoweringDecision>) -> Self {
+        let named = decision.map_or(&[][..], |decision| &decision.emission_declarations);
+        Self {
+            used: named.iter().map(|item| casefold(&item.name)).collect(),
+            declared: Vec::new(),
+        }
+    }
+
+    /// One aggregate window: `over_sql` is a native use of an authored window.
+    fn render(
+        &mut self,
+        call: &Arc<AggregateWindowCallIR>,
+        over_sql: Option<&str>,
+    ) -> SqlResultOf<String> {
+        if !totals_float(&call.function, &call.arguments)
+            || over_sql.is_some_and(|over| over.starts_with('`'))
+        {
+            return render_mysql_aggregate_window_call(call, over_sql);
+        }
+        let over = match over_sql {
+            Some(over) => over.to_owned(),
+            None => format!(
+                "({})",
+                render_mysql_window_components(
+                    &call.spec.partition_by,
+                    &call.spec.order_by,
+                    call.spec.frame.as_ref()
+                )?
+                .join(" ")
+            ),
+        };
+        let name = match self.declared.iter().find(|(_, declared)| *declared == over) {
+            Some((name, _)) => name.clone(),
+            None => {
+                let name = generated(
+                    std::iter::once("__pietto_window".to_owned())
+                        .chain((2..).map(|n| format!("__pietto_window{n}"))),
+                    &mut self.used,
+                );
+                self.declared.push((name.clone(), over));
+                name
+            }
+        };
+        render_mysql_aggregate_window_call(call, Some(&format!("`{name}`")))
+    }
+}
+
 /// py: `sql/mysql_relations.py:875`
 pub fn _render_projection(
     expression: &ExpressionIR,
     name: Option<&str>,
     named_decision: Option<&NamedWindowLoweringDecision>,
+    windows: &mut TotalWindows,
 ) -> SqlResultOf<String> {
     if is_window(expression) && name.is_none() {
         return Err(mysql_error(
@@ -1512,10 +1586,12 @@ pub fn _render_projection(
                 render_mysql_window_call(call, over_sql.as_deref())?
             }
             ExpressionIR::AggregateWindowCallIR(call) => {
-                render_mysql_aggregate_window_call(call, over_sql.as_deref())?
+                windows.render(call, over_sql.as_deref())?
             }
             _ => unreachable!("only window calls have a named use"),
         }
+    } else if let ExpressionIR::AggregateWindowCallIR(call) = expression {
+        windows.render(call, None)?
     } else {
         render_mysql_expression(expression)?
     };

@@ -144,11 +144,16 @@ impl<'a> Tokens<'a> {
         Ok((token, event.start, event.end))
     }
 
-    /// The switches that a MySQL statement pins, once, right after its own SELECT.
-    pub(crate) fn statement_hint(&mut self, subject: &RenderSubject) -> Check<()> {
-        let hint = format!("{} ", pietto_sql::sql::mysql_render::MYSQL_HINT);
-        self.take("syntax", "statement_hint", subject, Some(&hint), false)?;
-        Ok(())
+    /// The settings that a MySQL statement pins, once, right after its own SELECT: whether they
+    /// are those of a statement with a window that adds up DOUBLE values.
+    pub(crate) fn statement_hint(&mut self, subject: &RenderSubject) -> Check<bool> {
+        use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_WINDOW_HINT};
+        let (hint, _, _) = self.take("syntax", "statement_hint", subject, None, false)?;
+        match hint.strip_suffix(' ') {
+            Some(MYSQL_HINT) => Ok(false),
+            Some(MYSQL_WINDOW_HINT) => Ok(true),
+            _ => Err("ValueError: SQL token"),
+        }
     }
 
     /// The role of the next token, if any.

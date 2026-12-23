@@ -814,7 +814,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `Float` equality ([Float values](#float-values)) | comparisons, GROUP BY and direct-column DISTINCT on one source, set forms in projects only | comparisons and GROUP BY. GROUP BY beside a wide `Text` key may split `-0.0` and `0.0` | comparisons, GROUP BY, DISTINCT, ORDER BY, every set form, window `partition by` and `order by`, `string_agg` order keys and FULL JOIN equalities, also over a window `percent_rank` or `cume_dist` result | comparisons with a literal or header parameter, ordering inequalities, `in` and `not in` (a literal list only when its value or all of its options read no row, a read of a let with `capture` lines only as a SELECT item (since `0.1.12`)), `nullif`, relation ORDER BY, single-column DISTINCT on a finite DOUBLE and every set form, that one also over a window `percent_rank` or `cume_dist` result; `==`, `!=` and `same_value` of two `Float` fields in the qualified same-row, JOIN and `not any(...)` forms, and GROUP BY of one to three keys in the qualified one-source forms, of [Float values](#float-values), and `same_value` in the null-safe JOIN statements of [Expressions](#expressions); the other forms refused (PIE-B1003) |
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted; `sum(Int)` stays PIE-B1004 outside the guarded `SUM` of the [MySQL project sum(Int) forms](#mysql-project-sumint-forms), the S03 JOIN and two-level forms and MC's JOIN families among them |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | refused (PIE-S2392) | refused (PIE-S2392) |
-| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` lack a finite-result proof. Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
+| Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); direct `sum(Decimal(p, s))` emits as checked `numeric(p + 19, s)` only for `p + 19 <= 65`; Decimal `avg` and other Decimal sum shapes stay PIE-B1004 | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` of a column are [Float totals](#float-totals). Decimal `sum` requires a single whole-source sum, a non-null unique `Int` key and `p <= 43`. A direct `sum(Int)` needs a [guarded form](#mysql-project-sumint-forms) |
 | `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | `COUNT(DISTINCT a, b)` on direct signed `Int`, `Bool` and binary-collated NO PAD `Text` fields |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted`) |
 | `min(x)`, `max(x)` of a `Timestamp` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | `MIN(x)` and `MAX(x)` keep `DATETIME(6)` or `DATE` in groups and windows. An empty input or frame gives NULL |
@@ -1010,9 +1010,8 @@ these SQLite facts:
   or by more when large values cancel: SQLite gives 1/3 for 1, 2^53 and
   -2^53, where summation from left to right gives 0. The language leaves the
   summation of a binary64 average to the target. `avg` of a `Float` is the
-  checked `AVG(x)`. PostgreSQL's also fails where the sum of the squared
-  distances from the mean leaves the finite range, and SQLite's gives the
-  average there.
+  checked `AVG(x)`; PostgreSQL and MySQL divide the sum by the count
+  ([Float totals](#float-totals)).
 
 These rules hold on one measured SQLite library, which its version, source id
 and compile options identify together. A version number alone is not that
@@ -1250,7 +1249,8 @@ value.
   not have. A class whose members share one sign shows that sign.
 - **Aggregates.** `count_distinct` counts `==`-classes, so `-0.0` and `0.0`
   count once; a `min` or `max` whose extreme class holds both zeros shows the
-  value of some member, as a merged row does.
+  value of some member, as a merged row does. A `sum` that is zero is `0.0`,
+  also of rows that all hold `-0.0`.
 - **Arithmetic.** `+`, `-` and `*` give Python's binary64 result, the sign of
   a zero included (`0.0 * -2.0` and `-(0.0)` are `-0.0`, `x - x` is `0.0`). A
   result outside binary64 is not a value: project SQL on PostgreSQL fails the
@@ -2857,6 +2857,19 @@ their plan, and 1,063 statements took 1.00 to 1.03 times as long with the hint
 in the median, 1.07 to 1.16 times at the 90th percentile and 1.84 times at
 most. Keep the hint when you run the SQL yourself.
 
+A statement with a window that adds DOUBLE values, a `sum` or `avg` of a `Float`
+or an `avg` of an `Int`, sets a third variable in the same comment, also when
+the window is in a relation that it reads:
+
+```sql
+SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') SET_VAR(windowing_use_high_precision=ON) */ ...
+```
+
+It is MySQL's default too. A session that turns it off moves a sliding frame by
+subtracting the rows that leave it, which loses small values beside a large one:
+over `1e17, 1.0, 1.0, 1.0, 3.0` the sums of a row and the one before it ended in
+`1.0, 1.0, 3.0` instead of `2.0, 2.0, 4.0`.
+
 MySQL discards the hint, without a warning, from the body of a view that it
 stores. A statement that reads a view made from Pietto's SQL runs under its
 session's switches, and with one of the two off it can give the wrong rows
@@ -2883,8 +2896,9 @@ MySQL 8.4.12 loses rows of a second read of it, fails with error 1146 or stops
 the server; `intersect` and `except` lost rows or failed with error 1030 even in
 memory. A project writes a FULL JOIN as a set operation of its own
 ([MySQL project FULL JOIN](#mysql-project-full-join)) and the windows of a
-relation with a `sum` window in a derived table that MySQL computes for each
-read, and counts as stored every relation with an `any(...)` or another
+relation with a `sum` window of an `Int` in a derived table that MySQL computes
+for each read, while a relation whose only windows are `Float` totals or other
+functions counts as stored, as does every relation with an `any(...)` or another
 subquery in an output, over a source or a relation. A single file writes a
 FULL JOIN as a derived table inside the SQL of its relation, which MySQL
 merges unless it has one of the forms above; to MySQL
@@ -6993,20 +7007,17 @@ a view. As for other statements without a JOIN, `verify_keys=True`
 [does not scan the data](execution.md#declared-key-verification).
 
 In PostgreSQL and MySQL projects, other Decimal sum shapes and Decimal
-averages keep PIE-B1004
-`decimal_aggregate_range_proof_missing`. MySQL Float `sum`/`avg` still require
-a finite-result proof. PostgreSQL project SQL
-emits `sum` and `avg` of a finite `Float` as the single-file `SUM(x)` and
-`AVG(x)` with the R13 evidence `target_checked_binary64_overflow`: the target
-raises SQLSTATE 22003 instead of returning an infinite value (`avg` also where
-its running sum of squares overflows, about |x| > 1e154). Project SQL on both
-targets also emits `count` and `count_distinct` of a `Text`, `Bool`, `Float`
-or `Decimal` value and `min` and `max` of a `Float` or `Decimal` value, under
-the GROUP BY key law (`-0.0` and `0.0` are one distinct value; an extreme of
-equal values may be either member). MySQL requires a single finite DOUBLE
-for a Float distinct count. A Float in a composite DISTINCT key remains
-unsupported. The [window rules](#windows) specify which direct fields
-also support `count`, `min` and `max` in a frame.
+averages keep PIE-B1004 `decimal_aggregate_range_proof_missing`. Both targets
+emit `sum` and `avg` of a finite `Float` as [Float totals](#float-totals),
+with the R13 evidence `target_checked_binary64_overflow` and, for PostgreSQL's
+`avg`, also `target_checked_binary64_underflow`. Project SQL on both targets
+also emits `count` and `count_distinct` of a `Text`, `Bool`, `Float` or
+`Decimal` value and `min` and `max` of a `Float` or `Decimal` value, under the
+GROUP BY key law (`-0.0` and `0.0` are one distinct value; an extreme of equal
+values may be either member). MySQL requires a single finite DOUBLE for a
+Float distinct count. A Float in a composite DISTINCT key remains unsupported.
+The [window rules](#windows) specify which direct fields also support `count`,
+`min` and `max` in a frame.
 
 Over a single input of known shape, grouped and whole-relation projections
 can take the `min` or `max` of the same numeric row arithmetic as `sum` and
@@ -7176,58 +7187,53 @@ result is a nullable signed-64-bit `Int`; a sum outside that range, including
 one over a physical `bigint` column, fails with SQLSTATE 22003 rather than
 returning an exact out-of-range `numeric`. PostgreSQL may raise that error
 while planning or execution; Pietto makes no error-timing guarantee. `sum`
-over `Float` or `Decimal` remains target-native, and MySQL `sum(Int)` remains
-its target-native DECIMAL form. `avg` remains without a cast except over
-`Int`. A MySQL `avg` of a `Decimal`, like a MySQL division with a `Decimal`
-operand, keeps `div_precision_increment` more decimal places than its
-argument: 4 by default, so the average of `0.01`, `0.01` and `0.02` is
-`0.013333` where PostgreSQL gives `0.01333333333333333333`.
-`SET SESSION div_precision_increment = 30`, its largest value, gives at least
-PostgreSQL's 20 places here. The `mysql_rows` route sets only the session's
-time zone and transaction, so it runs with the server's setting. `avg(Int)` is a `Float` average on both
+over `Decimal` remains target-native, and MySQL `sum(Int)` remains its
+target-native DECIMAL form. `avg` remains without a cast except over `Int`. A
+`sum` or `avg` of a `Float` is a [Float total](#float-totals). A MySQL `avg`
+of a `Decimal`, like a MySQL division with a `Decimal` operand, keeps
+`div_precision_increment` more decimal places than its argument: 4 by default,
+so the average of `0.01`, `0.01` and `0.02` is `0.013333` where PostgreSQL
+gives `0.01333333333333333333`. `SET SESSION div_precision_increment = 30`,
+its largest value, gives at least PostgreSQL's 20 places here. The
+`mysql_rows` route sets only the session's time zone and transaction, so it
+runs with the server's setting. `avg(Int)` is a `Float` average on both
 targets: as in project SQL, its argument is cast before averaging (PostgreSQL
 `AVG(CAST(x AS double precision))`, MySQL `AVG(CAST(x AS DOUBLE))`), so the
 target returns a binary64 average instead of its own decimal one.
 
-MySQL 8.4 gives a `Float` total that leaves binary64 to the client as `0.0`.
-Single-file MySQL SQL therefore writes a `sum` or `avg` of a `Float` as
-`SUM(x) * 1e0` or `AVG(x) * 1e0`, in parentheses inside an expression, and
-such a total fails the statement with error 1690 (SQLSTATE 22003); a finite
-one keeps its value. Over a window MySQL keeps such a total at the largest
-DOUBLE, which no check can tell from a value, so a window `sum` or `avg` of a
-`Float` is refused with PIE-B1000. MySQL also keeps a `DECIMAL` that it stores
-in at most 65 digits and clamps a larger one without an error: the running
-total of a grouped `SUM` or `AVG`, a window `SUM`, a `SUM` that a CTE, a
-derived table or a UNION ALL holds, and an `AVG`, which has 4 more decimal
-places than its values. Fewer than 2^63 values of at most 46 digits always sum
-within 65, and an average of values of at most 61 digits stays within it. So a
-single-file MySQL `sum` of a `Decimal` whose argument has more than 46 digits,
-with or without `group by` and over a window, and a grouped `avg` of one are
-refused with PIE-B1000, as are an `avg` without `group by` and a window `avg`
-of one with more than 61 digits, and a statement that reads a relation with
-such a sum or average. The argument has the `p` digits of a `Decimal(p, s)`
-field, also through a type alias, 19 for an `Int` field, another `Int` call
-such as `len`, an `Int` `/`, which MySQL writes as `DIV`, and a rank such as
-`rank()`, and as many as an integer literal writes. `a * b` has the digits of
-both sides, `a + b` and `a - b` one more than the wider integer part plus the
-larger scale, and `a % b` the narrower integer part plus the larger scale. A
-`coalesce`, a conditional, and a `lag` or `lead` with its default have the
-widest integer part plus the largest scale of their values, where `None` adds
-nothing. A unary `-`, `abs`, `nullif`, `first_value`, `last_value` and
-`nth_value` have the digits of their (first) value, and `round(x, n)` keeps
-those of `x` when `n` is at least its scale, else it has one more integer
-digit at scale `n`, or 0 for a negative `n`. A column of another relation has
-the digits of the expression that writes it, where a `sum` has 19 more than
-its argument, an `avg` 4 more digits and scale, as MySQL's default
-`div_precision_increment` gives it, a `min` or `max` those of its argument,
-and a `count`, also `count_distinct(a, b)` and `sum(1 for o in group if t)`,
-19. A window `sum` over grouped rows of a grouped `sum` counts that sum's
-argument instead, since its totals are sums of rows. A bare `Decimal` field
-declares no digits and adds none: a sum or average of a value that reads one,
-such as `coalesce(plain, a)`, is refused when the rest of the value already
-passes these limits, as for a `Decimal(60, 0)` field `a`, and otherwise keeps
-its SQL, which MySQL still clamps where the bare field's own digits pass them.
-A sum or average of a value of any other kind is refused with PIE-B1000.
+MySQL keeps a `DECIMAL` that it stores in at most 65 digits and clamps a
+larger one without an error: the running total of a grouped `SUM` or `AVG`, a
+window `SUM`, a `SUM` that a CTE, a derived table or a UNION ALL holds, and an
+`AVG`, which has 4 more decimal places than its values. Fewer than 2^63 values
+of at most 46 digits always sum within 65, and an average of values of at most
+61 digits stays within it. So a single-file MySQL `sum` of a `Decimal` whose
+argument has more than 46 digits, with or without `group by` and over a
+window, and a grouped `avg` of one are refused with PIE-B1000, as are an `avg`
+without `group by` and a window `avg` of one with more than 61 digits, and a
+statement that reads a relation with such a sum or average. The argument has
+the `p` digits of a `Decimal(p, s)` field, also through a type alias, 19 for
+an `Int` field, another `Int` call such as `len`, an `Int` `/`, which MySQL
+writes as `DIV`, and a rank such as `rank()`, and as many as an integer
+literal writes. `a * b` has the digits of both sides, `a + b` and `a - b` one
+more than the wider integer part plus the larger scale, and `a % b` the
+narrower integer part plus the larger scale. A `coalesce`, a conditional, and
+a `lag` or `lead` with its default have the widest integer part plus the
+largest scale of their values, where `None` adds nothing. A unary `-`, `abs`,
+`nullif`, `first_value`, `last_value` and `nth_value` have the digits of their
+(first) value, and `round(x, n)` keeps those of `x` when `n` is at least its
+scale, else it has one more integer digit at scale `n`, or 0 for a negative
+`n`. A column of another relation has the digits of the expression that writes
+it, where a `sum` has 19 more than its argument, an `avg` 4 more digits and
+scale, as MySQL's default `div_precision_increment` gives it, a `min` or `max`
+those of its argument, and a `count`, also `count_distinct(a, b)` and `sum(1
+for o in group if t)`, 19. A window `sum` over grouped rows of a grouped `sum`
+counts that sum's argument instead, since its totals are sums of rows. A bare
+`Decimal` field declares no digits and adds none: a sum or average of a value
+that reads one, such as `coalesce(plain, a)`, is refused when the rest of the
+value already passes these limits, as for a `Decimal(60, 0)` field `a`, and
+otherwise keeps its SQL, which MySQL still clamps where the bare field's own
+digits pass them. A sum or average of a value of any other kind is refused
+with PIE-B1000.
 
 `stddev(x)` and `variance(x)` are the sample standard deviation and variance,
 as Python's `statistics.stdev` and `statistics.variance` (pandas `std()` and
@@ -8117,6 +8123,53 @@ an EXPLICIT_MODULES project a selected `let` name that names no group key,
 such an alias included, is PIE-S2333 at the table or query rather than an
 unknown field.
 
+### Float totals
+
+A `sum` or `avg` of a `Float` has one form on each server, over the whole
+relation, grouped, over JOIN rows without fan-out and over a window. A project
+and a single file differ only in where PostgreSQL adds the zero:
+
+| | `sum(x)` | `avg(x)` |
+| --- | --- | --- |
+| PostgreSQL, project | `SUM(x) + 0.0` | `(SUM(x) + 0.0) / COUNT(x)` |
+| PostgreSQL, single file | `SUM(x + 0.0)` | `SUM(x + 0.0) / COUNT(x)` |
+| MySQL | `CASE WHEN ABS(SUM(x)) < 1e300 THEN SUM(x) + 0e0 ELSE SUM(x * 0.5e0) * 2e0 END` | that `sum`, `/ COUNT(x)` |
+
+Both are NULL where no row has a value.
+
+- **A total outside binary64 fails the statement**, with SQLSTATE 22003 on
+  PostgreSQL and error 1690 on MySQL. MySQL raises no error of its own: a `SUM`
+  of two values of `1.7976931348623157e308` reaches the client as `0.0`, or as
+  the largest DOUBLE where a window or a temporary table held it. The sum of the
+  halves is in range whenever the sum is, and doubling it gives the sum or fails.
+- **A partial sum can fail too.** The server adds rows in an order that it
+  chooses. Where values near 1e308 have both signs, PostgreSQL fails if a partial
+  sum leaves binary64, also when the whole sum, or the mean, is within it. MySQL,
+  which adds halves, fails later. So one database can fail where the other gives
+  the value, and neither gives a wrong one. Divide such values before you sum them.
+- **`avg` is the sum over the count.** PostgreSQL's own `AVG` also keeps a sum of
+  squares and fails once that overflows, from about |x| > 1e154; this form does
+  not. A mean that rounds to zero although the sum is not zero, which takes a sum
+  below about 2.5e-324 for each row, fails on PostgreSQL and is `0.0` or `-0.0`
+  on MySQL.
+- **Rounding follows the order of the rows**, as in every binary64 sum, so the
+  last digits of a total may differ between two runs or two databases. A total
+  over a window with a unique order key adds each frame in that order.
+- **`+ 0.0` and `+ 0e0`** give a sum of only `-0.0` the `0.0` that DuckDB and
+  SQLite give. PostgreSQL keeps its sign, and so does MySQL for one value that
+  it groups in a temporary table.
+- **The column's own type.** A project's contract says that the column is
+  binary64. A single file cannot see its type, and its totals fit each numeric
+  one. PostgreSQL's `SUM` of a `real` column adds in `real`, where 40 million
+  rows of `1.0` give 16777216; `x + 0.0` is a double precision value there, so
+  the total and the mean are right. The total of a `numeric`, `DECIMAL` or
+  `BIGINT` column is added exactly on both servers, on MySQL within its 65 digits
+  and then rounded to a DOUBLE.
+
+MySQL would compute every repeated `OVER (...)` again, so a window total there
+reads its window by name from the `WINDOW` clause, where Pietto adds it as
+`__pietto_window` in a single file.
+
 ## Windows
 
 The following single-file window forms also apply to a relation with known JOIN
@@ -8162,8 +8215,8 @@ project aggregate laws over the window: `sum` of an Int is
 fails with SQLSTATE 22003 rather than returning a wrong total, `avg` of an Int
 is `AVG(CAST(x AS pg_catalog.float8)) OVER (...)`, `count()` is
 `COUNT(*) OVER (...)`, and `min`, `max` and `count(x)` are the plain aggregate
-with `OVER`. For a finite `Float` input PostgreSQL emits window `sum` and
-`avg` with its checked binary64 operations. A `Decimal(p, s)` window sum
+with `OVER`. `sum` and `avg` of a finite `Float` are
+[Float totals](#float-totals) on both targets. A `Decimal(p, s)` window sum
 casts the result to `pg_catalog.numeric(p + 19, s)` when `p + 19 <= 65`.
 A wider sum or a Decimal average stays PIE-B1004. These sums and averages
 are NULL for empty and all-NULL frames.
@@ -8194,8 +8247,7 @@ in-range integer contract, a MySQL project can use `sum` and `avg` over
 a window. The query computes the exact frame sum once. A second projection
 checks both signed 64-bit bounds before converting it to SIGNED. Crossing
 either bound fails the statement. The average casts each input to DOUBLE.
-An empty or all-NULL frame gives NULL for both. A floating window sum or
-average still lacks a reliable overflow check.
+An empty or all-NULL frame gives NULL for both.
 Aggregate windows do not accept `ignore nulls`, `respect nulls`,
 `from first`, or `from last`; each reports PIE-S2104 rather than being omitted
 from emitted SQL. PostgreSQL and MySQL
@@ -8203,14 +8255,11 @@ preserve an omitted frame: with `ORDER BY` its default is peer-inclusive `RANGE
 UNBOUNDED PRECEDING` through the current row; without `ORDER BY` the whole
 partition is the frame. In single-file MySQL SQL,
 `sum` of an Int window returns DECIMAL and `avg` of an Int casts each
-input to DOUBLE; a window `sum` or `avg` of a `Float`, and a window `sum` of
-a `Decimal` whose argument has more than 46 digits or an `avg` of one with
-more than 61, are refused with PIE-B1000
-([Aggregates and grouping](#aggregates-and-grouping)). MySQL may compute a sliding `sum` or
-`avg` frame of DOUBLE values by removing the rows that leave it, which can
-round differently; it does not under its default session setting
-`windowing_use_high_precision = ON`, which single-file MySQL SQL assumes as it
-assumes the other default session settings.
+input to DOUBLE; a window `sum` of a `Decimal` whose argument has more than 46
+digits and an `avg` of one with more than 61 are refused with PIE-B1000
+([Aggregates and grouping](#aggregates-and-grouping)). A MySQL statement whose
+windows add DOUBLE values [sets for itself](#mysqls-optimizer-switches) that
+MySQL adds every frame from its own rows.
 MySQL SQL, single-file and project, and the statement R2 refines from
 project SQL, writes a `row_number`, `rank`, `dense_rank` or `ntile` result as
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)`: MySQL returns each as

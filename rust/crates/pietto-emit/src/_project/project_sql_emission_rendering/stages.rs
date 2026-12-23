@@ -39,10 +39,10 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
     let scan = &body.scan;
     let alias = scan.symbol().name.as_str();
     let guarded = w.family() == "mysql"
-        && body
-            .columns
-            .iter()
-            .any(|column| matches!(column, RowColumn::Window(c) if c.function == "sum"));
+        && body.columns.iter().any(
+            |column| matches!(column, RowColumn::Window(c) if c.function == "sum" && !windowing::totals_float(c)),
+        );
+    let totals = windowing::total_windows(w.family(), body.window.as_deref());
     if guarded {
         window_guard_projection(w, body, alias)?;
     }
@@ -112,7 +112,10 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                     None => _aggregate_value(w, c, alias)?,
                 }
             }
-            RowColumn::Window(c) => _window_value(w, c, alias)?,
+            RowColumn::Window(c) => {
+                let total = totals.iter().find(|(column, _)| Arc::ptr_eq(column, c));
+                _window_value(w, c, alias, total.map(|(_, name)| name.as_str()))?;
+            }
             RowColumn::WindowProjection(c) => {
                 w.identifier(alias, "window_result_scope", &Subject::from(&c.input_port))?;
                 w.syntax(".", "window_result_qualifier", &export)?;

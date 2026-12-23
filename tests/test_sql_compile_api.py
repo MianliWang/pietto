@@ -811,7 +811,8 @@ ROWS = "query result:\n    from rows\n"
 JOINED = ROWS + "    inner join others on others.id == rows.cid"
 ITEMS = "    select:\n        id\n        n = "
 BOTH = ("postgres", "mysql")
-RUNNING = "sum(rows.price) window(order by rows.id)"
+RANKED = "table ranked:\n    from rows\n    select:\n        id\n        part = percent_rank() window(order by id)\n\n"
+RUNNING = "sum(part) window(order by id)"
 LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
 READ = "query a:\n    from rows\n    inner join others on others.id is None\n"
 WINDOW = "the item that holds the window |"
@@ -834,16 +835,16 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         None,
     ),
     (
-        ("mysql",),
-        f"{ROWS}{ITEMS}{RUNNING.replace('rows.', '')}\n",
+        BOTH,
+        f"{RANKED}query result:\n    from ranked\n{ITEMS}{RUNNING}\n",
         "float_aggregate_range_proof_missing",
         WINDOW,
-        f"n = {RUNNING.replace('rows.', '')}",
+        f"n = {RUNNING}",
     ),
     (
         ("mysql",),
-        f"{JOINED}\n    select n = {RUNNING}\n",
-        "float_aggregate_range_proof_missing",
+        f"{JOINED}\n    select n = sum(rows.fee) window(order by rows.id)\n",
+        "decimal_aggregate_range_proof_missing",
         UNPLACED,
         None,
     ),

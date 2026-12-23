@@ -27,13 +27,32 @@ pub const MYSQL_PINS: &str = pins!();
 /// The comment that goes right after the SELECT of a statement, once.
 pub const MYSQL_HINT: &str = concat!("/*+ ", pins!(), " */");
 
-/// A single-file statement with the pins after its own SELECT.
-pub fn hinted(sql: String) -> SqlResultOf<String> {
+/// The same comment for a statement with a window that adds up DOUBLE values, a `sum` or `avg`
+/// of Float or an `avg` of Int. With `windowing_use_high_precision` off MySQL moves a frame by
+/// subtracting the rows that leave it, which loses the small ones beside a large one: 1, 1 and 3
+/// for the sums 2, 2 and 4.
+pub const MYSQL_WINDOW_HINT: &str = concat!(
+    "/*+ ",
+    pins!(),
+    " SET_VAR(windowing_use_high_precision=ON) */"
+);
+
+/// The comment of a statement: whether a window of it adds up DOUBLE values.
+pub fn mysql_hint(windows: bool) -> &'static str {
+    if windows {
+        MYSQL_WINDOW_HINT
+    } else {
+        MYSQL_HINT
+    }
+}
+
+/// A single-file statement with `mysql_hint` after its own SELECT.
+pub fn hinted(sql: String, windows: bool) -> SqlResultOf<String> {
     let select = statement_select(sql.as_bytes())
         .and_then(|select| sql.split_at_checked(select))
         .and_then(|(ctes, body)| Some((ctes, body.strip_prefix("SELECT")?)));
     let (ctes, body) = select.ok_or_else(|| mysql_error("MySQL SQL requires a SELECT"))?;
-    Ok(format!("{ctes}SELECT {MYSQL_HINT}{body}"))
+    Ok(format!("{ctes}SELECT {}{body}", mysql_hint(windows)))
 }
 
 /// py: `sql/mysql_render.py:9`

@@ -908,17 +908,181 @@ def test_mysql_counts_do_not_expand_other_function_domains(
     ]
 
 
-@pytest.mark.parametrize("function", ["sum", "avg"])
-def test_mysql_float_window_overflow_needs_independent_proof(tmp_path, function):
-    body = f"""query result:
+def _float_total(target, mean, over=""):
+    """The reviewed SQL of a sum or avg of the Float field `ratio`."""
+    if target == "postgres":
+        field = '"s0"."ratio value"'
+        total = f"SUM({field}){over} + 0.0"
+        return f"({total}) / COUNT({field}){over}" if mean else total
+    field = "`s0`.`ratio value`"
+    total = (
+        f"CASE WHEN ABS(SUM({field}){over}) < 1e300 THEN SUM({field}){over} "
+        f"+ 0e0 ELSE SUM({field} * 0.5e0){over} * 2e0 END"
+    )
+    return f"{total} / COUNT({field}){over}" if mean else total
+
+
+OVERFLOW = {"overflow": "target_checked_binary64_overflow"}
+UNDERFLOW = {"underflow": "target_checked_binary64_underflow"}
+GROUPED_TOTALS = """query result:
     from agg
-    select x = {function}(ratio) window(order by rid)
+    group by:
+        key
+    select:
+        k = key
+        total = sum(ratio)
+        mean = avg(ratio)
+    having total > 1.0
+    order by:
+        total desc
 """
-    result = document(emit_source(tmp_path, "mysql", body))
-    assert result["status"] == "BLOCKED"
-    assert [(b["code"], b["subject"]["detail"]) for b in result["blockers"]] == [
-        ("PIE-B1004", "float_aggregate_range_proof_missing")
+WINDOW_TOTALS = """query result:
+    from agg
+    let named = window(partition by label order by rid)
+    select:
+        named_total = sum(ratio) window named
+        total = sum(ratio) window(order by rid)
+        mean = avg(ratio) window(order by rid rows 2 preceding)
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("body", (GROUPED_TOTALS, WINDOW_TOTALS), ids=("group", "over"))
+def test_a_float_sum_and_avg_fail_instead_of_being_wrong(tmp_path, target, body):
+    """PostgreSQL's SUM fails by itself; MySQL returns a clamped DOUBLE, which only its
+    guard turns into an error. A mean is its sum over its count on both."""
+    windows = body is WINDOW_TOTALS
+    result = public(emit_source(tmp_path, target, body))
+    assert result["status"] == "VERIFIED", result
+    sql = result["sql"]
+    if not windows:
+        wanted = [_float_total(target, mean) for mean in (False, True)]
+    elif target == "mysql":
+        # One name for each window that its text writes once, after the authored one.
+        wanted = [
+            _float_total(target, mean, f" OVER `w{number}`")
+            for number, mean in ((0, False), (1, False), (2, True))
+        ]
+        clause = sql.partition(" WINDOW ")[2]
+        assert re.findall(r"`(w\d)` AS \(", clause) == ["w0", "w1", "w2"]
+    else:
+        running = ' OVER (ORDER BY "s0"."row id" ASC {})'
+        whole = running.format("RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
+        near = running.format("ROWS BETWEEN 2 PRECEDING AND CURRENT ROW")
+        wanted = [
+            _float_total(target, False, ' OVER "w0"'),
+            _float_total(target, False, whole),
+            _float_total(target, True, near),
+        ]
+    for total in wanted:
+        assert sql.count(f"{total} AS ") == 1, total
+    assert sql.count("SET_VAR(windowing_use_high_precision=ON)") == (
+        windows and target == "mysql"
+    )
+    for label in ("total", "mean"):
+        assert column(result, label)["representation"] == {
+            "storage": {"kind": "pg_float8" if target == "postgres" else "my_double"},
+            "nullable": True,
+            "domain": {"kind": "finite_float", "format": "binary64"},
+        }
+    evidence = [
+        r["evidence"]
+        for r in result["requirements"]
+        if r["kind"] == ("window_computation" if windows else "aggregate")
     ]
+    mean = [OVERFLOW, UNDERFLOW] if target == "postgres" else [OVERFLOW]
+    assert evidence == [[OVERFLOW]] * (1 + windows) + [mean]
+
+
+@pytest.mark.parametrize(
+    ("target", "role", "text"),
+    [
+        ("postgres", "total_zero", b" - 0.0"),
+        ("postgres", "total_zero", b""),
+        ("postgres", "mean_divide", b" * "),
+        ("mysql", "total_guard_small", b") < 1e9 THEN "),
+        ("mysql", "total_guard_else", b" ELSE "),
+        ("mysql", "total_guard_half", b" * 1.5e0"),
+        ("mysql", "total_guard_close", b" * 1e0 END"),
+        ("mysql", "statement_hint", None),
+    ],
+)
+def test_the_public_decoder_refuses_another_float_total(tmp_path, target, role, text):
+    """The replay restates every token of a total, and wants the setting for a sliding
+    sum exactly in the statement that has one."""
+    for body in (GROUPED_TOTALS, WINDOW_TOTALS):
+        result = document(emit_source(tmp_path / str(len(body)), target, body))
+        public(probe.encoded(result))
+        old = next(r for r in result["ranges"] if r["role"] == role)
+        start, end = old["start"], old["end"]
+        sql = result["sql"].encode()
+        if text is None:
+            setting = b" SET_VAR(windowing_use_high_precision=ON)"
+            hint = sql[start:end]
+            new = hint.replace(setting, b"")
+            new = hint.replace(b" */", setting + b" */") if new == hint else new
+        else:
+            new = text
+        for item in result["ranges"]:
+            for name in ("start", "end"):
+                item[name] += len(new) - (end - start) if item[name] >= end else 0
+        if not new:
+            result["ranges"].remove(old)
+        result["sql"] = (sql[:start] + new + sql[end:]).decode()
+        with pytest.raises(ValueError):
+            public(probe.encoded(result))
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_float_total_reads_a_computed_column(tmp_path, target):
+    body = """table halves:
+    from agg
+    select:
+        label
+        half = ratio / 2.0
+query result:
+    from halves
+    group by:
+        label
+    select:
+        label
+        total = sum(half)
+        mean = avg(half)
+"""
+    result = public(emit_source(tmp_path, target, body))
+    assert result["status"] == "VERIFIED", result
+    assert result["sql"].count("SUM(") == (2 if target == "postgres" else 6)
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored"), (("ratio", True), ("value", False)), ids=("Float", "Int")
+)
+def test_mysql_stores_a_relation_whose_windows_are_float_totals(
+    tmp_path, argument, stored
+):
+    """MySQL merges a relation whose window sum of an Int stands in a derived table, and
+    keeps one with a Float total in a temporary table, which a statement reads twice at most."""
+    joins = "".join(
+        f"    let {name} = running\n    left join {name} on {name}.rid == agg.rid\n"
+        for name in ("one", "two", "three")
+    )
+    body = f"""table running:
+    from agg
+    select:
+        rid
+        total = sum({argument}) window(order by rid)
+query result:
+    from agg
+{joins}    select:
+        rid = agg.rid
+        a = one.total
+        b = two.total
+        c = three.total
+"""
+    # Not `public`: the replay reads no guarded Int sum in a relation that a JOIN reads.
+    result = document(emit_source(tmp_path, "mysql", body))
+    details = [item["subject"]["detail"] for item in result.get("blockers", ())]
+    assert details == (["relation_read_limit_exceeded"] if stored else [])
 
 
 @pytest.mark.parametrize("target", TARGETS)

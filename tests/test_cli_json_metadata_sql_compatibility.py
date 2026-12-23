@@ -134,7 +134,7 @@ def test_combined_phase43_check_json_and_explain_shapes_remain_stable(
             SOURCE_PREFIX,
             (
                 'CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total_amounts"',
-                'AVG(("score" * "weight")) AS "average_score"',
+                'SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "average_score"',
                 'COUNT((CAST("amount" AS bigint) + "tax")) AS "known_rows"',
                 'COUNT(DISTINCT lower(trim("status"))) AS "unique_labels"',
                 'GROUP BY\n    "orders"."status"',
@@ -150,7 +150,7 @@ def test_combined_phase43_check_json_and_explain_shapes_remain_stable(
             MYSQL_SOURCE_PREFIX,
             (
                 "SUM((`amount` + `tax`)) AS `total_amounts`",
-                "AVG((`score` * `weight`)) * 1e0 AS `average_score`",
+                "CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `average_score`",
                 "COUNT((`amount` + `tax`)) AS `known_rows`",
                 "COUNT(DISTINCT LOWER(TRIM(`status`))) AS `unique_labels`",
                 "GROUP BY\n    `orders`.`status`",
@@ -250,7 +250,7 @@ def test_emit_sql_output_writes_only_expanded_sql(
         sql,
         expected_fragments=(
             'CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total_amounts"',
-            'AVG(("score" * "weight")) AS "average_score"',
+            'SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "average_score"',
             'COUNT((CAST("amount" AS bigint) + "tax")) AS "known_rows"',
             'COUNT(DISTINCT lower(trim("status"))) AS "unique_labels"',
             'GROUP BY\n    "orders"."status"',
@@ -477,7 +477,10 @@ def test_failed_explain_json_keeps_artifact_error_envelope_without_metadata(
 @pytest.mark.parametrize(
     ("predicate", "expected_fragment"),
     [
-        ("avg(weighted) > 1.5", 'HAVING\n    AVG(("score" * "weight")) > 1.5'),
+        (
+            "avg(weighted) > 1.5",
+            'HAVING\n    (SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight"))) > 1.5',
+        ),
         (
             "count(gross) > 0",
             'HAVING\n    COUNT((CAST("amount" AS bigint) + "tax")) > 0',

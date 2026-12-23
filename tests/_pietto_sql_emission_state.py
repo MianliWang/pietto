@@ -81,6 +81,7 @@ class _State:
     family: Any
     field_uses: Any
     fixed: Any
+    float_failures: Any
     following: Any
     full_orphans: Any
     function_evidence: Any
@@ -241,6 +242,8 @@ class _State:
     test: Any
     tests: Any
     text: Any
+    total_parse: Any
+    totals: Any
     unary_evidence: Any
     unnest_relation: Any
     used: Any

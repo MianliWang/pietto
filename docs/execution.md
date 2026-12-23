@@ -956,21 +956,21 @@ than one row is the database's own runtime error: `PIE-R3003` with
 `sqlstate` `21000`, in no promised order relative to other runtime errors of
 the statement.
 
-A `Float` operation that fails its statement is `PIE-R3003` too, and its
-`detail` names what failed: `float_division_by_zero`, `float_overflow` (a
-result outside binary64) or `float_underflow` (a product or quotient of
-non-zero values that rounds to zero). `duckdb_arrow` and `sqlite_file` always
+A `Float` operation, `sum` or `avg` that fails its statement is `PIE-R3003`
+too, and its `detail` names what failed: `float_division_by_zero`,
+`float_overflow` (a result outside binary64) or `float_underflow` (a product or
+quotient of non-zero values that rounds to zero). `duckdb_arrow` and `sqlite_file` always
 name it, by the text of their own check. A server gives one SQLSTATE to
 several failures, so `postgres_rows`, `postgres_adbc` and `mysql_rows` name it
 only where nothing else that the compiled statement records can have raised
 that error, and otherwise leave `detail` as `None`:
 
 - PostgreSQL's 22012, of a `Float` `/` or `%`, beside an `Int` `/` or `%`.
-- PostgreSQL's 22003 of any statement with a `Float` `*` or `/`, which gives an
-  overflow and an underflow alike, so `float_underflow` is a word of
+- PostgreSQL's 22003 of any statement with a `Float` `*`, `/` or `avg`, which
+  gives an overflow and an underflow alike, so `float_underflow` is a word of
   `mysql_rows`, `duckdb_arrow` and `sqlite_file` alone.
-- PostgreSQL's 22003 of another `Float` operation beside an `Int` or `Decimal`
-  result that PostgreSQL bounds.
+- PostgreSQL's 22003 of another `Float` operation or a `Float` `sum` beside an
+  `Int` or `Decimal` result that PostgreSQL bounds.
 - Either of them where a view or generated column that the statement reads
   computes an `Int`.
 - A MySQL underflow beside an `Int` `sum`, whose guard raises the same text.

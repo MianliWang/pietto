@@ -849,6 +849,20 @@ written `COUNT(DISTINCT a, b)` with the same `function`, each field read once,
 `aggregate_separator` between the fields and none of the four tuple roles;
 the count is a non-null `my_bigint`.
 
+A `sum` or `avg` of a `Float`, grouped or over a window, is a
+[Float total](../language.md#float-totals), whose R13 `aggregate` requirement
+carries `{"overflow": "target_checked_binary64_overflow"}` and, for a PostgreSQL
+`avg`, then `{"underflow": "target_checked_binary64_underflow"}`. It holds
+several calls of `SUM` and one of `COUNT` with the usual function, argument and
+window roles, and the additive `syntax` roles `total_zero` (` + 0.0`),
+`mean_open` (`(`), `mean_close` (`)`) and `mean_divide` (` / `) on PostgreSQL,
+and `total_guard_open` (`CASE WHEN ABS(`), `total_guard_small`
+(`) < 1e300 THEN `), `total_guard_else` (` + 0e0 ELSE `), `total_guard_half`
+(` * 0.5e0`), `total_guard_close` (` * 2e0 END`) and `mean_divide` on MySQL. A
+MySQL total over a window reads one named window, which the statement's
+`WINDOW` clause defines after the relation's own as `w0`, `w1`, ... with the
+roles of an authored one.
+
 A PostgreSQL project aggregate over a window (`sum`, `count`, `avg`, `min`
 or `max` with `OVER`) has `window_origin.function` `sum`, `count`, `avg`,
 `min` or `max`. Its additive `ranges` roles are the `syntax` roles
@@ -936,7 +950,8 @@ Every MySQL statement sets two optimizer switches right after its own `SELECT`
 ([why](../language.md#mysqls-optimizer-switches)): the additive `syntax` role
 `statement_hint` (`/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */`
 and a space), once per statement, with the subject and the origins of the
-`SELECT` token right before it.
+`SELECT` token right before it. In a statement with a window that adds DOUBLE
+values the hint also sets `windowing_use_high_precision`.
 
 On MySQL a `?` in the body of a CTE that the statement reads more than once,
 also through a CTE that reads it, can follow extra spaces, as in

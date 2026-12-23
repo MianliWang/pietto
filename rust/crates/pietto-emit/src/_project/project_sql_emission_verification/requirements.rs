@@ -442,31 +442,35 @@ impl<'a> Expectations<'a> {
                 }
                 RowColumn::AggregateValue(column) => {
                     // Q1: only a PostgreSQL SUM(Int), or a MySQL one in its cell (S02), rests on
-                    // the target's checked bigint narrowing rather than a static range, and only
-                    // a PostgreSQL sum, avg, variance or deviation of a Float, or a MySQL
-                    // variance or deviation of one (S05), on its checked binary64 overflow.
+                    // the target's checked bigint narrowing rather than a static range, and a
+                    // sum, avg, variance or deviation of a Float on a checked binary64 overflow,
+                    // a PostgreSQL avg on its checked underflow too.
                     let tag = (column.argument.as_ref()).map(|argument| {
                         rows::realization_of(self.ast, argument, family).tag.clone()
                     });
                     let (function, tag) = (column.function.as_str(), tag.as_deref());
                     let spread = grouping::SPREAD_FUNCTIONS.contains(&function);
                     let summed = matches!(function, "sum" | "filtered_sum");
-                    let evidence: &[&str] = if family == "mysql" && spread && tag == Some("Float") {
-                        &[grouping::TARGET_CHECKED_BINARY64]
-                    } else if family == "mysql" && summed && tag == Some("Int") {
-                        &[TARGET_CHECKED]
-                    } else if family != "postgres" {
-                        &[]
-                    } else if (matches!(function, "sum" | "avg") || spread) && tag == Some("Float")
-                    {
-                        &[grouping::TARGET_CHECKED_BINARY64]
-                    } else if function == "sum" && tag == Some("Decimal") {
-                        &[rows::TARGET_CHECKED_DECIMAL]
-                    } else if summed {
-                        &[TARGET_CHECKED]
-                    } else {
-                        &[]
-                    };
+                    let totalled = matches!(function, "sum" | "avg");
+                    let evidence: &[&str] =
+                        if family == "postgres" && function == "avg" && tag == Some("Float") {
+                            &[
+                                grouping::TARGET_CHECKED_BINARY64,
+                                rows::TARGET_CHECKED_BINARY64_UNDERFLOW,
+                            ]
+                        } else if (totalled || spread) && tag == Some("Float") {
+                            &[grouping::TARGET_CHECKED_BINARY64]
+                        } else if family == "mysql" && summed && tag == Some("Int") {
+                            &[TARGET_CHECKED]
+                        } else if family != "postgres" {
+                            &[]
+                        } else if function == "sum" && tag == Some("Decimal") {
+                            &[rows::TARGET_CHECKED_DECIMAL]
+                        } else if summed {
+                            &[TARGET_CHECKED]
+                        } else {
+                            &[]
+                        };
                     self.operated(
                         "aggregate",
                         (&column.aggregate.r#ref).into(),
@@ -498,9 +502,11 @@ impl<'a> Expectations<'a> {
                     let evidence: &[&str] = match (family, column.function.as_str(), operand) {
                         ("postgres" | "mysql", "sum", Some("Int")) => &[TARGET_CHECKED],
                         ("postgres", "sum", Some("Decimal")) => &[rows::TARGET_CHECKED_DECIMAL],
-                        ("postgres", "sum" | "avg", Some("Float")) => {
-                            &[grouping::TARGET_CHECKED_BINARY64]
-                        }
+                        ("postgres", "avg", Some("Float")) => &[
+                            grouping::TARGET_CHECKED_BINARY64,
+                            rows::TARGET_CHECKED_BINARY64_UNDERFLOW,
+                        ],
+                        (_, "sum" | "avg", Some("Float")) => &[grouping::TARGET_CHECKED_BINARY64],
                         _ => &[],
                     };
                     let policy = || Subject::from(&column.window.policy);

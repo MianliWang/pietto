@@ -59,7 +59,7 @@ use crate::_project::project_sql_emission_windows::{
 use crate::py::StageColumnOrNestedRead;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
 use pietto_project_core::py::BoolOrStr;
-pub use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_PINS};
+pub use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_PINS, mysql_hint};
 use pietto_sql::sql::server_limits::value_spaces;
 
 mod aggregates;
@@ -255,8 +255,11 @@ pub struct _Writer<'a> {
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
-    /// Whether the next SELECT is a MySQL statement's own, which takes `MYSQL_HINT`.
+    /// Whether the next SELECT is a MySQL statement's own, which takes `mysql_hint(window_hint)`.
     unhinted: bool,
+    window_hint: bool,
+    /// Whether a window written so far adds up DOUBLE values on MySQL.
+    adds_doubles: bool,
 }
 
 impl<'a> _Writer<'a> {
@@ -316,6 +319,8 @@ impl<'a> _Writer<'a> {
             nullable: HashSet::new(),
             copied: HashSet::new(),
             unhinted: false,
+            window_hint: false,
+            adds_doubles: false,
         }
     }
 
@@ -387,8 +392,9 @@ impl<'a> _Writer<'a> {
         self.emit(text, "syntax", role, subject)?;
         if self.unhinted && text == "SELECT " {
             self.unhinted = false;
+            self.window_hint |= self.adds_doubles;
             self.emit(
-                &format!("{MYSQL_HINT} "),
+                &format!("{} ", mysql_hint(self.window_hint)),
                 "syntax",
                 "statement_hint",
                 subject,

@@ -27,7 +27,7 @@ use pietto_ir::ir::model::{
 
 use crate::sql::expressions::{
     _approved_round_scale, _builtin_type_name, _has_builtin_type, _same_value_type,
-    null_number_operand_sql, one_character_text_literal, render_group_test,
+    null_number_operand_sql, one_character_text_literal, render_group_test, totals_float,
 };
 use crate::sql::failures::{
     MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, mysql_raise,
@@ -264,8 +264,7 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
         ExpressionIR::AggregateCallIR(call) => {
             let sql = _render_aggregate_call(call, false)?;
-            // One operand: in `x / SUM(f) * 1e0` the guard would see the quotient.
-            return Ok(if nested && guards_float_total(call) {
+            return Ok(if nested && totals_float(&call.function, &call.arguments) {
                 format!("({sql})")
             } else {
                 sql
@@ -637,6 +636,13 @@ pub fn render_mysql_aggregate_window_call(
             "MySQL aggregate window OVER SQL must be nonempty",
         ));
     }
+    if totals_float(&expression.function, &expression.arguments) {
+        return Ok(float_total(
+            &expression.function,
+            &_render_mysql_expression(&expression.arguments[0], true)?,
+            &format!(" OVER {over_sql}"),
+        ));
+    }
     Ok(format!("{aggregate_sql} OVER {over_sql}"))
 }
 
@@ -1005,31 +1011,34 @@ pub fn _render_numeric_aggregate(
             "MySQL aggregate {function} result type does not match approved logical shape"
         )));
     }
-    // MySQL 8.4.12 gives an overflowed DOUBLE SUM or AVG to the client as 0.0, and `* 1e0`
-    // raises error 1690 for it; a window's running total stays clamped at the largest DOUBLE,
-    // which no guard can tell from a value. Only a window call allows a grouped aggregate.
-    let float = argument_type == "Float";
-    if float && allow_grouped_aggregate {
-        return Err(mysql_error(format!(
-            "MySQL clamps the running total of a Float {function} over a window at the largest DOUBLE instead of failing; no MySQL form of it exists yet"
-        )));
-    }
     let mut argument_sql = _render_mysql_expression(argument, true)?;
     if function == "avg" && argument_type == "Int" {
         // MySQL AVG of an integer is an exact decimal; Pietto says Float.
         argument_sql = format!("CAST({argument_sql} AS DOUBLE)");
     }
-    let sql = format!("{function_name}({argument_sql})");
-    Ok(if float { format!("{sql} * 1e0") } else { sql })
+    if argument_type == "Float" {
+        return Ok(float_total(function, &argument_sql, ""));
+    }
+    Ok(format!("{function_name}({argument_sql})"))
 }
 
-/// Whether MySQL SQL writes this aggregate as a guarded Float total, `SUM(x) * 1e0`.
-fn guards_float_total(call: &AggregateCallIR) -> bool {
-    matches!(call.function.as_str(), "sum" | "avg")
-        && call
-            .arguments
-            .first()
-            .is_some_and(|argument| is_builtin(argument, "Float"))
+/// A Float total that fails instead of being wrong. MySQL 8.4.12 raises no error when a DOUBLE
+/// SUM overflows: it gives the client 0.0, and a temporary table or a window keeps the largest
+/// DOUBLE. The sum of the halves is in range when the sum is; doubled, it is that sum, or error
+/// 1690 past the largest DOUBLE, whatever stored it. A sum below 1e300, which no overflow
+/// gives, is read as it is: halves lose the last bit of a subnormal value, and a file's column
+/// may hold DECIMAL or BIGINT values, whose own sum is exact. `+ 0e0` drops the sign that a
+/// temporary table keeps of a sum of negative zeros. A window's sums read one named window,
+/// as MySQL computes each OVER clause that repeats a window's text apart.
+fn float_total(function: &str, argument: &str, over: &str) -> String {
+    let sum = format!("SUM({argument}){over}");
+    let total = format!(
+        "CASE WHEN ABS({sum}) < 1e300 THEN {sum} + 0e0 ELSE SUM({argument} * 0.5e0){over} * 2e0 END"
+    );
+    if function == "sum" {
+        return total;
+    }
+    format!("{total} / COUNT({argument}){over}")
 }
 
 /// py: `sql/mysql_expressions.py:797`

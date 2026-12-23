@@ -509,6 +509,11 @@ def _without_value_spaces(document):
 # The text that every MySQL statement holds once: two optimizer switches that Pietto
 # needs on for its rows to be correct, whatever the session set.
 MYSQL_HINT = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
+# The same with the setting under which a window's DOUBLE sum or average is not kept by
+# subtraction, which only a statement with such a window holds.
+MYSQL_WINDOW_HINT = MYSQL_HINT.replace(
+    " */", " SET_VAR(windowing_use_high_precision=ON) */"
+)
 
 
 def _without_hint(document):
@@ -531,7 +536,13 @@ def _without_hint(document):
     _need("SELECT " in words[start:], "a MySQL statement without a SELECT")
     at = words.index("SELECT ", start) + 1
     hints = [i for i, item in enumerate(tokens) if item["role"] == "statement_hint"]
-    _need(hints == [at] and words[at] == MYSQL_HINT + " ", "wrong MySQL statement hint")
+    totals = any(
+        item["subject"]["kind"] == "window"
+        and (item["role"] == "total_guard_open" or word == "AVG(")
+        for item, word in zip(tokens, words, strict=True)
+    )
+    expected = MYSQL_WINDOW_HINT if totals else MYSQL_HINT
+    _need(hints == [at] and words[at] == expected + " ", "wrong MySQL statement hint")
     before, hint = tokens[at - 1 : at + 1]
     place = {"role": "select", "start": 0, "end": 0}
     _need(

@@ -53,7 +53,7 @@ def test_satisfying_selected_alias_for_aggregate_row_let_still_lowers_inline() -
         "SELECT\n"
         '    "status" AS "status",\n'
         '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-        '    AVG(("score" * "weight")) AS "average_weighted",\n'
+        '    SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "average_weighted",\n'
         '    COUNT((CAST("amount" AS bigint) + "tax")) AS "known_gross",\n'
         '    COUNT(DISTINCT lower(trim("status"))) AS "unique_normalized"\n'
         'FROM "orders"\n'

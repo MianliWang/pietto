@@ -7,7 +7,7 @@
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, int, list, lookup, opt, parse, py_s, s, s_ref};
 use pietto_sql::sql::model::SqlResult;
 use pietto_sql::sql::mysql::emit_mysql_sql;
-use pietto_sql::sql::mysql_render::MYSQL_HINT;
+use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_WINDOW_HINT};
 use pietto_sql::sql::postgres::emit_postgres_sql;
 use pietto_sql::sql::render::SqlResultOf;
 
@@ -86,20 +86,44 @@ fn oracle_text(result: &pyvalue::json::Value) -> String {
     out
 }
 
-/// A window `sum` or `avg` of a Float in these 0.2.3 dumps is refused now: MySQL clamps its
-/// running total at the largest DOUBLE. The relation's artifact leaves, and its PIE-B1000
-/// follows the other diagnostics.
-fn refused_float_windows(id: &str, old: String) -> String {
-    let refused: &[(&str, &str, &str)] = match id {
-        "inline/ad6f142aee2d72e2.pietto" => &[("moving", "avg", "21 1 Some(29) Some(113)")],
+/// The dumps' relations with a window that adds up DOUBLE values: the statement fixes MySQL's
+/// setting for it, and a Float `sum` or `avg` has more than one call, each over the window that
+/// the WINDOW clause defines.
+fn float_windows(id: &str, old: String) -> String {
+    let around = "ORDER BY `id` ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING";
+    let by_id = "ORDER BY `id` ASC";
+    // The relation, the FROM that its WINDOW clause follows, that window, and its totals.
+    type Change<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let changes: &[Change] = match id {
+        "inline/ad6f142aee2d72e2.pietto" => &[(
+            "moving",
+            "\nFROM `rows`\n",
+            around,
+            &[("AVG", "`score`"), ("SUM", "`score`")],
+        )],
+        "inline/f080ba69eff5fc41.pietto" => &[
+            ("k", "", "", &[]),
+            ("double", "", "", &[]),
+            ("full", "", "", &[]),
+        ],
         "edges/my_expressions.pietto" => &[
-            ("windows", "sum", "25 1 Some(36) Some(49)"),
-            ("int_windows", "sum", "37 1 Some(42) Some(47)"),
+            (
+                "windows",
+                "\nFROM `items`\n",
+                by_id,
+                &[("SUM", "(`price` + 1.5)"), ("AVG", "(`price` * 2.0)")],
+            ),
+            (
+                "int_windows",
+                "\nFROM `items`\n",
+                by_id,
+                &[("SUM", "(`qty` + 1.5)")],
+            ),
         ],
         _ => return old,
     };
     let mut text = old;
-    for (name, function, span) in refused {
+    for (name, from, window, totals) in changes {
         let start = text
             .find(&format!("A {name} relation\n"))
             .expect("the relation");
@@ -107,10 +131,27 @@ fn refused_float_windows(id: &str, old: String) -> String {
             .filter_map(|next| text[start..].find(next))
             .min()
             .map_or(text.len(), |at| start + at + 1);
-        text.replace_range(start..end, "");
-        text.push_str(&format!(
-            "D PIE-B1000 error Some('{id}') {span} None\n'MySQL SQL emission is not implemented for RelationIR: {name}. MySQL clamps the running total of a Float {function} over a window at the largest DOUBLE instead of failing; no MySQL form of it exists yet'\n"
-        ));
+        let mut sql = text[start..end].replace(MYSQL_HINT, MYSQL_WINDOW_HINT);
+        for (call, x) in *totals {
+            let over = "OVER `__pietto_window`";
+            let mut total = format!(
+                "CASE WHEN ABS(SUM({x}) {over}) < 1e300 THEN SUM({x}) {over} + 0e0 ELSE SUM({x} * 0.5e0) {over} * 2e0 END"
+            );
+            if *call == "AVG" {
+                total = format!("{total} / COUNT({x}) {over}");
+            }
+            let call = format!("{call}({x}) OVER ({window})");
+            assert_eq!(sql.matches(&call).count(), 1, "{id} {name}");
+            sql = sql.replace(&call, &total);
+        }
+        if !totals.is_empty() {
+            assert_eq!(sql.matches(from).count(), 1, "{id} {name}");
+            sql = sql.replace(
+                from,
+                &format!("{from}WINDOW\n    `__pietto_window` AS ({window})\n"),
+            );
+        }
+        text.replace_range(start..end, &sql);
     }
     text
 }
@@ -199,7 +240,7 @@ fn compare(
                 let read = "JOIN `k` AS `kk`";
                 assert_eq!(old.matches(read).count(), 2);
                 let copy = format!("JOIN (\n{body}\nLIMIT 18446744073709551615\n) AS `kk`");
-                old.replace(read, &copy)
+                float_windows("inline/f080ba69eff5fc41.pietto", old.replace(read, &copy))
             }
             None if label.starts_with("mysql")
                 && s_ref(get(&record, "id")) == "tests/fixtures/mysql/join_mvp.pietto" =>
@@ -211,7 +252,7 @@ fn compare(
                 old.replace(test, &format!("{test} = 1"))
             }
             None if label.starts_with("mysql") => {
-                refused_float_windows(s_ref(get(&record, "id")), oracle_text(expected))
+                float_windows(s_ref(get(&record, "id")), oracle_text(expected))
             }
             None if label == "sqlite" => refused_joins(&oracle_text(expected)),
             None => oracle_text(expected),
@@ -319,11 +360,35 @@ fn handbuilt_calls_match_the_oracle() {
     use pietto_sql::sql::expressions::render_expression_sql;
     use pietto_sql::sql::mysql_expressions::render_mysql_expression;
 
-    fn guarded_float_total(expression: &pietto_ir::ir::model::ExpressionIR) -> bool {
-        matches!(expression, pietto_ir::ir::model::ExpressionIR::AggregateCallIR(call)
-            if matches!(call.function.as_str(), "sum" | "avg")
-                && (call.arguments.first())
-                    .is_some_and(|argument| argument.value_type().canonical_name == "Float"))
+    use pietto_ir::ir::model::ExpressionIR;
+    // The SQL of a Float SUM(x) or AVG(x), in which the oracle wrote only the call.
+    fn float_total(connector: &str, expression: &ExpressionIR, sql: &str) -> Option<String> {
+        let ExpressionIR::AggregateCallIR(call) = expression else {
+            return None;
+        };
+        let argument = call.arguments.first()?;
+        if argument.value_type().canonical_name != "Float" {
+            return None;
+        }
+        let x = sql
+            .strip_prefix(if call.function == "sum" {
+                "SUM("
+            } else {
+                "AVG("
+            })?
+            .strip_suffix(')')?;
+        let sum = if connector == "mysql" {
+            format!(
+                "CASE WHEN ABS(SUM({x})) < 1e300 THEN SUM({x}) + 0e0 ELSE SUM({x} * 0.5e0) * 2e0 END"
+            )
+        } else {
+            format!("SUM({x} + 0.0)")
+        };
+        Some(if call.function == "sum" {
+            sum
+        } else {
+            format!("{sum} / COUNT({x})")
+        })
     }
     fn text(result: SqlResultOf<String>) -> String {
         match result {
@@ -355,20 +420,28 @@ fn handbuilt_calls_match_the_oracle() {
             (None, Some(sql)) if s_ref(get(&record, "fn")) == "render_expression_sql" => {
                 // The hand-built Int SUM and COUNT arguments widen before
                 // arithmetic, including the qualified SUM argument.
-                format!("{}\n", s_ref(sql))
-                    .replace(
-                        "\"orders\".\"amount\" +",
-                        "CAST(\"orders\".\"amount\" AS bigint) +",
-                    )
-                    .replace("(\"amount\" +", "(CAST(\"amount\" AS bigint) +")
-                    .replace("(\"amount\" %", "(CAST(\"amount\" AS bigint) %")
+                let sql = s_ref(sql);
+                format!(
+                    "{}\n",
+                    float_total("postgres", &expr(arg), sql)
+                        .as_deref()
+                        .unwrap_or(sql)
+                )
+                .replace(
+                    "\"orders\".\"amount\" +",
+                    "CAST(\"orders\".\"amount\" AS bigint) +",
+                )
+                .replace("(\"amount\" +", "(CAST(\"amount\" AS bigint) +")
+                .replace("(\"amount\" %", "(CAST(\"amount\" AS bigint) %")
             }
-            (None, Some(sql))
-                if s_ref(get(&record, "fn")) == "render_mysql_expression"
-                    && guarded_float_total(&expr(arg)) =>
-            {
-                // A Float SUM or AVG is guarded: MySQL gives an overflowed one as 0.0.
-                format!("{} * 1e0\n", s_ref(sql))
+            (None, Some(sql)) if s_ref(get(&record, "fn")) == "render_mysql_expression" => {
+                let sql = s_ref(sql);
+                format!(
+                    "{}\n",
+                    float_total("mysql", &expr(arg), sql)
+                        .as_deref()
+                        .unwrap_or(sql)
+                )
             }
             (None, Some(sql)) => format!("{}\n", s_ref(sql)),
             (None, None) => oracle_text(out),

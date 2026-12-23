@@ -289,7 +289,15 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             }
             return quote_identifier(&reference.name);
         }
-        ExpressionIR::AggregateCallIR(call) => return _render_aggregate_call(call, false, false),
+        ExpressionIR::AggregateCallIR(call) => {
+            let sql = _render_aggregate_call(call, false, false)?;
+            let mean = call.function == "avg" && totals_float(&call.function, &call.arguments);
+            return Ok(if nested && mean {
+                format!("({sql})")
+            } else {
+                sql
+            });
+        }
         ExpressionIR::AggregateWindowCallIR(call) => {
             if nested {
                 return Err(value_error(
@@ -840,6 +848,13 @@ pub fn render_aggregate_window_call_sql(
             "PostgreSQL aggregate window OVER SQL must be nonempty",
         ));
     }
+    if totals_float(&expression.function, &expression.arguments) {
+        return Ok(float_total(
+            &expression.function,
+            &_render_expression_sql(&expression.arguments[0], true)?,
+            &format!(" OVER {over_sql}"),
+        ));
+    }
     let sql = format!("{aggregate_sql} OVER {over_sql}");
     if _is_checked_int_sum(expression) {
         return Ok(format!("CAST({sql} AS pg_catalog.int8)"));
@@ -1252,7 +1267,31 @@ pub fn _render_numeric_aggregate(
         }
         return Ok(sql);
     }
+    if argument_type == "Float" {
+        return Ok(float_total(function, &argument_sql, ""));
+    }
     Ok(format!("{function_name}({argument_sql})"))
+}
+
+/// Whether the SQL of an aggregate is a `float_total`.
+pub(crate) fn totals_float(function: &str, arguments: &[ExpressionIR]) -> bool {
+    matches!(function, "sum" | "avg")
+        && arguments
+            .first()
+            .is_some_and(|argument| _builtin_type_name(argument) == Some("Float"))
+}
+
+/// A Float total: PostgreSQL keeps the sign of a sum of negative zeros, which `+ 0.0`
+/// drops, and its AVG fails once a sum of squares passes the largest double. The zero is
+/// added to each value, as a file cannot see the type of its column: SUM of a `real` adds in
+/// `real`, which stops growing at 2^24 rows of 1, while `real + 0.0` is a double precision
+/// value and `numeric + 0.0` stays exact.
+fn float_total(function: &str, argument: &str, over: &str) -> String {
+    let sum = format!("SUM({argument} + 0.0){over}");
+    if function == "sum" {
+        return sum;
+    }
+    format!("{sum} / COUNT({argument}){over}")
 }
 
 /// py: `sql/expressions.py:1126`

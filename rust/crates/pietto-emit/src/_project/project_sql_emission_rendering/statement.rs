@@ -277,7 +277,8 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     _unit_select(w, final_body)
 }
 
-/// `render_units`, written again with MySQL's copies when the statement needs them.
+/// `render_units`, written again with MySQL's copies when the statement needs them, and with the
+/// hint of a window that its SELECT, which takes the hint first, writes.
 fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
     let mut w = make();
     render_units(&mut w, units)?;
@@ -292,10 +293,12 @@ fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Wri
     } else {
         HashSet::new()
     };
-    if copied.is_empty() {
+    if copied.is_empty() && w.window_hint == w.adds_doubles {
         return Ok(w);
     }
+    let window_hint = w.adds_doubles;
     let mut w = make();
+    w.window_hint = window_hint;
     w.copied = copied;
     render_units(&mut w, units)?;
     Ok(w)

@@ -12,6 +12,7 @@ use pietto_sql::sql::render::SqlErrorKind;
 /// arithmetic now widens before evaluation. Compare against the exact new
 /// SQL, including each cast and the unchanged surrounding expressions.
 pub(super) fn postgres_expected(id: &str, sql: String) -> String {
+    let sql = postgres_float_windows(id, sql);
     match id {
         "inline/103cd0b495d1fcd0.pietto" => {
             sql.replace("\"qty\" * 0)", "CAST(\"qty\" AS bigint) * 0)")
@@ -42,6 +43,29 @@ pub(super) fn postgres_expected(id: &str, sql: String) -> String {
         }
         _ => sql,
     }
+}
+
+/// The dumps' Float totals over a window, which had only the call: one zero, and SUM / COUNT for
+/// AVG.
+fn postgres_float_windows(id: &str, sql: String) -> String {
+    let around = "ORDER BY \"id\" ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS";
+    let by_id = "ORDER BY \"id\" ASC";
+    let (window, totals): (&str, &[&str]) = match id {
+        "inline/ad6f142aee2d72e2.pietto" => (around, &["\"score\""]),
+        "edges/my_expressions.pietto" | "edges/pg_windows.pietto" => (
+            by_id,
+            &["(\"price\" + 1.5)", "(\"price\" * 2.0)", "(\"qty\" + 1.5)"],
+        ),
+        _ => return sql,
+    };
+    totals.iter().fold(sql, |sql, x| {
+        let sum = format!("SUM({x}) OVER ({window})");
+        let total = format!("SUM({x} + 0.0) OVER ({window})");
+        sql.replace(&sum, &total).replace(
+            &format!("AVG({x}) OVER ({window})"),
+            &format!("{total} / COUNT({x}) OVER ({window})"),
+        )
+    })
 }
 
 /// The dump's text: `IRSQL_DUMP`, or else `tests/fixtures/ir.jsonl` and then

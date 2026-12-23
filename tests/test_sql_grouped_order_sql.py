@@ -106,8 +106,8 @@ def test_grouped_order_by_aliased_group_key_renders_underlying_field(
         (
             "average_score = avg(score)",
             "average_score asc",
-            'AVG("score") ASC',
-            "AVG(`score`) * 1e0 ASC",
+            'SUM("score" + 0.0) / COUNT("score") ASC',
+            "CASE WHEN ABS(SUM(`score`)) < 1e300 THEN SUM(`score`) + 0e0 ELSE SUM(`score` * 0.5e0) * 2e0 END / COUNT(`score`) ASC",
             "average_score",
         ),
         (

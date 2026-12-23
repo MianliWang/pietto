@@ -1595,7 +1595,7 @@ def aggregate_rows(target, case, variant):
         # Five equal 1.5 values vary by exactly 0.0.
         return [[_float(0.0), _float(0.0), _float(0.0)]]
     if (case, variant) == ("V_aggregate_blocked", "sum_float"):
-        # PostgreSQL only: five 1.5 values sum exactly to 7.5 in binary64.
+        # Five 1.5 values sum exactly to 7.5 in binary64.
         return [[_float(7.5)]]
     if (case, variant) == ("V_aggregate_blocked", "avg_float"):
         return [[_float(1.5)]]

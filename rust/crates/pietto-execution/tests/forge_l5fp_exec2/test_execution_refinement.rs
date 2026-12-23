@@ -346,3 +346,33 @@ fn test_each_now_read_charges_the_parameter_limit() {
     prepared(Some(largest)).expect("fits");
     check(prepared(Some(largest - 1)), "REFINEMENT_RESOURCE_LIMIT");
 }
+
+/// R2 reads the SQL of a grouped Float `sum` and `avg`, whose calls and `+ 0.0` its first page
+/// holds, and no other SQL there.
+#[test]
+fn a_page_of_float_totals_is_read() {
+    let opt = r#""storage": {"kind": "pg_timestamp", "fractional_seconds": 6}, "nullable": true, "domain": {"kind": "timestamp"}"#;
+    let float = r#""storage": {"kind": "pg_float8"}, "nullable": true, "domain": {"kind": "finite_float", "format": "binary64"}"#;
+    assert_eq!(CONTRACT.matches(opt).count(), 1);
+    let project = now_project(
+        "table totals:\n    from items\n    group by id\n    select:\n        id\n        \
+         total = sum(opt)\n        mean = avg(opt)\n",
+        &CONTRACT.replace(opt, float),
+    );
+    let main = project.join("main.pietto");
+    let text = std::fs::read_to_string(&main).expect("main.pietto");
+    std::fs::write(&main, text.replace("opt: Timestamp", "opt: Float")).expect("main.pietto");
+    let query = live_refinement(&project, "totals", "table", &[]).expect("totals");
+    let (statement, controls) = page_syntax(&query, None, 2).expect("page");
+    let mut native =
+        render(&Arc::new(statement), &query.original, &controls, None, None).expect("render");
+    verify_native(&native, &query, None, Some(2), None).expect("a page of totals");
+    let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+    assert_eq!(sql.matches(") + 0.0").count(), 2, "{sql}");
+    assert_eq!(sql.matches(" + 0.0) / COUNT(").count(), 1, "{sql}");
+    native.sql = sql.replacen(") + 0.0", ") + 0.5", 1).into_bytes();
+    check(
+        verify_native(&native, &query, None, Some(2), None),
+        "REFINEMENT_NATIVE_SQL",
+    );
+}

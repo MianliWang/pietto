@@ -125,6 +125,26 @@ fn sum_guard(
     Ok(())
 }
 
+/// `grouping::float_total`, whose calls `call` writes, given each one's opening and whether it
+/// adds up the halves.
+pub(super) fn float_total(
+    w: &mut _Writer<'_>,
+    function: &str,
+    reference: &Subject,
+    call: &mut dyn FnMut(&mut _Writer<'_>, &str, bool) -> Raises<()>,
+) -> Raises<()> {
+    use grouping::TotalPart;
+    for part in grouping::float_total(w.family(), function) {
+        match part {
+            TotalPart::Syntax(role, text) => w.syntax(text, role, reference)?,
+            TotalPart::Sum => call(w, "SUM(", false)?,
+            TotalPart::Halves => call(w, "SUM(", true)?,
+            TotalPart::Count => call(w, "COUNT(", false)?,
+        }
+    }
+    Ok(())
+}
+
 /// py: `_project/project_sql_emission_rendering.py:1217`: one aggregate occurrence, its own
 /// spelling over its own exact argument.
 pub fn _aggregate_value(
@@ -168,6 +188,21 @@ pub fn _aggregate_value(
             return Err(unrenderable("MySQL sum"));
         }
         sum_guard(w, &reference, &mut |w| w.scalar(argument(column)?, alias))?;
+        w.enclose("aggregate", &reference, start);
+        return Ok(());
+    }
+    if grouping::totals_float(w.ast, family, column) {
+        if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
+            return Err(unrenderable("Float total"));
+        }
+        float_total(w, function, &reference, &mut |w, spelling, half| {
+            w.syntax(spelling, "aggregate_open", &reference)?;
+            w.scalar(argument(column)?, alias)?;
+            if half {
+                w.syntax(" * 0.5e0", "total_guard_half", &reference)?;
+            }
+            w.syntax(")", "aggregate_close", &reference)
+        })?;
         w.enclose("aggregate", &reference, start);
         return Ok(());
     }

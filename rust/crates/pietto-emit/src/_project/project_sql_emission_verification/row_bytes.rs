@@ -37,6 +37,7 @@ use mysql::{
 };
 use results::direction;
 use stages::{column_label, export_subject};
+use windows::{checked_outside, total_names};
 
 type Carriers = [(String, String, rows::PlanRef)];
 
@@ -106,6 +107,8 @@ pub(super) fn verify(
         named: HashSet::new(),
         copied: HashSet::new(),
         unhinted: false,
+        window_hint: false,
+        adds_doubles: false,
     };
     let (last, ctes) = units.split_last().ok_or("IndexError")?;
     r.names = (ctes.iter().enumerate())
@@ -175,7 +178,10 @@ pub(super) fn verify(
             return Ok(false);
         }
     }
-    Ok(!r.unhinted && r.t.finished() && r.t.ranges_match(rendered))
+    Ok(!r.unhinted
+        && r.window_hint == r.adds_doubles
+        && r.t.finished()
+        && r.t.ranges_match(rendered))
 }
 
 struct RowBytes<'a> {
@@ -202,8 +208,11 @@ struct RowBytes<'a> {
     extended: HashSet<Unit>,
     named: HashSet<usize>,
     copied: HashSet<usize>,
-    /// Whether the next SELECT is a MySQL statement's own, which pins its switches.
+    /// Whether the next SELECT is a MySQL statement's own, which pins its settings; whether it
+    /// pinned those of a window that adds up DOUBLE values, and whether the statement has one.
     unhinted: bool,
+    window_hint: bool,
+    adds_doubles: bool,
 }
 
 impl RowBytes<'_> {
@@ -211,7 +220,7 @@ impl RowBytes<'_> {
         self.t.take("syntax", role, subject, Some(text), false)?;
         if self.unhinted && text == "SELECT " {
             self.unhinted = false;
-            self.t.statement_hint(subject)?;
+            self.window_hint = self.t.statement_hint(subject)?;
         }
         Ok(())
     }

@@ -141,7 +141,7 @@ fn test_numeric_aggregate_casts_match_their_logical_types() {
             [
                 "AVG(CAST(\"amount\" AS double precision))",
                 "AVG(CAST((CAST(\"amount\" AS bigint) + 1) AS double precision))",
-                "AVG(\"score\")",
+                "SUM(\"score\" + 0.0) / COUNT(\"score\")",
                 "AVG(\"price\")",
                 "CAST(SUM(CAST(\"amount\" AS pg_catalog.int8)) AS pg_catalog.int8)",
             ],
@@ -152,7 +152,8 @@ fn test_numeric_aggregate_casts_match_their_logical_types() {
                 "AVG(CAST(`amount` AS DOUBLE))",
                 "AVG(CAST((`amount` + 1) AS DOUBLE))",
                 // A Float total is guarded: MySQL gives an overflowed one to the client as 0.0.
-                "AVG(`score`) * 1e0",
+                "CASE WHEN ABS(SUM(`score`)) < 1e300 THEN SUM(`score`) \
+                 + 0e0 ELSE SUM(`score` * 0.5e0) * 2e0 END / COUNT(`score`)",
                 "AVG(`price`)",
                 "SUM(`amount`)",
             ],

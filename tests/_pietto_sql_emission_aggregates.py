@@ -8,19 +8,104 @@ from _pietto_sql_emission import (
     COUNT_MAX,
     COUNT_STORAGE,
     encoded,
+    FLOAT_STORAGE,
     MYSQL_SPREAD_FUNCTIONS,
     SPREAD_FUNCTIONS,
+    TARGET_CHECKED_BINARY64,
 )
 from _pietto_sql_emission_document import _reference, MYSQL_SUM_GUARD
 from _pietto_sql_emission_state import _State
 
 
 class _Aggregates(_State):
+    def totals(self, subject):
+        """Whether an aggregate or a window writes its Float sum or avg in full."""
+        return any(
+            interval["role"] in {"total_zero", "total_guard_open"}
+            and interval["subject"] == subject
+            for interval, _ in self.lexical[self.cursor :]
+        )
+
+    def total_parse(self, subject, opening, argument, rest):
+        """A Float sum or avg, its SQL restated here. `argument` and `rest` read what its first
+        call holds and what follows, up to its end; each later call repeats both."""
+        held = []
+
+        def fragment(read):
+            at, ranges = self.cursor, len(self.expected_ranges)
+            value = read()
+            return value, self.lexical[at : self.cursor], self.expected_ranges[ranges:]
+
+        def call(spelling, half=False):
+            self.take("syntax", opening, spelling, subject)
+            if not held:
+                held.extend([fragment(argument), fragment(rest)])
+                return
+            self.repeated_tokens(*held[0][1:])
+            if half:
+                self.take("syntax", "total_guard_half", " * 0.5e0", subject)
+            self.repeated_tokens(*held[1][1:])
+
+        def syntax(role, text):
+            self.take("syntax", role, text, subject)
+
+        if self.family == "mysql":
+            syntax("total_guard_open", "CASE WHEN ABS(")
+            call("SUM(")
+            syntax("total_guard_small", ") < 1e300 THEN ")
+            call("SUM(")
+            syntax("total_guard_else", " + 0e0 ELSE ")
+            call("SUM(", half=True)
+            syntax("total_guard_close", " * 2e0 END")
+            mean = self.peek() == "mean_divide"
+        else:
+            mean = self.peek() == "mean_open"
+            if mean:
+                syntax("mean_open", "(")
+            call("SUM(")
+            syntax("total_zero", " + 0.0")
+            if mean:
+                syntax("mean_close", ")")
+        if mean:
+            syntax("mean_divide", " / ")
+            call("COUNT(")
+        return "avg" if mean else "sum", held[0][0], held[1][0]
+
+    def float_failures(self, function):
+        """The evidence of each way a Float total can fail its statement: PostgreSQL's `/`
+        fails too when a mean that is not zero rounds to zero."""
+        evidence = [{"overflow": TARGET_CHECKED_BINARY64}]
+        if self.family == "postgres" and function == "avg":
+            evidence.append({"underflow": "target_checked_binary64_underflow"})
+        return evidence
+
     def aggregate_parse(self, block):
         """One aggregate occurrence: exact spelling, DISTINCT role and argument."""
         start = self.lexical[self.cursor][0]["start"]
         subject = self.lexical[self.cursor][0]["subject"]
         _need(subject["kind"] == "aggregate", "aggregate occurrence kind")
+        if self.totals(subject):
+            function, argument, _ = self.total_parse(
+                subject,
+                "aggregate_open",
+                lambda: self.row_parse(block),
+                lambda: self.take("syntax", "aggregate_close", ")", subject),
+            )
+            end = self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(("aggregate", subject, start, end))
+            return {
+                "aggregate": subject,
+                "spelling": "SUM(",
+                "total": True,
+                "distinct": False,
+                "argument": argument,
+                "delimiter": None,
+                "order_by": [],
+                "result_cast": None,
+                "argument_cast": None,
+                "function": function,
+                "extra_arguments": [],
+            }
         if self.peek() == "aggregate_guard_open":
             # S02: a MySQL SUM of an Int under its overflow guard, which reads
             # the argument three times.
@@ -473,20 +558,20 @@ class _Aggregates(_State):
                 "proven_int_range": (low, (1 << 63) - 1),
             }
         if function in {"sum", "avg"} and floating:
-            # A PostgreSQL float8 SUM or AVG of a finite binary64 argument,
-            # uncast, NULL for an empty input.
+            # A total of a finite binary64 argument, uncast, NULL for an empty
+            # input.
             assert argument is not None
+            storage = {"kind": FLOAT_STORAGE[self.family]}
             _need(
-                self.family == "postgres"
-                and argument_cast is None
-                and argument["storage"] == {"kind": "pg_float8"}
+                argument_cast is None
+                and argument["storage"] == storage
                 and argument["domain"]
                 == {"kind": "finite_float", "format": "binary64"},
                 "float sum or avg casts",
             )
             return {
                 "tag": "Float",
-                "storage": {"kind": "pg_float8"},
+                "storage": storage,
                 "nullable": True,
                 "domain": {"kind": "finite_float", "format": "binary64"},
             }

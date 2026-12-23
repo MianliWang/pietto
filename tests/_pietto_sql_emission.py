@@ -5719,6 +5719,8 @@ MIGRATED_TO_SUCCESS = (
     ("V_aggregate_blocked", "stddev_float"),
     ("V_aggregate_blocked", "spread_float"),
     ("V_aggregate_blocked", "avg_direct"),
+    ("V_aggregate_blocked", "sum_float"),
+    ("V_aggregate_blocked", "avg_float"),
 )
 # Window functions whose values depend on the order of tied rows.
 MYSQL_TIED_WINDOWS = {
@@ -5773,19 +5775,11 @@ PER_TARGET_STATUS = {
         "postgres": "VERIFIED",
         "mysql": "BLOCKED",
     },
-    # MySQL's SUM/AVG of DOUBLE lack a finite-result proof.
-    **dict.fromkeys(
-        (
-            ("V_aggregate_blocked", variant)
-            for variant in (
-                "sum_float",
-                "avg_float",
-                # A Float in a composite key lacks a comparison proof.
-                "count_distinct_tuple",
-            )
-        ),
-        {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    ),
+    # A Float in a composite key lacks a comparison proof.
+    ("V_aggregate_blocked", "count_distinct_tuple"): {
+        "postgres": "VERIFIED",
+        "mysql": "BLOCKED",
+    },
     # Both targets count, deduplicate and compare Text, Bool, Float and
     # Decimal carriers by the group-key law (MySQL too).
     ("V_aggregate_blocked", "postgres_carriers"): {

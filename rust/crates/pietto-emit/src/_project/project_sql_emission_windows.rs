@@ -1722,7 +1722,11 @@ pub fn aggregate_casts(
 
 /// py: `_project/project_sql_emission_windows.py:1164`: R13's evidence of an aggregate over a
 /// window, as of a grouped one.
-pub fn aggregate_evidence(function: &str, arguments: &[Arc<WindowArgument>]) -> Vec<String> {
+pub fn aggregate_evidence(
+    family: &str,
+    function: &str,
+    arguments: &[Arc<WindowArgument>],
+) -> Vec<String> {
     let Some(first) = arguments.first().filter(|_| AGGREGATE.contains(&function)) else {
         return Vec::new();
     };
@@ -1730,7 +1734,38 @@ pub fn aggregate_evidence(function: &str, arguments: &[Arc<WindowArgument>]) -> 
         .read
         .as_ref()
         .expect("AttributeError: 'NoneType' object has no attribute 'realization'");
-    grouping::aggregate_evidence(function, Some(&read.realization().tag))
+    grouping::aggregate_evidence(family, function, Some(&read.realization().tag))
+}
+
+/// Whether a window column is a `grouping::float_total`.
+pub fn totals_float(column: &WindowColumn) -> bool {
+    matches!(column.function.as_str(), "sum" | "avg")
+        && (column.arguments.first())
+            .and_then(|argument| argument.read.as_ref())
+            .is_some_and(|read| grouping::float_argument(read.realization.as_deref()))
+}
+
+/// Whether a window column adds up DOUBLE values on MySQL, an average of Int among them, for
+/// which its statement takes `MYSQL_WINDOW_HINT`.
+pub fn adds_doubles(column: &WindowColumn) -> bool {
+    matches!(column.function.as_str(), "sum" | "avg") && column.column.realization().tag == "Float"
+}
+
+/// MySQL's Float totals over an inline window, each with the name under which the WINDOW clause
+/// defines that window after the authored ones: a total has several calls, and MySQL computes
+/// each OVER clause that repeats a window's text apart.
+pub fn total_windows(
+    family: &str,
+    stage: Option<&WindowStage>,
+) -> Vec<(Arc<WindowColumn>, String)> {
+    let Some(stage) = stage.filter(|_| family == "mysql") else {
+        return Vec::new();
+    };
+    (stage.columns.iter())
+        .filter(|column| column.specification.symbol.is_none() && totals_float(column))
+        .zip(stage.definitions.len()..)
+        .map(|(column, index)| (column.clone(), format!("w{index}")))
+        .collect()
 }
 
 /// py: `_project/project_sql_emission_windows.py:1173`

@@ -747,9 +747,6 @@ def verify_emission_generation(value, target, expected, members):
                     # DOUBLE).
                     "stddev_direct": "PIE-B1003",
                     "spread_direct": "PIE-B1003",
-                    # MySQL keeps an unbounded Float sum or average unproved.
-                    "sum_float": "PIE-B1004",
-                    "avg_float": "PIE-B1004",
                     "count_distinct_tuple": "PIE-B1003",
                     "bool_domain_key": "PIE-B1002",
                     "decimal_parameter_key": "PIE-B1002",

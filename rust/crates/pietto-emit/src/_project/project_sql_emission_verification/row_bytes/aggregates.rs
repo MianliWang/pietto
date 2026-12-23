@@ -110,6 +110,40 @@ impl RowBytes<'_> {
         self.ident("rank_scope", &reference, alias)
     }
 
+    /// A Float `sum` or `avg`: PostgreSQL's SUM + 0.0, over COUNT for a mean; MySQL's guard,
+    /// which reads a SUM below 1e300 as it is and doubles the SUM of the halves of any other.
+    pub(super) fn float_total(
+        &mut self,
+        function: &str,
+        reference: &RenderSubject,
+        call: &mut dyn FnMut(&mut Self, &str, bool) -> Check<()>,
+    ) -> Check<()> {
+        let mean = function == "avg";
+        if self.pg() {
+            if mean {
+                self.syn("mean_open", reference, "(")?;
+            }
+            call(self, "SUM(", false)?;
+            self.syn("total_zero", reference, " + 0.0")?;
+            if mean {
+                self.syn("mean_close", reference, ")")?;
+            }
+        } else {
+            self.syn("total_guard_open", reference, "CASE WHEN ABS(")?;
+            call(self, "SUM(", false)?;
+            self.syn("total_guard_small", reference, ") < 1e300 THEN ")?;
+            call(self, "SUM(", false)?;
+            self.syn("total_guard_else", reference, " + 0e0 ELSE ")?;
+            call(self, "SUM(", true)?;
+            self.syn("total_guard_close", reference, " * 2e0 END")?;
+        }
+        if mean {
+            self.syn("mean_divide", reference, " / ")?;
+            call(self, "COUNT(", false)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn aggregate_value(
         &mut self,
         column: &AggregateValueColumn,
@@ -164,6 +198,25 @@ impl RowBytes<'_> {
             }
             self.syn("aggregate_guard_close", &reference, ") AS SIGNED) END")?;
             self.syn("aggregate_zero_close", &reference, ", 0)")?;
+            self.span("aggregate", &reference, start);
+            return Ok(());
+        }
+        if ["sum", "avg"].contains(&function)
+            && column.argument.as_ref().is_some_and(|argument| {
+                rows::realization_of(self.ast, argument, self.family).tag == "Float"
+            })
+        {
+            if column.distinct || set(&column.argument_cast) || set(&column.result_cast) {
+                return Err("ValueError: Float total");
+            }
+            self.float_total(function, &reference, &mut |r, spelling, half| {
+                r.syn("aggregate_open", &reference, spelling)?;
+                r.scalar(argument()?, alias)?;
+                if half {
+                    r.syn("total_guard_half", &reference, " * 0.5e0")?;
+                }
+                r.syn("aggregate_close", &reference, ")")
+            })?;
             self.span("aggregate", &reference, start);
             return Ok(());
         }

@@ -2,8 +2,8 @@
 SELECT
     COUNT(*) AS "total",
     CAST(SUM(CAST("amount" AS pg_catalog.int8)) AS pg_catalog.int8) AS "revenue",
-    SUM("score") AS "score_total",
+    SUM("score" + 0.0) AS "score_total",
     AVG(CAST("amount" AS double precision)) AS "average_amount",
-    AVG("score") AS "average_score"
+    SUM("score" + 0.0) / COUNT("score") AS "average_score"
 FROM "orders"
 WHERE "status" = 'paid';

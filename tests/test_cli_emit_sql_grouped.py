@@ -147,7 +147,7 @@ EXPRESSION_ARGUMENT_NO_GROUP_SELECT_BODY = (
 EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
     "SELECT\n"
     '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-    '    AVG(("score" * "weight")) AS "weighted",\n'
+    '    SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "weighted",\n'
     '    COUNT(DISTINCT lower("status")) AS "normalized",\n'
     '    COUNT(DISTINCT lower(trim("status"))) AS "normalized_trimmed"\n'
     'FROM "orders"'
@@ -156,7 +156,7 @@ EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
 EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
-    "    AVG((`score` * `weight`)) * 1e0 AS `weighted`,\n"
+    "    CASE WHEN ABS(SUM((`score` * `weight`))) < 1e300 THEN SUM((`score` * `weight`)) + 0e0 ELSE SUM((`score` * `weight`) * 0.5e0) * 2e0 END / COUNT((`score` * `weight`)) AS `weighted`,\n"
     "    COUNT(DISTINCT LOWER(`status`)) AS `normalized`,\n"
     "    COUNT(DISTINCT LOWER(TRIM(`status`))) AS `normalized_trimmed`\n"
     "FROM `orders`"
@@ -347,14 +347,14 @@ NUMERIC_LITERAL_POSTGRES_SQL = (
     "SELECT\n"
     '    "region" AS "region",\n'
     '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-    '    AVG(("score" * 2)) AS "average"\n'
+    '    SUM(("score" * 2) + 0.0) / COUNT(("score" * 2)) AS "average"\n'
     'FROM "orders"\n'
     "GROUP BY\n"
     '    "region"\n'
     "HAVING\n"
     '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
     "ORDER BY\n"
-    '    AVG(("score" * 2)) DESC,\n'
+    '    SUM(("score" * 2) + 0.0) / COUNT(("score" * 2)) DESC,\n'
     '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) ASC\n'
     "LIMIT 10"
 )
@@ -363,14 +363,14 @@ NUMERIC_LITERAL_MYSQL_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
     "    `region` AS `region`,\n"
     "    SUM((`amount` + 1)) AS `total`,\n"
-    "    AVG((`score` * 2)) * 1e0 AS `average`\n"
+    "    CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2)) AS `average`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
     "    `region`\n"
     "HAVING\n"
     "    SUM((`amount` + 1)) > 1000\n"
     "ORDER BY\n"
-    "    AVG((`score` * 2)) * 1e0 DESC,\n"
+    "    CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2)) DESC,\n"
     "    SUM((`amount` + 1)) ASC\n"
     "LIMIT 10"
 )
@@ -1874,14 +1874,14 @@ def test_check_accepts_numeric_literal_aggregate_arguments(
             "postgres.table",
             NUMERIC_LITERAL_POSTGRES_SQL,
             'CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8)',
-            'AVG(("score" * 2))',
+            'SUM(("score" * 2) + 0.0) / COUNT(("score" * 2))',
         ),
         (
             "mysql",
             "mysql.table",
             NUMERIC_LITERAL_MYSQL_SQL,
             "SUM((`amount` + 1))",
-            "AVG((`score` * 2)) * 1e0",
+            "CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2))",
         ),
     ],
 )

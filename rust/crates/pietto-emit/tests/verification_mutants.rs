@@ -692,6 +692,34 @@ fn row_verifier_refuses_a_month_shift_without_its_guard() {
     }
 }
 
+/// A MySQL Float `sum` or `avg` verifies with the guard that reads the halves of a large total,
+/// in groups and in windows, and only the statement with such a window pins the exact sliding sum.
+#[test]
+fn row_verifier_refuses_a_mysql_float_total_without_its_guard() {
+    use pietto_sql::sql::mysql_render::{MYSQL_HINT, MYSQL_WINDOW_HINT};
+    let table = "table floats:\n    from rows\n    select:\n        id\n        f = Float(key)\nquery result:\n    from floats\n";
+    let grouped = format!("{table}    group by id\n    select:\n        id\n        m = avg(f)\n");
+    let window =
+        format!("{table}    select:\n        id\n        m = avg(f) window(order by id)\n");
+    let hint = |settings: &str| format!("{settings} ");
+    let (plain, exact) = (hint(MYSQL_HINT), hint(MYSQL_WINDOW_HINT));
+    for (name, body, own, other) in [
+        ("verification_float_groups", &grouped, &plain, &exact),
+        ("verification_float_window", &window, &exact, &plain),
+    ] {
+        for splice in [
+            ("total_guard_small", None, ") < 1e9 THEN "),
+            ("total_guard_else", None, " ELSE "),
+            ("total_guard_half", None, " * 1e0"),
+            ("total_guard_close", None, " * 1e0 END"),
+            ("mean_divide", None, " * "),
+            ("statement_hint", Some(own.as_str()), other.as_str()),
+        ] {
+            refuses_rewritten_tokens("mysql", name, body, &[splice]);
+        }
+    }
+}
+
 /// Beside the semijoin of a test that reads no outer row MySQL drops the filter of another
 /// semijoin: a WHERE with the bare test does not verify.
 #[test]

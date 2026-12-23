@@ -679,7 +679,9 @@ pub fn _verify_window_column(
     let control_realization = control_read
         .as_ref()
         .and_then(|read| read.realization.as_deref());
-    let argument_cast = if function == "avg" || function == "sum" && family == "postgres" {
+    let argument_cast = if grouping::float_argument(control_realization) {
+        None
+    } else if function == "avg" || function == "sum" && family == "postgres" {
         grouping::argument_cast(family, function, control_realization)
     } else {
         None
@@ -690,7 +692,10 @@ pub fn _verify_window_column(
         || grouping::mysql_widened_extremum(family, function, control_realization)
     {
         Some("SIGNED".to_owned())
-    } else if function == "sum" && family == "postgres" {
+    } else if function == "sum"
+        && family == "postgres"
+        && !grouping::float_argument(control_realization)
+    {
         grouping::result_cast(family, function, control_realization, true)
     } else {
         None

@@ -7,7 +7,7 @@ use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_ast::Producer;
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _join_condition, MYSQL_HINT, RenderingEvent, Subject, spaced,
+    _Writer, _join_condition, RenderingEvent, Subject, spaced,
 };
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue};
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -16,7 +16,7 @@ use pyvalue::PyInt;
 
 use crate::_project::project_execution_binding_verification::{artifact_arguments, use_owner};
 use crate::_project::project_guard_lowering::{
-    original_fragments, refined_guard_syntax, terminal_order,
+    original_fragments, original_hint, refined_guard_syntax, terminal_order,
 };
 use crate::_project::project_guard_program::{
     GuardControl, GuardParameterUse, GuardStatement, NativeGuardStatement, column_label,
@@ -461,11 +461,7 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             out.text(")")?;
         }
         // The statement's own SELECT.
-        let select = if postgres {
-            "SELECT "
-        } else {
-            &format!("SELECT {MYSQL_HINT} ")
-        };
+        let select = &format!("SELECT {}", original_hint(p)?);
         if statement.kind == "guard" {
             out.text(" ")?;
             out.text(select)?;

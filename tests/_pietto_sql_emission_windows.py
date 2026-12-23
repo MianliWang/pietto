@@ -93,12 +93,55 @@ class _Windows(_State):
         start = self.lexical[self.cursor][0]["start"]
         subject = self.lexical[self.cursor][0]["subject"]
         _need(subject["kind"] == "window", "window occurrence kind")
+        if self.totals(subject):
+            function, (arguments, coalesced), specification = self.total_parse(
+                subject,
+                "window_open",
+                lambda: self.window_arguments_parse(subject),
+                lambda: self.window_over_parse(subject),
+            )
+            end = self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(("window", subject, start, end))
+            return {
+                "window": subject,
+                "spelling": f"{function.upper()}(",
+                "total": True,
+                "result_cast": None,
+                "arguments": arguments,
+                "coalesced": coalesced,
+                "specification": specification,
+            }
         cast = self.peek() == "window_result_cast_open"
         if cast:
             self.take("syntax", "window_result_cast_open", "CAST(", subject)
         _, spelling = self.take("syntax", "window_open", subject=subject)
         _need(spelling in WINDOW_SPELLINGS, "window spelling")
         function = WINDOW_SPELLINGS[spelling]
+        arguments, coalesced = self.window_arguments_parse(subject)
+        specification = self.window_over_parse(subject)
+        result_cast = None
+        if cast:
+            _, token = self.take("syntax", "window_result_cast_close", subject=subject)
+            _need(
+                token.startswith(" AS ") and token.endswith(")"), "window result cast"
+            )
+            result_cast = token[4:-1]
+        if function not in WINDOW_NUMERIC_AGGREGATES:
+            signed = self.family == "mysql" and function in WINDOW_RANK_FUNCTIONS
+            _need(result_cast == ("SIGNED" if signed else None), "window result cast")
+        end = self.lexical[self.cursor - 1][0]["end"]
+        self.expected_ranges.append(("window", subject, start, end))
+        return {
+            "window": subject,
+            "spelling": spelling,
+            "result_cast": result_cast,
+            "arguments": arguments,
+            "coalesced": coalesced,
+            "specification": specification,
+        }
+
+    def window_arguments_parse(self, subject):
+        """The arguments of one window call, and whether one is under COALESCE."""
         arguments = []
         coalesced = False
         while self.peek() not in {"window_close", None}:
@@ -121,39 +164,23 @@ class _Windows(_State):
                     "literal", "window_argument_literal", subject=subject
                 )
                 arguments.append({"kind": "literal", "value": literal})
+        return arguments, coalesced
+
+    def window_over_parse(self, subject):
+        """The end of one window call and its OVER specification."""
         self.take("syntax", "window_close", ")", subject)
         self.take("syntax", "window_over", " OVER ", subject)
         if self.peek() == "window_reference":
             _, symbol = self.take("identifier", "window_reference")
-            specification = {"reference": symbol}
-        else:
-            inner = self.lexical[self.cursor][0]["start"]
-            self.take("syntax", "window_spec_open", "(", subject)
-            specification = self.window_specification_parse(subject)
-            closed, _ = self.take("syntax", "window_spec_close", ")", subject)
-            self.expected_ranges.append(
-                ("window_specification", subject, inner, closed["end"])
-            )
-        result_cast = None
-        if cast:
-            _, token = self.take("syntax", "window_result_cast_close", subject=subject)
-            _need(
-                token.startswith(" AS ") and token.endswith(")"), "window result cast"
-            )
-            result_cast = token[4:-1]
-        if function not in WINDOW_NUMERIC_AGGREGATES:
-            signed = self.family == "mysql" and function in WINDOW_RANK_FUNCTIONS
-            _need(result_cast == ("SIGNED" if signed else None), "window result cast")
-        end = self.lexical[self.cursor - 1][0]["end"]
-        self.expected_ranges.append(("window", subject, start, end))
-        return {
-            "window": subject,
-            "spelling": spelling,
-            "result_cast": result_cast,
-            "arguments": arguments,
-            "coalesced": coalesced,
-            "specification": specification,
-        }
+            return {"reference": symbol}
+        inner = self.lexical[self.cursor][0]["start"]
+        self.take("syntax", "window_spec_open", "(", subject)
+        specification = self.window_specification_parse(subject)
+        closed, _ = self.take("syntax", "window_spec_close", ")", subject)
+        self.expected_ranges.append(
+            ("window_specification", subject, inner, closed["end"])
+        )
+        return specification
 
     def window_clause_parse(self):
         """The generated WINDOW clause, definition by definition."""

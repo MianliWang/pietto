@@ -8,7 +8,9 @@ use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
 use pietto_semantic::semantic::model::DeclaredDigits;
 
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::mysql_relations::{MySqlEmission, refuse_clamped_sums, render_mysql_relation};
+use crate::sql::mysql_relations::{
+    MySqlEmission, adds_window_doubles, refuse_clamped_sums, render_mysql_relation,
+};
 use crate::sql::mysql_render::hinted;
 use crate::sql::postgres::{
     OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit, over_server_limit,
@@ -72,7 +74,7 @@ fn emit(
             continue;
         };
         match render_mysql_relation(relation, &sources, &relations, &mut emission, true, None)
-            .and_then(hinted)
+            .and_then(|sql| hinted(sql, adds_window_doubles(relation, &relations)?))
         {
             Ok(sql) => {
                 emitted = emitted.saturating_add(sql.len());

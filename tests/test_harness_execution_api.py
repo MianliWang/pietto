@@ -224,7 +224,7 @@ def test_the_rows_campaign_judges_the_word_of_each_float_failure(tmp_path, targe
     from pietto.execution import compile_query
 
     failures = rows_public.FLOAT_FAILURES[target]
-    names = [("float_division", variant) for variant in ("tested", *failures)]
+    names = tuple(("float_division", variant) for variant in ("tested", *failures))
     facts = {}
     for cell, (_, variant) in zip(
         rows_public.write_cases(tmp_path, target, names), names, strict=True

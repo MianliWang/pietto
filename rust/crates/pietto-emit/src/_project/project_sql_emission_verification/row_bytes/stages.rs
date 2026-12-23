@@ -42,10 +42,11 @@ impl RowBytes<'_> {
             && body
                 .columns
                 .iter()
-                .any(|column| matches!(column, RowColumn::Window(c) if c.function == "sum"));
+                .any(|column| matches!(column, RowColumn::Window(c) if checked_outside(c)));
         if guarded {
             self.window_guard_projection(body, alias)?;
         }
+        let totals = total_names(self.family, body.window.as_deref());
         // Recompute from this verifier's stage, independently of rendering.
         let ranked = match body.aggregation.as_deref() {
             Some(stage) if grouping::ranked_body(self.family, Some(stage)) => {
@@ -122,7 +123,10 @@ impl RowBytes<'_> {
                         self.aggregate_value(c, alias)?;
                     }
                 }
-                (None, RowColumn::Window(c)) => self.window_value(c, alias)?,
+                (None, RowColumn::Window(c)) => {
+                    let total = totals.iter().find(|(column, _)| Arc::ptr_eq(column, c));
+                    self.window_value(c, alias, total.map(|(_, name)| name.as_str()))?;
+                }
                 (None, RowColumn::Value(c)) => self.scalar(&c.value, alias)?,
                 (None, _) => return Err("AttributeError: value"),
             }

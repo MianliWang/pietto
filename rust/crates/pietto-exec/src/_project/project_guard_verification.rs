@@ -31,6 +31,7 @@ use crate::_project::project_execution::results_raised;
 use crate::_project::project_execution_binding_verification::{
     artifact_arguments, native_value, occurrence_value, use_owner, use_tag,
 };
+use crate::_project::project_guard_lowering::original_hint;
 use crate::_project::project_guard_preparation::verify_preparation;
 use crate::_project::project_guard_program::{
     GuardControl, GuardProgram, GuardStatement, NativeGuardStatement, boundary_units, column_label,
@@ -282,6 +283,11 @@ impl<'a> _Read<'a> {
     }
     fn postgres(&self) -> bool {
         self.bytes.family == "postgres"
+    }
+    /// The statement's own SELECT over fragments of the original, whose hint it takes.
+    fn statement_select(&mut self) -> Result<(), Raised> {
+        self.take("SELECT ")?;
+        self.take(original_hint(self.program)?)
     }
     fn take(&mut self, text: &str) -> Result<(), Raised> {
         self.bytes.take(text)
@@ -726,7 +732,7 @@ impl<'a> _Read<'a> {
         }
         if statement.kind == "guard" {
             self.take(" ")?;
-            self.bytes.statement_select()?;
+            self.statement_select()?;
             self.names(&guards)?;
             self.take(" FROM ")?;
             self.identifier(&format!("{prefix}guards"))?;
@@ -776,7 +782,7 @@ impl<'a> _Read<'a> {
                 self.take(" = 0")?;
             }
             self.take(") ")?;
-            self.bytes.statement_select()?;
+            self.statement_select()?;
             self.identifier(&channel)?;
             for name in &guards {
                 self.take(", ")?;
@@ -804,7 +810,7 @@ impl<'a> _Read<'a> {
             }
         } else {
             self.take(" ")?;
-            self.bytes.statement_select()?;
+            self.statement_select()?;
             for (i, (name, column)) in public.iter().zip(&p.output.columns).enumerate() {
                 if i > 0 {
                     self.take(", ")?;
