@@ -307,6 +307,52 @@ fn test_mysql_refinement_moves_a_copied_value_off_an_earlier_ones_offset() {
     }
 }
 
+/// R2 reads the sign of an `Int` as the renderer writes it: MySQL subtracts all but a literal
+/// from zero.
+#[test]
+fn test_mysql_refinement_reads_a_negation_from_zero() {
+    let key = "rows/O_result_limit/zero/mysql";
+    for (query, sign) in [
+        (
+            "from rows\n    where id > -3\n    select id",
+            "(-CAST(3 AS SIGNED))",
+        ),
+        (
+            "from rows\n    where id > -(-3)\n    select id",
+            "(CAST(0 AS SIGNED) - (-CAST(3 AS SIGNED)))",
+        ),
+        (
+            "from rows\n    where id > -(1 - 3)\n    select id",
+            "(CAST(0 AS SIGNED) - (CAST(1 AS SIGNED) - CAST(3 AS SIGNED)))",
+        ),
+        (
+            "from rows\n    select id, v = -(1 - 3)",
+            "(CAST(0 AS SIGNED) - (CAST(1 AS SIGNED) - CAST(3 AS SIGNED)))",
+        ),
+        (
+            "let c:\n        from rows\n        select id, z = 1 - 3\n    from c\n    select id, v = -z",
+            "(CAST(0 AS SIGNED) - `",
+        ),
+    ] {
+        let mut item = super::common::dumped(key);
+        for (name, text) in &mut item.files {
+            if name == "main.pietto" {
+                let (header, _) = text.split_once("query result:").expect("a query");
+                *text = format!("{header}query result:\n    {query}\n");
+            }
+        }
+        let artifact = artifact(&super::common::built_from(key, item).1);
+        let tie = Arc::new(TieRefinement::default());
+        let refined = prepare_refinement(&artifact, &capabilities(&artifact, 1), &tie, None, None)
+            .expect("prepare_refinement");
+        let native = render_of(&refined.statement, &refined.original);
+        let sql = std::str::from_utf8(&native.sql).expect("UTF-8");
+        assert!(sql.contains(sign), "{query}: {sql}");
+        verify_native(&native, &refined, None, None, None)
+            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+    }
+}
+
 /// tests/test_execution_refinement_conformance.py::test_internal_columns_charge_the_existing_resource_limit
 #[test]
 fn test_internal_columns_charge_the_existing_resource_limit() {

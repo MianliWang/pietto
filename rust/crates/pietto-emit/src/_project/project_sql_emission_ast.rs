@@ -1690,7 +1690,8 @@ pub fn _emission_blockers(
     // Unnest yet). Every later check, the scalar meaning admission included, then sees
     // admitted reads.
     let mut nested: Vec<(Span, Arc<Blocker>)> = Vec::new();
-    if family != "postgres" {
+    // Recovery keeps every composition over aggregates refused on MySQL (D77.67, D77.68).
+    if !rows::extended_expressions(family) {
         for projection in &plan.projections {
             let fact = match &projection.site {
                 Site::ProjectSQLExpressionSite(site) => match &site.evidence {

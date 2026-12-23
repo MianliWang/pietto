@@ -309,7 +309,7 @@ same types.
 Each fix below is a change to the query or a call of another function. The
 query forms compile on a PostgreSQL project. A MySQL project compiles them
 too, except the two aggregate forms, which it can block (`PIE-B1004` for
-`sum(v)` of an `Int`, `PIE-B1003` for `coalesce` of an aggregate). The DuckDB
+`sum(v)` of an `Int`, alone or in a `coalesce`). The DuckDB
 route compiles the forms over a field, such as `coalesce(level, 0.0)`,
 `1 if ok else 0` and `Float(v)`
 ([scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)). It

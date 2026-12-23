@@ -68,27 +68,6 @@ impl StageItem {
             _ => Err("AttributeError"),
         }
     }
-    /// `isinstance(getattr(item.site, "evidence", None), ProjectAggregateCompositionResultFact)`.
-    fn composition_site(&self) -> bool {
-        use pietto_plan::_project::project_sql_plan_aggregation::Evidence as A;
-        use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence as S;
-        use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite as L;
-        use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtce96421 as P;
-        let scalar = |e: &S| matches!(e, S::Evidence(A::ProjectAggregateCompositionResultFact(_)));
-        match self {
-            Self::Projection(p) => match &p.site {
-                P::ProjectSQLExpressionSite(s) => scalar(&s.evidence),
-                P::ProjectSQLAggregateSite(s) => {
-                    matches!(s.evidence, A::ProjectAggregateCompositionResultFact(_))
-                }
-                P::ProjectSQLJoinedSite(_) => false,
-            },
-            Self::Let(l) => {
-                matches!(&l.site, L::ProjectSQLExpressionSite(s) if scalar(&s.evidence))
-            }
-            _ => false,
-        }
-    }
 }
 
 /// The pre-planned unit at one position (`verify_row_query`'s `expected` index).
@@ -721,10 +700,6 @@ impl RowCheck<'_> {
                     "let export",
                 )?;
             }
-            ensure(
-                family == "postgres" || !item.composition_site(),
-                "aggregate composition",
-            )?;
             let reference_type = if kind == "projection" && stage.is_some() {
                 rows::ReferenceNode::Result
             } else {

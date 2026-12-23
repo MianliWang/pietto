@@ -2700,7 +2700,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
     _verify_collections(records)?;
     _verify_unnests(records, entry, family_value)?;
     _verify_lists(records, family_value)?;
-    verify_description_closure(&refs, entry, family, laws)?;
+    verify_description_closure(&refs, entry, laws)?;
     _verify_any_records(records)?;
     let scopes = _verify_any_scopes(records)?;
     _verify_predicate_records(records, &scopes)?;
@@ -3262,7 +3262,6 @@ fn verify_operation_record(refs: &Refs<'_>, record: &Record) -> R<()> {
 fn verify_description_closure(
     refs: &Refs<'_>,
     entry: &Record,
-    family: &str,
     laws: &dyn DescriptionLaws,
 ) -> R<()> {
     let records = refs.records;
@@ -3307,7 +3306,6 @@ fn verify_description_closure(
             "AGGREGATE_COMPOSITION_STAGE",
         )?;
         let stage = stages[0];
-        need(family == "postgres", "AGGREGATE_COMPOSITION_TARGET")?;
         for composition_root in composition_roots {
             let mut composition_values = vec![composition_root];
             let mut composition_seen: HashSet<Value> = HashSet::new();

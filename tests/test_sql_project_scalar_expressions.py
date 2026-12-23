@@ -1541,12 +1541,107 @@ def test_mysql_calendar_calls_keep_each_operand_once(tmp_path, policy):
     ]
 
 
+def _value_sql(tmp_path, body, world="rows"):
+    """The SQL of output ``v``, the item after ``n`` and the last one of
+    ``body``'s query."""
+    _, data = probe.lpad_now_world(tmp_path, world, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    return document["sql"].rpartition(" AS `n`, ")[2]
+
+
+@pytest.mark.parametrize(
+    "value,sql",
+    [
+        ("count() + 1", "(`t1`.`c2` + CAST(1 AS SIGNED))"),
+        ("-max(id)", "(CAST(0 AS SIGNED) - `t1`.`c2`)"),
+        ("max(id) * 2", "(`t1`.`c2` * CAST(2 AS SIGNED))"),
+        (
+            "max(id) % count()",
+            "CASE WHEN `t1`.`c3` = 0 AND `t1`.`c2` IS NOT NULL"
+            " THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
+            " ELSE (`t1`.`c2` % `t1`.`c3`) END",
+        ),
+    ],
+)
+def test_a_mysql_value_over_aggregates_reads_their_columns(tmp_path, value, sql):
+    """D77.29 R09: MySQL computes the value over the grouped columns."""
+    body = f"""query result:
+    from rows
+    group by text
+    select:
+        text
+        n = count()
+        v = {value}
+"""
+    assert _value_sql(tmp_path, body) == f"{sql} AS `v` FROM `p0` AS `t1`"
+
+
+@pytest.mark.parametrize(
+    "aggregates,value,world",
+    [
+        (("max(id)",), "{0} * 2", "rows"),
+        (("max(id)", "min(id)"), "{0} * {1}", "rows"),
+        (("max(id)", "count()"), "{0} % {1}", "rows"),
+        (("max(id)",), "{0} % 0", "rows"),
+        (("max(id)", "min(id)"), "nullif({0}, {1} + 1)", "rows"),
+        (("count(id * 100)", "count()"), "{0} - {1}", "rows"),
+        (("max(id * 2)",), "{0} + 1", "rows"),
+        (("avg(id)",), "coalesce({0}, 0.0)", "rows"),
+        (("stddev(ratio)",), "coalesce({0}, 0.0)", "rows"),
+        (("max(money)",), "round({0}, 1)", "rows"),
+        (("max(d)",), "add_months({0}, 1)", "temporal"),
+        (("min(d)",), "add_months({0}, -11989)", "temporal"),
+        ((), "lower(text)", "rows"),
+        ((), "upper(text)", "rows"),
+        ((), 'matches(text, "a.b")', "rows"),
+        (("count_distinct(lower(text))",), "{0} + 1", "rows"),
+    ],
+)
+def test_a_mysql_value_over_aggregates_is_a_second_querys(
+    tmp_path, aggregates, value, world
+):
+    """V5-4: a value over aggregates has no rule of its own. A second query
+    over the aggregates computes it by the same SQL, so a function that
+    answers by its target does so in both forms."""
+    key = "u" if world == "temporal" else "text"
+    one = f"""query result:
+    from rows
+    group by {key}
+    select:
+        {key}
+        n = count()
+        v = {value.format(*aggregates)}
+"""
+    names = [f"a{index}" for index, _ in enumerate(aggregates)]
+    items = "".join(
+        f"        {name} = {item}\n" for name, item in zip(names, aggregates)
+    )
+    two = f"""table parts:
+    from rows
+    group by {key}
+    select:
+        {key}
+        n = count()
+{items}
+query result:
+    from parts
+    select:
+        {key}
+        n
+        v = {value.format(*names)}
+"""
+    composed = _value_sql(tmp_path / "one", one, world)
+    direct = _value_sql(tmp_path / "two", two, world)
+    assert composed.endswith(" AS `v` FROM `p0` AS `t1`")
+    assert composed == direct.replace("`p1` AS `s1`", "`p0` AS `t1`").replace(
+        "`s1`.", "`t1`."
+    )
+
+
 # Each body exercises the same operand and result rules in a different clause.
 LPAD_NOW_CASES = probe.LPAD_NOW_CASES
 LPAD_NOW_REFUSAL_BLOCKERS = {
-    "grouped_lpad": [("aggregate", 13, 13, 13, 31, "projection", 0)],
-    "grouped_now": [("aggregate", 13, 13, 13, 18, "projection", 0)],
-    "grouped_having": [("aggregate", 13, 13, 13, 31, "projection", 0)],
     "order_names_the_item": [("order", 13, 5, 13, 15, "selected_plan", 0)],
     "capture_body_order_limit": [
         ("correlated", 21, 13, 21, 33, "expression_block_use", 0)
@@ -1603,11 +1698,6 @@ _RERUN = (
 )
 # Each PIE-B1003 blocker's detail, reason and suggestion.
 _LPAD_NOW_BLOCKERS = {
-    "aggregate": (
-        "aggregate_composition_not_admitted",
-        "UNSUPPORTED_RULE",
-        _KEEP,
-    ),
     "correlated": (
         "correlated_read_not_admitted",
         "UNSUPPORTED_RULE",

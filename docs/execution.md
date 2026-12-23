@@ -2566,7 +2566,8 @@ or a successful semantic check alone establishes none of those premises.
   [set of `Float` rows](language.md#mysql-float-sets) other than `union all` and the
   `Float` `+`, `-`, `*` and sign of MC's
   [E4 cell](language.md#mysql-float-arithmetic-cell) and of
-  [E4B's cells](language.md#mysql-float-wider-cells), with
+  [E4B's cells](language.md#mysql-float-wider-cells), and values computed
+  from aggregates, such as `count() + 1`, with
   PIE-R1004 `recovery_form_not_admitted` before any workspace access or
   connection: no native qualification has run R2's refined statement of any
   of them. It is the last R2 check, so a query that another one refuses

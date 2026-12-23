@@ -739,11 +739,7 @@ class _Stages(_State):
             not (aggregate_body and result_body)
             and not (aggregate_body and carries)
             and not (result_body and carries)
-            and (
-                not result_body
-                or set(kinds)
-                <= ({"result", "value"} if self.family == "postgres" else {"result"})
-            )
+            and (not result_body or set(kinds) <= {"result", "value"})
             and (not aggregate_body or set(kinds) <= {"group_key", "aggregate"})
             and kinds.count("group_key") == len(determinants)
             and (aggregate_body or not determinants),

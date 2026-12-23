@@ -744,7 +744,8 @@ def test_mysql_sums_outside_the_s03_forms_keep_main_refusal(tmp_path, shape, pol
     nine paired forms, nor in the cells that MC G6 (G6_S03_CELLS) and MC G7
     (G7_CELLS) open, nor one of MC s03n's forms and spellings, keeps main's
     blockers, object for object, under both policies (rule two, D77.37): a
-    test outside G7's atoms and a form beside a composed aggregate.
+    test outside G7's atoms. A form beside a composed aggregate reports each
+    sum's own refusal, since MySQL opened compositions (D77.29 R09).
     PostgreSQL emits each as main does."""
     body = emission_worlds.S03_REFUSALS[shape]
     _, outcome = emission_worlds.s03_world(tmp_path / "mysql", "mysql", body, policy)

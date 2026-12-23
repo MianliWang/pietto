@@ -39,7 +39,6 @@ execution errors (`PIE-R`) keep their words.
 | `active_output_unavailable` | `output_evidence_missing` |
 | `aggregate_argument_not_a_direct_established_field` | `aggregate_argument_not_admitted` |
 | `aggregate_argument_signature_not_admitted` | `aggregate_signature_not_admitted` |
-| `aggregate_composition_not_admitted_on_target` | `aggregate_composition_not_admitted` |
 | `aggregate_function_not_promised_in_slice8` | `aggregate_function_not_admitted` |
 | `aggregate_requires_its_authored_argument` | `aggregate_argument_missing` |
 | `aggregate_result_logical_type_evidence_missing` | `aggregate_result_type_missing` |

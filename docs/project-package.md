@@ -1826,8 +1826,8 @@ Grouped outputs without aggregate leaves are admitted only beside a real
 SELECT aggregate and only over group keys and literals. HAVING and ORDER BY
 may reuse admitted selected outputs; they gain no new expression syntax.
 
-MySQL project emission refuses each authored outer composition in source
-order with PIE-B1003 `aggregate_composition_not_admitted`.
+MySQL project emission admits an authored outer composition when it admits
+each of its aggregates and scalars alone.
 The existing two-query route remains available within its target's existing
 rules. Project Decimal `avg`, nested aggregates and new SELECT parameter
 positions are not admitted; parameter reads there remain PIE-S2355. A legal
@@ -1958,8 +1958,8 @@ multiple statistics. The functions `STDDEV_SAMP`, `VAR_SAMP`, `VAR_POP` and
 (`my_double`, `finite_float`). The same R13 evidence
 `{"overflow": "target_checked_binary64_overflow"}` applies. MySQL fails
 an overflowing sum of squares with SQLSTATE 22003 (error 1690).
-Composition such as `coalesce(stddev(x), 0.0)` still has to pass the
-separate aggregate composition check.
+A composition over one, such as `coalesce(stddev(x), 0.0)`, is emitted where
+the target admits the function itself.
 
 PostgreSQL project SQL emits `median` and `quantile` of one direct `Int` field,
 whose carrier is `int2`, `int4` or `int8`, as

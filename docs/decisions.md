@@ -3391,3 +3391,23 @@ Q36, option A.
   to header parameters (B), and the state before (C). A constant is chosen at
   compile time, where the database sees a literal; a header parameter is chosen
   at each execution. A project has both.
+
+## MySQL compositions beside aggregates, 2026-12-22
+
+The owner answered on 2026-12-22 at about 01:22Z: 「teach 已经重连，R09 按推荐放开」
+("Teach is connected again; open R09 as recommended"), and at 14:10Z question 4
+of sheet v5: 「五个问题都按推荐，继续」 ("all five questions as recommended, go
+on"). This changes D77.29 (R09) and D77.31's "S20 still does not open": S20
+opens on MySQL projects. D77.23 had reserved a partial S20 for the owner.
+
+- A composition opens where MySQL admits its parts, in one query as in two. It
+  has no rule of its own, and the page names each difference once, at the
+  function.
+- A difference that rows, a direct aggregate or the two-query route already
+  have does not keep a composition refused: `lower`, `upper` and `matches`; an
+  `Int` product of exactly -2⁶³; `add_months` past the year 9999; `avg` of an
+  `Int` beyond 2⁵³ and the last bits of the spread functions. For these it
+  replaces the clause of general rule A (sheet v4) that a shape that differs
+  stays refused, and D77.23's "known MySQL failure" at the lowest `Int`.
+- The two-query route stays accepted (J16). `save_recoverable` and `recover`
+  refuse the forms on MySQL (D77.67, D77.68).

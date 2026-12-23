@@ -670,6 +670,100 @@ def test_r2_refuses_a_mysql_int_division(tmp_path, value):
     )
 
 
+def _grouped_query(tmp_path, target, body):
+    """The replayed query ``result`` of ``body`` over the published source, its
+    bundle and its source, with the literals as slots."""
+    import _pietto_sql_emission as probe
+
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
+    return query, bundle, json.loads(item["contract"])["sources"][0]
+
+
+@pytest.mark.parametrize(
+    "clauses,bindings",
+    (
+        ("group by text\n    select v = max(id) % 7, n = count()\n", ((7,), (0,))),
+        ("group by text\n    select v = max(id) * 3\n", ((3,), (2,), (-4,))),
+        ("group by text\n    select v = max(id) + -(-3)\n", ((3,), (-3,))),
+        (
+            "let part = id * 7\n    group by text\n    select v = max(part) + 1\n",
+            ((7, 1), (8, 1)),
+        ),
+    ),
+)
+def test_a_mysql_value_over_aggregates_takes_every_bound_value(
+    tmp_path, clauses, bindings
+):
+    """D77.29 R09, V5-4: a composition has no rule of its own, so no binding
+    of its slots is refused. Each reaches the connection, which no server
+    answers here."""
+    from pietto import execution
+
+    query, bundle, source = _grouped_query(
+        tmp_path, "mysql", f"query result:\n    from rows\n    {clauses}"
+    )
+    loaded = execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    for held in (query, loaded):
+        for values in bindings:
+            handle = execution.execute(
+                held,
+                route="mysql_rows",
+                access=execution.MySQLAccess(
+                    "mysql.example.test",
+                    3306,
+                    "app",
+                    "reader",
+                    "pw",
+                    "/ca.pem",
+                    "reader",
+                ),
+                premise=execution.MySQLDeploymentPremise(
+                    (source["relation"]["namespace"],)
+                ),
+                values=values,
+            )
+            assert handle.outcome.end == "NOT_STARTED"
+            handle.close()
+
+
+@pytest.mark.parametrize("value", ("1", "len(text)", "count() + 1"))
+def test_recovery_keeps_mysql_values_over_aggregates_refused(tmp_path, value):
+    query, bundle, source = _grouped_query(
+        tmp_path,
+        "mysql",
+        "query result:\n    from rows\n    group by text\n"
+        f"    select text, n = count(), v = {value}\n",
+    )
+    _assert_order_unqualified(
+        tmp_path, query, bundle, source, word="recovery_form_not_admitted"
+    )
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "body",
+    (
+        "query result:\n    from rows\n    group by money\n"
+        "    select twice = money + money, n = count()\n",
+        "table parts:\n    from rows\n    group by money\n"
+        "    select money, n = count()\n\n"
+        "query result:\n    from parts\n    select twice = money + money, n\n",
+    ),
+    ids=("one_query", "two_queries"),
+)
+def test_decimal_arithmetic_on_a_group_key_compiles_and_replays(tmp_path, target, body):
+    query, _, _ = _grouped_query(tmp_path, target, body)
+    assert query.slots == ()
+
+
 def _live_request(tmp_path, query, sources) -> dict[str, Any]:
     """The arguments that both R2 entry points take, over a workspace that does not exist."""
     from pietto import execution

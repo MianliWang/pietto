@@ -4501,10 +4501,8 @@ as `order_by_evidence_missing` (`order by None is None`) or `expression_evidence
 output `z = None`); one whose stages carry more columns than half its
 generated-node limit, refused with PIE-B1007 `generated_structure_limit_exceeded`
 before it is assessed; one whose statement has a table-function input (such
-as a read of a `generate_series` query), a Collect read, an Unnest or an
-outer aggregate composition (`aggregate_composition_not_admitted`,
-such as `n = count() + 1`); one refused with
-`field_meaning_not_admitted`; one whose shape emission does
+as a read of a `generate_series` query), a Collect read or an
+Unnest; one refused with `field_meaning_not_admitted`; one whose shape emission does
 not write (`query_clause_not_admitted`, `set_operand_not_admitted`,
 `join_shape_not_admitted` or `query_shape_not_admitted`); and one with a
 JOIN whose `on` calls `same_value` outside the statements that
@@ -6027,7 +6025,10 @@ arguments of known type must still compare with each other (see Comparisons),
 as SQL has no common type for them otherwise:
 over a source without a shape `coalesce(t, 1, "x")` is PIE-S2104, while
 `coalesce(t, 1, 2.5)` is not refused.
-`nullif` requires exactly two. `substr` is one-based and requires a
+`nullif` requires exactly two. MySQL does not compute the second one where the
+first is NULL and PostgreSQL does, so a second argument that fails there, as
+`b + 1` in `nullif(a, b + 1)` may, fails the statement on PostgreSQL only.
+`substr` is one-based and requires a
 statically admitted positive start and nonnegative count, each an `Int`
 literal written in the call (a `let` name bound to one is PIE-S2104 too,
 also in a `def` argument).
@@ -6674,8 +6675,11 @@ Over an unknown input row a composition whose count result can be typed may
 pass `check`, but emission retains its refusal. The existing two-query route
 remains accepted; the [worked example](../examples/queries/aggregate_composition.pietto)
 places both forms beside typed inputs. PostgreSQL projects admit only
-qualified carriers; MySQL projects retain PIE-B1003
-`aggregate_composition_not_admitted`.
+qualified carriers. A MySQL project emits such an output, for example
+`max(qty) - min(qty)` or `coalesce(max(qty), 0)`, when it admits each of the
+output's aggregates and scalars alone. Where the result of one of them depends
+on the target, as that of `lower` does, the page says so at the function, and
+the output depends on the target in the same way, in one query as in two.
 
 The current aggregate family is:
 
@@ -6719,7 +6723,9 @@ while `min(d)`, `max(d)`, `median(d)`, `quantile(d, 0.5)` and `stddev(d)`
 keep PIE-S2102 (see below).
 
 `count()` lowers to `COUNT(*)`; supported `count(field)` forms count non-null
-field values. `count` of a `Bool` field counts its False values too; to count
+field values. MySQL may count the rows of an `Int` operation that cannot be
+NULL, such as `count(n * 100)` of a non-null `n`, without computing it: an
+overflow there fails the statement on PostgreSQL and not on MySQL. `count` of a `Bool` field counts its False values too; to count
 the True ones write `sum(1 for o in group if o.paid)` (PIE-S2388 warns). The selected project numeric boundary admits Int unary `+`/`-`,
 `abs` and binary `+`, `-`, `*` only when the compiler can propagate a signed
 range that intersects the signed 64-bit range on PostgreSQL and MySQL. The
@@ -6747,7 +6753,9 @@ computed signed value with proven bounds can take part in checked integer
 arithmetic. The same rule applies to nullable and non-null inputs, including
 `abs(n)`, `n + 1`, `-(a + b)`, an ORDER BY or window key, and an aggregate
 argument such as `min(qty + 1)`. MySQL raises error 1690 (SQLSTATE 22003)
-if the operation overflows when evaluated. The `my_signed_int` result
+if the operation overflows when evaluated. It also raises that error for a
+product of exactly -2⁶³, which PostgreSQL returns, unless a factor is 1 or -1.
+The `my_signed_int` result
 retains the part of its computed range inside signed 64 bits. Query
 parameters still require their binding checks. `abs` on an `Int` has the
 same overflow boundary as unary minus and takes no query header parameter
@@ -7744,7 +7752,9 @@ session's time zone and transaction, so it runs with the server's setting.
 `avg(Int)` is a `Float` average on both targets: as in project SQL, its
 argument is cast before averaging (PostgreSQL `AVG(CAST(x AS double
 precision))`, MySQL `AVG(CAST(x AS DOUBLE))`), so the target returns a
-binary64 average instead of its own decimal one.
+binary64 average instead of its own decimal one. The target adds the values in
+the order in which it reads the rows, so an average of values beyond 2⁵³ can
+differ between the targets and between two runs.
 
 MySQL keeps a `DECIMAL` that it stores in at most 65 digits and clamps a
 larger one without an error: the running total of a grouped `SUM` or `AVG`, a

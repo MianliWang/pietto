@@ -184,6 +184,7 @@ VARIANTS = {
         "let_where",
         "downstream_filter",
         "source_keys",
+        "computed",
     ),
     "Z_aggregate_joined": (
         "inner_fanout",
@@ -2329,6 +2330,19 @@ query result:
         a = k
         b = total
 """,
+    # D77.29 R09: constants and arithmetic over the aggregates of one query.
+    ("Z_aggregate_composition", "computed"): """query result:
+    from agg
+    group by:
+        key
+    select:
+        k = key
+        level = 1
+        missing = count() - count(value)
+        spread = max(value) - min(value)
+        largest = coalesce(max(value), 0)
+        raised = max(value) + -(-3)
+""",
     # A non-unique join key multiplies occurrences, so this count is the joined
     # occurrence count, never a unique base-entity count.
     ("Z_aggregate_joined", "inner_fanout"): """query result:
@@ -2514,6 +2528,14 @@ AGGREGATE_LABELS = {
     ("Z_aggregate_composition", "let_where"): ("k", "total", "cf"),
     ("Z_aggregate_composition", "downstream_filter"): ("a", "b"),
     ("Z_aggregate_composition", "source_keys"): ("i", "t", "total"),
+    ("Z_aggregate_composition", "computed"): (
+        "k",
+        "level",
+        "missing",
+        "spread",
+        "largest",
+        "raised",
+    ),
     ("Z_aggregate_joined", "inner_fanout"): ("k", "total"),
     ("Z_aggregate_joined", "left_nullable"): ("k", "total", "cf"),
     ("Z_aggregate_joined", "right_accumulated"): ("k", "total"),
@@ -2553,6 +2575,7 @@ AGGREGATE_LOGICAL = {
     ("Z_aggregate_composition", "let_where"): ("Int", "Int", "Int"),
     ("Z_aggregate_composition", "downstream_filter"): ("Int", "Int"),
     ("Z_aggregate_composition", "source_keys"): ("Int", "Text", "Int"),
+    ("Z_aggregate_composition", "computed"): ("Int",) * 6,
     ("Z_aggregate_joined", "inner_fanout"): ("Int", "Int"),
     ("Z_aggregate_joined", "left_nullable"): ("Int", "Int", "Int"),
     ("Z_aggregate_joined", "right_accumulated"): ("Int", "Int"),

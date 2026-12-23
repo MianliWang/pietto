@@ -7630,7 +7630,7 @@ pub fn derive_compiled_semantics(
                         let mut origins = Vec::new();
                         for item in &input_facts {
                             let name = item.value_type.resolved_type.name.as_str();
-                            let computed = family == "postgres"
+                            let computed = matches!(family, "postgres" | "mysql")
                                 && ["read", "port", "operation"]
                                     .contains(&item.address.kind.as_str())
                                 && item.realization.is_some();
@@ -9527,7 +9527,7 @@ pub fn verify_compiled_semantics(
                         let mut origins = Vec::new();
                         for item in &inputs {
                             let name = item.value_type.resolved_type.name.as_str();
-                            let computed = family == "postgres"
+                            let computed = matches!(family, "postgres" | "mysql")
                                 && ["read", "port", "operation"]
                                     .contains(&item.address.kind.as_str());
                             origins.push(

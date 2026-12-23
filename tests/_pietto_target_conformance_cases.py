@@ -1536,6 +1536,12 @@ AGGREGATE_EXPECTED = {
     ("Z_aggregate_composition", "imported"): ((1, 2), (2, 1), (None, 1), (3, 1)),
     ("Z_aggregate_composition", "let_where"): ((1, 2, 1), (2, 1, 1), (3, 1, 1)),
     ("Z_aggregate_composition", "downstream_filter"): ((1, 2),),
+    ("Z_aggregate_composition", "computed"): (
+        (1, 1, 1, 0, 10, 13),
+        (2, 1, 0, 0, 20, 23),
+        (3, 1, 0, 0, 30, 33),
+        (None, 1, 1, None, 0, None),
+    ),
     ("Z_aggregate_joined", "inner_fanout"): ((1, 4), (2, 1), (3, 1)),
     ("Z_aggregate_joined", "left_nullable"): (
         (10, 1, 1),

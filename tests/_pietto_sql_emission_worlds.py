@@ -473,11 +473,12 @@ S03_FORM_SQL = {
         "WITH `p0` (`c0`) AS (SELECT COALESCE(CASE WHEN SUM(CASE WHEN (`s0`.`id` > CAST(9223372036854775807 AS SIGNED)) THEN `s0`.`amount` END) > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN SUM(CASE WHEN (`s0`.`id` > CAST(9223372036854775807 AS SIGNED)) THEN `s0`.`amount` END) < -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(SUM(CASE WHEN (`s0`.`id` > CAST(9223372036854775807 AS SIGNED)) THEN `s0`.`amount` END) AS SIGNED) END, 0) AS `c0` FROM `phase66`.`s03 orders` AS `s0`) SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `t1`.`c0` AS `z` FROM `p0` AS `t1`"
     ),
 }
-# main's MySQL blockers (code, detail, line, column) of each S03_REFUSALS shape,
+# The MySQL blockers (code, detail, line, column) of each S03_REFUSALS shape,
 # under either policy.
 S03_REFUSAL_BLOCKERS = {
     "c1_beside_composed": [
-        ("PIE-B1003", "aggregate_composition_not_admitted", 21, 17),
+        ("PIE-B1004", "sum_range_proof_missing", 20, 9),
+        ("PIE-B1004", "sum_range_proof_missing", 21, 9),
     ],
     "ctl_c_other_operator": [
         ("PIE-B1004", "sum_range_proof_missing", 18, 9),
