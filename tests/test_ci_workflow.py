@@ -277,7 +277,7 @@ def test_native_checks_lint_test_duckdb_and_run_the_parse_oracle() -> None:
             'cargo test --locked --manifest-path "$manifest" --all-targets\n',
         ),
         "native_duckdb": (
-            "cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending\n",
+            "cargo test --locked -p pietto-drivers --features duckdb --lib --test duckdb_pending\n",
             "cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle\n",
             "cargo test --locked -p pietto-execution --features duckdb --lib\n",
         ),

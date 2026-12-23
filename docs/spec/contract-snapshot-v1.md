@@ -10,7 +10,8 @@ records each change in its release notes.
 
 Pietto never connects to a database here. `snapshot-query` prints a
 read-only catalog query, you run it with your own client, and `draft` and
-`check` read the file it writes. Each target family (`postgres`, `mysql`,
+`check` read the file it writes; without a database at hand `draft` reads
+[files that state a part of a snapshot](#other-inputs) instead. Each target family (`postgres`, `mysql`,
 `duckdb`, `sqlite`) has its own snapshot and its own
 [emission contract](../project-package.md#emission-contract-values).
 
@@ -60,7 +61,7 @@ another target with `snapshot_dialect_mismatch` and one over 16 MiB with
 | Not null | a valid NOT NULL constraint of a table (`convalidated`), but a NO INHERIT one of a table with inheritance children; never a view's or a foreign table's column, nor one of a table with a foreign table among its partitions or inheritance children | `IS_NULLABLE`, also the server's derivation for a view column | `is_nullable` of a table column | `notnull`, a rowid alias (not `INTEGER PRIMARY KEY DESC`, which keeps NULL) and a WITHOUT ROWID key column |
 | Collation | the column's, `default` read through the database's provider and locale | the column's | none: DuckDB SQL compares bytes | none: SQLite SQL writes `COLLATE BINARY` |
 | Keys | primary key and unique constraints, each with its index's validity (`indisvalid`), unique indexes with `valid`, partial and expression flags | unique indexes with prefix and expression parts | primary key and unique constraints | primary key, every index with its origin, uniqueness, `WHERE` clause and expression parts |
-| Foreign keys | with `valid` and `enforced` | rows of `KEY_COLUMN_USAGE` | `duckdb_constraints()` | `pragma_foreign_key_list`, enforced per connection |
+| Foreign keys | with `valid` and `enforced`; one to a partitioned table once, not again for each partition | rows of `KEY_COLUMN_USAGE` | `duckdb_constraints()` | `pragma_foreign_key_list`, enforced per connection |
 | Server | `server_version_num`, encoding, `datcollate`, `datctype`, `datlocprovider`, `datlocale` | version, character set and collation, `lower_case_table_names`, `sql_mode`, `time_zone` | version, `default_collation` | version, encoding |
 
 A key proves uniqueness only when it is valid (on PostgreSQL its index
@@ -82,6 +83,105 @@ contract names it ([SQLite admission](sqlite-project-v1.md#admission)).
 For another relation, a view included, `draft` writes no entry and `check`
 reports it, with the word the route reports: `source_object_mismatch`, or
 `source_columns_mismatch` for a generated column.
+
+## Other inputs
+
+A catalog snapshot states the most, so take one where you can. `draft`
+also reads these files, each recognized by its content and not by its name,
+and `check --against` reads a snapshot only:
+
+| Input | Recognized by | It states | Limits |
+|---|---|---|---|
+| Schema dump of `--dialect` | text that is not JSON | what the dump writes: tables, ordered columns and types, NOT NULL, keys, unique indexes, foreign keys, partitions and inheritance, collations | 16 MiB, 10,000 relations, 500,000 columns, 4,096 columns and 4,096 keys of a relation, 100,000 keys that partitions take from their tables, 16 schemas of a search path, 5,000,000 tables and keys that the statements which drop, rename or change a constraint pass over |
+| `manifest.json` and `catalog.json` of dbt Core 1.12.8, both of one project | the `metadata` of a dbt artifact | the catalog's ordered columns and types; the project's tests as promises | 16 MiB each, 64 levels; PostgreSQL, MySQL and DuckDB |
+| Arrow IPC file or stream | its first bytes | `duckdb` only: the columns, their types and which the schema calls not nullable | 1 MiB of schema metadata, 4,096 columns |
+| Parquet | its first bytes | `duckdb` only: the columns, the type DuckDB reads each as and which the file calls `REQUIRED` | a footer of 16 MiB, 4,096 columns |
+
+A file over the 16 MiB of a text input is refused with
+`snapshot_limit_exceeded`, JSON that is neither a snapshot nor a dbt
+artifact with `snapshot_format_mismatch`, and any other file or a file over
+another limit with `draft_input_not_admitted`, which names the line where a
+dump cannot be read. Two inputs may name one relation when a draft takes
+the same from both: they may differ in the order of its keys, the names of
+its foreign keys and how each spells a type. An input that names a relation
+without its columns leaves them to the other. A snapshot beside a dump of
+another database states nothing of the dump's tables: their default
+collation stays unresolved.
+
+**Dumps.** The dump is what the target's own tool writes without rows,
+or DDL written by hand in the same words:
+
+| Target | Write it with |
+|---|---|
+| PostgreSQL | `pg_dump --schema-only DATABASE > schema.sql` |
+| MySQL | `mysqldump --no-data --databases DATABASE > schema.sql` |
+| DuckDB | `EXPORT DATABASE 'directory'`, whose `schema.sql` it is |
+| SQLite | `sqlite3 FILE.sqlite .schema > schema.sql` |
+
+The reader follows the server's rules: PostgreSQL names fold to lower case
+and `search_path` places a name without a schema, as `SET schema`,
+`SET search_path` and `USE` do on DuckDB, MySQL's `REAL` is `float` under
+the SQL mode `REAL_AS_FLOAT`, which `ANSI` includes, and has no storage under
+a mode that the text does not decide, `ALTER TABLE` adds the keys and
+constraints that a dump writes after its tables, MySQL ignores a `REFERENCES`
+that stands behind a column and, on MyISAM, each foreign key, and an unnamed
+key gets the server's name, as far as the table's own names decide it.
+PostgreSQL makes one key of the equal keys of one `CREATE TABLE`. A partition
+takes the keys, the foreign keys and the NOT NULL of the table it is created
+in or attached to; one that is detached keeps the keys that its own
+statements give it. A new name of a table, a view, an index or a PostgreSQL
+schema moves what is read of it, and a foreign key follows a renamed table,
+but for a DuckDB table's own to itself and SQLite's after
+`PRAGMA legacy_alter_table = ON`, unless `foreign_keys` is on too, which keep
+the old name. On PostgreSQL `DROP TABLE ... CASCADE` drops the foreign keys
+to the table and, for a partition, to the partitioned tables above it.
+`DROP INDEX ... CASCADE` drops the partitions' indexes with a partitioned
+table's and the foreign keys that rest on one of them. A foreign key rests on
+the first unique index of its columns that could carry it when it was made;
+where the text does not decide which one that is, the draft leaves the
+foreign key out and lists the statement. `ALTER CONSTRAINT` and
+`VALIDATE CONSTRAINT` change the partitions' foreign keys with their table's.
+A MySQL dump names its databases with `USE`, which `--databases` writes. Rows
+are skipped. SQLite's `.schema` lists indexes by name, so a new shape's keys
+can stand in another order than a snapshot drafts them in; beside a snapshot
+they stand in the order of the input named first. What the dump leaves open
+is in the review: each kind of statement it is not read from
+(`ddl_statement_not_admitted`, with the lines), the columns of a view, a
+materialized view or an inheritance child, which a dump states only as a
+query or in another table, a MySQL text column whose character set neither it
+nor its table states, and, on PostgreSQL, the database's default collation
+and the partitions and inheritance children that a dump of some tables
+(`pg_dump -t`) leaves out. A table that an `ALTER TABLE` changes in a way
+that is not read, such as `DROP COLUMN` or `RENAME COLUMN`, is listed without
+its columns, as are its partitions and inheritance children, and a
+`CREATE TABLE` that cannot be read refuses the dump.
+
+**dbt.** The catalog's `errors` must be empty, its relations must all be
+in the manifest, and the manifest's adapter must be the target's.
+`not_null` and `unique` with their default settings draft a field that is
+not `None` and a key, and `relationships` a relationship; each is a
+promise in the review, since a test proves the rows of its last run and
+the database enforces nothing. A test with a `where`, a `limit`, a
+threshold or a `warn` severity, one on an expression, one that a project's
+own macro replaces and every other test are counted in one review item.
+The types are those the adapter reports, and a `numeric` that it reports
+without a precision has no storage. A model, seed, snapshot or source of
+the manifest that the catalog does not list, since it was not built, is
+one `source_relation_missing` item with their number, and the tests of
+such relations are counted in another item.
+
+**Arrow and Parquet.** The relation is the file's name without its last
+extension, in the schema `main`, which is the key of
+`duckdb.arrow("...")`. The columns are those of this file, and other data
+under the same name may differ (`premise_unproven`): a Parquet writer
+calls a column `REQUIRED` when the file holds no NULL in it. Pietto reads
+an Arrow file's schema message and no row. DuckDB, which is part of the
+package, reads a Parquet file's footer in an engine of its own that opens
+this file only, loads no extension and has no network; neither needs
+PyArrow or an extra. DuckDB takes `*`, `?` and `[` in a path for a
+pattern: a Parquet file with one in its name is refused when it is not the
+only file that the pattern matches. DuckDB also ignores the letter case of
+names, so a file with the columns `a` and `A` is refused.
 
 ## Types
 
@@ -120,17 +220,18 @@ unsigned integers, DuckDB `INTEGER` (DuckDB exports it as `int32`) and `UUID`
 
 ```text
 pietto contract draft --project ROOT --dialect D --from FILE [--from FILE ...]
-                      --emission-contract FILE [--module PATH] [--replace NAME ...] [--write]
+                      [--queries FILE ...] --emission-contract FILE [--module PATH]
+                      [--replace NAME ...] [--write]
 ```
 
-reads the project as `check --project` does, every `--from` snapshot of `D`
+reads the project as `check --project` does, every `--from` input of `D`
 and the contract file when it exists, and prints a
-`pietto.contract-draft.v1` document on stdout. Two snapshots may describe
-one relation only identically, and the server only identically
-(`draft_input_mismatch`).
+`pietto.contract-draft.v1` document on stdout. Two inputs that describe
+one relation so that a draft takes other facts from each, or the server
+differently, are refused (`draft_input_mismatch`).
 
 - **Entries.** Each project source whose connector is `D`'s and whose
-  string names a snapshot relation gets an entry: PostgreSQL and SQLite
+  string names a relation of the inputs gets an entry: PostgreSQL and SQLite
   names match exactly (`sqlite_file` reads only the exact name, and a SQLite
   table whose name differs only in letter case is named in the review), MySQL
   names exactly unless `lower_case_table_names` folds them, DuckDB names
@@ -159,19 +260,56 @@ one relation only identically, and the server only identically
   file that the project selects: its `[sources]` include it and exclude it
   not, through no linked directory, or the draft is refused with
   `output_path` (a package-root project selects only the modules its
-  manifest lists). For each snapshot relation that no source names, but a
-  SQLite relation `sqlite_file` does not read, it declares a shape (the
-  PascalCase of the relation's name) with a field per column that has a
-  storage (`T | None` unless the catalog proves the column not null), the
-  primary key as `<relation>_key = unique(...)` and each other proven key by
-  its own name, a `source` with the target's connector, and for each foreign
-  key between two of its relations
-  `relationship <Child><Parent>(child: Child, parent: Parent): child.a == parent.b and ...`,
-  with an `export` line; two foreign keys of one table to one parent are
-  named `<Child><Parent><Columns>`, after the PascalCase of each key's
-  columns. A name that is no Pietto name, a keyword, a built-in type's name
-  such as `Date`, or that two generated declarations would share refuses the
-  draft with `draft_relation_conflict`, naming the relations.
+  manifest lists). For each relation of the inputs that no source names,
+  but a SQLite relation `sqlite_file` does not read, it declares a shape
+  (the PascalCase of the relation's name) with a field per column that has
+  a storage (`T | None` unless the catalog proves the column not null),
+  the primary key as `<relation>_key = unique(...)` and each other proven
+  key by its own name, or as `<columns>_key` where that is no Pietto name
+  or a field or key of the shape has it, a `source` with the target's
+  connector, and for each foreign key between two of its relations
+  `relationship <Child><Parent>(child: Child, parent: Parent): child.a ==
+  parent.b and ...`, with an `export` line; two foreign keys of one table
+  to one parent are named `<Child><Parent><Columns>`, after the PascalCase
+  of each key's columns. Columns whose types Pietto does not compare, such
+  as Text with Int, get no relationship. A module over the parser's limits
+  of 1,048,576 bytes and 200,000 tokens refuses the draft with
+  `draft_input_not_admitted`: limit it with `--queries`. A name that is no
+  Pietto name, a keyword, a built-in type's name such as `Date`, or that
+  two generated declarations would share refuses the draft with
+  `draft_relation_conflict`, naming the relations.
+- **What the queries read.** `--queries FILE` limits the new module to the
+  relations and columns that the file's SELECT statements read, and adds a
+  relationship for each join of two relations on equal columns that covers a
+  key of exactly one of them, the parent, unless a foreign key already says
+  so. Such a relationship is a promise (`relationship_unproven`), and a join
+  that covers no key or a key of each side is listed and not drafted. The
+  queries decide no type and no key. A name that no input has is listed as
+  `source_relation_missing` or `source_column_missing`, with the statement's
+  line. Columns are followed through aliases, common table expressions and
+  subqueries, and USING and NATURAL compare the tables that the target
+  compares: on SQLite the first table on each side that has the column, and
+  on DuckDB the tables that an earlier one merged before any other. A bare
+  name in a join's ON is a column of the join's own tables if one of them has
+  it: those in its brackets, or behind the last comma of FROM. The columns of
+  `*` stand in the target's order, which matters where a common table
+  expression or a derived table names its columns again: a merged column
+  comes before the others of its join on PostgreSQL and MySQL and at its
+  first table's place on SQLite and DuckDB, or before that table in a
+  bracketed join of SQLite. MySQL begins with the right side of a RIGHT JOIN
+  that merges columns, or whose result another join merges columns of.
+  NATURAL does not see MySQL's INVISIBLE columns, and `*` has one only where
+  USING names it and no later USING or NATURAL joins the result. `*` leaves
+  out the right side of DuckDB's SEMI and ANTI JOIN. Behind a table whose
+  columns no input has, a column that is named again by its place is followed
+  no further. The file holds statements of the target's dialect, apart by
+  `;`; anything but a SELECT, and a construct that is not followed, refuses
+  the draft with `draft_input_not_admitted`. The limits are 1 MiB a file,
+  10,000,000 output columns over all files and, a statement, 10,000 tokens,
+  128 joins, a comma of FROM being one, 50 nested levels and 100,000 output
+  columns, to which NATURAL and USING add each pair of columns that they
+  compare. An existing source's entry has its shape's fields, whatever the
+  queries read.
 - **`--write`** writes the contract, two spaces a level, and the module,
   which must not exist; it refuses a contract that changed since it was read
   and a path that leaves the project root, and lists the paths it wrote in
@@ -181,22 +319,23 @@ The document is `{"format", "ok", "dialect", "diagnostics", "errors",
 "contract", "module": {"path", "source"} | null, "review": [...],
 "written": [...]}`. Each `review` item is `{"detail", "source": {"module",
 "name"} | null, "relation": {"namespace", "name"} | null, "field", "column",
-"related", "note"}`: what the draft could not take from the snapshot, or
+"related", "note"}`: what the draft could not take from the inputs, or
 drafted as a promise.
 
 | Detail | The draft |
 |---|---|
-| `source_relation_missing` | found no relation for the source; it writes no entry |
+| `ddl_statement_not_admitted` | read a schema dump past statements of this kind, which state nothing that the draft takes, or left out a foreign key that they may have dropped |
+| `source_relation_missing` | found no relation for the source; it writes no entry. Or found a query that reads a relation no input has, or dbt relations that the catalog does not list |
 | `source_object_mismatch`, `source_columns_mismatch` | found a SQLite relation that `sqlite_file` does not read; it writes no entry, and a new module declares no shape for it |
-| `source_column_missing` | found no column for the field (`related`, on the document's first such item of each relation only: the relation's columns that an entry with a missing column does not map, in ordinal order); the field is left out |
+| `source_column_missing` | found no column for the field (`related`, on the document's first such item of each relation only: the relation's columns that an entry with a missing column does not map, in ordinal order); the field is left out. Or found a query that reads a column no input has |
 | `source_column_type_mismatch` | found a column whose type describes another logical type than the field's; the field is left out |
-| `source_column_unrepresentable` | found a column type, or a field type, that no storage describes; the field is left out |
-| `source_null_unproven` | wrote a field that is not `None` over a column the catalog does not prove not null |
-| `source_key_unproven` | found no valid key of the catalog among a shape key's columns, or left a key out of a new shape |
+| `source_column_unrepresentable` | found a column type, or a field type, that no storage describes; the field is left out. A new shape has one such item for a relation's columns of one type, with the columns in `related`. Or found a relation whose columns the input does not state; it writes no entry |
+| `source_null_unproven` | wrote a field that is not `None` over a column the catalog does not prove not null; a dbt catalog proves none |
+| `source_key_unproven` | found no valid key of the catalog among a shape key's columns, or left a key out of a new shape; or the input states no key, or may leave out rows that a key does not cover |
 | `source_collation_mismatch` | wrote the target's binary collation for a Text column with another collation |
 | `source_domain_unproven` | wrote a range or length that is the storage's widest, or a `bool01` or `finite_float` domain the column type does not enforce |
-| `premise_unproven` | wrote a premise, a promise about the rows or the session |
-| `relationship_unproven` | wrote a relationship whose foreign key does not hold for every row, or wrote none for a foreign key that leaves the module |
+| `premise_unproven` | wrote a premise, a promise about the rows or the session; or a dbt test as a promise, or found dbt tests that it does not read as one, or wrote the columns of a file as those of all data under its name |
+| `relationship_unproven` | wrote a relationship whose foreign key does not hold for every row, or that a dbt test or a query's join states; or wrote none for a foreign key that leaves the module, a join that names no one parent or columns whose types Pietto does not compare |
 
 ## Check
 
@@ -233,6 +372,6 @@ The `errors` of both documents are CLI error objects
 own kinds, `emission_contract_read`, `emission_contract_schema` and
 `emission_selector` for the contract, `output_path` and `output_write` for
 `--write`, and `snapshot_format_mismatch`, `snapshot_dialect_mismatch`,
-`snapshot_limit_exceeded`, `draft_input_mismatch` and
-`draft_relation_conflict`. A project that does not check prints its
+`snapshot_limit_exceeded`, `draft_input_not_admitted`, `draft_input_mismatch`
+and `draft_relation_conflict`. A project that does not check prints its
 diagnostics. Both cases exit 2.

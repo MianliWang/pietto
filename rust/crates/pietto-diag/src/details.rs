@@ -248,6 +248,10 @@ pub const WORDS: &[Word] = &[
     word("count_distinct_tuple_not_admitted", &["PIE-B1003"], &[]),
     word("date_out_of_range", &[], &["PIE-R3003"]),
     word("date_trunc_unit_not_admitted", &["PIE-B1003"], &[]),
+    Word {
+        reports: &["contract"],
+        ..word("ddl_statement_not_admitted", &[], &[])
+    },
     word("deadline_limit_exceeded", &[], &["PIE-R3001"]),
     word("decimal_aggregate_range_proof_missing", &["PIE-B1004"], &[]),
     word(

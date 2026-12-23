@@ -23,6 +23,7 @@ use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_cli_text::_output_file::{is_owned_by_another_user, is_read_only, open_replacement};
 use pietto_cli_text::_terminal_text::_escapes;
 use pietto_cli_text::cli_json::{self, CliError, OutputStatus};
+pub use pietto_contract::columnar::{ColumnSchema, Format};
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, path_str};
 use pietto_emit::_project::project_sql_emission_cli::{add_set_argument, settings, settings_error};
 use pietto_ir::ir::model::{FileRelationsIR, StaticValue};
@@ -3418,6 +3419,16 @@ pub struct Shell {
     pub columns: i64,
     pub version: String,
     pub python: pietto_argparse::Version,
+    /// The files of a [`ShellEnd::Contract`], read; empty on the command's first run.
+    pub schemas: Vec<FileSchema>,
+}
+
+/// The schema of an Arrow or Parquet file of `pietto contract draft --from`, or what refuses it.
+#[derive(Clone, Debug)]
+pub struct FileSchema {
+    /// `--from`, as [`ShellEnd::Contract`] gave it.
+    pub path: String,
+    pub columns: Result<Vec<ColumnSchema>, String>,
 }
 
 /// One write of [`_main`] under [`run_in_shell`], in order: stdout text (Python writes it to
@@ -3441,6 +3452,10 @@ pub enum ShellEnd {
     Note(String),
     /// `pietto fetch`: the shell runs the request through pietto-fetch (Phase84).
     Fetch(FetchRequest),
+    /// `pietto contract draft --from` Arrow or Parquet files, whose readers no compile crate
+    /// reaches: the shell reads their schemas and runs the command again with them as
+    /// [`Shell::schemas`].
+    Contract(Vec<(String, Format)>),
 }
 
 /// `pietto fetch --project DIR [--from LOCATION ...] [--ca-file FILE] [--sources]`, as
@@ -3466,6 +3481,27 @@ std::thread_local! {
     static LSP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `pietto fetch` request [`_main`] reached under [`run_in_shell`].
     static FETCH: std::cell::RefCell<Option<FetchRequest>> = const { std::cell::RefCell::new(None) };
+    /// The files whose schemas `pietto contract draft` asked for under [`run_in_shell`].
+    static CONTRACT: std::cell::RefCell<Vec<(String, Format)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the native shell must read the schemas of `files` first and run the command again.
+fn _await_schemas(files: Vec<(String, Format)>) -> bool {
+    let waits = !files.is_empty()
+        && SHELL.with_borrow(|shell| shell.as_ref().is_some_and(|s| s.schemas.is_empty()));
+    if waits {
+        CONTRACT.set(files);
+    }
+    waits
+}
+
+/// The schema of the file `path` as the native shell read it; None without a shell.
+fn _file_schema(path: &str) -> Option<Result<Vec<ColumnSchema>, String>> {
+    SHELL.with_borrow(|shell| {
+        let read = &shell.as_ref()?.schemas;
+        let file = read.iter().find(|file| file.path == path)?;
+        Some(file.columns.clone())
+    })
 }
 
 /// Records `chunk()` when [`run_in_shell`] collects this thread's writes; false otherwise.
@@ -3488,6 +3524,7 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
             CHUNKS.set(None);
             LSP.set(false);
             FETCH.set(None);
+            CONTRACT.set(Vec::new());
         }
     }
     let _restore = Restore;
@@ -3498,6 +3535,9 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
         Ok(_) if LSP.get() => ShellEnd::Lsp,
         Ok(_) if FETCH.with_borrow(Option::is_some) => {
             ShellEnd::Fetch(FETCH.take().expect("a fetch request"))
+        }
+        Ok(_) if CONTRACT.with_borrow(|files| !files.is_empty()) => {
+            ShellEnd::Contract(CONTRACT.take())
         }
         Ok(code) => ShellEnd::Exit(code),
         Err(error) => ShellEnd::Note(error.note.unwrap_or_else(|| ENCODE_ERROR.to_owned())),

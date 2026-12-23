@@ -77,7 +77,9 @@ const POSTGRES: &str = r"SELECT pg_catalog.json_build_object(
         FROM pg_catalog.pg_constraint k
         LEFT JOIN pg_catalog.pg_class fc ON fc.oid = k.confrelid
         LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
-        WHERE k.conrelid = c.oid AND k.contype IN ('p', 'u', 'f')), '[]'::pg_catalog.json),
+        WHERE k.conrelid = c.oid AND k.contype IN ('p', 'u', 'f')
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint w
+                          WHERE w.oid = k.conparentid AND w.conrelid = k.conrelid)), '[]'::pg_catalog.json),
       'unique_indexes', COALESCE((
         SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
           'name', ic.relname, 'valid', i.indisvalid, 'partial', i.indpred IS NOT NULL,

@@ -1,13 +1,16 @@
-//! `pietto contract draft`: a complete emission contract proposed from catalog snapshots.
-//! What a snapshot shows is drafted as a fact; what it cannot show is drafted in its safe form
-//! (the storage's full range, a nullable field) or as a promise, and each such member is listed
-//! in the review report. Nothing is guessed and no winner is chosen between two candidates.
+//! `pietto contract draft`: a complete emission contract proposed from catalog snapshots or from
+//! files that state a part of what a snapshot does (schema dumps, dbt artifacts, Arrow and
+//! Parquet schemas). What an input shows is drafted as a fact; what it cannot show is drafted in
+//! its safe form (the storage's full range, a nullable field) or as a promise, and each such
+//! member is listed in the review report. Nothing is guessed and no winner is chosen between two
+//! candidates.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 
+use crate::inventory::Reads;
 use crate::project::{Contract, Project, ProjectSource, object, release, scan, selector, string};
 use crate::snapshot::{Column, ForeignKey, Relation, RelationKind, Snapshot};
 use crate::types::{
@@ -170,14 +173,51 @@ pub struct Draft {
     pub review: Vec<Item>,
 }
 
-/// One snapshot of several `--from` files: every relation once, and the same server.
+/// Whether a draft takes the same from both: a dump and a snapshot of one relation can spell a
+/// type differently, list its keys in another order and not say the names of the foreign keys that
+/// a partition has from its table. A column that no storage describes is left out, so its
+/// collation says nothing.
+fn agree(one: &Relation, other: &Relation) -> bool {
+    let columns = |relation: &Relation| -> Vec<_> {
+        let columns = relation.columns.iter().map(|c| {
+            let storages = storages(c);
+            let collation = c.collation.clone().filter(|_| !storages.is_empty());
+            (c.name.clone(), c.not_null, storages, collation)
+        });
+        columns.collect()
+    };
+    let keys = |relation: &Relation| {
+        let mut keys = relation.keys.clone();
+        keys.sort();
+        keys
+    };
+    let foreign = |relation: &Relation| {
+        let mut keys = relation.foreign_keys.clone();
+        keys.iter_mut().for_each(|k| k.name.clear());
+        keys.sort();
+        keys
+    };
+    (one.kind, &one.unreadable) == (other.kind, &other.unreadable)
+        && columns(one) == columns(other)
+        && keys(one) == keys(other)
+        && foreign(one) == foreign(other)
+}
+
+/// One snapshot of several `--from` files: every relation once, and the same server. An input
+/// that states no server or no columns of a relation leaves them to one that does; a relation
+/// that no input with a server has keeps its database's default collation open.
 ///
 /// # Errors
 /// `draft_input_mismatch` naming both files when they describe one relation or the server
 /// differently.
 pub fn merge(inputs: Vec<(String, Snapshot)>) -> Result<Option<Snapshot>, DraftError> {
     let mut merged: Option<(String, Snapshot)> = None;
+    let mut served: BTreeSet<(String, String)> = BTreeSet::new();
     for (path, snapshot) in inputs {
+        if !snapshot.server.is_empty() {
+            let names = snapshot.relations.iter();
+            served.extend(names.map(|r| (r.namespace.clone(), r.name.clone())));
+        }
         let Some((first, into)) = &mut merged else {
             merged = Some((path, snapshot));
             continue;
@@ -186,16 +226,23 @@ pub fn merge(inputs: Vec<(String, Snapshot)>) -> Result<Option<Snapshot>, DraftE
             kind: "draft_input_mismatch",
             message: format!("{first} and {path} describe {what} differently."),
         };
-        if into.server != snapshot.server {
+        if into.server.is_empty() {
+            into.server = snapshot.server;
+        } else if !snapshot.server.is_empty() && into.server != snapshot.server {
             return Err(mismatch("the server"));
         }
+        into.review.extend(snapshot.review);
+        let known: BTreeMap<_, _> = into
+            .relations
+            .iter()
+            .enumerate()
+            .map(|(i, r)| ((r.namespace.clone(), r.name.clone()), i))
+            .collect();
         for relation in snapshot.relations {
-            match into
-                .relations
-                .iter()
-                .find(|r| r.namespace == relation.namespace && r.name == relation.name)
-            {
-                Some(known) if *known == relation => {}
+            let found = known.get(&(relation.namespace.clone(), relation.name.clone()));
+            match found.and_then(|i| into.relations.get_mut(*i)) {
+                Some(known) if relation.unstated() || agree(known, &relation) => {}
+                Some(known) if known.unstated() => *known = relation,
                 Some(_) => {
                     return Err(mismatch(&format!(
                         "{}.{}",
@@ -208,19 +255,30 @@ pub fn merge(inputs: Vec<(String, Snapshot)>) -> Result<Option<Snapshot>, DraftE
         into.relations
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     }
-    Ok(merged.map(|(_, snapshot)| snapshot))
+    Ok(merged.map(|(_, mut snapshot)| {
+        let postgres = snapshot.dialect == "postgres" && !snapshot.server.is_empty();
+        for relation in &mut snapshot.relations {
+            if postgres && !served.contains(&(relation.namespace.clone(), relation.name.clone())) {
+                for column in &mut relation.columns {
+                    column.collation.take_if(|c| c == "default");
+                }
+            }
+        }
+        snapshot
+    }))
 }
 
 /// Whether two catalog names are one. Relations: PostgreSQL and SQLite exactly (`sqlite_file`
-/// reads only the exact name), MySQL exactly unless the server folds table names, DuckDB ASCII
-/// case-insensitively. Columns: PostgreSQL exactly, the other targets ASCII case-insensitively.
+/// reads only the exact name), MySQL exactly unless the input states a server that folds table
+/// names, DuckDB ASCII case-insensitively. Columns: PostgreSQL exactly, the other targets ASCII
+/// case-insensitively.
 fn same_name(snapshot: &Snapshot, catalog: &str, wanted: &str, table: bool) -> bool {
     let folds = match (snapshot.dialect.as_str(), table) {
         ("postgres", _) | ("sqlite", true) => false,
-        ("mysql", true) => !snapshot
+        ("mysql", true) => snapshot
             .server
             .iter()
-            .any(|(k, v)| k == "lower_case_table_names" && *v == Value::Int(0.into())),
+            .any(|(k, v)| k == "lower_case_table_names" && *v != Value::Int(0.into())),
         _ => true,
     };
     if folds {
@@ -295,11 +353,16 @@ pub fn collation_problem(snapshot: &Snapshot, column: &Column) -> Option<String>
         "mysql" => &["utf8mb4_0900_bin"],
         _ => return None,
     };
-    let declared = column.collation.as_deref().unwrap_or("none");
+    let Some(declared) = column.collation.as_deref() else {
+        return Some("the input does not state the column's collation".to_owned());
+    };
     match snapshot.resolved_collation(declared) {
         Some(resolved) if binary.contains(&resolved) => None,
         Some(resolved) if resolved != declared => Some(format!(
             "the column's collation is {declared}, which is {resolved} in this database"
+        )),
+        None if snapshot.server.is_empty() => Some(format!(
+            "the column's collation is {declared}, which the input does not resolve"
         )),
         _ => Some(format!("the column's collation is {declared}")),
     }
@@ -474,11 +537,11 @@ fn representation(
     (value, notes)
 }
 
-/// The note of a relation the snapshot lacks; a SQLite table whose name differs only in letter
+/// The note of a relation the input lacks; a SQLite table whose name differs only in letter
 /// case is named, since `sqlite_file` reads only the exact name.
 #[must_use]
 pub fn missing_relation(snapshot: &Snapshot, namespace: &str, name: &str) -> String {
-    let mut note = format!("the snapshot has no relation {namespace}.{name}");
+    let mut note = format!("no relation of the input is {namespace}.{name}");
     if snapshot.dialect == "sqlite"
         && let Some(twin) = snapshot
             .relations
@@ -671,7 +734,8 @@ fn entry<'s>(
 /// The draft of `project`'s contract for `snapshot`'s target. `existing` is the contract file
 /// when there is one: its entries stay as they are, but for the sources named in `replace`.
 /// `module` names the new module that declares a shape and source for every relation of the
-/// snapshot that no project source names.
+/// snapshot that no project source names, and for no more of them than `reads`, what the
+/// `--queries` files read.
 ///
 /// # Errors
 /// `draft_relation_conflict` when a connector names two relations or a generated name is no
@@ -682,6 +746,7 @@ pub fn draft(
     existing: Option<&Contract>,
     replace: &[String],
     module: Option<&str>,
+    reads: Option<&Reads>,
 ) -> Result<Draft, DraftError> {
     let dialect = snapshot.dialect.as_str();
     let drafted = |s: &ProjectSource| s.family == Some(dialect);
@@ -698,6 +763,8 @@ pub fn draft(
         });
     }
     let mut review = Vec::new();
+    let mut read: BTreeSet<(String, String)> = BTreeSet::new();
+    let limited = reads.map(|reads| reads.limit(snapshot));
     let mut unmapped = Unmapped::default();
     // Every entry of the contract stays where it is, but those of the replaced sources.
     let mut entries: Vec<(usize, Value)> = existing
@@ -724,7 +791,7 @@ pub fn draft(
             let text = source.relation.as_deref().unwrap_or_default();
             let note = match dialect {
                 "sqlite" => missing_relation(snapshot, "main", text),
-                _ => format!("no snapshot relation is {text}"),
+                _ => format!("no relation of the input is {text}"),
             };
             review.push(Item::new("source_relation_missing", note).of(source));
             continue;
@@ -739,12 +806,15 @@ pub fn draft(
         }
         let (value, items) = entry(snapshot, source, relation, &mut unmapped);
         review.extend(items);
+        read.insert((relation.namespace.clone(), relation.name.clone()));
         entries.push((kept.map_or(usize::MAX, |k| k.position), value));
     }
     // Kept and replaced entries stay where they were; new ones follow in project order.
     entries.sort_by_key(|(position, _)| *position);
     let mut new_module = None;
     if let Some(path) = module {
+        let snapshot = limited.as_ref().unwrap_or(snapshot);
+        review.extend(limited.iter().flat_map(|l| l.review.iter().cloned()));
         let relations: Vec<&Relation> = snapshot
             .relations
             .iter()
@@ -756,6 +826,7 @@ pub fn draft(
         for (source, relation) in &sources {
             let (value, items) = entry(snapshot, source, relation, &mut unmapped);
             review.extend(items);
+            read.insert((relation.namespace.clone(), relation.name.clone()));
             entries.push((usize::MAX, value));
         }
         new_module = Some((path.to_owned(), text));
@@ -782,6 +853,14 @@ pub fn draft(
             .collect(),
     };
     unmapped.list(&mut review);
+    // What the input itself leaves open, but for the relations the draft does not read.
+    review.extend(
+        snapshot
+            .review
+            .iter()
+            .filter(|item| item.relation.as_ref().is_none_or(|r| read.contains(r)))
+            .cloned(),
+    );
     let contract = object([
         ("format", string("pietto.emission-contract.v1")),
         (
@@ -864,19 +943,16 @@ fn module_source<'s>(
         let mut lines = Vec::new();
         let mut fields = Vec::new();
         let mut members = BTreeSet::new();
+        // The columns of each type that no storage describes, one item for each type.
+        let mut left: Vec<(&str, Vec<String>)> = Vec::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
         for column in &relation.columns {
             let Some((storage, logical)) = storages(column).into_iter().next() else {
-                review.push(
-                    Item::new(
-                        "source_column_unrepresentable",
-                        format!(
-                            "no {dialect} storage describes {}; the shape leaves it out",
-                            column.type_text
-                        ),
-                    )
-                    .at(relation)
-                    .field(None, Some(&column.name)),
-                );
+                let at = *places.entry(&column.type_text).or_insert(left.len());
+                if at == left.len() {
+                    left.push((&column.type_text, Vec::new()));
+                }
+                left[at].1.push(column.name.clone());
                 continue;
             };
             let _ = storage;
@@ -894,6 +970,22 @@ fn module_source<'s>(
                 nullable,
             });
         }
+        for (type_text, columns) in left {
+            let what = format!("no {dialect} storage describes {type_text}; the shape leaves");
+            review.push(match &columns[..] {
+                [column] => Item::new("source_column_unrepresentable", format!("{what} it out"))
+                    .at(relation)
+                    .field(None, Some(column)),
+                _ => Item {
+                    related: columns,
+                    ..Item::new(
+                        "source_column_unrepresentable",
+                        format!("{what} out the related columns"),
+                    )
+                    .at(relation)
+                },
+            });
+        }
         if fields.is_empty() {
             // A shape needs a field.
             review.push(
@@ -909,6 +1001,7 @@ fn module_source<'s>(
             continue;
         }
         let mut keys = Vec::new();
+        let own_names: BTreeSet<&str> = relation.keys.iter().map(|k| k.name.as_str()).collect();
         for key in &relation.keys {
             let drafted = key
                 .columns
@@ -925,11 +1018,20 @@ fn module_source<'s>(
                 );
                 continue;
             }
-            let name = if key.kind == crate::snapshot::KeyKind::Primary {
+            let mut name = if key.kind == crate::snapshot::KeyKind::Primary {
                 format!("{}_key", relation.name)
             } else {
                 key.name.clone()
             };
+            // MySQL names the key of a UNIQUE column after the column.
+            if !pietto_name(&name) || members.contains(&name) {
+                let base = format!("{}_key", key.columns.join("_"));
+                let free = |n: &String| !members.contains(n) && !own_names.contains(n.as_str());
+                name = std::iter::once(base.clone())
+                    .chain((2..).map(|n| format!("{base}_{n}")))
+                    .find(free)
+                    .unwrap_or(base);
+            }
             ok &= pietto_name(&name) && members.insert(name.clone());
             lines.push(format!("    {name} = unique({})", key.columns.join(", ")));
             keys.push(crate::project::ShapeKey {
@@ -1035,6 +1137,29 @@ fn module_source<'s>(
                 );
                 continue;
             }
+            let logical = |source: &ProjectSource, name: &String| {
+                let field = source.fields.iter().find(|f| f.name == *name);
+                field.and_then(|f| f.logical)
+            };
+            let unlike = key.columns.iter().zip(&referenced).find_map(|(c, p)| {
+                let (a, b) = (logical(source, c)?, logical(parent_source, p)?);
+                (!a.compares(b))
+                    .then(|| format!("{c}, which is {}, to {p}, which is {}", a.text(), b.text()))
+            });
+            if let Some(unlike) = unlike {
+                review.push(
+                    Item::new(
+                        "relationship_unproven",
+                        format!(
+                            "{} joins {unlike}, and Pietto does not compare the two; no \
+                             relationship is written",
+                            key.name
+                        ),
+                    )
+                    .at(relation),
+                );
+                continue;
+            }
             if let Some(why) = key.unproven {
                 review.push(
                     Item::new(
@@ -1107,9 +1232,7 @@ fn module_source<'s>(
             }
         )));
     }
-    text.push_str(
-        "# Drafted by pietto contract draft from a catalog snapshot; review before use.\n",
-    );
+    text.push_str("# Drafted by pietto contract draft; review before use.\n");
     let mut exports = Vec::new();
     for (_, shape, _, source) in &shapes {
         exports.push(format!("shape {shape}"));
@@ -1144,10 +1267,23 @@ fn module_source<'s>(
     for (_, line) in &relationships {
         text.push_str(&format!("\n{line}\n"));
     }
-    let formatted = pietto_syntax::source_format::format_source(&text, None)
-        .ok()
-        .and_then(|result| result.source)
-        .ok_or_else(|| conflict(format!("The module drafted for {path} does not parse.")))?;
+    // The parser says which of its limits a module of too many relations passes.
+    let formatted = match pietto_syntax::source_format::format_source(&text, None) {
+        Ok(result) => result.source.ok_or_else(|| {
+            let first = result.diagnostics.first();
+            let text = first.and_then(|d| d.message.as_str());
+            text.unwrap_or_default().to_owned()
+        }),
+        Err(error) => Err(error.to_string()),
+    }
+    .map_err(|why| DraftError {
+        kind: "draft_input_not_admitted",
+        message: format!(
+            "{} relations do not fit in the module {path}: {why} Limit it with --queries, or \
+             draft from fewer relations.",
+            shapes.len()
+        ),
+    })?;
     Ok((
         formatted,
         shapes

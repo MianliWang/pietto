@@ -50,6 +50,8 @@ def test_the_query_reads_every_schema_but_the_servers_own(dialect: str, own: str
     assert run.text.startswith("SELECT ") and run.text.endswith(";\n")
     assert "'pietto.catalog-snapshot.v1'" in run.text and f"'{dialect}'" in run.text
     assert own in run.text
+    # PostgreSQL lists a foreign key to a partitioned table once more for each partition.
+    assert ("w.oid = k.conparentid" in run.text) == (dialect == "postgres")
 
 
 def test_schema_names_are_each_targets_literals():
@@ -119,7 +121,7 @@ def test_documents_and_exit_codes(tmp_path: Path):
     assert none.json["errors"] == [
         {
             "kind": "usage",
-            "message": "Name at least one snapshot with --from.",
+            "message": "Name at least one input with --from.",
             "path": None,
         }
     ]

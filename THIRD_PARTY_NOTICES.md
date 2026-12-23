@@ -134,7 +134,7 @@ runtime rows say which platform each applies to.
 
 | Material | How it is in the extension | License | License text |
 | --- | --- | --- | --- |
-| Rust crates from crates.io, and the `duckdb` crate vendored in `rust/vendor/duckdb` | The crates that `pietto-native` links on the four targets; build scripts and procedural macros run only at build time and are not listed. `scripts/gen_native_notices.py` generates the list from `rust/Cargo.lock`, with each crate's license expression, the targets that link it and its license files. `aws-lc-sys` compiles AWS-LC, with code from BoringSSL, OpenSSL and the other projects that its license file lists, public-domain Keccak and AES reference code among them; that file covers it. | Per crate; each is MIT, Apache-2.0, BSD, ISC, Unicode or Zlib, or offers one of them | `LICENSES/Rust-crates.txt`. It marks the crates whose package has no license file: for Apache-2.0 the text is `LICENSES/Apache-2.0.txt`, and the vendored `duckdb` crate is MIT, from the same project as `libduckdb-sys`, whose license file it lists |
+| Rust crates from crates.io, and the `duckdb` crate vendored in `rust/vendor/duckdb` | The crates that `pietto-native` links on the four targets; build scripts and procedural macros run only at build time and are not listed. `scripts/gen_native_notices.py` generates the list from `rust/Cargo.lock`, with each crate's license expression, the targets that link it and its license files. `aws-lc-sys` compiles AWS-LC, with code from BoringSSL, OpenSSL and the other projects that its license file lists, public-domain Keccak and AES reference code among them; that file covers it. `sqlparser` 0.64.0, which reads the `--queries` files of `pietto contract draft`, includes software developed at The Apache Software Foundation (http://www.apache.org/); the list repeats its `NOTICE.TXT`. | Per crate; each is MIT, Apache-2.0, BSD, ISC, Unicode or Zlib, or offers one of them | `LICENSES/Rust-crates.txt`. It marks the crates whose package has no license file: for Apache-2.0 the text is `LICENSES/Apache-2.0.txt`, and the vendored `duckdb` crate is MIT, from the same project as `libduckdb-sys`, whose license file it lists |
 | The Rust standard library, Rust 1.100.0 | `std`, `core` and `alloc` and the crates they depend on, in every Rust binary | MIT OR Apache-2.0, and its dependencies' licenses | `LICENSES/Rust-1.100.0-COPYRIGHT-library.html`, the notices file that the Rust toolchain ships as `share/doc/rust/COPYRIGHT-library.html` |
 | SQLite 3.53.1 | Compiled from the amalgamation that `libsqlite3-sys` 0.38.0 bundles | Public domain | No text is required |
 | DuckDB v2.0.1 (commit `8d78114e90a53823803660bf821f6073ac87da8c`), with the `core_functions`, `icu`, `json` and `parquet` extensions | Compiled from the `duckdb.tar.gz` that `libduckdb-sys` 1.20001.0 ships, which carries no license file; the texts below are the upstream files at that commit, or the line ranges of its sources that `LICENSES/SOURCES.md` names | MIT | `LICENSES/DuckDB-2.0.1/duckdb-LICENSE` |
@@ -192,8 +192,9 @@ code. No wheel contains it.
 
 The source-only Linux review workspace has a separate Cargo lock. Its
 [dependency inventory and Apache notice](tools/pietto-review/DEPENDENCIES.md)
-cover `sqlparser` and explain how to inspect its full dependency graph.
-Neither the review binaries nor `sqlparser` are in the wheel.
+explain how to inspect its full dependency graph. The review binaries are in
+no wheel. `sqlparser`, which they share with `pietto contract draft`, is:
+[Native wheels](#native-wheels) covers it.
 
 | Material | Location | Upstream | License text |
 | --- | --- | --- | --- |

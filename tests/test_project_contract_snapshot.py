@@ -74,7 +74,7 @@ def test_another_document_is_refused(tmp_path: Path, change):
         ),
         ("[" * 40 + "]" * 40, "snapshot_format_mismatch"),
         ("\ufeff{}", "snapshot_format_mismatch"),
-        ("not json", "snapshot_format_mismatch"),
+        ("not json", "draft_input_not_admitted"),
         (" " * (16 * 1024 * 1024 + 1), "snapshot_limit_exceeded"),
     ],
     ids=["repeated", "fraction", "nested", "bom", "text", "large"],

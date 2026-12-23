@@ -119,7 +119,7 @@ even for a VERIFIED result. The report does not connect to the database.
 | [Rewrite eligible SQL](language.md#rewrite-rules) | PostgreSQL project emission only. The opt-in `--rewrite-rules v1` covers guarded NOT EXISTS reads and removal of redundant DISTINCT after proof. The default is `off`. |
 | [Export Cube YAML](spec/cube-export-v1.md) | `export-cube` writes a PostgreSQL model to stdout. Map every source field in declaration order, even with `--kind source`. Use `--time-dimensions` for calendar grouping. |
 | [Export dbt models](spec/dbt-export-v1.md) | `export-dbt` writes selected VERIFIED PostgreSQL tables and queries to a new package directory. Add `--model-checks` for dependencies and column tests. Run dbt separately. |
-| [Draft and check contracts offline](spec/contract-snapshot-v1.md) | `pietto contract snapshot-query` prints a read-only catalog query that you run with your own client; `pietto contract draft` drafts an emission contract from its result, listing each promise for review, and `pietto contract check` reports drift. Pietto never connects. |
+| [Draft and check contracts offline](spec/contract-snapshot-v1.md) | `pietto contract snapshot-query` prints a read-only catalog query that you run with your own client; `pietto contract draft` drafts an emission contract from its result, or from a schema dump, dbt artifacts or an Arrow or Parquet file, listing each promise for review, and `pietto contract check` reports drift. Pietto never connects. |
 | [Review legacy SQL](../tools/pietto-review/README.md) | Separately built tools include [schema drafts](../tools/pietto-review/DRAFT.md), SQL migration and a local MCP server. The installed `pietto migrate` command takes Pietto source. |
 
 ### Reading the tables

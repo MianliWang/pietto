@@ -1602,6 +1602,14 @@ pietto contract draft --project . --dialect postgres --from catalog.json \
 
 The draft's `review` list names every member it could not take from the
 catalog; [offline contracts](spec/contract-snapshot-v1.md) give the rules.
+Without access to the database, `--from` also takes a schema dump
+(`pg_dump --schema-only`, `mysqldump --no-data --databases`, DuckDB's
+`EXPORT DATABASE`, sqlite3's `.schema`), dbt's `manifest.json` with
+`catalog.json` and, for DuckDB, an Arrow IPC or Parquet file, which
+[state less](spec/contract-snapshot-v1.md#other-inputs); the review lists
+what each leaves open. With `--module`, `--queries queries.sql` declares only
+the tables and columns that your existing SELECT statements read, with a
+relationship for each join on a key.
 `pietto contract check --project . --emission-contract contract.json
 --against catalog.json` later reports where the database has drifted from
 the contract, such as a renamed column. A contract may also be written by

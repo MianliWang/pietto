@@ -250,6 +250,7 @@ dependencies = [
  "pietto-semantic",
  "pietto-syntax",
  "pyvalue",
+ "sqlparser",
 ]
 
 [[package]]

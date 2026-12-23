@@ -3801,3 +3801,20 @@ were right.
   where the earlier rows were right (25 pairs of a statement and its tables);
   1.7, 0.8 and 0.4 seconds for three that had not ended in 8 seconds; the first ten
   rows of an asof JOIN by an index 0.43 seconds instead of 8 milliseconds.
+
+## SQL parser in the compiler, 2026-12-22
+
+- Admit `sqlparser` 0.64.0 with only its `std` feature, and its one
+  dependency `log` 0.4.35, to `pietto-contract` under the standing
+  dependency policy (PL.120 (11)). The owner approved it in the wheel with
+  question Q13 of the lead's decision sheet of 2026-12-20 (`DECISIONS-v2`),
+  as recommended. It reads the `--queries` files of
+  `pietto contract draft` and nothing else: no other compile crate and no
+  runtime crate depends on it.
+- Both crates passed the socket review that `COMPILE_REACH` in
+  `scripts/crate_graph.py` asks of a crate which compiler code links:
+  neither opens a socket, a file or a process. `sqlparser` forbids `unsafe`.
+- Pietto's own reader, not `sqlparser`, reads schema dumps. Release 0.64.0
+  refuses statements that `pg_dump` 18 writes for ordinary tables, such as
+  `NOT NULL ... NO INHERIT` and `ALTER INDEX ... ATTACH PARTITION`, and
+  drops some words without an error.

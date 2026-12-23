@@ -17,6 +17,9 @@ pietto-qbir = { path = "../pietto-qbir" }
 pietto-semantic = { path = "../pietto-semantic" }
 pietto-syntax = { path = "../pietto-syntax" }
 pyvalue = { path = "../pyvalue" }
+# The queries of `--queries` (Q13): the parser only, `std` its one feature. Its
+# socket review admits it and its one dependency, log, to COMPILE_REACH of scripts/crate_graph.py.
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The routes' own type rules, which `types` is tested against.

@@ -13,6 +13,7 @@
 //! reply. An interrupt goes straight to the engine and is recorded for the
 //! open reader.
 
+mod parquet;
 mod session;
 
 use std::sync::Arc;
@@ -32,6 +33,7 @@ use pyvalue::decimal::DecimalValue;
 use pyvalue::{PyInt, PyStr};
 
 use crate::value::{Tz, Value, from_ordinal};
+pub use parquet::{confined, parquet_columns};
 use session::{Reply, Request};
 
 /// An error as the Python package raises it: `type(error).__name__` and its

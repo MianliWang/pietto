@@ -1,6 +1,7 @@
 //! `pietto contract snapshot-query | draft | check`: emission contracts written and checked
 //! offline. Pietto runs no query: the user's own client runs the printed catalog query, and
-//! the commands read only the files they are given and the project.
+//! the commands read only the files they are given and the project. The native shell reads the
+//! schemas of Arrow and Parquet files for `draft`.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read as _, Write as _};
@@ -11,7 +12,8 @@ use pietto_argparse::argparse::{Arg, ArgumentParser, Value as ArgValue};
 use pietto_cli_text::cli_json::{
     diagnostic_to_json_dict, json_object, json_opt_str, json_str, render_json_document,
 };
-use pietto_contract::{catalog, check, draft, project, snapshot};
+use pietto_contract::columnar::{self, Format};
+use pietto_contract::{catalog, check, dbt, draft, dump, inventory, project, snapshot};
 use pietto_diag::errors::Diagnostic;
 use pietto_emit::_project::project_sql_emission::EmissionOutcome;
 use pyvalue::PyStr;
@@ -28,7 +30,7 @@ const DIALECTS: &[&str] = &["postgres", "mysql", "duckdb", "sqlite"];
 pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
     let Some(group) = parser.add_parser(
         "contract",
-        Some("draft and check emission contracts offline from catalog snapshots"),
+        Some("draft and check emission contracts offline from catalog snapshots or schema files"),
     ) else {
         return;
     };
@@ -56,7 +58,7 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
     }
     if let Some(draft) = group.add_parser(
         "draft",
-        Some("print a draft emission contract for a project's sources from catalog snapshots"),
+        Some("print a draft emission contract for a project's sources from files that state their schema"),
     ) {
         draft.add_argument(
             Arg::option(&["--project"])
@@ -71,7 +73,14 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .append()
                 .default(Some(ArgValue::List(Vec::new())))
                 .metavar("FILE")
-                .help("a catalog snapshot; repeatable"),
+                .help("a catalog snapshot, a schema dump of --dialect, dbt's manifest.json and catalog.json (name both) or, for duckdb, an Arrow IPC or Parquet file; repeatable"),
+        );
+        draft.add_argument(
+            Arg::option(&["--queries"])
+                .append()
+                .default(Some(ArgValue::List(Vec::new())))
+                .metavar("FILE")
+                .help("SELECT statements of --dialect: --module declares only the columns they read, and a relationship for each join on a key; repeatable"),
         );
         draft.add_argument(
             Arg::option(&["--emission-contract"])
@@ -258,6 +267,100 @@ fn read_snapshot(path: &str, dialect: Option<&str>) -> Result<snapshot::Snapshot
         .map_err(|error| Failure::new(error.kind(), error.message(), Some(path)))
 }
 
+/// The format of an Arrow or Parquet file; None for any other file.
+fn columnar_format(path: &str) -> Option<Format> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut head = [0; columnar::MAGIC_BYTES];
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_exact(&mut head).ok()?;
+    columnar::format(&head)
+}
+
+/// The schema of an Arrow or Parquet file as the native shell read it.
+fn read_columnar(path: &str, dialect: &str) -> Result<snapshot::Snapshot, Failure> {
+    let refused = |message: String| Failure::new("draft_input_not_admitted", message, Some(path));
+    if dialect != "duckdb" {
+        return Err(refused(format!(
+            "An Arrow or Parquet file drafts a contract for duckdb; --dialect is {dialect}."
+        )));
+    }
+    let columns = super::_file_schema(path)
+        .unwrap_or_else(|| {
+            Err("Reading an Arrow or Parquet file needs the pietto package's native shell.".into())
+        })
+        .map_err(refused)?;
+    columnar::read_columns(path, &columns).map_err(|e| Failure::new(e.kind, e.message, Some(path)))
+}
+
+/// The `--from` files, each recognized by its content, as snapshots with their paths.
+fn read_inputs(
+    args: &Namespace,
+    dialect: &str,
+) -> Result<Vec<(String, snapshot::Snapshot)>, Failure> {
+    let mut inputs = Vec::new();
+    let mut artifacts = Vec::new();
+    for from in ns_list(args, "from") {
+        let path = text_of(&path_of(&from), "--from")?;
+        if columnar_format(&path).is_some() {
+            let read = read_columnar(&path, dialect)?;
+            inputs.push((path, read));
+            continue;
+        }
+        let data = read_input(&path, snapshot::MAX_BYTES)?;
+        let first = data
+            .strip_prefix("\u{feff}".as_bytes())
+            .unwrap_or(&data)
+            .iter()
+            .find(|b| !b.is_ascii_whitespace());
+        if !matches!(first, Some(b'{' | b'[')) {
+            let read = dump::read_dump(&data, dialect)
+                .map_err(|e| Failure::new(e.kind, e.message, Some(&path)))?;
+            inputs.push((path, read));
+        } else if dbt::recognized(&data) {
+            artifacts.push((path, data));
+        } else {
+            let read = snapshot::read_snapshot(&data, Some(dialect))
+                .map_err(|e| Failure::new(e.kind(), e.message(), Some(&path)))?;
+            inputs.push((path, read));
+        }
+    }
+    if !artifacts.is_empty() {
+        let read = dbt::read_artifacts(&artifacts, dialect)
+            .map_err(|e| Failure::new(e.kind, e.message, None))?;
+        let paths: Vec<String> = artifacts.into_iter().map(|(path, _)| path).collect();
+        inputs.push((paths.join(" with "), read));
+    }
+    Ok(inputs)
+}
+
+/// What the `--queries` files read of `snapshot`.
+fn read_queries(
+    args: &Namespace,
+    snapshot: &snapshot::Snapshot,
+) -> Result<Option<inventory::Reads>, Failure> {
+    let mut files = Vec::new();
+    for file in ns_list(args, "queries") {
+        let path = text_of(&path_of(&file), "--queries")?;
+        let data = read_input(&path, inventory::MAX_BYTES)?;
+        files.push((path, data));
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    if ns_str(args, "module").is_none() {
+        return Err(Failure::new(
+            "usage",
+            "--queries limits what a new module declares; name the module with --module.",
+            None,
+        ));
+    }
+    inventory::read_queries(&files, snapshot)
+        .map(Some)
+        .map_err(|e| Failure::new(e.kind, e.message, None))
+}
+
 /// A normalized project-relative path, as `_read_contract` admits one.
 fn relative(text: &str, option: &str) -> Result<PathBuf, Failure> {
     let parts: Vec<&str> = text.split('/').collect();
@@ -378,6 +481,19 @@ fn run_draft(args: &Namespace) -> Out<i64> {
     let dialect = ns_str(args, "dialect")
         .and_then(|d| d.as_str().map(str::to_owned))
         .unwrap_or_default();
+    if dialect == "duckdb" {
+        let files = ns_list(args, "from")
+            .iter()
+            .filter_map(|from| {
+                let path = path_of(from).as_str()?.to_owned();
+                let format = columnar_format(&path)?;
+                Some((path, format))
+            })
+            .collect();
+        if super::_await_schemas(files) {
+            return Ok(0);
+        }
+    }
     let result = drafted(args, &dialect);
     let (code, drafted, stop) = match result {
         Ok(drafted) => (0, Some(drafted), None),
@@ -458,19 +574,10 @@ fn drafted(args: &Namespace, dialect: &str) -> Result<Drafted, Stop> {
         }
         None => None,
     };
-    let froms = ns_list(args, "from");
-    if froms.is_empty() {
-        return Err(Failure::new("usage", "Name at least one snapshot with --from.", None).into());
-    }
-    let mut inputs = Vec::new();
-    for from in &froms {
-        let path = text_of(&path_of(from), "--from")?;
-        let snapshot = read_snapshot(&path, Some(dialect))?;
-        inputs.push((path, snapshot));
-    }
-    let merged = draft::merge(inputs)
+    let merged = draft::merge(read_inputs(args, dialect)?)
         .map_err(|e| Failure::new(e.kind, e.message, None))?
-        .ok_or_else(|| Failure::new("usage", "Name at least one snapshot with --from.", None))?;
+        .ok_or_else(|| Failure::new("usage", "Name at least one input with --from.", None))?;
+    let reads = read_queries(args, &merged)?;
     let contract_path = root.join(&contract_relative);
     let exists = contract_path.symlink_metadata().is_ok();
     let contract_arg = PyStr::from(contract_text.as_str());
@@ -493,6 +600,7 @@ fn drafted(args: &Namespace, dialect: &str) -> Result<Drafted, Stop> {
         existing.as_ref(),
         &replace,
         module.as_deref(),
+        reads.as_ref(),
     )
     .map_err(|e| Failure::new(e.kind, e.message, None))?;
     let mut written = Vec::new();

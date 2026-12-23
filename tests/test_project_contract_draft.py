@@ -512,18 +512,18 @@ def test_a_foreign_key_of_a_parent_of_inheritance_children_is_reviewed(tmp_path:
 
 
 def test_a_parent_spelled_in_two_letter_cases_is_one_parent(tmp_path: Path):
-    def cased(column: str):
+    def cased(column: str, parent: str):
         def change(document: dict) -> None:
             only(("main", "edge"), ("main", "textpk"))(document)
             keys = contract.relation(document, "main", "textpk")["foreign_keys"]
-            # The fixture's REFERENCES Edge beside a REFERENCES edge (k): SQLite resolves both.
+            # The fixture's REFERENCES Edge beside a REFERENCES edge: SQLite resolves both.
             other = next(k for k in keys if k["column"] == "other")
-            other.update(column=column, references={"name": "edge", "column": "k"})
+            other.update(column=column, references={"name": "edge", "column": parent})
 
         return change
 
     root = cli.project(tmp_path, {"main.pietto": "shape Z:\n    z: Int\n"})
-    snapshot = contract.write_snapshot(tmp_path, "sqlite", cased("other"))
+    snapshot = contract.write_snapshot(tmp_path, "sqlite", cased("other", "k"))
     run = contract.draft(
         root, "sqlite", "--from", snapshot, "--module", "lite.pietto", "--write"
     )
@@ -540,7 +540,7 @@ def test_a_parent_spelled_in_two_letter_cases_is_one_parent(tmp_path: Path):
     ) in source
     # Two keys over one column take one name, which no separate module can part.
     same = contract.write_snapshot(
-        tmp_path, "sqlite", cased("parent"), name="same.json"
+        tmp_path, "sqlite", cased("parent", "id"), name="same.json"
     )
     other = cli.project(tmp_path / "same", {"main.pietto": "shape Z:\n    z: Int\n"})
     refused = contract.draft(other, "sqlite", "--from", same, "--module", "same.pietto")
@@ -549,6 +549,36 @@ def test_a_parent_spelled_in_two_letter_cases_is_one_parent(tmp_path: Path):
         "Two generated declarations would take one name: TextpkEdgeParent for "
         "main.textpk. Declare them by hand.",
     )
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "sqlite"])
+def test_a_constraint_may_spell_its_columns_in_another_letter_case(
+    tmp_path: Path, dialect: str
+):
+    def spelled(document: dict) -> None:
+        only(("main", "region"), ("main", "nation"))(document)
+        nation = contract.relation(document, "main", "nation")
+        # DuckDB reports every column as the constraint does, and SQLite the referenced ones.
+        if dialect == "sqlite":
+            to = {"name": "Region", "column": "R_REGIONKEY"}
+            key = {"id": 0, "position": 0, "column": "n_regionkey", "references": to}
+            nation["foreign_keys"] = [key]
+            return
+        for table in document["relations"]:
+            for key in table["constraints"]:
+                key["columns"] = [column.upper() for column in key["columns"]]
+        to = {"name": "Region", "columns": ["R_REGIONKEY"]}
+        key = {"name": "fk", "type": "FOREIGN KEY", "columns": ["N_REGIONKEY"]}
+        nation["constraints"].append({**key, "references": to})
+
+    root = cli.project(tmp_path, {"main.pietto": "shape Z:\n    z: Int\n"})
+    snapshot = contract.write_snapshot(tmp_path, dialect, spelled)
+    run = contract.draft(root, dialect, "--from", snapshot, "--module", "new.pietto")
+    assert run.code == 0, run.json["errors"]
+    source = run.json["module"]["source"]
+    assert "    nation_key = unique(n_nationkey)\n" in source
+    assert "    region_key = unique(r_regionkey)\n" in source
+    assert "child.n_regionkey == parent.r_regionkey\n" in source
 
 
 SQLITE_SOURCES = """shape S:
@@ -584,7 +614,7 @@ def test_sqlite_file_reads_only_plain_strict_tables(tmp_path: Path):
         (
             "source_relation_missing",
             "upper",
-            "the snapshot has no relation main.EDGE; main.edge differs only in letter "
+            "no relation of the input is main.EDGE; main.edge differs only in letter "
             "case, and sqlite_file reads only the exact name",
         ),
         (

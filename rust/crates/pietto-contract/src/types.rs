@@ -50,6 +50,21 @@ pub enum Logical {
 }
 
 impl Logical {
+    /// Whether `==` compares a column of each type, as `pietto check` decides it.
+    #[must_use]
+    pub fn compares(self, other: Self) -> bool {
+        let class = |one| match one {
+            Self::Int | Self::Decimal(..) | Self::Float => 0,
+            Self::Timestamp | Self::Date => 1,
+            Self::Bool => 2,
+            Self::Text => 3,
+            Self::Uuid => 4,
+            Self::Bytes => 5,
+            Self::Json => 6,
+        };
+        class(self) == class(other)
+    }
+
     /// As Pietto source writes it.
     #[must_use]
     pub fn text(self) -> String {
@@ -304,6 +319,7 @@ mod tests {
             not_null: false,
             collation: None,
             generated: false,
+            invisible: false,
         }
     }
 

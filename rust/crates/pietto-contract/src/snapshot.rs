@@ -2,9 +2,14 @@
 //! fact model for every target. The document holds each target's own catalog facts; the reader
 //! takes exactly the members the query writes and refuses any other document.
 
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
+
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyStr};
+
+use crate::draft::Item;
 
 /// The document's `format`.
 pub const FORMAT: &str = "pietto.catalog-snapshot.v1";
@@ -121,10 +126,12 @@ pub struct Column {
     pub collation: Option<String>,
     /// A generated (computed) column.
     pub generated: bool,
+    /// MySQL's `INVISIBLE`, which `SELECT *` leaves out.
+    pub invisible: bool,
 }
 
 /// What declares a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyKind {
     Primary,
     Unique,
@@ -132,7 +139,7 @@ pub enum KeyKind {
 }
 
 /// A unique key of a relation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UniqueKey {
     pub name: String,
     pub kind: KeyKind,
@@ -144,7 +151,7 @@ pub struct UniqueKey {
 }
 
 /// A foreign key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<String>,
@@ -173,14 +180,25 @@ pub struct Relation {
     pub unreadable: Option<(&'static str, String)>,
 }
 
+impl Relation {
+    /// Whether the input names the relation and does not state its columns.
+    #[must_use]
+    pub fn unstated(&self) -> bool {
+        self.columns.is_empty() && self.unreadable.is_some()
+    }
+}
+
 /// A whole snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub dialect: String,
-    /// The server's settings as the query read them (name, canonical JSON text of the value).
+    /// The server's settings as the query read them (name, canonical JSON text of the value);
+    /// empty when the input does not state them.
     pub server: Vec<(String, Value)>,
     /// In (namespace, name) order.
     pub relations: Vec<Relation>,
+    /// What an input that is no catalog snapshot does not state or prove.
+    pub review: Vec<Item>,
 }
 
 impl Snapshot {
@@ -382,11 +400,14 @@ fn unique_members(items: Vec<(PyStr, Value)>) -> Result<Value, PyError> {
     ))
 }
 
-/// Read a snapshot file's bytes; `expected` is the command's `--dialect`, if it has one.
-///
-/// # Errors
-/// [`SnapshotError`].
-pub fn read_snapshot(data: &[u8], expected: Option<&str>) -> Result<Snapshot, SnapshotError> {
+/// The JSON document of at most [`MAX_BYTES`] in `data`, nested at most `deepest` levels, with
+/// each member of an object once and no non-finite number; numbers with a fraction only where
+/// `fractions` admits them.
+pub(crate) fn document(
+    data: &[u8],
+    deepest: usize,
+    fractions: bool,
+) -> Result<Value, SnapshotError> {
     if data.len() > MAX_BYTES {
         return Err(SnapshotError::Limit);
     }
@@ -395,16 +416,10 @@ pub fn read_snapshot(data: &[u8], expected: Option<&str>) -> Result<Snapshot, Sn
     if text.starts_with('\u{feff}') {
         return Err(format_error("", "the file starts with a byte-order mark"));
     }
-    if depth(data) > MAX_DEPTH {
+    if depth(data) > deepest {
         return Err(format_error("", "the JSON nests too deeply"));
     }
     let mut hooks = Hooks {
-        parse_float: Box::new(|_| {
-            Err(PyError {
-                kind: PyErrorKind::ValueError,
-                message: "a number with a fraction".to_owned(),
-            })
-        }),
         parse_constant: Box::new(|_| {
             Err(PyError {
                 kind: PyErrorKind::ValueError,
@@ -414,13 +429,29 @@ pub fn read_snapshot(data: &[u8], expected: Option<&str>) -> Result<Snapshot, Sn
         object_pairs_hook: Some(Box::new(unique_members)),
         ..Hooks::default()
     };
-    let document = loads(&PyStr::from(text), &mut hooks).map_err(|error| {
+    if !fractions {
+        hooks.parse_float = Box::new(|_| {
+            Err(PyError {
+                kind: PyErrorKind::ValueError,
+                message: "a number with a fraction".to_owned(),
+            })
+        });
+    }
+    loads(&PyStr::from(text), &mut hooks).map_err(|error| {
         let message = match error.kind {
             PyErrorKind::JSONDecodeError => format!("invalid JSON ({})", error.message),
             _ => error.message,
         };
         format_error("", &message)
-    })?;
+    })
+}
+
+/// Read a snapshot file's bytes; `expected` is the command's `--dialect`, if it has one.
+///
+/// # Errors
+/// [`SnapshotError`].
+pub fn read_snapshot(data: &[u8], expected: Option<&str>) -> Result<Snapshot, SnapshotError> {
+    let document = document(data, MAX_DEPTH, false)?;
     let top = Reader::object(
         &document,
         String::new(),
@@ -473,9 +504,35 @@ pub fn read_snapshot(data: &[u8], expected: Option<&str>) -> Result<Snapshot, Sn
             ));
         }
     }
-    let mut relations = Vec::new();
-    for (i, value) in top.array("relations")?.iter().enumerate() {
-        let path = format!("/relations/{i}");
+    let server = server
+        .members
+        .iter()
+        .filter_map(|(key, value)| match key {
+            Key::Str(text) => Some((text.as_str()?.to_owned(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assemble(
+        dialect,
+        server,
+        top.array("relations")?,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+/// The snapshot of `values`, relations as the target's query reports them, and of `unstated`,
+/// relations whose columns the input does not state; `review` says what else it does not.
+pub(crate) fn assemble(
+    dialect: &str,
+    server: Vec<(String, Value)>,
+    values: impl IntoIterator<Item = impl Borrow<Value>>,
+    unstated: Vec<Relation>,
+    review: Vec<Item>,
+) -> Result<Snapshot, SnapshotError> {
+    let mut relations = unstated;
+    for (i, value) in values.into_iter().enumerate() {
+        let (value, path) = (value.borrow(), format!("/relations/{i}"));
         relations.push(match dialect {
             "postgres" => postgres_relation(value, path)?,
             "mysql" => mysql_relation(value, path)?,
@@ -493,25 +550,64 @@ pub fn read_snapshot(data: &[u8], expected: Option<&str>) -> Result<Snapshot, Sn
             &format!("{}.{} is listed twice", pair[1].namespace, pair[1].name),
         ));
     }
-    let server = server
-        .members
-        .iter()
-        .filter_map(|(key, value)| match key {
-            Key::Str(text) => Some((text.as_str()?.to_owned(), value.clone())),
-            _ => None,
-        })
-        .collect();
+    if dialect != "postgres" {
+        respell(dialect, &mut relations);
+    }
     Ok(Snapshot {
         dialect: dialect.to_owned(),
         server,
         relations,
+        review,
     })
 }
 
-/// Columns in ordinal order, each ordinal and name once.
-fn ordered(mut columns: Vec<Column>, path: &str) -> Result<Vec<Column>, SnapshotError> {
+/// Spell the columns of each key as their relation does: DuckDB and SQLite report some in the
+/// letters of the constraint, and only PostgreSQL compares the letter case of columns.
+fn respell(dialect: &str, relations: &mut [Relation]) {
+    let label = |namespace: &str, name: &str| match dialect {
+        "mysql" => (namespace.to_owned(), name.to_owned()),
+        _ => (namespace.to_ascii_lowercase(), name.to_ascii_lowercase()),
+    };
+    let spell = |columns: &HashMap<String, String>, names: &mut Vec<String>| {
+        for name in names {
+            if let Some(own) = columns.get(&name.to_ascii_lowercase()) {
+                name.clone_from(own);
+            }
+        }
+    };
+    let parents: HashSet<(String, String)> = relations
+        .iter()
+        .flat_map(|r| &r.foreign_keys)
+        .map(|key| label(&key.namespace, &key.relation))
+        .collect();
+    let mut known = HashMap::new();
+    for relation in &mut *relations {
+        let own = label(&relation.namespace, &relation.name);
+        let columns = relation.columns.iter();
+        let columns = columns.map(|c| (c.name.to_ascii_lowercase(), c.name.clone()));
+        let columns: HashMap<String, String> = columns.collect();
+        for key in &mut relation.keys {
+            spell(&columns, &mut key.columns);
+        }
+        for key in &mut relation.foreign_keys {
+            spell(&columns, &mut key.columns);
+        }
+        if parents.contains(&own) {
+            known.insert(own, columns);
+        }
+    }
+    for key in relations.iter_mut().flat_map(|r| &mut r.foreign_keys) {
+        if let Some(columns) = known.get(&label(&key.namespace, &key.relation)) {
+            spell(columns, &mut key.referenced);
+        }
+    }
+}
+
+/// Columns in ordinal order, each ordinal and name once, numbered from one: a dropped column
+/// leaves a gap on PostgreSQL, which its dump does not state.
+pub(crate) fn ordered(mut columns: Vec<Column>, path: &str) -> Result<Vec<Column>, SnapshotError> {
     columns.sort_by_key(|c| c.ordinal);
-    let mut names = std::collections::HashSet::new();
+    let mut names = HashSet::new();
     for pair in columns.windows(2) {
         if pair[0].ordinal == pair[1].ordinal {
             return Err(format_error(path, "an ordinal is listed twice"));
@@ -519,6 +615,9 @@ fn ordered(mut columns: Vec<Column>, path: &str) -> Result<Vec<Column>, Snapshot
     }
     if !columns.iter().all(|c| names.insert(c.name.as_str())) {
         return Err(format_error(path, "a column name is listed twice"));
+    }
+    for (ordinal, column) in (1..).zip(&mut columns) {
+        column.ordinal = ordinal;
     }
     Ok(columns)
 }
@@ -605,6 +704,7 @@ fn postgres_relation(value: &Value, path: String) -> Result<Relation, SnapshotEr
                 _ => None,
             },
             generated: !c.text("generated")?.is_empty(),
+            invisible: false,
         });
     }
     let columns = ordered(columns, &r.at("columns"))?;
@@ -759,7 +859,8 @@ fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError
             },
             not_null: c.flag("not_null")?,
             collation: c.optional_text("collation")?,
-            generated: extra.contains("GENERATED"),
+            generated: extra.contains(" GENERATED"),
+            invisible: extra.contains("INVISIBLE"),
         });
     }
     let columns = ordered(columns, &r.at("columns"))?;
@@ -898,6 +999,7 @@ fn duckdb_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
             not_null: kind == RelationKind::Table && c.flag("not_null")?,
             collation: None,
             generated: false,
+            invisible: false,
         });
     }
     let columns = ordered(columns, &r.at("columns"))?;
@@ -1008,6 +1110,7 @@ fn sqlite_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
             not_null: kind == RelationKind::Table && c.flag("not_null")?,
             collation: None,
             generated: hidden,
+            invisible: false,
         });
     }
     primary.sort();

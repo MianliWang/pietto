@@ -16,7 +16,7 @@ doctest = false
 [features]
 # duckdb_arrow's attempt over the bundled engine (a long C++ build, so off for workspace checks);
 # the wheel turns it on ([tool.maturin] features, landing patch 0009).
-duckdb = ["pietto-execution/duckdb"]
+duckdb = ["pietto-execution/duckdb", "pietto-drivers/duckdb"]
 
 [dependencies]
 # The only crate that depends on PyO3 (blueprint 2.2); exact pin per the crate policy.
@@ -50,6 +50,9 @@ pietto-interop = { path = "../pietto-interop" }
 pietto-plan = { path = "../pietto-plan" }
 # `pietto fetch` (Phase84): the one arm that runs pietto-fetch for `ShellEnd::Fetch`.
 pietto-fetch = { path = "../pietto-fetch" }
+# `pietto contract draft --from` an Arrow or Parquet file: their schemas, for `ShellEnd::Contract`.
+pietto-results = { path = "../pietto-results" }
+pietto-drivers = { path = "../pietto-drivers", default-features = false }
 arrow-array = { version = "=60.2.0", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "=60.2.0", default-features = false, features = ["ffi"] }
 

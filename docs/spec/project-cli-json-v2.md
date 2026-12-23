@@ -1424,10 +1424,11 @@ no contract, selector, dialect or output path.
 | `output_write` | Atomic project output write or replacement fails, or the output file is read-only or belongs to another user |
 | `emission_contract_read` | Project `emit-sql` only: the `--emission-contract` file cannot be read safely, because its path is not a normalized project-relative path, or it escapes the root, is a symbolic link, is not a regular file, is absent, exceeds 1 MiB, or changes while it is read; `path` is null for a path that is not valid UTF-8 |
 | `emission_contract_schema` | Project `emit-sql` only: the contract is not valid UTF-8 JSON of the contract schema, or its target family differs from `--dialect` |
-| `snapshot_format_mismatch` | `pietto contract draft` and `check` only: a `--from` or `--against` file is not a [`pietto.catalog-snapshot.v1`](contract-snapshot-v1.md#the-snapshot) document, or cannot be opened or read |
+| `snapshot_format_mismatch` | `pietto contract draft` and `check` only: a `--from` file that holds JSON, or an `--against` file, is not a [`pietto.catalog-snapshot.v1`](contract-snapshot-v1.md#the-snapshot) document, or a file cannot be opened or read |
 | `snapshot_dialect_mismatch` | `pietto contract draft` and `check` only: a snapshot of another target than `--dialect` (draft) or than the contract's `target` (check) |
-| `snapshot_limit_exceeded` | `pietto contract draft` and `check` only: a snapshot over 16 MiB |
-| `draft_input_mismatch` | `pietto contract draft` only: two snapshots describe one relation, or the server, differently |
+| `snapshot_limit_exceeded` | `pietto contract draft` and `check` only: a snapshot, or another file that `draft` reads as text, over 16 MiB |
+| `draft_input_not_admitted` | `pietto contract draft` only: a `--from` file is none of the [other inputs](contract-snapshot-v1.md#other-inputs) of `--dialect` or is over their limits, or a `--queries` file holds a statement that is not read, or the relations of the inputs do not fit in one new module |
+| `draft_input_mismatch` | `pietto contract draft` only: two inputs describe one relation, or the server, differently |
 | `draft_relation_conflict` | `pietto contract draft` only: a connector's name matches two relations, or a generated name is no Pietto name, names a built-in type or would be declared twice |
 | `emission_selector` | Project `emit-sql` only: no declaration or more than one matches `--module`, `--kind` and `--name`, or, on a `schema_version = 4` package root, `--module` names a module of a dependency package; a selector inside the contract has an empty `module` or `name` or a `kind` other than `source` (the path names that key), matches no source or several, or repeats another source description's; a source's field has an ordinal that is not a unique integer from 0 to its last field, or a name other than its shape field's at that ordinal; or a premise's `scope` names no expression site of its source |
 

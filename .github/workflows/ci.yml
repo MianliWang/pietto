@@ -1061,7 +1061,7 @@ jobs:
         # these targets and pietto-execution's DuckDB unit tests need it.
         working-directory: rust
         run: |
-          cargo test --locked -p pietto-drivers --features duckdb --test duckdb_pending
+          cargo test --locked -p pietto-drivers --features duckdb --lib --test duckdb_pending
           cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle
           cargo test --locked -p pietto-execution --features duckdb --lib
       - name: Save the build cache

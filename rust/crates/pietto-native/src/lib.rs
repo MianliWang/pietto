@@ -10,6 +10,7 @@
 include!(concat!(env!("OUT_DIR"), "/identity.rs"));
 
 mod arrow_ffi;
+mod contract;
 mod execution;
 mod fetch;
 mod interop;
@@ -462,14 +463,22 @@ mod _native {
     ) -> PyResult<(Bound<'py, PyAny>, Writes<'py>)> {
         use pietto_cli_core::cli::{self, Chunk, ShellEnd};
         let info = py.version_info();
-        let shell = cli::Shell {
+        let mut shell = cli::Shell {
             columns,
             version: version.unwrap_or_else(|| cli::_FALLBACK_VERSION.to_owned()),
             python: pietto_argparse::Version(info.major, info.minor, info.patch),
+            schemas: Vec::new(),
         };
         let arguments = arguments.iter().map(py_str).collect::<PyResult<Vec<_>>>()?;
-        let (end, mut chunks) =
-            py.detach(move || on_command_stack(move || cli::run_in_shell(&arguments, shell)));
+        let (end, mut chunks) = py.detach(move || {
+            on_command_stack(move || match cli::run_in_shell(&arguments, shell.clone()) {
+                (ShellEnd::Contract(files), _) => {
+                    shell.schemas = crate::contract::schemas(files);
+                    cli::run_in_shell(&arguments, shell)
+                }
+                done => done,
+            })
+        });
         let end = match end {
             ShellEnd::Exit(code) => code.into_bound_py_any(py)?,
             ShellEnd::Lsp => py.None().into_bound(py),
@@ -479,6 +488,8 @@ mod _native {
                 chunks.extend(written);
                 code.into_bound_py_any(py)?
             }
+            // The second run has every schema that the first asked for.
+            ShellEnd::Contract(_) => 2.into_bound_py_any(py)?,
         };
         let chunks = chunks
             .into_iter()
