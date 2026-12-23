@@ -9,6 +9,8 @@
 
 #[path = "common/projects.rs"]
 mod projects;
+#[path = "common/words.rs"]
+mod words;
 
 use std::sync::Arc;
 
@@ -329,6 +331,26 @@ fn duckdb_big_tables_match_the_oracle() {
     )));
 }
 
+/// The words of a value that the source's schema admits and the read refuses, and the lines of
+/// `duckdb.vectors` that hold each: 0.2.3 gave them the word of another schema.
+const SPLIT: [&str; 3] = [
+    "source_null_found",
+    "source_value_out_of_range",
+    "source_key_duplicate",
+];
+const SPLIT_LINES: [&[usize]; 3] = [
+    &[346, 541, 584],
+    &[
+        223, 224, 225, 226, 344, 345, 347, 348, 349, 353, 354, 355, 548, 549, 550, 551, 552, 553,
+        583, 588, 589, 592, 596, 597, 599, 1062, 1064, 1067, 1068, 1073, 1076,
+    ],
+    &[336, 338, 361, 1022, 1023, 1026, 1040],
+];
+
+/// The lines whose first batch passes `batch_bytes`, which 0.2.3 gave the label of `max_rows` and
+/// `max_bytes`.
+const BATCH_BYTES_LINES: [usize; 3] = [293, 496, 994];
+
 /// Without `big`, the lines that need a big table are left out (counted); with it, only they run.
 fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     // The oracle venv had every pinned extra installed: the shell's answer is "met".
@@ -347,12 +369,19 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     let mut queries = std::collections::BTreeMap::<String, Arc<_query::CompiledQuery>>::new();
     let mut tables = std::collections::BTreeMap::<String, Arc<dyn CallerTable>>::new();
     let (mut equal, mut skipped, mut differ) = (0, 0, Vec::new());
+    let mut splits = Vec::<(usize, String)>::new();
     #[cfg(feature = "duckdb")]
     let (mut run_equal, mut run_differ) = (0, Vec::<String>::new());
     #[cfg(feature = "duckdb")]
     let mut run_drivers = std::collections::BTreeMap::<&str, usize>::new();
     for (number, raw) in text.lines().enumerate() {
-        let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
+        let raw = if BATCH_BYTES_LINES.contains(&(number + 1)) {
+            raw.replace("EXECUTION_RESOURCE_LIMIT", "LIMIT")
+        } else {
+            raw.to_owned()
+        };
+        let line = pyvalue::json_read::loads(&PyStr::from(raw.as_str()), &mut Default::default());
+        let line = words::public(line.unwrap());
         let needs_big = items(get(&line, "inputs"))
             .iter()
             .any(|pair| matches!(&items(pair)[1], entry @ Json::Object(_) if has(entry, "big")));
@@ -441,7 +470,14 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
                 let want: Vec<Option<String>> = (out[1..].iter())
                     .map(|v| (!matches!(v, Json::Null)).then(|| string(v)))
                     .collect();
-                fields(refusal) == want
+                let got = fields(refusal);
+                // 0.2.3 had one word for a source of another schema and for its values.
+                let split = want[2].as_deref() == Some("source_schema_mismatch")
+                    && got[2].as_deref().is_some_and(|word| SPLIT.contains(&word));
+                if split && got != want {
+                    splits.push((number + 1, got[2].clone().unwrap()));
+                }
+                got == want || split && got[..2] == want[..2] && got[3..] == want[3..]
             }
             ("attempt", Ok(attempt)) => {
                 let arguments: Vec<String> = (items(&out[1]).iter())
@@ -561,6 +597,14 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     }
     assert!(equal > 0, "no line ran");
     assert!(differ.is_empty());
+    if big.is_none() {
+        let of = |word: &str| -> Vec<usize> {
+            (splits.iter().filter(|(_, got)| got == word))
+                .map(|(line, _)| *line)
+                .collect()
+        };
+        assert_eq!(SPLIT.map(of), SPLIT_LINES);
+    }
 }
 
 /// The attempt's session half (`dump_duckdb.py`'s `scenario`) over the bundled engine.

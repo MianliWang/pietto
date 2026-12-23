@@ -751,6 +751,54 @@ fn observed_source_eof_does_not_complete_early_consumer_delivery() {
     );
 }
 
+/// A last batch that its checks refuse leaves its rows out, so the attempt records no source EOF:
+/// a saved capture would else count the batches before it as the whole result.
+#[test]
+fn a_refused_last_batch_is_not_the_end_of_the_source() {
+    let artifact = bag();
+    let mut w = bigint_world(&artifact, &[1, 2, 3]);
+    w.rows[2] = vec![Bin::Null, Bin::Null, Bin::Null];
+    let server = Server::start(w, healthy());
+    let limits = ExecutionLimits {
+        batch_rows: 2,
+        ..ExecutionLimits::default()
+    };
+    let mut owner = owner(&artifact, server.port, limits);
+    let first = owner.__next__().map_err(|e| raised(&e)).expect("a batch");
+    assert!(first.is_some());
+    assert_eq!(raised(&next_err(&mut owner)).1, "NULL");
+    let o = owner.outcome();
+    assert_eq!((o.source.as_str(), o.rows), ("INCOMPLETE", 2));
+}
+
+/// The session that the controller ended at the deadline: each check that finds it ended first
+/// names the deadline's flag, not a lost session. `cancel(true)` is the controller's own call, so
+/// the reader's pause needs no clock.
+#[test]
+fn a_reader_past_the_deadline_is_refused_for_the_deadline() {
+    let artifact = bag();
+    let server = Server::start(bigint_world(&artifact, &[1, 2, 3]), healthy());
+    let limits = ExecutionLimits {
+        batch_rows: 1,
+        ..ExecutionLimits::default()
+    };
+    let mut owner = owner(&artifact, server.port, limits);
+    let first = owner.__next__().map_err(|e| raised(&e)).expect("a batch");
+    assert!(first.is_some());
+    assert!(owner.cancel(true).requested);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !(owner.control_events().iter()).any(|(name, _)| *name == "owned_socket_shutdown") {
+        assert!(std::time::Instant::now() < until, "the session stays open");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let canceled = exec("EXECUTION_CANCELED");
+    let qualification = owner.qualification().expect("qualified").clone();
+    let refused = qualification.verify(&owner).expect_err("an ended session");
+    assert_eq!((refused.class.to_owned(), refused.message), canceled);
+    assert_eq!(raised(&next_err(&mut owner)), canceled);
+    assert!(owner.deadline_expired());
+}
+
 /// `test_mysql_terminal_owner_fact_is_first_winner`.
 #[test]
 fn mysql_terminal_owner_fact_is_first_winner() {
@@ -1856,11 +1904,13 @@ fn native_context_binds_packet_capacity_and_rejects_retry_mutation() {
     assert_eq!(owner.context.as_ref().map(Vec::len), Some(15));
 }
 
-/// A session whose internal temporary tables are `MEMORY` tables is `MYSQL_NATIVE_CONTEXT` before
-/// any source is read; Pietto's MySQL SQL takes `TempTable` tables. The setting is what
-/// the statement reads beyond 0.2.3's (RG-P65-3).
+/// A session whose internal temporary tables are `MEMORY` tables, or whose `sql_mode` is MySQL's
+/// default, is `MYSQL_NATIVE_CONTEXT` before any source is read; Pietto's MySQL SQL takes
+/// `TempTable` tables. The first setting is what the statement reads beyond 0.2.3's (RG-P65-3).
+/// Another server version, and an `account` or `roles` that the access does not name, have labels
+/// of their own.
 #[test]
-fn native_context_requires_temptable_temporary_tables() {
+fn native_context_names_what_differs_before_any_source_is_read() {
     let older = "SELECT VERSION(),CURRENT_USER(),CURRENT_ROLE(),CONNECTION_ID(),DATABASE(),\
         @@transaction_isolation,@@character_set_client,@@character_set_connection,\
         @@character_set_results,@@collation_connection,@@sql_mode,@@time_zone,\
@@ -1868,23 +1918,51 @@ fn native_context_requires_temptable_temporary_tables() {
     let setting = ",@@internal_tmp_mem_storage_engine";
     assert_eq!(CONTEXT_SQL, format!("{older}{setting}"));
     let artifact = bag();
-    let w = world(&artifact);
-    let base = w.clone();
-    let script = move |s: &mut Session, cmd: &Cmd| match cmd {
-        Cmd::Query(sql) if sql == CONTEXT_SQL => {
-            let mut row = base.context(s);
-            row[16] = Some("MEMORY".to_owned());
-            let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            Some(Reply::Packets(simple_result(&names, &[row], s.status())))
+    for (at, value, label) in [
+        (0, "8.4.11", "MYSQL_SERVER_VERSION"),
+        (1, "reader@localhost", "MYSQL_SESSION_ACCOUNT"),
+        (2, "`readers`@`%`", "MYSQL_SESSION_ACCOUNT"),
+        (
+            10,
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
+            "MYSQL_NATIVE_CONTEXT",
+        ),
+        (16, "MEMORY", "MYSQL_NATIVE_CONTEXT"),
+    ] {
+        let w = world(&artifact);
+        let base = w.clone();
+        let script = move |s: &mut Session, cmd: &Cmd| match cmd {
+            Cmd::Query(sql) if sql == CONTEXT_SQL => {
+                let mut row = base.context(s);
+                row[at] = Some(value.to_owned());
+                let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                Some(Reply::Packets(simple_result(&names, &[row], s.status())))
+            }
+            _ => None,
+        };
+        let server = Server::start(w, script);
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        assert_eq!(code(owner.open()), exec(label), "{value}");
+        let catalog = |sql: &String| sql.contains("information_schema");
+        assert!(!server.queries(0).iter().any(catalog));
+    }
+}
+
+/// `sql_quote_show_create=OFF` is a setting of the server: no view is at fault.
+#[test]
+fn unquoted_show_create_is_a_refused_setting() {
+    let artifact = bag();
+    let script = |s: &mut Session, cmd: &Cmd| match cmd {
+        Cmd::Query(sql) if sql == "SELECT @@sql_quote_show_create" => {
+            let off = vec![Some("0".to_owned())];
+            Some(Reply::Packets(simple_result(&["c0"], &[off], s.status())))
         }
         _ => None,
     };
-    let server = Server::start(w, script);
+    let server = Server::start(world(&artifact), script);
     let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
     assert_eq!(code(owner.open()), exec("MYSQL_NATIVE_CONTEXT"));
-    let catalog = |sql: &String| sql.contains("information_schema");
-    assert!(!server.queries(0).iter().any(catalog));
 }
 
 /// A Text operation whose result can grow past its input.

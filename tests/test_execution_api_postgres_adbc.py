@@ -85,11 +85,11 @@ def test_adbc_requires_the_existing_postgres_public_access_and_premise(query):
         )
     assert (access.value.code, access.value.detail) == (
         "PIE-R1002",
-        "PUBLIC_ACCESS_TYPE",
+        "access_type_mismatch",
     )
     assert (premise.value.code, premise.value.detail) == (
         "PIE-R1002",
-        "PUBLIC_PREMISE_TYPE",
+        "premise_type_mismatch",
     )
 
 
@@ -106,7 +106,7 @@ def test_adbc_refuses_a_verify_keys_that_is_not_a_bool(query):
             )
         assert (refused.value.code, refused.value.detail) == (
             "PIE-R1002",
-            "POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ), value
 
 
@@ -188,7 +188,7 @@ def test_no_adbc_package_is_imported_and_no_manager_is_checked(tmp_path, case):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == (
-        ["PIE-R2002", "POSTGRES_ADBC_DRIVER_PROFILE"]
+        ["PIE-R2002", "driver_profile_mismatch"]
         if case == "driver shadow"
         else ["PIE-R2004", None]
     )

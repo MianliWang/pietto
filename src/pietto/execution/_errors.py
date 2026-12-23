@@ -1,7 +1,7 @@
 """PIE-R codes and the errors of the public execution alpha.
 
 Error text is built only from fixed vocabulary: the code, its category and
-explanation, the private category word, the phase, the server's SQLSTATE and
+explanation, the public detail word, the phase, the server's SQLSTATE and
 the exception class name. No driver message, SQL, value or access field
 enters it, and a public error is raised outside the handler of the private
 exception it classifies, so neither ``__cause__`` nor ``__context__`` links one.
@@ -34,8 +34,9 @@ CODES = _native._execution_error_codes()
 @dataclass(frozen=True, slots=True)
 class Failure:
     """One classified failure. ``code`` is the PIE-R code and ``category`` its
-    name; code against these. ``detail`` is the private category word, which
-    may change between alpha releases. ``phase`` names where it happened,
+    name; code against these. ``detail`` names the rule or the cause by a word
+    of the table "Detail words" (docs/spec/diagnostics.md), which may change
+    between alpha releases. ``phase`` names where it happened,
     ``sqlstate`` is the server's SQLSTATE and ``cause`` the exception class.
 
     On a duplicate found by ``verify_keys``, ``relation`` is the physical

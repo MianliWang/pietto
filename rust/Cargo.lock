@@ -1207,6 +1207,7 @@ dependencies = [
  "indexmap",
  "pietto-ast",
  "pietto-compiled",
+ "pietto-diag",
  "pietto-drivers",
  "pietto-emit",
  "pietto-exec",

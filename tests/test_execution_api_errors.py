@@ -5,6 +5,7 @@ fixed-vocabulary text without credentials, and no exception chaining."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 from pathlib import Path
 import pickle
@@ -14,8 +15,10 @@ import shutil
 import pytest
 
 import _pietto_execution_api as api
+import _pietto_execution_duckdb as duck
 import _pietto_execution_jobs_probe as workspace_probe
 import _pietto_project_package as package_tree
+import _pietto_sql_sqlite as sqlite_files
 import pietto.execution as execution
 from pietto import _native
 from pietto.compiler import compile_sql
@@ -59,20 +62,105 @@ def test_detail_words_match_the_documented_table():
     assert registered == [row for row in documented if row[0] != "internal_<label>"]
 
 
+def test_a_refusal_carries_a_word_of_the_table(tmp_path):
+    """The bundle, execution and sink entries, without a server, on a server
+    route and on both in-process routes: a detail is a word of the table with
+    the refusal's code, its parameters after colons, or `internal_<label>` for
+    a check without a row; none is a private label."""
+    query = execution.compile_query(
+        api.write_example(tmp_path / "project"),
+        module="main.pietto",
+        kind="table",
+        name="active_items",
+        dialect="postgres",
+        emission_contract="contract.json",
+    )
+    body = "query result:\n    from orders\n    select:\n        id\n"
+    sqlite_files.write(tmp_path / "sqlite", body, sqlite_files.contract())
+    from_file = execution.compile_query(
+        tmp_path / "sqlite",
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="sqlite",
+        emission_contract="contract.json",
+    )
+    from_table = duck.compiled(tmp_path / "duckdb", body)
+    bundle = execution.export_bundle(query)
+    records = {
+        "expected_pin": bundle.pin,
+        "accepted_producer": bundle.producer,
+        "accepted_compatibility": bundle.compatibility,
+    }
+    torn = b"{"
+    pin = hashlib.sha256(
+        b"pietto.compiled-execution.content.v1\0" + len(torn).to_bytes(8, "big") + torn
+    ).hexdigest()
+
+    def in_process(query, route, access):
+        return execution.execute(query, route=route, access=access, premise=None)
+
+    def execute(host=HOST, **changes):
+        request = {
+            "route": "postgres_rows",
+            "access": execution.PostgresAccess(host, 5432, "app", "reader", PASSWORD),
+            "premise": execution.PostgresDeploymentPremise(
+                schemas=("fixture", "pg_catalog")
+            ),
+        }
+        return execution.execute(query, **(request | changes))
+
+    words = _native._detail_words()
+    for expected, call in (
+        ("payload_missing", lambda: execution.load_bundle(None, **records)),
+        ("bundle_size_out_of_range", lambda: execution.load_bundle(b"", **records)),
+        ("bundle_pin_mismatch", lambda: execution.load_bundle(torn, **records)),
+        (
+            "bundle_format_mismatch",
+            lambda: execution.load_bundle(torn, **(records | {"expected_pin": pin})),
+        ),
+        ("query_type_mismatch", lambda: execution.export_bundle(bundle)),
+        ("route_not_admitted", lambda: execute(route="mysql")),
+        ("route_dialect_mismatch", lambda: execute(route="sqlite_file")),
+        ("slot_count_mismatch", lambda: execute(values=(1,) * 9)),
+        ("access_profile_not_admitted", lambda: execute(host="a,b")),
+        ("limits_type_mismatch", lambda: execute(limits={"seconds": 1})),
+        (
+            "source_schema_mismatch",
+            lambda: in_process(from_table, "duckdb_arrow", ()),
+        ),
+        (
+            "access_not_admitted",
+            lambda: in_process(from_file, "sqlite_file", execution.SQLiteFileInput("")),
+        ),
+        (
+            "sink_root_missing",
+            lambda: execution.create_reference_sink(
+                None, namespace="n", epoch=1, retention_seconds=60
+            ),
+        ),
+    ):
+        with pytest.raises(execution.RequestRejected) as refused:
+            call()
+        assert refused.value.detail == expected
+        _, run, _, _ = words[expected]
+        assert refused.value.code in run, expected
+
+
 def test_a_sqlite_build_refusal_names_the_measured_build_not_a_driver():
-    """PIE-R2002 `SQLITE_BUILD` is the wheel's own SQLite: the text names the
+    """PIE-R2002 `engine_build_mismatch` is the wheel's own SQLite: the text names the
     measured build and leaves the driver and PyArrow out; another detail of
     the code keeps its explanation."""
-    text = str(errors.failure("PIE-R2002", "SQLITE_BUILD"))
+    text = str(errors.failure("PIE-R2002", "engine_build_mismatch"))
     assert text.startswith("PIE-R2002 DRIVER_PROFILE: the SQLite built into this")
     assert "SQLite 3.53.1 compiled by gcc-14.2.1 20250110" in text
     assert "the driver and PyArrow are not involved" in text
-    assert text.endswith("(detail=SQLITE_BUILD)")
-    other = str(errors.failure("PIE-R2002", "ARROW_DEPENDENCY_VERSION"))
+    assert text.endswith("(detail=engine_build_mismatch)")
+    other = str(errors.failure("PIE-R2002", "pyarrow_version_mismatch"))
     assert other == (
         "PIE-R2002 DRIVER_PROFILE: "
         + errors.CODES["PIE-R2002"][1]
-        + " (detail=ARROW_DEPENDENCY_VERSION)"
+        + " (detail=pyarrow_version_mismatch)"
     )
 
 
@@ -106,7 +194,7 @@ def _refused_call(cls, arguments, keywords):
 
 
 def test_duplicate_key_names_are_structured_only_on_the_failure():
-    args = ("PIE-R2007", "SOURCE_QUALIFICATION", "POSTGRES_SOURCE_UNIQUE")
+    args = ("PIE-R2007", "SOURCE_QUALIFICATION", "source_key_duplicate")
     plain = execution.Failure(*args)
     assert plain.relation is None and plain.key_fields is None
 
@@ -157,7 +245,7 @@ def test_a_result_class_takes_subclasses_and_refuses_calls_as_python_s(name, own
 def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
     """PC2.02: a schema-4 root's VERIFIED query compiles to an execution with
     its schema-2 twin's facts; the five routes that export or save a record
-    refuse it PIE-R1004 PACKAGE_ROOT_ENTRY, unchained, before any workspace
+    refuse it PIE-R1004 package_root_query_not_admitted, unchained, before any workspace
     or sink effect; a BLOCKED one stays the command's document."""
     arguments = {
         "module": "main.pietto",
@@ -201,7 +289,7 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
         with pytest.raises(execution.RequestRejected) as refusal:
             route()
         assert refusal.value.failure == errors.failure(
-            "PIE-R1004", "PACKAGE_ROOT_ENTRY"
+            "PIE-R1004", "package_root_query_not_admitted"
         )
         assert refusal.value.__cause__ is None and refusal.value.__context__ is None
 
@@ -278,14 +366,14 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
 ):
     """Phase87: save, save_recoverable, recover and relay_live take no premise
     with verify_keys=True, PostgreSQL's or MySQL's: PIE-R1002
-    PREMISE_VERIFY_KEYS, unchained, at the premise's place among their
+    premise_verify_not_admitted, unchained, at the premise's place among their
     argument checks (after the access, before the limits), before any
     workspace or sink effect; a verify_keys that is not a bool gets the
     premise's own word, as on execute()."""
     if dialect == "postgres":
         project = api.write_example(tmp_path / "project")
         name = ("table", "active_items")
-        route, scope = "postgres_rows", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE"
+        route, scope = "postgres_rows", "premise_scope_mismatch"
         access = execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD)
 
     else:
@@ -298,7 +386,7 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
         (project / "main.pietto").write_text(item["source"], encoding="utf-8")
         (project / "contract.json").write_text(item["contract"], encoding="utf-8")
         name = ("query", "result")
-        route, scope = "mysql_rows", "MYSQL_DEPLOYMENT_PREMISE_SCOPE"
+        route, scope = "mysql_rows", "premise_scope_mismatch"
         access = execution.MySQLAccess(
             HOST, 3306, "app", "reader", PASSWORD, "/ca.pem", "reader"
         )
@@ -381,11 +469,11 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
             details.append((refusal.value.code, refusal.value.detail))
         return set(details)
 
-    assert refused(True) == {("PIE-R1002", "PREMISE_VERIFY_KEYS")}
+    assert refused(True) == {("PIE-R1002", "premise_verify_not_admitted")}
     assert refused(True, limits={"seconds": 1}) == {
-        ("PIE-R1002", "PREMISE_VERIFY_KEYS")
+        ("PIE-R1002", "premise_verify_not_admitted")
     }
-    assert refused(True, access=None) == {("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")}
+    assert refused(True, access=None) == {("PIE-R1001", "access_missing")}
     assert refused(1) == {("PIE-R1002", scope)}
     assert state() == stored
     assert not (tmp_path / "sink").exists()

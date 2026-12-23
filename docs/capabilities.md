@@ -261,8 +261,9 @@ A [schema 4 project](project-package.md#compiling-a-package-root-project)
 checks every package and selects statements from the root. Use `explain`
 for its relation columns and `fmt` for its modules. Root queries can use
 `compile_query` and `execute`. Bundles, saved results, jobs, relay and R2
-refuse the package-root entry with PIE-R1004 `PACKAGE_ROOT_ENTRY`.
-DuckDB and SQLite bundle refusals keep their route-specific detail.
+refuse the package-root entry with PIE-R1004 `package_root_query_not_admitted`.
+The bundle of a DuckDB or SQLite query is refused first, with
+`bundle_dialect_not_admitted`.
 
 A [legacy schema 1 project](project-package.md#schema-compatibility)
 refuses JOIN and `any(...)` with PIE-S2334. Project SQL emission needs

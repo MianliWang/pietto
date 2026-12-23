@@ -20,7 +20,7 @@ use pietto_exec::_project::project_public_r2_proposal::{R2SourceInput, prepare_l
 use pietto_execution::execution::_access::{
     ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess, PostgresDeploymentPremise,
 };
-use pietto_execution::execution::_errors::RequestRejected;
+use pietto_execution::execution::_errors::{RequestRejected, project};
 use pietto_execution::execution::_query::{
     CompileQueryError, CompiledQuery, Template, compile_query,
 };
@@ -550,11 +550,12 @@ pub fn recorded(record: &Json) -> Outcome {
     let outcome = get(record, "outcome");
     if has(outcome, "rejected") {
         let pair = items(get(outcome, "rejected"));
+        let code = text(&pair[0]);
         let detail = match &pair[1] {
             Json::Null => None,
-            value => Some(text(value)),
+            value => Some(project(&code, &text(value))),
         };
-        (text(&pair[0]), detail)
+        (code, detail)
     } else if has(outcome, "raised") {
         let pair = items(get(outcome, "raised"));
         (format!("raised:{}", text(&pair[0])), Some(text(&pair[1])))
@@ -570,9 +571,9 @@ pub fn rejected<T>(result: Result<T, RequestRejected>) -> Outcome {
     }
 }
 
-/// `("PIE-R1004", detail)`.
-pub fn r1004(detail: &str) -> Outcome {
-    ("PIE-R1004".to_owned(), Some(detail.to_owned()))
+/// `("PIE-R1004", <the public word of an owner's label>)`.
+pub fn r1004(label: &str) -> Outcome {
+    ("PIE-R1004".to_owned(), Some(project("PIE-R1004", label)))
 }
 
 pub fn unqualified() -> Outcome {
@@ -580,7 +581,10 @@ pub fn unqualified() -> Outcome {
 }
 
 pub fn workspace() -> Outcome {
-    ("PIE-R1009".to_owned(), Some("WORKSPACE_PARENT".to_owned()))
+    (
+        "PIE-R1009".to_owned(),
+        Some("internal_workspace_parent".to_owned()),
+    )
 }
 
 /// One replayed node: its id, its R2 calls' (kind, outcome) in order, and its queries.

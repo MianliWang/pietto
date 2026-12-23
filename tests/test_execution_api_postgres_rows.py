@@ -304,7 +304,7 @@ def test_a_query_without_a_header_takes_no_parameter_name(query):
         )
     assert (refused.value.code, refused.value.detail) == (
         "PIE-R1006",
-        "BINDING_PARAMETERS",
+        "parameter_names_mismatch",
     )
 
 
@@ -325,9 +325,10 @@ def test_compile_arguments_are_checked_before_the_project_is_read(
 ):
     with pytest.raises(execution.RequestRejected) as refused:
         compiled(tmp_path / "absent", **change)
+    problem = "missing" if code == "PIE-R1001" else "mismatch"
     assert (refused.value.code, refused.value.detail) == (
         code,
-        "PUBLIC_COMPILE_ARGUMENT",
+        f"compile_argument_{problem}",
     )
     with pytest.raises(execution.RequestRejected, match="PIE-R1001"):
         execution.compile_query(
@@ -356,12 +357,12 @@ def test_compiled_query_is_created_only_by_compile_query_or_load_bundle(query):
 
 def test_execute_reports_the_first_refusal_in_the_documented_order(query):
     order = (
-        ("query", "SELECT 1", "PUBLIC_QUERY_TYPE"),
-        ("route", "postgres_other", "PUBLIC_ROUTE_UNAVAILABLE"),
-        ("access", None, "PUBLIC_ACCESS_REQUIRED"),
-        ("premise", None, "PUBLIC_PREMISE_REQUIRED"),
-        ("limits", None, "PUBLIC_LIMITS_REQUIRED"),
-        ("isolation", "read committed", "EXECUTION_ISOLATION"),
+        ("query", "SELECT 1", "query_type_mismatch"),
+        ("route", "postgres_other", "route_not_admitted"),
+        ("access", None, "access_missing"),
+        ("premise", None, "premise_missing"),
+        ("limits", None, "limits_missing"),
+        ("isolation", "read committed", "isolation_not_admitted"),
     )
     for position, (name, _value, detail) in enumerate(order):
         arguments: dict[str, Any] = dict(
@@ -382,21 +383,21 @@ def test_values_are_checked_after_every_type_in_the_documented_order(query):
     socket_host = access(host="/var/run/postgresql")
     wide = execution.ExecutionLimits(batch_rows=5000)
     pairs = (
-        (dict(route="mysql_rows", access=None), "PUBLIC_ROUTE_UNAVAILABLE"),
-        (dict(premise=uncovered, limits={"seconds": 1}), "PUBLIC_LIMITS_TYPE"),
-        (dict(premise=uncovered, isolation=None), "PUBLIC_ISOLATION_REQUIRED"),
-        (dict(access=socket_host, isolation=5), "EXECUTION_ACCESS_PROFILE"),
-        (dict(isolation=5, limits=wide), "EXECUTION_ISOLATION"),
+        (dict(route="mysql_rows", access=None), "route_dialect_mismatch"),
+        (dict(premise=uncovered, limits={"seconds": 1}), "limits_type_mismatch"),
+        (dict(premise=uncovered, isolation=None), "isolation_missing"),
+        (dict(access=socket_host, isolation=5), "access_profile_not_admitted"),
+        (dict(isolation=5, limits=wide), "isolation_not_admitted"),
         (
             dict(access=socket_host, premise=uncovered),
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ),
         (
             dict(access=socket_host, isolation="read committed"),
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
-        (dict(isolation="read committed", limits=wide), "EXECUTION_ISOLATION"),
-        (dict(limits=wide), "EXECUTION_LIMITS"),
+        (dict(isolation="read committed", limits=wide), "isolation_not_admitted"),
+        (dict(limits=wide), "limits_not_admitted"),
     )
     for changes, detail in pairs:
         arguments: dict[str, Any] = dict(
@@ -462,7 +463,7 @@ def test_missing_arrow_is_refused_before_the_query_reaches_the_server(
         handle.__enter__()
     assert (failed.value.code, failed.value.detail) == (
         "PIE-R2001",
-        "EXECUTION_DEPENDENCY_MISSING",
+        "dependency_missing",
     )
     assert ended(failed.value).transaction == "NOT_STARTED"
     assert not sentinel.connected()
@@ -571,7 +572,7 @@ def test_no_other_psycopg_implementation_receives_the_connection(
     arrow = importlib.util.find_spec("pyarrow") is not None
     # Nothing answers on the sentinel's port.
     assert outcome == (
-        ["PIE-R2004", None] if arrow else ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING"]
+        ["PIE-R2004", None] if arrow else ["PIE-R2001", "dependency_missing"]
     )
     imported = scenario == "imported"
     assert found == (selected if imported else None)
@@ -748,7 +749,7 @@ def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(query):
             )
         assert (refused.value.code, refused.value.detail) == (
             "PIE-R1002",
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ), value
     handle = execution.execute(
         query, route="postgres_rows", access=access(), premise=on

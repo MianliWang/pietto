@@ -186,7 +186,7 @@ fn test_r1_rejects_reused_operations_before_workspace_or_driver_access() {
     let operation = op();
     assert_eq!(
         refusal(common.open(&consumer(), &operation, &operation)),
-        expected("PIE-R1010", "PUBLIC_OPERATION_DISTINCT")
+        expected("PIE-R1010", "operation_duplicate")
     );
 }
 
@@ -198,7 +198,7 @@ fn test_r1_rejects_non_string_register_operation_before_workspace_open() {
         repr: "<object object at 0x7f0000000000>".to_owned(),
     };
     let refused = refusal(Common::forbidden().open(&consumer(), &object, &op()));
-    assert_eq!(refused.1.as_deref(), Some("PUBLIC_REGISTER_OPERATION"));
+    assert_eq!(refused.1.as_deref(), Some("register_operation_mismatch"));
 }
 
 /// tests/test_execution_api_saved_read.py::test_r1_checks_the_parameters_type_before_workspace_open
@@ -213,7 +213,7 @@ fn test_r1_checks_the_parameters_type_before_workspace_open() {
         };
         assert_eq!(
             refused,
-            expected("PIE-R1002", "PUBLIC_PARAMETERS_TYPE"),
+            expected("PIE-R1002", "parameters_type_mismatch"),
             "{call}"
         );
     }
@@ -292,7 +292,7 @@ fn test_r1_never_registers_or_reopens_a_released_consumer() {
     let (common, consumer) = (Common::of(&case), consumer());
     assert_eq!(
         refusal(common.open(&consumer, &Value::None, &op())),
-        expected("PIE-R1009", "CONSUMER_UNKNOWN")
+        expected("PIE-R1009", "internal_consumer_unknown")
     );
     let opened = common.open(&consumer, &op(), &op()).expect("open");
     opened.close().expect("close");
@@ -300,7 +300,7 @@ fn test_r1_never_registers_or_reopens_a_released_consumer() {
     assert_eq!(released.kind, "release_retention");
     assert_eq!(
         refusal(common.open(&consumer, &Value::None, &op())),
-        expected("PIE-R1009", "CONSUMER_RELEASED")
+        expected("PIE-R1009", "internal_consumer_released")
     );
     close(case);
 }
@@ -318,7 +318,7 @@ fn test_r1_projects_conflicting_operation_and_missing_saved_chunk() {
     let offered = batch(opened.next(&int(2), &operation));
     assert_eq!(
         refusal(opened.ack(Some(&offered), &operation)),
-        expected("PIE-R1010", "OPERATION_CONFLICT")
+        expected("PIE-R1010", "internal_operation_conflict")
     );
     offered.batch.close();
     opened.ack(Some(&offered), &op()).expect("ack");
@@ -326,7 +326,7 @@ fn test_r1_projects_conflicting_operation_and_missing_saved_chunk() {
     std::fs::remove_file(format!("{}/chunks/{member}", case.workspace.root)).expect("unlink");
     assert_eq!(
         refusal(opened.next(&int(2), &op())),
-        expected("PIE-R1009", "CHUNK_MISSING")
+        expected("PIE-R1009", "internal_chunk_missing")
     );
     opened.close().expect("close");
     close(case);

@@ -65,12 +65,18 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, RequestRejected>) -> (String, S
     (failure.code, failure.detail.unwrap_or_default())
 }
 
+/// Whether the workspace refused, not a check of the request.
+fn refused_by_workspace(detail: &str) -> bool {
+    detail.starts_with("internal_workspace_")
+        || ["workspace_engine_mismatch", "workspace_platform_mismatch"].contains(&detail)
+}
+
 /// The ruling Q2 (a) control: a valid request over `/not-opened` reaches the workspace.
 #[track_caller]
 fn reaches_workspace<T: std::fmt::Debug>(result: Result<T, RequestRejected>) {
     let (code, detail) = refusal(result);
     assert!(
-        detail.starts_with("WORKSPACE_"),
+        refused_by_workspace(&detail),
         "a valid request did not reach the workspace: {code} {detail}"
     );
 }

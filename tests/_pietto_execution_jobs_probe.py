@@ -44,13 +44,12 @@ def qualified(path):
         execution.create_workspace(refused, budget_bytes=MIN_BUDGET)
     except execution.RequestRejected as error:
         detail = str(error.detail)
-        if not detail.startswith("WORKSPACE_PROFILE_"):
+        if detail not in (
+            "workspace_platform_mismatch",
+            "workspace_engine_mismatch",
+            "internal_workspace_profile_filesystem",
+        ):
             raise
-        assert detail in (
-            "WORKSPACE_PROFILE_PLATFORM",
-            "WORKSPACE_PROFILE_SQLITE",
-            "WORKSPACE_PROFILE_FILESYSTEM",
-        )
         assert not refused.exists()
         if declared == "hosted-refusal":
             return False

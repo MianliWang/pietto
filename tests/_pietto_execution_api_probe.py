@@ -1711,7 +1711,9 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
             )
             result = case(python, work, request, extra=quiet)["result"]
             assert result is not None, policy
-            assert result["extra_values"][:2] == ["PIE-R1006", "BINDING_SLOTS"], policy
+            assert result["extra_values"][:2] == ["PIE-R1006", "slot_count_mismatch"], (
+                policy
+            )
             assert result["schema"][0] == ["id", "int64", False], policy
             lower = 5 if values else 0
             assert result["rows"] == sorted(

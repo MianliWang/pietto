@@ -56,12 +56,13 @@ pub const _CHILD_ROWS: i64 = 16;
 /// py: `_project/project_execution_nested.py:19`
 pub const _TEXT_BYTES: i64 = 256;
 
-/// py: `_project/project_execution_nested.py:22`: `raise ExecutionError("POSTGRES_SOURCE_RESOURCE_LIMIT")`.
+/// py: `_project/project_execution_nested.py:22`. A bound of a collection, which is not one of the
+/// source check's (`POSTGRES_SOURCE_RESOURCE_LIMIT`).
 ///
 /// # Errors
 /// Always.
 pub fn _resource<T>() -> Result<T, ExecutionError> {
-    Err(ExecutionError::new("POSTGRES_SOURCE_RESOURCE_LIMIT"))
+    Err(ExecutionError::new("COLLECTION_RESOURCE_LIMIT"))
 }
 
 /// py: `_project/project_execution_nested.py:27`
@@ -232,7 +233,7 @@ pub fn request_collection_operations(request: &ExecutionRequest) -> BTreeSet<Str
 /// route's premise, driver or connection.
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT` (a compiled root without its policy record),
+/// `COLLECTION_RESOURCE_LIMIT` (a compiled root without its policy record),
 /// `COLLECTION_ROUTE`.
 pub fn admit_collection_route(request: &ExecutionRequest) -> Result<(), ExecutionError> {
     if request_collection_operations(request).is_empty() {
@@ -289,7 +290,7 @@ pub fn admit_nested_shape(contract: &PiettoResultContract) -> Result<(), Executi
 /// py: `_project/project_execution_nested.py:156`
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT` for a SET or VALUES unit.
+/// `COLLECTION_RESOURCE_LIMIT` for a SET or VALUES unit.
 pub fn _inputs(unit: &Producer) -> Result<Vec<Producer>, ExecutionError> {
     let body = |body: &Arc<RowBody>| Producer::Unit(Unit::Row(body.clone()));
     Ok(match unit {
@@ -376,7 +377,7 @@ fn attribute(name: &str) -> Raised {
 /// text fields measured by a count query; None without a Collect.
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT` (as `Raised`) for any shape outside the admitted domain.
+/// `COLLECTION_RESOURCE_LIMIT` (as `Raised`) for any shape outside the admitted domain.
 pub fn _domain(request: &ExecutionRequest) -> Result<Option<Arc<CollectionDomain>>, Raised> {
     let (collects, request_sources): (Vec<CollectRef>, &[Arc<BoundSource>]) =
         match request.artifact.fields() {
@@ -581,7 +582,7 @@ pub fn _domain(request: &ExecutionRequest) -> Result<Option<Arc<CollectionDomain
 /// The bound queries (SQL, arguments, result type oid) and each count source's row cap.
 ///
 /// # Errors
-/// `identifier`'s refusal; `POSTGRES_SOURCE_RESOURCE_LIMIT` for a text field of no single
+/// `identifier`'s refusal; `COLLECTION_RESOURCE_LIMIT` for a text field of no single
 /// count source.
 pub fn _queries(
     domain: &CollectionDomain,
@@ -651,7 +652,7 @@ pub fn _queries(
 /// The one scalar of a preflight reply read on `connection` for exactly this statement.
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT`.
+/// `COLLECTION_RESOURCE_LIMIT`.
 pub fn _value(
     reply: &CollectionReply,
     connection: &ConnectionIdentity,
@@ -703,7 +704,7 @@ pub fn _sat_mul(left: i64, right: i64, limit: i64) -> i64 {
 /// to catch: an immutable `Arc` graph has no cycle.)
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT`.
+/// `COLLECTION_RESOURCE_LIMIT`.
 pub fn _row_upper_bound(
     unit: &Producer,
     counts: &HashMap<Arc<BoundSource>, i64>,
@@ -795,7 +796,7 @@ pub fn _row_upper_bound(
 /// Each count source's count (each below its query's cap) and each group's child-row bound.
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT`.
+/// `COLLECTION_RESOURCE_LIMIT`.
 pub fn _bounds(
     domain: &CollectionDomain,
     limits: &ExecutionLimits,
@@ -837,7 +838,7 @@ pub fn _bounds(
 /// field.
 ///
 /// # Errors
-/// `POSTGRES_SOURCE_RESOURCE_LIMIT` (as `Raised`) for any bound past the limits.
+/// `COLLECTION_RESOURCE_LIMIT` (as `Raised`) for any bound past the limits.
 pub fn _measure(
     domain: &CollectionDomain,
     limits: &ExecutionLimits,
@@ -1023,7 +1024,7 @@ fn utf8(value: &DriverValue) -> bool {
 /// (`read` is the owner's `_collection_preflight_read`); None for a request without a Collect.
 ///
 /// # Errors
-/// `_domain`'s, `POSTGRES_SOURCE_RESOURCE_LIMIT`, `_queries`', `read`'s,
+/// `_domain`'s, `COLLECTION_RESOURCE_LIMIT`, `_queries`', `read`'s,
 /// `POSTGRES_SOURCE_ENCODING`, `_bounds`', `_measure`'s, `IndexError`/`KeyError` as Python's
 /// subscripts.
 pub fn run_collection_preflight<E: From<ExecutionError> + From<Raised>>(
@@ -1096,7 +1097,7 @@ pub fn run_collection_preflight<E: From<ExecutionError> + From<Raised>>(
 /// qualification and profile.
 ///
 /// # Errors
-/// `_domain`'s, `POSTGRES_SOURCE_RESOURCE_LIMIT`, `_queries`', `_bounds`', `_measure`'s.
+/// `_domain`'s, `COLLECTION_RESOURCE_LIMIT`, `_queries`', `_bounds`', `_measure`'s.
 pub fn verify_collection_preflight(
     request: &Arc<ExecutionRequest>,
     receipt: Option<&CollectionPreflight>,

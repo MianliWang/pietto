@@ -192,8 +192,10 @@ fn test_a_mysql_source_reader_refusal_keeps_its_word() {
                 refusal.__str__().as_deref(),
                 Some(
                     format!(
-                        "{expected} {}: {} (detail={word}, phase=admission, cause=ViewSourceError)",
-                        entry[0], entry[1]
+                        "{expected} {}: {} (detail={}, phase=admission, cause=ViewSourceError)",
+                        entry[0],
+                        entry[1],
+                        errors::project(expected, word)
                     )
                     .as_str()
                 ),
@@ -239,7 +241,7 @@ fn test_a_mysql_key_scan_that_its_bound_ends_is_a_statement_timeout() {
     let refusal = errors::attempt_failure(&unique, Some("admission"), false, true, false, false);
     assert_eq!(
         (refusal.code.as_str(), refusal.detail.as_deref()),
-        ("PIE-R2007", Some("MYSQL_SOURCE_UNIQUE"))
+        ("PIE-R2007", Some("source_key_duplicate"))
     );
 }
 
@@ -462,7 +464,7 @@ fn test_public_errors_carry_no_credential_or_chained_driver_exception() {
         );
         assert_eq!(
             failure,
-            (Some("ExecutionError"), Some("EXECUTION_NULL_DEVICE"))
+            (Some("ExecutionError"), Some("null_device_missing"))
         );
     }
     for (text, rendered) in [
@@ -510,7 +512,375 @@ fn test_on_windows_the_reference_sink_refuses() {
             failure.detail.as_deref(),
             failure.cause.as_deref()
         ),
-        ("PIE-R1009", Some("WORKSPACE_PATH"), Some("JobStoreError"))
+        (
+            "PIE-R1009",
+            Some("internal_workspace_path"),
+            Some("JobStoreError")
+        )
     );
     assert!(!root.exists());
+}
+
+/// Every run-time word, its codes and the private labels that it stands for, written out here so
+/// that a wrong word or code in the tables of `_errors.rs` or in the registry shows.
+const RUN_WORDS: &str = "\
+accepted_compatibility_mismatch PIE-R1005
+access_missing PIE-R1001 PUBLIC_ACCESS_REQUIRED
+access_not_admitted PIE-R1002 EXECUTION_ACCESS
+access_profile_not_admitted PIE-R1002 EXECUTION_ACCESS_PROFILE
+access_type_mismatch PIE-R1002 PUBLIC_ACCESS_TYPE
+account_authentication_not_admitted PIE-R3999 MYSQL_AUTHENTICATION_PROFILE
+ambient_connection_profile_conflict PIE-R2003 EXECUTION_AMBIENT_CONNECTION_PROFILE
+batch_limit_exceeded PIE-R3004 LIMIT
+batch_rows_out_of_range PIE-R1009 ACCEPTANCE_BATCH_ROWS
+bundle_compatibility_mismatch PIE-R1008 PIE-R1009
+bundle_dialect_not_admitted PIE-R1004 DUCKDB_BUNDLE_ENTRY SQLITE_BUNDLE_ENTRY
+bundle_format_mismatch PIE-R1008 PIE-R1009
+bundle_inputs_failed PIE-R1008 PIE-R1009
+bundle_inputs_unrepresentable PIE-R1004
+bundle_pin_mismatch PIE-R1007 PIE-R1009
+bundle_producer_mismatch PIE-R1008 PIE-R1009
+bundle_size_out_of_range PIE-R1002 PIE-R1009
+busy_seconds_out_of_range PIE-R1002 WORKSPACE_BUSY_BOUND
+busy_seconds_type_mismatch PIE-R1002 REFERENCE_SINK_BUSY
+capture_copy_failed PIE-R1999 DUCKDB_ARROW_CAPTURE_COPY
+capture_limit_exceeded PIE-R1002 DUCKDB_ARROW_CAPTURE_LIMIT
+checkpoint_missing PIE-R1001 PUBLIC_CHECKPOINT_REQUIRED
+checkpoint_type_mismatch PIE-R1002 PUBLIC_CHECKPOINT
+closed_batch_not_admitted PIE-R4002 INTEROP_CLOSED PUBLIC_BATCH_CLOSED
+closing_missing PIE-R1001 PUBLIC_CLOSING_REQUIRED
+code_identity_mismatch PIE-R1005 COMPILED_COMPATIBILITY
+code_origin_unproven PIE-R1005 COMPILED_CODE_ORIGIN
+collection_child_not_admitted PIE-R1004 COLLECTION_LEAF
+collection_limit_exceeded PIE-R3004 COLLECTION_RESOURCE_LIMIT
+collection_route_not_admitted PIE-R1003 COLLECTION_ROUTE
+compatibility_type_mismatch PIE-R1002 PUBLIC_COMPATIBILITY
+compile_argument_mismatch PIE-R1002 PUBLIC_COMPILE_ARGUMENT
+compile_argument_missing PIE-R1001 PUBLIC_COMPILE_ARGUMENT
+consumer_type_mismatch PIE-R1002 PUBLIC_CONSUMER
+date_out_of_range PIE-R3003
+deadline_limit_exceeded PIE-R3001 EXECUTION_CANCELED EXECUTION_DEADLINE
+dependency_missing PIE-R1009 PIE-R2001 PIE-R4004 EXECUTION_DEPENDENCY_MISSING
+driver_library_mismatch PIE-R1009 PIE-R2002 POSTGRES_ADBC_DRIVER_LIBRARY
+driver_profile_mismatch PIE-R1009 PIE-R2002 DUCKDB_DRIVER_PROFILE POSTGRES_ADBC_DRIVER_PROFILE
+engine_build_mismatch PIE-R2002 SQLITE_BUILD
+engine_call_failed PIE-R2004 PIE-R3001 PIE-R3003 SQLITE_ERRORCODE_1
+field_meaning_missing PIE-R1004 MEANING_UNAVAILABLE
+file_encoding_mismatch PIE-R2007 SQLITE_FILE_ENCODING
+file_open_conflict PIE-R2004 SQLITE_FILE_IN_PROCESS
+file_size_limit_exceeded PIE-R3004 SQLITE_FILE_LIMIT
+file_type_mismatch PIE-R2004 SQLITE_FILE_TYPE
+finalization_failed PIE-R3006 EXECUTION_FINALIZATION
+float_division_by_zero PIE-R3003
+float_overflow PIE-R3003
+float_underflow PIE-R3003
+fresh_profile_missing PIE-R1003 COMPILED_FRESH_PROFILE_REQUIRED
+generation_missing PIE-R1001 PUBLIC_GENERATION_REQUIRED
+generation_type_mismatch PIE-R1002 PUBLIC_GENERATION PUBLIC_GENERATION_TYPE
+guard_resource_limit_exceeded PIE-R3004 GUARD_RESOURCE_LIMIT
+handle_reuse_not_admitted PIE-R4001 EXECUTION_REUSE
+int_overflow PIE-R3003 SQLITE_INTEGER_OVERFLOW
+ipc_frame_mismatch PIE-R1009 IPC_FRAME
+isolation_missing PIE-R1001 PUBLIC_ISOLATION_REQUIRED
+isolation_not_admitted PIE-R1002 EXECUTION_ISOLATION
+job_code_mismatch PIE-R1009 JOB_COMPATIBILITY
+job_missing PIE-R1001 PUBLIC_JOB_REQUIRED
+job_type_mismatch PIE-R1002 PUBLIC_JOB PUBLIC_JOB_TYPE
+limits_missing PIE-R1001 PUBLIC_LIMITS_REQUIRED
+limits_not_admitted PIE-R1002 EXECUTION_LIMITS
+limits_type_mismatch PIE-R1002 PUBLIC_LIMITS_TYPE
+lpad_result_limit_exceeded PIE-R3003
+null_device_missing PIE-R3999 EXECUTION_NULL_DEVICE
+operation_duplicate PIE-R1010 PUBLIC_OPERATION_DISTINCT
+operation_identity_mismatch PIE-R1010 PUBLIC_OPERATION_IDENTITY
+operation_missing PIE-R1001 PUBLIC_OPERATION_REQUIRED
+operation_type_mismatch PIE-R1002 PUBLIC_OPERATION PUBLIC_OPERATION_TYPE
+package_root_query_not_admitted PIE-R1004 PACKAGE_ROOT_ENTRY
+parameter_names_mismatch PIE-R1006 BINDING_PARAMETERS
+parameter_output_not_admitted PIE-R1004 MEANING_OUTPUT
+parameter_value_mismatch PIE-R1006 BINDING_PARAMETER
+parameters_type_mismatch PIE-R1002 PUBLIC_PARAMETERS_TYPE
+payload_missing PIE-R1001 PUBLIC_PAYLOAD_REQUIRED
+payload_type_mismatch PIE-R1002 PUBLIC_PAYLOAD_TYPE
+physical_source_missing PIE-R1003 MYSQL_ZERO_SOURCE_ROUTE
+premise_missing PIE-R1001 MYSQL_DEPLOYMENT_PREMISE_REQUIRED POSTGRES_ADBC_DEPLOYMENT_PREMISE_REQUIRED POSTGRES_DEPLOYMENT_PREMISE_REQUIRED PUBLIC_PREMISE_REQUIRED
+premise_scope_mismatch PIE-R1002 PIE-R2007 PIE-R3999 MYSQL_DEPLOYMENT_PREMISE_SCOPE POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE POSTGRES_DEPLOYMENT_PREMISE_SCOPE
+premise_type_mismatch PIE-R1002 PUBLIC_PREMISE_TYPE
+premise_verify_not_admitted PIE-R1002 PREMISE_VERIFY_KEYS
+publication_argument_mismatch PIE-R1002 PUBLIC_PUBLICATION_ARGUMENT
+purpose_missing PIE-R1001 PUBLIC_PURPOSE_REQUIRED
+purpose_not_admitted PIE-R1002 PIE-R1009 ACCEPTANCE_PURPOSE
+pyarrow_missing PIE-R2001 ARROW_DEPENDENCY_MISSING
+pyarrow_version_mismatch PIE-R1009 PIE-R2002 PIE-R4004 ARROW_DEPENDENCY_VERSION
+query_artifact_mismatch PIE-R1002 EXECUTION_ARTIFACT
+query_missing PIE-R1001 PUBLIC_QUERY_REQUIRED
+query_route_mismatch PIE-R1003 COMPILED_EXECUTION_ROUTE
+query_type_mismatch PIE-R1002 PUBLIC_QUERY_TYPE
+recovery_collection_not_admitted PIE-R1004 PUBLIC_R2_COLLECTION
+recovery_form_not_admitted PIE-R1004 PUBLIC_R2_UNQUALIFIED_FORM
+recovery_group_key_not_admitted PIE-R1004 PUBLIC_R2_COMPUTED_GROUP_KEY
+recovery_order_key_not_admitted PIE-R1004 PUBLIC_R2_ORDER_KEY
+recovery_paired_form_not_admitted PIE-R1004 PUBLIC_R2_PAIRED_FORM
+recovery_source_closure_mismatch PIE-R1004 PUBLIC_R2_SOURCE_CLOSURE
+recovery_source_order_mismatch PIE-R1004 PUBLIC_R2_SOURCE_ORDER
+recovery_statement_time_not_admitted PIE-R1004 PUBLIC_R2_STATEMENT_SNAPSHOT
+recovery_table_function_not_admitted PIE-R1004 PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS
+recovery_trust_mismatch PIE-R1008 PUBLIC_R2_TRUST
+recovery_values_not_admitted PIE-R1004 PUBLIC_R2_VALUES_COORDINATE_BASIS
+refinement_comparison_not_admitted PIE-R1004 REFINEMENT_COMPARISON_DOMAIN
+refinement_lateral_join_not_admitted PIE-R1004 REFINEMENT_LATERAL_JOIN
+refinement_relation_read_not_admitted PIE-R1004 REFINEMENT_EXPRESSION_BLOCK_READ
+refinement_resource_limit_exceeded PIE-R1004 REFINEMENT_RESOURCE_LIMIT
+refinement_sql_not_admitted PIE-R1004 REFINEMENT_NATIVE_SQL
+register_operation_mismatch PIE-R1002 PUBLIC_REGISTER_OPERATION
+relay_collection_not_admitted PIE-R1004 COLLECTION_ENTRY
+request_not_admitted PIE-R1002 EXECUTION_REQUEST
+resource_limit_exceeded PIE-R3004 EXECUTION_RESOURCE_LIMIT
+result_metadata_mismatch PIE-R3005 PIE-R3999 EXECUTION_METADATA
+result_null_found PIE-R3005 NULL
+result_value_mismatch PIE-R3005 DUCKDB_RESULT_CHECK SQLITE_RESULT_CHECK
+result_value_out_of_range PIE-R3005 VALUE_DOMAIN
+result_width_limit_exceeded PIE-R1004 LIMIT
+route_dialect_mismatch PIE-R1003 EXECUTION_TARGET
+route_missing PIE-R1001 PUBLIC_ROUTE_REQUIRED
+route_not_admitted PIE-R1003 PUBLIC_ROUTE_UNAVAILABLE
+route_type_mismatch PIE-R1002 PUBLIC_ROUTE_TYPE
+saved_batch_mismatch PIE-R1002 PUBLIC_SAVED_BATCH
+saved_binding_limit_exceeded PIE-R1009 BINDING_VECTOR_SIZE
+saved_binding_mismatch PIE-R1009 BINDING_VECTOR
+seconds_missing PIE-R1001 PUBLIC_SECONDS_REQUIRED
+seconds_out_of_range PIE-R1002 PIE-R1009 ACCEPTANCE_BOUND
+server_version_mismatch PIE-R2005 PIE-R3999 EXECUTION_TARGET_VERSION MYSQL_SERVER_VERSION POSTGRES_ADBC_SERVER_VERSION
+session_account_mismatch PIE-R3999 MYSQL_SESSION_ACCOUNT
+session_connection_mismatch PIE-R2006 EXECUTION_CONNECTION POSTGRES_ADBC_CONNECTION_IDENTITY
+session_context_mismatch PIE-R2006 PIE-R3999 EXECUTION_CONTEXT MYSQL_NATIVE_CONTEXT POSTGRES_ADBC_NATIVE_CONTEXT POSTGRES_SOURCE_NATIVE_CONTEXT
+session_setting_mismatch PIE-R2006 DUCKDB_SESSION_CONTEXT SQLITE_SESSION_CONTEXT
+sink_budget_limit_exceeded PIE-R1002 SINK_BUDGET
+sink_budget_mismatch PIE-R1002 REFERENCE_SINK_BUDGET
+sink_budget_missing PIE-R1001 REFERENCE_SINK_BUDGET
+sink_contract_mismatch PIE-R1002 SINK_CONTRACT
+sink_epoch_mismatch PIE-R1002 REFERENCE_SINK_EPOCH
+sink_epoch_missing PIE-R1001 REFERENCE_SINK_EPOCH
+sink_identity_mismatch PIE-R1002 REFERENCE_SINK_IDENTITY SINK_IDENTITY
+sink_identity_missing PIE-R1001 REFERENCE_SINK_IDENTITY
+sink_namespace_mismatch PIE-R1002 REFERENCE_SINK_NAMESPACE
+sink_namespace_missing PIE-R1001 REFERENCE_SINK_NAMESPACE
+sink_open_conflict PIE-R1009 SINK_IN_PROCESS
+sink_retention_mismatch PIE-R1002 REFERENCE_SINK_RETENTION
+sink_retention_missing PIE-R1001 REFERENCE_SINK_RETENTION
+sink_root_mismatch PIE-R1002 REFERENCE_SINK_ROOT
+sink_root_missing PIE-R1001 REFERENCE_SINK_ROOT
+sink_settings_mismatch PIE-R1002 SINK_SETTINGS
+slot_count_mismatch PIE-R1006 BINDING_SLOTS
+slot_value_mismatch PIE-R1006 BINDING_VALUE
+slot_value_out_of_range PIE-R1004 BINDING_INVALID
+source_catalog_missing PIE-R2007 PIE-R3999 MYSQL_SOURCE_METADATA_REQUIRED POSTGRES_SOURCE_CATALOG_REQUIRED
+source_collation_not_admitted PIE-R2007 POSTGRES_SOURCE_COLLATION_NOT_QUALIFIED
+source_column_type_mismatch PIE-R2007 POSTGRES_SOURCE_COLUMN_TYPE
+source_columns_mismatch PIE-R2007 SQLITE_SOURCE_COLUMNS
+source_context_missing PIE-R2007 POSTGRES_SOURCE_CONTEXT_REQUIRED
+source_encoding_mismatch PIE-R2007 POSTGRES_SOURCE_ENCODING
+source_engine_not_admitted PIE-R3999 MYSQL_SOURCE_ENGINE
+source_generated_column_not_admitted PIE-R2007 MYSQL_SOURCE_READ_TIME_GENERATED
+source_integrity_failed PIE-R2007 SQLITE_SOURCE_INTEGRITY
+source_key_duplicate PIE-R1002 PIE-R2007 DUCKDB_ARROW_UNIQUE MYSQL_SOURCE_UNIQUE POSTGRES_SOURCE_UNIQUE SQLITE_SOURCE_UNIQUE
+source_null_found PIE-R1002 PIE-R2007 DUCKDB_ARROW_NULL SQLITE_SOURCE_NULL
+source_object_mismatch PIE-R2007 SQLITE_SOURCE_OBJECT
+source_premise_missing PIE-R2007 POSTGRES_SOURCE_PREMISE_REQUIRED
+source_profile_missing PIE-R2007 POSTGRES_SOURCE_PROFILE_REQUIRED
+source_relation_not_admitted PIE-R2007 POSTGRES_SOURCE_NOT_QUALIFIED
+source_resource_limit_exceeded PIE-R3004 POSTGRES_SOURCE_RESOURCE_LIMIT
+source_row_limit_exceeded PIE-R3004 SQLITE_SOURCE_LIMIT
+source_row_security_not_admitted PIE-R2007 POSTGRES_SOURCE_RLS_NOT_QUALIFIED
+source_schema_mismatch PIE-R1002 DUCKDB_ARROW_SCHEMA
+source_temporal_storage_mismatch PIE-R2007 MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION POSTGRES_SOURCE_TEMPORAL_UUID_QUALIFICATION
+source_type_io_not_admitted PIE-R2007 POSTGRES_SOURCE_TYPE_IO_NOT_QUALIFIED
+source_type_not_admitted PIE-R2007 POSTGRES_SOURCE_TYPE_NOT_QUALIFIED
+source_value_out_of_range PIE-R1002 PIE-R2007 DUCKDB_ARROW_VALUES SQLITE_SOURCE_VALUES
+table_function_not_admitted PIE-R1003 MYSQL_TABLE_FUNCTION_ROUTE
+transaction_mismatch PIE-R2006 POSTGRES_ADBC_TRANSACTION_CHANGED POSTGRES_TRANSACTION_CHANGED
+transaction_missing PIE-R2006 POSTGRES_ADBC_TRANSACTION_UNESTABLISHED POSTGRES_TRANSACTION_NOT_ESTABLISHED
+transaction_status_mismatch PIE-R2006 POSTGRES_ADBC_INITIAL_TRANSACTION POSTGRES_ADBC_TRANSACTION_STATUS POSTGRES_TRANSACTION_STATUS
+trust_input_missing PIE-R1001 PUBLIC_TRUST_INPUT_REQUIRED
+trust_input_type_mismatch PIE-R1002 PUBLIC_TRUST_INPUT_TYPE
+values_missing PIE-R1001 PUBLIC_VALUES_REQUIRED
+values_type_mismatch PIE-R1002 PUBLIC_VALUES_TYPE
+view_call_not_admitted PIE-R2007 MYSQL_VIEW_UNQUALIFIED_CALL POSTGRES_SOURCE_CALLABLE_NOT_QUALIFIED
+view_computed_column_not_admitted PIE-R2007 MYSQL_VIEW_COMPUTED_COLUMN
+view_cycle_found PIE-R2007 PIE-R3999 MYSQL_VIEW_DEPENDENCY_CYCLE POSTGRES_SOURCE_CYCLE_OR_DEPTH
+view_definition_limit_exceeded PIE-R3004 MYSQL_VIEW_DEFINITION_SIZE
+view_edge_limit_exceeded PIE-R3004 MYSQL_VIEW_EDGE_LIMIT
+view_expression_not_admitted PIE-R2007 POSTGRES_SOURCE_NODE_NOT_QUALIFIED
+view_lexical_context_mismatch PIE-R2007 MYSQL_VIEW_LEXICAL_CONTEXT
+view_nesting_limit_exceeded PIE-R2007 MYSQL_VIEW_NESTING
+view_object_limit_exceeded PIE-R3004 MYSQL_VIEW_OBJECT_LIMIT
+view_resource_limit_exceeded PIE-R3004 MYSQL_VIEW_RESOURCE_LIMIT
+view_security_limit_exceeded PIE-R3004 MYSQL_VIEW_SECURITY_LIMIT
+view_token_limit_exceeded PIE-R3004 MYSQL_VIEW_TOKEN_LIMIT
+workspace_budget_mismatch PIE-R1002 PUBLIC_WORKSPACE_BUDGET
+workspace_budget_missing PIE-R1001 PUBLIC_WORKSPACE_BUDGET
+workspace_engine_mismatch PIE-R1009 WORKSPACE_PROFILE_SQLITE
+workspace_identity_mismatch PIE-R1002 PUBLIC_WORKSPACE_IDENTITY
+workspace_identity_missing PIE-R1001 PUBLIC_WORKSPACE_IDENTITY
+workspace_open_conflict PIE-R1009 WORKSPACE_IN_PROCESS
+workspace_platform_mismatch PIE-R1009 WORKSPACE_PROFILE_PLATFORM
+workspace_reference_mismatch PIE-R1002 PUBLIC_WORKSPACE_REFERENCE
+workspace_root_mismatch PIE-R1002 PUBLIC_WORKSPACE_ROOT
+workspace_root_missing PIE-R1001 PUBLIC_WORKSPACE_ROOT
+";
+
+/// The registry (`pietto_diag::details`) holds exactly the words and codes of [`RUN_WORDS`], and
+/// each label has its word under each of them.
+#[test]
+fn test_the_registry_holds_the_run_time_words_with_their_codes() {
+    use std::collections::BTreeSet;
+    let mut words = vec![];
+    let mut labels = BTreeSet::new();
+    for line in RUN_WORDS.lines() {
+        let mut items = line.split(' ');
+        let word = items.next().unwrap_or_default();
+        let (codes, of): (Vec<&str>, Vec<&str>) = items.partition(|item| item.starts_with("PIE-R"));
+        for (label, code) in of.iter().flat_map(|l| codes.iter().map(move |c| (l, c))) {
+            let shown = errors::project(code, label);
+            assert_eq!(shown.split(':').next(), Some(word), "{code} {label}");
+        }
+        labels.extend(of.iter().map(|label| (*label, word)));
+        words.push((word, codes));
+    }
+    let registered: Vec<(&str, Vec<&str>)> = (pietto_diag::details::WORDS.iter())
+        .filter(|entry| !entry.run.is_empty())
+        .map(|entry| (entry.word, entry.run.to_vec()))
+        .collect();
+    assert_eq!(words, registered);
+    let tables: BTreeSet<(&str, &str)> = (errors::_PUBLIC_WORDS.iter().copied())
+        .chain((errors::_PUBLIC_WORDS_BY_CODE.iter()).map(|(label, _, word)| (*label, *word)))
+        .chain([("SQLITE_ERRORCODE_1", "engine_call_failed")])
+        .collect();
+    assert_eq!(labels, tables);
+    // The code tables give no label a code that its word does not have.
+    for (label, code) in [errors::_REQUEST, errors::_BUNDLE, errors::_ATTEMPT].concat() {
+        let word = errors::project(code, label);
+        assert!(
+            word.starts_with("internal_")
+                || words.iter().any(|(w, c)| *w == word && c.contains(&code)),
+            "{code} {label}: {word}"
+        );
+    }
+}
+
+/// One projection at the public entry: a label's word, with its parameters, `internal_*` for a
+/// label without one, and a public word as it is.
+#[test]
+fn test_a_private_label_becomes_one_public_word() {
+    for (code, label, word) in [
+        (
+            "PIE-R1006",
+            "BINDING_VALUE:3:Int",
+            "slot_value_mismatch:3:Int",
+        ),
+        ("PIE-R3003", "SQLITE_ERRORCODE_9", "engine_call_failed:9"),
+        ("PIE-R1004", "LIMIT", "result_width_limit_exceeded"),
+        ("PIE-R3004", "LIMIT", "batch_limit_exceeded"),
+        (
+            "PIE-R1008",
+            "COMPILED_GENERATED_NAME",
+            "internal_compiled_generated_name",
+        ),
+        (
+            "PIE-R1004",
+            "EXECUTION_REALIZATION_NOT_DELIVERED",
+            "internal_lowering_not_delivered",
+        ),
+        (
+            "PIE-R1004",
+            "PUBLIC_R2_STAGE:2:Int",
+            "internal_recovery_stage:2:Int",
+        ),
+    ] {
+        let shown = errors::failure(code, Some(label), None, None, None);
+        assert_eq!(shown.detail.as_deref(), Some(word), "{label}");
+        assert_eq!(errors::project(code, word), word, "a word stays");
+        let name = word.split(':').next().unwrap_or_default();
+        assert!(pietto_diag::details::grammatical(name), "{word}");
+    }
+}
+
+/// The job store's refusal keeps a public word that the store raises, and a text that is neither
+/// that nor a label gives no detail.
+#[test]
+fn test_a_job_store_may_raise_a_public_word() {
+    for (text, word) in [
+        (
+            "WORKSPACE_PROFILE_SQLITE",
+            Some("workspace_engine_mismatch"),
+        ),
+        (
+            "workspace_engine_mismatch",
+            Some("workspace_engine_mismatch"),
+        ),
+        ("workspace is locked", None),
+    ] {
+        let error = Raised::new(
+            ("pietto._project.project_job_workspace", "JobStoreError"),
+            text,
+        );
+        let failure = errors::workspace_failure(&error);
+        assert_eq!(failure.detail.as_deref(), word, "{text}");
+    }
+}
+
+/// A lower-case word that is not registered is Pietto's own mistake.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "source_thing_missing is not registered")]
+fn test_an_unregistered_public_word_is_refused_in_a_debug_build() {
+    errors::project("PIE-R2007", "source_thing_missing");
+}
+
+/// Nor may a public call raise a word with a code that the registry does not give it, so each
+/// refusal of a test on a debug build checks its pair.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "is not registered with its code")]
+fn test_a_word_with_another_code_is_refused_in_a_debug_build() {
+    let failure = errors::failure(
+        "PIE-R1002",
+        Some("PUBLIC_ACCESS_REQUIRED"),
+        None,
+        None,
+        None,
+    );
+    errors::RequestRejected::new(failure);
+}
+
+/// A failure that the SQL raises by name (`json_extract('{}', 'Pietto Float overflow')`) has the
+/// word of that name, and any other SQLite error its number.
+#[test]
+fn test_a_failure_that_the_sql_names_comes_before_the_error_code() {
+    let raised = |text: &str| Raised {
+        sqlite_errorcode: Some(1),
+        ..Raised::new(("sqlite3", "OperationalError"), text)
+    };
+    for (text, word) in [
+        ("bad JSON path: 'Pietto Float overflow'", "float_overflow"),
+        (
+            "bad JSON path: 'Pietto Float underflow: use Decimal'",
+            "float_underflow",
+        ),
+        (
+            "bad JSON path: 'Pietto Float division by zero'",
+            "float_division_by_zero",
+        ),
+        ("bad JSON path: 'Pietto Float'", "engine_call_failed:1"),
+        ("bad JSON path: 'Float overflow'", "engine_call_failed:1"),
+        ("integer overflow", "int_overflow"),
+    ] {
+        let failure =
+            errors::attempt_failure(&raised(text), Some("read"), false, true, true, false);
+        assert_eq!(
+            (failure.code.as_str(), failure.detail.as_deref()),
+            ("PIE-R3003", Some(word)),
+            "{text}"
+        );
+    }
 }

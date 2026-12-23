@@ -72,11 +72,11 @@ def _cell(entry, route, origin, control, word):
     ]
 
 
-ROUTE = ("PIE-R1003", "COLLECTION_ROUTE")
-ENTRY = ("PIE-R1004", "COLLECTION_ENTRY")
-LIVE_QUERY = ("PIE-R1004", "PUBLIC_R2_LIVE_QUERY")
+ROUTE = ("PIE-R1003", "collection_route_not_admitted")
+ENTRY = ("PIE-R1004", "relay_collection_not_admitted")
+LIVE_QUERY = ("PIE-R1004", "internal_recovery_live_query")
 ADMIT = ("ADMIT", "ResultHandle")
-OPENED = ("PIE-R1009", "WORKSPACE_OBJECT", 1)
+OPENED = ("PIE-R1009", "internal_workspace_object", 1)
 BASELINE = (
     *_cell("execute", "postgres_rows", "live", ADMIT, ADMIT),
     *_cell("execute", "postgres_adbc", "live", ADMIT, ROUTE),
@@ -87,7 +87,7 @@ BASELINE = (
         "relay_live",
         "postgres_rows",
         "live",
-        ("PIE-R1001", "REFERENCE_SINK_ROOT", 0, 1),
+        ("PIE-R1001", "sink_root_missing", 0, 1),
         ENTRY,
     ),
 )
@@ -117,7 +117,7 @@ def _leaves(*words):
     ]
 
 
-SAVE_FOLLOWS = dict(code="PIE-R1009", detail="WORKSPACE_OBJECT", workspaces=1)
+SAVE_FOLLOWS = dict(code="PIE-R1009", detail="internal_workspace_object", workspaces=1)
 CORRUPTIONS = {
     # Each law reports its own corruption ...
     "L1 connection": (lambda: _set("save", "postgres_adbc", connects=1), "L1", True),
@@ -132,7 +132,7 @@ CORRUPTIONS = {
             "postgres_adbc",
             m.CLOSURES[1],
             code="PIE-R1004",
-            detail="COLLECTION_ENTRY",
+            detail="relay_collection_not_admitted",
         ),
         "L3",
         True,
@@ -154,7 +154,7 @@ CORRUPTIONS = {
             "save",
             "postgres_rows",
             code="PIE-R1004",
-            detail="COLLECTION_ENTRY",
+            detail="relay_collection_not_admitted",
             workspaces=0,
         ),
         "L5",
@@ -169,7 +169,10 @@ CORRUPTIONS = {
     ),
     "L7 swapped": (
         lambda: _set(
-            "recover", "postgres_rows", code="PIE-R1004", detail="PUBLIC_R2_COLLECTION"
+            "recover",
+            "postgres_rows",
+            code="PIE-R1004",
+            detail="recovery_collection_not_admitted",
         ),
         "L7",
         True,
@@ -204,7 +207,7 @@ CORRUPTIONS = {
             "postgres_adbc",
             m.CLOSURES[1],
             code="PIE-R1004",
-            detail="COLLECTION_LEAF",
+            detail="collection_child_not_admitted",
         ),
         "L3",
         False,
@@ -218,7 +221,7 @@ CORRUPTIONS = {
     ),
     "L8 one leaf": (lambda: _leaves(ENTRY), "L8", False),
     "L8 leaf word": (
-        lambda: _leaves(ENTRY, ("PIE-R1004", "COLLECTION_LEAF")),
+        lambda: _leaves(ENTRY, ("PIE-R1004", "collection_child_not_admitted")),
         "L8",
         False,
     ),

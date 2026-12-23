@@ -328,7 +328,7 @@ def execute(
     reads, then isolation and limits; then the loaded PyArrow is the pinned
     distribution (PIE-R2001 when it is not installed, otherwise PIE-R2002,
     raised here as RequestRejected), and each table's selected columns are
-    admitted and copied (PIE-R1002 details ``DUCKDB_ARROW_*``). The handle
+    admitted and copied (PIE-R1002 ``source_*``, ``capture_*``). The handle
     is returned only after those copies exist. The pinned duckdb and the
     session are checked when the attempt opens.
 
@@ -339,9 +339,9 @@ def execute(
     binding and code identity checks, these checks take the place of the
     premise, access, isolation and limits values, in this order: the path
     is a non-empty ``str`` or ``os.PathLike`` without NUL (PIE-R1002
-    EXECUTION_ACCESS), then isolation and limits; then the platform is
+    access_not_admitted), then isolation and limits; then the platform is
     Linux x86-64 and the linked SQLite is the qualified build (PIE-R2002
-    SQLITE_BUILD, raised here as RequestRejected). No file is opened here;
+    engine_build_mismatch, raised here as RequestRejected). No file is opened here;
     the pinned PyArrow, the file and its source are checked when the
     attempt opens (docs/spec/sqlite-project-v1.md, "Execution").
     """

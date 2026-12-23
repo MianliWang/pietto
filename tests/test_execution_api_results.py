@@ -115,18 +115,18 @@ def test_a_result_wider_than_one_batch_is_refused_before_it_runs(tmp_path):
     wide = _wide(tmp_path / "wide", 65)
     assert _refusal(lambda: execution.execute(wide, **WIDE_ACCESS)) == (
         "PIE-R1004",
-        "LIMIT",
+        "result_width_limit_exceeded",
     )
     # The width is checked before a premise that does not cover the source.
     premise = execution.PostgresDeploymentPremise(("public", "pg_catalog"))
     narrow = dict(WIDE_ACCESS, premise=premise)
     assert _refusal(lambda: execution.execute(fits, **narrow)) == (
         "PIE-R1002",
-        "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+        "premise_scope_mismatch",
     )
     assert _refusal(lambda: execution.execute(wide, **narrow)) == (
         "PIE-R1004",
-        "LIMIT",
+        "result_width_limit_exceeded",
     )
     # The workspace does not exist: opening it first would be PIE-R1009.
     workspace = execution.WorkspaceRef(str(tmp_path / "never"), "ws-" + "0" * 32)
@@ -134,7 +134,7 @@ def test_a_result_wider_than_one_batch_is_refused_before_it_runs(tmp_path):
         lambda: execution.save(
             workspace, wide, operation="op-" + "0" * 32, **WIDE_ACCESS
         )
-    ) == ("PIE-R1004", "LIMIT")
+    ) == ("PIE-R1004", "result_width_limit_exceeded")
 
 
 def test_postgres_adbc_and_mysql_rows_refuse_the_same_width(tmp_path):
@@ -143,7 +143,7 @@ def test_postgres_adbc_and_mysql_rows_refuse_the_same_width(tmp_path):
     adbc = dict(WIDE_ACCESS, route="postgres_adbc")
     assert _refusal(lambda: execution.execute(_wide(tmp_path / "pg", 65), **adbc)) == (
         "PIE-R1004",
-        "LIMIT",
+        "result_width_limit_exceeded",
     )
     access = execution.MySQLAccess(
         "mysql.example.test", 3306, "app", "reader", "pw", "/ca.pem", "reader"
@@ -171,7 +171,7 @@ def test_postgres_adbc_and_mysql_rows_refuse_the_same_width(tmp_path):
         )
 
     mysql(64)().close()
-    assert _refusal(mysql(65)) == ("PIE-R1004", "LIMIT")
+    assert _refusal(mysql(65)) == ("PIE-R1004", "result_width_limit_exceeded")
 
 
 def test_a_collected_field_counts_each_child_field_against_the_batch(tmp_path):
@@ -207,5 +207,5 @@ def test_a_collected_field_counts_each_child_field_against_the_batch(tmp_path):
     wide = query(64)
     assert _refusal(lambda: execution.execute(wide, **arguments)) == (
         "PIE-R1004",
-        "LIMIT",
+        "result_width_limit_exceeded",
     )

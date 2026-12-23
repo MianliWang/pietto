@@ -59,12 +59,12 @@ fn test_public_recovery_rejects_invalid_bounds_before_workspace() {
             .starts_with("ACCEPTANCE_")
     );
     for (purpose, seconds, detail) in [
-        (s(""), int(60), "ACCEPTANCE_PURPOSE"),
-        (s("unprintable\n"), int(60), "ACCEPTANCE_PURPOSE"),
-        (s(&"x".repeat(257)), int(60), "ACCEPTANCE_PURPOSE"),
-        (s("recovery"), int(0), "ACCEPTANCE_BOUND"),
-        (s("recovery"), Value::Bool(true), "ACCEPTANCE_BOUND"),
-        (s("recovery"), int(86401), "ACCEPTANCE_BOUND"),
+        (s(""), int(60), "purpose_not_admitted"),
+        (s("unprintable\n"), int(60), "purpose_not_admitted"),
+        (s(&"x".repeat(257)), int(60), "purpose_not_admitted"),
+        (s("recovery"), int(0), "seconds_out_of_range"),
+        (s("recovery"), Value::Bool(true), "seconds_out_of_range"),
+        (s("recovery"), int(86401), "seconds_out_of_range"),
     ] {
         assert_eq!(
             refusal(call(&purpose, &seconds)),
@@ -253,50 +253,58 @@ fn test_recover_refuses_its_other_inputs_first_whatever_the_restatement() {
         (
             &since,
             vec![("premise", narrow)],
-            ("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE"),
+            ("PIE-R1002", "premise_scope_mismatch"),
         ),
         (
             &since,
             vec![("access", pg("127.0.0.1", 0, "require"))],
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
         (
             &since,
             vec![("access", pg(host, 5432, "disable"))],
-            ("PIE-R1002", "EXECUTION_ACCESS_PROFILE"),
+            ("PIE-R1002", "access_profile_not_admitted"),
         ),
         (
             &since,
             vec![("isolation", s("dirty"))],
-            ("PIE-R1002", "EXECUTION_ISOLATION"),
+            ("PIE-R1002", "isolation_not_admitted"),
         ),
         (
             &since,
             vec![("limits", wide)],
-            ("PIE-R1002", "EXECUTION_LIMITS"),
+            ("PIE-R1002", "limits_not_admitted"),
         ),
-        (&loaded, vec![], ("PIE-R1004", "PUBLIC_R2_LIVE_QUERY")),
+        (
+            &loaded,
+            vec![],
+            ("PIE-R1004", "internal_recovery_live_query"),
+        ),
         (
             &since,
             vec![("source_requirements", Value::Tuple(vec![]))],
-            ("PIE-R1004", "PUBLIC_R2_SOURCE_CLOSURE"),
+            ("PIE-R1004", "recovery_source_closure_mismatch"),
         ),
         (
             &since,
             vec![("source_requirements", declared)],
-            ("PIE-R1004", "PUBLIC_R2_SOURCE_ORDER"),
+            ("PIE-R1004", "recovery_source_order_mismatch"),
         ),
         (
             &grouped,
             vec![],
-            ("PIE-R1004", "PUBLIC_R2_COMPUTED_GROUP_KEY"),
+            ("PIE-R1004", "recovery_group_key_not_admitted"),
         ),
         (
             &exists,
             vec![],
-            ("PIE-R1004", "REFINEMENT_EXPRESSION_BLOCK_READ"),
+            ("PIE-R1004", "refinement_relation_read_not_admitted"),
         ),
-        (&lateral, vec![], ("PIE-R1004", "REFINEMENT_LATERAL_JOIN")),
+        (
+            &lateral,
+            vec![],
+            ("PIE-R1004", "refinement_lateral_join_not_admitted"),
+        ),
     ];
     for (query, overrides, (code, detail)) in &cases {
         // Equal for one query, different or unbindable for the other.
@@ -348,8 +356,8 @@ fn test_recovery_acceptance_refuses_invalid_caller_declaration_before_source() {
         "{reached:?}"
     );
     for (purpose, seconds, reason) in [
-        ("", 60, "ACCEPTANCE_PURPOSE"),
-        ("recovery", 0, "ACCEPTANCE_BOUND"),
+        ("", 60, "purpose_not_admitted"),
+        ("recovery", 0, "seconds_out_of_range"),
     ] {
         super::forge::raises_store(call(purpose, seconds), reason);
     }
@@ -455,20 +463,20 @@ fn test_recover_judges_restated_parameters_by_the_saved_binding() {
     ] {
         assert_eq!(
             recover_with(&workspace, &parameters, &generation),
-            pair("PIE-R1009", "BINDING_VECTOR"),
+            pair("PIE-R1009", "saved_binding_mismatch"),
             "{parameters:?}"
         );
     }
     // The saved values pass the restatement and meet the next stored fact.
     assert_eq!(
         recover_with(&workspace, &low(int(5)), &generation),
-        pair("PIE-R1009", "EXTRACTION_UNKNOWN")
+        pair("PIE-R1009", "internal_extraction_unknown")
     );
     // The workspace's own checks come first: no saved binding, no comparison.
     let unknown = format!("gen-{}", "0".repeat(32));
     assert_eq!(
         recover_with(&workspace, &low(Value::Bool(true)), &unknown),
-        pair("PIE-R1009", "GENERATION_UNKNOWN")
+        pair("PIE-R1009", "internal_generation_unknown")
     );
     let reopened = super::forge::open_workspace(&opened.root, &opened.identity).expect("open");
     let owners: i64 = w::read(&reopened, |c| {
@@ -483,7 +491,7 @@ fn test_recover_judges_restated_parameters_by_the_saved_binding() {
     };
     assert_eq!(
         recover_with(&not_opened('0'), &list, &generation),
-        pair("PIE-R1002", "PUBLIC_PARAMETERS_TYPE")
+        pair("PIE-R1002", "parameters_type_mismatch")
     );
 }
 
@@ -707,7 +715,10 @@ fn test_public_recovery_refuses_preflight_before_runtime() {
         supported(),
     ));
     x::ACCEPT_RECOVERY.set(None);
-    assert_eq!(refused, ("PIE-R1009".to_owned(), "JOB_UNKNOWN".to_owned()));
+    assert_eq!(
+        refused,
+        ("PIE-R1009".to_owned(), "internal_job_unknown".to_owned())
+    );
     assert_eq!(ACCEPTED.get(), 1);
     assert_eq!(
         runtime_owners(&root, &identity),
@@ -1081,7 +1092,7 @@ fn test_public_recover_binds_the_recorded_statement_time() {
         refusal(recover_now()),
         (
             "PIE-R1009".to_owned(),
-            "EXTRACTION_SPECIFICATION".to_owned()
+            "internal_extraction_specification".to_owned()
         )
     );
 }

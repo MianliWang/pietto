@@ -102,8 +102,8 @@ IDENTITY_CHILD = """import sys
 sys.path.insert(0, sys.argv[1])
 from pietto import _native
 # None is the extension's refusal, which the shell raises as PIE-R1005
-# COMPILED_CODE_ORIGIN (pietto-native code_identity).
-print(_native.code_identity() or "PIE-R1005 COMPILED_CODE_ORIGIN")
+# code_origin_unproven (pietto-native code_identity).
+print(_native.code_identity() or "PIE-R1005 code_origin_unproven")
 """
 
 
@@ -122,7 +122,7 @@ def _installed_identity(site: Path) -> str:
 def test_an_unreadable_code_file_refuses_the_code_identity(tmp_path):
     """A code file of the installed package that cannot be read, here a
     directory named `*.py`, leaves the installed code open: both builds
-    refuse with PIE-R1005 COMPILED_CODE_ORIGIN, as for a symlinked one,
+    refuse with PIE-R1005 code_origin_unproven, as for a symlinked one,
     where the pure build raised the OSError (L1's review, finding L1-ID-4).
     Seen in a copy of the install; removing the directory gives the copy's
     identity again."""
@@ -141,7 +141,7 @@ def test_an_unreadable_code_file_refuses_the_code_identity(tmp_path):
     seen.append(_installed_identity(site))
     unreadable.rmdir()
     seen.append(_installed_identity(site))
-    assert seen[1] == "PIE-R1005 COMPILED_CODE_ORIGIN"
+    assert seen[1] == "PIE-R1005 code_origin_unproven"
     assert seen[0] == seen[2] and len(seen[0]) == 64
 
 
@@ -191,9 +191,9 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
     a bundle exported before still loads. The native identity is the build's
     digest only while every RECORD row holds its file's current bytes
     (R-W9-52), so case 1 gives the installed code's digest, and it lists every
-    directory, so case 2 refuses it with PIE-R1005 COMPILED_CODE_ORIGIN. The
+    directory, so case 2 refuses it with PIE-R1005 code_origin_unproven. The
     earlier bundle is refused with PIE-R1005 accepted_compatibility_mismatch in
-    case 1, and in case 2 with COMPILED_CODE_ORIGIN, since the extension
+    case 1, and in case 2 with code_origin_unproven, since the extension
     checks the installed code before it compares the bundle's identity."""
     import _pietto_execution_api as api
     import pietto
@@ -236,7 +236,7 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
         assert seen[1] == "PIE-R1005 accepted_compatibility_mismatch"
         assert seen[0] != before and len(seen[0]) == 64
     else:
-        assert seen == ["PIE-R1005 COMPILED_CODE_ORIGIN"] * 2
+        assert seen == ["PIE-R1005 code_origin_unproven"] * 2
 
 
 def _facts(wheel: bytes) -> dict:

@@ -224,7 +224,7 @@ From the freeze release `0.2.3`, query bundles and saved jobs are bound to
 the exact installed code. One made by other code is refused rather than
 misread: a bundle with `PIE-R1005`, a saved job with `PIE-R1009` by every
 call but `inspect_job`, which reads only its recorded metadata; today the
-saved job's refusal carries the `detail` `JOB_COMPATIBILITY`, which may
+saved job's refusal carries the `detail` `job_code_mismatch`, which may
 change as a `detail` may. This holds provided every process that imported
 Pietto restarts after the installed code changes
 ([repeated calls and invalidation](../execution.md#repeated-calls-and-invalidation)):

@@ -68,7 +68,13 @@ fn row_bounds_match_the_oracle() {
                 (s(get(&record, "project")), record)
             })
             .collect();
-    let data = std::fs::read_to_string(fixtures.join("row_bounds.jsonl")).expect("fixture");
+    // 0.2.3 gave a collection's bounds the label of the source check's.
+    let data = std::fs::read_to_string(fixtures.join("row_bounds.jsonl"))
+        .expect("fixture")
+        .replace(
+            "POSTGRES_SOURCE_RESOURCE_LIMIT",
+            "COLLECTION_RESOURCE_LIMIT",
+        );
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("row_bounds");
     let _ = std::fs::remove_dir_all(&base);
     let (mut cells, mut failures) = (0, Vec::new());

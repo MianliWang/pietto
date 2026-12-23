@@ -179,6 +179,24 @@ fn test_qualified_adbc_carriers_and_coordinated_damage() {
             ["ResultError"]
         );
     }
+    // A number that the column holds and its declaration does not admit is the data's fault, as on
+    // the other routes; the driver writes the first three. A text that is no number is not.
+    let long = "1".repeat(257);
+    for (value, label) in [
+        ("nan", "^VALUE_DOMAIN$"),
+        ("inf", "^VALUE_DOMAIN$"),
+        ("-inf", "^VALUE_DOMAIN$"),
+        (&*long, "^VALUE_DOMAIN$"),
+        ("1e100", "^EXECUTION_CARRIER$"),
+    ] {
+        let mut damaged = raw.clone();
+        damaged[8] = str_value(value);
+        assert_py_err!(
+            decode_native_rows(&output, "postgres_adbc", Some(&meta), &[damaged]),
+            ["ResultError"],
+            label
+        );
+    }
     type Edit = Box<dyn Fn(&mut AdbcColumnMeta)>;
     let typed = |t: &'static str| -> Edit { Box::new(move |m| m.r#type = t.to_owned()) };
     let metadata = |pairs: &'static [(&'static [u8], &'static [u8])]| -> Edit {

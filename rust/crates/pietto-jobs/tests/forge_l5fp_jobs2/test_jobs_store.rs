@@ -769,7 +769,7 @@ fn test_record_and_size_bounds_fail_closed() {
     let binding = bind(text, &big, &big).unwrap();
     raises_store(
         s::register_binding(&publisher, &binding, &op()),
-        "BINDING_VECTOR",
+        "BINDING_VECTOR_SIZE",
     );
     publisher.close().unwrap();
     assert!(same_record(&s::job_record(&ws, &g.job).unwrap(), &before));

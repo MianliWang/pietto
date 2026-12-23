@@ -454,7 +454,7 @@ pub fn _live_shape(
                     .map_err(schema_raised)?
                     .is_some()
                 {
-                    return Err(Raised::value_error("PUBLIC_R2_UNQUALIFIED_FORM"));
+                    return Err(Raised::value_error("PUBLIC_R2_ORDER_KEY"));
                 }
             }
         }

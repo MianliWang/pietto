@@ -99,7 +99,7 @@ def open_saved_read(
     """Open one source-free R1 reader with caller-held durable operations.
 
     ``values`` and ``parameters`` restate the saved generation's binding:
-    each must equal the saved value with the same type (BINDING_VECTOR); a
+    each must equal the saved value with the same type (saved_binding_mismatch); a
     binding that names parameters requires ``parameters``."""
 
     from pietto.execution import _native_classes

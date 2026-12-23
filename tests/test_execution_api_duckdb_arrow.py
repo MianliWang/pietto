@@ -132,9 +132,9 @@ def test_verified_values_require_empty_access_and_check_pyarrow_on_every_call(
             emission_contract="contract.json",
         )
     )
-    assert _refusal(query, access=None) == ("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")
+    assert _refusal(query, access=None) == ("PIE-R1001", "access_missing")
     extra = execution.DuckDBArrowInput("orders", orders(pa))
-    assert _refusal(query, access=extra) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    assert _refusal(query, access=extra) == ("PIE-R1002", "source_schema_mismatch")
     with execution.execute(
         query, route="duckdb_arrow", access=(), premise=None
     ) as handle:
@@ -143,8 +143,8 @@ def test_verified_values_require_empty_access_and_check_pyarrow_on_every_call(
     # Even with no input table the route delivers PyArrow batches.
     missing = ("PIE-R2001", "ARROW_DEPENDENCY_MISSING")
     monkeypatch.setattr("pietto._extras.pyarrow", lambda: (None, missing))
-    assert _refusal(query, access=()) == missing
-    assert _refusal(query, access=extra) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    assert _refusal(query, access=()) == ("PIE-R2001", "pyarrow_missing")
+    assert _refusal(query, access=extra) == ("PIE-R1002", "source_schema_mismatch")
 
 
 def test_typed_values_result_keeps_field_names_and_bag(tmp_path: Path) -> None:
@@ -687,31 +687,31 @@ def test_checks_one_to_eight_refuse_in_order_and_import_nothing(
     facts = json.loads(result.stdout)
     assert facts["loaded"] == []
     assert facts["seen"] == [
-        ["PIE-R1001", "PUBLIC_QUERY_REQUIRED"],
-        ["PIE-R1002", "PUBLIC_QUERY_TYPE"],
-        ["PIE-R1001", "PUBLIC_ROUTE_REQUIRED"],
-        ["PIE-R1002", "PUBLIC_ROUTE_TYPE"],
-        ["PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"],
-        ["PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"],
-        ["PIE-R1001", "PUBLIC_ACCESS_REQUIRED"],
-        ["PIE-R1002", "PUBLIC_ACCESS_TYPE"],
-        ["PIE-R1002", "PUBLIC_PREMISE_TYPE"],
-        ["PIE-R1001", "PUBLIC_LIMITS_REQUIRED"],
-        ["PIE-R1002", "PUBLIC_LIMITS_TYPE"],
-        ["PIE-R1001", "PUBLIC_ISOLATION_REQUIRED"],
-        ["PIE-R1002", "PUBLIC_VALUES_TYPE"],
-        ["PIE-R1002", "PUBLIC_PARAMETERS_TYPE"],
-        ["PIE-R1006", "BINDING_SLOTS"],
-        ["PIE-R1006", "BINDING_PARAMETERS"],
-        ["PIE-R1006", "BINDING_PARAMETERS"],
-        ["PIE-R1006", "BINDING_PARAMETER:0:Int"],
-        ["PIE-R1006", "BINDING_PARAMETER:0:Int"],
-        ["PIE-R1006", "BINDING_PARAMETER:0:Int"],
-        ["PIE-R1002", "EXECUTION_ACCESS"],
-        ["PIE-R1002", "EXECUTION_ACCESS"],
-        ["PIE-R1002", "EXECUTION_ACCESS"],
-        ["PIE-R1002", "PUBLIC_VALUES_TYPE"],
-        ["PIE-R1006", "BINDING_SLOTS"],
+        ["PIE-R1001", "query_missing"],
+        ["PIE-R1002", "query_type_mismatch"],
+        ["PIE-R1001", "route_missing"],
+        ["PIE-R1002", "route_type_mismatch"],
+        ["PIE-R1003", "route_dialect_mismatch"],
+        ["PIE-R1003", "route_not_admitted"],
+        ["PIE-R1001", "access_missing"],
+        ["PIE-R1002", "access_type_mismatch"],
+        ["PIE-R1002", "premise_type_mismatch"],
+        ["PIE-R1001", "limits_missing"],
+        ["PIE-R1002", "limits_type_mismatch"],
+        ["PIE-R1001", "isolation_missing"],
+        ["PIE-R1002", "values_type_mismatch"],
+        ["PIE-R1002", "parameters_type_mismatch"],
+        ["PIE-R1006", "slot_count_mismatch"],
+        ["PIE-R1006", "parameter_names_mismatch"],
+        ["PIE-R1006", "parameter_names_mismatch"],
+        ["PIE-R1006", "parameter_value_mismatch:0:Int"],
+        ["PIE-R1006", "parameter_value_mismatch:0:Int"],
+        ["PIE-R1006", "parameter_value_mismatch:0:Int"],
+        ["PIE-R1002", "access_not_admitted"],
+        ["PIE-R1002", "access_not_admitted"],
+        ["PIE-R1002", "access_not_admitted"],
+        ["PIE-R1002", "values_type_mismatch"],
+        ["PIE-R1006", "slot_count_mismatch"],
     ]
 
 
@@ -775,16 +775,16 @@ def test_checks_nine_to_thirteen_refuse_in_order_and_import_no_duckdb(
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "seen": [
-            ["PIE-R1002", "DUCKDB_ARROW_SCHEMA"],
-            ["PIE-R1002", "DUCKDB_ARROW_SCHEMA"],
-            ["PIE-R1002", "EXECUTION_ISOLATION"],
-            ["PIE-R1002", "EXECUTION_ISOLATION"],
-            ["PIE-R1002", "EXECUTION_LIMITS"],
-            ["PIE-R1002", "EXECUTION_LIMITS"],
-            ["PIE-R1002", "DUCKDB_ARROW_SCHEMA"],
-            ["PIE-R1002", "DUCKDB_ARROW_SCHEMA"],
-            ["PIE-R1002", "EXECUTION_ISOLATION"],
-            ["PIE-R1002", "EXECUTION_LIMITS"],
+            ["PIE-R1002", "source_schema_mismatch"],
+            ["PIE-R1002", "source_schema_mismatch"],
+            ["PIE-R1002", "isolation_not_admitted"],
+            ["PIE-R1002", "isolation_not_admitted"],
+            ["PIE-R1002", "limits_not_admitted"],
+            ["PIE-R1002", "limits_not_admitted"],
+            ["PIE-R1002", "source_schema_mismatch"],
+            ["PIE-R1002", "source_schema_mismatch"],
+            ["PIE-R1002", "isolation_not_admitted"],
+            ["PIE-R1002", "limits_not_admitted"],
         ],
         "loaded": [],
         "end": "NOT_STARTED",
@@ -852,7 +852,16 @@ def test_the_capture_refuses_every_forged_table_before_any_session(
             access=execution.DuckDBArrowInput("orders", table),
             parameters={"min_amount": 1},
         )
-        assert refused == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA"), name
+        detail = {
+            "null in a non-null field": "source_null_found",
+            "NaN": "source_value_out_of_range",
+            "+Inf": "source_value_out_of_range",
+            "-Inf": "source_value_out_of_range",
+            "invalid UTF-8": "source_value_out_of_range",
+            "too many characters": "source_value_out_of_range",
+            "too many characters, each a NUL": "source_value_out_of_range",
+        }.get(name, "source_schema_mismatch")
+        assert refused == ("PIE-R1002", detail), name
     admitted = orders(pa, ((1, 5, "é" * 100, True, -0.0),))
     _handle(pa, query, admitted, parameters={"min_amount": 1}).close()
 
@@ -880,7 +889,7 @@ def test_an_int_outside_the_declared_range_is_refused(tmp_path: Path) -> None:
             access = execution.DuckDBArrowInput("orders", table)
             assert _refusal(query, access=access, **arguments) == (
                 "PIE-R1002",
-                "DUCKDB_ARROW_SCHEMA",
+                "source_value_out_of_range",
             )
 
 
@@ -1049,7 +1058,7 @@ def test_asof_chooses_the_latest_matching_time_and_preserves_ties(
     distinct = _inputs(
         pa, "orders", "later", orders=events(pa, (event(1, 5),)), later=right
     )
-    assert _refusal(query, access=distinct) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    assert _refusal(query, access=distinct) == ("PIE-R1002", "source_key_duplicate")
 
 
 @pytest.mark.parametrize("staged", (False, True))
@@ -1449,25 +1458,28 @@ def test_the_inputs_must_name_each_relation_once(
     pa = _pyarrow()
     query = joined_query
     arguments: dict[str, Any] = {"parameters": {"least": 0}}
-    schema = ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    schema = ("PIE-R1002", "source_schema_mismatch")
     for access, refused in (
         (_inputs(pa, "orders", "customers", "orders"), schema),
         (_inputs(pa, "orders"), schema),
         (_inputs(pa, "orders")[0], schema),
         ((), schema),
         (_inputs(pa, "orders", "customers", "more", more=orders(pa)), schema),
-        (list(_inputs(pa, "orders", "customers")), ("PIE-R1002", "PUBLIC_ACCESS_TYPE")),
+        (
+            list(_inputs(pa, "orders", "customers")),
+            ("PIE-R1002", "access_type_mismatch"),
+        ),
         (
             (*_inputs(pa, "orders"), ("customers", customers(pa))),
-            ("PIE-R1002", "PUBLIC_ACCESS_TYPE"),
+            ("PIE-R1002", "access_type_mismatch"),
         ),
         (
             (*_inputs(pa, "orders"), execution.DuckDBArrowInput("", customers(pa))),
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
         (
             (*_inputs(pa, "orders"), execution.DuckDBArrowInput("customers", object())),
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
     ):
         assert _refusal(query, access=access, **arguments) == refused, access
@@ -1488,9 +1500,16 @@ def test_the_capture_checks_each_later_input_as_it_checks_the_first(
     the `int_range` that rule 7c's proof reads, a NULL in a non-null field,
     a `Float` that is not finite, a `Text` beyond its characters, or a
     `Date`, `Timestamp` or `Decimal` outside its interval, is refused before
-    any session (DUCKDB_ARROW_SCHEMA)."""
+    any session, each cause by its own word."""
     pa = _engine()
-    schema = ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+
+    def refused(name: str) -> tuple[str, str]:
+        if name == "null in a non-null field":
+            return ("PIE-R1002", "source_null_found")
+        types = ("int32", "large_string", "float32", "timestamp_ns", "decimal_scale")
+        problem = "schema_mismatch" if name in types else "value_out_of_range"
+        return ("PIE-R1002", f"source_{problem}")
+
     body = (
         "table result:\n    from orders\n"
         "    inner join customers on customers.name == orders.note\n"
@@ -1517,7 +1536,7 @@ def test_the_capture_checks_each_later_input_as_it_checks_the_first(
             execution.DuckDBArrowInput("orders", first),
             execution.DuckDBArrowInput("customers", table),
         )
-        assert _refusal(query, access=access) == schema, name
+        assert _refusal(query, access=access) == refused(name), name
     access = (
         execution.DuckDBArrowInput("orders", first),
         execution.DuckDBArrowInput("customers", later),
@@ -1557,7 +1576,7 @@ def test_the_capture_checks_each_later_input_as_it_checks_the_first(
             execution.DuckDBArrowInput("orders", events(pa, one)),
             execution.DuckDBArrowInput("later", events(pa, one, **{column: array})),
         )
-        assert _refusal(query, access=access) == schema, name
+        assert _refusal(query, access=access) == refused(name), name
     access = (
         execution.DuckDBArrowInput("orders", events(pa, one)),
         execution.DuckDBArrowInput("later", events(pa, one)),
@@ -1590,7 +1609,7 @@ def test_aggregates_over_join_rows_check_every_declared_key(
     access = _inputs(pa, "orders", "customers", customers=twice)
     assert _refusal(grouped, access=access, parameters={"least": 6}) == (
         "PIE-R1002",
-        "DUCKDB_ARROW_SCHEMA",
+        "source_key_duplicate",
     )
     execution.execute(
         joined_query,
@@ -1610,7 +1629,7 @@ def test_aggregates_over_join_rows_check_every_declared_key(
     assert _joined_result(pa, grouped, access)
     assert _refusal(keyed, access=access, parameters={"least": 6}) == (
         "PIE-R1002",
-        "DUCKDB_ARROW_SCHEMA",
+        "source_key_duplicate",
     )
     handle = execution.execute(
         keyed,
@@ -1768,7 +1787,7 @@ def test_a_self_join_that_aggregates_checks_the_key_of_each_read(
     access = execution.DuckDBArrowInput("orders", repeated)
     assert _refusal(grouped, access=access, **arguments) == (
         "PIE-R1002",
-        "DUCKDB_ARROW_SCHEMA",
+        "source_key_duplicate",
     )
     plain = joined(
         tmp_path / "plain", SELF_JOINED, KEYED_HEADER, narrowed(joined_contract())
@@ -1822,7 +1841,6 @@ source later: Item = duckdb.arrow("later")
     execution.execute(
         query, route="duckdb_arrow", access=inputs(shared, valid), premise=None
     ).close()
-    schema = ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
     duplicate = (1, 1, 1)
     for read, access in {
         "base": inputs(shared | {"seq": duplicate}, valid),
@@ -1831,7 +1849,9 @@ source later: Item = duckdb.arrow("later")
         "limited": inputs(shared | {"id": (1, 2, 3)}, valid),
         "mapped minimum": inputs(shared | {"id": (0, 2, 2)}, valid),
     }.items():
-        assert _refusal(query, access=access) == schema, read
+        ranged = read in ("limited", "mapped minimum")
+        detail = "source_value_out_of_range" if ranged else "source_key_duplicate"
+        assert _refusal(query, access=access) == ("PIE-R1002", detail), read
 
 
 def test_each_operator_returns_the_oracle_bag_and_keeps_its_values(
@@ -2317,10 +2337,14 @@ def test_a_batch_is_charged_the_nbytes_its_consumer_imports(
         assert [b.nbytes for b in copies] == nbytes
         assert all(c.buffers()[0] is not None for b in batches for c in b.columns)
         assert handle.outcome.bytes == sum(nbytes)
+    # The bound of one batch has its own word.
+    limits = execution.ExecutionLimits(batch_bytes=65)
+    failure = _failed(_handle(pa, projection_query, limits=limits))
+    assert (failure.code, failure.detail) == ("PIE-R3004", "batch_limit_exceeded")
     # max_bytes 54 admits exactly the first two batches and refuses the third.
     limits = execution.ExecutionLimits(batch_rows=2, max_bytes=54)
     failure = _failed(_handle(pa, projection_query, limits=limits))
-    assert (failure.code, failure.detail) == ("PIE-R3004", "EXECUTION_RESOURCE_LIMIT")
+    assert (failure.code, failure.detail) == ("PIE-R3004", "resource_limit_exceeded")
     outcome = failure.outcome
     assert outcome is not None
     assert (outcome.batches, outcome.rows, outcome.bytes) == (2, 4, 54)
@@ -3147,7 +3171,7 @@ def test_aggregating_a_decimal_join_checks_declared_keys_before_execution(
     duplicate = events(pa, (*TYPED_ROWS, TYPED_ROWS[0]))
     assert _refusal(query, access=execution.DuckDBArrowInput("orders", duplicate)) == (
         "PIE-R1002",
-        "DUCKDB_ARROW_SCHEMA",
+        "source_key_duplicate",
     )
 
 
@@ -3260,11 +3284,11 @@ def test_projected_nullable_parameters_keep_all_carriers_and_sql_null(
     access = execution.DuckDBArrowInput("orders", one)
     assert _refusal(query, access=access, parameters={}) == (
         "PIE-R1006",
-        "BINDING_PARAMETERS",
+        "parameter_names_mismatch",
     )
     assert _refusal(query, access=access, parameters={**missing, "n": True}) == (
         "PIE-R1006",
-        "BINDING_PARAMETER:0:Int",
+        "parameter_value_mismatch:0:Int",
     )
 
 
@@ -3301,7 +3325,7 @@ source orders: Line = duckdb.arrow("orders")
             query,
             access=execution.DuckDBArrowInput("orders", table),
             parameters={"k": invalid},
-        ) == ("PIE-R1006", "BINDING_PARAMETER:0:Decimal")
+        ) == ("PIE-R1006", "parameter_value_mismatch:0:Decimal")
 
 
 def test_decimal_sum_fails_on_final_or_intermediate_native_overflow(
@@ -3467,7 +3491,7 @@ def test_the_capture_refuses_typed_columns_beyond_their_type_or_interval(
 ) -> None:
     """Only date32, timestamp[us] without a time zone and decimal128 of the
     declared (p, s) are admitted, each inside its interval; every other type
-    or value is refused before any session (DUCKDB_ARROW_SCHEMA)."""
+    or value is refused before any session, a value by its own word."""
     pa = _pyarrow()
     body = "table result:\n    from orders\n    select:\n        id\n"
     query = compiled(tmp_path / "p", body, typed=True)
@@ -3507,9 +3531,15 @@ def test_the_capture_refuses_typed_columns_beyond_their_type_or_interval(
     }
     for name, columns in forged.items():
         access = execution.DuckDBArrowInput("orders", events(pa, one, **columns))
-        assert _refusal(query, access=access) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA"), (
-            name
+        ranged = name.startswith(("date_be", "timestamp_past", "timestamp_before"))
+        detail = (
+            "source_null_found"
+            if name == "timestamp_null"
+            else "source_value_out_of_range"
+            if ranged or name.endswith("_its_precision")
+            else "source_schema_mismatch"
         )
+        assert _refusal(query, access=access) == ("PIE-R1002", detail), name
     edges = {
         "cost": _over(pa, 10**12 - 1, pa.decimal128(12, 2)),
         "big": _over(pa, -(10**38) + 1, pa.decimal128(38, 10)),
@@ -3527,7 +3557,7 @@ def test_other_entry_points_refuse_a_duckdb_query(
         execution.export_bundle(query)
     assert (refused.value.code, refused.value.detail) == (
         "PIE-R1004",
-        "DUCKDB_BUNDLE_ENTRY",
+        "bundle_dialect_not_admitted",
     )
     workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
     common: dict[str, Any] = {
@@ -3568,12 +3598,15 @@ def test_other_entry_points_refuse_a_duckdb_query(
         ),
     }
     for name, call in calls.items():
-        for selected in ("duckdb_arrow", "postgres_rows"):
+        for selected, word in (
+            ("duckdb_arrow", "route_not_admitted"),
+            ("postgres_rows", "route_dialect_mismatch"),
+        ):
             with pytest.raises(execution.RequestRejected) as refused:
                 call(route=selected, **common)
             assert (refused.value.code, refused.value.detail) == (
                 "PIE-R1003",
-                "PUBLIC_ROUTE_UNAVAILABLE",
+                word,
             ), (name, selected)
     assert not (tmp_path / "absent").exists() and not (tmp_path / "sink").exists()
 
@@ -3615,11 +3648,11 @@ def test_the_existing_routes_keep_their_premises_and_refusals(tmp_path: Path) ->
     pg = execution.PostgresAccess("127.0.0.1", 5432, "d", "u", "p")
     duck = execution.DuckDBArrowInput("items", object())
     for selected, access, premise, expected in (
-        ("postgres_rows", pg, None, ("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")),
-        ("postgres_adbc", pg, None, ("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")),
-        ("postgres_rows", duck, None, ("PIE-R1002", "PUBLIC_ACCESS_TYPE")),
-        ("duckdb_arrow", duck, None, ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")),
-        ("mysql_rows", duck, None, ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")),
+        ("postgres_rows", pg, None, ("PIE-R1001", "premise_missing")),
+        ("postgres_adbc", pg, None, ("PIE-R1001", "premise_missing")),
+        ("postgres_rows", duck, None, ("PIE-R1002", "access_type_mismatch")),
+        ("duckdb_arrow", duck, None, ("PIE-R1003", "route_dialect_mismatch")),
+        ("mysql_rows", duck, None, ("PIE-R1003", "route_dialect_mismatch")),
     ):
         assert (
             _refusal(query, route=selected, access=access, premise=premise) == expected
@@ -3712,7 +3745,7 @@ def test_uuid_network_bytes_and_nullable_parameter_round_trip(tmp_path: Path) ->
             query,
             access=execution.DuckDBArrowInput("orders", table),
             parameters={"chosen": value},
-        ) == ("PIE-R1006", "BINDING_PARAMETER:0:UUID")
+        ) == ("PIE-R1006", "parameter_value_mismatch:0:UUID")
     for wrong in (
         pa.array(raw, type=pa.binary()),
         pa.array(raw, type=pa.uuid()),
@@ -3723,7 +3756,7 @@ def test_uuid_network_bytes_and_nullable_parameter_round_trip(tmp_path: Path) ->
             query,
             access=execution.DuckDBArrowInput("orders", bad),
             parameters={"chosen": target},
-        ) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+        ) == ("PIE-R1002", "source_schema_mismatch")
 
 
 def test_binary_and_json_survive_capture_read_and_null_checks(tmp_path: Path) -> None:
@@ -3791,7 +3824,7 @@ def test_binary_and_json_survive_capture_read_and_null_checks(tmp_path: Path) ->
         )
         assert _refusal(
             only_first, access=execution.DuckDBArrowInput("orders", wrong)
-        ) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+        ) == ("PIE-R1002", "source_value_out_of_range")
     for index, name, array in (
         (1, "payload", pa.array(payloads, type=pa.large_binary())),
         (2, "other", pa.array([""] * 5, type=pa.string())),
@@ -3801,7 +3834,7 @@ def test_binary_and_json_survive_capture_read_and_null_checks(tmp_path: Path) ->
         wrong = table.set_column(index, name, array)
         assert _refusal(query, access=execution.DuckDBArrowInput("orders", wrong)) == (
             "PIE-R1002",
-            "DUCKDB_ARROW_SCHEMA",
+            "source_schema_mismatch",
         )
 
 
@@ -3832,7 +3865,7 @@ def test_bytes_key_compares_native_payloads_and_checks_declared_uniqueness(
     duplicate = pa.concat_tables([table, table.slice(1, 1)])
     assert _refusal(query, access=execution.DuckDBArrowInput("orders", duplicate)) == (
         "PIE-R1002",
-        "DUCKDB_ARROW_SCHEMA",
+        "source_key_duplicate",
     )
 
 
@@ -3973,7 +4006,7 @@ def test_group_generators_and_ordered_aggregates(tmp_path: Path) -> None:
         assert [tuple(row.values()) for row in rows] == [expected]
     assert _refusal(
         query, access=execution.DuckDBArrowInput("orders", orders(pa, data * 2))
-    ) == ("PIE-R1002", "DUCKDB_ARROW_SCHEMA")
+    ) == ("PIE-R1002", "source_key_duplicate")
 
 
 @pytest.mark.parametrize(

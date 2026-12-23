@@ -1426,7 +1426,7 @@ def _missing(name):
 
 
 def expected_common(cell):
-    closed = ["HandleMisuse", "PIE-R4002", "PUBLIC_BATCH_CLOSED", True]
+    closed = ["HandleMisuse", "PIE-R4002", "closed_batch_not_admitted", True]
     nullable = f"field 3 ('maybe') {COALESCE}"
     scipy_ints = "to_scipy_csr admits only Int fields"
     plot = "admits only Int or Float fields"
@@ -2685,7 +2685,7 @@ def expected_coo(dense):
                 f"{name}: column must be an int field ordinal, not float", True
             ),
             _type_error(f"{name}: column must be an int field ordinal, not bool"),
-            ["HandleMisuse", "PIE-R4002", "PUBLIC_BATCH_CLOSED", True],
+            ["HandleMisuse", "PIE-R4002", "closed_batch_not_admitted", True],
             _value_error(
                 f"{name}: column 99 is not a field ordinal of this batch"
                 " (0 <= ordinal < 6)"
@@ -2977,7 +2977,7 @@ def expected_plots():
             _type_error(f"plot_scatter: {not_axes} Figure"),
             _type_error("plot_line: x must be an int field ordinal, not bool"),
             _type_error(f"plot_line: {not_axes} NoneType", True),
-            ["HandleMisuse", "PIE-R4002", "PUBLIC_BATCH_CLOSED", True],
+            ["HandleMisuse", "PIE-R4002", "closed_batch_not_admitted", True],
             _value_error(
                 "plot_line: y 6 is not a field ordinal of this batch (0 <= ordinal < 6)"
             ),

@@ -260,15 +260,15 @@ fn public_call(
 /// `_control(dialect, entry, route, origin)`'s word.
 fn control(dialect: &str, entry: &str, route: &str, origin: &str) -> Word {
     if (dialect == "mysql") != (route == "mysql_rows") {
-        word("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
+        word("PIE-R1003", "route_dialect_mismatch")
     } else if entry == "execute" {
         word("ADMIT", "ResultHandle")
     } else if entry == "relay_live" {
-        word("PIE-R1001", "REFERENCE_SINK_ROOT")
+        word("PIE-R1001", "sink_root_missing")
     } else if entry != "save" && origin == "bundle" {
-        word("PIE-R1004", "PUBLIC_R2_LIVE_QUERY")
+        word("PIE-R1004", "internal_recovery_live_query")
     } else {
-        word("PIE-R1009", "WORKSPACE_OBJECT")
+        word("PIE-R1009", "internal_workspace_object")
     }
 }
 
@@ -276,13 +276,13 @@ fn control(dialect: &str, entry: &str, route: &str, origin: &str) -> Word {
 /// control's (`T`).
 fn expected(entry: &str, route: &str, origin: &str) -> Option<Word> {
     Some(match (route, entry) {
-        ("postgres_adbc", _) => word("PIE-R1003", "COLLECTION_ROUTE"),
-        ("mysql_rows", _) => word("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
+        ("postgres_adbc", _) => word("PIE-R1003", "collection_route_not_admitted"),
+        ("mysql_rows", _) => word("PIE-R1003", "route_dialect_mismatch"),
         (_, "execute") => word("ADMIT", "ResultHandle"),
         (_, "save") => return None,
-        (_, "relay_live") => word("PIE-R1004", "COLLECTION_ENTRY"),
-        _ if origin == "live" => word("PIE-R1004", "PUBLIC_R2_COLLECTION"),
-        _ => word("PIE-R1004", "PUBLIC_R2_LIVE_QUERY"),
+        (_, "relay_live") => word("PIE-R1004", "relay_collection_not_admitted"),
+        _ if origin == "live" => word("PIE-R1004", "recovery_collection_not_admitted"),
+        _ => word("PIE-R1004", "internal_recovery_live_query"),
     })
 }
 
@@ -353,7 +353,7 @@ fn test_precedence_of_a_missing_premise_and_collection_words() {
         ] {
             assert_eq!(
                 public_call(&query, entry, route, &root, listener.port(), false),
-                word("PIE-R1001", "PUBLIC_PREMISE_REQUIRED"),
+                word("PIE-R1001", "premise_missing"),
                 "{entry} {route}"
             );
         }

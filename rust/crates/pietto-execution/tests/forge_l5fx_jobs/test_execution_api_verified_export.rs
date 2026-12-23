@@ -211,7 +211,7 @@ fn test_verified_export_checks_the_parameters_type_before_workspace_open() {
         refusal(request.call()),
         (
             "PIE-R1002".to_owned(),
-            Some("PUBLIC_PARAMETERS_TYPE".to_owned())
+            Some("parameters_type_mismatch".to_owned())
         )
     );
 }
@@ -265,7 +265,7 @@ fn test_verified_export_accepts_only_the_public_scalar_compatibility_record() {
         refusal(request.call()),
         (
             "PIE-R1002".to_owned(),
-            Some("PUBLIC_COMPATIBILITY".to_owned())
+            Some("compatibility_type_mismatch".to_owned())
         )
     );
     assert_eq!(facts(&case), before);

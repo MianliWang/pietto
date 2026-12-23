@@ -98,7 +98,7 @@ The [release notes](release-notes.md) and
 
 - **Never migrated (every release).** `load_bundle` refuses a bundle made
   by an earlier release with PIE-R1005, and every call but `inspect_job`
-  refuses such a saved job with PIE-R1009 `JOB_COMPATIBILITY`. Restart every
+  refuses such a saved job with PIE-R1009 `job_code_mismatch`. Restart every
   process that imported Pietto once the new release is installed.
   Recompiling, reading saved results and running again stay apart:
   recompile from source to make new records, read retained bundles and

@@ -62,27 +62,30 @@ NO_SHAPE = frozenset(
 DRIVERS = ("adbc_driver", "psycopg", "pyarrow", "mysql")
 COLLECTION_WORDS = frozenset(
     {
-        "COLLECTION_ROUTE",
-        "COLLECTION_LEAF",
-        "COLLECTION_ENTRY",
-        "COLLECTION_RESOURCE_LIMIT",
-        "PUBLIC_R2_COLLECTION",
-        "SAVED_READ_COLLECTION",
+        "collection_route_not_admitted",
+        "collection_child_not_admitted",
+        "relay_collection_not_admitted",
+        "collection_limit_exceeded",
+        "recovery_collection_not_admitted",
     }
 )
 
 ADMIT = ("A", "ADMIT", "ResultHandle")
-ROUTE = ("P", "PIE-R1003", "COLLECTION_ROUTE")
-UNAVAILABLE = ("P", "PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
-T_FOLLOWS = ("T", "PIE-R1009", "WORKSPACE_OBJECT")
-P_ENTRY = ("P", "PIE-R1004", "COLLECTION_ENTRY")
+ROUTE = ("P", "PIE-R1003", "collection_route_not_admitted")
+UNAVAILABLE = ("P", "PIE-R1003", "route_dialect_mismatch")
+T_FOLLOWS = ("T", "PIE-R1009", "internal_workspace_object")
+P_ENTRY = ("P", "PIE-R1004", "relay_collection_not_admitted")
 
 
 def _expected() -> dict[tuple[str, str, str, str], tuple[str, str, str]]:
     """Each (dialect, entry, route, origin) cell of a collection-carrying query."""
     cells = {}
     for origin in ("live", "bundle"):
-        r2 = "PUBLIC_R2_COLLECTION" if origin == "live" else "PUBLIC_R2_LIVE_QUERY"
+        r2 = (
+            "recovery_collection_not_admitted"
+            if origin == "live"
+            else "internal_recovery_live_query"
+        )
         for entry in ENTRIES:
             cells["postgres", entry, "postgres_adbc", origin] = ROUTE
             cells["postgres", entry, "mysql_rows", origin] = UNAVAILABLE
@@ -165,22 +168,22 @@ def unclassified(module: Any) -> tuple[str, ...]:
 def _rank(word: tuple[str, str | None]) -> float:
     """The position of a refusal word in the documented precedence."""
     code, detail = word
-    if detail is not None and "_DEPLOYMENT_PREMISE" in detail:
+    if detail == "premise_scope_mismatch":
         return 4
-    if code in ("PIE-R1001", "PIE-R1002") or detail == "PUBLIC_ROUTE_UNAVAILABLE":
+    if code in ("PIE-R1001", "PIE-R1002") or detail == "route_dialect_mismatch":
         return 1
     order = {
-        "COMPILED_FRESH_PROFILE_REQUIRED": 2,
-        "COMPILED_BINDING_REQUIRED": 2,
-        "COLLECTION_ROUTE": 3,
-        "COLLECTION_LEAF": 6,
-        "PUBLIC_R2_LIVE_QUERY": 7.0,
-        "PUBLIC_R2_COLLECTION": 7.1,
-        "COLLECTION_ENTRY": 8,
+        "fresh_profile_missing": 2,
+        "internal_compiled_binding_required": 2,
+        "collection_route_not_admitted": 3,
+        "collection_child_not_admitted": 6,
+        "internal_recovery_live_query": 7.0,
+        "recovery_collection_not_admitted": 7.1,
+        "relay_collection_not_admitted": 8,
     }
     if detail in order:
         return order[detail]
-    if detail is not None and detail.startswith("PUBLIC_R2_"):
+    if detail is not None and detail.startswith(("recovery_", "internal_recovery_")):
         return 7.2
     return 5  # the execution target and result contract checks
 
@@ -191,11 +194,11 @@ def _applicable(fact: Fact, control: Fact | None) -> set[tuple[str, str | None]]
     if control is not None and control.refused and not any(control.effects):
         words.add(control.word)
     if fact.route != "postgres_rows":
-        words.add(("PIE-R1003", "COLLECTION_ROUTE"))
+        words.add(("PIE-R1003", "collection_route_not_admitted"))
     if fact.entry in ("save_recoverable", "recover"):
-        words.add(("PIE-R1004", "PUBLIC_R2_COLLECTION"))
+        words.add(("PIE-R1004", "recovery_collection_not_admitted"))
     if fact.entry == "relay_live":
-        words.add(("PIE-R1004", "COLLECTION_ENTRY"))
+        words.add(("PIE-R1004", "relay_collection_not_admitted"))
     return words
 
 
@@ -222,7 +225,7 @@ def laws(facts: Iterable[Fact], expected=EXPECTED) -> tuple[str, ...]:
             and (
                 f.chained
                 or f.leaked
-                or not re.fullmatch(r"[A-Z][A-Z0-9_]*", f.detail or "NONE")
+                or not re.fullmatch(r"[a-z][a-z0-9_]*", f.detail or "none")
             )
         ):
             broken.add("L6")
@@ -251,9 +254,9 @@ def laws(facts: Iterable[Fact], expected=EXPECTED) -> tuple[str, ...]:
     closures: dict[Any, set[Any]] = {}
     leaves: dict[Any, dict[Any, set[Any]]] = {}
     for f in nested_facts:
-        if f.detail != "COLLECTION_LEAF":
+        if f.detail != "collection_child_not_admitted":
             closures.setdefault((f.key, f.leaf), set()).add(f.word)
-        if f.leaf is not None and f.detail != "COLLECTION_LEAF":
+        if f.leaf is not None and f.detail != "collection_child_not_admitted":
             group = leaves.setdefault(f.key[1:] + (f.closure,), {})
             group.setdefault(f.leaf, set()).add(f.word)
     if any(len(words) > 1 for words in closures.values()):

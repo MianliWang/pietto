@@ -68,7 +68,7 @@ also admit calculations with runtime overflow checks.
 | Parameter | Any number of declared parameters, each optional or required `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `UUID` or `Decimal(p, s)` with `p` at most 38, each read at least once in an admitted predicate, direct projection or computation; one parameter may be read several times. A `Decimal` parameter compares only with a `Decimal` of its precision and scale, the law of PostgreSQL's `decimal_comparison_parameters_conflict` (here rule 8). Values bind through the existing exact binding (`execute(parameters=...)`, PIE-R1006). |
 | Columns | Source and result fields are `Int`, `Text`, `Bool`, finite `Float`, `Date`, `Timestamp`, `UUID`, `Bytes`, `Json` or `Decimal(p, s)` with `p` at most 38, its precision and scale written in the field's type or the alias it uses, each with its compiled nullability, in source order. A plain `Decimal`, a `Decimal` with `p` above 38 and every other type are refused (rule 10). A `left join` makes the joined read nullable, a `right join` makes all earlier reads nullable and a `full join` does both. An arithmetic value is nullable when an operand is an optional parameter, a field declared optional or a field that a JOIN makes nullable; it takes no proof from an `inner join`'s `on`, which can make a direct read of the same field non-null (*derived*). |
 | Literal policy | `preserve` only. |
-| Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect duckdb`, with or without `--all`; `compile_sql`, `compile_all_sql` and `compile_query` with `dialect="duckdb"`; `execute(route="duckdb_arrow")`, from `0.2.5` for a query of a package-root project too, whose `export_bundle` stays `DUCKDB_BUNDLE_ENTRY` as for every DuckDB query. |
+| Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect duckdb`, with or without `--all`; `compile_sql`, `compile_all_sql` and `compile_query` with `dialect="duckdb"`; `execute(route="duckdb_arrow")`, from `0.2.5` for a query of a package-root project too, whose `export_bundle` refuses it with `bundle_dialect_not_admitted` as every DuckDB query. |
 
 `Bytes` and `Json` have a smaller surface than other source fields.
 Read either field directly or test it with `is None` or `is not None`.
@@ -817,24 +817,24 @@ DuckDB. Omitting `limits` or `isolation` uses the defaults in the
 
 | # | Check | Refusal |
 | ---: | --- | --- |
-| 1 | `query` is given and is a `CompiledQuery` | `PIE-R1001` `PUBLIC_QUERY_REQUIRED`; `PIE-R1002` `PUBLIC_QUERY_TYPE` |
-| 2 | `route` is given, is a `str`, is a route, and fits `query.dialect` (`duckdb_arrow` takes exactly the `duckdb` dialect) | `PIE-R1001` `PUBLIC_ROUTE_REQUIRED`; `PIE-R1002` `PUBLIC_ROUTE_TYPE`; `PIE-R1003` `PUBLIC_ROUTE_UNAVAILABLE` |
-| 3 | `access` is given and is a `DuckDBArrowInput` or a `tuple` of them (exactly these types) | `PIE-R1001` `PUBLIC_ACCESS_REQUIRED`; `PIE-R1002` `PUBLIC_ACCESS_TYPE` |
-| 4 | `premise` is `None` | `PIE-R1002` `PUBLIC_PREMISE_TYPE` |
-| 5 | `limits` is given and is an `ExecutionLimits`; `isolation` is given | `PIE-R1001` `PUBLIC_LIMITS_REQUIRED`; `PIE-R1002` `PUBLIC_LIMITS_TYPE`; `PIE-R1001` `PUBLIC_ISOLATION_REQUIRED` |
-| 6 | `values` is `None` or a tuple; `parameters` is `None` or a dict with `str` keys | `PIE-R1002` `PUBLIC_VALUES_TYPE`, `PUBLIC_PARAMETERS_TYPE` |
+| 1 | `query` is given and is a `CompiledQuery` | `PIE-R1001` `query_missing`; `PIE-R1002` `query_type_mismatch` |
+| 2 | `route` is given, is a `str`, is a route, and fits `query.dialect` (`duckdb_arrow` takes exactly the `duckdb` dialect) | `PIE-R1001` `route_missing`; `PIE-R1002` `route_type_mismatch`; `PIE-R1003` `route_not_admitted`, or `route_dialect_mismatch` for a query of another dialect |
+| 3 | `access` is given and is a `DuckDBArrowInput` or a `tuple` of them (exactly these types) | `PIE-R1001` `access_missing`; `PIE-R1002` `access_type_mismatch` |
+| 4 | `premise` is `None` | `PIE-R1002` `premise_type_mismatch` |
+| 5 | `limits` is given and is an `ExecutionLimits`; `isolation` is given | `PIE-R1001` `limits_missing`; `PIE-R1002` `limits_type_mismatch`; `PIE-R1001` `isolation_missing` |
+| 6 | `values` is `None` or a tuple; `parameters` is `None` or a dict with `str` keys | `PIE-R1002` `values_type_mismatch`, `parameters_type_mismatch` |
 | 7 | The query binds afresh to `values` and `parameters`; the installed code is the compiled code | `PIE-R1006` and `PIE-R1004`, as today; `PIE-R1005` |
-| 8 | Each input's `name` is a non-empty `str`; `type(table)` is exactly the `Table` class of an already loaded `pyarrow.lib` (a table cannot exist otherwise, so nothing is imported) | `PIE-R1002` `EXECUTION_ACCESS` |
-| 9 | The inputs' names are distinct and are exactly the contract's `relation.name` values of the sources read; an input is matched by its name only, never by its position. A repeated, missing or extra name is refused | `PIE-R1002` `DUCKDB_ARROW_SCHEMA` |
-| 10 | `isolation` is exactly `"stable"` | `PIE-R1002` `EXECUTION_ISOLATION` |
-| 11 | The values of `limits` | `PIE-R1002` `EXECUTION_LIMITS` |
-| 12 | PyArrow is the installed `pyarrow` `26.0.1` distribution's own files | `PIE-R2001` `ARROW_DEPENDENCY_MISSING`; `PIE-R2002` `ARROW_DEPENDENCY_VERSION` |
-| 13 | The capture admits the tables (next section) | `PIE-R1002` `DUCKDB_ARROW_CAPTURE_LIMIT`, `DUCKDB_ARROW_SCHEMA` |
+| 8 | Each input's `name` is a non-empty `str`; `type(table)` is exactly the `Table` class of an already loaded `pyarrow.lib` (a table cannot exist otherwise, so nothing is imported) | `PIE-R1002` `access_not_admitted` |
+| 9 | The inputs' names are distinct and are exactly the contract's `relation.name` values of the sources read; an input is matched by its name only, never by its position. A repeated, missing or extra name is refused | `PIE-R1002` `source_schema_mismatch` |
+| 10 | `isolation` is exactly `"stable"` | `PIE-R1002` `isolation_not_admitted` |
+| 11 | The values of `limits` | `PIE-R1002` `limits_not_admitted` |
+| 12 | PyArrow is the installed `pyarrow` `26.0.1` distribution's own files | `PIE-R2001` `pyarrow_missing`; `PIE-R2002` `pyarrow_version_mismatch` |
+| 13 | The capture admits the tables (next section) | `PIE-R1002` `capture_limit_exceeded`, `source_schema_mismatch`, `source_null_found`, `source_value_out_of_range`, `source_key_duplicate` |
 
 Check 12 runs in `execute()` before copying the input. Even `access=()`
 needs PyArrow for the result batches. A missing distribution gives
-`PIE-R2001` `ARROW_DEPENDENCY_MISSING`. A wrong version, mismatched
-files or load failure gives `PIE-R2002` `ARROW_DEPENDENCY_VERSION`.
+`PIE-R2001` `pyarrow_missing`. A wrong version, mismatched
+files or load failure gives `PIE-R2002` `pyarrow_version_mismatch`.
 These are [request errors](../execution.md#errors). After a successful
 capture, `execute()` returns an unopened `ResultHandle`. The engine
 check runs when [the attempt opens](#session-and-attempt).
@@ -851,7 +851,7 @@ source read twice, is one input: its rows, its columns and their bytes count
 once, and it is copied once (D79.19, D79.29).
 
 1. **Rows.** Each input table has at most 1,048,576 rows; otherwise
-   `DUCKDB_ARROW_CAPTURE_LIMIT`. The rows of several inputs are not added.
+   `capture_limit_exceeded`. The rows of several inputs are not added.
 2. **Schema**, per source read in FROM and JOIN order and per source field in
    shape order, against its key's table: its `column` names exactly
    one field of the table, by exact string equality, so a name that no field
@@ -860,7 +860,8 @@ once, and it is copied once (D79.19, D79.29).
    without a time zone or `decimal128(p, s)` with the field's own `p` and
    `s`, as its storage says, so `dictionary`, `large_string`, `string_view`,
    `date64`, another timestamp unit or a time zone, `decimal256` or another
-   precision or scale, extension, `null` and every other type are refused. Otherwise `DUCKDB_ARROW_SCHEMA`. A field of the
+   precision or scale, extension, `null` and every other type are refused.
+   Otherwise `source_schema_mismatch`. A field of the
    table that no source field names is not examined, whatever its name (a
    duplicate included) or type (*derived*): it counts toward no byte limit
    and is not copied.
@@ -868,7 +869,7 @@ once, and it is copied once (D79.19, D79.29).
    name, measure at most 256 MiB (268,435,456 bytes) together over all
    inputs, a column that two source reads name counted once, as the sum of each
    selected column's `pyarrow` `nbytes` before any copy; otherwise
-   `DUCKDB_ARROW_CAPTURE_LIMIT`. `nbytes` counts the referenced ranges of
+   `capture_limit_exceeded`. `nbytes` counts the referenced ranges of
    each chunk, validity bitmaps included, and counts a buffer that two chunks
    share once for each: it is a logical admission measure with no physical
    or peak-memory guarantee. The number of chunks is not limited, and the
@@ -889,7 +890,9 @@ once, and it is copied once (D79.19, D79.29).
    `string`. Every non-null entry must be one complete JSON value.
    The route preserves the original UTF-8 text, including whitespace,
    repeated keys and number spelling. The JSON text `null` is distinct
-   from an Arrow null. Otherwise `DUCKDB_ARROW_SCHEMA`. PyArrow keeps a field's
+   from an Arrow null. A null in a field declared without `| None` is
+   `source_null_found`, any other value outside these rules
+   `source_value_out_of_range`. PyArrow keeps a field's
    declared nullability only as metadata, so the null count is what is
    checked. A NUL is admitted anywhere in a `Text` value, counts as one code
    point, and reaches DuckDB and the caller unchanged (the owner's choice of
@@ -904,7 +907,7 @@ once, and it is copied once (D79.19, D79.29).
    example) does not change it. The route checks that its copy's buffers are
    disjoint from the caller's; a copy that shares one breaks an internal
    invariant, not a rule about the input, so `execute()` refuses it with the
-   unclassified `PIE-R1999` `DUCKDB_ARROW_CAPTURE_COPY`, which is not one of
+   unclassified `PIE-R1999` `capture_copy_failed`, which is not one of
    the input refusals above. The Rust reader builds a fresh array from
    the selected chunks with Arrow's `MutableArrayData`.
 
@@ -916,7 +919,7 @@ once, and it is copied once (D79.19, D79.29).
    equal values in every field of the key under Pietto's `==`,
    where a `Float` `-0.0` equals `0.0` and `Text` compares by code point, and
    a row with a NULL in a field of the key is left out (NULLS_DISTINCT,
-   [shapes](../language.md)). Otherwise `DUCKDB_ARROW_SCHEMA`. Before
+   [shapes](../language.md)). Otherwise `source_key_duplicate`. Before
    connecting, the Rust reader checks each key on the copied columns
    using a hash set outside `memory_limit`. Within one capture, another
    declaration of the same ordered sequence of copied columns can reuse a
@@ -926,7 +929,7 @@ once, and it is copied once (D79.19, D79.29).
 
 Because the bytes are measured over the selected columns, the schema check
 comes before the byte limit: a table whose selected columns exceed 256 MiB
-and whose schema also fails reports `DUCKDB_ARROW_SCHEMA`. B1 admitted at
+and whose schema also fails reports `source_schema_mismatch`. B1 admitted at
 most 65,536 rows and 16 MiB of the whole table's `Table.nbytes`, both
 checked before the schema.
 
@@ -945,14 +948,14 @@ reused. Every failure from here on is an `AttemptFailed` (AD79.01).
 1. **Driver identity.** The engine is built into the wheel: no `duckdb`
    distribution or module is checked or imported (`0.2.3` required the
    installed `duckdb` `2.0.1` to own the files of the imported `duckdb` and
-   `_duckdb` modules, otherwise `PIE-R2001` `EXECUTION_DEPENDENCY_MISSING` or
-   `PIE-R2002` `EXECUTION_DRIVER_VERSION`). The engine's `pragma_version()`
+   `_duckdb` modules, otherwise `PIE-R2001` or
+   `PIE-R2002`). The engine's `pragma_version()`
    row reports version `v2.0.1` and source id `8d78114e90`; otherwise
-   `PIE-R2002` `DUCKDB_DRIVER_PROFILE` (accepted by the owner).
+   `PIE-R2002` `driver_profile_mismatch` (accepted by the owner).
 2. **Settings.** The route sets each value below with `SET`, in table order,
    on a fresh connection, then reads every row of both read-back lists from
    `duckdb_settings()` before the first statement. A `SET` that fails or a
-   read-back that differs is `PIE-R2006` `DUCKDB_SESSION_CONTEXT`
+   read-back that differs is `PIE-R2006` `session_setting_mismatch`
    (accepted by the owner), and the route runs nothing.
 3. **Statement.** The route registers each source read's capture as
    `pietto_arrow_<i>`, in FROM and JOIN order, runs
@@ -1127,11 +1130,11 @@ The lead stated AD79.01 to the owner as inform on 2026-11-11.
 | An `add_months` outside 1000-01-01 to 9999-12-31 ([scalar expressions](#scalar-expressions)) | `PIE-R3003` with the detail `date_out_of_range` |
 | The caller cancels the attempt; the route interrupts the connection (`InterruptException` on `2.0.1` while the reader is created, `OSError` while a batch is read) | `PIE-R3009` |
 | `limits.seconds` expires; the route interrupts the connection | `PIE-R3001` |
-| A DuckDB error while the session is set up or the capture registered | `PIE-R2006` `DUCKDB_SESSION_CONTEXT` (accepted by the owner) |
-| Returned types, labels, nullability or values do not match the compiled result | `PIE-R3005` `DUCKDB_RESULT_CHECK` |
+| A DuckDB error while the session is set up or the capture registered | `PIE-R2006` `session_setting_mismatch` (accepted by the owner) |
+| Returned types, labels, nullability or values do not match the compiled result | `PIE-R3005` `result_value_mismatch` |
 
 `phase` is `driver` for step 1 (a build without the engine is `PIE-R2001`
-`EXECUTION_DEPENDENCY_MISSING`), `session` for the
+`dependency_missing`), `session` for the
 engine profile, step 2 and the registration, `query` for step 3 and each
 batch read, `result` for the check of step 4, `delivery` for the charge of a
 batch to the limits, `finalization` for the end after the last batch, and
@@ -1166,20 +1169,21 @@ last batch delivered, the attempt still ends with `PIE-R3001` (`phase`
 whole-result reading, restated for batches). `cleanup` is
 `LOCAL_CLOSED_REMOTE_UNOBSERVED` once step 5 has run and none of its steps
 failed, since there is no server whose end could be observed, and `FAILED`
-when one did. The owner accepted these values, the details
-`DUCKDB_RESULT_CHECK` and `DUCKDB_ARROW_CAPTURE_COPY` and these phase names
+when one did. The owner accepted these values, the causes that are now the
+details `result_value_mismatch` and `capture_copy_failed` and these phase names
 on 2026-11-11, and chose `COMMIT_ACK` for the late observation the same day;
-it then accepted the details `DUCKDB_DRIVER_PROFILE` and
-`DUCKDB_SESSION_CONTEXT`.
+it then accepted the causes that are now the details `driver_profile_mismatch`
+and `session_setting_mismatch`.
 
 ## Other entry points
 
 - `export_bundle` refuses a DuckDB query with `PIE-R1004`
-  `DUCKDB_BUNDLE_ENTRY` before it builds anything.
+  `bundle_dialect_not_admitted` before it builds anything.
 - `save`, `save_recoverable`, `recover`, `relay_live` and the job store keep
   their route sets: `duckdb_arrow` is not one of them, and a DuckDB query is
-  refused there with `PIE-R1003` `PUBLIC_ROUTE_UNAVAILABLE` before any
-  workspace is opened.
+  refused there with `PIE-R1003` before any workspace is opened:
+  `route_not_admitted` for the route `duckdb_arrow`, and
+  `route_dialect_mismatch` for one of their routes.
 - `pietto explain --project` and every inspection stay non-executing, and no
   DuckDB catalog is inspected.
 
@@ -1458,7 +1462,7 @@ outside Git.
   becomes `hosts`, where it was `undecided`, which the route sets to
   `forbidden` and reads back. The route therefore reads back `logging_sink`
   where it read `logging_storage`; with the old name every attempt failed
-  with `PIE-R2006` `DUCKDB_SESSION_CONTEXT`, since a read-back row that the
+  with `PIE-R2006` `session_setting_mismatch`, since a read-back row that the
   engine lacks is refused.
 - **Lock.** Set in the table's order, every value succeeded and all 36 rows
   of both read-back lists read back as stated. The 200 statements after the
@@ -1592,8 +1596,8 @@ raw outputs are owner-held working records outside Git.
 
 | Spelling | Canonical form | Works with | Errors | Discoverability |
 | --- | --- | --- | --- | --- |
-| `source orders: Order = duckdb.arrow("orders")` in an explicit-module module | As written; `pietto fmt` keeps it byte for byte | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None)`, or with a tuple of inputs, one for each key that the query reads | Not one non-empty string literal: `PIE-S2306` `Invalid source connector arguments for duckdb.arrow`, except that an argument of unknown type reports only its own diagnostic, as for `mysql.table` (see [source connector](#source-connector)). A single file or legacy-flat project: `PIE-S2306` `Unknown source connector: duckdb.arrow`. Another dialect: `PIE-B1001` `source_family_mismatch`. An unsupported shape: `PIE-B1003` with a detail and suggestion above. An input that does not match: `PIE-R1002` `DUCKDB_ARROW_SCHEMA`; too large: `DUCKDB_ARROW_CAPTURE_LIMIT` | The source connectors of the language guide, this page, the capability page's DuckDB subsection and the release notes |
-| The existing `where`, `group by`, `having`, `order by` and `limit` clauses, aggregates, literals and parameters, and `+`, `-`, `*` and signs in the final projection, in a query or table over a `duckdb.arrow` source | As written; B2 adds no spelling, and `pietto fmt` is unchanged | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None, parameters={...})`, or with a tuple of inputs, one for each key that the query reads | A shape that B2 does not admit: `PIE-B1003` with a detail and suggestion of [compile refusals](#compile-refusals). An input beyond the limits: `PIE-R1002` `DUCKDB_ARROW_CAPTURE_LIMIT`. A sum outside signed 64 bits or a statement beyond `memory_limit`: `PIE-R3003`. A `Float` result outside binary64, or a product of non-zero `Float` values that underflows to 0: `PIE-R3003` `float_overflow` or `float_underflow` ([arithmetic](#arithmetic)). A bound value of another type: `PIE-R1006` | This page, the capability page's DuckDB subsection and the release notes |
+| `source orders: Order = duckdb.arrow("orders")` in an explicit-module module | As written; `pietto fmt` keeps it byte for byte | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None)`, or with a tuple of inputs, one for each key that the query reads | Not one non-empty string literal: `PIE-S2306` `Invalid source connector arguments for duckdb.arrow`, except that an argument of unknown type reports only its own diagnostic, as for `mysql.table` (see [source connector](#source-connector)). A single file or legacy-flat project: `PIE-S2306` `Unknown source connector: duckdb.arrow`. Another dialect: `PIE-B1001` `source_family_mismatch`. An unsupported shape: `PIE-B1003` with a detail and suggestion above. An input that does not match: `PIE-R1002` `source_schema_mismatch`; too large: `capture_limit_exceeded` | The source connectors of the language guide, this page, the capability page's DuckDB subsection and the release notes |
+| The existing `where`, `group by`, `having`, `order by` and `limit` clauses, aggregates, literals and parameters, and `+`, `-`, `*` and signs in the final projection, in a query or table over a `duckdb.arrow` source | As written; B2 adds no spelling, and `pietto fmt` is unchanged | `check --project`; `emit-sql --project --dialect duckdb`; `compile_sql`, `compile_all_sql`, `compile_query`; `execute(route="duckdb_arrow", access=DuckDBArrowInput(name="orders", table=t), premise=None, parameters={...})`, or with a tuple of inputs, one for each key that the query reads | A shape that B2 does not admit: `PIE-B1003` with a detail and suggestion of [compile refusals](#compile-refusals). An input beyond the limits: `PIE-R1002` `capture_limit_exceeded`. A sum outside signed 64 bits or a statement beyond `memory_limit`: `PIE-R3003`. A `Float` result outside binary64, or a product of non-zero `Float` values that underflows to 0: `PIE-R3003` `float_overflow` or `float_underflow` ([arithmetic](#arithmetic)). A bound value of another type: `PIE-R1006` | This page, the capability page's DuckDB subsection and the release notes |
 
 ## Shared-page hunks
 
@@ -1731,7 +1735,7 @@ This table records the decisions at the time of Phase79.
 | B2's release-note fragment `79-t02-duckdb-grouping.md`, which T02 writes, since T01 changes nothing a program can observe. T03, T04, T05 and T08 check and edit their own lines there, and B2 adds no second fragment. B2's batch audit compares the fragment with this page | Each slice; B2's batch audit | Before each slice seals; B2's batch audit. T08 compared the fragment with this page, found no rule that differs, and added the links to the capability page and the execution guide and the qualified platforms |
 | Moving each row of the B2 section, which T01 wrote at the end of this page, into the sections above as its code lands | T02–T05; T08 checks | Before each slice seals; T08. Closed: T02–T05 moved their rows, and T08 moved the usability row, the T00 facts and these items and removed the section |
 | Tier 2's *derived* rows of its types, stated as inform: the storage spellings `arrow_date32`, `arrow_timestamp_us` and `arrow_decimal128` with its `precision` and `scale`; the civil spellings that `Date` and `Timestamp` literals must have; a literal beside a `Decimal` cast to its own precision and scale, within 38 digits beside the field; a `Decimal` parameter sent as its canonical text; the `physical_type` values `duckdb_date`, `duckdb_timestamp` and `duckdb_decimal`; a `having` that compares tier 1 types only; and the rewritten suggestions of rules 7a, 9 and 10 | The lead; the owner for the suggestions (PL.47) | When the owner has seen the suggestions, before they bind. Closed: the owner approved the suggestions as previewed on 2026-11-17, and the lead stated the *derived* rows in that preview (D79.26) |
-| The second tier's arithmetic: the check of a `Float` `+`, `-` or `*` that overflows, which fails with `DUCKDB_FLOAT_OVERFLOW` where DuckDB returns an infinity, and the place of the underflow's hint, which the [diagnostics](diagnostics.md) page and this page give while the failure's text stays that of any `PIE-R3003`; the range proof for `Int` arithmetic, where DuckDB was observed to fail on overflow, and refusing an `Int` sign and a constant; and the texts of rules 7, 7c and 9 and of the two checks | The owner (the overflow, the hint and the texts, PL.47); the lead (the range proof and the refusals, stated to the owner) | Before the second tier's texts bind and before its first push. Closed: the owner chose the overflow check and the hint's place (D79.18), and the lead the range proof and the refusal design (D79.25), on 2026-11-17; the owner then approved the texts as previewed, the hints in the words of the SQL's `error()` messages (D79.26) |
-| The second tier's new and rewritten texts that a program or person sees: the suggestions of rules 5, 6 and 22; a refused JOIN reported by rule 5 alone, where rules 6, 7, 7a, 7b or 8 joined it before, while a parameter read in its `on` and a `Text` literal there that holds NUL are still reported by rules 9 and 8b; the *derived* refusal of one source read twice, which D79.19 names as a shared input beside two sources of one key; the declared key check of the capture under `DUCKDB_ARROW_SCHEMA`; the batch reading, which restates D79.10 and D79.14: the `OSError` cause, the `reader` cleanup step, the `transaction` of an attempt that ends before the reader's end, `UNKNOWN` where the first tier left `COMMIT_ACK`, the batches delivered before a statement fails at a later one, and a batch's charge with its validity bitmaps, which moves the `max_bytes` and `batch_bytes` boundaries; and, stated as inform, the *derived* rows of a `Float` JOIN key that matches `-0.0` with `0.0` and a NULL key that matches nothing, of an arithmetic value's nullability from its operands' declarations and `left join`s only, of a signed literal as an operand of arithmetic, and of the interrupt sent again while the reader is open | The lead; the owner sees them before they bind (PL.47) | Before they bind: D79.27 and D79.28 record them as the lead's, pending the owner's view, and the one source read twice is the owner's to settle. Closed: the owner passed them as previewed on 2026-11-17, so D79.27 and D79.28 bind, and chose to admit one source read twice (D79.29) |
+| The second tier's arithmetic: the check of a `Float` `+`, `-` or `*` that overflows, which fails with `float_overflow` where DuckDB returns an infinity, and the place of the underflow's hint, which the [diagnostics](diagnostics.md) page and this page give while the failure's text stays that of any `PIE-R3003`; the range proof for `Int` arithmetic, where DuckDB was observed to fail on overflow, and refusing an `Int` sign and a constant; and the texts of rules 7, 7c and 9 and of the two checks | The owner (the overflow, the hint and the texts, PL.47); the lead (the range proof and the refusals, stated to the owner) | Before the second tier's texts bind and before its first push. Closed: the owner chose the overflow check and the hint's place (D79.18), and the lead the range proof and the refusal design (D79.25), on 2026-11-17; the owner then approved the texts as previewed, the hints in the words of the SQL's `error()` messages (D79.26) |
+| The second tier's new and rewritten texts that a program or person sees: the suggestions of rules 5, 6 and 22; a refused JOIN reported by rule 5 alone, where rules 6, 7, 7a, 7b or 8 joined it before, while a parameter read in its `on` and a `Text` literal there that holds NUL are still reported by rules 9 and 8b; the *derived* refusal of one source read twice, which D79.19 names as a shared input beside two sources of one key; the declared key check of the capture under `source_key_duplicate`; the batch reading, which restates D79.10 and D79.14: the `OSError` cause, the `reader` cleanup step, the `transaction` of an attempt that ends before the reader's end, `UNKNOWN` where the first tier left `COMMIT_ACK`, the batches delivered before a statement fails at a later one, and a batch's charge with its validity bitmaps, which moves the `max_bytes` and `batch_bytes` boundaries; and, stated as inform, the *derived* rows of a `Float` JOIN key that matches `-0.0` with `0.0` and a NULL key that matches nothing, of an arithmetic value's nullability from its operands' declarations and `left join`s only, of a signed literal as an operand of arithmetic, and of the interrupt sent again while the reader is open | The lead; the owner sees them before they bind (PL.47) | Before they bind: D79.27 and D79.28 record them as the lead's, pending the owner's view, and the one source read twice is the owner's to settle. Closed: the owner passed them as previewed on 2026-11-17, so D79.27 and D79.28 bind, and chose to admit one source read twice (D79.29) |
 | The second tier's Gate 1 answers that this page cites (Q1 B with T1, Q2 A, Q3 A and Q7 (b)) and the restatement of D79.10 and D79.14 for batches are not yet in the [decision record](../decisions.md) or the [Phase79 route](../phases/phase-79/route.md): the lead records them, and the route gains its second-tier section | The lead | Before the second tier seals. Closed: D79.17–D79.24 record the answers, D79.27 and D79.28 how this page lands them and the restatement, and the route has its second-tier section |
-| The `duckdb_arrow` part of the `PIE-R1002` row of [diagnostics](diagnostics.md): a tuple of inputs, a repeated, missing or extra name and a broken declared key under `DUCKDB_ARROW_SCHEMA`, and the bytes counted over all inputs | The second tier's one writer of that page | Before the second tier's push. Closed: the batch's records synchronised the row |
+| The `duckdb_arrow` part of the `PIE-R1002` row of [diagnostics](diagnostics.md): a tuple of inputs, a repeated, missing or extra name and a broken declared key under `source_key_duplicate`, and the bytes counted over all inputs | The second tier's one writer of that page | Before the second tier's push. Closed: the batch's records synchronised the row |

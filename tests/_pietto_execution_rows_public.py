@@ -888,7 +888,7 @@ def worker() -> int:
             refused = extra["refused"]
             assert (refused["code"], refused["detail"]) == (
                 "PIE-R1006",
-                "BINDING_SLOTS",
+                "slot_count_mismatch",
             )
     descriptor = os.open(config["output"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
@@ -1779,7 +1779,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             outcome = read.get("outcome", {})
             refusal = [
                 "PIE-R2007",
-                "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION",
+                "source_temporal_storage_mismatch",
                 "admission",
             ]
             refused = (

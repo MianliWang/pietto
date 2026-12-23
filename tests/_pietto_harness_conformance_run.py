@@ -51,7 +51,7 @@ TIMEOUT = 600
 # The route that admits one platform: elsewhere execute() refuses each of its calls with this
 # code and detail before any file opens, by design (pietto-execution's `qualified_build`,
 # defence 9), so another platform is held to that refusal, not to the anchor run's outcome.
-ADMISSION = ("sqlite_file", "linux-x86_64", "PIE-R2002", "SQLITE_BUILD")
+ADMISSION = ("sqlite_file", "linux-x86_64", "PIE-R2002", "engine_build_mismatch")
 # SQLite's own companion files of a database, which it may make beside the file it opens.
 COMPANIONS = ("-journal", "-wal", "-shm")
 # exec-render-1's frame names carry the call's number.

@@ -265,7 +265,9 @@ fn context(port: u16) -> Vec<Cell> {
 fn context_rows(context: Vec<Cell>) -> Rows {
     let mut r = rows(19, vec![context]);
     for at in [0, 6, 17] {
-        r.cols[at].1 = INT4;
+        if r.cols[at].1 == INT8 {
+            r.cols[at].1 = INT4;
+        }
     }
     r
 }
@@ -1056,6 +1058,36 @@ fn finalization_verifies_initial_context_before_transaction_command() {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+}
+
+/// The session context after BEGIN names a server of another version apart from a session that is
+/// set another way, as one whose version comes in no type that the driver knows; each ends the
+/// attempt before a source is read.
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn native_context_names_another_server_version_apart_from_another_session() {
+    for (at, other, reason) in [
+        (0, big(170_010), "POSTGRES_ADBC_SERVER_VERSION"),
+        (0, text("180006"), "POSTGRES_ADBC_NATIVE_CONTEXT"),
+        (3, text("other"), "POSTGRES_ADBC_NATIVE_CONTEXT"),
+    ] {
+        let artifact = bag();
+        let script = move |_: &mut Session, sql: &str, _: &[Option<String>]| {
+            (sql == CONTEXT_SQL).then(|| {
+                let mut row = context(5432);
+                row[at] = other.clone();
+                Reply::Rows(context_rows(row))
+            })
+        };
+        let server = Server::start(|p| world(&artifact, p), script);
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        assert_eq!(code(owner.open()), exec(reason));
+        let sql = after_begin(&server);
+        assert!(
+            !sql.iter().any(|s| s.starts_with("SELECT \"s0\"")),
+            "{sql:?}"
+        );
     }
 }
 

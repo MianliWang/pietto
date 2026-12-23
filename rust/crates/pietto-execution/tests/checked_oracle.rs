@@ -9,6 +9,8 @@
 
 #[path = "common/projects.rs"]
 mod projects;
+#[path = "common/words.rs"]
+mod words;
 
 use std::sync::Arc;
 
@@ -345,6 +347,7 @@ fn checked_requests_match_the_oracle() {
     let mut kinds = std::collections::BTreeMap::<String, usize>::new();
     for raw in vectors.lines() {
         let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
+        let line = words::public(line);
         let input = text(get(&line, "input"));
         let args = get(&line, "args");
         let arg = |key: &str| Value::Str(PyStr::from(text(get(args, key)).as_str()));
@@ -529,14 +532,15 @@ fn save_registrations_match_the_oracle() {
     // `storage_profile` refuses a platform other than Linux before it reads the SQLite build.
     let qualified = pietto_execution::execution::_sqlite::qualified_build();
     let profile_refused = if cfg!(target_os = "linux") {
-        "WORKSPACE_PROFILE_SQLITE"
+        "workspace_engine_mismatch"
     } else {
-        "WORKSPACE_PROFILE_PLATFORM"
+        "workspace_platform_mismatch"
     };
     let (mut equal, mut refused, mut differ) = (0, 0, Vec::new());
     let mut previous: Option<(Value, [Value; 7])> = None;
     for (n, raw) in vectors.lines().enumerate() {
         let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
+        let line = words::public(line);
         let input = text(get(&line, "input"));
         let args = get(&line, "args");
         let arg = |key: &str| Value::Str(PyStr::from(text(get(args, key)).as_str()));

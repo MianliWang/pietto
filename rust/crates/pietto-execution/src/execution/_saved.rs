@@ -231,10 +231,10 @@ pub fn _checked_request(
     };
     // A postgres or mysql query always has a live template (compile_query, load_bundle).
     let Template::Live(template) = &query._template else {
-        return Err(_refuse("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"));
+        return Err(_refuse("PIE-R1003", "EXECUTION_TARGET"));
     };
     if query._dialect != dialect {
-        return Err(_refuse("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"));
+        return Err(_refuse("PIE-R1003", "EXECUTION_TARGET"));
     }
     let postgres = route.starts_with("postgres_");
     // The private access is built here, unchecked (Python builds it in the try below; building

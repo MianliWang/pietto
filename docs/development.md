@@ -619,8 +619,8 @@ release's pinned image, so that its bundled SQLite is the qualified build
 fingerprint holds, and it builds with a fixed `SOURCE_DATE_EPOCH`, since cc's
 build scripts rerun when that changes. The other platforms' comparisons hold
 each exec cell of the `sqlite_file` route, which admits Linux x86-64 only, to
-the route's refusal there (`PIE-R2002` `SQLITE_BUILD`) instead of to the Linux
-outcome, and compare its other parts but SQLite's own companion files
+the route's refusal there (`PIE-R2002` `engine_build_mismatch`) instead of to
+the Linux outcome, and compare its other parts but SQLite's own companion files
 (`-journal`, `-wal`, `-shm`) of its databases that only the Linux run changed,
 since the refusal opens no file.
 
@@ -938,7 +938,7 @@ PyArrow, `qualified` and `report` skip these cells with the counted line
 `PIETTO_NOT_RUN sqlite-native ARROW`, while another build or platform still
 fails `qualified`. Under
 `hosted-refusal` the `native` fixture asserts the route's own refusal
-(`PIE-R2002` `SQLITE_BUILD`, before any file opens) and skips the
+(`PIE-R2002` `engine_build_mismatch`, before any file opens) and skips the
 cell, which has nothing else to run. Each defence and value check has a
 cell that breaks it, on a file where a file can, and the session's cell
 checks that the attempt installs its own authorizer before `BEGIN`.
@@ -1431,7 +1431,9 @@ schemes, result checks and execution experiments.
 The job workspace tests call `execution.create_workspace` on a disposable
 directory. The observed platform, SQLite build and file system determine
 whether the test can exercise a real workspace. The storage class controls
-how the tests report an observed `WORKSPACE_PROFILE_*` refusal.
+how the tests report an observed refusal of that profile
+(`workspace_platform_mismatch`, `workspace_engine_mismatch` or
+`internal_workspace_profile_filesystem`).
 
 | Storage class | Outcome on refusal |
 | --- | --- |

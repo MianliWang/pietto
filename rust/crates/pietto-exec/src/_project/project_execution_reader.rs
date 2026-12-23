@@ -954,13 +954,19 @@ pub fn decode_native_rows(
             };
             let leaf = bound.leaf();
             let value = match (route, leaf.kind, value) {
-                ("postgres_adbc", "Decimal", Value::Str(text))
-                    if text.len() <= 256 && plain_decimal(text) =>
-                {
-                    match pyvalue::decimal::DecimalValue::parse(text) {
-                        Ok(pyvalue::decimal::DecimalValue::Finite(decimal)) => {
+                ("postgres_adbc", "Decimal", Value::Str(text)) => {
+                    use pyvalue::decimal::DecimalValue as Parsed;
+                    let plain = plain_decimal(text);
+                    // What a numeric column can hold and no declared one admits: more digits, NaN
+                    // and the infinities.
+                    if plain && text.len() > 256 {
+                        return fail("VALUE_DOMAIN");
+                    }
+                    match Parsed::parse(text) {
+                        Ok(Parsed::Finite(decimal)) if plain => {
                             Value::Decimal(DecimalValue::Finite(decimal))
                         }
+                        Ok(number) if !number.is_finite() => return fail("VALUE_DOMAIN"),
                         _ => return carrier(),
                     }
                 }
@@ -1049,7 +1055,7 @@ pub fn decode_carrier_rows(
             }
             referenced += count;
             if referenced > children {
-                return fail("EXECUTION_RESOURCE_LIMIT");
+                return fail("COLLECTION_RESOURCE_LIMIT");
             }
             for (array, child) in arrays.iter().zip(&bound.children) {
                 if let Value::List(items) = array {

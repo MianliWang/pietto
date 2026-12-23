@@ -33,31 +33,27 @@ fn test_retirement_refuses_invalid_input_before_workspace_open() {
     };
     reaches_workspace(call(&[]));
     for (changes, code, detail) in [
-        (
-            vec![("job", Value::None)],
-            "PIE-R1001",
-            "PUBLIC_JOB_REQUIRED",
-        ),
+        (vec![("job", Value::None)], "PIE-R1001", "job_missing"),
         (
             vec![("generation", Value::None)],
             "PIE-R1001",
-            "PUBLIC_GENERATION_REQUIRED",
+            "generation_missing",
         ),
         (
             vec![("operation", Value::None)],
             "PIE-R1001",
-            "PUBLIC_OPERATION_REQUIRED",
+            "operation_missing",
         ),
-        (vec![("job", int(1))], "PIE-R1002", "PUBLIC_JOB_TYPE"),
+        (vec![("job", int(1))], "PIE-R1002", "job_type_mismatch"),
         (
             vec![("generation", s("gen-invalid"))],
             "PIE-R1002",
-            "PUBLIC_GENERATION_TYPE",
+            "generation_type_mismatch",
         ),
         (
             vec![("operation", s("op-invalid"))],
             "PIE-R1002",
-            "PUBLIC_OPERATION_TYPE",
+            "operation_type_mismatch",
         ),
     ] {
         assert_eq!(
@@ -101,7 +97,7 @@ fn test_incompatible_job_refuses_before_opening_a_runtime() {
         if tampered {
             assert_eq!(
                 refusal(result),
-                ("PIE-R1009".to_owned(), "JOB_COMPATIBILITY".to_owned())
+                ("PIE-R1009".to_owned(), "job_code_mismatch".to_owned())
             );
             assert_eq!(owners, 0, "incompatible retirement opened runtime");
         } else {

@@ -341,7 +341,10 @@ fn test_postgresql_r2_refuses_a_first_page_it_does_not_read() {
         let (_, reads) = *FORMS.iter().find(|(f, _)| *f == param(node)).expect("form");
         let refusal = if reads { workspace() } else { native_sql() };
         let trust = if reads {
-            ("PIE-R1008".to_owned(), Some("PUBLIC_R2_TRUST".to_owned()))
+            (
+                "PIE-R1008".to_owned(),
+                Some("recovery_trust_mismatch".to_owned()),
+            )
         } else {
             refusal.clone()
         };

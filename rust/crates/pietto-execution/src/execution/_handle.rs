@@ -812,7 +812,7 @@ pub fn _dropped(owner: &dyn Owner, route: &str) -> UnclosedHandleWarning {
 
 fn misuse(failure: Failure, attempt: Option<String>) -> HandleMisuse {
     HandleMisuse {
-        failure: Box::new(failure),
+        failure: failure.raised(),
         attempt,
         outcome: None,
     }
@@ -1054,11 +1054,7 @@ impl ResultHandle {
         if refusal.code == "PIE-R3003" && refusal.detail.is_none() {
             refusal.detail = self._owner.numeric_word(&caught).map(str::to_owned);
         }
-        if refusal.code == "PIE-R2007"
-            && matches!(
-                refusal.detail.as_deref(),
-                Some("POSTGRES_SOURCE_UNIQUE" | "MYSQL_SOURCE_UNIQUE")
-            )
+        if refusal.code == "PIE-R2007" && refusal.detail.as_deref() == Some("source_key_duplicate")
         {
             refusal.duplicate_key = self._owner.duplicate_key().map(Arc::new);
         }
@@ -1079,7 +1075,7 @@ impl ResultHandle {
         lock(&self._recorded).get_or_insert_with(|| refusal.clone());
         self._settle();
         Err(ExecutionError::AttemptFailed(Arc::new(AttemptFailed {
-            failure: Box::new(refusal),
+            failure: refusal.raised(),
             attempt,
             outcome: Some(self.outcome()),
         })))
@@ -1205,7 +1201,7 @@ pub fn execute(
         _ => return Err(_refuse("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")),
     };
     if query._dialect != dialect {
-        return Err(_refuse("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"));
+        return Err(_refuse("PIE-R1003", "EXECUTION_TARGET"));
     }
     if *access == Value::None {
         return Err(_refuse("PIE-R1001", "PUBLIC_ACCESS_REQUIRED"));

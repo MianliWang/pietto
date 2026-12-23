@@ -843,6 +843,13 @@ fn test_fresh_acceptance_rejects_every_wrong_correspondence() {
         (Accept { seconds: 0, ..d() }, "ACCEPTANCE_BOUND"),
         (
             Accept {
+                batch_rows: 0,
+                ..d()
+            },
+            "ACCEPTANCE_BATCH_ROWS",
+        ),
+        (
+            Accept {
                 seconds: r::MAX_ACCEPTANCE_SECONDS + 1,
                 ..d()
             },
@@ -853,7 +860,7 @@ fn test_fresh_acceptance_rejects_every_wrong_correspondence() {
                 batch_rows: 4097,
                 ..d()
             },
-            "ACCEPTANCE_BOUND",
+            "ACCEPTANCE_BATCH_ROWS",
         ),
         (purpose(""), "ACCEPTANCE_PURPOSE"),
         (purpose("line\n"), "ACCEPTANCE_PURPOSE"),

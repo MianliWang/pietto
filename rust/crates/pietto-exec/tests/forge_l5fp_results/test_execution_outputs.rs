@@ -312,7 +312,7 @@ fn test_child_rows_are_counted_per_execution_before_allocation() {
     assert_py_err!(
         payloads.accept(&[second]),
         ["ResultError"],
-        "^EXECUTION_RESOURCE_LIMIT$"
+        "^COLLECTION_RESOURCE_LIMIT$"
     );
     assert_eq!(
         (payloads.rows, payloads.children, payloads.batches),

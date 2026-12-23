@@ -205,7 +205,7 @@ version is not an origin: an installation is identified by the exact wheel bytes
 it was resolved from and the bytes of the modules it actually loaded, and an
 archived runtime by its archived wheel's bytes. The compiled-code compatibility
 identity covers every pietto and ANTLR `.py` byte, so changed code makes earlier
-bundles (`accepted_compatibility_mismatch`) and stored jobs (`JOB_COMPATIBILITY`) refuse
+bundles (`accepted_compatibility_mismatch`) and stored jobs (`job_code_mismatch`) refuse
 while their workspaces stay recognizable data. An installed extra, an install
 receipt, an importable driver or a metadata check is never authority: it does
 not select a route, grant execution, open a source, qualify storage or replace

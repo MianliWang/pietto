@@ -50,7 +50,7 @@ fn replayed<T>(
 ) -> Result<T, RequestRejected> {
     match (result, unsupported) {
         (Err(error), Some(raised))
-            if error.failure.detail.as_deref() == Some("COMPILED_COMPATIBILITY") =>
+            if error.failure.detail.as_deref() == Some("code_identity_mismatch") =>
         {
             Err(request_failed(py, &raised, true))
         }

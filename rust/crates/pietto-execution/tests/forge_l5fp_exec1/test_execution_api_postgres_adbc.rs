@@ -265,26 +265,26 @@ fn test_adbc_refuses_each_parameter_input_before_the_bridge_opens() {
         Value::Dict(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
     };
     for (parameters, code, detail) in [
-        (Value::None, "PIE-R1006", "BINDING_PARAMETERS"),
+        (Value::None, "PIE-R1006", "parameter_names_mismatch"),
         (
             dict(vec![("low", int(5)), ("note", s("x")), ("high", int(1))]),
             "PIE-R1006",
-            "BINDING_PARAMETERS",
+            "parameter_names_mismatch",
         ),
         (
             dict(vec![("low", Value::Float(5.0)), ("note", s("x"))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             dict(vec![("low", Value::None), ("note", s("x"))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             dict(vec![("low", int(5)), ("note", Value::Bytes(b"x".to_vec()))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:1:Text",
+            "parameter_value_mismatch:1:Text",
         ),
         (
             Value::Other {
@@ -292,12 +292,12 @@ fn test_adbc_refuses_each_parameter_input_before_the_bridge_opens() {
                 repr: "[('low', 5)]".into(),
             },
             "PIE-R1002",
-            "PUBLIC_PARAMETERS_TYPE",
+            "parameters_type_mismatch",
         ),
         (
             dict(vec![("low", int(i64::MAX)), ("note", Value::None)]),
             "PIE-R1004",
-            "BINDING_INVALID",
+            "slot_value_out_of_range",
         ),
     ] {
         let Err(refused) = run(&since, access("require", None), Value::None, parameters) else {
@@ -351,7 +351,7 @@ fn test_adbc_refuses_a_ca_file_profile_before_the_bridge_opens() {
         let failure = &refused.failure;
         assert_eq!(
             (failure.code.as_str(), failure.detail.as_deref()),
-            ("PIE-R1002", Some("EXECUTION_ACCESS_PROFILE"))
+            ("PIE-R1002", Some("access_profile_not_admitted"))
         );
     }
 }

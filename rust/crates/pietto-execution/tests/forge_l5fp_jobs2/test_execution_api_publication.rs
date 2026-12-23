@@ -111,7 +111,10 @@ fn test_publication_checks_the_parameters_type_before_workspace_open() {
     };
     assert_eq!(
         refusal(publish(&pairs)),
-        ("PIE-R1002".to_owned(), "PUBLIC_PARAMETERS_TYPE".to_owned())
+        (
+            "PIE-R1002".to_owned(),
+            "parameters_type_mismatch".to_owned()
+        )
     );
 }
 

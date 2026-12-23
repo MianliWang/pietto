@@ -2852,7 +2852,8 @@ source view as a field, and MySQL may compute one that the view computes for
 a missing row too. `mysql_rows` therefore refuses a source view with a column
 other than a column of what the view reads, a bare literal or an operation
 that is NULL when such a column is NULL (PIE-R2007
-`MYSQL_VIEW_COMPUTED_COLUMN`); SQL that you run yourself has no such check.
+`view_computed_column_not_admitted`); SQL that you run yourself has no such
+check.
 
 ### MySQL's optimizer switches
 
@@ -4323,8 +4324,8 @@ carries its meaning only from a source field or, for a `Timestamp`, from a
 selected `now()`, so selecting such a parameter as an output emits, compiles,
 exports and binds, but `execute()` refuses it when it prepares the result and
 `save()` when it describes the binding
-(PIE-R1004 `QUERY_NOT_EXECUTABLE`, detail `MEANING_OUTPUT`, or
-`MEANING_UNAVAILABLE` in a collected `let` beside a `Timestamp` or `UUID`
+(PIE-R1004 `QUERY_NOT_EXECUTABLE`, detail `parameter_output_not_admitted`, or
+`field_meaning_missing` in a collected `let` beside a `Timestamp` or `UUID`
 source field).
 
 MySQL project SQL writes a `Decimal(p, s)`, `Date`, `Timestamp` or `UUID`
@@ -4798,7 +4799,8 @@ refused, and so do a literal divisor below 2 or under a sign (`b / 1`,
 `def` operand, and a `/` inside another operation, a WHERE or a `let`; a
 statement still refused reports exactly the blockers it has without this
 cell. Under bind-safe each binding derives the statement again: a divisor
-bound below 2 or a dividend bound below 0 is PIE-R1004 `BINDING_INVALID`.
+bound below 2 or a dividend bound below 0 is PIE-R1004
+`slot_value_out_of_range`.
 
 ```pietto PIE-S2106
 shape Order:
@@ -5642,11 +5644,12 @@ a SELECT item or in a WHERE built with `and` and `or`, in any stage. When
 check its SQL and refuse one that R2 does not read, such as one with
 `date_of(now())`, `coalesce(t, now())`, `t <= now() <= u` or
 `now() in (t, u)`, before any workspace or connection (PIE-R1004
-`PUBLIC_R2_STATEMENT_SNAPSHOT`; `recover` makes this check when its restated
+`recovery_statement_time_not_admitted`; `recover` makes this check when its
+restated
 values and parameters bind). On MySQL, `save_recoverable` and `recover`
 refuse a query that reads `now()` with PIE-R1004
-`PUBLIC_R2_STATEMENT_SNAPSHOT` before any workspace or connection. Selected
-as an output, `now()` has the civil
+`recovery_statement_time_not_admitted` before any workspace or connection.
+Selected as an output, `now()` has the civil
 meaning of a `Timestamp` source field (see
 [Timestamp and UUID source meaning](#timestamp-and-uuid-source-meaning)),
 which the statement's UTC start always has, beside `Timestamp` source fields
@@ -5660,8 +5663,8 @@ its input, including `now()`. Another expression over `now()`, such as
 `coalesce(now(), t)`, has no meaning that a result can carry, as for a
 `Timestamp` field: `execute()`, `save`, `save_recoverable` and `relay_live`
 refuse it when they prepare the result, before any workspace or connection
-(PIE-R1004 `QUERY_NOT_EXECUTABLE`, detail `MEANING_OUTPUT`, or
-`MEANING_UNAVAILABLE` in a collected `let` beside a `Timestamp` or `UUID`
+(PIE-R1004 `QUERY_NOT_EXECUTABLE`, detail `parameter_output_not_admitted`, or
+`field_meaning_missing` in a collected `let` beside a `Timestamp` or `UUID`
 source field).
 
 `now()` is admitted only in a SELECT item, outside a window, and in a WHERE

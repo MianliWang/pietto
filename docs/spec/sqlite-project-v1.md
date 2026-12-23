@@ -18,7 +18,7 @@ together. Review the [file checks and side effects](#attempt) before use.
 | Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_mismatch` at emission. |
 | Which builds were measured? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and distinguishes the interpreter's SQLite for SQL tests from the wheel's SQLite for execution. Both have 46 compile options. Their `COMPILER` entries differ. |
 | Where is execution qualified? | Linux x86-64, CPython 3.13.13, the wheel's exact SQLite build and `pyarrow==26.0.1`. Other interpreters have no execution qualification. |
-| What does the route check? | `execute()` checks the Linux x86-64 target and the linked SQLite release, source ID and all compile options. A mismatch gives `RequestRejected` with `PIE-R2002` `SQLITE_BUILD` before opening the requested file. It does not select the interpreter's `sqlite3`. |
+| What does the route check? | `execute()` checks the Linux x86-64 target and the linked SQLite release, source ID and all compile options. A mismatch gives `RequestRejected` with `PIE-R2002` `engine_build_mismatch` before opening the requested file. It does not select the interpreter's `sqlite3`. |
 
 The [qualification record](#qualification) gives the limits of the native
 tests and saved PostgreSQL comparisons. A successful SQL emission does
@@ -65,7 +65,7 @@ decisions behind the original specifications.
 | Grouping and order | A `group by` key is a direct `Int`, `Text`, `Bool`, `Float`, `Date` or `Timestamp` field. In an aggregated relation a result field is a `group by` key, an admitted aggregate or a literal (`check` refuses a query parameter there with `PIE-S2355`), and an `order by` key is a selected `group by` key or aggregate; elsewhere an `order by` key is an input field other than `Bytes` or `UUID`, a selected window result or a simple `Int` key as described below. With DISTINCT the field must appear in the selected row. A `limit` is an `Int` literal from 0 to 9223372036854775807. |
 | Parameters | Query headers admit required or optional `Int`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` and `UUID` parameters. Read them in `select` or `where`. A `having` can also read any of these except `UUID`. An `Int` can bound a `qualify` comparison. See [UUID byte order](#uuid-byte-order) for binding. |
 | Literal policy | `preserve` only. |
-| Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`; `compile_sql` and `compile_all_sql` with `dialect="sqlite"`; `compile_query` with `dialect="sqlite"`, and `execute` on the `sqlite_file` route ([execution](#execution)), from `0.2.5` for a query of a package-root project too, whose `export_bundle` stays `SQLITE_BUNDLE_ENTRY` as for every SQLite query. |
+| Entry points | `pietto check --project`; `pietto emit-sql --project ... --dialect sqlite`, with or without `--all`; `compile_sql` and `compile_all_sql` with `dialect="sqlite"`; `compile_query` with `dialect="sqlite"`, and `execute` on the `sqlite_file` route ([execution](#execution)), from `0.2.5` for a query of a package-root project too, whose `export_bundle` refuses it with `bundle_dialect_not_admitted` as every SQLite query. |
 
 For example, this query returns one row per selected pair, including a pair
 with a missing note. It excludes rows with a missing amount. The source
@@ -864,33 +864,34 @@ checks and reads nothing, and it refuses pickle and copy.
 [admission](#admission) with `literal_policy="preserve"`; `bind-safe` is the
 adapter's rule 3 refusal (`CompileRejected`). The `CompiledQuery` has no
 value slots and lists the header parameters. `export_bundle` refuses it
-(`PIE-R1004` `SQLITE_BUNDLE_ENTRY`), and `save`, `save_recoverable`,
+(`PIE-R1004` `bundle_dialect_not_admitted`), and `save`, `save_recoverable`,
 `recover`, `relay_live` and the job store do not take the route or the
-dialect (`PIE-R1003` `PUBLIC_ROUTE_UNAVAILABLE`).
+dialect (`PIE-R1003`: `route_not_admitted` for the route `sqlite_file`,
+`route_dialect_mismatch` for a SQLite query on one of their routes).
 
 `execute()` opens no file. After its shared checks (the route `sqlite_file`
 for a `sqlite` query, else `PIE-R1003`; a `SQLiteFileInput`; `premise`
-None, else `PIE-R1002` `PUBLIC_PREMISE_TYPE`), it checks in this order:
+None, else `PIE-R1002` `premise_type_mismatch`), it checks in this order:
 
 1. The reader verifies the artifact afresh (`PIE-R1004`) and then checks
-   the binding (`PIE-R1006`). Supply no `values` (`BINDING_SLOTS`) and
-   exactly the declared parameter names (`BINDING_PARAMETERS`), including
+   the binding (`PIE-R1006`). Supply no `values` (`slot_count_mismatch`) and
+   exactly the declared parameter names (`parameter_names_mismatch`), including
    optional parameters. Each needs its exact type or `None` when nullable,
-   and a `Text` value must exclude NUL (`BINDING_PARAMETER:<i>:<tag>`).
+   and a `Text` value must exclude NUL (`parameter_value_mismatch:<i>:<tag>`).
    The installed code must match the code that compiled the query
    (`PIE-R1005`).
 2. The path is a non-empty `str` without NUL after `os.fspath`
-   (`PIE-R1002` `EXECUTION_ACCESS`); a relative path is joined to the
+   (`PIE-R1002` `access_not_admitted`); a relative path is joined to the
    working directory of this call (one that no longer exists is
-   `EXECUTION_ACCESS` too). The path is not normalized, so a `..` after a
+   `access_not_admitted` too). The path is not normalized, so a `..` after a
    symbolic link steps out of the link's target, as the operating system
    reads it.
 3. `isolation` is `"stable"`, the attempt's one read transaction
-   (`PIE-R1002` `EXECUTION_ISOLATION`), and the limits are valid
-   (`PIE-R1002` `EXECUTION_LIMITS`).
+   (`PIE-R1002` `isolation_not_admitted`), and the limits are valid
+   (`PIE-R1002` `limits_not_admitted`).
 4. Defence 9: the platform is Linux x86-64 and the SQLite library in the wheel
    reports the expected release, source ID and compile options in a
-   `:memory:` database (`PIE-R2002` `SQLITE_BUILD`, raised as
+   `:memory:` database (`PIE-R2002` `engine_build_mismatch`, raised as
    `RequestRejected`).
 
 ### Attempt
@@ -899,18 +900,18 @@ Entering the handle, or the first `next()`, runs these steps within
 `limits.seconds` of its start. Each refusal is `AttemptFailed`:
 
 1. PyArrow is the `arrow` extra's pinned `pyarrow==26.0.1` (`PIE-R2001`
-   `EXECUTION_DEPENDENCY_MISSING`, `PIE-R2002` `ARROW_DEPENDENCY_VERSION`).
+   `dependency_missing`, `PIE-R2002` `pyarrow_version_mismatch`).
 2. Defences 1 and 6 and the file limit: the path, as the operating system
    reads it, is an existing regular file that is not empty and the same file
    that it resolves to through symbolic links, and each of the
    `-wal`, `-journal` and `-shm` files beside it that exists is a regular
    file too, the `-shm` file with no other link (`PIE-R2004`
-   `SQLITE_FILE_TYPE`; `/dev/null` would open as an empty database, SQLite
+   `file_type_mismatch`; `/dev/null` would open as an empty database, SQLite
    deletes the `-wal` file beside a 0-byte one, it opens each of the three
    files itself, where a FIFO would block it beyond the deadline, and it
    truncates an `-shm` file in place); the file and its `-wal` file hold at
-   most 128 MiB together (`PIE-R3004` `SQLITE_FILE_LIMIT`; a `-wal` file can
-   be far larger than its database). PL.47 set 256 MiB unless the checks
+   most 128 MiB together (`PIE-R3004` `file_size_limit_exceeded`; a `-wal` file
+   can be far larger than its database). PL.47 set 256 MiB unless the checks
    and the query could not finish within 20 seconds there; S12 measured,
    with a cold cache under both interpreters, the check of a 253 MiB file
    whose 13 indexes were keyed at random run past that deadline, and
@@ -923,26 +924,26 @@ Entering the handle, or the first `next()`, runs these steps within
    with `immutable=1` (which ignores locks and reads old rows); `mode=ro`
    creates no missing file. Defensive mode is on, trusted schema off,
    extension loading off, `cell_size_check` on, `mmap_size` 0 and
-   `query_only` on, each read back (`PIE-R2006` `SQLITE_SESSION_CONTEXT`).
+   `query_only` on, each read back (`PIE-R2006` `session_setting_mismatch`).
    The progress handler is installed, then the busy timeout is set to the
    time left (Python's default would wait 5 s), then the authorizer; `BEGIN`
    and `PRAGMA schema_version`, the first read, open the read transaction
    that every later step shares, so the checks and the statement see one
    snapshot of schema and data.
 4. Defences 4 and 5 and the value check of Q6b (i), in that transaction:
-   `PRAGMA encoding` is `UTF-8` (`PIE-R2007` `SQLITE_FILE_ENCODING`);
+   `PRAGMA encoding` is `UTF-8` (`PIE-R2007` `file_encoding_mismatch`);
    `PRAGMA table_list` lists exactly one object of that name, in `main`,
    named exactly as the contract's `relation.name`, of type `table` and
-   `STRICT` (`PIE-R2007` `SQLITE_SOURCE_OBJECT`: a missing table, a view, a
+   `STRICT` (`PIE-R2007` `source_object_mismatch`: a missing table, a view, a
    virtual or shadow table, a table that is not `STRICT`, or another letter
    case); `PRAGMA index_list` and `PRAGMA index_xinfo` show no index of the
    table with a `WHERE` clause or a key that is an expression (`PIE-R2007`
-   `SQLITE_SOURCE_OBJECT`); `PRAGMA table_xinfo` shows no generated column,
+   `source_object_mismatch`); `PRAGMA table_xinfo` shows no generated column,
    stored or virtual, in the table and declares each contract column with
    exactly its name, as `INT` or `INTEGER` for an `Int` or `Bool` field,
    `REAL` for a `Float`, `TEXT` for `Text`, `Date` or `Timestamp`, or
    `BLOB` for `Bytes` or `UUID`, never `ANY`
-   (`PIE-R2007` `SQLITE_SOURCE_COLUMNS`). The integrity check would compute
+   (`PIE-R2007` `source_columns_mismatch`). The integrity check would compute
    each index expression, partial-index `WHERE` clause and virtual
    generated column of the table for every row, without the authorizer and
    within single steps that the progress handler does not split: S12's
@@ -951,14 +952,15 @@ Entering the handle, or the first `next()`, runs these steps within
    which the check does not compute, is refused with them so that the rule
    stays simple and fails closed. Then `PRAGMA
    integrity_check` of the table and its indexes reports `ok` before any of
-   its rows is read (`PIE-R2007` `SQLITE_SOURCE_INTEGRITY`; it finds an
+   its rows is read (`PIE-R2007` `source_integrity_failed`; it finds an
    index that disagrees with its table, which `quick_check` misses and
    which makes a query return wrong rows, and a `STRICT` type or `NOT NULL`
    violation that a tampered file holds; on this read-only connection it
    checks no `CHECK` constraint, which the route never relies on); the
    table holds at most 1,048,576
-   rows (`PIE-R3004` `SQLITE_SOURCE_LIMIT`); and every row holds each
-   contract field's domain (`PIE-R2007` `SQLITE_SOURCE_VALUES`): one scan
+   rows (`PIE-R3004` `source_row_limit_exceeded`); and every row holds each
+   contract field's domain (`PIE-R2007` `source_null_found` for a NULL in a field
+   declared without `| None`, else `source_value_out_of_range`): one scan
    checks the storage class by `typeof`, NULL only in a nullable field, an
    `Int` within its `int_range`, a `Bool` of 0 or 1, a finite `Float`
    and exactly 16 bytes for every non-NULL `UUID`,
@@ -977,7 +979,7 @@ Entering the handle, or the first `next()`, runs these steps within
    16 bytes for a `UUID` (Arrow `uuid`), a
    finite `float`, a canonical date or timestamp (Arrow `date32` or
    timezone-free `timestamp[us]`), or None in a nullable column (`PIE-R3005`
-   `SQLITE_RESULT_CHECK`); batches follow the `ExecutionLimits`
+   `result_value_mismatch`); batches follow the `ExecutionLimits`
    (`PIE-R3004`).
 
 A statement that joins sources (S13b, under the owner's answers Q3 B and
@@ -998,7 +1000,7 @@ value, as a `STRICT` `REAL` column stores both as `0.0`. The `IS NOT NULL`
 tests are left out of a key whose NULLs are not distinct, which no
 `unique(...)` declares today, since an authored key's NULLs are distinct;
 so two rows whose key holds a NULL never break it. A row found fails
-the attempt with `PIE-R2007` `SQLITE_SOURCE_UNIQUE` before the statement
+the attempt with `PIE-R2007` `source_key_duplicate` before the statement
 runs, and no batch is delivered. Every key is checked, not only one that a
 JOIN's proof used: the plan's fan-out proof may rest on an `on` equality
 or on a grouped key, and the route reads the keys, not the proof, from the
@@ -1065,16 +1067,16 @@ connection is open, and the steps in Python check between batches of 4,096
 rows. The end is `DEADLINE` (`PIE-R3001`) or `CANCELLED` (`PIE-R3009`).
 The busy timeout is the time left, so a lock that the caller's writer holds
 until the deadline ends the attempt there too (`PIE-R3001`
-`SQLITE_ERRORCODE_5`); while the attempt waits for that lock, `cancel()`
+`engine_call_failed:5`); while the attempt waits for that lock, `cancel()`
 takes effect only at the deadline (`PIE-R3009`), since SQLite's busy
 handler does not see an interrupt. A failure inside the transaction closes a
 cursor that still holds rows, which would keep an interrupt alive, and sends
 `ROLLBACK` before the connection closes. An error that SQLite raises is
 `PIE-R2004` before the first read and `PIE-R3003` after it, and is named by
-its extended result code, `SQLITE_ERRORCODE_<n>`, never by
+its extended result code, `engine_call_failed:<n>`, never by
 `sqlite_errorname`, which calls a `STRICT` type error (code 3091)
 `unknown`; where the code is not enough, by its message: a `sum` past
-signed 64 bits is `SQLITE_INTEGER_OVERFLOW` (code 1, `integer overflow`), and
+signed 64 bits is `int_overflow` (code 1, `integer overflow`), and
 a `Float` result that its check refuses is `float_overflow`, `float_underflow`
 or `float_division_by_zero` ([the messages](#checked-float-results)).
 The message is never shown.
@@ -1109,7 +1111,7 @@ and the open is not detected (a FIFO put there would block the attempt
 beyond its deadline); the checks inside the transaction still read what was
 opened. In a directory that cannot be written, a WAL file whose `-wal` and
 `-shm` files are missing cannot be read (`PIE-R2004`
-`SQLITE_ERRORCODE_1544`). While the attempt waits for a lock that the
+`engine_call_failed:1544`). While the attempt waits for a lock that the
 caller holds, `cancel()` takes effect only at the deadline. For a
 statement over one source, `max_rows` and `max_bytes` bound delivery, not
 the result read when the attempt opens, which the source's row limit

@@ -14,7 +14,7 @@
 #![allow(clippy::arc_with_non_send_sync)] // the public classes hold caller values (Python objects)
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use pietto_execution::execution::_access::{
     ExecutionLimits, PostgresAccess, PostgresDeploymentPremise,
@@ -29,8 +29,17 @@ use sha2::{Digest, Sha256};
 const HEAD: &str = include_str!("fixtures/depth/head.pietto");
 const CONFIG: &str = include_str!("fixtures/depth/pietto.toml");
 const CONTRACT: &str = include_str!("fixtures/depth/contract.json");
-const EDGES: &str = include_str!("fixtures/depth/edges.tsv");
-const CALLERS: &str = include_str!("fixtures/depth/callers.tsv");
+static EDGES: LazyLock<String> = LazyLock::new(|| public(include_str!("fixtures/depth/edges.tsv")));
+static CALLERS: LazyLock<String> =
+    LazyLock::new(|| public(include_str!("fixtures/depth/callers.tsv")));
+
+/// The vectors with the public word of the one private label they hold.
+fn public(vectors: &str) -> String {
+    vectors.replace(
+        "COMPILED_EXPRESSION_EXPANSION",
+        "internal_compiled_expression_expansion",
+    )
+}
 
 /// The vectors where Rust refuses one level before 0.2.3 (blueprint 3.5 allows only that):
 /// `on.band` is `stage2/lanes/R-CPY.md`'s R-capbound3-1 (the frame model's ON walk), here on the
@@ -406,7 +415,7 @@ fn computed_window_keys_reach_the_row_expression_limits() {
         ("word.plus", "preserve"),
         ("word.plus", "bind-safe"),
     ];
-    let expansion = "RequestRejected PIE-R1004 QUERY_NOT_EXECUTABLE COMPILED_EXPRESSION_EXPANSION null null CompiledError";
+    let expansion = "RequestRejected PIE-R1004 QUERY_NOT_EXECUTABLE internal_compiled_expression_expansion null null CompiledError";
     let differ = each(&sites, |&(site, policy)| {
         let mut failures = Vec::new();
         let cases = [

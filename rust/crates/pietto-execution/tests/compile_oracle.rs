@@ -8,6 +8,8 @@
 
 #[path = "common/projects.rs"]
 mod projects;
+#[path = "common/words.rs"]
+mod words;
 
 use pietto_exec::py::ArtifactFields;
 use pietto_execution::execution::_errors::{Failure, failure};
@@ -264,7 +266,7 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             s("request_rejected"),
             s("PIE-R1004"),
             s("QUERY_NOT_EXECUTABLE"),
-            s("DUCKDB_BUNDLE_ENTRY"),
+            s("bundle_dialect_not_admitted"),
             Json::Null,
             Json::Null,
             Json::Null,
@@ -293,6 +295,7 @@ fn compile_query_matches_the_oracle() {
     let (mut equal, mut differ) = (0, Vec::new());
     for (number, raw) in text.lines().enumerate() {
         let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
+        let line = words::public(line);
         let Json::Str(input) = get(&line, "input") else {
             panic!("input")
         };
@@ -421,9 +424,9 @@ fn compile_query_matches_the_oracle() {
                 };
                 for word in load {
                     // Q17 gave a bundle's refusals new words.
-                    if *word == s("COMPILED_CONTENT_PIN") {
+                    if *word == s("internal_compiled_content_pin") {
                         *word = s("bundle_pin_mismatch");
-                    } else if *word == s("PUBLIC_BUNDLE_CODE_IDENTITY") {
+                    } else if *word == s("internal_bundle_code_identity") {
                         *word = s("accepted_compatibility_mismatch");
                     }
                 }
@@ -624,7 +627,7 @@ fn a_raised_code_identity_refuses_where_the_build_reads_it() {
             duplicate_key: None,
             code: "PIE-R1005".into(),
             category: "CODE_IDENTITY".into(),
-            detail: Some("COMPILED_COMPATIBILITY".into()),
+            detail: Some("code_identity_mismatch".into()),
             phase: None,
             sqlstate: None,
             cause: Some("CompiledError".into()),
@@ -695,10 +698,10 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
         assert_eq!(load(payload, pin), identity);
     }
     for (payload, pin, detail) in [
-        (&Value::None, &pin, "PUBLIC_PAYLOAD_REQUIRED"),
-        (&text("bytes"), &pin, "PUBLIC_PAYLOAD_TYPE"),
-        (&payload, &Value::None, "PUBLIC_TRUST_INPUT_REQUIRED"),
-        (&payload, &text("pin"), "PUBLIC_TRUST_INPUT_TYPE"),
+        (&Value::None, &pin, "payload_missing"),
+        (&text("bytes"), &pin, "payload_type_mismatch"),
+        (&payload, &Value::None, "trust_input_missing"),
+        (&payload, &text("pin"), "trust_input_type_mismatch"),
     ] {
         assert_eq!(load(payload, pin).detail.as_deref(), Some(detail));
     }

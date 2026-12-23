@@ -617,7 +617,7 @@ fn test_a_forged_template_or_another_code_identity_is_refused() {
     assert!(Call::good(&query, x).run().is_ok(), "the genuine template");
     assert_eq!(
         refusal(Call::good(&Arc::new(forged), x).run()),
-        pair("PIE-R1005", "COMPILED_COMPATIBILITY")
+        pair("PIE-R1005", "code_identity_mismatch")
     );
 }
 
@@ -658,7 +658,10 @@ fn test_compile_query_compiles_a_join() {
     );
     {
         let _machine = patch("_sqlite.platform.machine", aarch64 as fn() -> &'static str);
-        assert_eq!(refusal(empty().run()), pair("PIE-R2002", "SQLITE_BUILD"));
+        assert_eq!(
+            refusal(empty().run()),
+            pair("PIE-R2002", "engine_build_mismatch")
+        );
     }
     assert!(!missing.exists());
     // The authorizer allows each source's contract columns, and nothing else.
@@ -772,7 +775,7 @@ fn test_request_checks_refuse_in_order_before_any_file_opens() {
     let cases: Vec<(Change, (&str, &str))> = vec![
         (
             Box::new(|c| c.route = Value::None),
-            ("PIE-R1001", "PUBLIC_ROUTE_REQUIRED"),
+            ("PIE-R1001", "route_missing"),
         ),
         (
             Box::new({
@@ -782,89 +785,89 @@ fn test_request_checks_refuse_in_order_before_any_file_opens() {
                     c.access = pg.clone();
                 }
             }),
-            ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
+            ("PIE-R1003", "route_dialect_mismatch"),
         ),
         (
             Box::new(|c| c.route = s("duckdb_arrow")),
-            ("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
+            ("PIE-R1003", "route_dialect_mismatch"),
         ),
         (
             Box::new(|c| c.access = Value::None),
-            ("PIE-R1001", "PUBLIC_ACCESS_REQUIRED"),
+            ("PIE-R1001", "access_missing"),
         ),
         (
             Box::new({
                 let pg = pg.clone();
                 move |c| c.access = pg.clone()
             }),
-            ("PIE-R1002", "PUBLIC_ACCESS_TYPE"),
+            ("PIE-R1002", "access_type_mismatch"),
         ),
         (
             Box::new({
                 let text = s(missing.to_str().expect("UTF-8"));
                 move |c| c.access = text.clone()
             }),
-            ("PIE-R1002", "PUBLIC_ACCESS_TYPE"),
+            ("PIE-R1002", "access_type_mismatch"),
         ),
         (
             Box::new(|c| c.premise = Value::Tuple(vec![])),
-            ("PIE-R1002", "PUBLIC_PREMISE_TYPE"),
+            ("PIE-R1002", "premise_type_mismatch"),
         ),
         (
             Box::new(|c| c.limits = Value::None),
-            ("PIE-R1001", "PUBLIC_LIMITS_REQUIRED"),
+            ("PIE-R1001", "limits_missing"),
         ),
         (
             Box::new(|c| c.isolation = Value::None),
-            ("PIE-R1001", "PUBLIC_ISOLATION_REQUIRED"),
+            ("PIE-R1001", "isolation_missing"),
         ),
         (
             Box::new(move |c| c.values = other("list", "[1]")),
-            ("PIE-R1002", "PUBLIC_VALUES_TYPE"),
+            ("PIE-R1002", "values_type_mismatch"),
         ),
         (
             Box::new(|c| c.parameters = Value::Dict(vec![(int(1), int(2))])),
-            ("PIE-R1002", "PUBLIC_PARAMETERS_TYPE"),
+            ("PIE-R1002", "parameters_type_mismatch"),
         ),
         (
             Box::new(|c| c.values = Value::Tuple(vec![int(1)])),
-            ("PIE-R1006", "BINDING_SLOTS"),
+            ("PIE-R1006", "slot_count_mismatch"),
         ),
         (
             Box::new(|c| c.parameters = dict(&[("low", int(4))])),
-            ("PIE-R1006", "BINDING_PARAMETERS"),
+            ("PIE-R1006", "parameter_names_mismatch"),
         ),
         (
             Box::new(|c| c.parameters = dict(&[("low", Value::Bool(true)), ("word", s("a"))])),
-            ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
+            ("PIE-R1006", "parameter_value_mismatch:0:Int"),
         ),
         (
             Box::new(|c| c.parameters = dict(&[("low", int(4)), ("word", s("a\0"))])),
-            ("PIE-R1006", "BINDING_PARAMETER:1:Text"),
+            ("PIE-R1006", "parameter_value_mismatch:1:Text"),
         ),
         (
             Box::new(move |c| c.access = file(Value::Bytes(b"x.db".to_vec()))),
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
         (
             Box::new(move |c| c.access = file(s(""))),
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
         (
             Box::new(move |c| c.access = file(s("a\0.db"))),
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
         (
             Box::new(move |c| c.access = file(int(7))),
-            ("PIE-R1002", "EXECUTION_ACCESS"),
+            ("PIE-R1002", "access_not_admitted"),
         ),
         (
             Box::new(|c| c.isolation = s("serializable")),
-            ("PIE-R1002", "EXECUTION_ISOLATION"),
+            ("PIE-R1002", "isolation_not_admitted"),
         ),
         (
             Box::new(|c| c.limits = limits(|l| l.seconds = int(0))),
-            ("PIE-R1002", "EXECUTION_LIMITS"),
+            ("PIE-R1002", "limits_not_admitted"),
         ),
     ];
     let _build = measured_build();
@@ -899,14 +902,14 @@ fn test_request_checks_refuse_in_order_before_any_file_opens() {
     .unwrap_or_else(|_| panic!("the example compiles"));
     assert_eq!(
         refusal(Call::good(&postgres, &missing).run()),
-        pair("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
+        pair("PIE-R1003", "route_dialect_mismatch")
     );
     // Defence 9: another platform or build is refused last, before any file.
     {
         let _machine = patch("_sqlite.platform.machine", aarch64 as fn() -> &'static str);
         assert_eq!(
             refusal(Call::good(&query, &missing).run()),
-            pair("PIE-R2002", "SQLITE_BUILD")
+            pair("PIE-R2002", "engine_build_mismatch")
         );
     }
     fn forged() -> SQLiteBuild {
@@ -921,7 +924,7 @@ fn test_request_checks_refuse_in_order_before_any_file_opens() {
     );
     assert_eq!(
         refusal(Call::good(&query, &missing).run()),
-        pair("PIE-R2002", "SQLITE_BUILD")
+        pair("PIE-R2002", "engine_build_mismatch")
     );
     assert!(!listed(&tmp).iter().any(|name| name.starts_with("absent")));
 }
@@ -956,18 +959,18 @@ fn test_the_aggregates_run_in_one_snapshot_of_a_wal_file() {
         assert!(logged > main);
         assert_eq!(
             coded(&failed(&run())),
-            pair("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
+            pair("PIE-R2004", "file_open_conflict")
         );
         LIMIT.set(main + logged - 1);
         let _limit = patch("_sqlite.MAX_FILE_BYTES", limit as fn() -> i64);
         assert_eq!(
             coded(&failed(&run())),
-            pair("PIE-R3004", "SQLITE_FILE_LIMIT")
+            pair("PIE-R3004", "file_size_limit_exceeded")
         );
         LIMIT.set(main + logged);
         assert_eq!(
             coded(&failed(&run())),
-            pair("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
+            pair("PIE-R2004", "file_open_conflict")
         );
     }
     // The last writer checkpointed and removed its -wal and -shm files; a read-only reader of a
@@ -1045,7 +1048,7 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
         for path in [&by_id, &by_flag] {
             assert_eq!(
                 coded(&failed(&run(&query, path))),
-                pair("PIE-R2007", "SQLITE_SOURCE_UNIQUE")
+                pair("PIE-R2007", "source_key_duplicate")
             );
         }
         let expected: &[&str] = if window.is_empty() {
@@ -1093,7 +1096,7 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
     judged(&run(&exists, &customers(&valid)), &["0"], columns, false);
     assert_eq!(
         coded(&failed(&run(&exists, &customers(&by_id)))),
-        pair("PIE-R2007", "SQLITE_SOURCE_UNIQUE")
+        pair("PIE-R2007", "source_key_duplicate")
     );
 }
 
@@ -1122,8 +1125,30 @@ fn test_an_any_reads_its_checked_source_through_exists() {
     let planted = joined_database(&tmp.join("b.db"), &["(1, 'a', 2, 0.5)"]);
     assert_eq!(
         coded(&failed(&run(&planted))),
-        pair("PIE-R2007", "SQLITE_SOURCE_VALUES")
+        pair("PIE-R2007", "source_value_out_of_range")
     );
+    // The first row outside the contract tells a NULL in a non-null field from another value.
+    for (name, rows, detail) in [
+        (
+            "null",
+            "(1, 'a', 1, NULL), (2, 'b', 2, 0.5)",
+            "source_null_found",
+        ),
+        (
+            "value",
+            "(1, 'a', 2, 0.5), (2, 'b', 1, NULL)",
+            "source_value_out_of_range",
+        ),
+    ] {
+        let path = database(&tmp.join(name), ROWS, SCHEMA, &[]);
+        let connection = rusqlite::Connection::open(&path).expect("connect");
+        let nullable = CUSTOMERS.replace("rate REAL NOT NULL", "rate REAL");
+        let sql = format!("{nullable}; INSERT INTO customers VALUES {rows}");
+        connection.execute_batch(&sql).expect("rows");
+        // The route refuses a file that this process holds open.
+        drop(connection);
+        assert_eq!(coded(&failed(&run(&path))), pair("PIE-R2007", detail));
+    }
 }
 
 /// tests/test_execution_api_sqlite_file.py::test_a_stop_between_fetches_still_rolls_back
@@ -1232,7 +1257,7 @@ fn test_a_writer_during_the_attempt_changes_nothing_it_reads() {
             assert_eq!(writes, ["COMMIT"]);
             assert_eq!(
                 coded(&failed(&next)),
-                pair("PIE-R2007", "SQLITE_SOURCE_OBJECT")
+                pair("PIE-R2007", "source_object_mismatch")
             );
         }
     }
@@ -1243,8 +1268,8 @@ fn test_a_writer_during_the_attempt_changes_nothing_it_reads() {
 fn test_the_file_and_row_limits_refuse_before_the_statement() {
     let _build = measured_build();
     for (name, detail) in [
-        ("_sqlite.MAX_SOURCE_ROWS", "SQLITE_SOURCE_LIMIT"),
-        ("_sqlite.MAX_FILE_BYTES", "SQLITE_FILE_LIMIT"),
+        ("_sqlite.MAX_SOURCE_ROWS", "source_row_limit_exceeded"),
+        ("_sqlite.MAX_FILE_BYTES", "file_size_limit_exceeded"),
     ] {
         let tmp = scratch("limits");
         let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
@@ -1393,7 +1418,7 @@ fn test_the_deadline_interrupts_a_running_statement() {
     let _armed = armed(armed_deadline);
     assert_eq!(
         coded(&failed(&handle)),
-        pair("PIE-R3001", "SQLITE_ERRORCODE_9")
+        pair("PIE-R3001", "engine_call_failed:9")
     );
     let outcome = handle.outcome();
     assert_eq!(
@@ -1445,7 +1470,7 @@ fn a_source_refused_past_the_deadline_is_a_failure() {
     );
     assert_eq!(
         coded(&failed(&handle)),
-        pair("PIE-R2007", "SQLITE_SOURCE_OBJECT")
+        pair("PIE-R2007", "source_object_mismatch")
     );
     let outcome = handle.outcome();
     assert_eq!(
@@ -1527,7 +1552,10 @@ fn test_a_setting_that_does_not_read_back_is_refused() {
     let handle = handle(&query, &path, arguments(), limits(|_| ()));
     let _ignoring = patch("_sqlite.sqlite3.connect", ignoring as fn(&Connection));
     let failed = failed(&handle);
-    assert_eq!(coded(&failed), pair("PIE-R2006", "SQLITE_SESSION_CONTEXT"));
+    assert_eq!(
+        coded(&failed),
+        pair("PIE-R2006", "session_setting_mismatch")
+    );
     let cleanup = failed.outcome.as_ref().map(|o| o.cleanup.clone());
     assert_eq!(cleanup.as_deref(), Some("CLOSED"));
 }

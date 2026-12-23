@@ -546,9 +546,6 @@ impl NativeStatement {
                 return Err(exec("MYSQL_ROWSET_TERMINAL"));
             }
             self.terminal = Some(terminal);
-            if self.purpose == "query" {
-                owner.set_source("EOF");
-            }
         }
         owner._checkpoint()?;
         Ok(rows)

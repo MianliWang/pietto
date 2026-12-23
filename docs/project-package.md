@@ -651,9 +651,9 @@ bytes and runs the same load to verify them.
   project as it compiles one of an explicit-module project, and `execute()`
   runs it on every route. `export_bundle`, `save`, `save_recoverable`,
   `recover` and `relay_live` refuse it with `RequestRejected` `PIE-R1004`,
-  detail `PACKAGE_ROOT_ENTRY`, before they open a workspace, sink or
-  connection (`export_bundle` of a DuckDB or SQLite query gives that route's
-  own detail first): a compiled record holds no package identity yet. A
+  detail `package_root_query_not_admitted`, before they open a workspace, sink
+  or connection (`export_bundle` of a DuckDB or SQLite query gives
+  `bundle_dialect_not_admitted` first): a compiled record holds no package identity yet. A
   refused emission fails as for an explicit-module project, a BLOCKED query
   with `CompileRejected` and the command's document.
 
@@ -662,7 +662,7 @@ bytes and runs the same load to verify them.
 - `schema_version = 3` (`config_schema`; convert it to `4`);
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
-  `PACKAGE_ROOT_ENTRY`);
+  `package_root_query_not_admitted`);
 - a command that computes pins, version selection (two versions of one
   package or a version no entry names), version ranges and lockfiles
   ([roadmap](roadmap.md#package-compilation-pc)).
@@ -1435,7 +1435,7 @@ column itself does not serve such a read; one on `(column::text)` does. The
 cast hides the type of the column, so before the statement both PostgreSQL
 routes look it up in the catalog: a `pg_char` field over a column that is not a
 `char(n)`, and a `char(n)` column under another storage, are refused with
-`PIE-R2007` (`POSTGRES_SOURCE_COLUMN_TYPE`).
+`PIE-R2007` (`source_column_type_mismatch`).
 
 MySQL gives a `CHAR` value without the spaces, and its SQL reads the column as
 it is, with two exceptions. In an index on the column `ab ` stands as `ab`, and
@@ -2526,7 +2526,7 @@ tests the Windows wheel on 3.14, which remains unverified. No execution route,
 saved result, job or extra is qualified on Windows. The `sqlite_file` route refuses there (PIE-R2002); the PostgreSQL
 routes refuse an attempt before it connects, after the refused environment
 variables and the pins, since Windows has no null device to name in libpq's
-file options (`postgres_rows` PIE-R3999 `EXECUTION_NULL_DEVICE`,
+file options (`postgres_rows` PIE-R3999 `null_device_missing`,
 `postgres_adbc` PIE-R2003); the workspace and saved-result names need
 `fcntl`, which Windows CPython lacks, and `create_reference_sink` refuses
 (PIE-R1009); `mysql_rows` and `duckdb_arrow` are not refused.

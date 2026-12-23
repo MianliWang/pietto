@@ -1063,7 +1063,7 @@ def current_cases(expected: dict) -> None:
     oracle = importlib.import_module(ORACLE)
     # A3's nested integer expression compiles. Its frozen input TB has
     # NULLs in amount, ok and price, all required by project P0.
-    cells["C22"]["A3"] = {"raised": oracle.rejected("PIE-R1002", "DUCKDB_ARROW_SCHEMA")}
+    cells["C22"]["A3"] = {"raised": oracle.rejected("PIE-R1002", "source_null_found")}
     cells["C24"]["int sign forward"] = oracle.complete(
         {"$bag": rows}, [["id", "int64", False], ["t", "int64", True]], 1
     )

@@ -1199,7 +1199,7 @@ impl SQLiteAttempt {
         {
             return Err(execution_error("SQLITE_SOURCE_LIMIT"));
         }
-        let (mut tests, mut arguments) = (vec![], vec![]);
+        let (mut tests, mut nulls, mut arguments) = (vec![], vec!["0".to_owned()], vec![]);
         for field in fields {
             let column = quoted(&field.column);
             let mut test = match field.tag.as_str() {
@@ -1221,21 +1221,32 @@ impl SQLiteAttempt {
             };
             if field.nullable {
                 test = format!("typeof({column}) = 'null' OR ({test})");
+            } else {
+                nulls.push(format!("{column} IS NULL"));
             }
             tests.push(format!("({test})"));
         }
-        // A row whose test is false, or NULL, breaks a domain.
+        // A row whose test is false, or NULL, breaks a domain; the first one tells whether a
+        // field declared non-null is NULL there.
         let all = if tests.is_empty() {
             "1".to_owned()
         } else {
             tests.join(" AND ")
         };
         let broken = fetch(
-            &format!("SELECT 1 FROM {source} WHERE ({all}) IS NOT 1 LIMIT 1"),
+            &format!(
+                "SELECT {} FROM {source} WHERE ({all}) IS NOT 1 LIMIT 1",
+                nulls.join(" OR ")
+            ),
             &arguments,
         )?;
-        if !broken.is_empty() {
-            return Err(execution_error("SQLITE_SOURCE_VALUES"));
+        if let Some(row) = broken.first() {
+            let null = row.first().and_then(int) == Some(1);
+            return Err(execution_error(if null {
+                "SQLITE_SOURCE_NULL"
+            } else {
+                "SQLITE_SOURCE_VALUES"
+            }));
         }
         let texts: Vec<&SQLiteSourceField> = fields
             .iter()

@@ -268,7 +268,7 @@ def test_mysql_uuid_window_requires_source_refusal_before_delivery():
     key = "uuid_window-varbinary"
     error = {
         "code": "PIE-R2007",
-        "detail": "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION",
+        "detail": "source_temporal_storage_mismatch",
         "phase": "admission",
     }
     outcome = {
@@ -292,7 +292,7 @@ def test_mysql_uuid_window_requires_source_refusal_before_delivery():
     assert verdict(raised=None, outcome={"end": "COMPLETE"})
     assert verdict(raised=error | {"phase": "query"})
     assert verdict(raised=error | {"code": "PIE-R3005"})
-    assert verdict(raised=error | {"detail": "EXECUTION_METADATA"})
+    assert verdict(raised=error | {"detail": "result_metadata_mismatch"})
     assert verdict(outcome=outcome | {"end": "COMPLETE"})
     assert verdict(outcome=outcome | {"primary": None})
     assert verdict(rows=[[None]])
@@ -317,7 +317,7 @@ def test_mysql_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
             "returncode": 0,
             "result": {
                 "before": [],
-                "open": ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", False],
+                "open": ["PIE-R2001", "dependency_missing", False],
                 "after": [],
             },
         },
@@ -328,7 +328,7 @@ def test_mysql_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
                     "before": [],
                     "request": [
                         "PIE-R2003",
-                        "EXECUTION_AMBIENT_CONNECTION_PROFILE",
+                        "ambient_connection_profile_conflict",
                         False,
                     ],
                     "after": [],
@@ -371,7 +371,7 @@ def test_adbc_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
             "returncode": 0,
             "result": {
                 "before": [],
-                "open": ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", False],
+                "open": ["PIE-R2001", "dependency_missing", False],
                 "after": [],
             },
         },
@@ -382,7 +382,7 @@ def test_adbc_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
                     "before": [],
                     "request": [
                         "PIE-R2003",
-                        "EXECUTION_AMBIENT_CONNECTION_PROFILE",
+                        "ambient_connection_profile_conflict",
                         False,
                     ],
                     "after": [],
@@ -394,7 +394,7 @@ def test_adbc_consumer_checker_accepts_its_literal_facts_and_refuses_damage():
             "returncode": 0,
             "result": {
                 "before": [],
-                "open": ["PIE-R2002", "POSTGRES_ADBC_DRIVER_PROFILE", False],
+                "open": ["PIE-R2002", "driver_profile_mismatch", False],
                 "after": [],
             },
         },
@@ -603,7 +603,7 @@ def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
         ),
         (
             lambda f: f["shadow"]["result"].update(
-                code="PIE-R2002", detail="EXECUTION_DRIVER_VERSION"
+                code="PIE-R2002", detail="internal_driver_version"
             ),
             "SHADOW",
         ),
@@ -620,7 +620,7 @@ def test_installed_consumer_cases_satisfy_the_checker(installed_facts):
         (lambda f: f.pop("psycopg_c"), "PSYCOPG_C"),
         (
             lambda f: f["psycopg_c"]["result"].update(
-                code="PIE-R2002", detail="POSTGRES_DRIVER_LIBRARY"
+                code="PIE-R2002", detail="internal_driver_library"
             ),
             "PSYCOPG_C",
         ),
@@ -828,7 +828,7 @@ def _core(origin):
             "origin": origin,
             "unopened": [[], "NOT_STARTED", False],
             "code": "PIE-R2001",
-            "detail": "EXECUTION_DEPENDENCY_MISSING",
+            "detail": "dependency_missing",
             "shown": False,
             "chained": False,
             "outcome": {
@@ -845,7 +845,7 @@ def _core_schema():
     value = _core("live")
     value["result"]["schema"] = {
         "code": "PIE-R4004",
-        "detail": "EXECUTION_DEPENDENCY_MISSING",
+        "detail": "dependency_missing",
         "shown": False,
         "chained": False,
     }
@@ -1565,7 +1565,7 @@ def _postgres_facts():
         ),
         "unnest_limit": _failure(
             "PIE-R3004",
-            "POSTGRES_SOURCE_RESOURCE_LIMIT",
+            "collection_limit_exceeded",
             "ExecutionError",
             "ROLLBACK_ACK",
             batches=0,
@@ -1638,7 +1638,7 @@ def _postgres_facts():
         ),
         "nested_refused": _failure(
             "PIE-R3004",
-            "POSTGRES_SOURCE_RESOURCE_LIMIT",
+            "collection_limit_exceeded",
             "ExecutionError",
             "ROLLBACK_ACK",
             batches=0,
@@ -1646,7 +1646,7 @@ def _postgres_facts():
         | {
             "result": _failure(
                 "PIE-R3004",
-                "POSTGRES_SOURCE_RESOURCE_LIMIT",
+                "collection_limit_exceeded",
                 "ExecutionError",
                 "ROLLBACK_ACK",
                 batches=0,
@@ -1697,7 +1697,10 @@ def _postgres_facts():
             }
         ),
         "result_check": _failure(
-            "PIE-R3005", "VALUE_DOMAIN", "ResultError", "ROLLBACK_ACK"
+            "PIE-R3005",
+            "result_value_out_of_range",
+            "ResultError",
+            "ROLLBACK_ACK",
         ),
         "authentication": {
             role: _failure(
@@ -1756,7 +1759,7 @@ def _postgres_facts():
                     "step": "refused_value",
                     "attempt": None,
                     "code": "PIE-R1006",
-                    "detail": "BINDING_VALUE:0:Int",
+                    "detail": "slot_value_mismatch:0:Int",
                     "sqlstate": None,
                     "shown": False,
                     "chained": False,
@@ -2191,7 +2194,9 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
             "BUNDLE_STEPS_REFUSED_VALUE",
         ),
         (
-            lambda r: r["bundle_steps"]["records"][5].update(detail="BINDING_SLOTS"),
+            lambda r: r["bundle_steps"]["records"][5].update(
+                detail="slot_count_mismatch"
+            ),
             "BUNDLE_STEPS_REFUSED_VALUE",
         ),
         (
@@ -2352,7 +2357,7 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
         ),
         (
             lambda r: r["package_root"]["result"]["refusals"]["recover"].__setitem__(
-                1, "COLLECTION_ENTRY"
+                1, "relay_collection_not_admitted"
             ),
             "PACKAGE_ROOT_REFUSALS",
         ),
@@ -2501,7 +2506,7 @@ def _postgres_adbc_native_facts():
             {
                 "after_import": [],
                 "code": "PIE-R2003",
-                "detail": "EXECUTION_AMBIENT_CONNECTION_PROFILE",
+                "detail": "ambient_connection_profile_conflict",
                 "shown": False,
                 "chained": False,
                 "after_open": [],
@@ -3093,7 +3098,7 @@ def _joint_stand_in():
 
     def restating(workspace, values, parameters):
         if typed(values, parameters) != workspace.binding:
-            raise real.RequestRejected(failure("PIE-R1009", "BINDING_VECTOR"))
+            raise real.RequestRejected(failure("PIE-R1009", "saved_binding_mismatch"))
 
     def generation(workspace, rows, closings, frontier=None):
         workspace.rows = rows
@@ -3141,7 +3146,9 @@ def _joint_stand_in():
     def _open(workspace, consumer, values, parameters=None, **rest):
         restating(workspace, values, parameters)
         if consumer in workspace.released:
-            raise real.RequestRejected(failure("PIE-R1009", "CONSUMER_RELEASED"))
+            raise real.RequestRejected(
+                failure("PIE-R1009", "internal_consumer_released")
+            )
         n = len(workspace.rows)
         end = real.SavedReadEnd("SAVED_SCOPE_EXHAUSTED", "gen-1", "ckp-1", n, n)
         return _JointReader(workspace.rows, end)
@@ -3278,7 +3285,7 @@ OFFLINE_DAMAGES = {
     ),
     "PROBE_let_chain_postgres_adbc_recover": (
         "let_chain",
-        _probe_fact("postgres_adbc", "recover", detail="WORKSPACE_IDENTITY"),
+        _probe_fact("postgres_adbc", "recover", detail="internal_workspace_identity"),
     ),
     "PROBE_let_chain_postgres_rows_relay_live": (
         "let_chain",
@@ -3322,19 +3329,21 @@ OFFLINE_DAMAGES = {
             "postgres_adbc",
             "save_recoverable",
             code="PIE-R1009",
-            detail="WORKSPACE_OBJECT",
+            detail="internal_workspace_object",
         ),
     ),
     "PROBE_values_join_mysql_rows_recover": (
         "values_join",
-        _probe_fact("mysql_rows", "recover", detail="REFINEMENT_EXPRESSION_BLOCK_READ"),
+        _probe_fact(
+            "mysql_rows", "recover", detail="refinement_relation_read_not_admitted"
+        ),
     ),
     "PROBE_in_closed_postgres_rows_save_recoverable": (
         "in_closed",
         _probe_fact(
             "postgres_rows",
             "save_recoverable",
-            detail="PUBLIC_R2_VALUES_COORDINATE_BASIS",
+            detail="recovery_values_not_admitted",
         ),
     ),
     # A sourceless VALUES query still needs a compiled bundle and route.
@@ -3357,14 +3366,16 @@ OFFLINE_DAMAGES = {
     ),
     "PROBE_lateral_left_mysql_rows_recover": (
         "lateral_left",
-        _probe_fact("mysql_rows", "recover", detail="REFINEMENT_EXPRESSION_BLOCK_READ"),
+        _probe_fact(
+            "mysql_rows", "recover", detail="refinement_relation_read_not_admitted"
+        ),
     ),
     "PROBE_series_join_postgres_rows_save_recoverable": (
         "series_join",
         _probe_fact(
             "postgres_rows",
             "save_recoverable",
-            detail="PUBLIC_R2_VALUES_COORDINATE_BASIS",
+            detail="recovery_values_not_admitted",
         ),
     ),
     "SQL_param_capture_mysql": ("param_capture", _sql("mysql", lambda s: s + " ?")),

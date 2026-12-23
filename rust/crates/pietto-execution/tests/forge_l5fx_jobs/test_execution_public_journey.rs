@@ -247,7 +247,7 @@ fn test_public_journey_refuses_route_bundle_identity_and_premise_before_source()
     // `journey.preflight_refusals(execution, inputs)`.
     refused(
         saved("mysql_rows", &premise),
-        Some("PUBLIC_ROUTE_UNAVAILABLE"),
+        Some("route_dialect_mismatch"),
     );
     refused(
         load_bundle(
@@ -261,11 +261,11 @@ fn test_public_journey_refuses_route_bundle_identity_and_premise_before_source()
     );
     refused(
         open_workspace(&s(&created.root), &s(&format!("ws-{}", "0".repeat(32)))),
-        Some("WORKSPACE_IDENTITY"),
+        Some("internal_workspace_identity"),
     );
     refused(
         saved("postgres_rows", &Value::None),
-        Some("PUBLIC_PREMISE_REQUIRED"),
+        Some("premise_missing"),
     );
     assert_eq!(forge_seam::forbidden_calls("db"), 0);
     let _ = saved("postgres_rows", &premise);

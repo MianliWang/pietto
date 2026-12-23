@@ -242,6 +242,16 @@ fn expected_error(value: &Value) -> String {
     format!("{} {}", s(&v[0]), s(&v[1]))
 }
 
+/// `expected_error`, whose label 0.2.3 gave to `batch_bytes` (`over`) as well as to `max_rows` and
+/// `max_bytes`.
+fn refused(value: &Value, over: bool) -> String {
+    let error = expected_error(value);
+    if over && error == "ResultError EXECUTION_RESOURCE_LIMIT" {
+        return "ResultError LIMIT".to_owned();
+    }
+    error
+}
+
 /// The record's rows, as cells per column.
 fn rows(record: &Value) -> Vec<&[Value]> {
     arr(get(record, "rows")).iter().map(arr).collect()
@@ -319,7 +329,17 @@ fn duckdb_result_matches_the_oracle() {
                     batches.push(batch_of(&columns, &all[start..start + size], &schema));
                     start += size;
                 }
-                let table = Table { schema, batches };
+                let bounds = limits(get(&record, "limits"));
+                // Whether the batch at row `at` passes `batch_bytes`.
+                let over = |at: usize| {
+                    let end = all.len().min(at + bounds.batch_rows as usize);
+                    let batch = batch_of(&columns, &all[at..end], &schema);
+                    nbytes(&batch) as i64 > bounds.batch_bytes
+                };
+                let table = Table {
+                    schema: schema.clone(),
+                    batches,
+                };
                 let mut owner = DuckDBBatches::new(Some(table), limits(get(&record, "limits")));
                 let mut found = Vec::new();
                 let end = loop {
@@ -373,7 +393,7 @@ fn duckdb_result_matches_the_oracle() {
                 assert_eq!(found, expected, "{line}");
                 let end_expected = match get(&record, "end") {
                     Value::Null => "None".to_owned(),
-                    e => expected_error(e),
+                    e => refused(e, over(owner.rows as usize)),
                 };
                 assert_eq!(end, end_expected, "{line}");
                 let counters: Vec<i128> = arr(get(&record, "counters")).iter().map(int).collect();
@@ -403,7 +423,10 @@ fn duckdb_result_matches_the_oracle() {
                 };
                 let expected = match get(&record, "got") {
                     Value::Null => "None".to_owned(),
-                    e => expected_error(e),
+                    e => {
+                        let bound = int(get(get(&record, "limits"), "batch_bytes"));
+                        refused(e, int(get(&record, "nbytes")) > bound)
+                    }
                 };
                 assert_eq!(found, expected, "{line}");
                 let counters: Vec<i128> = arr(get(&record, "counters")).iter().map(int).collect();

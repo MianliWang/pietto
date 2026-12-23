@@ -272,7 +272,8 @@ def _one_finding(cells, register, all_ids, ident: str) -> dict:
 
 @pytest.mark.parametrize("route", ["file.check", "exec.session"])
 def test_an_injected_difference_fails(cells, register, all_ids, route) -> None:
-    ident = next(i for i in cells.ids if i.startswith(f"{route}::"))
+    named = {i for row in register["row"] for i in compare.matched(row, all_ids)}
+    ident = next(i for i in cells.ids if i.startswith(f"{route}::") and i not in named)
     verdict = _one_finding(cells, register, all_ids, ident)
     assert verdict["counts"]["unregistered"] == 1
     assert len(verdict["failures"]) == 1
@@ -356,7 +357,7 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
 ) -> None:
     """``sqlite_file`` admits Linux x86-64 only (PL.138 (8)): on another platform
     (``linux~platform``) a session of its calls is held to the route's refusal of each,
-    ``PIE-R2002`` ``SQLITE_BUILD``, instead of to the anchor run's exit code and stdout,
+    ``PIE-R2002`` ``engine_build_mismatch``, instead of to the anchor run's exit code and stdout,
     and of the companion files of its databases that only the anchor run changed; every
     other part still compares. The same bytes where the route is admitted, another exit
     code, refusal or frame, or another route's session are no refusal."""
@@ -364,12 +365,17 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
     other = next(i for i in cells.ids if i.startswith("exec.session::duckdb::"))
     inputs = cells.root / "corpus" / "inputs"
     calls = len(json.loads((inputs / cells.argv(other)[1][0]).read_bytes())["calls"])
-    failure = json.dumps({"code": "PIE-R2002", "detail": "SQLITE_BUILD"}).encode()
+    failure = json.dumps(
+        {"code": "PIE-R2002", "detail": "engine_build_mismatch"}
+    ).encode()
 
-    def refusal(detail: bytes = b"SQLITE_BUILD", calls: int = 1) -> bytes:
+    def refusal(detail: bytes = b"engine_build_mismatch", calls: int = 1) -> bytes:
         parts = (
             ("type", b"RequestRejected"),
-            ("text", b"PIE-R2002 DRIVER_PROFILE: refused (detail=SQLITE_BUILD)"),
+            (
+                "text",
+                b"PIE-R2002 DRIVER_PROFILE: refused (detail=engine_build_mismatch)",
+            ),
             ("code", b"PIE-R2002"),
             ("detail", detail),
             ("failure", failure),

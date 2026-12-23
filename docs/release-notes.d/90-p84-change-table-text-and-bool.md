@@ -8,7 +8,7 @@ too: 4 rows where PostgreSQL, DuckDB and SQLite updated 1. DuckDB updated 3
 in a session whose `default_collation` was `nocase`. Another writer
 could store `2` in a `Bool` column on MySQL and SQLite, and `'x'` in an `Int`
 column on SQLite, and the `sqlite_file` route refused to read the table,
-which was not `STRICT` (`PIE-R2007`, `SQLITE_SOURCE_OBJECT`).
+which was not `STRICT` (`PIE-R2007`, `source_object_mismatch`).
 
 `emit-change` now writes `create table` and `add column` so that text compares
 by code point, as Pietto's `==` does, and a `Bool` holds only 0 and 1:

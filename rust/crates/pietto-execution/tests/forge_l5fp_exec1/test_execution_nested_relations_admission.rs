@@ -386,7 +386,7 @@ fn test_public_execute_admits_a_collection_only_on_postgres_rows() {
     let collect = nested("collected");
     assert_eq!(
         rejected(run(&collect, "postgres_adbc", "public")),
-        pair("PIE-R1003", "COLLECTION_ROUTE")
+        pair("PIE-R1003", "collection_route_not_admitted")
     );
     run(&collect, "postgres_rows", "public").expect("a ResultHandle");
 }
@@ -404,7 +404,7 @@ fn test_save_opens_a_collection_while_relay_stays_refused() {
     );
     assert_eq!(
         rejected(relayed(&workspace, &query, "fixture")),
-        pair("PIE-R1001", "REFERENCE_SINK_ROOT")
+        pair("PIE-R1001", "sink_root_missing")
     );
     let collect = nested("collected");
     assert_eq!(
@@ -413,12 +413,12 @@ fn test_save_opens_a_collection_while_relay_stays_refused() {
     );
     assert_eq!(
         rejected(saved(&workspace, &collect, "postgres_adbc", "public")),
-        pair("PIE-R1003", "COLLECTION_ROUTE")
+        pair("PIE-R1003", "collection_route_not_admitted")
     );
     // The collection is refused before the sink check (no sink root is given).
     assert_eq!(
         rejected(relayed(&workspace, &collect, "public")),
-        pair("PIE-R1004", "COLLECTION_ENTRY")
+        pair("PIE-R1004", "relay_collection_not_admitted")
     );
     untouched(&tmp);
 }
@@ -435,11 +435,14 @@ fn test_r2_refuses_a_collection_before_its_other_shape_checks() {
     for (query, control) in [
         (
             flat("r2-query", ""),
-            ("PIE-R1009".to_owned(), Some("WORKSPACE_OBJECT".to_owned())),
+            (
+                "PIE-R1009".to_owned(),
+                Some("internal_workspace_object".to_owned()),
+            ),
         ),
         (
             flat("r2-series", SERIES),
-            pair("PIE-R1004", "PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS"),
+            pair("PIE-R1004", "recovery_table_function_not_admitted"),
         ),
     ] {
         assert_eq!(rejected(r2_save(&workspace, &query, "fixture")), control);
@@ -450,7 +453,10 @@ fn test_r2_refuses_a_collection_before_its_other_shape_checks() {
         r2_save(&workspace, &collect, "public"),
         r2_recover(&workspace, &collect, "public"),
     ] {
-        assert_eq!(rejected(result), pair("PIE-R1004", "PUBLIC_R2_COLLECTION"));
+        assert_eq!(
+            rejected(result),
+            pair("PIE-R1004", "recovery_collection_not_admitted")
+        );
     }
     untouched(&tmp);
 }
@@ -561,11 +567,11 @@ fn test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals() {
         assert_eq!(calls, 4);
         assert_eq!(
             rejected(run(&query, "postgres_adbc", "public")),
-            pair("PIE-R1003", "COLLECTION_ROUTE")
+            pair("PIE-R1003", "collection_route_not_admitted")
         );
         assert_eq!(
             rejected(run(&query, "mysql_rows", "public")),
-            pair("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
+            pair("PIE-R1003", "route_dialect_mismatch")
         );
         let tmp = tmp_dir(&format!("unnest-{name}"));
         let workspace = workspace(&tmp);
@@ -575,11 +581,11 @@ fn test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals() {
         );
         assert_eq!(
             rejected(relayed(&workspace, &query, "public")),
-            pair("PIE-R1004", "COLLECTION_ENTRY")
+            pair("PIE-R1004", "relay_collection_not_admitted")
         );
         assert_eq!(
             rejected(r2_save(&workspace, &query, "public")),
-            pair("PIE-R1004", "PUBLIC_R2_COLLECTION")
+            pair("PIE-R1004", "recovery_collection_not_admitted")
         );
         untouched(&tmp);
     }

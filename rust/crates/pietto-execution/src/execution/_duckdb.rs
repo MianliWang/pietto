@@ -296,14 +296,12 @@ fn _values<T: ArrowPrimitiveType>(column: &[ArrayRef]) -> impl Iterator<Item = T
         .flat_map(|chunk| chunk.iter().flatten())
 }
 
-/// py: `execution/_duckdb.py:173`: step 4 of the capture over one selected column (its chunks).
+/// py: `execution/_duckdb.py:173`: step 4 of the capture over one selected column (its chunks):
+/// whether each value lies in the field's domain; the caller counts the NULLs.
 pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool, Box<Raised>> {
     // A chunk of another type than its field's is not valid data of that type.
     let expected = arrow_type(&field.tag, field.decimal)?;
     if !(column.iter()).all(|chunk| *chunk.data_type() == expected && _valid(chunk.as_ref())) {
-        return Ok(false);
-    }
-    if !field.nullable && column.iter().any(|chunk| chunk.null_count() > 0) {
         return Ok(false);
     }
     let within = |(low, high): (i64, i64), mut values: Box<dyn Iterator<Item = i64> + '_>| {
@@ -556,8 +554,11 @@ pub fn capture(
     for (source, slots) in &layouts {
         for (field, &slot) in source.fields.iter().zip(slots) {
             let (_, _, _, chunks, _) = &selected[slot];
+            if !field.nullable && chunks.iter().any(|chunk| chunk.null_count() > 0) {
+                return Ok(Err("DUCKDB_ARROW_NULL"));
+            }
             if !_admitted(field, chunks)? {
-                return Ok(Err(SCHEMA));
+                return Ok(Err("DUCKDB_ARROW_VALUES"));
             }
         }
     }
@@ -579,7 +580,7 @@ pub fn capture(
             }
             let keyed: Vec<_> = physical.iter().map(|&i| &copies[i]).collect();
             if !_unique(&keyed) {
-                return Ok(Err(SCHEMA));
+                return Ok(Err("DUCKDB_ARROW_UNIQUE"));
             }
             verified.insert(physical);
         }

@@ -13,6 +13,8 @@
 /// Python's `clean` fixture: a test reruns without the ambient `PG*` names.
 #[path = "../../pietto-exec/tests/forge/clean.rs"]
 mod clean;
+#[path = "common/words.rs"]
+mod words;
 
 use pietto_compiled::ports::DescriptionCheckImpl;
 use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
@@ -512,7 +514,7 @@ fn call(name: &str, a: &[Value]) -> Call {
         failure: impl Fn(E) -> Failure,
     ) -> Result<Option<Value>, Failure> {
         match result.map(|_| None).map_err(failure) {
-            Err(f) if f.detail.as_deref() == Some("COMPILED_COMPATIBILITY") => panic!("passed"),
+            Err(f) if f.detail.as_deref() == Some("code_identity_mismatch") => panic!("passed"),
             other => other,
         }
     }
@@ -523,14 +525,8 @@ fn call(name: &str, a: &[Value]) -> Call {
         failure: impl Fn(errors::RequestRejected) -> Failure,
     ) -> Result<Option<Value>, Failure> {
         match result.map(|_| None).map_err(failure) {
-            Err(f)
-                if !f
-                    .detail
-                    .as_deref()
-                    .is_some_and(|d| d.starts_with("PUBLIC_")) =>
-            {
-                panic!("passed")
-            }
+            // The public checks refuse with no cause; an owner's refusal names its class.
+            Err(f) if f.cause.is_some() => panic!("passed"),
             other => other,
         }
     }
@@ -538,21 +534,13 @@ fn call(name: &str, a: &[Value]) -> Call {
         // The dump's patched route prepare raised `Passed`: the real one's refusals pass too.
         "execute" => {
             match _handle::execute(&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7], &[]) {
-                Err(e)
-                    if (e.failure.detail.as_deref()).is_some_and(|d| {
-                        d.starts_with("PUBLIC_") || d == "EXECUTION_ACCESS_PROFILE"
-                    }) =>
-                {
-                    Err(*e.failure)
-                }
+                Err(e) if e.failure.cause.is_none() => Err(*e.failure),
                 _ => panic!("passed"),
             }
         }
         "compile_query" => {
             match _query::compile_query(&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &[]) {
-                Err(_query::CompileQueryError::RequestRejected(e))
-                    if e.failure.detail.as_deref() == Some("PUBLIC_COMPILE_ARGUMENT") =>
-                {
+                Err(_query::CompileQueryError::RequestRejected(e)) if e.failure.cause.is_none() => {
                     Err(*e.failure)
                 }
                 // Past the argument checks: the dump's patched private call raised `Passed`.
@@ -565,10 +553,10 @@ fn call(name: &str, a: &[Value]) -> Call {
                 if matches!(
                     e.failure.detail.as_deref(),
                     Some(
-                        "PUBLIC_PAYLOAD_REQUIRED"
-                            | "PUBLIC_PAYLOAD_TYPE"
-                            | "PUBLIC_TRUST_INPUT_REQUIRED"
-                            | "PUBLIC_TRUST_INPUT_TYPE"
+                        "payload_missing"
+                            | "payload_type_mismatch"
+                            | "trust_input_missing"
+                            | "trust_input_type_mismatch"
                     )
                 ) =>
             {
@@ -802,9 +790,9 @@ fn fields(f: &Failure) -> Vec<Option<String>> {
 /// The job store's profile refusal off the qualified build: 0.2.3's `storage_profile` refuses a
 /// platform other than Linux before it reads the SQLite build.
 const PROFILE_REFUSED: &str = if cfg!(target_os = "linux") {
-    "WORKSPACE_PROFILE_SQLITE"
+    "workspace_engine_mismatch"
 } else {
-    "WORKSPACE_PROFILE_PLATFORM"
+    "workspace_platform_mismatch"
 };
 
 /// Off the qualified build the job store refuses the profile and the SQLite route defence 9.
@@ -858,7 +846,7 @@ fn execution_matches_the_oracle() {
     let unqualified_route = vec![
         Some("PIE-R2002".to_owned()),
         Some("DRIVER_PROFILE".to_owned()),
-        Some("SQLITE_BUILD".to_owned()),
+        Some("engine_build_mismatch".to_owned()),
         None,
         None,
         None,
@@ -896,6 +884,7 @@ fn execution_matches_the_oracle() {
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
+        let line = words::public(line);
         let kind = string(get(&line, "kind"));
         let at = format!("line {} ({kind})", n + 1);
         if !qualified_host
@@ -994,15 +983,16 @@ fn execution_matches_the_oracle() {
                     ("schema", errors::schema_failure(&error)),
                 ] {
                     let mut want = expected(get(&line, name));
-                    // Q17 gave a bundle's refusals new words, so the recorded ones hold no code.
+                    // Q17 gave a bundle's refusals new words, so the recorded ones hold no code
+                    // and no public word.
                     if name == "bundle"
                         && matches!(
                             want[1].as_deref(),
                             Some(
-                                "PUBLIC_BUNDLE_CODE_IDENTITY"
-                                    | "PUBLIC_BUNDLE_SIZE"
-                                    | "PUBLIC_BUNDLE_UNSUPPORTED"
-                                    | "COMPILED_CONTENT_PIN"
+                                "internal_bundle_code_identity"
+                                    | "internal_bundle_size"
+                                    | "internal_bundle_not_admitted"
+                                    | "internal_compiled_content_pin"
                             )
                         )
                     {
@@ -1215,7 +1205,30 @@ fn execution_matches_the_oracle() {
                     want if string(&items(want)[0]) == "returned" => {
                         Ok(Ok(Some(value(&items(want)[1]))))
                     }
-                    want => Ok(Err(expected(want))),
+                    want => {
+                        let mut want = expected(want);
+                        // 0.2.3 gave a route that reads another dialect the word of an unknown one.
+                        let routes = [
+                            "postgres_rows",
+                            "postgres_adbc",
+                            "mysql_rows",
+                            "duckdb_arrow",
+                            "sqlite_file",
+                        ];
+                        let routes = &routes[..if call_name == "execute" { 5 } else { 3 }];
+                        let known = |arg: &Value| match arg {
+                            Value::Str(text) => {
+                                text.as_str().is_some_and(|text| routes.contains(&text))
+                            }
+                            _ => false,
+                        };
+                        if want[2].as_deref() == Some("route_not_admitted")
+                            && args.iter().any(known)
+                        {
+                            want[2] = Some("route_dialect_mismatch".to_owned());
+                        }
+                        Ok(Err(want))
+                    }
                 };
                 assert_eq!(got, want, "{at} {call_name} {args:?}");
             }
@@ -2201,7 +2214,7 @@ fn postgres_premise_schemas_match_the_oracle() {
     let scope = Some(vec![
         Some("PIE-R1002".to_owned()),
         Some("INPUT_INVALID".to_owned()),
-        Some("POSTGRES_DEPLOYMENT_PREMISE_SCOPE".to_owned()),
+        Some("premise_scope_mismatch".to_owned()),
         None,
         None,
         Some("ExecutionError".to_owned()),
@@ -2372,7 +2385,7 @@ fn stored_request(managed: &pietto_execution::execution::_handle::Managed) {
         let refusal = errors::batch_failure(&error);
         let shown = (refusal.code.as_str(), refusal.category.as_str());
         assert_eq!(shown, ("PIE-R4003", "BATCH_TRANSFER"));
-        assert_eq!(refusal.detail.as_deref(), Some("INTEROP_REQUEST"));
+        assert_eq!(refusal.detail.as_deref(), Some("internal_interop_request"));
         assert_eq!(refusal.cause.as_deref(), Some("ResultError"));
     }
     // A closed `ManagedBatch` (its other holder closed it) refuses both exports: INTEROP_CLOSED.
@@ -2391,7 +2404,7 @@ fn stored_request(managed: &pietto_execution::execution::_handle::Managed) {
     ] {
         let refusal = errors::batch_failure(&error);
         assert_eq!(refusal.code, "PIE-R4002");
-        assert_eq!(refusal.detail.as_deref(), Some("INTEROP_CLOSED"));
+        assert_eq!(refusal.detail.as_deref(), Some("closed_batch_not_admitted"));
     }
 }
 
@@ -2425,6 +2438,7 @@ fn saved_reads_match_the_oracle() {
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
+        let line = words::public(line);
         let _ = std::fs::remove_dir_all(work);
         std::fs::create_dir_all(work).unwrap();
         let mut roots = std::collections::HashMap::new();
@@ -2862,6 +2876,7 @@ fn r2_requests_match_the_oracle() {
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
+        let line = words::public(line);
         let run = r2::Run::new(&line);
         for (n, step) in items(get(&line, "steps")).iter().enumerate() {
             let step = items(step);
@@ -2880,12 +2895,26 @@ fn r2_requests_match_the_oracle() {
                 pending += 1;
                 continue;
             };
-            if actual == step[3] {
+            let want = match name.as_str() {
+                // 0.2.3 gave a route that reads another dialect the word of an unknown one.
+                "save route other" | "recover route other" => Json::Array(
+                    (items(&step[3]).iter())
+                        .map(|item| match item {
+                            Json::Str(word) if word.as_str() == Some("route_not_admitted") => {
+                                Json::Str(PyStr::from("route_dialect_mismatch"))
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                ),
+                _ => step[3].clone(),
+            };
+            if actual == want {
                 equal += 1;
             } else if !qualified && unqualified_step(&actual) {
                 refused += 1;
             } else {
-                eprintln!("DIFF {name}\n  oracle: {:?}\n  rust:   {actual:?}", step[3]);
+                eprintln!("DIFF {name}\n  oracle: {want:?}\n  rust:   {actual:?}");
             }
             let _ = std::fs::remove_dir_all(&root);
         }

@@ -37,23 +37,23 @@ V1, V2 = "pietto.sql-emission.v1", "pietto.sql-emission.v2"
 OK = "ok"
 # Where a probe that passed every request check stops: the unopened workspace
 # or the sink that does not exist.
-WORKSPACE = ("PIE-R1009", "WORKSPACE_OBJECT")
-SINK = ("PIE-R1002", "SINK_IDENTITY")
-COMPUTED_KEY = ("PIE-R1004", "PUBLIC_R2_COMPUTED_GROUP_KEY")
-VALUES_BASIS = ("PIE-R1004", "PUBLIC_R2_VALUES_COORDINATE_BASIS")
-SERIES_BASIS = ("PIE-R1004", "PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS")
-BLOCK_READ = ("PIE-R1004", "REFINEMENT_EXPRESSION_BLOCK_READ")
-LATERAL = ("PIE-R1004", "REFINEMENT_LATERAL_JOIN")
+WORKSPACE = ("PIE-R1009", "internal_workspace_object")
+SINK = ("PIE-R1002", "sink_identity_mismatch")
+COMPUTED_KEY = ("PIE-R1004", "recovery_group_key_not_admitted")
+VALUES_BASIS = ("PIE-R1004", "recovery_values_not_admitted")
+SERIES_BASIS = ("PIE-R1004", "recovery_table_function_not_admitted")
+BLOCK_READ = ("PIE-R1004", "refinement_relation_read_not_admitted")
+LATERAL = ("PIE-R1004", "refinement_lateral_join_not_admitted")
 # PostgreSQL R2 refuses a query whose first page it does not read.
-NATIVE_SQL = ("PIE-R1004", "REFINEMENT_NATIVE_SQL")
+NATIVE_SQL = ("PIE-R1004", "refinement_sql_not_admitted")
 # R2 accepts the shape before any workspace, but it has fewer than nine rows,
 # so no prefix fails to recover: only the probes run.
 PROBED = "probed"
-BINDING_PARAMETERS = ("PIE-R1006", "BINDING_PARAMETERS")
-BINDING_INVALID = ("PIE-R1004", "BINDING_INVALID")
-BINDING_VECTOR = ("PIE-R1009", "BINDING_VECTOR")
-CONSUMER_RELEASED = ("PIE-R1009", "CONSUMER_RELEASED")
-PARAMETERS_TYPE = ("PIE-R1002", "PUBLIC_PARAMETERS_TYPE")
+BINDING_PARAMETERS = ("PIE-R1006", "parameter_names_mismatch")
+BINDING_INVALID = ("PIE-R1004", "slot_value_out_of_range")
+BINDING_VECTOR = ("PIE-R1009", "saved_binding_mismatch")
+CONSUMER_RELEASED = ("PIE-R1009", "internal_consumer_released")
+PARAMETERS_TYPE = ("PIE-R1002", "parameters_type_mismatch")
 
 # The authorities of the cells.
 LETS = "S03 docs/language.md relation lets; D70.05"
@@ -193,9 +193,9 @@ ORACLES: dict[str, dict[str, Any]] = {
             "missing": BINDING_PARAMETERS,
             "extra": BINDING_PARAMETERS,
             "not_a_dict": PARAMETERS_TYPE,
-            "bool_for_int": ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
-            "null_for_not_null": ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
-            "int_for_text": ("PIE-R1006", "BINDING_PARAMETER:1:Text"),
+            "bool_for_int": ("PIE-R1006", "parameter_value_mismatch:0:Int"),
+            "null_for_not_null": ("PIE-R1006", "parameter_value_mismatch:0:Int"),
+            "int_for_text": ("PIE-R1006", "parameter_value_mismatch:1:Text"),
             "obligation": BINDING_INVALID,
         },
         "vectors": {},
@@ -210,7 +210,7 @@ ORACLES: dict[str, dict[str, Any]] = {
         "routes": _plain_routes(POSITIONS, r2=COMPUTED_KEY),
         "rows": [[_row(BIG, 2, 0, None, None)], [_row(0, 4, 0, None, None)], []],
         "negatives": {
-            "null_for_not_null": ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
+            "null_for_not_null": ("PIE-R1006", "parameter_value_mismatch:0:Int"),
         },
         "vectors": {},
     },
@@ -255,7 +255,7 @@ ORACLES: dict[str, dict[str, Any]] = {
             "negative_offset": BINDING_INVALID,
             "zero_bucket": BINDING_INVALID,
             "zero_position": BINDING_INVALID,
-            "null_count": ("PIE-R1006", "BINDING_PARAMETER:0:Int"),
+            "null_count": ("PIE-R1006", "parameter_value_mismatch:0:Int"),
         },
         "vectors": {},
     },

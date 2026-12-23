@@ -128,11 +128,7 @@ def duckdb(source, mode, report):
                     rows += pa.record_batch(batch).to_pylist()
     except execution.ExecutionError as error:
         assert mode != "full" and error.code == "PIE-R2001", error
-        expected = (
-            "ARROW_DEPENDENCY_MISSING"
-            if mode == "base"
-            else "EXECUTION_DEPENDENCY_MISSING"
-        )
+        expected = "pyarrow_missing" if mode == "base" else "dependency_missing"
         assert error.detail == expected, error
         return [error.code, error.detail]
     assert mode == "full" and result.outcome.end == "COMPLETE"

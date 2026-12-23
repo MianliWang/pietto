@@ -115,12 +115,12 @@ PostgreSQL and MySQL capability reports match across builds too. These
 checks do not execute against PostgreSQL or MySQL.
 
 Without PyArrow, both builds refuse a table-free DuckDB query with
-`PIE-R2001` and detail `ARROW_DEPENDENCY_MISSING`. Selecting
+`PIE-R2001` and detail `pyarrow_missing`. Selecting
 `[execute-duckdb]` brings in only PyArrow. With that extra installed,
 both read an isolated SQLite STRICT table and return 2024-02-29 and hour 23.
 The control reads Arrow waits of 2, NULL, 3, 8 and 12, returning count 4
 and median 5.5. The experimental build refuses with `PIE-R2001` and
-`EXECUTION_DEPENDENCY_MISSING`. An extra cannot restore a native feature.
+`dependency_missing`. An extra cannot restore a native feature.
 
 Keep the bundled engine in the four public wheels. A separate engine
 distribution would require an explicit interface and identity policy,

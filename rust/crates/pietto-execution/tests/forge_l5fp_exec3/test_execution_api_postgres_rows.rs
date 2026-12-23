@@ -459,7 +459,7 @@ fn test_outcomes_name_complete_stopped_failed_and_deadline() {
             failed.failure.code.as_str(),
             failed.failure.detail.as_deref()
         ),
-        ("PIE-R3005", Some("VALUE_DOMAIN"))
+        ("PIE-R3005", Some("result_value_out_of_range"))
     );
     let o = outcome(&failing);
     assert_eq!(failed.outcome.as_deref(), Some(&*o));
@@ -607,7 +607,7 @@ fn a_cleanup_read_past_max_bytes_is_the_budget_refusal() {
     within(&handle, || handle.__next__()).expect("one batch");
     let o = outcome(&handle);
     let expected = Failure {
-        detail: Some(limit.to_owned()),
+        detail: Some("resource_limit_exceeded".to_owned()),
         ..public_failure(
             "PIE-R3004",
             "RESOURCE_LIMIT",
@@ -635,13 +635,23 @@ fn only_the_duplicate_refusal_carries_the_verified_key_through_cleanup() {
             })
             .into(),
     };
-    for (detail, verified, expected) in [
-        ("POSTGRES_SOURCE_UNIQUE", true, Some(&key)),
-        ("POSTGRES_SOURCE_UNIQUE", false, None),
-        ("POSTGRES_SOURCE_OTHER", true, None),
+    for (label, detail, verified, expected) in [
+        (
+            "POSTGRES_SOURCE_UNIQUE",
+            "source_key_duplicate",
+            true,
+            Some(&key),
+        ),
+        (
+            "POSTGRES_SOURCE_UNIQUE",
+            "source_key_duplicate",
+            false,
+            None,
+        ),
+        ("POSTGRES_SOURCE_OTHER", "internal_source_other", true, None),
     ] {
         let (handle, owner) = stubbed_with(
-            vec![Step::Raise(Raised::new(EXECUTION_ERROR, detail))],
+            vec![Step::Raise(Raised::new(EXECUTION_ERROR, label))],
             None,
             &["connection_close"],
         );
@@ -857,7 +867,7 @@ fn test_a_batch_is_exported_until_it_is_closed() {
                 transfer.failure.code.as_str(),
                 transfer.failure.detail.as_deref()
             ),
-            ("PIE-R4003", Some("INTEROP_REQUEST"))
+            ("PIE-R4003", Some("internal_interop_request"))
         );
         assert!(std::ptr::eq(first.__enter__(), &*first));
         assert!(!first.__exit__());
@@ -1105,12 +1115,17 @@ fn test_execute_refuses_each_parameter_input_before_any_io() {
     let dict = |items: Vec<(Value, Value)>| Value::Dict(items);
     let (low, note) = (s("low"), s("note"));
     let cases = [
-        ("missing", Value::None, "PIE-R1006", "BINDING_PARAMETERS"),
+        (
+            "missing",
+            Value::None,
+            "PIE-R1006",
+            "parameter_names_mismatch",
+        ),
         (
             "absent_name",
             dict(vec![(low.clone(), int(5))]),
             "PIE-R1006",
-            "BINDING_PARAMETERS",
+            "parameter_names_mismatch",
         ),
         (
             "extra_name",
@@ -1120,7 +1135,7 @@ fn test_execute_refuses_each_parameter_input_before_any_io() {
                 (s("high"), int(1)),
             ]),
             "PIE-R1006",
-            "BINDING_PARAMETERS",
+            "parameter_names_mismatch",
         ),
         (
             "bool_for_int",
@@ -1129,19 +1144,19 @@ fn test_execute_refuses_each_parameter_input_before_any_io() {
                 (note.clone(), s("x")),
             ]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             "null_for_not_null",
             dict(vec![(low.clone(), Value::None), (note.clone(), s("x"))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             "int_for_text",
             dict(vec![(low.clone(), int(5)), (note.clone(), int(5))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:1:Text",
+            "parameter_value_mismatch:1:Text",
         ),
         (
             "pairs",
@@ -1150,13 +1165,13 @@ fn test_execute_refuses_each_parameter_input_before_any_io() {
                 Value::Tuple(vec![note.clone(), s("x")]),
             ]),
             "PIE-R1002",
-            "PUBLIC_PARAMETERS_TYPE",
+            "parameters_type_mismatch",
         ),
         (
             "key_type",
             dict(vec![(int(0), int(5)), (note.clone(), s("x"))]),
             "PIE-R1002",
-            "PUBLIC_PARAMETERS_TYPE",
+            "parameters_type_mismatch",
         ),
         (
             "overflow",
@@ -1165,7 +1180,7 @@ fn test_execute_refuses_each_parameter_input_before_any_io() {
                 (note.clone(), Value::None),
             ]),
             "PIE-R1004",
-            "BINDING_INVALID",
+            "slot_value_out_of_range",
         ),
     ];
     for (case, parameters, code, detail) in cases {
@@ -1226,27 +1241,27 @@ fn test_window_parameters_compile_and_bind_their_count_interval() {
         (
             "offset_above_int4",
             [Some(max4 + 1), Some(1), Some(1), Some(1), Some(0)],
-            Some(("PIE-R1004", "BINDING_INVALID")),
+            Some(("PIE-R1004", "slot_value_out_of_range")),
         ),
         (
             "negative_offset",
             [Some(-1), Some(1), Some(1), Some(1), Some(0)],
-            Some(("PIE-R1004", "BINDING_INVALID")),
+            Some(("PIE-R1004", "slot_value_out_of_range")),
         ),
         (
             "zero_bucket",
             [Some(0), Some(0), Some(1), Some(1), Some(0)],
-            Some(("PIE-R1004", "BINDING_INVALID")),
+            Some(("PIE-R1004", "slot_value_out_of_range")),
         ),
         (
             "zero_position",
             [Some(0), Some(1), Some(0), Some(1), Some(0)],
-            Some(("PIE-R1004", "BINDING_INVALID")),
+            Some(("PIE-R1004", "slot_value_out_of_range")),
         ),
         (
             "null_count",
             [None, Some(1), Some(1), Some(1), Some(0)],
-            Some(("PIE-R1006", "BINDING_PARAMETER:0:Int")),
+            Some(("PIE-R1006", "parameter_value_mismatch:0:Int")),
         ),
     ];
     let Template::Live(template) = &query._template else {
@@ -1554,217 +1569,217 @@ fn test_execute_refuses_each_invalid_input_before_any_io() {
             "query",
             Value::None,
             "PIE-R1001",
-            "PUBLIC_QUERY_REQUIRED",
+            "query_missing",
         ),
         (
             "sql_text",
             "query",
             s("SELECT * FROM fixture.items"),
             "PIE-R1002",
-            "PUBLIC_QUERY_TYPE",
+            "query_type_mismatch",
         ),
         (
             "route_none",
             "route",
             Value::None,
             "PIE-R1001",
-            "PUBLIC_ROUTE_REQUIRED",
+            "route_missing",
         ),
         (
             "route_type",
             "route",
             int(5),
             "PIE-R1002",
-            "PUBLIC_ROUTE_TYPE",
+            "route_type_mismatch",
         ),
         (
             "route_unknown",
             "route",
             s("postgres_other"),
             "PIE-R1003",
-            "PUBLIC_ROUTE_UNAVAILABLE",
+            "route_not_admitted",
         ),
         (
             "route_mysql",
             "route",
             s("mysql_rows"),
             "PIE-R1003",
-            "PUBLIC_ROUTE_UNAVAILABLE",
+            "route_dialect_mismatch",
         ),
         (
             "query_mysql",
             "query",
             super::test_execution_api_mysql_rows::as_mysql(&query),
             "PIE-R1003",
-            "PUBLIC_ROUTE_UNAVAILABLE",
+            "route_dialect_mismatch",
         ),
         (
             "access_none",
             "access",
             Value::None,
             "PIE-R1001",
-            "PUBLIC_ACCESS_REQUIRED",
+            "access_missing",
         ),
         (
             "access_private",
             "access",
             private,
             "PIE-R1002",
-            "PUBLIC_ACCESS_TYPE",
+            "access_type_mismatch",
         ),
         (
             "premise_none",
             "premise",
             Value::None,
             "PIE-R1001",
-            "PUBLIC_PREMISE_REQUIRED",
+            "premise_missing",
         ),
         (
             "premise_tuple",
             "premise",
             tuple(&["fixture", "pg_catalog"]),
             "PIE-R1002",
-            "PUBLIC_PREMISE_TYPE",
+            "premise_type_mismatch",
         ),
         (
             "limits_none",
             "limits",
             Value::None,
             "PIE-R1001",
-            "PUBLIC_LIMITS_REQUIRED",
+            "limits_missing",
         ),
         (
             "limits_dict",
             "limits",
             Value::Dict(vec![(s("seconds"), int(1))]),
             "PIE-R1002",
-            "PUBLIC_LIMITS_TYPE",
+            "limits_type_mismatch",
         ),
         (
             "isolation_none",
             "isolation",
             Value::None,
             "PIE-R1001",
-            "PUBLIC_ISOLATION_REQUIRED",
+            "isolation_missing",
         ),
         (
             "isolation_value",
             "isolation",
             s("read committed"),
             "PIE-R1002",
-            "EXECUTION_ISOLATION",
+            "isolation_not_admitted",
         ),
         (
             "socket_directory",
             "access",
             access_with(&[("host", s("/var/run/postgresql")), r("require")]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "abstract_socket",
             "access",
             access_with(&[("host", s("@pietto")), r("require")]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "host_list",
             "access",
             access_with(&[("host", s("127.0.0.1,127.0.0.2")), r("require")]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "disable_off_loopback",
             "access",
             access_with(&[("host", s("localhost"))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "verify_full",
             "access",
             access_with(&[r("verify-full")]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "ca_file_disable",
             "access",
             access_with(&[("ca_file", s("ca.pem"))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "ca_file_system",
             "access",
             access_with(&[r("require"), ("ca_file", s("system"))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "ca_file_empty",
             "access",
             access_with(&[r("require"), ("ca_file", s(""))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "ca_file_nul",
             "access",
             access_with(&[r("require"), ("ca_file", s("ca\0.pem"))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "ca_file_bytes",
             "access",
             access_with(&[r("require"), ("ca_file", Value::Bytes(b"ca.pem".to_vec()))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS_PROFILE",
+            "access_profile_not_admitted",
         ),
         (
             "port_text",
             "access",
             access_with(&[("port", s("5432"))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS",
+            "access_not_admitted",
         ),
         (
             "empty_password",
             "access",
             access_with(&[("password", s(""))]),
             "PIE-R1002",
-            "EXECUTION_ACCESS",
+            "access_not_admitted",
         ),
         (
             "password_none",
             "access",
             access_with(&[("password", Value::None)]),
             "PIE-R1002",
-            "EXECUTION_ACCESS",
+            "access_not_admitted",
         ),
         (
             "schemas_none",
             "premise",
             schemas(Value::None),
             "PIE-R1002",
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ),
         (
             "schemas_uncovered",
             "premise",
             schemas(tuple(&["public"])),
             "PIE-R1002",
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ),
         (
             "schemas_missing_catalog",
             "premise",
             schemas(tuple(&["fixture"])),
             "PIE-R1002",
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ),
         (
             "schemas_list",
@@ -1774,21 +1789,21 @@ fn test_execute_refuses_each_invalid_input_before_any_io() {
                 repr: "['fixture']".to_owned(),
             }),
             "PIE-R1002",
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ),
         (
             "schemas_catalog",
             "premise",
             schemas(tuple(&["fixture", "information_schema"])),
             "PIE-R1002",
-            "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ),
         (
             "batch_rows",
             "limits",
             limits(5000),
             "PIE-R1002",
-            "EXECUTION_LIMITS",
+            "limits_not_admitted",
         ),
     ];
     assert_eq!(cases.len(), 34);
@@ -2389,7 +2404,7 @@ fn test_a_null_device_that_is_not_one_is_refused_before_connecting() {
         let error = connection_attempt(on_stub(stub.port, &[]));
         assert_eq!(
             (error.failure.code.as_str(), error.failure.detail.as_deref()),
-            ("PIE-R3999", Some("EXECUTION_NULL_DEVICE"))
+            ("PIE-R3999", Some("null_device_missing"))
         );
         let ended = error.outcome.as_ref().expect("an outcome");
         assert_eq!(ended.transaction, "NOT_STARTED");

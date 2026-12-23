@@ -82,7 +82,7 @@ fn release_version(release: &str) -> Result<(i64, i64), OwnerError> {
 ///
 /// # Errors
 /// `read_control`'s, `ValueError` for a release that is not `major.minor`,
-/// `POSTGRES_ADBC_NATIVE_CONTEXT`.
+/// `POSTGRES_ADBC_SERVER_VERSION`, `POSTGRES_ADBC_NATIVE_CONTEXT`.
 pub fn native_context(
     owner: &PostgresADBCExecution,
 ) -> Result<(Vec<Native>, Arc<NativeReply>), OwnerError> {
@@ -103,6 +103,12 @@ pub fn native_context(
     if row.len() != 19 {
         return Err(refused());
     }
+    match integer(&row[0]) {
+        Some(version) if version == major * 10000 + minor => {}
+        Some(_) => return Err(exec("POSTGRES_ADBC_SERVER_VERSION")),
+        // The driver does not know the server's types under `quote_all_identifiers=on`.
+        None => return Err(refused()),
+    }
     let expected = [
         isolation,
         "on",
@@ -113,8 +119,7 @@ pub fn native_context(
         "ISO, MDY",
         "on",
     ];
-    let ok = integer(&row[0]) == Some(major * 10000 + minor)
-        && text(&row[1]) == Some(a.database.as_str())
+    let ok = text(&row[1]) == Some(a.database.as_str())
         && text(&row[2]) == Some(a.user.as_str())
         && text(&row[3]) == Some(a.user.as_str())
         && row[4..7].iter().all(|v| integer(v).is_some_and(|v| v > 0))

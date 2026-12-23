@@ -306,6 +306,11 @@ fn domain_and_measure_match_the_oracle() {
     let corpus = manifest.join("tests/fixtures/corpus/project");
     let data =
         std::fs::read_to_string(manifest.join("tests/fixtures/domain.jsonl")).expect("fixture");
+    // 0.2.3 gave a collection's bounds the label of the source check's.
+    let data = data.replace(
+        "POSTGRES_SOURCE_RESOURCE_LIMIT",
+        "COLLECTION_RESOURCE_LIMIT",
+    );
     let (mut artifacts, mut checks, mut failures) = (0, 0, Vec::new());
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");

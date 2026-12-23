@@ -1475,7 +1475,7 @@ pub fn _vector(binding: &ExecutionBinding) -> JobResult<String> {
     };
     let text = utf8(&_json(&value)?)?;
     if text.len() as i64 > MAX_VECTOR_BYTES {
-        return Err(JobError::store("BINDING_VECTOR"));
+        return Err(JobError::store("BINDING_VECTOR_SIZE"));
     }
     Ok(text)
 }

@@ -555,7 +555,7 @@ fn test_bundle_bytes_must_be_exactly_the_pinned_bytes() {
                 &s(&bundle.compatibility),
                 &supported()
             )),
-            pair("PIE-R1002", "PUBLIC_PAYLOAD_TYPE")
+            pair("PIE-R1002", "payload_type_mismatch")
         );
     }
     assert_eq!(load(&bundle).origin(), "bundle");
@@ -704,7 +704,7 @@ fn test_a_root_rechecks_the_law_that_the_source_was_checked_by() {
     ] {
         assert_eq!(
             refusal(name, &body, "preserve", change),
-            "COMPILED_RESULT_ORDER",
+            "internal_compiled_result_order",
             "{name}"
         );
     }
@@ -712,7 +712,7 @@ fn test_a_root_rechecks_the_law_that_the_source_was_checked_by() {
                     window(order by id rows between 1 following and 2 following exclude group)\n";
     assert_eq!(
         refusal("framed", windowed, "preserve", ("\"group\"", "\"ties\"")),
-        "COMPILED_WINDOW_FRAME_POLICY"
+        "internal_compiled_window_frame_policy"
     );
     assert_eq!(
         refusal(
@@ -724,7 +724,7 @@ fn test_a_root_rechecks_the_law_that_the_source_was_checked_by() {
                 "[\"null_test\",0],[\"comparison\",1]"
             )
         ),
-        "COMPILED_SLOT_ANCESTRY"
+        "internal_compiled_slot_ancestry"
     );
 }
 
@@ -749,7 +749,7 @@ fn test_a_port_of_another_unit_is_refused() {
     );
     assert_eq!(
         refused_root(&forged).1.as_deref(),
-        Some("COMPILED_VALUE_CLASS")
+        Some("internal_compiled_value_class")
     );
 }
 
@@ -766,7 +766,7 @@ fn test_a_loaded_bundle_that_cannot_become_a_template_has_the_query_codes() {
     let mapped = request_failure(&word, true);
     assert_eq!(
         (mapped.code.as_str(), mapped.detail.as_deref()),
-        ("PIE-R1004", Some("COMPILED_INPUT_CHANGED"))
+        ("PIE-R1004", Some("internal_compiled_input_changed"))
     );
     assert_eq!(bundle_failure(&word).code, "PIE-R1008");
 }
@@ -828,7 +828,7 @@ fn test_a_code_change_invalidates_compiled_and_loaded_queries() {
             call.supported = changed();
             assert_eq!(
                 refused(call.run(query)),
-                pair("PIE-R1005", "COMPILED_COMPATIBILITY")
+                pair("PIE-R1005", "code_identity_mismatch")
             );
         }
     }
@@ -965,7 +965,7 @@ fn test_the_premise_bounds_what_a_bundle_reads() {
         call.premise = premise(schemas);
         assert_eq!(
             refused(call.run(&loaded)),
-            pair("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE")
+            pair("PIE-R1002", "premise_scope_mismatch")
         );
     }
     quiet.bound(&loaded, Value::None);
@@ -1016,13 +1016,13 @@ fn test_each_value_must_exactly_fit_its_slot() {
     ] {
         assert_eq!(
             refused(quiet.run(&live_query, tuple(&[value]))),
-            pair("PIE-R1006", "BINDING_VALUE:0:Int")
+            pair("PIE-R1006", "slot_value_mismatch:0:Int")
         );
     }
     for values in [tuple(&[]), tuple(&[int(1), int(2)])] {
         assert_eq!(
             refused(quiet.run(&live_query, values)),
-            pair("PIE-R1006", "BINDING_SLOTS")
+            pair("PIE-R1006", "slot_count_mismatch")
         );
     }
     for values in [
@@ -1034,7 +1034,7 @@ fn test_each_value_must_exactly_fit_its_slot() {
     ] {
         assert_eq!(
             refused(quiet.run(&live_query, values)),
-            pair("PIE-R1002", "PUBLIC_VALUES_TYPE")
+            pair("PIE-R1002", "values_type_mismatch")
         );
     }
     let text = compiled(
@@ -1057,7 +1057,7 @@ fn test_each_value_must_exactly_fit_its_slot() {
     ] {
         assert_eq!(
             refused(quiet.run(&text, tuple(&[int(1), value]))),
-            pair("PIE-R1006", "BINDING_VALUE:1:Text")
+            pair("PIE-R1006", "slot_value_mismatch:1:Text")
         );
     }
     assert_eq!(
@@ -1079,7 +1079,7 @@ fn test_a_preserve_query_has_no_slots() {
     }
     assert_eq!(
         refused(quiet.run(&query, tuple(&[int(1)]))),
-        pair("PIE-R1006", "BINDING_SLOTS")
+        pair("PIE-R1006", "slot_count_mismatch")
     );
     assert!(load(&export(&query)).slots().is_empty());
 }
@@ -1102,7 +1102,7 @@ fn test_a_slot_is_one_literal_and_its_sign_stays_in_the_query() {
     );
     assert_eq!(
         refused(quiet.run(&signed, tuple(&[big("-9223372036854775808")]))),
-        pair("PIE-R1004", "BINDING_INVALID")
+        pair("PIE-R1004", "slot_value_out_of_range")
     );
     let limited = compiled(
         &variant(
@@ -1175,19 +1175,19 @@ fn test_a_refused_call_changes_nothing_for_the_next_call() {
         let first = quiet.bound(query, tuple(&[int(3)]));
         assert_eq!(
             refused(quiet.run(query, tuple(&[Value::Bool(true)]))),
-            pair("PIE-R1006", "BINDING_VALUE:0:Int")
+            pair("PIE-R1006", "slot_value_mismatch:0:Int")
         );
         let mut call = quiet.call(tuple(&[int(3)]));
         call.premise = Value::None;
         assert_eq!(
             refused(call.run(query)),
-            pair("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")
+            pair("PIE-R1001", "premise_missing")
         );
         let mut call = quiet.call(tuple(&[int(3)]));
         call.supported = changed();
         assert_eq!(
             refused(call.run(query)),
-            pair("PIE-R1005", "COMPILED_COMPATIBILITY")
+            pair("PIE-R1005", "code_identity_mismatch")
         );
         assert_eq!(quiet.bound(query, tuple(&[int(3)])), first);
     }
@@ -1198,7 +1198,7 @@ fn test_a_refused_call_changes_nothing_for_the_next_call() {
     );
     assert_eq!(
         refused(quiet.run(&signed, tuple(&[big("-9223372036854775808")]))),
-        pair("PIE-R1004", "BINDING_INVALID")
+        pair("PIE-R1004", "slot_value_out_of_range")
     );
     assert_eq!(quiet.bound(&signed, tuple(&[int(5)])).1, args(&[py(5)]));
 }
@@ -1216,25 +1216,25 @@ fn test_values_are_checked_in_the_documented_order() {
     let cases: Vec<(Box<dyn Fn(&mut Call)>, &str)> = vec![
         (
             Box::new(|c| (c.isolation, c.values) = (Value::None, list())),
-            "PUBLIC_ISOLATION_REQUIRED",
+            "isolation_missing",
         ),
         (
             Box::new(|c| (c.limits, c.values) = (other("dict", "{'seconds': 1}"), list())),
-            "PUBLIC_LIMITS_TYPE",
+            "limits_type_mismatch",
         ),
         (
             Box::new(|c| (c.values, c.premise) = (list(), premise(&["public"]))),
-            "PUBLIC_VALUES_TYPE",
+            "values_type_mismatch",
         ),
         (
             Box::new(|c| (c.values, c.isolation) = (list(), s("read committed"))),
-            "PUBLIC_VALUES_TYPE",
+            "values_type_mismatch",
         ),
         (
             Box::new(|c| {
                 (c.values, c.premise) = (tuple(&[Value::Bool(true)]), premise(&["public"]))
             }),
-            "BINDING_VALUE:0:Int",
+            "slot_value_mismatch:0:Int",
         ),
         (
             Box::new(|c| {
@@ -1243,11 +1243,11 @@ fn test_values_are_checked_in_the_documented_order() {
                 c.values = tuple(&[int(1), int(2)]);
                 c.access = Value::Object(Instance::PostgresAccess(Arc::new(access)));
             }),
-            "BINDING_SLOTS",
+            "slot_count_mismatch",
         ),
         (
             Box::new(move |c| (c.values, c.limits) = (tuple(&[Value::Bool(true)]), wide.clone())),
-            "BINDING_VALUE:0:Int",
+            "slot_value_mismatch:0:Int",
         ),
     ];
     for (change, detail) in cases {
@@ -1259,13 +1259,13 @@ fn test_values_are_checked_in_the_documented_order() {
     call.supported = changed();
     assert_eq!(
         refused(call.run(&live_query)),
-        pair("PIE-R1006", "BINDING_VALUE:0:Int")
+        pair("PIE-R1006", "slot_value_mismatch:0:Int")
     );
     let mut call = quiet.call(tuple(&[int(3)]));
     (call.supported, call.premise) = (changed(), premise(&["public"]));
     assert_eq!(
         refused(call.run(&live_query)),
-        pair("PIE-R1005", "COMPILED_COMPATIBILITY")
+        pair("PIE-R1005", "code_identity_mismatch")
     );
 }
 
@@ -1336,13 +1336,14 @@ fn test_a_mysql_bundle_loads_and_prepares_its_selected_route() {
         ("bundle".to_owned(), "mysql".to_owned(), None)
     );
     assert_eq!(loaded.slots(), ["Int"]);
-    for route in ["postgres_rows", "postgres_adbc", "unknown"] {
+    for (route, word) in [
+        ("postgres_rows", "route_dialect_mismatch"),
+        ("postgres_adbc", "route_dialect_mismatch"),
+        ("unknown", "route_not_admitted"),
+    ] {
         let mut call = quiet.call(Value::None);
         call.route = s(route);
-        assert_eq!(
-            refused(call.run(&loaded)),
-            pair("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE")
-        );
+        assert_eq!(refused(call.run(&loaded)), pair("PIE-R1003", word));
     }
     let access = || MySQLAccess {
         host: s("127.0.0.1"),
@@ -1920,7 +1921,7 @@ fn test_a_zero_source_values_query_prepares_on_postgres_with_pg_catalog() {
     call.premise = premise(&["fixture"]);
     assert_eq!(
         refused(call.run(&query)),
-        pair("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE")
+        pair("PIE-R1002", "premise_scope_mismatch")
     );
 }
 
@@ -1991,7 +1992,7 @@ fn test_a_parameterized_query_over_values_binds_without_io() {
     );
     assert_eq!(
         refused(refusal),
-        pair("PIE-R1006", "BINDING_PARAMETER:0:Int")
+        pair("PIE-R1006", "parameter_value_mismatch:0:Int")
     );
 }
 
@@ -2546,7 +2547,7 @@ fn test_a_compiled_scalar_read_carries_its_column_and_inner_source() {
     assert!(description_check(&existence).is_err());
     assert_eq!(
         refused_root(&forged(CompiledValue::Int(0))),
-        pair("PIE-R1004", "COMPILED_OPERATOR_TYPE")
+        pair("PIE-R1004", "internal_compiled_operator_type")
     );
 }
 
@@ -2953,14 +2954,17 @@ fn test_a_loaded_membership_read_rederives_its_operand_and_column_pair() {
         )],
     );
     for (changed, expected) in [
-        (retyped, pair("PIE-R1004", "COMPILED_OPERATOR_TYPE")),
+        (
+            retyped,
+            pair("PIE-R1004", "internal_compiled_operator_type"),
+        ),
         (
             swapped(&reads["tag_labels"]),
-            pair("PIE-R1004", "COMPILED_OPERATOR_TYPE"),
+            pair("PIE-R1004", "internal_compiled_operator_type"),
         ),
         (
             swapped(&reads["tag_pairs"]),
-            pair("PIE-R1008", "COMPILED_EXPRESSION_BLOCK_USE"),
+            pair("PIE-R1008", "internal_compiled_expression_block_use"),
         ),
     ] {
         assert_eq!(refused_root(&changed), expected);
@@ -3256,7 +3260,7 @@ fn test_load_rederives_each_values_column_from_its_own_cells() {
     for (address, change) in representation {
         assert_eq!(
             refused_forgery(&bundle, &address, change),
-            pair("PIE-R1008", "COMPILED_VALUES_REPRESENTATION")
+            pair("PIE-R1008", "internal_compiled_values_representation")
         );
     }
     let columns: Vec<(Address, Box<dyn Fn(&mut Record)>)> = vec![
@@ -3276,7 +3280,7 @@ fn test_load_rederives_each_values_column_from_its_own_cells() {
     for (address, change) in columns {
         assert_eq!(
             refused_forgery(&bundle, &address, change),
-            pair("PIE-R1008", "COMPILED_VALUES_COLUMNS")
+            pair("PIE-R1008", "internal_compiled_values_columns")
         );
     }
     let layout = |r: &mut Record| {
@@ -3287,7 +3291,7 @@ fn test_load_rederives_each_values_column_from_its_own_cells() {
     };
     assert_eq!(
         refused_forgery(&bundle, &values.address, layout),
-        pair("PIE-R1008", "COMPILED_VALUES_LAYOUT")
+        pair("PIE-R1008", "internal_compiled_values_layout")
     );
 }
 
@@ -3316,11 +3320,11 @@ fn test_a_premise_context_naming_a_values_column_is_a_compiled_refusal() {
     for (field, expected) in [
         (
             addresses(get(&values, "fields"))[0].clone(),
-            "COMPILED_EXPRESSION_CONTEXT",
+            "internal_compiled_expression_context",
         ),
         (
             addresses(get(&source, "fields"))[0].clone(),
-            "COMPILED_CONTRACT_PREMISE_SCOPE",
+            "internal_compiled_contract_premise_scope",
         ),
     ] {
         let added = Record {
@@ -3397,7 +3401,7 @@ fn test_export_returns_the_live_query_own_bundle_and_its_records() {
     );
     assert_eq!(
         refused(export_bundle(&Value::None)),
-        pair("PIE-R1001", "PUBLIC_QUERY_REQUIRED")
+        pair("PIE-R1001", "query_missing")
     );
     for wrong in [
         other("QueryBundle", &bundle.__repr__()),
@@ -3406,7 +3410,7 @@ fn test_export_returns_the_live_query_own_bundle_and_its_records() {
     ] {
         assert_eq!(
             refused(export_bundle(&wrong)),
-            pair("PIE-R1002", "PUBLIC_QUERY_TYPE")
+            pair("PIE-R1002", "query_type_mismatch")
         );
     }
 }
@@ -3639,7 +3643,10 @@ fn test_a_compiled_capture_names_the_outer_ports_of_its_read() {
         assert!(category(description_check(&forged)).contains(word));
         assert_eq!(
             refused_root(&forged),
-            pair("PIE-R1008", &format!("COMPILED_{word}"))
+            pair(
+                "PIE-R1008",
+                &format!("internal_compiled_{}", word.to_lowercase())
+            )
         );
     }
     let (artifact, live_description) = emitted(
@@ -3749,7 +3756,7 @@ fn test_a_capturing_let_read_by_another_operator_is_that_read_on_load() {
         if scalar {
             assert_eq!(
                 refused_root(&forged),
-                pair("PIE-R1004", "COMPILED_OPERATOR_TYPE")
+                pair("PIE-R1004", "internal_compiled_operator_type")
             );
             continue;
         }
@@ -3855,7 +3862,10 @@ fn test_compiled_captures_of_a_joined_row_are_whole_bindings() {
         assert!(category(description_check(&forged)).contains(word));
         assert_eq!(
             refused_root(&forged),
-            pair("PIE-R1008", &format!("COMPILED_{word}"))
+            pair(
+                "PIE-R1008",
+                &format!("internal_compiled_{}", word.to_lowercase())
+            )
         );
     }
     let swapped = records_changed(
@@ -3981,7 +3991,7 @@ fn test_a_capture_read_after_row_stages_compiles_and_loads() {
                     assert!(category(description_check(&forged)).contains("CAPTURE_PORTS"));
                     assert_eq!(
                         refused_root(&forged),
-                        pair("PIE-R1008", "COMPILED_CAPTURE_PORTS")
+                        pair("PIE-R1008", "internal_compiled_capture_ports")
                     );
                 }
             }
@@ -4046,7 +4056,7 @@ fn test_a_captured_field_an_on_condition_narrows_stays_nullable_through_load() {
             );
             assert_eq!(
                 refused_root(&forged),
-                pair("PIE-R1004", "COMPILED_PORT_TYPE")
+                pair("PIE-R1004", "internal_compiled_port_type")
             );
         }
     }
@@ -4157,7 +4167,10 @@ fn test_bind_safe_literals_of_a_capturing_let_bind_in_rendered_order() {
             );
             assert_eq!(
                 refused_root(&forged),
-                pair("PIE-R1004", "COMPILED_EMISSION_PARAMETER_INVENTORY")
+                pair(
+                    "PIE-R1004",
+                    "internal_compiled_emission_parameter_inventory"
+                )
             );
         }
     }
@@ -4266,7 +4279,10 @@ fn test_a_loaded_inline_let_alias_names_no_relation_of_its_reader() {
     ] {
         let forged = records_changed(described, &targets);
         assert!(category(description_check(&forged)).contains("ALIASES"));
-        assert_eq!(refused_root(&forged), pair("PIE-R1008", "COMPILED_ALIASES"));
+        assert_eq!(
+            refused_root(&forged),
+            pair("PIE-R1008", "internal_compiled_aliases")
+        );
     }
 }
 
@@ -4318,7 +4334,10 @@ fn test_an_ordered_read_of_a_join_reader_compiles_and_loads() {
         for unit in &inner {
             let forged = records_changed(&description, &aliased(unit, reader.clone()));
             assert_eq!(category(description_check(&forged)), "COMPILED_ALIASES");
-            assert_eq!(refused_root(&forged), pair("PIE-R1008", "COMPILED_ALIASES"));
+            assert_eq!(
+                refused_root(&forged),
+                pair("PIE-R1008", "internal_compiled_aliases")
+            );
         }
     }
 }
@@ -5305,7 +5324,7 @@ fn test_header_reads_inside_capturing_lets_bind_on_every_route() {
             "postgres_rows",
             &[("low", int(2))]
         )),
-        pair("PIE-R1006", "BINDING_PARAMETERS")
+        pair("PIE-R1006", "parameter_names_mismatch")
     );
 }
 
@@ -5383,7 +5402,7 @@ fn test_obligations_inside_capturing_lets_bind_on_every_route() {
                         route,
                         &[("low", int(i64::MAX)), ("note", Value::None)]
                     )),
-                    pair("PIE-R1004", "BINDING_INVALID")
+                    pair("PIE-R1004", "slot_value_out_of_range")
                 );
             }
         }
@@ -5551,7 +5570,7 @@ fn test_load_refuses_a_values_unit_rebuilt_as_a_series() {
         );
         assert_eq!(
             (mapped.code.as_str(), mapped.detail.as_deref()),
-            ("PIE-R1004", Some("COMPILED_VALUES_UNIT"))
+            ("PIE-R1004", Some("internal_compiled_values_unit"))
         );
     }
 }
@@ -5773,7 +5792,10 @@ fn test_load_refuses_a_series_record_compile_query_never_writes() {
     for (word, at_, change) in forgeries {
         assert_eq!(
             refused_forgery(&bundle, &at_, change),
-            pair("PIE-R1008", &format!("COMPILED_{word}")),
+            pair(
+                "PIE-R1008",
+                &format!("internal_compiled_{}", word.to_lowercase())
+            ),
             "{word}"
         );
     }
@@ -5861,7 +5883,7 @@ fn test_a_zero_source_series_prepares_on_postgres_with_pg_catalog() {
     call.premise = premise(&["fixture"]);
     assert_eq!(
         refused(call.run(&query)),
-        pair("PIE-R1002", "POSTGRES_DEPLOYMENT_PREMISE_SCOPE")
+        pair("PIE-R1002", "premise_scope_mismatch")
     );
 }
 
@@ -5898,7 +5920,7 @@ fn test_a_series_bundle_retargeted_to_mysql_is_refused_at_load() {
     };
     assert_eq!(
         refused_forgery(&bundle, &target.address, retargeted),
-        pair("PIE-R1008", "COMPILED_TABLE_FUNCTION")
+        pair("PIE-R1008", "internal_compiled_table_function")
     );
 }
 

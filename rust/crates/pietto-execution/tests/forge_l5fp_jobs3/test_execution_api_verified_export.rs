@@ -95,7 +95,7 @@ fn test_a_stored_batch_takes_only_its_binding_schema_as_a_requested_schema() {
             refused(&error),
             (
                 "PIE-R4003".into(),
-                "INTEROP_REQUEST".into(),
+                "internal_interop_request".into(),
                 "ResultError".into()
             )
         );
@@ -137,7 +137,7 @@ fn test_a_stored_batch_s_copy_shares_its_managed_batch_and_none_pickles() {
             .collect::<Vec<_>>(),
     );
     let error = shared._request(Some(Ok(widened))).expect_err("refused");
-    assert_eq!(refused(&error).1, "INTEROP_REQUEST");
+    assert_eq!(refused(&error).1, "internal_interop_request");
     twin.close();
     assert!(twin.closed() && !batch.closed());
     let error = (batch._export().expect("the original is open"))
@@ -146,7 +146,7 @@ fn test_a_stored_batch_s_copy_shares_its_managed_batch_and_none_pickles() {
     let (code, detail, _) = refused(&error);
     assert_eq!(
         (code.as_str(), detail.as_str()),
-        ("PIE-R4002", "INTEROP_CLOSED")
+        ("PIE-R4002", "closed_batch_not_admitted")
     );
     exported.close().expect("close");
 }

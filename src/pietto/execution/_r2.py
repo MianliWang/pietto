@@ -80,7 +80,7 @@ def recover(
     """Make one new R2 attempt; an existing operation never reruns its source.
 
     ``values`` and ``parameters`` restate the saved generation's binding:
-    each must equal the saved value with the same type (BINDING_VECTOR)."""
+    each must equal the saved value with the same type (saved_binding_mismatch)."""
     return _native_r2(
         "recover",
         workspace,

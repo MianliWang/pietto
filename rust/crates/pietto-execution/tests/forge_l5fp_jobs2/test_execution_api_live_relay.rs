@@ -57,10 +57,10 @@ fn test_relay_requires_a_sink_before_opening_the_workspace() {
         })
     };
     // Ruling Q2 (a): with a sink root the same request goes on past this check.
-    assert_ne!(refusal(relay(&s("/not-opened"))).1, "REFERENCE_SINK_ROOT");
+    assert_ne!(refusal(relay(&s("/not-opened"))).1, "sink_root_missing");
     assert_eq!(
         refusal(relay(&Value::None)),
-        ("PIE-R1001".to_owned(), "REFERENCE_SINK_ROOT".to_owned())
+        ("PIE-R1001".to_owned(), "sink_root_missing".to_owned())
     );
 }
 
@@ -104,7 +104,7 @@ fn test_relay_runs_a_now_read_as_one_statement() {
     let snap = |item: &str| {
         format!("table snap:\n    from items\n    select:\n        id\n        {item}\n")
     };
-    let r1001 = ("PIE-R1001", "REFERENCE_SINK_ROOT");
+    let r1001 = ("PIE-R1001", "sink_root_missing");
     let cases = [
         ("read", false, "day = date_of(now())", r1001, "PIE-R1009"),
         ("output", false, "seen = now()", r1001, "PIE-R1009"),
@@ -112,7 +112,7 @@ fn test_relay_runs_a_now_read_as_one_statement() {
             "computed",
             false,
             "c = coalesce(now(), now())",
-            ("PIE-R1004", "MEANING_OUTPUT"),
+            ("PIE-R1004", "parameter_output_not_admitted"),
             "PIE-R1004",
         ),
         (
@@ -534,7 +534,7 @@ fn test_live_relay_pairs_each_public_route_with_its_private_profile_before_sourc
         );
         assert_eq!(
             refusal(refused),
-            ("PIE-R1001".to_owned(), "REFERENCE_SINK_ROOT".to_owned()),
+            ("PIE-R1001".to_owned(), "sink_root_missing".to_owned()),
             "{route}"
         );
         let recorded = prepared::DEPLOYMENTS.with(|seen| seen.borrow().clone());

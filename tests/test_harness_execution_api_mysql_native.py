@@ -156,7 +156,7 @@ def report():
                 "transaction": "ROLLBACK_ACK",
                 "remote": "TRANSACTION_ACK",
                 "cancel": {"requested": True, "sent": True, "observed": True},
-                "primary": ["PIE-R3001", "EXECUTION_DEADLINE", "query"],
+                "primary": ["PIE-R3001", "deadline_limit_exceeded", "query"],
                 "error": {"code": "PIE-R3001"},
                 "control_kill": True,
                 "consumer_thread_joined": True,

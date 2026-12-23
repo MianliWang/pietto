@@ -1023,7 +1023,7 @@ impl PostgresExecution {
     ///
     /// # Errors
     /// `_checkpoint`'s, `_check_connection`'s, `POSTGRES_SOURCE_CATALOG_SCHEMA`,
-    /// `POSTGRES_SOURCE_RESOURCE_LIMIT`, `POSTGRES_SOURCE_CATALOG_TERMINAL`, the driver's.
+    /// `COLLECTION_RESOURCE_LIMIT`, `POSTGRES_SOURCE_CATALOG_TERMINAL`, the driver's.
     pub fn _collection_preflight_read(
         &self,
         sql: &str,
@@ -1055,7 +1055,7 @@ impl PostgresExecution {
                 .collect();
             let rows = cursor.fetchmany(2)?;
             if rows.len() != 1 || cursor.fetchone()?.is_some() {
-                return Err(exec("POSTGRES_SOURCE_RESOURCE_LIMIT"));
+                return Err(exec("COLLECTION_RESOURCE_LIMIT"));
             }
             let Some(status) = cursor.pgresult().map(|r| r.status).filter(|s| *s == 2) else {
                 return Err(exec("POSTGRES_SOURCE_CATALOG_TERMINAL"));
@@ -1198,7 +1198,7 @@ impl PostgresExecution {
             qualification.verify(self)?;
             if !request_collection_operations(&self.request).is_empty() {
                 let Some(receipt) = &self._collection_preflight else {
-                    return Err(exec("POSTGRES_SOURCE_RESOURCE_LIMIT"));
+                    return Err(exec("COLLECTION_RESOURCE_LIMIT"));
                 };
                 let connection = self.connection().as_ref().map(ConnectionIdentity::of);
                 verify_collection_preflight(
@@ -1209,7 +1209,7 @@ impl PostgresExecution {
                     self._profile_context.as_deref(),
                 )?;
             } else if self._collection_preflight.is_some() {
-                return Err(exec("POSTGRES_SOURCE_RESOURCE_LIMIT"));
+                return Err(exec("COLLECTION_RESOURCE_LIMIT"));
             }
         }
         Ok(())

@@ -104,8 +104,8 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   a single file says when that is no way: where the source uses a form that a
   single file refuses, such as an imported name, a header parameter or a set
   operation.
-- PIE-R2002 `SQLITE_BUILD` says that the wheel's own SQLite is not the measured
-  build, not that a driver or PyArrow is wrong.
+- PIE-R2002 `engine_build_mismatch` says that the wheel's own SQLite is not the
+  measured build, not that a driver or PyArrow is wrong.
 
 The pages add the rule of `sum` and `avg` arguments, the MySQL
 `div_precision_increment` of a Decimal `avg` or division (`mysql_rows` leaves

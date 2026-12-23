@@ -164,17 +164,25 @@ pub fn native_epoch(
 /// py: `_project/project_execution_mysql_context.py:70`
 ///
 /// # Errors
-/// `read_control`'s, `MYSQL_NATIVE_CONTEXT`, `MYSQL_PACKET_CAPACITY_CHANGED`.
+/// `read_control`'s, `MYSQL_SERVER_VERSION`, `MYSQL_SESSION_ACCOUNT`, `MYSQL_NATIVE_CONTEXT`,
+/// `MYSQL_PACKET_CAPACITY_CHANGED`.
 pub fn native_context(owner: &MySQLExecution) -> Result<Vec<Native>, MySQLError> {
     let (_, rows) = data_read(owner, CONTEXT_SQL, &[])?;
     let a = owner.access();
     let strength = strength(owner, "-");
+    if let [row] = &rows[..]
+        && let [version, account, roles, ..] = &row[..]
+    {
+        if !is(version, release(owner)) {
+            return Err(exec("MYSQL_SERVER_VERSION"));
+        }
+        if !(is(account, &a.account) && is(roles, &a.roles)) {
+            return Err(exec("MYSQL_SESSION_ACCOUNT"));
+        }
+    }
     let head = rows.len() == 1 && rows[0].len() == 17 && {
         let row = &rows[0];
-        is(&row[0], release(owner))
-            && is(&row[1], &a.account)
-            && is(&row[2], &a.roles)
-            && owner.session_id.is_some()
+        owner.session_id.is_some()
             && whole(&row[3]) == owner.session_id
             && is(&row[4], &a.database)
             && is(&row[5], &strength)
@@ -385,7 +393,7 @@ impl MySQLSourceQualification {
     /// py: line 214
     ///
     /// # Errors
-    /// `MYSQL_SOURCE_QUALIFICATION_IDENTITY`.
+    /// The owner's `_checkpoint`'s, `MYSQL_SOURCE_QUALIFICATION_IDENTITY`.
     pub fn verify(&self, owner: &MySQLExecution) -> Result<(), Raised> {
         let open = {
             let s = owner.shared.state();
@@ -409,7 +417,7 @@ impl MySQLSourceQualification {
             || self.native_lifetime_protection != "NOT_DEMONSTRATED"
             || self.premise_compliance != "NOT_INDEPENDENTLY_VERIFIED"
         {
-            return Err(ExecutionError::new("MYSQL_SOURCE_QUALIFICATION_IDENTITY").into());
+            return Err(owner._ended("MYSQL_SOURCE_QUALIFICATION_IDENTITY"));
         }
         Ok(())
     }
@@ -544,7 +552,7 @@ pub type Qualified = (Arc<Vec<Arc<SourceObject>>>, Vec<Vec<NativeMeta>>);
 ///
 /// # Errors
 /// The owner's checkpoint and refresh, `verify_deployment`'s,
-/// `MYSQL_SOURCE_QUALIFICATION_OWNER`, `MYSQL_VIEW_LEXICAL_CONTEXT`, the acquisition's, the view
+/// `MYSQL_SOURCE_QUALIFICATION_OWNER`, `MYSQL_NATIVE_CONTEXT`, the acquisition's, the view
 /// verification's, the qualification's, the schema checks', the driver's.
 pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLError> {
     owner._checkpoint()?;
@@ -570,7 +578,7 @@ pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLErr
     );
     let (_, quoted) = data_read(owner, "SELECT @@sql_quote_show_create", &[])?;
     if !(quoted.len() == 1 && quoted[0].len() == 1 && whole(&quoted[0][0]) == Some(1)) {
-        return Err(exec("MYSQL_VIEW_LEXICAL_CONTEXT"));
+        return Err(exec("MYSQL_NATIVE_CONTEXT"));
     }
     let context: Vec<PyValue> = values(owner.context.as_deref().unwrap_or_default());
     let mut acquisition = Acquisition {

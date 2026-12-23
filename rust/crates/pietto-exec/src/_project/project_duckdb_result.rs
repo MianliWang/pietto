@@ -282,9 +282,9 @@ impl DuckDBBatch {
 /// py: `_project/project_duckdb_result.py:74`
 /// The batches delivered so far: the `duckdb_arrow` route delivers each batch it reads and binds
 /// (no table), and the `sqlite_file` route cuts its checked `table` into batches of at most
-/// `batch_rows` rows. A batch whose `nbytes` exceeds `batch_bytes`, or that would take the
-/// delivered rows or bytes past `max_rows` or `max_bytes`, is refused whole
-/// (EXECUTION_RESOURCE_LIMIT), never truncated.
+/// `batch_rows` rows. A batch whose `nbytes` exceeds `batch_bytes` (LIMIT), or that would take the
+/// delivered rows or bytes past `max_rows` or `max_bytes` (EXECUTION_RESOURCE_LIMIT), is refused
+/// whole, never truncated.
 #[derive(Debug)]
 pub struct DuckDBBatches {
     pub _table: Option<Table>,
@@ -346,13 +346,14 @@ impl DuckDBBatches {
     /// Charge one batch of at most `batch_rows` rows, then wrap it.
     ///
     /// # Errors
-    /// EXECUTION_RESOURCE_LIMIT.
+    /// LIMIT of `batch_bytes`, EXECUTION_RESOURCE_LIMIT of `max_rows` and `max_bytes`.
     pub fn deliver(&mut self, batch: RecordBatch) -> Result<DuckDBBatch, Raise> {
         let charge = nbytes(&batch) as i64;
         let rows = batch.num_rows() as i64;
-        if charge > self._limits.batch_bytes
-            || self.rows + rows > self._limits.max_rows
-            || self.bytes + charge > self._limits.max_bytes
+        if charge > self._limits.batch_bytes {
+            return fail("LIMIT");
+        }
+        if self.rows + rows > self._limits.max_rows || self.bytes + charge > self._limits.max_bytes
         {
             return fail("EXECUTION_RESOURCE_LIMIT");
         }

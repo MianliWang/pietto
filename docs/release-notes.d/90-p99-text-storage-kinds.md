@@ -30,7 +30,7 @@ both targets:
   not serve such a read; one on `(c::text)` does. A `varchar` column is read as
   it is and keeps the use of its index. The cast hides the column's type, so
   both routes look it up in the catalog and refuse a `pg_char` field over
-  another type with `PIE-R2007` (`POSTGRES_SOURCE_COLUMN_TYPE`).
+  another type with `PIE-R2007` (`source_column_type_mismatch`).
 - MySQL gives a `CHAR` value without the spaces. In an index on such a column
   it also looks up `ab ` as `ab`, and `ab c` too in an index on the first three
   characters. Then a range up to one of them loses the rows that hold `ab` and a
@@ -53,10 +53,10 @@ Compatibility:
   with the four new names.
 - `postgres_adbc` now checks the type of each `Text` result column as
   `postgres_rows` always did. A `varchar` column declared `pg_text` used to run
-  there and is refused with `PIE-R3005` (`EXECUTION_METADATA`); name its own
+  there and is refused with `PIE-R3005` (`result_metadata_mismatch`); name its own
   storage.
 - A PostgreSQL `char(n)` column declared `pg_text` is refused on both routes
-  with `PIE-R2007` (`POSTGRES_SOURCE_COLUMN_TYPE`), also where the query only
+  with `PIE-R2007` (`source_column_type_mismatch`), also where the query only
   filters on it: `c like "%b"` compared the padded value there and lost rows.
   Declare it `pg_char`.
 - The suggestion of a project's `PIE-B1002`

@@ -2091,7 +2091,7 @@ fn test_acceptances_reject_every_wrong_correspondence() {
                 0,
                 None,
             ),
-            "ACCEPTANCE_BOUND",
+            "ACCEPTANCE_BATCH_ROWS",
         ),
         (
             window_with(

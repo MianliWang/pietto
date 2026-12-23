@@ -800,7 +800,7 @@ def _shapes() -> list[tuple[str, str, Any, Any]]:
         (
             "another detail",
             "U1",
-            _edit("C04", "", "raised", _raised(detail="DUCKDB_SESSION_CONTEXT")),
+            _edit("C04", "", "raised", _raised(detail="session_setting_mismatch")),
             3,
         ),
         (
@@ -855,7 +855,7 @@ def _shapes() -> list[tuple[str, str, Any, Any]]:
         (
             "a detail in C10 (ii)",
             "U1",
-            _edit("C10", "ii", "raised", _raised(detail="DUCKDB_RESULT_CHECK")),
+            _edit("C10", "ii", "raised", _raised(detail="result_value_mismatch")),
             3,
         ),
         (
@@ -974,7 +974,7 @@ def _shapes() -> list[tuple[str, str, Any, Any]]:
                 {
                     "class": "RequestRejected",
                     "code": "PIE-R1002",
-                    "detail": "DUCKDB_ARROW_SCHEMA",
+                    "detail": "source_value_out_of_range",
                 },
             ),
             3,
@@ -1449,7 +1449,7 @@ def _b2_shapes() -> list[tuple[str, str, Any, Any]]:
     limit = {
         "class": "RequestRejected",
         "code": "PIE-R1002",
-        "detail": "DUCKDB_ARROW_CAPTURE_LIMIT",
+        "detail": "capture_limit_exceeded",
     }
     return [
         (
@@ -1621,13 +1621,13 @@ def _b2_shapes() -> list[tuple[str, str, Any, Any]]:
         (
             "the byte limit before the schema",
             "U1",
-            _edit("C05", "f", "raised", _raised(detail="DUCKDB_ARROW_CAPTURE_LIMIT")),
+            _edit("C05", "f", "raised", _raised(detail="capture_limit_exceeded")),
             3,
         ),
         (
             "the schema before the row limit",
             "U1",
-            _edit("C05", "g", "raised", _raised(detail="DUCKDB_ARROW_SCHEMA")),
+            _edit("C05", "g", "raised", _raised(detail="source_schema_mismatch")),
             3,
         ),
         (
@@ -1721,7 +1721,7 @@ def _t2_shapes() -> list[tuple[str, str, Any, Any]]:
     limit = {
         "class": "RequestRejected",
         "code": "PIE-R1002",
-        "detail": "DUCKDB_ARROW_CAPTURE_LIMIT",
+        "detail": "capture_limit_exceeded",
     }
 
     def value(rows: list, old: Any, new: Any) -> list:

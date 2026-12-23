@@ -235,9 +235,9 @@ def export_bundle(query: CompiledQuery) -> QueryBundle:
     the bundle's layout (PIE-R1004).
     """
     if query is None:
-        raise RequestRejected(failure("PIE-R1001", "PUBLIC_QUERY_REQUIRED"))
+        raise RequestRejected(failure("PIE-R1001", "query_missing"))
     if type(query) is not CompiledQuery:
-        raise RequestRejected(failure("PIE-R1002", "PUBLIC_QUERY_TYPE"))
+        raise RequestRejected(failure("PIE-R1002", "query_type_mismatch"))
     return QueryBundle(*_native_result(_extension.export_bundle(query._template)))
 
 

@@ -137,7 +137,7 @@ saved result, job or extra is qualified there. The `sqlite_file` route
 refuses there (PIE-R2002); the PostgreSQL routes refuse an attempt before it
 connects, after the refused environment variables and the pins, since
 Windows has no null device to name in libpq's file options (`postgres_rows`
-PIE-R3999 `EXECUTION_NULL_DEVICE`, `postgres_adbc` PIE-R2003, see
+PIE-R3999 `null_device_missing`, `postgres_adbc` PIE-R2003, see
 [Errors](#errors)); the workspace and saved-result names need `fcntl`, which
 Windows CPython lacks, and `create_reference_sink` refuses (PIE-R1009);
 `mysql_rows` and `duckdb_arrow` are not refused.
@@ -197,7 +197,7 @@ and MySQL routes need none of these extras; on `duckdb_arrow`, `execute()`
 itself checks the loaded PyArrow. Without the selected route closure,
 opening an attempt is refused before
 any connection: an absent pinned driver with `PIE-R2001`
-(`EXECUTION_DEPENDENCY_MISSING`) and another installed version with the route's
+(`dependency_missing`) and another installed version with the route's
 version refusal `PIE-R2002`; another installed driver is never a fallback.
 An environment that keeps the pins of an earlier release, such as `pyarrow
 26.0.0` from `0.1.10`, is refused with `PIE-R2002`;
@@ -444,49 +444,50 @@ check, `save_recoverable` and `recover` refuse unsupported R2 shapes with
 `PIE-R1004` before any workspace access or connection. They first check
 whether the query, or a relation it reads, groups by
 a value that relation's own `let` computes (detail
-`PUBLIC_R2_COMPUTED_GROUP_KEY`). Next, on PostgreSQL and MySQL they reject
+`recovery_group_key_not_admitted`). Next, on PostgreSQL and MySQL they reject
 a calculation performed only for ordering, such as `select id` followed
-by `order by -id` (`PUBLIC_R2_UNQUALIFIED_FORM`). Using `id` as the
+by `order by -id` (`recovery_order_key_not_admitted`). Using `id` as the
 recovery coordinate would reverse the page order. MySQL also excludes
 newly supported calculation aliases under its final qualification check.
 The following checks reject a query with a typed VALUES body, even
-one read beside a physical source (`PUBLIC_R2_VALUES_COORDINATE_BASIS`: a
+one read beside a physical source (`recovery_values_not_admitted`: a
 fixed row has no recovery coordinate), then a query with a table-function
 input, even one read beside a physical source
-(`PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS`: a generated row has none
+(`recovery_table_function_not_admitted`: a generated row has none
 either), then a query with an `exists`, `scalar` or `in` read, including such
 a read of a let with `capture` lines, with or without its ORDER BY and LIMIT,
 or with an `any` or `not any` test that is not an AND-composed part of a
 WHERE, that reads a let with `capture` lines, or whose predicate reads a
 block (`exists`, `scalar`, `in` or another `any`)
-(`REFINEMENT_EXPRESSION_BLOCK_READ`), then a query with a JOIN that reads a
-let with `capture` lines LATERAL, with or without its ORDER BY and LIMIT
-(`REFINEMENT_LATERAL_JOIN`). Before these five shapes, they refuse a MySQL
-query in one of the paired forms (Wave A
+(`refinement_relation_read_not_admitted`), then a query with a JOIN that reads
+a let with `capture` lines LATERAL, with or without its ORDER BY and LIMIT
+(`refinement_lateral_join_not_admitted`). Before these five shapes, they refuse
+a MySQL query in one of the paired forms (Wave A
 [S16](release-notes-archive.md#text-literal-defaults-of-lag-and-lead-in-three-mysql-project-forms),
 [S10](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms),
 [S08](release-notes-archive.md#count-min-and-max-over-a-window-in-eleven-mysql-project-forms),
 [S11](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms),
 [S14](release-notes-archive.md#conditionals-beside-a-join-and-calls-in-aggregate-arguments-in-four-mysql-project-forms) and
 [S17](release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)) with
-`PUBLIC_R2_PAIRED_FORM`, since its refined statement is no form. These checks
+`recovery_paired_form_not_admitted`, since its refined statement is no form.
+These checks
 read the live query alone, so `recover` makes them in this order also when
 its restated `values` or `parameters` cannot bind. Last, on PostgreSQL, they
 render the bound query's first page and refuse a query whose SQL R2 does not
-read (see the R2 boundary below) with `REFINEMENT_NATIVE_SQL`, or with
-`PUBLIC_R2_STATEMENT_SNAPSHOT` when the query reads `now()`. This check
+read (see the R2 boundary below) with `refinement_sql_not_admitted`, or with
+`recovery_statement_time_not_admitted` when the query reads `now()`. This check
 renders the bound query, so `recover` makes it only when its restated values
 and parameters bind.
 Ordinary execution on every route, an ordinary
 `save` and bundles accept them. Last, on MySQL, `save_recoverable` and
 `recover` refuse a query in a form that `0.1.11` refused, one that
-Phase77 opened in `0.1.12`, with `PUBLIC_R2_UNQUALIFIED_FORM` (see the R2
+Phase77 opened in `0.1.12`, with `recovery_form_not_admitted` (see the R2
 boundary below); `compile_query` records which forms those are, so
 `recover` makes this check also when its restated values or parameters
 cannot bind. Before all of these R2 checks,
 `save_recoverable`, and `recover` when its restated values and parameters
 bind, refuse a result wider than one batch (see [Results](#results)) with
-`PIE-R1004` (`LIMIT`).
+`PIE-R1004` (`result_width_limit_exceeded`).
 A `where any(...)` or `where not any(...)` test, with or without a later JOIN,
 alone or AND-composed with other filters, refines as the semi or anti JOIN it
 stands for: R2 reads the tested source or relation through its own refined
@@ -514,14 +515,16 @@ R2 pages bind their own placeholders beside the query's: every page binds its
 row count, and a continuation page one value per recovery coordinate wherever
 its predicate reads it. `save_recoverable` and `recover` refuse a query whose
 largest page would bind more placeholders than the contract's `parameters`
-resource limit with `PIE-R1004` (`REFINEMENT_RESOURCE_LIMIT`) when they prepare
+resource limit with `PIE-R1004` (`refinement_resource_limit_exceeded`) when
+they prepare
 it, before any workspace access or connection. A query that reads `now()`
 binds one more placeholder at each `now()` read, the generation's recorded
 statement time, and these count toward the `parameters` limit.
 
 Each R2 attempt takes the caller's values, access and deployment premise anew.
 `save`, `save_recoverable`, `recover` and `relay_live` take no premise with
-`verify_keys=True`: they refuse one with `PIE-R1002` (`PREMISE_VERIFY_KEYS`)
+`verify_keys=True`: they refuse one with `PIE-R1002`
+(`premise_verify_not_admitted`)
 at the premise's place among their argument checks, before they open a
 workspace, sink or connection, since no saved, relay or R2 record carries the
 check.
@@ -613,7 +616,10 @@ extent only when the caller has checked `checkpoint is not None`, `holes == ()`
 and `observed_end == frontier`. `closings` preserves every recorded terminal
 attempt and does not pick one; this ordinary example refuses zero or multiple
 closings rather than selecting a winner. It is not an R2 closing-selection
-procedure.
+procedure. A save that ended `FAILED` after some batches can pass these checks for
+the rows before its failure, so they do not replace the check of
+`reply.terminal`. Without the reply, keep the scope `complete_capture`, the
+default of `open_saved_read`: it refuses such a generation with `PIE-R1009`.
 
 ```python
 from pietto.execution import (
@@ -733,9 +739,10 @@ and fresh trust, source, value and deployment inputs.
   (`schema_version = 4`) compiles as one of an explicit-module project (origin
   `live`, `module` the path of a root package module), and `execute()` runs it
   on every route; `export_bundle`, `save`, `save_recoverable`, `recover` and
-  `relay_live` refuse it with `PIE-R1004` and `detail` `PACKAGE_ROOT_ENTRY`
+  `relay_live` refuse it with `PIE-R1004` and `detail`
+  `package_root_query_not_admitted`
   before they open a workspace, sink or connection (`export_bundle` of a
-  DuckDB or SQLite query gives that route's own detail first): a bundle
+  DuckDB or SQLite query gives `bundle_dialect_not_admitted` first): a bundle
   holds no package identity yet. A refused emission is
   `CompileRejected` as above.
 - `compile_query` checks the whole emission contract as the command does, so
@@ -948,7 +955,9 @@ replaced by an execution error.
 ### Errors
 
 Errors carry a `PIE-R` code (see [Diagnostics](spec/diagnostics.md)), its
-`category`, and a `failure` with the private `detail` word, the `phase`, the
+`category`, and a `failure` with the `detail` word (see
+[Detail words](spec/diagnostics.md#detail-words); `None` for a failure that
+the driver or the server reports), the `phase`, the
 server's `sqlstate` and the exception class as `cause`. Code against `code`:
 the error classes and `PIE-R` codes are frozen from the freeze release
 `0.2.3`, while `detail` may change in any release. A `scalar` read of more
@@ -997,7 +1006,7 @@ values are returned. Both fields are `None` on other failures.
 `RequestRejected` (PIE-R1xxx) means nothing connected; it also carries the
 PIE-R2xxx refusals of the checks that `execute()` runs itself: `PIE-R2003`
 on `mysql_rows` and `postgres_adbc`, and `PIE-R2001` and `PIE-R2002` of the
-loaded PyArrow on `duckdb_arrow`, and `PIE-R2002` `SQLITE_BUILD` on
+loaded PyArrow on `duckdb_arrow`, and `PIE-R2002` `engine_build_mismatch` on
 `sqlite_file`. `AttemptFailed` (PIE-R2xxx and PIE-R3xxx
 once an attempt opens) ends the attempt and carries its `outcome`;
 `HandleMisuse` (PIE-R4xxx) leaves the attempt unchanged.
@@ -1011,26 +1020,29 @@ then checks that `values` is `None` or a tuple and `parameters` is `None` or a
 dict with string keys (`PIE-R1002`), binds the query to the values and
 parameters (`PIE-R1006`, `PIE-R1004`), reads the installed code identity
 again (`PIE-R1005`), refuses a result wider than one batch on the PostgreSQL
-and MySQL routes (`PIE-R1004` `LIMIT`, see [Results](#results)) and checks
+and MySQL routes (`PIE-R1004` `result_width_limit_exceeded`, see
+[Results](#results)) and checks
 the values of `premise`, `access`, `isolation` (its type included) and
 `limits`, in this order, and raises the first refusal. On `duckdb_arrow` the
 input names are checked against the contract's relation names right after
 `access`, and the loaded PyArrow (`PIE-R2001`, `PIE-R2002`) and the capture
 (`PIE-R1002`) after `limits`, in the order of the
 [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md#execute-api). On
-`sqlite_file` the path (`PIE-R1002` `EXECUTION_ACCESS`), `isolation` and
+`sqlite_file` the path (`PIE-R1002` `access_not_admitted`), `isolation` and
 `limits` are checked after the binding, and then the platform and SQLite
-build (`PIE-R2002` `SQLITE_BUILD`, whose text names the measured build and
+build (`PIE-R2002` `engine_build_mismatch`, whose text names the measured build
+and
 says that the driver and PyArrow are not involved); `execute()` opens no file
 ([SQLite project mode](spec/sqlite-project-v1.md#request)). Neither of these
-two routes refuses a result for its width: `PIE-R1004` `LIMIT` for a result
+two routes refuses a result for its width: `PIE-R1004`
+`result_width_limit_exceeded` for a result
 wider than one batch covers only the PostgreSQL and MySQL routes.
 When an attempt opens, refused environment variables run first; then the
 pinned driver and its selected implementation; then pinned PyArrow; all run
 before a connection. On Windows, which has no null device to name in
 libpq's file options, the PostgreSQL routes then fail the attempt before any
-connection: `postgres_rows` with `PIE-R3999` `EXECUTION_NULL_DEVICE`, and
-`postgres_adbc` with `PIE-R2003` `EXECUTION_AMBIENT_CONNECTION_PROFILE`, a
+connection: `postgres_rows` with `PIE-R3999` `null_device_missing`, and
+`postgres_adbc` with `PIE-R2003` `ambient_connection_profile_conflict`, a
 connection profile that the route cannot isolate. On `duckdb_arrow`,
 `execute()` has already checked PyArrow, and the attempt checks the pinned
 driver before its session. On
@@ -1132,11 +1144,12 @@ The values:
   finite `float`, never an `int`; `Text` a `str` that UTF-8 can encode. On
   PostgreSQL it contains no NUL character, which `text` cannot hold; MySQL
   receives, compares and returns one like any other character. A list or any
-  other type is refused with `PIE-R1002` (`PUBLIC_VALUES_TYPE`). A tuple of
+  other type is refused with `PIE-R1002` (`values_type_mismatch`). A tuple of
   another length is refused with
-  `PIE-R1006` and `detail` `BINDING_SLOTS`, and a value outside its slot's type
-  or range with `PIE-R1006` and `detail` `BINDING_VALUE:<ordinal>:<tag>`, where
-  `<ordinal>` is the 0-based slot number; neither shows the value.
+  `PIE-R1006` and `detail` `slot_count_mismatch`, and a value outside its
+  slot's type
+  or range with `PIE-R1006` and `detail` `slot_value_mismatch:<ordinal>:<tag>`,
+  where `<ordinal>` is the 0-based slot number; neither shows the value.
 - A slot is one literal. In `where id > -1` the slot holds `1` and the minus
   stays part of the query, so `values=(5,)` means `id > -5`. `LIMIT` counts and
   window frames are part of the query, never slots.
@@ -1150,7 +1163,7 @@ The values:
   MySQL project SQL even under `bind-safe`. Its magnitude would exceed
   the largest `Int` slot value. With only `where id >= -9223372036854775808`,
   `query.slots` is empty and `values=(5,)` fails with `PIE-R1006`
-  (`BINDING_SLOTS`). In `where id >= -9223372036854775808 and id > -1`,
+  (`slot_count_mismatch`). In `where id >= -9223372036854775808 and id > -1`,
   only the `1` occupies a slot. Passing `values=(5,)` changes the second
   comparison to `id > -5`. To vary the lower bound itself, declare
   `query result(low: Int):` and use `where id >= low` with
@@ -1161,7 +1174,8 @@ The values:
   under a sign or inside arithmetic, a slot accepts only values whose result
   stays representable for every value that the contract's domains allow, so
   `-2**63` under that minus is refused. That is `PIE-R1004` with `detail`
-  `BINDING_INVALID`, which does not name the slot. On PostgreSQL a `bigint`
+  `slot_value_out_of_range`, which does not name the slot. On PostgreSQL a
+  `bigint`
   result that may leave signed 64 bits but meets them binds instead, as
   project SQL emission admits it (see [Language](language.md)): PostgreSQL's
   checked `bigint` operators refuse a value outside signed 64 bits, so the
@@ -1175,7 +1189,7 @@ The values:
 - In the MySQL project `Int /` cell (see [Language](language.md)),
   a divisor slot takes only 2 or more and a dividend slot only 0 or more,
   whatever the contract's domains; any other value is `PIE-R1004`
-  `BINDING_INVALID`. PostgreSQL binds it as before.
+  `slot_value_out_of_range`. PostgreSQL binds it as before.
 - A project's GROUP BY key that is a closed `Int` form of a field with a
   product `x * c` or `c * x` in it, nested and through `let` names, as
   `id * 2`, `(id + 1) * 2`, `3 - -id * 2` or `let a = id * 2` and then
@@ -1184,14 +1198,14 @@ The values:
   repeats may read that (see [Language](language.md)). A binding derives
   the key's facts again from its values, so where the executed query
   checks only through that proof, 0 for its `c` is `PIE-R1004`
-  `BINDING_INVALID`, whatever the contract's domains. Every other binding
-  binds as before, 0 included where no such proof reads the key; MySQL
+  `slot_value_out_of_range`, whatever the contract's domains. Every other
+  binding binds as before, 0 included where no such proof reads the key; MySQL
   emits no such key.
 - The two `Float` literal slots of one `+`, `-` or `*`, as in `1.5 * 2.0`,
   take only a pair whose binary64 result is finite and, for a product of two
   non-zero values, does not round to zero, on PostgreSQL and MySQL alike; any
-  other pair is `PIE-R1004` `BINDING_INVALID`. A subnormal product or a zero
-  factor binds.
+  other pair is `PIE-R1004` `slot_value_out_of_range`. A subnormal product or a
+  zero factor binds.
 - A top-level `and` conjunct `Float(x) == c` of a project WHERE without a
   JOIN, `x` an `Int` field, fixes `x` where `c` is below 2**53 in
   magnitude, as from 2**53 on two `Int` values cast to one double, and the
@@ -1199,7 +1213,7 @@ The values:
   [Language](language.md)). A binding derives the fix again
   from the value of `c`'s slot, so where the executed query checks only
   through that proof, a value of 2**53 or more in magnitude is `PIE-R1004`
-  `BINDING_INVALID`. Every other binding binds as before, such a value
+  `slot_value_out_of_range`. Every other binding binds as before, such a value
   included where no such proof reads the fix.
 
 ## Parameters
@@ -1224,13 +1238,15 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
 
 - `parameters` is a dict with exactly one entry per declared parameter, keyed
   by its name. `None`, the default, is an empty dict. Anything but a dict, or a
-  key that is not a `str`, is refused with `PIE-R1002` (`PUBLIC_PARAMETERS_TYPE`).
+  key that is not a `str`, is refused with `PIE-R1002`
+  (`parameters_type_mismatch`).
   A missing or extra name is refused with `PIE-R1006` and `detail`
-  `BINDING_PARAMETERS`.
+  `parameter_names_mismatch`.
 - Each value has its parameter's exact type, as for slots (see
   [Values](#values)); nothing is converted. `None` is accepted only for a
   parameter declared with `| None` and sends a typed NULL. Any other value is
-  refused with `PIE-R1006` and `detail` `BINDING_PARAMETER:<ordinal>:<tag>`, where
+  refused with `PIE-R1006` and `detail`
+  `parameter_value_mismatch:<ordinal>:<tag>`, where
   `<ordinal>` is the 0-based declaration position; neither shows the value.
 - A `Decimal(p, s)` parameter takes a finite `decimal.Decimal` that is exactly
   a `numeric(p, s)`: at most `s` fraction digits and `p - s` integer digits;
@@ -1240,7 +1256,7 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
   `1000-01-01 00:00:00` to `9999-12-31 23:59:59.499999` (the civil interval
   of a Date or Timestamp source), and a `UUID` parameter a `uuid.UUID`. Any
   other value, a string included, is `PIE-R1006`
-  `BINDING_PARAMETER:<ordinal>:<tag>`. Each such value is sent as its
+  `parameter_value_mismatch:<ordinal>:<tag>`. Each such value is sent as its
   canonical text on `postgres_rows`, `postgres_adbc` and `mysql_rows`.
   The statement converts the text to the parameter's physical type.
   The spelling is a Decimal without exponent or
@@ -1254,7 +1270,8 @@ each parameter as `(name, tag, nullable)` in declaration order, for example
   width or a window count interval), is checked for each binding. A value it
   does not accept, such as `low = 2**63 - 1` under `low + 1`, or a window
   offset outside 0 to 2147483647 or a bucket count or position outside 1 to
-  2147483647, is `PIE-R1004` with `detail` `BINDING_INVALID`. On PostgreSQL
+  2147483647, is `PIE-R1004` with `detail` `slot_value_out_of_range`. On
+  PostgreSQL
   an `Int` result range that meets signed 64 bits is accepted, as for a slot
   (see [Values](#values)), such as `low = 1` under `low + qty` over a
   `bigint` field, and the attempt may then fail with `PIE-R3003` and
@@ -1277,7 +1294,7 @@ A bundle holds no parameter value. `load_bundle` returns a query with the same
 [Query bundles](#query-bundles)).
 
 The saved-result calls take the same `parameters` argument; anything but
-`None` or a dict with string keys is `PIE-R1002` (`PUBLIC_PARAMETERS_TYPE`)
+`None` or a dict with string keys is `PIE-R1002` (`parameters_type_mismatch`)
 before the workspace opens.
 
 - `save`, `save_recoverable` and `relay_live` start a new generation, so they
@@ -1294,7 +1311,10 @@ before the workspace opens.
   `Decimal("12.50")`; a `datetime.datetime` is not a `date`, and a UUID's text
   is not a `uuid.UUID`). Any
   difference, a missing or extra name included, is `PIE-R1009` with `detail`
-  `BINDING_VECTOR`, exactly as for `values`. This holds in `recover` also for
+  `saved_binding_mismatch`, exactly as for `values`. A saved binding holds at
+  most 4 MiB of values, as the job records them; a save of more is `PIE-R1009`
+  with `saved_binding_limit_exceeded`. The rule of a difference holds in `recover`
+  also for
   a value that cannot bind at all (mistyped, illegal NULL, out of range) once
   the query declares parameters or `parameters` names any. The other inputs
   are still checked first, in the same order as for a value that binds: the
@@ -1471,7 +1491,7 @@ A bundle never vouches for itself. Each entry has its own trust basis:
 - A bundle loads only while the installed code has the identity that its
   compatibility names. A bundle from other code is refused with `PIE-R1005`,
   and a saved job from other code with `PIE-R1009` (`detail`
-  `JOB_COMPATIBILITY`) by every call but `inspect_job`, which reads only its
+  `job_code_mismatch`) by every call but `inspect_job`, which reads only its
   recorded metadata (see [Known limitations](#known-limitations)); neither is
   read as if the code were the same: that refusal, rather than a misreading,
   is what this contract promises, provided every process that imported
@@ -1550,7 +1570,9 @@ lengths in the same owned read-only REPEATABLE READ or SERIALIZABLE snapshot.
 A physical parent root is at most 64 rows; a root used by a collected child is
 at most 16 rows (the tighter cap applies when one root has both roles). Each
 Text field is at most 256 UTF-8 bytes. Computed Text needs an independently
-bounded representation. An unknown or unsupported bound is refused; no
+bounded representation. An unknown or unsupported bound is refused, and a
+source or value beyond a bound of this check, or of the next paragraph, fails
+the attempt with `PIE-R3004` `collection_limit_exceeded`; no
 protective LIMIT is added to the query. A declared Text size alone is not a
 runtime size guarantee.
 
@@ -1565,12 +1587,13 @@ all protocol, driver or Arrow allocation costs. A parent collection is never
 split across batches.
 
 `postgres_rows` is the only route of a collection. `postgres_adbc` refuses
-one before a connection with `PIE-R1003` `COLLECTION_ROUTE`. A MySQL project
+one before a connection with `PIE-R1003` `collection_route_not_admitted`. A
+MySQL project
 refuses every Collect read and Unnest when it is compiled (`PIE-B1003`
 `collect_not_admitted` and `unnest_not_admitted`; from
 `compile_query`, a `CompileRejected` that carries them), so `mysql_rows`
 never runs one, and a PostgreSQL query given to `mysql_rows` is `PIE-R1003`
-`PUBLIC_ROUTE_UNAVAILABLE`, as any query compiled for another dialect is.
+`route_dialect_mismatch`, as any query compiled for another dialect is.
 DuckDB and SQLite projects refuse a Collect read as a query shape they do
 not admit (`PIE-B1003` `query_shape_not_admitted`, on DuckDB with
 `select_expression_not_admitted`).
@@ -1585,9 +1608,9 @@ separate cursor or ACK. An empty capture retains its schema-bearing EOF member.
 Each exported member is verified before its first returned slice; a zero-row
 export returns no slice, and exhaustion is only the end of its local scope.
 `save_recoverable` and `recover`, R2's guarded and refined execution, refuse
-a collection with `PIE-R1004` `PUBLIC_R2_COLLECTION`, and `relay_live`, whose
-sink would take nested effects, refuses it with `PIE-R1004`
-`COLLECTION_ENTRY`.
+a collection with `PIE-R1004` `recovery_collection_not_admitted`, and
+`relay_live`, whose sink would take nested effects, refuses it with `PIE-R1004`
+`relay_collection_not_admitted`.
 Nested IPC remains an internal checked transport, not a public IPC API.
 
 ## Declared-key verification
@@ -1653,8 +1676,8 @@ against the data each time the following condition holds.
   two `NaN` rows are refused, values outside the `finite_float` domain that
   the source already promises.
 - **Refusal.** The first key that finds two equal rows fails the attempt as
-  it opens with `PIE-R2007` (`POSTGRES_SOURCE_UNIQUE`, or
-  `MYSQL_SOURCE_UNIQUE` on `mysql_rows`), before any batch. The
+  it opens with `PIE-R2007` (`source_key_duplicate`), before any
+  batch. The
   [failure](#errors) names the relation and key fields without their values. A check that the 10 second statement limit ends is `PIE-R3002`,
   one that the attempt's deadline ends `PIE-R3001`, and a server error, such
   as a role without `SELECT` on a key column, `PIE-R3003`, as for any
@@ -1728,7 +1751,7 @@ try:
         batches = list(result)
 except AttemptFailed as error:
     assert error.failure.code == "PIE-R2007"
-    assert error.failure.detail == "POSTGRES_SOURCE_UNIQUE"
+    assert error.failure.detail == "source_key_duplicate"
     assert error.failure.relation == ("shop", "customers")
     assert error.failure.key_fields == ("cid",)
     assert error.outcome.primary == error.failure
@@ -1773,7 +1796,8 @@ On the PostgreSQL and MySQL routes one batch holds at most 64 Arrow fields,
 and a collected field counts once for itself and once for each of its child
 fields; `duckdb_arrow` does not make this check. `execute()`, `save`,
 `save_recoverable` and `relay_live` refuse a query whose result needs more
-with `PIE-R1004` (`detail` `LIMIT`) while they prepare it, before any
+with `PIE-R1004` (`detail` `result_width_limit_exceeded`) while they prepare it,
+before any
 workspace access or connection; `compile_query`, `export_bundle` and
 `load_bundle` still accept it.
 
@@ -1904,19 +1928,21 @@ short:
 - **Input.** `access=DuckDBArrowInput(name, table)`, whose `name` is the
   source's key, or a tuple of them, one for each key that the query reads,
   matched by name (a repeated, missing or extra name is `PIE-R1002`
-  `DUCKDB_ARROW_SCHEMA`), and `premise=None`. `DuckDBArrowInput` does no I/O
+  `source_schema_mismatch`), and `premise=None`. `DuckDBArrowInput` does no I/O
   and cannot be copied or pickled. `isolation` is `"stable"`. For a
   verified query without tables use `access=()`. PyArrow is still required.
 - **Capture.** `execute()` copies the selected columns before it returns, so
   a later change of your buffers does not reach the query. It refuses, in
   this order, a table of more than 1,048,576 rows
-  (`DUCKDB_ARROW_CAPTURE_LIMIT`), a column or type that does not fit the
-  compiled source (`DUCKDB_ARROW_SCHEMA`), selected columns of more than
+  (`capture_limit_exceeded`), a column or type that does not fit the
+  compiled source (`source_schema_mismatch`), selected columns of more than
   256 MiB of PyArrow `nbytes` together over all inputs
-  (`DUCKDB_ARROW_CAPTURE_LIMIT`), a null, NaN, infinity, invalid UTF-8 or
-  out-of-domain value (`DUCKDB_ARROW_SCHEMA`) and, when the query aggregates
+  (`capture_limit_exceeded`), a null, NaN, infinity, invalid UTF-8 or
+  out-of-domain value (`source_null_found` for a null in a field without
+  `| None`,
+  else `source_value_out_of_range`) and, when the query aggregates
   JOIN rows, an input that breaks a `unique(...)` key its shape declares
-  (`DUCKDB_ARROW_SCHEMA`), all `PIE-R1002`; a table field that the source
+  (`source_key_duplicate`), all `PIE-R1002`; a table field that the source
   does not read does not count. `0.2.0` and `0.2.1` refuse more than 65,536
   rows or 16 MiB of the whole table, before the schema.
 - **Session.** Each attempt opens its own `:memory:` database, turns off
@@ -1937,7 +1963,8 @@ short:
   a `/` by zero with `float_division_by_zero`. An `add_months` outside
   1000-01-01 to 9999-12-31 fails with `date_out_of_range`
   ([the filters that prevent it](language.md#dates-out-of-range)). The failure's text
-  is that of any `PIE-R3003`, and the hint for an underflow, to compute with
+  is that of
+  any `PIE-R3003`, and the hint for an underflow, to compute with
   `Int` or scale the values, is in the
   [route's arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic). A result
   that does not match the compiled one is
@@ -1957,8 +1984,8 @@ states every rule; in short:
 - **Install.** `pip install "pietto[arrow]"` adds `pyarrow==26.0.1`; the
   route needs no database driver. It runs only on Linux x86-64, whose
   wheel carries the measured build: elsewhere, and with any other SQLite
-  build, `execute()` refuses (`PIE-R2002` `SQLITE_BUILD`) before any file
-  opens.
+  build, `execute()` refuses (`PIE-R2002` `engine_build_mismatch`) before any
+  file opens.
 - **Query.** Use typed VALUES, one `sqlite.table("name")` source or INNER,
   LEFT, RIGHT, FULL or CROSS JOINs of such sources, with `any(...)` over
   such sources, in the forms of
@@ -1997,17 +2024,18 @@ states every rule; in short:
   table's keys used to prove a [sum bound or a unique order](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums).
   A table that an `any(...)` reads is a source the statement reads, checked
   as each one is.
-  A failed check is `PIE-R2007` (`SQLITE_*`
-  details, `SQLITE_SOURCE_UNIQUE` for a duplicate key) or, for the limits,
+  A failed check is `PIE-R2007` (`source_null_found` for a NULL in a field
+  without `| None`, `source_value_out_of_range` for another value outside its
+  domain, `source_key_duplicate` for a duplicate key) or, for the limits,
   `PIE-R3004`; a missing or irregular file is `PIE-R2004`.
 - **Failures.** An error that SQLite raises is `PIE-R2004` before the first
-  read and `PIE-R3003` after it, with the detail `SQLITE_ERRORCODE_<n>` of
-  its extended result code, or `SQLITE_INTEGER_OVERFLOW` for a `sum` past
+  read and `PIE-R3003` after it, with the detail `engine_call_failed:<n>` of
+  its extended result code, or `int_overflow` for a `sum` past
   signed 64 bits, or for a [checked `Float`
   result](spec/sqlite-project-v1.md#checked-float-results) `float_overflow`,
   `float_underflow` or `float_division_by_zero`, and no SQLite message. A
   result value that does not fit
-  its compiled column is `PIE-R3005` `SQLITE_RESULT_CHECK`, in the phase
+  its compiled column is `PIE-R3005` `result_value_mismatch`, in the phase
   `result`, or `query` for a statement that joins sources, which checks
   each row as it reads it. A deadline or `cancel()` interrupts
   the running statement (`PIE-R3001`, `PIE-R3009`); a lock that your writer
@@ -2037,9 +2065,9 @@ states every rule; in short:
   Before it opens a `sqlite_file` input, a workspace's `store.sqlite` or a
   reference sink's `sink.sqlite`, Pietto reads `/proc/self/fd` and refuses
   when another descriptor of the process has that file open (`PIE-R2004`
-  `SQLITE_FILE_IN_PROCESS` on `sqlite_file`, `PIE-R1009`
-  `WORKSPACE_IN_PROCESS` or `SINK_IN_PROCESS` for a workspace or sink); it
-  refuses any such descriptor, not only another SQLite's, since closing any
+  `file_open_conflict` on `sqlite_file`, `PIE-R1009`
+  `workspace_open_conflict` or `sink_open_conflict` for a workspace or sink);
+  it refuses any such descriptor, not only another SQLite's, since closing any
   of them drops the locks just the same. It cannot see a file that your
   code, or another library, opens while a Pietto call has it open (from
   another thread, say), nor a second open while another Pietto call of the
@@ -2069,7 +2097,19 @@ route, cursor API or whole-result materializer.
 - **Explicit context and premise.** `account` and `roles` are not inferred from
   `user`. Each attempt observes its own data and control sessions, requalifies
   its compiled sources, and treats the schemas declaration as an explicit managed
-  deployment premise, not a grant or proof of compliance.
+  deployment premise, not a grant or proof of compliance. They are exactly what
+  `CURRENT_USER()` and `CURRENT_ROLE()` return in the session, such as
+  `reader@%` and `NONE`, or a default role as MySQL quotes it; another value
+  fails the attempt as it opens with `PIE-R3999` `session_account_mismatch`.
+- **SQL mode and tables.** The session's `sql_mode` must be exactly
+  `ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION`, and
+  `sql_quote_show_create` must be on. Pietto does not set them, and MySQL's
+  default `sql_mode` is another one, so start the server with
+  `--sql-mode=ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION`;
+  otherwise every attempt fails as it opens with `PIE-R3999`
+  `session_context_mismatch`. Every table that the query or its views read must
+  exist (`PIE-R3999` `source_catalog_missing`) and use InnoDB (`PIE-R3999`
+  `source_engine_not_admitted`).
 - **Optimizer switches.** The route admits a session with any
   `optimizer_switch`. Each statement that reads your rows, a guard or key check
   too, pins the two switches that a right answer depends on, and so does the SQL
@@ -2079,7 +2119,7 @@ route, cursor API or whole-result materializer.
   statements with its error 3973, and the attempt fails with `PIE-R3003`.
 - **Internal temporary tables.** An attempt whose session has
   `internal_tmp_mem_storage_engine` set to `MEMORY` fails as it opens, before
-  any source is read, with `PIE-R3999` and the detail `MYSQL_NATIVE_CONTEXT`:
+  any source is read, with `PIE-R3999` and the detail `session_context_mismatch`:
   with `MEMORY` tables MySQL 8.4.12 lost rows of a FULL JOIN over a relation
   that it stores, and no hint sets this variable for an account without
   `SESSION_VARIABLES_ADMIN` or `SYSTEM_VARIABLES_ADMIN`. The default `TempTable`
@@ -2106,30 +2146,32 @@ route, cursor API or whole-result materializer.
   ([why](language.md#mysql-project-values-behind-an-outer-join)). Such a
   refusal fails the attempt as it opens: entering the handle that `execute()`
   returns raises `PIE-R2007` with the refusal's word as the detail, such as
-  `MYSQL_VIEW_LEXICAL_CONTEXT` for a view's recorded values,
-  `MYSQL_SOURCE_READ_TIME_GENERATED` for a `VIRTUAL` generated column or
-  `MYSQL_VIEW_COMPUTED_COLUMN` for such a computed column, and `save` and
-  `save_recoverable` end with `terminal` `FAILED`. Reading
+  `view_lexical_context_mismatch` for a view's recorded values,
+  `source_generated_column_not_admitted` for a `VIRTUAL` generated column or
+  `view_computed_column_not_admitted` for such a computed column, and `save`
+  and `save_recoverable` end with `terminal` `FAILED`. Reading
   `SHOW CREATE VIEW` needs MySQL's `SHOW VIEW` privilege on each such view as
   well as `SELECT`: with `SELECT` alone, MySQL refuses it (error `1142`) and
   the attempt fails as it opens with `PIE-R3003` and SQLSTATE `42000`. Pietto
   reads these definitions within fixed bounds that no option changes. Sources
   beyond one of the following fail the attempt the same way with `PIE-R3004`
   and the bound's word as the detail: more than 128 tables and views among the
-  sources and the objects that their views read (`MYSQL_VIEW_OBJECT_LIMIT`),
+  sources and the objects that their views read (`view_object_limit_exceeded`),
   more than 262,144 bytes of their `SHOW CREATE` text
-  (`MYSQL_VIEW_DEFINITION_SIZE`), a view text of more than 32,768 tokens
-  (`MYSQL_VIEW_TOKEN_LIMIT`), more than 1,024 relation references in one view
-  or in all of them (`MYSQL_VIEW_EDGE_LIMIT`), a view's syntax tree beyond the
-  reader's depth or size bound (`MYSQL_VIEW_RESOURCE_LIMIT`), and invocation
+  (`view_definition_limit_exceeded`), a view text of more than 32,768 tokens
+  (`view_token_limit_exceeded`), more than 1,024 relation references in one
+  view
+  or in all of them (`view_edge_limit_exceeded`), a view's syntax tree beyond
+  the
+  reader's depth or size bound (`view_resource_limit_exceeded`), and invocation
   paths through the views beyond its depth or count bound
-  (`MYSQL_VIEW_SECURITY_LIMIT`). Two other bounds of depth are reported with
+  (`view_security_limit_exceeded`). Two other bounds of depth are reported with
   words that also name another refusal, and take that word's code: parentheses
   or expressions in a view's text nested deeper than the reader parses, such
   as more than 48 nested parentheses, are `PIE-R2007` with
-  `MYSQL_VIEW_NESTING`, the word of an unbalanced parenthesis, and a table or
-  view that the reader reaches more than 48 levels below a source is
-  `PIE-R3999` with `MYSQL_VIEW_DEPENDENCY_CYCLE`, the word of a cycle among
+  `view_nesting_limit_exceeded`, the word of an unbalanced parenthesis, and a
+  table or view that the reader reaches more than 48 levels below a source is
+  `PIE-R3999` with `view_cycle_found`, the word of a cycle among
   views. The reader takes the query's sources in contract order, then the
   registry relation of each R2 source input in the same order. It reads each
   view once, on the first path that reaches it, following each view's
@@ -2137,7 +2179,7 @@ route, cursor API or whole-result materializer.
   on a later path. A table or view that only such a later path puts more than
   48 levels below a source, under a view that the reader has already read on a
   shorter path, is bounded only as part of that invocation path, `PIE-R3004`
-  with `MYSQL_VIEW_SECURITY_LIMIT`.
+  with `view_security_limit_exceeded`.
 - **Selected dependency and ambient inputs.** Only `pyarrow==26.0.1` is
   accepted: the MySQL client is built into the wheel, so no
   `mysql-connector-python` is checked or imported (`0.2.3` accepted only
@@ -2414,10 +2456,10 @@ or a successful semantic check alone establishes none of those premises.
 - On both PostgreSQL routes a `Text` result column that reads a source column
   must have the type of its declared
   [storage](project-package.md#text-storages): a `varchar` column declared
-  `pg_text` is refused with `PIE-R3005` (`EXECUTION_METADATA`). The catalog
+  `pg_text` is refused with `PIE-R3005` (`result_metadata_mismatch`). The catalog
   tells a `char(n)` column, whatever the query does with it: one that is not
   declared `pg_char`, or a `pg_char` field over another type or over no column,
-  is refused with `PIE-R2007` (`POSTGRES_SOURCE_COLUMN_TYPE`) before the
+  is refused with `PIE-R2007` (`source_column_type_mismatch`) before the
   statement.
 - A `string_agg` result of PostgreSQL has no declared width. Only the limits
   bound it: a row that needs more than `batch_bytes` fails the attempt with
@@ -2464,7 +2506,7 @@ or a successful semantic check alone establishes none of those premises.
   `0.2.7` by the changed code identity: `load_bundle` refuses such a bundle's
   records with `PIE-R1005`, and every call given such a `job` but
   `inspect_job` refuses it with `PIE-R1009` and `detail`
-  `JOB_COMPATIBILITY`: `save` or `save_recoverable` with that `job`,
+  `job_code_mismatch`: `save` or `save_recoverable` with that `job`,
   `recover`, `retire_generation`, `open_saved_read`, `release_saved_read`,
   `publish_saved_generation` and `verified_export`. The old bytes are
   preserved; use their matching old environment. Pietto supplies no
@@ -2490,11 +2532,13 @@ or a successful semantic check alone establishes none of those premises.
   still lower to the corresponding SQL operations and do not remove this
   boundary. On PostgreSQL, `save_recoverable` and `recover` render the first
   page when they prepare a query and refuse one whose statement contains such
-  a form with PIE-R1004 `REFINEMENT_NATIVE_SQL` (`PUBLIC_R2_STATEMENT_SNAPSHOT`
+  a form with PIE-R1004 `refinement_sql_not_admitted`
+  (`recovery_statement_time_not_admitted`
   for a query that reads `now()`) before any workspace access or connection.
   It is the last of their preparation checks, so a query that another of them
   refuses keeps that refusal, and `recover` makes it before its trust check
-  (`PUBLIC_R2_TRUST`) and only when its restated values and parameters bind;
+  (`recovery_trust_mismatch`) and only when its restated values and parameters
+  bind;
   otherwise the workspace refuses the restatement. On MySQL, an R2 attempt of
   a query that `0.1.11` compiled and whose statement contains such a form
   still fails closed at its first page, with `terminal` `FAILED` and no
@@ -2507,18 +2551,19 @@ or a successful semantic check alone establishes none of those premises.
   `Float` `+`, `-`, `*` and sign of MC's
   [E4 cell](language.md#mysql-float-arithmetic-cell) and of
   [E4B's cells](language.md#mysql-float-wider-cells), with
-  PIE-R1004 `PUBLIC_R2_UNQUALIFIED_FORM` before any workspace access or
+  PIE-R1004 `recovery_form_not_admitted` before any workspace access or
   connection: no native qualification has run R2's refined statement of any
   of them. It is the last R2 check, so a query that another one refuses
-  keeps that refusal: a paired form (`PUBLIC_R2_PAIRED_FORM`), a query that
-  reads `now()` (`PUBLIC_R2_STATEMENT_SNAPSHOT`), an
+  keeps that refusal: a paired form (`recovery_paired_form_not_admitted`), a
+  query that reads `now()` (`recovery_statement_time_not_admitted`), an
   [S07](release-notes-archive.md#float-group-by-keys-in-mysql-projects) `Float` GROUP BY key
   form, an E4B `Float` ORDER BY key or a `distinct` set of `Float` rows
-  (`REFINEMENT_COMPARISON_DOMAIN`) when
-  they prepare it, and, when its
+  (`refinement_comparison_not_admitted`)
+  when they prepare it, and, when its
   values and parameters bind, an
   [S09](release-notes-archive.md#mysql-project-decimal-date-and-timestamp-parameters) `Timestamp`
-  parameter selected as an output (`MEANING_OUTPUT`, as in `save()`).
+  parameter selected as an output (`parameter_output_not_admitted`, as in
+  `save()`).
   `recover` makes the check also when its restated values or parameters
   cannot bind. This check does not apply to ordinary execution, an ordinary
   `save`, bundles or PostgreSQL, and R2 of a MySQL query that `0.1.11`
@@ -2528,8 +2573,8 @@ or a successful semantic check alone establishes none of those premises.
   is an AND-composed part of a WHERE. `save_recoverable` and `recover` refuse
   one under `or` or in a `select` item, one over a let with `capture` lines
   and one whose predicate reads another block with `PIE-R1004`
-  (`REFINEMENT_EXPRESSION_BLOCK_READ`); ordinary execution, an ordinary `save`
-  and bundles accept them.
+  (`refinement_relation_read_not_admitted`); ordinary execution, an ordinary
+  `save` and bundles accept them.
 - `cancel()` asks the route's control owner to cancel a running attempt and
   returns `None`; its `Outcome` keeps the observed cancellation, transaction and
   cleanup facts. A deadline and server-side statement limit remain separate, and

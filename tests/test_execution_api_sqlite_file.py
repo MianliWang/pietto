@@ -158,7 +158,7 @@ def _held_elsewhere(handle: Any) -> bool:
     if not _NATIVE:
         return False
     failure = _failed(handle).failure
-    assert (failure.code, failure.detail) == ("PIE-R2004", "SQLITE_FILE_IN_PROCESS")
+    assert (failure.code, failure.detail) == ("PIE-R2004", "file_open_conflict")
     return True
 
 
@@ -215,8 +215,8 @@ def native(
         try:
             _handle(filtered_query, missing)
         except execution.RequestRejected as error:
-            assert (error.code, error.detail) == ("PIE-R2002", "SQLITE_BUILD")
-            category = "SQLITE_BUILD"
+            assert (error.code, error.detail) == ("PIE-R2002", "engine_build_mismatch")
+            category = "engine_build_mismatch"
     else:
         with closing(sqlite3.connect(":memory:")) as connection:
             category = files.refusal(files.observe(connection))
@@ -226,7 +226,7 @@ def native(
         if declared != "hosted-refusal" and importlib.util.find_spec("pyarrow") is None:
             pytest.skip("PIETTO_NOT_RUN sqlite-native ARROW")
         return
-    assert _refusal(filtered_query, **good) == ("PIE-R2002", "SQLITE_BUILD")
+    assert _refusal(filtered_query, **good) == ("PIE-R2002", "engine_build_mismatch")
     assert not missing.exists()
     pytest.skip(f"the sqlite_file route refuses here: {category}")
 
@@ -297,7 +297,7 @@ def test_sqlite_rejects_zoned_and_out_of_domain_timestamps_before_open(
             query,
             access=execution.SQLiteFileInput(tmp_path / "missing"),
             parameters={"start": date(2024, 2, 29), "end_at": invalid},
-        ) == ("PIE-R1006", "BINDING_PARAMETER:1:Timestamp")
+        ) == ("PIE-R1006", "parameter_value_mismatch:1:Timestamp")
 
 
 @NATIVE
@@ -345,7 +345,10 @@ def test_civil_readback_checks_every_row_even_outside_the_filter(
         failure = _failed(
             _handle(query, path, parameters={"start": leap.date(), "end_at": high})
         ).failure
-        assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_VALUES")
+        assert (failure.code, failure.detail) == (
+            "PIE-R2007",
+            "source_value_out_of_range",
+        )
 
 
 def test_compile_query_compiles_a_sqlite_query(
@@ -577,19 +580,20 @@ def test_an_any_reads_its_checked_source_through_exists(tmp_path: Path) -> None:
     # The table that only an EXISTS reads is checked as each source is.
     planted = _joined_database(tmp_path / "b.db", customers=((1, "a", 2, 0.5),))
     failure = _failed(_handle(query, planted, parameters={})).failure
-    assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_VALUES")
+    assert (failure.code, failure.detail) == ("PIE-R2007", "source_value_out_of_range")
 
 
 @NATIVE
 @pytest.mark.parametrize(
     ("table", "change", "detail"),
     [
-        ("orders", "STRICT", "SQLITE_SOURCE_OBJECT"),
-        ("orders", "ok 2", "SQLITE_SOURCE_VALUES"),
-        ("customers", "STRICT", "SQLITE_SOURCE_OBJECT"),
-        ("customers", "vip 2", "SQLITE_SOURCE_VALUES"),
-        ("customers", "rate", "SQLITE_SOURCE_COLUMNS"),
-        ("customers", "index", "SQLITE_SOURCE_OBJECT"),
+        ("orders", "STRICT", "source_object_mismatch"),
+        ("orders", "ok 2", "source_value_out_of_range"),
+        ("customers", "STRICT", "source_object_mismatch"),
+        ("customers", "vip 2", "source_value_out_of_range"),
+        ("customers", "rate NULL", "source_null_found"),
+        ("customers", "rate", "source_columns_mismatch"),
+        ("customers", "index", "source_object_mismatch"),
     ],
 )
 def test_each_source_of_a_join_passes_every_defence(
@@ -607,6 +611,10 @@ def test_each_source_of_a_join_passes_every_defence(
         orders = _row(ok=2)
     elif (table, change) == ("customers", "vip 2"):
         customers = ((1, "a", 2, 0.5),)
+    elif change == "rate NULL":
+        # The file's column takes a NULL that the contract's field does not.
+        schema = CUSTOMERS.replace("rate REAL NOT NULL", "rate REAL")
+        customers = ((1, "a", 1, None),)
     elif change == "rate":
         schema = CUSTOMERS.replace("rate REAL", "rate INTEGER")
         customers = ((1, "a", 1, 5),)
@@ -740,7 +748,7 @@ def test_a_relative_path_is_refused_once_the_working_directory_is_gone(
     monkeypatch.chdir(gone)
     gone.rmdir()
     relative = {"access": execution.SQLiteFileInput("x.db"), "parameters": ARGUMENTS}
-    assert _refusal(filtered_query, **relative) == ("PIE-R1002", "EXECUTION_ACCESS")
+    assert _refusal(filtered_query, **relative) == ("PIE-R1002", "access_not_admitted")
 
 
 def test_a_float_parameter_is_finite_before_any_file_opens(tmp_path: Path) -> None:
@@ -748,7 +756,7 @@ def test_a_float_parameter_is_finite_before_any_file_opens(tmp_path: Path) -> No
     access = execution.SQLiteFileInput(tmp_path / "absent.db")
     for value in (math.nan, math.inf, -math.inf, 1, True, None):
         refused = _refusal(query, access=access, parameters={"x": value})
-        assert refused == ("PIE-R1006", "BINDING_PARAMETER:0:Float"), value
+        assert refused == ("PIE-R1006", "parameter_value_mismatch:0:Float"), value
     assert not (tmp_path / "absent.db").exists()
 
 
@@ -759,7 +767,7 @@ def test_a_bundle_refuses_a_sqlite_query(
         execution.export_bundle(filtered_query)
     assert (refused.value.code, refused.value.detail) == (
         "PIE-R1004",
-        "SQLITE_BUNDLE_ENTRY",
+        "bundle_dialect_not_admitted",
     )
 
 
@@ -855,7 +863,7 @@ def test_a_path_the_system_does_not_read_as_a_file_is_refused(
     failed = _failed(_handle(filtered_query, f"{tmp_path / 'orders.db'}{suffix}"))
     assert (failed.failure.code, failed.failure.detail) == (
         "PIE-R2004",
-        "SQLITE_FILE_TYPE",
+        "file_type_mismatch",
     )
 
 
@@ -875,7 +883,7 @@ def test_a_lock_held_to_the_deadline_ends_at_the_deadline(
         failed = _failed(handle)
     assert (failed.failure.code, failed.failure.detail) == (
         "PIE-R3001",
-        "SQLITE_ERRORCODE_5",
+        "engine_call_failed:5",
     )
     outcome = handle.outcome
     assert (outcome.end, outcome.transaction, outcome.cleanup) == (
@@ -938,7 +946,7 @@ def _row(**change: object) -> tuple[tuple[object, ...], ...]:
 
 
 R2004, R2007, R3004 = "PIE-R2004", "PIE-R2007", "PIE-R3004"
-INTEGRITY = (R2007, "SQLITE_SOURCE_INTEGRITY")
+INTEGRITY = (R2007, "source_integrity_failed")
 # SCHEMA without STRICT, so `amount` stores text; SCHEMA with `amount` nullable.
 TYPED = SCHEMA.removesuffix(" STRICT")
 NULLABLE = _swap("amount INTEGER NOT NULL", "amount INTEGER")
@@ -970,7 +978,7 @@ def test_a_companion_file_that_sqlite_would_block_on_or_rewrite_is_refused(
         failed = _failed(_handle(filtered_query, path))
     finally:
         timer.cancel()
-    assert (failed.failure.code, failed.failure.detail) == (R2004, "SQLITE_FILE_TYPE")
+    assert (failed.failure.code, failed.failure.detail) == (R2004, "file_type_mismatch")
     assert not other.exists() or other.read_bytes() == b"x" * 80_000
 
 
@@ -1133,7 +1141,7 @@ def test_a_sum_overflow_is_named_by_its_code_and_message(
     failure = failed.failure
     assert (failure.code, failure.detail, failure.phase, failure.cause) == (
         "PIE-R3003",
-        "SQLITE_INTEGER_OVERFLOW",
+        "int_overflow",
         "query",
         "OperationalError",
     )
@@ -1361,7 +1369,7 @@ def test_uuid_bindings_require_a_uuid_before_open(
             uuid_query,
             access=execution.SQLiteFileInput(tmp_path / "missing"),
             parameters={"p": wrong},
-        ) == ("PIE-R1006", "BINDING_PARAMETER:0:UUID")
+        ) == ("PIE-R1006", "parameter_value_mismatch:0:UUID")
 
 
 @NATIVE
@@ -1389,14 +1397,17 @@ def test_uuid_blobs_keep_network_order_and_check_unselected_rows(
         tmp_path / "text", ((1, str(a)),), schema.replace("u BLOB", "u TEXT")
     )
     failure = _failed(_handle(uuid_query, text, parameters={"p": a})).failure
-    assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_COLUMNS")
+    assert (failure.code, failure.detail) == ("PIE-R2007", "source_columns_mismatch")
     for length in (15, 17):
         with closing(sqlite3.connect(path)) as connection:
             connection.execute("DELETE FROM orders WHERE id = 0")
             connection.execute("INSERT INTO orders VALUES (0, ?)", (bytes(length),))
             connection.commit()
         failure = _failed(_handle(uuid_query, path, parameters={"p": a})).failure
-        assert (failure.code, failure.detail) == ("PIE-R2007", "SQLITE_SOURCE_VALUES")
+        assert (failure.code, failure.detail) == (
+            "PIE-R2007",
+            "source_value_out_of_range",
+        )
 
 
 @NATIVE
@@ -1524,7 +1535,7 @@ def test_a_computed_column_that_check_leaves_unknown_delivers_its_null(
 ) -> None:
     # A comparison of the nullable `note` is NULL for order 2, and so are a
     # `not` of one and `0 OR NULL`. Declared non-null, such a column failed
-    # its NULL with PIE-R3005 SQLITE_RESULT_CHECK.
+    # its NULL with PIE-R3005 result_value_mismatch.
     body = (
         "query result:\n    from orders\n    select:\n        id\n"
         '        m = note == "a"\n        n = not (note == "a")\n'
@@ -1571,7 +1582,7 @@ def test_range_proved_arithmetic_runs_on_a_file_that_holds_its_ranges(
     _judged(_handle(summed, path, parameters=None), [(46,)], (("s", "int64", True),))
     past = _database(tmp_path / "past.db", _row(amount=101))
     failure = _failed(_handle(query, past, parameters=None)).failure
-    assert (failure.code, failure.detail) == (R2007, "SQLITE_SOURCE_VALUES")
+    assert (failure.code, failure.detail) == (R2007, "source_value_out_of_range")
 
 
 @NATIVE
@@ -1648,7 +1659,7 @@ def test_ordered_extremes_take_a_row_including_null_and_require_its_key(
     )
     duplicate = _database(tmp_path / "bad", rows + rows[-1:], schema)
     failure = _failed(_handle(query, duplicate, parameters=None)).failure
-    assert failure.detail == "SQLITE_SOURCE_UNIQUE"
+    assert failure.detail == "source_key_duplicate"
 
 
 @NATIVE
@@ -1699,10 +1710,10 @@ def test_literal_relation_keeps_types_and_requires_a_real_file(tmp_path: Path) -
         # A table-free query still checks its result dependency before file I/O.
         assert (failure.code, failure.detail) == (
             "PIE-R2001",
-            "EXECUTION_DEPENDENCY_MISSING",
+            "dependency_missing",
         )
     _pyarrow()
-    assert (failure.code, failure.detail) == (R2004, "SQLITE_FILE_TYPE")
+    assert (failure.code, failure.detail) == (R2004, "file_type_mismatch")
     _database(path, (), "CREATE TABLE unrelated(id INTEGER)")
     _judged(
         _handle(query, path, parameters=None),

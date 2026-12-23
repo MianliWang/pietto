@@ -98,7 +98,7 @@ def test_mysql_closed_values_still_require_a_deployment_premise(
             )
         assert (rejected.value.code, rejected.value.detail) == (
             "PIE-R1002",
-            "MYSQL_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         )
         handle = execution.execute(
             prepared, route="mysql_rows", access=ACCESS, premise=PREMISE
@@ -256,7 +256,7 @@ def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(parameterized
             )
         assert (refused.value.code, refused.value.detail) == (
             "PIE-R1002",
-            "MYSQL_DEPLOYMENT_PREMISE_SCOPE",
+            "premise_scope_mismatch",
         ), value
     handle = execution.execute(
         parameterized,

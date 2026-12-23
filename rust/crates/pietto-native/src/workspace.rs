@@ -206,7 +206,7 @@ pub(crate) fn trusted<T>(
 ) -> Result<T, RequestRejected> {
     match (result, unsupported) {
         (Err(error), Some(raised_error))
-            if error.failure.detail.as_deref() == Some("JOB_COMPATIBILITY") =>
+            if error.failure.detail.as_deref() == Some("job_code_mismatch") =>
         {
             let failure = _errors::workspace_failure(&raised(py, &raised_error));
             Err(RequestRejected::new(failure))

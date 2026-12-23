@@ -13,7 +13,7 @@ use pietto_execution::py::Value;
 use super::test_execution_recovery::declarations;
 use super::{
     access, example, example_with, int, limits, not_opened, op, premise, reaches_workspace,
-    refusal, s, supported,
+    refusal, refused_by_workspace, s, supported,
 };
 
 /// The module's `query` fixture: the example's `active_items` table.
@@ -61,7 +61,7 @@ fn test_save_refuses_wrong_values_before_any_workspace_control_write() {
             "stable",
             &Value::Tuple(vec![s("wrong")])
         )),
-        ("PIE-R1006".to_owned(), "BINDING_SLOTS".to_owned())
+        ("PIE-R1006".to_owned(), "slot_count_mismatch".to_owned())
     );
 }
 
@@ -72,7 +72,7 @@ fn test_save_checks_isolation_before_opening_workspace() {
     reaches_workspace(save_with(&workspace, "stable", &Value::None));
     assert_eq!(
         refusal(save_with(&workspace, "not-an-isolation", &Value::None)),
-        ("PIE-R1002".to_owned(), "EXECUTION_ISOLATION".to_owned())
+        ("PIE-R1002".to_owned(), "isolation_not_admitted".to_owned())
     );
 }
 
@@ -167,9 +167,9 @@ const OPERATIONS: [&str; 3] = ["save", "save_recoverable", "relay_live"];
 fn passes_the_request_checks(result: Result<(), RequestRejected>) {
     let (code, detail) = refusal(result);
     assert!(
-        detail.starts_with("WORKSPACE_")
-            || detail.starts_with("REFERENCE_SINK_")
-            || detail == "PUBLIC_R2_SOURCE_CLOSURE",
+        refused_by_workspace(&detail)
+            || detail.starts_with("sink_")
+            || detail == "recovery_source_closure_mismatch",
         "a valid request stopped at the request checks: {code} {detail}"
     );
 }
@@ -185,29 +185,33 @@ fn test_saved_operations_bind_parameters_before_the_workspace() {
                 repr: "[('low', 5)]".to_owned(),
             },
             "PIE-R1002",
-            "PUBLIC_PARAMETERS_TYPE",
+            "parameters_type_mismatch",
         ),
-        (Value::None, "PIE-R1006", "BINDING_PARAMETERS"),
-        (dict(&[("low", int(5))]), "PIE-R1006", "BINDING_PARAMETERS"),
+        (Value::None, "PIE-R1006", "parameter_names_mismatch"),
+        (
+            dict(&[("low", int(5))]),
+            "PIE-R1006",
+            "parameter_names_mismatch",
+        ),
         (
             dict(&[("low", Value::Bool(true)), ("note", Value::None)]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             dict(&[("low", Value::None), ("note", Value::None)]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             dict(&[("low", int(5)), ("note", int(5))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:1:Text",
+            "parameter_value_mismatch:1:Text",
         ),
         (
             dict(&[("low", int(i64::MAX)), ("note", Value::None)]),
             "PIE-R1004",
-            "BINDING_INVALID",
+            "slot_value_out_of_range",
         ),
     ];
     for operation in OPERATIONS {
@@ -257,7 +261,7 @@ fn test_saved_operations_check_the_ca_file_before_the_workspace() {
                 )),
                 (
                     "PIE-R1002".to_owned(),
-                    "EXECUTION_ACCESS_PROFILE".to_owned()
+                    "access_profile_not_admitted".to_owned()
                 ),
                 "{operation} {route}"
             );
@@ -335,7 +339,7 @@ fn test_recoverable_pages_charge_the_parameter_limit_before_any_workspace() {
                     refused,
                     (
                         "PIE-R1004".to_owned(),
-                        "REFINEMENT_RESOURCE_LIMIT".to_owned()
+                        "refinement_resource_limit_exceeded".to_owned()
                     ),
                     "{call}"
                 );
@@ -465,7 +469,7 @@ fn test_series_rows_save_ordinarily_but_have_no_recovery_coordinates() {
             postgres_request(schemas),
             usize::from(!only),
             "series recovery",
-            "PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS",
+            "recovery_table_function_not_admitted",
         );
     }
 }
@@ -553,14 +557,17 @@ fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
     );
     assert_eq!(
         refusal(got.map(|_| ())),
-        ("PIE-R1002".to_owned(), "PREMISE_VERIFY_KEYS".to_owned())
+        (
+            "PIE-R1002".to_owned(),
+            "premise_verify_not_admitted".to_owned()
+        )
     );
     refused_without_coordinates(
         &query,
         mysql,
         1,
         "values recovery",
-        "PUBLIC_R2_VALUES_COORDINATE_BASIS",
+        "recovery_values_not_admitted",
     );
     for case in ["postgres_join", "postgres_only"] {
         let only = case == "postgres_only";
@@ -582,7 +589,7 @@ fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
             postgres_request(schemas),
             usize::from(!only),
             "values recovery",
-            "PUBLIC_R2_VALUES_COORDINATE_BASIS",
+            "recovery_values_not_admitted",
         );
     }
 }
@@ -1119,7 +1126,10 @@ fn a_package_root_query_reaches_no_saved_route() {
     for result in entries(since(), &valid()) {
         passes_the_request_checks(result);
     }
-    let package = ("PIE-R1004".to_owned(), "PACKAGE_ROOT_ENTRY".to_owned());
+    let package = (
+        "PIE-R1004".to_owned(),
+        "package_root_query_not_admitted".to_owned(),
+    );
     // Parameters that do not bind (the twin's BINDING_PARAMETERS) are checked after it.
     for parameters in [valid(), Value::None, dict(&[("low", int(5))])] {
         for result in entries(&flagged, &parameters) {
@@ -1133,12 +1143,15 @@ fn a_package_root_query_reaches_no_saved_route() {
     for result in entries(&flagged, &list) {
         assert_eq!(
             refusal(result),
-            ("PIE-R1002".to_owned(), "PUBLIC_PARAMETERS_TYPE".to_owned())
+            (
+                "PIE-R1002".to_owned(),
+                "parameters_type_mismatch".to_owned()
+            )
         );
     }
     assert_eq!(
         refusal(recovering(&flagged, "", &valid())),
-        ("PIE-R1002".to_owned(), "ACCEPTANCE_PURPOSE".to_owned())
+        ("PIE-R1002".to_owned(), "purpose_not_admitted".to_owned())
     );
     let mysql = mysql_values_join();
     let saving = |query: &Value, host: &str| {
@@ -1180,7 +1193,7 @@ fn a_package_root_query_reaches_no_saved_route() {
         refusal(saving(&flag(&mysql), "/run/mysqld/mysqld.sock")),
         (
             "PIE-R1002".to_owned(),
-            "EXECUTION_ACCESS_PROFILE".to_owned()
+            "access_profile_not_admitted".to_owned()
         )
     );
 }

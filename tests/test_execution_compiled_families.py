@@ -299,7 +299,11 @@ def test_integer_order_survives_bundle_replay(
     assert len(json.loads(query.emission)["fixed_values"]) == len(slots)
     if target == "mysql" or projection == "id":
         source = json.loads(item["contract"])["sources"][0]
-        _assert_order_unqualified(tmp_path, query, bundle, source)
+        # An alias of a selected value is a column; MySQL refuses the form itself.
+        word = "order_key" if projection == "id" else "form"
+        _assert_order_unqualified(
+            tmp_path, query, bundle, source, f"recovery_{word}_not_admitted"
+        )
 
 
 def test_integer_order_replays_over_an_upstream_distinct(tmp_path):
@@ -643,10 +647,12 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, bundle = _assert_replays(tmp_path, "query", "result", policy)
     source = json.loads(item["contract"])["sources"][0]
-    _assert_order_unqualified(tmp_path, query, bundle, source)
+    _assert_order_unqualified(
+        tmp_path, query, bundle, source, "recovery_form_not_admitted"
+    )
 
 
-def _assert_order_unqualified(tmp_path, query, bundle, source):
+def _assert_order_unqualified(tmp_path, query, bundle, source, word):
     """Both R2 entry points must reject the form before opening the workspace."""
     from pietto import execution
 
@@ -709,10 +715,7 @@ def _assert_order_unqualified(tmp_path, query, bundle, source):
             limits=limits,
         )
     for refusal in (save, restore):
-        assert (refusal.value.code, refusal.value.detail) == (
-            "PIE-R1004",
-            "PUBLIC_R2_UNQUALIFIED_FORM",
-        )
+        assert (refusal.value.code, refusal.value.detail) == ("PIE-R1004", word)
 
 
 def _refusal(bundle, payload):

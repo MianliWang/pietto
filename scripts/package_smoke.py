@@ -1377,7 +1377,7 @@ def _installed_check(wheel: Path, extra: str) -> None:
             raise SmokeFailure("core installation can resolve PyArrow")
         if arrow is not None:
             raise SmokeFailure("missing Arrow dependency was accepted")
-        if refusal != ("PIE-R2001", "ARROW_DEPENDENCY_MISSING"):
+        if refusal != ("PIE-R2001", "pyarrow_missing"):
             raise SmokeFailure("unexpected missing Arrow diagnostic")
     else:
         if arrow is None:

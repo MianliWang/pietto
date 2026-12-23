@@ -589,7 +589,8 @@ impl MySQLExecution {
         self._checkpoint()?;
         let mut s = self.shared.state();
         if s.active.is_some() || s.closed || s.discarded {
-            return Err(exec("MYSQL_OPERATION_LIFETIME"));
+            drop(s);
+            return Err(self._ended("MYSQL_OPERATION_LIFETIME").into());
         }
         s.active = Some(statement);
         Ok(())
@@ -608,10 +609,19 @@ impl MySQLExecution {
         Ok(())
     }
 
+    /// The refusal of a session that is no longer the attempt's: `_checkpoint`'s when the deadline
+    /// or a cancel passed, for the controller sets the flag before it ends the session, else `label`.
+    pub fn _ended(&self, label: &str) -> Raised {
+        match self._checkpoint() {
+            Err(ended) => ended,
+            Ok(()) => crate::_project::project_execution::ExecutionError::new(label).into(),
+        }
+    }
+
     /// py: line 227
     ///
     /// # Errors
-    /// `MYSQL_TRANSACTION_LIFETIME`, the qualification's.
+    /// `_checkpoint`'s, `MYSQL_TRANSACTION_LIFETIME`, the qualification's.
     pub fn _verify_lifetime(&self) -> Result<(), Raised> {
         {
             let connection = self._connection.borrow();
@@ -634,10 +644,8 @@ impl MySQLExecution {
                 || self._transport != transport
                 || self._control_transport.is_none()
             {
-                return Err(crate::_project::project_execution::ExecutionError::new(
-                    "MYSQL_TRANSACTION_LIFETIME",
-                )
-                .into());
+                drop(s);
+                return Err(self._ended("MYSQL_TRANSACTION_LIFETIME"));
             }
         }
         if let Some(qualification) = &self._qualification {
@@ -1117,6 +1125,10 @@ impl MySQLExecution {
                 *batch = Some(payloads.accept(&decoded)?);
                 self._verify()?;
                 self._check_total()?;
+                // EOF says that every row was delivered, so a refused last batch has none.
+                if self.with_statement(|s| s.terminal.is_some())? {
+                    self.set_source("EOF");
+                }
                 return Ok(batch.take());
             }
             self._checkpoint()?;

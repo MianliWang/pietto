@@ -662,7 +662,7 @@ def test_storage_precheck_runs_before_any_gate_and_a_refusal_is_not_a_start(
         assert cwd == REPO_ROOT and check is False
         calls.append(command)
         failed = refused and command == precheck
-        output = "WORKSPACE_PROFILE_FILESYSTEM\n" if failed else ""
+        output = "internal_workspace_profile_filesystem\n" if failed else ""
         return subprocess.CompletedProcess(command, int(failed), output, "")
 
     monkeypatch.setattr(validate, "_storage_precheck", storage_precheck)
@@ -679,7 +679,10 @@ def test_storage_precheck_runs_before_any_gate_and_a_refusal_is_not_a_start(
     assert calls == [precheck]
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "storage pre-check refused (WORKSPACE_PROFILE_FILESYSTEM)" in captured.err
+    assert (
+        "storage pre-check refused (internal_workspace_profile_filesystem)"
+        in captured.err
+    )
 
 
 @pytest.mark.parametrize("declared", ("report", "hosted-refusal", ""))
@@ -767,7 +770,7 @@ def test_storage_declaration_and_precheck_match_the_test_side_contract(
         result = precheck("/dev/shm")
         assert (result.returncode, result.stdout) == (
             1,
-            "WORKSPACE_PROFILE_FILESYSTEM\n",
+            "internal_workspace_profile_filesystem\n",
         )
 
 

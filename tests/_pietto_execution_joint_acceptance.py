@@ -72,10 +72,10 @@ OPERATIONS = ("execute", "save", "save_recoverable", "recover", "relay_live")
 # Where a probe that passed every request check stops: an unopened handle, the
 # workspace that does not exist, or the sink that does not exist.
 REACHED = {
-    "save": ("PIE-R1009", "WORKSPACE_OBJECT"),
-    "save_recoverable": ("PIE-R1009", "WORKSPACE_OBJECT"),
-    "recover": ("PIE-R1009", "WORKSPACE_OBJECT"),
-    "relay_live": ("PIE-R1002", "SINK_IDENTITY"),
+    "save": ("PIE-R1009", "internal_workspace_object"),
+    "save_recoverable": ("PIE-R1009", "internal_workspace_object"),
+    "recover": ("PIE-R1009", "internal_workspace_object"),
+    "relay_live": ("PIE-R1002", "sink_identity_mismatch"),
 }
 RECIPE = ("execute-postgres", "execute-postgres-adbc", "execute-mysql")
 LIMITS = {"batch_rows": 4, "max_rows": 64, "seconds": 60}

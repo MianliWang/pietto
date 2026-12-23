@@ -927,7 +927,7 @@ mod _native {
             ),
             Err(_query::CompileQueryError::RequestRejected(error))
                 if unsupported.is_some()
-                    && error.failure.detail.as_deref() == Some("COMPILED_COMPATIBILITY") =>
+                    && error.failure.detail.as_deref() == Some("code_identity_mismatch") =>
             {
                 request_refusal(
                     py,
@@ -998,10 +998,10 @@ mod _native {
                 if matches!(
                     refusal.failure.detail.as_deref(),
                     Some(
-                        "PUBLIC_PAYLOAD_REQUIRED"
-                            | "PUBLIC_PAYLOAD_TYPE"
-                            | "PUBLIC_TRUST_INPUT_REQUIRED"
-                            | "PUBLIC_TRUST_INPUT_TYPE"
+                        "payload_missing"
+                            | "payload_type_mismatch"
+                            | "trust_input_missing"
+                            | "trust_input_type_mismatch"
                     )
                 ) =>
             {

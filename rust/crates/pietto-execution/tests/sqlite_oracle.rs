@@ -9,6 +9,8 @@
 
 #[path = "common/projects.rs"]
 mod projects;
+#[path = "common/words.rs"]
+mod words;
 
 use std::sync::Arc;
 
@@ -220,7 +222,7 @@ fn sqlite_attempts_match_the_oracle() {
     let unqualified: Vec<Option<String>> = vec![
         Some("PIE-R2002".to_owned()),
         Some("DRIVER_PROFILE".to_owned()),
-        Some("SQLITE_BUILD".to_owned()),
+        Some("engine_build_mismatch".to_owned()),
         None,
         None,
         None,
@@ -268,6 +270,7 @@ fn sqlite_attempts_match_the_oracle() {
     let (mut run_equal, mut run_differ) = (0, Vec::<String>::new());
     for (number, raw) in text.lines().enumerate() {
         let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
+        let line = words::public(line);
         let input = string(get(&line, "input"));
         let query = queries.entry(input.clone()).or_insert_with(|| {
             let args = get(&line, "args");
@@ -757,7 +760,7 @@ mod runs {
     }
 }
 
-/// PIE-R2002 `SQLITE_BUILD` names the wheel's SQLite build, not a driver or PyArrow.
+/// PIE-R2002 `engine_build_mismatch` names the wheel's SQLite build, not a driver or PyArrow.
 #[test]
 fn a_sqlite_build_refusal_names_the_measured_build() {
     use pietto_execution::execution::_errors::failure;
@@ -768,13 +771,13 @@ fn a_sqlite_build_refusal_names_the_measured_build() {
         "PIE-R2002 DRIVER_PROFILE: the SQLite built into this Pietto wheel is not the measured \
          build, SQLite 3.53.1 compiled by gcc-14.2.1 20250110 (Red Hat 14.2.1-11) for Linux x86-64, \
          which a wheel of the release recipe carries; the driver and PyArrow are not involved \
-         (detail=SQLITE_BUILD)"
+         (detail=engine_build_mismatch)"
     );
     // Another detail keeps the code's explanation.
     assert!(
         failure(
             "PIE-R2002",
-            Some("ARROW_DEPENDENCY_VERSION"),
+            Some("pyarrow_version_mismatch"),
             None,
             None,
             None

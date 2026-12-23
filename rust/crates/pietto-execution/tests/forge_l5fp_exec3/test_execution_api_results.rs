@@ -99,7 +99,7 @@ fn test_a_schema_export_failure_is_unchained_handle_misuse() {
         ),
         (
             "PIE-R4004",
-            Some("EXECUTION_DEPENDENCY_MISSING"),
+            Some("dependency_missing"),
             Some("result-schema-attempt")
         )
     );

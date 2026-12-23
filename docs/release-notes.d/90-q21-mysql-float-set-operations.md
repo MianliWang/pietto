@@ -29,6 +29,6 @@ The JSON document of such a statement has new token roles in `ranges`:
 Sets without a `Float`, UNION ALL and every other target keep their SQL.
 
 Such a query compiles, exports and runs as any other. MySQL R2 `save_recoverable`
-and `recover` refuse it with PIE-R1004 (`detail` `PUBLIC_R2_UNQUALIFIED_FORM`, or
-`REFINEMENT_COMPARISON_DOMAIN` for a `distinct` form), as for the other forms that
+and `recover` refuse it with PIE-R1004 (`detail` `recovery_form_not_admitted`, or
+`refinement_comparison_not_admitted` for a `distinct` form), as for the other forms that
 MySQL opened.

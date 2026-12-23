@@ -868,7 +868,7 @@ impl ResultHandle {
                 py,
                 &ExecutionError::HandleMisuse(Arc::new(
                     pietto_execution::execution::_errors::HandleMisuse {
-                        failure: Box::new(refusal),
+                        failure: refusal.raised(),
                         attempt: Some(self.inner.attempt()),
                         outcome: None,
                     },
@@ -1154,7 +1154,7 @@ pub(crate) fn execute<'py>(
     // The local routes compare it right after the binding checks (BindingError
     // COMPILED_COMPATIBILITY); Python computes it there, inside the route's `try`.
     let compared = |error: &pietto_execution::execution::_errors::RequestRejected| {
-        error.failure.detail.as_deref() == Some("COMPILED_COMPATIBILITY")
+        error.failure.detail.as_deref() == Some("code_identity_mismatch")
     };
     match (prepared, unsupported) {
         (Err(error), Some(raised)) if compared(&error) => {

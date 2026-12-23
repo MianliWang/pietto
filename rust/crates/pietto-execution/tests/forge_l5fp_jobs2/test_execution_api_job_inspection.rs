@@ -15,8 +15,8 @@ fn test_inspection_refuses_invalid_public_arguments_before_opening() {
         &s(&format!("job-{}", "0".repeat(32))),
     ));
     for (job, expected) in [
-        (Value::None, ("PIE-R1001", "PUBLIC_JOB_REQUIRED")),
-        (int(1), ("PIE-R1002", "PUBLIC_JOB_TYPE")),
+        (Value::None, ("PIE-R1001", "job_missing")),
+        (int(1), ("PIE-R1002", "job_type_mismatch")),
     ] {
         assert_eq!(
             refusal(inspect_job(&workspace, &job)),
@@ -245,7 +245,7 @@ fn test_inspection_refuses_a_job_revision_change_instead_of_merging_reads() {
     ));
     assert_eq!(
         refusal(inspect_job(&workspace, &s(&job))),
-        ("PIE-R1009".to_owned(), "JOB_REVISION".to_owned())
+        ("PIE-R1009".to_owned(), "internal_job_revision".to_owned())
     );
     assert!(changed.load(std::sync::atomic::Ordering::SeqCst));
 }

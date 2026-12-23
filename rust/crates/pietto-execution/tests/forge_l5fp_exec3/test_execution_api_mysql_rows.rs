@@ -118,7 +118,7 @@ fn test_mysql_host_forms_are_refused_before_the_bridge() {
             run(&query, &access(s(host)), &Value::None),
             (
                 "PIE-R1002".to_owned(),
-                Some("EXECUTION_ACCESS_PROFILE".to_owned())
+                Some("access_profile_not_admitted".to_owned())
             ),
             "{host}"
         );
@@ -149,7 +149,10 @@ fn test_mysql_non_string_host_reaches_private_access_validation() {
     ] {
         assert_eq!(
             run_in("phase66", &query, &access(host.clone()), &parameters),
-            ("PIE-R1002".to_owned(), Some("EXECUTION_ACCESS".to_owned())),
+            (
+                "PIE-R1002".to_owned(),
+                Some("access_not_admitted".to_owned())
+            ),
             "{host:?}"
         );
     }
@@ -176,7 +179,7 @@ fn test_mysql_ambient_refusal_uses_the_existing_public_code() {
         run(&query(), &access(s("mysql.example.test")), &Value::None),
         (
             "PIE-R2003".to_owned(),
-            Some("EXECUTION_AMBIENT_CONNECTION_PROFILE".to_owned())
+            Some("ambient_connection_profile_conflict".to_owned())
         )
     );
 }
@@ -266,7 +269,7 @@ fn test_mysql_refuses_a_relabelled_postgres_values_query_before_connect() {
     ));
     assert_eq!(
         (code.as_str(), detail.as_deref()),
-        ("PIE-R1003", Some("MYSQL_ZERO_SOURCE_ROUTE"))
+        ("PIE-R1003", Some("physical_source_missing"))
     );
     assert!(rejected.attempt.is_none());
 }
@@ -284,11 +287,11 @@ fn test_mysql_route_refuses_each_parameter_input_before_the_owner() {
     let dict = |items: Vec<(Value, Value)>| Value::Dict(items);
     let (low, label) = (s("low"), s("label"));
     for (parameters, code, detail) in [
-        (Value::None, "PIE-R1006", "BINDING_PARAMETERS"),
+        (Value::None, "PIE-R1006", "parameter_names_mismatch"),
         (
             dict(vec![(low.clone(), int(1))]),
             "PIE-R1006",
-            "BINDING_PARAMETERS",
+            "parameter_names_mismatch",
         ),
         (
             dict(vec![
@@ -296,7 +299,7 @@ fn test_mysql_route_refuses_each_parameter_input_before_the_owner() {
                 (label.clone(), Value::None),
             ]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             dict(vec![
@@ -304,12 +307,12 @@ fn test_mysql_route_refuses_each_parameter_input_before_the_owner() {
                 (label.clone(), Value::None),
             ]),
             "PIE-R1006",
-            "BINDING_PARAMETER:0:Int",
+            "parameter_value_mismatch:0:Int",
         ),
         (
             dict(vec![(low.clone(), int(1)), (label.clone(), int(1))]),
             "PIE-R1006",
-            "BINDING_PARAMETER:1:Text",
+            "parameter_value_mismatch:1:Text",
         ),
         (
             dict(vec![
@@ -317,12 +320,12 @@ fn test_mysql_route_refuses_each_parameter_input_before_the_owner() {
                 (label.clone(), Value::None),
             ]),
             "PIE-R1004",
-            "BINDING_INVALID",
+            "slot_value_out_of_range",
         ),
         (
             dict(vec![(int(1), int(1)), (label.clone(), Value::None)]),
             "PIE-R1002",
-            "PUBLIC_PARAMETERS_TYPE",
+            "parameters_type_mismatch",
         ),
     ] {
         assert_eq!(

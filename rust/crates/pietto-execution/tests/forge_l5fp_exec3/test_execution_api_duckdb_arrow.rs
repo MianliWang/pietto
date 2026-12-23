@@ -270,7 +270,7 @@ fn refused(
 fn limit() -> (String, Option<String>) {
     (
         "PIE-R1002".to_owned(),
-        Some("DUCKDB_ARROW_CAPTURE_LIMIT".to_owned()),
+        Some("capture_limit_exceeded".to_owned()),
     )
 }
 
@@ -368,14 +368,14 @@ fn test_check_seven_refuses_a_forged_template_and_another_code_identity() {
     let (code, detail, _) = refusal(run(&Arc::new(copy), &access, &arguments, &supported()));
     assert_eq!(
         (code.as_str(), detail.as_deref()),
-        ("PIE-R1004", Some("BINDING_ARTIFACT"))
+        ("PIE-R1004", Some("internal_binding_artifact"))
     );
     // monkeypatch.setattr(route, "supported_compatibility", lambda: ("another",))
     let another = [CompiledValue::Str("another".to_owned())];
     let (code, detail, _) = refusal(run(&query, &access, &arguments, &another));
     assert_eq!(
         (code.as_str(), detail.as_deref()),
-        ("PIE-R1005", Some("COMPILED_COMPATIBILITY"))
+        ("PIE-R1005", Some("code_identity_mismatch"))
     );
 }
 
@@ -387,8 +387,8 @@ fn test_check_seven_refuses_a_forged_template_and_another_code_identity() {
 #[test]
 fn test_check_twelve_refuses_a_pyarrow_that_is_not_the_pinned_distribution() {
     let query = query("filtered");
-    let missing = ("PIE-R2001", "ARROW_DEPENDENCY_MISSING");
-    let other = ("PIE-R2002", "ARROW_DEPENDENCY_VERSION");
+    let missing = ("PIE-R2001", "pyarrow_missing");
+    let other = ("PIE-R2002", "pyarrow_version_mismatch");
     for (name, word, expected) in [
         ("PYARROW absent", "EXECUTION_DEPENDENCY_MISSING", missing),
         ("PYARROW 0.0.1", "ARROW_DEPENDENCY_VERSION", other),
@@ -428,7 +428,7 @@ fn test_the_capture_refuses_a_copy_that_shares_the_callers_buffers() {
         refusal,
         (
             "PIE-R1999".to_owned(),
-            Some("DUCKDB_ARROW_CAPTURE_COPY".to_owned())
+            Some("capture_copy_failed".to_owned())
         )
     );
 }
@@ -518,7 +518,7 @@ fn test_a_shadowed_or_unowned_duckdb_module_changes_nothing() {
                 failure.failure.code.as_str(),
                 failure.failure.detail.as_deref()
             ),
-            ("PIE-R2001", Some("EXECUTION_DEPENDENCY_MISSING"))
+            ("PIE-R2001", Some("dependency_missing"))
         );
         assert!(calls(&attempt).is_empty());
     }
@@ -932,20 +932,20 @@ mod engine {
             .sum();
         assert_eq!(o.bytes, delivered as i64);
         let mut last = None;
-        for change in [
-            limits(|l| l.max_rows = int(4)),
-            limits(|l| l.batch_bytes = int(8)),
-            limits(|l| {
-                l.batch_rows = int(2);
-                l.max_bytes = int(40);
-            }),
+        for (change, word) in [
+            (limits(|l| l.max_rows = int(4)), "resource_limit_exceeded"),
+            (limits(|l| l.batch_bytes = int(8)), "batch_limit_exceeded"),
+            (
+                limits(|l| {
+                    l.batch_rows = int(2);
+                    l.max_bytes = int(40);
+                }),
+                "resource_limit_exceeded",
+            ),
         ] {
             let (attempt, handle) = projection(&change);
             let failure = failed(&handle);
-            assert_eq!(
-                code(&failure.failure),
-                ("PIE-R3004", Some("EXECUTION_RESOURCE_LIMIT"))
-            );
+            assert_eq!(code(&failure.failure), ("PIE-R3004", Some(word)));
             let o = outcome(&failure);
             assert_eq!(
                 (o.end.as_str(), o.transaction.as_str()),
@@ -1003,7 +1003,7 @@ mod engine {
         let failure = failed(&handle);
         assert_eq!(
             code(&failure.failure),
-            ("PIE-R3005", Some("DUCKDB_RESULT_CHECK"))
+            ("PIE-R3005", Some("result_value_mismatch"))
         );
         assert_eq!(outcome(&failure).batches, 0);
     }
@@ -1440,7 +1440,7 @@ mod engine {
             assert_eq!(calls(&owner), calls_, "{expected:?}");
         };
         type Table = fn() -> &'static [&'static [&'static str]];
-        let profile = ("PIE-R2002", "DUCKDB_DRIVER_PROFILE");
+        let profile = ("PIE-R2002", "driver_profile_mismatch");
         if std::env::var_os(super::super::CHILD).is_some() {
             let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(installed);
             case(
@@ -1463,7 +1463,7 @@ mod engine {
             profile,
             closed.clone(),
         );
-        let context = ("PIE-R2006", "DUCKDB_SESSION_CONTEXT");
+        let context = ("PIE-R2006", "session_setting_mismatch");
         case(
             Some(patch::<Table>("_duckdb.SETTINGS", settings)),
             false,

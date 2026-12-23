@@ -797,7 +797,7 @@ def check_qualified(junit: Path | None) -> None:
 
 def route_build_refused() -> bool:
     """The `sqlite_file` route's own answer, the installed implementation's:
-    execute() refuses PIE-R2002 SQLITE_BUILD off Linux x86-64 or with another
+    execute() refuses PIE-R2002 engine_build_mismatch off Linux x86-64 or with another
     SQLite build, before any file opens; any other refusal is raised."""
     from pietto import execution
 
@@ -819,7 +819,7 @@ def route_build_refused() -> bool:
                 query, route="sqlite_file", access=access, premise=None
             ).close()
         except execution.RequestRejected as refused:
-            if (refused.code, refused.detail) != ("PIE-R2002", "SQLITE_BUILD"):
+            if (refused.code, refused.detail) != ("PIE-R2002", "engine_build_mismatch"):
                 raise
             return True
     return False

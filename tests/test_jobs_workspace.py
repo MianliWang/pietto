@@ -19,7 +19,7 @@ def refuse(root, *, budget_bytes):
         execution.Failure(
             "PIE-R1009",
             "WORKSPACE_REFUSED",
-            "WORKSPACE_PROFILE_SQLITE",
+            "workspace_engine_mismatch",
             cause="JobStoreError",
         )
     )
@@ -68,13 +68,13 @@ def test_storage_class_decides_what_an_observed_refusal_does(
     elif declared == "qualified":
         with pytest.raises(
             pytest.fail.Exception,
-            match="^PIETTO_STORAGE_REQUIRED WORKSPACE_PROFILE_SQLITE$",
+            match="^PIETTO_STORAGE_REQUIRED workspace_engine_mismatch$",
         ):
             probe.qualified(tmp_path)
     else:
         with pytest.raises(
             pytest.skip.Exception,
-            match="^PIETTO_NOT_RUN storage-positive WORKSPACE_PROFILE_SQLITE$",
+            match="^PIETTO_NOT_RUN storage-positive workspace_engine_mismatch$",
         ):
             probe.qualified(tmp_path)
     assert not (tmp_path / "refused-workspace").exists()
@@ -94,7 +94,7 @@ def test_probe_import_and_hosted_refusal_do_not_import_pytest(tmp_path):
         "from pietto import execution\n"
         "def refuse(root, *, budget_bytes):\n"
         "    raise execution.RequestRejected(execution.Failure(\n"
-        "        'PIE-R1009', 'WORKSPACE_REFUSED', 'WORKSPACE_PROFILE_SQLITE'))\n"
+        "        'PIE-R1009', 'WORKSPACE_REFUSED', 'workspace_engine_mismatch'))\n"
         "execution.create_workspace = refuse\n"
         "assert probe.qualified(sys.argv[2]) is False\n"
         "assert 'pytest' not in sys.modules\n"
@@ -142,7 +142,7 @@ def test_job_lookups_load_no_arrow_and_no_driver(tmp_path):
         timeout=120,
         check=True,
     )
-    assert json.loads(done.stdout) == ["JOB_UNKNOWN", None, []]
+    assert json.loads(done.stdout) == ["internal_job_unknown", None, []]
 
 
 # Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.

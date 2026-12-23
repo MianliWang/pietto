@@ -89,7 +89,7 @@ nor tested: a result that fails the comparison of step 6 in
 [Errors](#errors) is refused with the fix to install the pinned versions, and
 a change that the comparison does not cover goes unnoticed. PyArrow must
 still be `pyarrow==26.0.1`, which `pietto[arrow]` installs: the Arrow routes
-refuse another version with `PIE-R2002` `ARROW_DEPENDENCY_VERSION` (see
+refuse another version with `PIE-R2002` `pyarrow_version_mismatch` (see
 [Install](execution.md#install) in the execution guide).
 
 ## An Arrow table through DuckDB

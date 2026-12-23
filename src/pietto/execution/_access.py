@@ -79,9 +79,9 @@ class PostgresDeploymentPremise:
     that joins sources and aggregates checks every declared ``unique(...)``
     key of each source it reads under Pietto's ``==``, in its own READ ONLY
     transaction as it opens, before any statement or batch; two equal rows
-    fail it with PIE-R2007 (``POSTGRES_SOURCE_UNIQUE``). A value that is not
+    fail it with PIE-R2007 (``source_key_duplicate``). A value that is not
     exactly a bool is PIE-R1002, and save(), save_recoverable(), recover()
-    and relay_live() refuse ``True`` (PIE-R1002 ``PREMISE_VERIFY_KEYS``).
+    and relay_live() refuse ``True`` (PIE-R1002 ``premise_verify_not_admitted``).
 
     Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED
     """
@@ -152,9 +152,9 @@ class MySQLDeploymentPremise:
     that joins sources and aggregates checks every declared ``unique(...)``
     key of each source it reads under Pietto's ``==``, in its own READ ONLY
     transaction as it opens, before any statement or batch; two equal rows
-    fail it with PIE-R2007 (``MYSQL_SOURCE_UNIQUE``). A value that is not
+    fail it with PIE-R2007 (``source_key_duplicate``). A value that is not
     exactly a bool is PIE-R1002, and save(), save_recoverable(), recover()
-    and relay_live() refuse ``True`` (PIE-R1002 ``PREMISE_VERIFY_KEYS``).
+    and relay_live() refuse ``True`` (PIE-R1002 ``premise_verify_not_admitted``).
 
     Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED
     """

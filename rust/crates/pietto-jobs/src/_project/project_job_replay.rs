@@ -263,10 +263,11 @@ pub fn accept_saved_read(
         }
         _ => return Err(JobError::store("ACCEPTANCE_PURPOSE")),
     };
-    if !(1..=MAX_ACCEPTANCE_SECONDS).contains(&seconds)
-        || !(1..=chunks::MAX_ROWS).contains(&batch_rows)
-    {
+    if !(1..=MAX_ACCEPTANCE_SECONDS).contains(&seconds) {
         return Err(JobError::store("ACCEPTANCE_BOUND"));
+    }
+    if !(1..=chunks::MAX_ROWS).contains(&batch_rows) {
+        return Err(JobError::store("ACCEPTANCE_BATCH_ROWS"));
     }
     let (template, binding, stored_route) = stored_binding(
         workspace,

@@ -250,8 +250,8 @@ def test_only_postgresql_refuses_a_text_value_with_nul(tmp_path, target):
         return
     inputs = dict(premise=execution.PostgresDeploymentPremise((schema, "pg_catalog")))
     for values, label, detail in (
-        (("a\0b",), "a", "BINDING_VALUE:0:Text"),
-        (("a",), "a\0b", "BINDING_PARAMETER:0:Text"),
+        (("a\0b",), "a", "slot_value_mismatch:0:Text"),
+        (("a",), "a\0b", "parameter_value_mismatch:0:Text"),
     ):
         assert refused(
             run, query, values=values, parameters={"label": label}, **inputs
@@ -270,7 +270,7 @@ def test_change_cannot_be_compiled_as_an_executable_query(tmp_path):
     assert json.loads(after.emission)["sql"] == json.loads(before.emission)["sql"]
     assert refused(compiled, project, kind="change") == (
         "PIE-R1002",
-        "PUBLIC_COMPILE_ARGUMENT",
+        "compile_argument_mismatch",
     )
     with pytest.raises(execution.CompileRejected):
         execution.compile_query(

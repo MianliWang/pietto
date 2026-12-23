@@ -61,10 +61,10 @@ AMBIENT = (
     "OPENSSL_MODULES",
 )
 REFUSALS = {
-    "premise_none": ["PIE-R1001", "PUBLIC_PREMISE_REQUIRED", False],
-    "route_unknown": ["PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE", False],
-    "socket_host": ["PIE-R1002", "EXECUTION_ACCESS_PROFILE", False],
-    "sql_text": ["PIE-R1002", "PUBLIC_QUERY_TYPE", False],
+    "premise_none": ["PIE-R1001", "premise_missing", False],
+    "route_unknown": ["PIE-R1003", "route_not_admitted", False],
+    "socket_host": ["PIE-R1002", "access_profile_not_admitted", False],
+    "sql_text": ["PIE-R1002", "query_type_mismatch", False],
 }
 ROLES = ("pietto_cleartext", "pietto_md5", "pietto_trust")
 # The interpreter the docs name for the witness.
@@ -120,23 +120,23 @@ BUNDLE_REFUSALS = {
         False,
         False,
     ],
-    "pin_none": ["PIE-R1001", "PUBLIC_TRUST_INPUT_REQUIRED", False, False],
-    "bundle_as_pin": ["PIE-R1002", "PUBLIC_TRUST_INPUT_TYPE", False, False],
-    "upper_pin": ["PIE-R1002", "PUBLIC_TRUST_INPUT_TYPE", False, False],
-    "payload_text": ["PIE-R1002", "PUBLIC_PAYLOAD_TYPE", False, False],
-    "payload_bytearray": ["PIE-R1002", "PUBLIC_PAYLOAD_TYPE", False, False],
+    "pin_none": ["PIE-R1001", "trust_input_missing", False, False],
+    "bundle_as_pin": ["PIE-R1002", "trust_input_type_mismatch", False, False],
+    "upper_pin": ["PIE-R1002", "trust_input_type_mismatch", False, False],
+    "payload_text": ["PIE-R1002", "payload_type_mismatch", False, False],
+    "payload_bytearray": ["PIE-R1002", "payload_type_mismatch", False, False],
     "payload_empty": ["PIE-R1002", "bundle_size_out_of_range", False, False],
-    "export_bytes": ["PIE-R1002", "PUBLIC_QUERY_TYPE", False, False],
-    "value_bool": ["PIE-R1006", "BINDING_VALUE:0:Int", False, False],
-    "value_count": ["PIE-R1006", "BINDING_SLOTS", False, False],
-    "values_list": ["PIE-R1002", "PUBLIC_VALUES_TYPE", False, False],
+    "export_bytes": ["PIE-R1002", "query_type_mismatch", False, False],
+    "value_bool": ["PIE-R1006", "slot_value_mismatch:0:Int", False, False],
+    "value_count": ["PIE-R1006", "slot_count_mismatch", False, False],
+    "values_list": ["PIE-R1002", "values_type_mismatch", False, False],
 }
 # Worker 2 of the code change, on its copied and then changed package.
 CODE_CHANGE = {
     "old_records": ["PIE-R1005", "accepted_compatibility_mismatch", False, False],
     "relabeled": ["PIE-R1008", "bundle_compatibility_mismatch", False, False],
-    "execute_live": ["PIE-R1005", "COMPILED_COMPATIBILITY", False, False],
-    "execute_loaded": ["PIE-R1005", "COMPILED_COMPATIBILITY", False, False],
+    "execute_live": ["PIE-R1005", "code_identity_mismatch", False, False],
+    "execute_loaded": ["PIE-R1005", "code_identity_mismatch", False, False],
     "records_after_change": [
         "PIE-R1005",
         "accepted_compatibility_mismatch",
@@ -252,7 +252,7 @@ def check_consumer_cases(cases: Any) -> None:
         value = refused(
             ambient[name],
             "PIE-R2003",
-            "EXECUTION_AMBIENT_CONNECTION_PROFILE",
+            "ambient_connection_profile_conflict",
             "AMBIENT_" + name,
         )
         need(value.get("after_open") == [], "AMBIENT_LOADED_DRIVER")
@@ -271,7 +271,7 @@ def check_consumer_cases(cases: Any) -> None:
         if arrow:
             value = refused(record, "PIE-R2004", None, reason, connected=True)
         else:
-            value = refused(record, "PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", reason)
+            value = refused(record, "PIE-R2001", "dependency_missing", reason)
         loaded = ["pyarrow"] if arrow else []
         need(value.get("after_open") == loaded, reason + "_LOADED")
         need(value.get("psycopg_file") is None, reason + "_IMPORTED")
@@ -356,7 +356,7 @@ def check_consumer(report: Any) -> Any:
     core = refused(
         report.get("core"),
         "PIE-R2001",
-        "EXECUTION_DEPENDENCY_MISSING",
+        "dependency_missing",
         "CORE_FALLBACK",
     )
     need(core.get("after_open") == [], "CORE_LOADED_DRIVER")
@@ -365,7 +365,7 @@ def check_consumer(report: Any) -> Any:
     refused_schema = schema.get("schema") or {}
     need(
         (refused_schema.get("code"), refused_schema.get("detail"))
-        == ("PIE-R4004", "EXECUTION_DEPENDENCY_MISSING"),
+        == ("PIE-R4004", "dependency_missing"),
         "CORE_SCHEMA",
     )
     need(
@@ -391,7 +391,7 @@ def check_consumer(report: Any) -> Any:
     bundle = refused(
         report.get("core_bundle"),
         "PIE-R2001",
-        "EXECUTION_DEPENDENCY_MISSING",
+        "dependency_missing",
         "CORE_BUNDLE_FALLBACK",
     )
     need(bundle.get("origin") == "bundle", "CORE_BUNDLE_FALLBACK")
@@ -405,7 +405,7 @@ def check_mysql(report: Any) -> Any:
     core = result(report.get("core"), "MYSQL_CORE")
     need(core.get("before") == [], "MYSQL_CORE_IMPORT")
     need(
-        core.get("open") == ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", False],
+        core.get("open") == ["PIE-R2001", "dependency_missing", False],
         "MYSQL_CORE",
     )
     need(core.get("after") == [], "MYSQL_CORE_IMPORT")
@@ -421,7 +421,7 @@ def check_mysql(report: Any) -> Any:
         need(value.get("before") == [], "MYSQL_AMBIENT_IMPORT")
         need(
             value.get("request")
-            == ["PIE-R2003", "EXECUTION_AMBIENT_CONNECTION_PROFILE", False],
+            == ["PIE-R2003", "ambient_connection_profile_conflict", False],
             "MYSQL_AMBIENT_" + name,
         )
         need(value.get("after") == [], "MYSQL_AMBIENT_IMPORT")
@@ -439,7 +439,7 @@ def check_postgres_adbc(report: Any) -> Any:
     core = result(report.get("core"), "ADBC_CORE")
     need(core.get("before") == [], "ADBC_CORE_IMPORT")
     need(
-        core.get("open") == ["PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", False],
+        core.get("open") == ["PIE-R2001", "dependency_missing", False],
         "ADBC_CORE",
     )
     need(core.get("after") == [], "ADBC_CORE_IMPORT")
@@ -455,14 +455,14 @@ def check_postgres_adbc(report: Any) -> Any:
         need(value.get("before") == [], "ADBC_AMBIENT_IMPORT")
         need(
             value.get("request")
-            == ["PIE-R2003", "EXECUTION_AMBIENT_CONNECTION_PROFILE", False],
+            == ["PIE-R2003", "ambient_connection_profile_conflict", False],
             "ADBC_AMBIENT_" + name,
         )
         need(value.get("after") == [], "ADBC_AMBIENT_IMPORT")
     shadow = result(report.get("shadow"), "ADBC_SHADOW")
     need(shadow.get("before") == [], "ADBC_SHADOW_IMPORT")
     need(
-        shadow.get("open") == ["PIE-R2002", "POSTGRES_ADBC_DRIVER_PROFILE", False],
+        shadow.get("open") == ["PIE-R2002", "driver_profile_mismatch", False],
         "ADBC_SHADOW",
     )
     # The driver package is found, never imported (l5depsdrop): the shadowing
@@ -945,7 +945,7 @@ def check_steps(steps: Any) -> None:
     value = by["refused_value"]
     need(
         (value.get("code"), value.get("detail"), value.get("attempt"))
-        == ("PIE-R1006", "BINDING_VALUE:0:Int", None)
+        == ("PIE-R1006", "slot_value_mismatch:0:Int", None)
         and "outcome" not in value,
         "BUNDLE_STEPS_REFUSED_VALUE",
     )
@@ -1507,7 +1507,7 @@ def check_manual_cancel(record: Any) -> None:
 # PC2.02: each route that exports or saves a record refuses a schema-4 package
 # root's query: [code, detail, password shown, chained].
 PACKAGE_ROOT_REFUSALS = {
-    name: ["PIE-R1004", "PACKAGE_ROOT_ENTRY", False, False]
+    name: ["PIE-R1004", "package_root_query_not_admitted", False, False]
     for name in ("export_bundle", "save", "save_recoverable", "recover", "relay_live")
 }
 
@@ -1653,10 +1653,10 @@ def check_postgres(report: Any) -> Any:
         )
         == (
             "PIE-R3004",
-            "POSTGRES_SOURCE_RESOURCE_LIMIT",
+            "collection_limit_exceeded",
             [
                 "PIE-R3004",
-                "POSTGRES_SOURCE_RESOURCE_LIMIT",
+                "collection_limit_exceeded",
                 "admission",
                 None,
                 "ExecutionError",
@@ -1714,7 +1714,7 @@ def check_postgres(report: Any) -> Any:
         nested_refused.get("schema") == NESTED_SCHEMA
         and nested_refused.get("opened") is not True
         and (nested_refused.get("code"), nested_refused.get("detail"))
-        == ("PIE-R3004", "POSTGRES_SOURCE_RESOURCE_LIMIT")
+        == ("PIE-R3004", "collection_limit_exceeded")
         and nested_refused.get("shown") is False
         and nested_refused.get("chained") is False
         and (
@@ -1771,7 +1771,8 @@ def check_postgres(report: Any) -> Any:
     )
     check = result(report.get("result_check"), "RESULT_CHECK")
     need(
-        (check.get("code"), check.get("detail")) == ("PIE-R3005", "VALUE_DOMAIN"),
+        (check.get("code"), check.get("detail"))
+        == ("PIE-R3005", "result_value_out_of_range"),
         "RESULT_CHECK",
     )
     outcome = outcome_of(check, "RESULT_CHECK")
@@ -2142,7 +2143,7 @@ def check_postgres_adbc_native(report: Any) -> Any:
         need(
             value.get("after_import") == []
             and (value.get("code"), value.get("detail"))
-            == ("PIE-R2003", "EXECUTION_AMBIENT_CONNECTION_PROFILE")
+            == ("PIE-R2003", "ambient_connection_profile_conflict")
             and value.get("shown") is False
             and value.get("chained") is False
             and value.get("after_open") == []

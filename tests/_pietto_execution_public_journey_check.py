@@ -138,7 +138,7 @@ def preflight_refusals(execution: Any, inputs: Inputs) -> None:
             limits=inputs.limits,
             values=inputs.values,
         ),
-        "PUBLIC_ROUTE_UNAVAILABLE",
+        "route_dialect_mismatch",
     )
     bundle = execution.export_bundle(inputs.query)
     _refused(
@@ -154,7 +154,7 @@ def preflight_refusals(execution: Any, inputs: Inputs) -> None:
         lambda: execution.open_workspace(
             inputs.workspace.root, expected_identity="ws-" + "0" * 32
         ),
-        "WORKSPACE_IDENTITY",
+        "internal_workspace_identity",
     )
     _refused(
         lambda: execution.save(
@@ -167,7 +167,7 @@ def preflight_refusals(execution: Any, inputs: Inputs) -> None:
             limits=inputs.limits,
             values=inputs.values,
         ),
-        "PUBLIC_PREMISE_REQUIRED",
+        "premise_missing",
     )
 
 
@@ -416,7 +416,7 @@ def recoverable(
             seconds=int(recovery_limits.seconds),
             values=inputs.values,
         ),
-        "PUBLIC_R2_TRUST",
+        "recovery_trust_mismatch",
     )
     operation = execution.new_operation()
     recovered = execution.recover(

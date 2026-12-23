@@ -27,6 +27,7 @@ arrow-data = { version = "=60.2.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
 indexmap = "=2.14.2"
 pietto-drivers = { path = "../pietto-drivers", default-features = false, features = ["sqlite"] }
+pietto-diag = { path = "../pietto-diag" }
 pietto-exec = { path = "../pietto-exec" }
 pietto-ast = { path = "../pietto-ast" }
 pietto-emit = { path = "../pietto-emit" }

@@ -257,12 +257,8 @@ fn verify(
 
 #[track_caller]
 fn resource_limit(result: Result<(), Raised>) {
-    let raised = result.expect_err("POSTGRES_SOURCE_RESOURCE_LIMIT");
-    check_raised(
-        &raised,
-        &["ExecutionError"],
-        "POSTGRES_SOURCE_RESOURCE_LIMIT",
-    );
+    let raised = result.expect_err("COLLECTION_RESOURCE_LIMIT");
+    check_raised(&raised, &["ExecutionError"], "COLLECTION_RESOURCE_LIMIT");
 }
 
 /// `_bounded_receipt(output, answers)`: a preflight that verifies on its own connection.
@@ -363,8 +359,8 @@ fn test_collection_preflight_refuses_encoding_or_bounded_sentinel() {
     let request = request_of(&artifact, output_of(&artifact));
     for (answers, expected, expected_calls) in [
         (vec![Answer::Text("LATIN1")], "POSTGRES_SOURCE_ENCODING", 1),
-        (utf8_then(&[65]), "POSTGRES_SOURCE_RESOURCE_LIMIT", 2),
-        (utf8_then(&[4, 3, 257]), "POSTGRES_SOURCE_RESOURCE_LIMIT", 4),
+        (utf8_then(&[65]), "COLLECTION_RESOURCE_LIMIT", 2),
+        (utf8_then(&[4, 3, 257]), "COLLECTION_RESOURCE_LIMIT", 4),
     ] {
         let connection = ConnectionIdentity::fresh();
         let qualification = qualification(&request);

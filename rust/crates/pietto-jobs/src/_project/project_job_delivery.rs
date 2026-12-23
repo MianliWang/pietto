@@ -547,7 +547,7 @@ pub fn accept_window(
     _purpose(purpose)?;
     _seconds(seconds)?;
     if !(1..=chunks::MAX_ROWS).contains(&batch_rows) {
-        return Err(JobError::store("ACCEPTANCE_BOUND"));
+        return Err(JobError::store("ACCEPTANCE_BATCH_ROWS"));
     }
     let (accepted_at, deadline) = (_wall(), _monotonic() + seconds as f64);
     let (template, binding, stored_route) = stored_binding(

@@ -2347,7 +2347,7 @@ def test_qualified_sqlite_build_is_the_installed_routes_answer(monkeypatch):
     monkeypatch.setattr(execution, "SQLiteFileInput", lambda path: given(""))
     with pytest.raises(execution.RequestRejected) as refused:
         ci.route_build_refused()
-    assert refused.value.detail == "EXECUTION_ACCESS"
+    assert refused.value.detail == "access_not_admitted"
 
 
 def test_independent_universe_rejects_classifier_created_overlap(monkeypatch):

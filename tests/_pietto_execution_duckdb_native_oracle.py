@@ -96,50 +96,50 @@ READ_BACK = (
 EXTENSIONS = ["core_functions", "icu", "json", "parquet"]
 # C02a's 25 pairs (section 4, C02a), in order.
 C02A_SEEN = [
-    ["PIE-R1001", "PUBLIC_QUERY_REQUIRED"],
-    ["PIE-R1002", "PUBLIC_QUERY_TYPE"],
-    ["PIE-R1001", "PUBLIC_ROUTE_REQUIRED"],
-    ["PIE-R1002", "PUBLIC_ROUTE_TYPE"],
-    ["PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"],
-    ["PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"],
-    ["PIE-R1001", "PUBLIC_ACCESS_REQUIRED"],
-    ["PIE-R1002", "PUBLIC_ACCESS_TYPE"],
-    ["PIE-R1002", "PUBLIC_PREMISE_TYPE"],
-    ["PIE-R1001", "PUBLIC_LIMITS_REQUIRED"],
-    ["PIE-R1002", "PUBLIC_LIMITS_TYPE"],
-    ["PIE-R1001", "PUBLIC_ISOLATION_REQUIRED"],
-    ["PIE-R1002", "PUBLIC_VALUES_TYPE"],
-    ["PIE-R1002", "PUBLIC_PARAMETERS_TYPE"],
-    ["PIE-R1006", "BINDING_SLOTS"],
-    ["PIE-R1006", "BINDING_PARAMETERS"],
-    ["PIE-R1006", "BINDING_PARAMETERS"],
-    ["PIE-R1006", "BINDING_PARAMETER:0:Int"],
-    ["PIE-R1006", "BINDING_PARAMETER:0:Int"],
-    ["PIE-R1006", "BINDING_PARAMETER:0:Int"],
-    ["PIE-R1002", "EXECUTION_ACCESS"],
-    ["PIE-R1002", "EXECUTION_ACCESS"],
-    ["PIE-R1002", "EXECUTION_ACCESS"],
-    ["PIE-R1002", "PUBLIC_VALUES_TYPE"],
-    ["PIE-R1006", "BINDING_SLOTS"],
+    ["PIE-R1001", "query_missing"],
+    ["PIE-R1002", "query_type_mismatch"],
+    ["PIE-R1001", "route_missing"],
+    ["PIE-R1002", "route_type_mismatch"],
+    ["PIE-R1003", "route_dialect_mismatch"],
+    ["PIE-R1003", "route_not_admitted"],
+    ["PIE-R1001", "access_missing"],
+    ["PIE-R1002", "access_type_mismatch"],
+    ["PIE-R1002", "premise_type_mismatch"],
+    ["PIE-R1001", "limits_missing"],
+    ["PIE-R1002", "limits_type_mismatch"],
+    ["PIE-R1001", "isolation_missing"],
+    ["PIE-R1002", "values_type_mismatch"],
+    ["PIE-R1002", "parameters_type_mismatch"],
+    ["PIE-R1006", "slot_count_mismatch"],
+    ["PIE-R1006", "parameter_names_mismatch"],
+    ["PIE-R1006", "parameter_names_mismatch"],
+    ["PIE-R1006", "parameter_value_mismatch:0:Int"],
+    ["PIE-R1006", "parameter_value_mismatch:0:Int"],
+    ["PIE-R1006", "parameter_value_mismatch:0:Int"],
+    ["PIE-R1002", "access_not_admitted"],
+    ["PIE-R1002", "access_not_admitted"],
+    ["PIE-R1002", "access_not_admitted"],
+    ["PIE-R1002", "values_type_mismatch"],
+    ["PIE-R1006", "slot_count_mismatch"],
     # v7: a list and a tuple holding another type are not the route's
     # access; an empty tuple names no input (check 9).
-    ["PIE-R1002", "PUBLIC_ACCESS_TYPE"],
-    ["PIE-R1002", "PUBLIC_ACCESS_TYPE"],
-    ["PIE-R1002", "DUCKDB_ARROW_SCHEMA"],
+    ["PIE-R1002", "access_type_mismatch"],
+    ["PIE-R1002", "access_type_mismatch"],
+    ["PIE-R1002", "source_schema_mismatch"],
 ]
 C02B_SEEN = [
     ["RequestRejected", "PIE-R1002", detail]
     for detail in (
-        "DUCKDB_ARROW_SCHEMA",
-        "DUCKDB_ARROW_SCHEMA",
-        "EXECUTION_ISOLATION",
-        "EXECUTION_ISOLATION",
-        "EXECUTION_LIMITS",
-        "EXECUTION_LIMITS",
-        "DUCKDB_ARROW_SCHEMA",
-        "DUCKDB_ARROW_SCHEMA",
-        "EXECUTION_ISOLATION",
-        "EXECUTION_LIMITS",
+        "source_schema_mismatch",
+        "source_schema_mismatch",
+        "isolation_not_admitted",
+        "isolation_not_admitted",
+        "limits_not_admitted",
+        "limits_not_admitted",
+        "source_schema_mismatch",
+        "source_schema_mismatch",
+        "isolation_not_admitted",
+        "limits_not_admitted",
     )
 ]
 IDENTITY = {
@@ -230,7 +230,7 @@ def _c08():
 def _c11():
     deadline_query = failed("PIE-R3001", None, "query")
     cancelled = failed("PIE-R3009", None, None)
-    session = failed("PIE-R2006", "DUCKDB_SESSION_CONTEXT", "session")
+    session = failed("PIE-R2006", "session_setting_mismatch", "session")
     lived = OPENED + ENDED
     return {
         "L1": {"raised": None, "O": outcome("NOT_STARTED", "NOT_STARTED"), "calls": []},
@@ -271,7 +271,7 @@ def _c11():
         },
         "L7": {
             "raised": failed(
-                "PIE-R3001", "EXECUTION_DEADLINE", "query", "TimeoutError"
+                "PIE-R3001", "deadline_limit_exceeded", "query", "TimeoutError"
             ),
             "O": outcome("DEADLINE", "UNKNOWN", True, True, late=True),
             "calls": {"$interrupted": [OPENED, ENDED]},
@@ -314,13 +314,13 @@ def _c11():
         },
         "L11b": {
             "raised": failed(
-                "PIE-R3005", "DUCKDB_RESULT_CHECK", "result", "ResultError"
+                "PIE-R3005", "result_value_mismatch", "result", "ResultError"
             ),
             "O": outcome("FAILED", "UNKNOWN"),
             "calls": lived,
         },
         "L12": {
-            "raised": failed("PIE-R3004", "EXECUTION_RESOURCE_LIMIT", "delivery"),
+            "raised": failed("PIE-R3004", "resource_limit_exceeded", "delivery"),
             "O": outcome("FAILED", "UNKNOWN"),
             "calls": lived,
         },
@@ -993,13 +993,13 @@ def _refusal(cell, sub, spec):
 
 
 BINDING = {
-    "date as datetime": "BINDING_PARAMETER:1:Date",
-    "zoned timestamp": "BINDING_PARAMETER:0:Timestamp",
-    "timestamp past the end": "BINDING_PARAMETER:0:Timestamp",
-    "decimal scale": "BINDING_PARAMETER:2:Decimal",
-    "decimal nan": "BINDING_PARAMETER:2:Decimal",
-    "inf parameter": "BINDING_PARAMETER:0:Float",
-    "nan parameter": "BINDING_PARAMETER:0:Float",
+    "date as datetime": "parameter_value_mismatch:1:Date",
+    "zoned timestamp": "parameter_value_mismatch:0:Timestamp",
+    "timestamp past the end": "parameter_value_mismatch:0:Timestamp",
+    "decimal scale": "parameter_value_mismatch:2:Decimal",
+    "decimal nan": "parameter_value_mismatch:2:Decimal",
+    "inf parameter": "parameter_value_mismatch:0:Float",
+    "nan parameter": "parameter_value_mismatch:0:Float",
 }
 
 
@@ -1015,7 +1015,7 @@ def _t2_statement(cell, sub, spec):
         code = BINDING[name.removeprefix("bind ")]
         return {"raised": rejected("PIE-R1006", code), "calls": []}
     if _key_broken(spec, order):
-        return {"raised": rejected("PIE-R1002", "DUCKDB_ARROW_SCHEMA"), "calls": []}
+        return {"raised": rejected("PIE-R1002", "source_key_duplicate"), "calls": []}
     try:
         out, overflowed = _evaluated(spec, _joined_rows(spec, order))
     except FloatFailure as failure:
@@ -1042,7 +1042,7 @@ def _t2_statement(cell, sub, spec):
         # Batches of at most 256 rows until one would cross max_rows 500:
         # 245 to 500 JOIN rows in 1 to 500 batches (section 4n).
         rows = [encoded for _raw, encoded in out]
-        raised = failed("PIE-R3004", "EXECUTION_RESOURCE_LIMIT", "delivery")
+        raised = failed("PIE-R3004", "resource_limit_exceeded", "delivery")
         cut = _cut(spec, raised, rows, 1, [245, 500])
         cut["O"] = _joined_outcome(spec, cut["O"], 1, 500)
         return cut
@@ -1093,7 +1093,7 @@ def _c25():
     many = cases.TN * 500
     lived = OPENED + ENDED
     interrupted = {"$interrupted": [OPENED, ENDED]}
-    refused = failed("PIE-R3004", "EXECUTION_RESOURCE_LIMIT", "delivery")
+    refused = failed("PIE-R3004", "resource_limit_exceeded", "delivery")
     limit = {
         "raised": refused,
         "O": outcome("FAILED", "UNKNOWN"),
@@ -1122,7 +1122,10 @@ def _c25():
             "calls": lived,
         },
         "bytes one below": limit,
-        "batch bytes one below": limit,
+        "batch bytes one below": {
+            **limit,
+            "raised": failed("PIE-R3004", "batch_limit_exceeded", "delivery"),
+        },
         "bytes in many batches": {
             **complete(bag(many, P_COLUMNS), SCHEMA_P, 24),
             "bytes": _charged(many, P_COLUMNS),
@@ -1151,7 +1154,7 @@ def _c25():
         },
         "deadline after the last batch": {
             "raised": failed(
-                "PIE-R3001", "EXECUTION_DEADLINE", "query", "TimeoutError"
+                "PIE-R3001", "deadline_limit_exceeded", "query", "TimeoutError"
             ),
             "O": outcome("DEADLINE", "UNKNOWN", True, True, late=True, batches=1),
             "rows": t5,
@@ -1199,6 +1202,16 @@ def _c25():
     }
 
 
+def _forged_detail(sub):
+    """C06: a NULL, a value outside its domain, or another column or type."""
+    if sub == "id:NULL":
+        return "source_null_found"
+    ranged = ("NaN", "Inf", "invalid UTF-8", " characters", " NULs", " 101")
+    return (
+        f"source_{'value_out_of_range' if sub.endswith(ranged) else 'schema_mismatch'}"
+    )
+
+
 def _c27():
     nothing = {"calls": [], "modules": []}
     handle = {"raised": None, "end": "NOT_STARTED", **nothing}
@@ -1206,13 +1219,19 @@ def _c27():
     def refused(detail):
         return {"raised": rejected("PIE-R1002", detail), **nothing}
 
-    schema = refused("DUCKDB_ARROW_SCHEMA")
-    limit = refused("DUCKDB_ARROW_CAPTURE_LIMIT")
-    cells = {f"typed:{name}": schema for name in cases.TYPED_FORGED}
+    schema = refused("source_schema_mismatch")
+    limit = refused("capture_limit_exceeded")
+    ranged = refused("source_value_out_of_range")
+    cells = {
+        f"typed:{name}": ranged
+        if name.endswith((" 1000", " 9999", " the end", " its precision"))
+        else schema
+        for name in cases.TYPED_FORGED
+    }
     cells.update(
         {
             "typed:edges": handle,
-            "names:list": refused("PUBLIC_ACCESS_TYPE"),
+            "names:list": refused("access_type_mismatch"),
             "names:repeated": schema,
             "names:missing": schema,
             "names:extra": schema,
@@ -1330,17 +1349,17 @@ def expected():
     driver = outcome("FAILED", "NOT_STARTED")
     nothing = {"calls": [], "modules": []}
     handle = {"raised": None, "end": "NOT_STARTED", **nothing}
-    limit = {"raised": rejected("PIE-R1002", "DUCKDB_ARROW_CAPTURE_LIMIT"), **nothing}
-    version = rejected("PIE-R2002", "ARROW_DEPENDENCY_VERSION")
+    limit = {"raised": rejected("PIE-R1002", "capture_limit_exceeded"), **nothing}
+    version = rejected("PIE-R2002", "pyarrow_version_mismatch")
     tn_c2 = [cases.encode(note) for note in cases.NOTES]
     tn_b = [r for r in cases.TN if r[1] != 1]
     unavailable = {
-        "raised": rejected("PIE-R1003", "PUBLIC_ROUTE_UNAVAILABLE"),
+        "raised": rejected("PIE-R1003", "route_not_admitted"),
         "exists_after": [False, False],
     }
     cells = {
         "C01": {
-            "": {"raised": rejected("PIE-R1002", "EXECUTION_ACCESS"), "modules": []}
+            "": {"raised": rejected("PIE-R1002", "access_not_admitted"), "modules": []}
         },
         "C02a": {
             "": {"rc": 0, "seen": C02A_SEEN, "loaded": [], "paths": {"$c02a": True}}
@@ -1348,7 +1367,7 @@ def expected():
         "C02b": {"": {"seen": C02B_SEEN, "end": "NOT_STARTED", "modules": []}},
         "C02c": {
             "a": {
-                "raised": rejected("PIE-R2001", "ARROW_DEPENDENCY_MISSING"),
+                "raised": rejected("PIE-R2001", "pyarrow_missing"),
                 "captured": 0,
             },
             "b": {"raised": version, "captured": 0},
@@ -1357,31 +1376,31 @@ def expected():
         },
         "C03": {
             "a": {
-                "raised": failed("PIE-R2001", "EXECUTION_DEPENDENCY_MISSING", "driver"),
+                "raised": failed("PIE-R2001", "dependency_missing", "driver"),
                 "O": driver,
                 "calls": [],
             },
             "b": {
-                "raised": failed("PIE-R2002", "EXECUTION_DRIVER_VERSION", "driver"),
+                "raised": failed("PIE-R2002", "internal_driver_version", "driver"),
                 "O": driver,
                 "calls": [],
             },
             "c": {
-                "raised": failed("PIE-R2002", "EXECUTION_DRIVER_VERSION", "driver"),
+                "raised": failed("PIE-R2002", "internal_driver_version", "driver"),
                 "O": driver,
                 "calls": [],
                 "modules": [],
                 "marker": False,
             },
             "d": {
-                "raised": failed("PIE-R2002", "EXECUTION_DRIVER_VERSION", "driver"),
+                "raised": failed("PIE-R2002", "internal_driver_version", "driver"),
                 "O": driver,
                 "calls": [],
             },
         },
         "C04": {
             "": {
-                "raised": failed("PIE-R2002", "DUCKDB_DRIVER_PROFILE", "session"),
+                "raised": failed("PIE-R2002", "driver_profile_mismatch", "session"),
                 "O": driver,
                 "calls": [["connect", ":memory:"], ["close"]],
             }
@@ -1392,11 +1411,11 @@ def expected():
             "c": handle,
             "d": limit,
             "e": handle,
-            "f": {"raised": rejected("PIE-R1002", "DUCKDB_ARROW_SCHEMA"), **nothing},
+            "f": {"raised": rejected("PIE-R1002", "source_schema_mismatch"), **nothing},
             "g": limit,
         },
         "C06": {
-            sub: {"raised": rejected("PIE-R1002", "DUCKDB_ARROW_SCHEMA"), **nothing}
+            sub: {"raised": rejected("PIE-R1002", _forged_detail(sub)), **nothing}
             for sub in cases.C06_SUBS
         },
         "C07": {
@@ -1446,7 +1465,7 @@ def expected():
             },
         },
         "C15": {
-            sub: {"raised": rejected("PIE-R1004", "DUCKDB_BUNDLE_ENTRY")}
+            sub: {"raised": rejected("PIE-R1004", "bundle_dialect_not_admitted")}
             if sub.endswith("bundle")
             else {"routes": {"$excludes": "duckdb_arrow"}}
             if sub == "job_store"

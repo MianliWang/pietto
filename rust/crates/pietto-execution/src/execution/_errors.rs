@@ -11,6 +11,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use pietto_diag::details;
 use pietto_exec::_project::project_key_verification::RelationKey;
 
 /// py: `execution/_errors.py:40`
@@ -317,6 +318,7 @@ pub const _ATTEMPT: &[(&str, &str)] = &[
     ("EXECUTION_DEADLINE", "PIE-R3001"),
     ("EXECUTION_RESOURCE_LIMIT", "PIE-R3004"),
     ("POSTGRES_SOURCE_RESOURCE_LIMIT", "PIE-R3004"),
+    ("COLLECTION_RESOURCE_LIMIT", "PIE-R3004"),
     ("MYSQL_VIEW_DEFINITION_SIZE", "PIE-R3004"),
     ("MYSQL_VIEW_EDGE_LIMIT", "PIE-R3004"),
     ("MYSQL_VIEW_OBJECT_LIMIT", "PIE-R3004"),
@@ -338,6 +340,369 @@ pub const _ATTEMPT_PREFIXES: &[&[&str]] = &[
     &["POSTGRES_TRANSACTION_", "PIE-R2006"],
     &["POSTGRES_SOURCE_", "PIE-R2007"],
     &["SQLITE_SOURCE_", "PIE-R2007"],
+];
+
+/// The public word of a private label, for the labels whose code tells two causes apart: with
+/// this code the label has this word, with any other the word of [`_PUBLIC_WORDS`].
+pub const _PUBLIC_WORDS_BY_CODE: &[(&str, &str, &str)] = &[
+    ("EXECUTION_CANCELED", "PIE-R3001", "deadline_limit_exceeded"),
+    ("LIMIT", "PIE-R1004", "result_width_limit_exceeded"),
+    (
+        "PUBLIC_COMPILE_ARGUMENT",
+        "PIE-R1001",
+        "compile_argument_missing",
+    ),
+    (
+        "PUBLIC_WORKSPACE_BUDGET",
+        "PIE-R1001",
+        "workspace_budget_missing",
+    ),
+    (
+        "PUBLIC_WORKSPACE_IDENTITY",
+        "PIE-R1001",
+        "workspace_identity_missing",
+    ),
+    (
+        "PUBLIC_WORKSPACE_ROOT",
+        "PIE-R1001",
+        "workspace_root_missing",
+    ),
+    ("REFERENCE_SINK_BUDGET", "PIE-R1001", "sink_budget_missing"),
+    ("REFERENCE_SINK_EPOCH", "PIE-R1001", "sink_epoch_missing"),
+    (
+        "REFERENCE_SINK_IDENTITY",
+        "PIE-R1001",
+        "sink_identity_missing",
+    ),
+    (
+        "REFERENCE_SINK_NAMESPACE",
+        "PIE-R1001",
+        "sink_namespace_missing",
+    ),
+    (
+        "REFERENCE_SINK_RETENTION",
+        "PIE-R1001",
+        "sink_retention_missing",
+    ),
+    ("REFERENCE_SINK_ROOT", "PIE-R1001", "sink_root_missing"),
+];
+
+/// The public word (`pietto_diag::details`) of a private label. The owners keep their labels; a
+/// label that is not here names an internal check ([`project`]).
+pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
+    ("ACCEPTANCE_BATCH_ROWS", "batch_rows_out_of_range"),
+    ("ACCEPTANCE_BOUND", "seconds_out_of_range"),
+    ("ACCEPTANCE_PURPOSE", "purpose_not_admitted"),
+    ("ARROW_DEPENDENCY_MISSING", "pyarrow_missing"),
+    ("ARROW_DEPENDENCY_VERSION", "pyarrow_version_mismatch"),
+    ("BINDING_INVALID", "slot_value_out_of_range"),
+    ("BINDING_PARAMETER", "parameter_value_mismatch"),
+    ("BINDING_PARAMETERS", "parameter_names_mismatch"),
+    ("BINDING_SLOTS", "slot_count_mismatch"),
+    ("BINDING_VALUE", "slot_value_mismatch"),
+    ("BINDING_VECTOR", "saved_binding_mismatch"),
+    ("BINDING_VECTOR_SIZE", "saved_binding_limit_exceeded"),
+    ("COLLECTION_ENTRY", "relay_collection_not_admitted"),
+    ("COLLECTION_LEAF", "collection_child_not_admitted"),
+    ("COLLECTION_RESOURCE_LIMIT", "collection_limit_exceeded"),
+    ("COLLECTION_ROUTE", "collection_route_not_admitted"),
+    ("COMPILED_CODE_ORIGIN", "code_origin_unproven"),
+    ("COMPILED_COMPATIBILITY", "code_identity_mismatch"),
+    ("COMPILED_EXECUTION_ROUTE", "query_route_mismatch"),
+    ("COMPILED_FRESH_PROFILE_REQUIRED", "fresh_profile_missing"),
+    ("DUCKDB_ARROW_CAPTURE_COPY", "capture_copy_failed"),
+    ("DUCKDB_ARROW_CAPTURE_LIMIT", "capture_limit_exceeded"),
+    ("DUCKDB_ARROW_NULL", "source_null_found"),
+    ("DUCKDB_ARROW_SCHEMA", "source_schema_mismatch"),
+    ("DUCKDB_ARROW_UNIQUE", "source_key_duplicate"),
+    ("DUCKDB_ARROW_VALUES", "source_value_out_of_range"),
+    ("DUCKDB_BUNDLE_ENTRY", "bundle_dialect_not_admitted"),
+    ("DUCKDB_DRIVER_PROFILE", "driver_profile_mismatch"),
+    ("DUCKDB_RESULT_CHECK", "result_value_mismatch"),
+    ("DUCKDB_SESSION_CONTEXT", "session_setting_mismatch"),
+    ("EXECUTION_ACCESS", "access_not_admitted"),
+    ("EXECUTION_ACCESS_PROFILE", "access_profile_not_admitted"),
+    (
+        "EXECUTION_AMBIENT_CONNECTION_PROFILE",
+        "ambient_connection_profile_conflict",
+    ),
+    ("EXECUTION_ARTIFACT", "query_artifact_mismatch"),
+    ("EXECUTION_CONNECTION", "session_connection_mismatch"),
+    ("EXECUTION_CONTEXT", "session_context_mismatch"),
+    ("EXECUTION_DEADLINE", "deadline_limit_exceeded"),
+    ("EXECUTION_DEPENDENCY_MISSING", "dependency_missing"),
+    ("EXECUTION_FINALIZATION", "finalization_failed"),
+    ("EXECUTION_ISOLATION", "isolation_not_admitted"),
+    ("EXECUTION_LIMITS", "limits_not_admitted"),
+    ("EXECUTION_METADATA", "result_metadata_mismatch"),
+    ("EXECUTION_NULL_DEVICE", "null_device_missing"),
+    ("EXECUTION_REQUEST", "request_not_admitted"),
+    ("EXECUTION_RESOURCE_LIMIT", "resource_limit_exceeded"),
+    ("EXECUTION_REUSE", "handle_reuse_not_admitted"),
+    ("EXECUTION_TARGET", "route_dialect_mismatch"),
+    ("EXECUTION_TARGET_VERSION", "server_version_mismatch"),
+    ("GUARD_RESOURCE_LIMIT", "guard_resource_limit_exceeded"),
+    ("INTEROP_CLOSED", "closed_batch_not_admitted"),
+    ("IPC_FRAME", "ipc_frame_mismatch"),
+    ("JOB_COMPATIBILITY", "job_code_mismatch"),
+    ("LIMIT", "batch_limit_exceeded"),
+    ("MEANING_OUTPUT", "parameter_output_not_admitted"),
+    ("MEANING_UNAVAILABLE", "field_meaning_missing"),
+    (
+        "MYSQL_AUTHENTICATION_PROFILE",
+        "account_authentication_not_admitted",
+    ),
+    ("MYSQL_DEPLOYMENT_PREMISE_REQUIRED", "premise_missing"),
+    ("MYSQL_DEPLOYMENT_PREMISE_SCOPE", "premise_scope_mismatch"),
+    ("MYSQL_NATIVE_CONTEXT", "session_context_mismatch"),
+    ("MYSQL_SERVER_VERSION", "server_version_mismatch"),
+    ("MYSQL_SESSION_ACCOUNT", "session_account_mismatch"),
+    ("MYSQL_SOURCE_ENGINE", "source_engine_not_admitted"),
+    ("MYSQL_SOURCE_METADATA_REQUIRED", "source_catalog_missing"),
+    (
+        "MYSQL_SOURCE_READ_TIME_GENERATED",
+        "source_generated_column_not_admitted",
+    ),
+    (
+        "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION",
+        "source_temporal_storage_mismatch",
+    ),
+    ("MYSQL_SOURCE_UNIQUE", "source_key_duplicate"),
+    ("MYSQL_TABLE_FUNCTION_ROUTE", "table_function_not_admitted"),
+    (
+        "MYSQL_VIEW_COMPUTED_COLUMN",
+        "view_computed_column_not_admitted",
+    ),
+    (
+        "MYSQL_VIEW_DEFINITION_SIZE",
+        "view_definition_limit_exceeded",
+    ),
+    ("MYSQL_VIEW_DEPENDENCY_CYCLE", "view_cycle_found"),
+    ("MYSQL_VIEW_EDGE_LIMIT", "view_edge_limit_exceeded"),
+    (
+        "MYSQL_VIEW_LEXICAL_CONTEXT",
+        "view_lexical_context_mismatch",
+    ),
+    ("MYSQL_VIEW_NESTING", "view_nesting_limit_exceeded"),
+    ("MYSQL_VIEW_OBJECT_LIMIT", "view_object_limit_exceeded"),
+    ("MYSQL_VIEW_RESOURCE_LIMIT", "view_resource_limit_exceeded"),
+    ("MYSQL_VIEW_SECURITY_LIMIT", "view_security_limit_exceeded"),
+    ("MYSQL_VIEW_TOKEN_LIMIT", "view_token_limit_exceeded"),
+    ("MYSQL_VIEW_UNQUALIFIED_CALL", "view_call_not_admitted"),
+    ("MYSQL_ZERO_SOURCE_ROUTE", "physical_source_missing"),
+    ("NULL", "result_null_found"),
+    ("PACKAGE_ROOT_ENTRY", "package_root_query_not_admitted"),
+    (
+        "POSTGRES_ADBC_CONNECTION_IDENTITY",
+        "session_connection_mismatch",
+    ),
+    (
+        "POSTGRES_ADBC_DEPLOYMENT_PREMISE_REQUIRED",
+        "premise_missing",
+    ),
+    (
+        "POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE",
+        "premise_scope_mismatch",
+    ),
+    ("POSTGRES_ADBC_DRIVER_LIBRARY", "driver_library_mismatch"),
+    ("POSTGRES_ADBC_DRIVER_PROFILE", "driver_profile_mismatch"),
+    (
+        "POSTGRES_ADBC_INITIAL_TRANSACTION",
+        "transaction_status_mismatch",
+    ),
+    ("POSTGRES_ADBC_NATIVE_CONTEXT", "session_context_mismatch"),
+    ("POSTGRES_ADBC_SERVER_VERSION", "server_version_mismatch"),
+    ("POSTGRES_ADBC_TRANSACTION_CHANGED", "transaction_mismatch"),
+    (
+        "POSTGRES_ADBC_TRANSACTION_STATUS",
+        "transaction_status_mismatch",
+    ),
+    (
+        "POSTGRES_ADBC_TRANSACTION_UNESTABLISHED",
+        "transaction_missing",
+    ),
+    ("POSTGRES_DEPLOYMENT_PREMISE_REQUIRED", "premise_missing"),
+    (
+        "POSTGRES_DEPLOYMENT_PREMISE_SCOPE",
+        "premise_scope_mismatch",
+    ),
+    (
+        "POSTGRES_SOURCE_CALLABLE_NOT_QUALIFIED",
+        "view_call_not_admitted",
+    ),
+    ("POSTGRES_SOURCE_CATALOG_REQUIRED", "source_catalog_missing"),
+    (
+        "POSTGRES_SOURCE_COLLATION_NOT_QUALIFIED",
+        "source_collation_not_admitted",
+    ),
+    ("POSTGRES_SOURCE_COLUMN_TYPE", "source_column_type_mismatch"),
+    ("POSTGRES_SOURCE_CONTEXT_REQUIRED", "source_context_missing"),
+    ("POSTGRES_SOURCE_CYCLE_OR_DEPTH", "view_cycle_found"),
+    ("POSTGRES_SOURCE_ENCODING", "source_encoding_mismatch"),
+    ("POSTGRES_SOURCE_NATIVE_CONTEXT", "session_context_mismatch"),
+    (
+        "POSTGRES_SOURCE_NODE_NOT_QUALIFIED",
+        "view_expression_not_admitted",
+    ),
+    (
+        "POSTGRES_SOURCE_NOT_QUALIFIED",
+        "source_relation_not_admitted",
+    ),
+    ("POSTGRES_SOURCE_PREMISE_REQUIRED", "source_premise_missing"),
+    ("POSTGRES_SOURCE_PROFILE_REQUIRED", "source_profile_missing"),
+    (
+        "POSTGRES_SOURCE_RESOURCE_LIMIT",
+        "source_resource_limit_exceeded",
+    ),
+    (
+        "POSTGRES_SOURCE_RLS_NOT_QUALIFIED",
+        "source_row_security_not_admitted",
+    ),
+    (
+        "POSTGRES_SOURCE_TEMPORAL_UUID_QUALIFICATION",
+        "source_temporal_storage_mismatch",
+    ),
+    (
+        "POSTGRES_SOURCE_TYPE_IO_NOT_QUALIFIED",
+        "source_type_io_not_admitted",
+    ),
+    (
+        "POSTGRES_SOURCE_TYPE_NOT_QUALIFIED",
+        "source_type_not_admitted",
+    ),
+    ("POSTGRES_SOURCE_UNIQUE", "source_key_duplicate"),
+    ("POSTGRES_TRANSACTION_CHANGED", "transaction_mismatch"),
+    (
+        "POSTGRES_TRANSACTION_NOT_ESTABLISHED",
+        "transaction_missing",
+    ),
+    ("POSTGRES_TRANSACTION_STATUS", "transaction_status_mismatch"),
+    ("PREMISE_VERIFY_KEYS", "premise_verify_not_admitted"),
+    ("PUBLIC_ACCESS_REQUIRED", "access_missing"),
+    ("PUBLIC_ACCESS_TYPE", "access_type_mismatch"),
+    ("PUBLIC_BATCH_CLOSED", "closed_batch_not_admitted"),
+    ("PUBLIC_CHECKPOINT", "checkpoint_type_mismatch"),
+    ("PUBLIC_CHECKPOINT_REQUIRED", "checkpoint_missing"),
+    ("PUBLIC_CLOSING_REQUIRED", "closing_missing"),
+    ("PUBLIC_COMPATIBILITY", "compatibility_type_mismatch"),
+    ("PUBLIC_COMPILE_ARGUMENT", "compile_argument_mismatch"),
+    ("PUBLIC_CONSUMER", "consumer_type_mismatch"),
+    ("PUBLIC_GENERATION", "generation_type_mismatch"),
+    ("PUBLIC_GENERATION_REQUIRED", "generation_missing"),
+    ("PUBLIC_GENERATION_TYPE", "generation_type_mismatch"),
+    ("PUBLIC_ISOLATION_REQUIRED", "isolation_missing"),
+    ("PUBLIC_JOB", "job_type_mismatch"),
+    ("PUBLIC_JOB_REQUIRED", "job_missing"),
+    ("PUBLIC_JOB_TYPE", "job_type_mismatch"),
+    ("PUBLIC_LIMITS_REQUIRED", "limits_missing"),
+    ("PUBLIC_LIMITS_TYPE", "limits_type_mismatch"),
+    ("PUBLIC_OPERATION", "operation_type_mismatch"),
+    ("PUBLIC_OPERATION_DISTINCT", "operation_duplicate"),
+    ("PUBLIC_OPERATION_IDENTITY", "operation_identity_mismatch"),
+    ("PUBLIC_OPERATION_REQUIRED", "operation_missing"),
+    ("PUBLIC_OPERATION_TYPE", "operation_type_mismatch"),
+    ("PUBLIC_PARAMETERS_TYPE", "parameters_type_mismatch"),
+    ("PUBLIC_PAYLOAD_REQUIRED", "payload_missing"),
+    ("PUBLIC_PAYLOAD_TYPE", "payload_type_mismatch"),
+    ("PUBLIC_PREMISE_REQUIRED", "premise_missing"),
+    ("PUBLIC_PREMISE_TYPE", "premise_type_mismatch"),
+    (
+        "PUBLIC_PUBLICATION_ARGUMENT",
+        "publication_argument_mismatch",
+    ),
+    ("PUBLIC_PURPOSE_REQUIRED", "purpose_missing"),
+    ("PUBLIC_QUERY_REQUIRED", "query_missing"),
+    ("PUBLIC_QUERY_TYPE", "query_type_mismatch"),
+    ("PUBLIC_R2_COLLECTION", "recovery_collection_not_admitted"),
+    (
+        "PUBLIC_R2_COMPUTED_GROUP_KEY",
+        "recovery_group_key_not_admitted",
+    ),
+    ("PUBLIC_R2_ORDER_KEY", "recovery_order_key_not_admitted"),
+    ("PUBLIC_R2_PAIRED_FORM", "recovery_paired_form_not_admitted"),
+    (
+        "PUBLIC_R2_SOURCE_CLOSURE",
+        "recovery_source_closure_mismatch",
+    ),
+    ("PUBLIC_R2_SOURCE_ORDER", "recovery_source_order_mismatch"),
+    (
+        "PUBLIC_R2_STATEMENT_SNAPSHOT",
+        "recovery_statement_time_not_admitted",
+    ),
+    (
+        "PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS",
+        "recovery_table_function_not_admitted",
+    ),
+    ("PUBLIC_R2_TRUST", "recovery_trust_mismatch"),
+    ("PUBLIC_R2_UNQUALIFIED_FORM", "recovery_form_not_admitted"),
+    (
+        "PUBLIC_R2_VALUES_COORDINATE_BASIS",
+        "recovery_values_not_admitted",
+    ),
+    ("PUBLIC_REGISTER_OPERATION", "register_operation_mismatch"),
+    ("PUBLIC_ROUTE_REQUIRED", "route_missing"),
+    ("PUBLIC_ROUTE_TYPE", "route_type_mismatch"),
+    ("PUBLIC_ROUTE_UNAVAILABLE", "route_not_admitted"),
+    ("PUBLIC_SAVED_BATCH", "saved_batch_mismatch"),
+    ("PUBLIC_SECONDS_REQUIRED", "seconds_missing"),
+    ("PUBLIC_TRUST_INPUT_REQUIRED", "trust_input_missing"),
+    ("PUBLIC_TRUST_INPUT_TYPE", "trust_input_type_mismatch"),
+    ("PUBLIC_VALUES_REQUIRED", "values_missing"),
+    ("PUBLIC_VALUES_TYPE", "values_type_mismatch"),
+    ("PUBLIC_WORKSPACE_BUDGET", "workspace_budget_mismatch"),
+    ("PUBLIC_WORKSPACE_IDENTITY", "workspace_identity_mismatch"),
+    ("PUBLIC_WORKSPACE_REFERENCE", "workspace_reference_mismatch"),
+    ("PUBLIC_WORKSPACE_ROOT", "workspace_root_mismatch"),
+    ("REFERENCE_SINK_BUDGET", "sink_budget_mismatch"),
+    ("REFERENCE_SINK_BUSY", "busy_seconds_type_mismatch"),
+    ("REFERENCE_SINK_EPOCH", "sink_epoch_mismatch"),
+    ("REFERENCE_SINK_IDENTITY", "sink_identity_mismatch"),
+    ("REFERENCE_SINK_NAMESPACE", "sink_namespace_mismatch"),
+    ("REFERENCE_SINK_RETENTION", "sink_retention_mismatch"),
+    ("REFERENCE_SINK_ROOT", "sink_root_mismatch"),
+    (
+        "REFINEMENT_COMPARISON_DOMAIN",
+        "refinement_comparison_not_admitted",
+    ),
+    (
+        "REFINEMENT_EXPRESSION_BLOCK_READ",
+        "refinement_relation_read_not_admitted",
+    ),
+    (
+        "REFINEMENT_LATERAL_JOIN",
+        "refinement_lateral_join_not_admitted",
+    ),
+    ("REFINEMENT_NATIVE_SQL", "refinement_sql_not_admitted"),
+    (
+        "REFINEMENT_RESOURCE_LIMIT",
+        "refinement_resource_limit_exceeded",
+    ),
+    ("SINK_BUDGET", "sink_budget_limit_exceeded"),
+    ("SINK_CONTRACT", "sink_contract_mismatch"),
+    ("SINK_IDENTITY", "sink_identity_mismatch"),
+    ("SINK_IN_PROCESS", "sink_open_conflict"),
+    ("SINK_SETTINGS", "sink_settings_mismatch"),
+    ("SQLITE_BUILD", "engine_build_mismatch"),
+    ("SQLITE_BUNDLE_ENTRY", "bundle_dialect_not_admitted"),
+    ("SQLITE_FILE_ENCODING", "file_encoding_mismatch"),
+    ("SQLITE_FILE_IN_PROCESS", "file_open_conflict"),
+    ("SQLITE_FILE_LIMIT", "file_size_limit_exceeded"),
+    ("SQLITE_FILE_TYPE", "file_type_mismatch"),
+    ("SQLITE_INTEGER_OVERFLOW", "int_overflow"),
+    ("SQLITE_RESULT_CHECK", "result_value_mismatch"),
+    ("SQLITE_SESSION_CONTEXT", "session_setting_mismatch"),
+    ("SQLITE_SOURCE_COLUMNS", "source_columns_mismatch"),
+    ("SQLITE_SOURCE_INTEGRITY", "source_integrity_failed"),
+    ("SQLITE_SOURCE_LIMIT", "source_row_limit_exceeded"),
+    ("SQLITE_SOURCE_NULL", "source_null_found"),
+    ("SQLITE_SOURCE_OBJECT", "source_object_mismatch"),
+    ("SQLITE_SOURCE_UNIQUE", "source_key_duplicate"),
+    ("SQLITE_SOURCE_VALUES", "source_value_out_of_range"),
+    ("VALUE_DOMAIN", "result_value_out_of_range"),
+    ("WORKSPACE_BUSY_BOUND", "busy_seconds_out_of_range"),
+    ("WORKSPACE_IN_PROCESS", "workspace_open_conflict"),
+    ("WORKSPACE_PROFILE_PLATFORM", "workspace_platform_mismatch"),
+    ("WORKSPACE_PROFILE_SQLITE", "workspace_engine_mismatch"),
 ];
 
 /// The classes of `_OWNER_ERRORS` (py 179), as `(type.__module__, type.__name__)`: the private owner
@@ -424,22 +789,20 @@ fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     }
 }
 
-/// `_WORD.fullmatch(text)` (py 212): `[A-Z][A-Z0-9_]*(?::[0-9]+:[A-Za-z]+)?`, ASCII classes; or a
-/// word of [`_BUNDLE`].
+/// Whether an owner's text is a private label, `[A-Z][A-Z0-9_]*`, a registered public word or an
+/// `internal_*` word, alone or with the parameters `:[0-9]+:[A-Za-z]+`.
 fn _word(text: &str) -> bool {
-    if lookup(_BUNDLE, text).is_some() {
-        return true;
-    }
-    let Some(rest) = text.strip_prefix(|c: char| c.is_ascii_uppercase()) else {
-        return false;
+    let (head, params) = match text.split_once(':') {
+        Some((head, params)) => (head, Some(params)),
+        None => (text, None),
     };
-    let rest =
-        rest.trim_start_matches(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(rest) = rest.strip_prefix(':') else {
+    let label = head.starts_with(|c: char| c.is_ascii_uppercase())
+        && (head.bytes()).all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !label && !head.starts_with("internal_") && details::lookup(head).is_none() {
         return false;
+    }
+    let Some(rest) = params else {
+        return true;
     };
     let Some((digits, letters)) = rest.split_once(':') else {
         return false;
@@ -463,6 +826,75 @@ fn lookup(table: &[(&str, &'static str)], word: &str) -> Option<&'static str> {
         .iter()
         .find(|(key, _)| *key == word)
         .map(|(_, code)| *code)
+}
+
+/// The public detail word of an owner's `label` under `code`: the label's word of the two tables,
+/// `internal_<label>` for any other label, and a public word as it is. Parameters after the first
+/// colon stay. A debug build stops at a word without a row in the registry.
+pub fn project(code: &str, label: &str) -> String {
+    let word = _word_of(code, label);
+    debug_assert!(
+        _registered(&word, None),
+        "{word} is not registered in pietto_diag::details"
+    );
+    word
+}
+
+/// Whether the registry holds `word` as a run-time word, with `code` when one is given. The
+/// `internal_*` words have no rows of their own.
+fn _registered(word: &str, code: Option<&str>) -> bool {
+    let name = word.split(':').next().unwrap_or_default();
+    name.starts_with("internal_")
+        || details::lookup(name).is_some_and(|entry| {
+            code.map_or(!entry.run.is_empty(), |code| entry.run.contains(&code))
+        })
+}
+
+fn _word_of(code: &str, label: &str) -> String {
+    let (head, params) = label.split_at(label.find(':').unwrap_or(label.len()));
+    if head.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return label.to_owned();
+    }
+    if let Some(number) = head.strip_prefix("SQLITE_ERRORCODE_") {
+        return format!("engine_call_failed:{number}");
+    }
+    let word = (_PUBLIC_WORDS_BY_CODE.iter())
+        .find(|(key, of, _)| *key == head && *of == code)
+        .map(|(_, _, word)| *word)
+        .or_else(|| lookup(_PUBLIC_WORDS, head));
+    match word {
+        Some(word) => format!("{word}{params}"),
+        None => format!("{}{params}", _internal(head)),
+    }
+}
+
+/// `internal_<label>` in lower case, without the prefix that names a target, a route or a layer
+/// and with the scheme's words for the tokens it forbids.
+fn _internal(label: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "PUBLIC_",
+        "POSTGRES_ADBC_",
+        "POSTGRES_",
+        "MYSQL_",
+        "DUCKDB_ARROW_",
+        "DUCKDB_",
+        "SQLITE_",
+        "EXECUTION_",
+    ];
+    let label = (PREFIXES.iter())
+        .find_map(|prefix| label.strip_prefix(prefix))
+        .unwrap_or(label);
+    let mut word = "internal".to_owned();
+    for token in label.split('_').filter(|token| !token.is_empty()) {
+        word.push('_');
+        match token {
+            "R2" => word.push_str("recovery"),
+            "REALIZATION" => word.push_str("lowering"),
+            "UNSUPPORTED" => word.push_str("not_admitted"),
+            _ => word.push_str(&token.to_ascii_lowercase()),
+        }
+    }
+    word
 }
 
 /// A caught Python exception, as the classifiers read it. Every field is what the interpreter
@@ -680,18 +1112,31 @@ pub struct Failure {
     pub duplicate_key: Option<std::sync::Arc<RelationKey>>,
 }
 impl Failure {
+    /// The failure that a public call raises. A debug build stops at a word that its row in the
+    /// registry does not hold with the code; a failure past the deadline keeps the word of its own
+    /// cause under PIE-R3001.
+    pub fn raised(self) -> Box<Self> {
+        debug_assert!(
+            self.code == "PIE-R3001"
+                || (self.detail.as_deref()).is_none_or(|word| _registered(word, Some(&self.code))),
+            "{self:?} is not registered with its code in pietto_diag::details"
+        );
+        Box::new(self)
+    }
+
     /// py: line 316. `None` where Python raises `KeyError(code)`: a code that is not in `CODES`
     /// (only a caller-built `Failure` can hold one).
     pub fn __str__(&self) -> Option<String> {
         let explanation = code_entry(&self.code)?[1];
         let sqlite_build;
-        let explanation =
-            if self.code == "PIE-R2002" && self.detail.as_deref() == Some("SQLITE_BUILD") {
-                sqlite_build = sqlite_build_explanation();
-                sqlite_build.as_str()
-            } else {
-                explanation
-            };
+        let explanation = if self.code == "PIE-R2002"
+            && self.detail.as_deref() == Some("engine_build_mismatch")
+        {
+            sqlite_build = sqlite_build_explanation();
+            sqlite_build.as_str()
+        } else {
+            explanation
+        };
         let context: Vec<String> = [
             ("detail", &self.detail),
             ("phase", &self.phase),
@@ -710,7 +1155,7 @@ impl Failure {
     }
 }
 
-/// PIE-R2002's explanation for `SQLITE_BUILD`: the SQLite built into the wheel, which no driver
+/// PIE-R2002's explanation for `engine_build_mismatch`: the SQLite built into the wheel, which no driver
 /// or PyArrow version changes.
 fn sqlite_build_explanation() -> String {
     let build = pietto_sql::sql::sqlite::QUALIFIED_SQLITE_BUILD;
@@ -734,7 +1179,8 @@ fn code_entry(code: &str) -> Option<&'static [&'static str]> {
 }
 
 /// py: `execution/_errors.py:331`. `code` is one of `CODES` (Python raises `KeyError` otherwise;
-/// every caller passes a literal code).
+/// every caller passes a literal code). `detail` is an owner's label or a public word; the failure
+/// carries the public word ([`project`]).
 pub fn failure(
     code: &str,
     detail: Option<&str>,
@@ -746,7 +1192,7 @@ pub fn failure(
     Failure {
         code: code.to_owned(),
         category: entry[0].to_owned(),
-        detail: detail.map(str::to_owned),
+        detail: detail.map(|label| project(code, label)),
         phase: phase.map(str::to_owned),
         sqlstate: sqlstate.map(str::to_owned),
         cause: cause.map(str::to_owned),
@@ -820,7 +1266,7 @@ impl RequestRejected {
     /// `RequestRejected(failure)`: refused before any attempt.
     pub fn new(failure: Failure) -> Self {
         Self {
-            failure: Box::new(failure),
+            failure: failure.raised(),
             attempt: None,
             outcome: None,
         }
@@ -920,9 +1366,9 @@ fn store_text(error: &Raised) -> &str {
     }
 }
 
-/// `word or (text if text.isupper() else None)`.
+/// `word or (text if text.isupper() else None)`, or a public word that a job store raises.
 fn word_or_text(word: Option<String>, text: &str) -> Option<String> {
-    word.or_else(|| isupper(text).then(|| text.to_owned()))
+    word.or_else(|| (isupper(text) || details::lookup(text).is_some()).then(|| text.to_owned()))
 }
 
 /// py: `execution/_errors.py:443`
@@ -982,6 +1428,16 @@ pub fn bundle_failure(error: &Raised) -> Failure {
     failure(code, word.as_deref(), None, None, Some(&error.name))
 }
 
+/// The word of a failure that Pietto's SQLite SQL raises by name: `json_extract('{}', '<text>')`
+/// fails with `bad JSON path: '<text>'`, where the text is `Pietto <Family> <failure>` before any
+/// colon, as `Pietto Float overflow` for `float_overflow`.
+fn _raised_word(text: &str) -> Option<String> {
+    let name = text.strip_prefix("bad JSON path: 'Pietto ")?;
+    let name = name.split([':', '\'']).next()?;
+    let word = name.to_ascii_lowercase().replace(' ', "_");
+    details::lookup(&word).map(|_| word)
+}
+
 /// py: `execution/_errors.py:489`
 pub fn native_word(error: &Raised) -> Option<String> {
     let root = error.module.split('.').next().unwrap_or_default();
@@ -994,28 +1450,15 @@ pub fn native_word(error: &Raised) -> Option<String> {
     }
     let code = error.sqlite_errorcode.filter(|code| *code >= 0);
     let code = code.filter(|_| error.module == "sqlite3")?;
-    if let (1, Some([Some(text)])) = (code, error.args.as_deref()) {
-        if text == "integer overflow" {
-            return Some("SQLITE_INTEGER_OVERFLOW".to_owned());
-        }
-        if let Some(word) = _sqlite_guard(text) {
-            return Some(word.to_owned());
-        }
+    if code == 1 && error.args.as_deref() == Some(&[Some("integer overflow".to_owned())]) {
+        return Some("SQLITE_INTEGER_OVERFLOW".to_owned());
+    }
+    if let (1, Some([Some(text)])) = (code, error.args.as_deref())
+        && let Some(word) = _raised_word(text)
+    {
+        return Some(word);
     }
     Some(format!("SQLITE_ERRORCODE_{code}"))
-}
-
-/// The detail word of a checked SQLite `Float` value's error, which quotes the failed path.
-fn _sqlite_guard(text: &str) -> Option<&'static str> {
-    use pietto_emit::_project::project_sqlite_sql::{
-        FLOAT_OVERFLOW, FLOAT_UNDERFLOW, FLOAT_ZERO_DIVISOR,
-    };
-    match text.strip_prefix("bad JSON path: '")?.strip_suffix('\'')? {
-        FLOAT_OVERFLOW => Some("float_overflow"),
-        FLOAT_UNDERFLOW => Some("float_underflow"),
-        FLOAT_ZERO_DIVISOR => Some("float_division_by_zero"),
-        _ => None,
-    }
 }
 
 /// The detail word of a server's numeric error: the only kind of failure that can raise it, among
