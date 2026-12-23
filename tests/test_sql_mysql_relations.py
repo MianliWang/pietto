@@ -2063,6 +2063,62 @@ def test_mysql_keeps_an_ordered_relation_apart_from_a_join_by_the_limit(
     assert sql.count("\nLIMIT 18446744073709551615\n)") == 1
 
 
+PRICED_CHAIN = (
+    "table kept:\n    from orders\n"
+    + ASOF
+    + PART.format("inner")
+    + "    let other = parts\n    right join other on other.id == parts.cost\n"
+    "    select:\n        id = other.id\n        price = prices.price\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("kept", "reads", "copied"),
+    [
+        pytest.param(PRICED_CHAIN, 2, True, id="before a right join"),
+        pytest.param(PRICED_CHAIN, 3, False, id="before a right join, three reads"),
+        pytest.param(
+            "table kept:\n    from priced\n    group by:\n        id\n"
+            "    select:\n        id\n        price = max(price)\n",
+            2,
+            True,
+            id="below a group",
+        ),
+        pytest.param(
+            "table kept:\n    from priced\n    select:\n        id\n        price\n"
+            "    order by:\n        price\n    limit 1\n",
+            2,
+            False,
+            id="below an authored limit",
+        ),
+    ],
+)
+def test_mysql_copies_a_relation_with_an_asof_join(
+    tmp_path: Path, kept: str, reads: int, copied: bool
+) -> None:
+    """The unique of the joined shape leaves an asof JOIN one latest row, so its `LIMIT 1`
+    picks among no tied rows and each of two reads takes a copy of the relation's SQL."""
+    names = ["first", "second", "third"][:reads]
+    joins = "".join(
+        f"    let {name} = kept\n    left join {name} on {name}.id == orders.id\n"
+        for name in names
+    )
+    source = f"{PRICED}{kept}query result:\n    from orders\n{joins}    select:\n"
+    source += "".join(f"        {name} = {name}.price\n" for name in names)
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == (0 if copied else 1), run.json
+    if not copied:
+        assert run.codes == ["PIE-B1000"]
+        message = run.json["diagnostics"][0]["message"]
+        assert "reads relation kept more than once" in message
+        return
+    sql = run.json["artifacts"][-1]["sql"]
+    assert "JOIN `kept`" not in sql
+    for name in names:
+        assert f"\nLIMIT 18446744073709551615\n) AS `{name}`" in sql
+
+
 def test_mysql_refuses_a_value_that_each_table_doubles_over_an_outer_join(
     tmp_path: Path,
 ) -> None:

@@ -745,16 +745,27 @@ def test_a_mysql_float_guard_in_a_def_takes_the_literal_as_an_argument(tmp_path)
 
 @pytest.mark.parametrize("operator", ("*", "/"))
 @pytest.mark.parametrize("group", ("", "    group by id\n"), ids=("global", "grouped"))
-def test_a_mysql_float_guard_beside_an_aggregate_reads_an_earlier_query(
-    tmp_path, operator, group
+@pytest.mark.parametrize(
+    ("header", "where", "factor"),
+    [("", "", "2.0"), ("(n: Int, p: Float)", "    where id > n\n", "p")],
+    ids=("literal", "parameters"),
+)
+def test_a_mysql_float_guard_beside_an_aggregate_reads_a_relation_let(
+    tmp_path, operator, group, header, where, factor
 ):
-    written = f"query result:\n    from rows\n{group}    select v = sum(ratio) {operator} 2.0\n"
+    """No relation reads a query with a header parameter, so a `let` of the query holds an
+    aggregate over rows that a parameter chooses."""
+    rows = f"    from rows\n{where}{group}"
+    written = (
+        f"query result{header}:\n{rows}    select v = sum(ratio) {operator} {factor}\n"
+    )
     refused = _refusal(tmp_path, "written", written, BIND)
     assert refused is not None
     assert refused[0] == PARAMETER_OPERAND
-    assert "select it under a name in an earlier query" in refused[1]
-    way = f"table totals:\n    from rows\n{group}    select s = sum(ratio)\n\nquery result:\n"
-    way += f"    from totals\n    let r = 2.0\n    select v = s {operator} r\n"
+    assert "select it under a name in a relation `let`" in refused[1]
+    block = "".join(f"    {line}\n" for line in rows.splitlines())
+    way = f"query result{header}:\n    let w:\n{block}        select s = sum(ratio)\n"
+    way += f"    from w\n    let r = {factor}\n    select v = s {operator} r\n"
     assert _refusal(tmp_path, "way", way, BIND) is None
 
 

@@ -3796,9 +3796,18 @@ were right.
 - A second plan of 254 programs adds several outer JOINs, the LATERAL tables without
   a limit and tests inside tests. At 6,000 rows without an index, 71 of them returned
   wrong rows before under four of the settings; the repair left none under all 14,
-  with and without indexes, and none at 40,000 rows under four.
+  with and without indexes, and none at 40,000 rows under four. Without an index 43
+  to 66 of the 254 took longer than 8 seconds in each setting at 6,000 rows, and 43
+  to 47 at 40,000, and were not judged there.
 - `save_recoverable`, `recover` and R2 capture write no LATERAL table: they refuse a
   query with one before any connection. Every other execution runs the emitted SQL.
+- Accepted: without an index the LIMIT that keeps a condition out of a LEFT JOIN can
+  cost far more, as MySQL no longer makes an inner JOIN of it. At 2,000 rows a LEFT
+  JOIN of a relation with an `any` took 5 seconds instead of 0.02, and with a JOIN
+  as well over 60 instead of 9; an authored `inner join` took 0.03. The page says so.
+- An asof JOIN's `LIMIT 1` is no choice among tied rows, as the shape's `unique`
+  leaves one latest row. So a single file reads two copies of a relation with one, as
+  a project does; the rule for copies had taken it for a choice and refused them.
 - At 100,000 rows, the better of two runs each: 0.8 to 2.6 times the earlier time
   where the earlier rows were right (25 pairs of a statement and its tables);
   1.7, 0.8 and 0.4 seconds for three that had not ended in 8 seconds; the first ten

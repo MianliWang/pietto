@@ -6,8 +6,7 @@ Three conditions met:
 
 - the query joins a `let` with `capture` lines and a `limit`, or one without a
   limit that selects a value of a field and another relation, such as
-  `known = customer_id in known_ids`, or an `lpad` with a calculated text or
-  width; or it is a single file with an `asof` JOIN;
+  `known = customer_id in known_ids`; or it is a single file with an `asof` JOIN;
 - another `inner join` or `cross join`, or an `any`, `exists` or `in` that a
   condition requires, stands beside it: in the same query, in a table that it
   reads or in a query that reads it. A `left join` or `right join` counts too
@@ -39,18 +38,26 @@ query order_offers:
 ```
 
 If you keep SQL from an earlier version, or a view made from it, emit it again. A
-result saved from such a query may be wrong too. PostgreSQL was right. A view whose
-own last SELECT joins such a `let`, or has the `asof` JOIN, must end in
-`HAVING TRUE`, or after an `ORDER BY` in `LIMIT 18446744073709551615`, before
-another query JOINs it or reads it in `any`, `exists` or `in`: MySQL merges it into
-that query, and Pietto cannot tell a view from a table.
+result saved from such a query may be wrong too. PostgreSQL was right.
+
+Look at the last SELECT of each view that you make from MySQL SQL. Where it joins a
+`LATERAL (...)` that ends in a `LIMIT`, the view must end in `HAVING TRUE`, or after
+an `ORDER BY` in `LIMIT 18446744073709551615`, before another query JOINs it or
+reads it in `any`, `exists` or `in`: MySQL merges it into that query, and Pietto
+cannot tell a view from a table. An `asof` JOIN is such a table, and so is a `let`
+that Pietto itself ends in `LIMIT 18446744073709551615`, as it now does where a
+`left join` reads one that selects a captured field or a computed value and no field
+that is never `None`.
 
 In projects and single files MySQL SQL now keeps the two apart: the relation with
 the other JOIN ends in `HAVING TRUE`, or in `LIMIT 18446744073709551615` where it
 has an `order by` or a later condition drops rows of an outer JOIN in it, and in a
 single file it can be a derived table `__pietto_chain`. MySQL stores its rows first: with 100,000 rows in
 each table, queries took 0.8 to 2.6 times as long, and the first ten rows of an asof
-JOIN that an index had served 0.5 seconds instead of 8 milliseconds. Other MySQL
+JOIN that an index had served 0.5 seconds instead of 8 milliseconds. Without an index
+a `left join` whose rows without a partner a later condition drops can take far
+longer where the joined table holds an `any` or a JOIN, more than 60 seconds instead
+of 9 in one case: write `inner join` there, which returns the same rows. Other MySQL
 statements, and those for other targets, keep their SQL.
 
 The project emission JSON has one additive `ranges` role for it, the `syntax`
@@ -60,7 +67,10 @@ role `kept_apart`.
 `relation_read_limit_exceeded`: with literals as parameters, one that reads such a
 relation twice where the relation's own SQL holds a parameter; and one that reads
 such a relation more than 61 times, also in the parts of a `union all`. Read the
-relation less often, or declare it again under another name. In a single file each
+relation less often, or declare it again under another name. A relation of a single
+file with an `asof` JOIN and another JOIN before a `right join` is now read at most
+twice (PIE-B1000) where an outer JOIN or a test reads it, as "Return the right rows
+on MySQL from a relation with an outer JOIN and another JOIN" says. In a single file each
 `__pietto_chain` also counts toward the 64 nested SELECTs that MySQL takes, so
 PIE-B1000 now refuses a chain of more than about 30 such relations, each read
 through the next. Details:

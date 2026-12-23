@@ -367,6 +367,15 @@ _APART = {
         ),
         (1, 1),
     ),
+    # MySQL would compute the captured field for a row that the LEFT JOIN fills with NULL, and
+    # no other column of the let tells that row.
+    "a let without a limit that a left join reads for a captured field": (
+        f"query result:\n{_FIRST}    from lhs\n{_RHS.format('inner')}{_JOIN_M}"
+        f"{_READ}".replace(_ORDER + "        limit 2\n", "").replace(
+            "id\n            v = rhs.key", "v = lhs.key"
+        ),
+        (1, 1),
+    ),
     # No HAVING can follow an ORDER BY.
     "in a relation with an order by": (
         f"{_FILLED}    order by:\n        lhs.id\nquery result:\n    from lhs\n"

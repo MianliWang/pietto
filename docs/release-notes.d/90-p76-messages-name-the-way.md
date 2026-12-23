@@ -74,9 +74,10 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   for any other condition, a `union all`. For two types, which no project
   compares, it names a header parameter in place of a literal, and the single file.
 - An INNER JOIN whose `on` tests a column that an earlier query computes by a
-  comparison, `and`, `or`, `matches(...)`, arithmetic or a conditional now emits
-  in a project. It was PIE-B1002 `join_output_nullability_drift`. So does one
-  whose `on` tests such a column that a `let` with `capture` lines reads.
+  comparison, `and`, `or`, `matches(...)` or arithmetic, or by a conditional with
+  such a branch, now emits in a project. It was PIE-B1002
+  `join_output_nullability_drift`. So does one whose `on` tests such a column that a
+  `let` with `capture` lines reads.
 - PIE-S2336 for an asof JOIN in a project query with a `let NAME:` block, or
   over the rows of a table function, names the way: do the asof JOIN in one
   table or query first and read it with `from`. It said that projects have no

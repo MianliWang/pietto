@@ -994,9 +994,10 @@ fn picks_tied_rows(text: &str) -> bool {
             None => words.push(c),
         }
     }
-    let limits = words
-        .match_indices("LIMIT ")
-        .any(|(at, _)| !words[at + 6..].starts_with("18446744073709551615"));
+    // An authored LIMIT has a line of its own. That of an asof JOIN stands in the JOIN's line and
+    // chooses among no tied rows: the shape's `unique` leaves one latest row.
+    let limits = (words.match_indices("\nLIMIT "))
+        .any(|(at, limit)| !words[at + limit.len()..].starts_with("18446744073709551615"));
     let windows = [
         "ROW_NUMBER(",
         "NTILE(",

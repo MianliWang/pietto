@@ -1630,7 +1630,8 @@ of `*`, at any depth, are refused:
   in place of `t`; a literal can also be a column of a table. A `def` holds no `let`:
   take the literal there as an argument and pass it `r`. An aggregate takes no
   such `let` beside it (PIE-S2310): in place of `sum(x) * 0.5`, select `s = sum(x)` in
-  an earlier query and write `s * r` in one that reads it. `+`, `-` and a sign take a
+  a relation `let`, which may read a header parameter, and write `s * r` where the
+  query reads it. `+`, `-` and a sign take a
   parameter as it stands.
 - PIE-B1003 `float_operand_relation_not_admitted`: one that reads another relation
   by `in`, `any`, `exists` or a `scalar` that reads the row outside it. Select that
@@ -3187,13 +3188,17 @@ JOIN prevented the wrong rows in all measurements, but another index did not.
 ### MySQL JOINs beside a LATERAL table
 
 MySQL 8.4.12 can return wrong rows, without an error, where a statement JOINs
-tables beside a LATERAL table that it does not merge:
+tables beside a LATERAL table that it does not merge, which is each one whose SQL
+ends in a `LIMIT`:
 
 - a joined `let` with `capture` lines and a `limit`;
-- a joined `let` with `capture` lines and no limit, where a selected value reads
-  both a field and another relation, such as `known = customer_id in known_ids`,
-  or is an `lpad` with a calculated text or width
-  ([in full](#relation-blocks-in-projects));
+- a joined `let` with `capture` lines and no limit that Pietto ends in
+  `LIMIT 18446744073709551615`: one where a selected value reads both a field and
+  another relation, such as `known = customer_id in known_ids`, or is an `lpad`
+  with a calculated text or width ([in full](#relation-blocks-in-projects)), and
+  one that a `left join` reads where it selects a captured field or a computed
+  value and no field of its own table that is never `None`
+  ([why](#mysql-project-values-behind-an-outer-join));
 - an `asof` JOIN of a single file.
 
 MySQL computes such a table for one row and keeps its rows until it reads the
@@ -3263,11 +3268,11 @@ a derived table `__pietto_chain`, named as in the section above.
 
 All of this holds in a view made from the SQL as long as the view is read alone.
 A query that JOINs the view, or reads it in an `any`, `exists` or `in`, brings
-another JOIN beside a LATERAL table of the view's own last SELECT, and Pietto
-cannot tell a view from a table. End the SQL of such a view in `HAVING TRUE`, or,
-where it ends in an `ORDER BY`, in `LIMIT 18446744073709551615`; without it,
-a JOIN of such a view over 40,000 rows with a table of 10,000 returned 68,238
-rows instead of 53,410.
+another JOIN beside a LATERAL table of the view's own last SELECT, also beside one
+with only Pietto's own LIMIT, and Pietto cannot tell a view from a table. End the
+SQL of such a view in `HAVING TRUE`, or, where it ends in an `ORDER BY`, in
+`LIMIT 18446744073709551615`; without it, a JOIN of such a view over 40,000 rows
+with a table of 10,000 returned 68,238 rows instead of 53,410.
 
 MySQL stores the rows of the other JOIN before it returns the first one. With
 100,000 rows in each table, whole results took 0.8 to 2.6 times as long as before
@@ -3277,6 +3282,14 @@ needs few rows and could take them from an index: the first ten rows of an `asof
 JOIN went from 8 milliseconds to 0.5 seconds. Such a query is faster when a
 relation chooses its rows before the JOINs: put the `where`, or the `order by` and
 `limit`, into a table that the query reads.
+
+Without an index, the LIMIT that keeps a `left join` apart from a condition on it can
+cost far more, as MySQL made an inner JOIN of that `left join` before. With 2,000
+rows in each table and `where j.k > 2` over `left join j`, a query went from 0.02 to
+5 seconds where the joined relation holds an `any`, and from 9 seconds to more than
+60 where it holds a JOIN as well. Write `inner join j` there, which returns the same
+rows, as the condition drops those without a partner: each of these queries then
+took 0.03 seconds or less, and so did each with an index.
 
 A statement that reads such a relation more than once reads a copy of its SQL
 for each read; MySQL computed it for each read before too. A 62nd read is refused,
@@ -3328,7 +3341,8 @@ the time.
 parameter, which a copy would repeat, or twice a relation that picks among
 tied rows, by a `limit` or a `row_number`, `ntile`, `lag`, `lead`,
 `first_value`, `last_value` or `nth_value` window or a `rows` frame in it or
-in what it reads, whose two copies could pick different rows: PIE-B1003
+in what it reads, whose two copies could pick different rows (an `asof` JOIN picks
+one latest row, by its `unique(...)`, and is copied): PIE-B1003
 `relation_read_limit_exceeded` in a project, at the first JOIN that reads
 the relation with the relation's declaration as a related location, or at that
 declaration when no JOIN reads it; PIE-B1000 in a single file. A relation of
@@ -4771,7 +4785,7 @@ query neighbours(step: Int, fill: Int):
 | a value of a window function on SQLite | PIE-B1003 `window_not_admitted` | SQLite takes a field there, and no literal either |
 | the default of `lag` and `lead` on PostgreSQL and MySQL, but for `Int` and `Text` | PIE-B1003 `window_default_not_admitted` | as a literal default of these types |
 | a `Date` or `Timestamp` default of `lag` and `lead` on SQLite | PIE-B1003 `window_not_admitted` | the default must be an `Int`, `Float`, `Text` or `Bool` |
-| an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again; beside an aggregate, select the aggregate in an earlier query and name the parameter in the query that reads it |
+| an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again; beside an aggregate, select the aggregate in a relation `let` and name the parameter where the query reads that `let` |
 | an operand of an `Int` `/` or `%` on MySQL in which the parameter can hide a NULL or a failure, such as `a / (b - n)` | PIE-B1003 `binary_operator_not_admitted` | the [guard](#int-division) reads the parameter once; name the operand in a `let` |
 | a `Float` GROUP BY key on MySQL that a parameter computes, such as `x + k` | PIE-B1003 `group_key_type_not_admitted` | the [key's rule](#float-values) takes a written number |
 | the number of a MySQL `sum` form that admits one number alone, such as `having paid >= 0` over a conditional sum | PIE-B1004 `sum_range_proof_missing` | the [form](#mysql-project-sumint-forms) admits no other literal either |
@@ -5127,7 +5141,8 @@ The earlier query also serves each place that reads no such `let`:
   as a constant or one that reads only a header parameter (PIE-S2332);
 - an operand over the row of an `any(...)`, which reads the earlier query then;
 - an operand beside an aggregate, such as a bind-safe `2.0` in `sum(y) / 2.0`, where
-  the earlier query selects the aggregate and the query that reads it divides;
+  the earlier query, or a `let` block where it reads a header parameter, selects the
+  aggregate and the query that reads it divides;
 - a `let` with `capture` lines, which takes no `let` of its own (PIE-S2370).
 
 A table takes no header parameter, and no relation reads a query that has one

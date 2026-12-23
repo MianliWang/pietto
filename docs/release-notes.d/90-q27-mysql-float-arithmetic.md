@@ -57,7 +57,7 @@ What stays refused on MySQL:
   `price * r`. A JOIN's `on`, a `qualify` and a relation `let` with `capture` lines
   read no such `let`: select the parameter there as a column of a relation `let`. A
   `def` holds none: give it an argument for a bind-safe literal. Beside an aggregate,
-  as in `sum(price) * 0.5`, select the aggregate under a name in an earlier query and
+  as in `sum(price) * 0.5`, select the aggregate under a name in a relation `let` and
   multiply that name by `r`;
 - a `*` or `/` whose operand reads another relation by `in`, `any`, `exists` or a
   `scalar` that reads the row outside it, now PIE-B1003
