@@ -32,6 +32,8 @@ from _pietto_sql_duckdb import (
     PREDICATED_SQL,
     PROJECTION,
     PROJECTION_SQL,
+    RANKED_FIRST,
+    RANKED_JOINS,
     SELF_JOINED,
     SELF_JOINED_SQL,
     TYPED_FIELDS,
@@ -41,10 +43,12 @@ from _pietto_sql_duckdb import (
     UUID_HEADER,
     UUID_OPTIONAL,
     contract,
+    fenced_ctes,
     filtered,
     joined_contract,
     narrowed,
     representation,
+    set_read_in_part,
     source_entry,
     statement,
     write,
@@ -70,7 +74,10 @@ def emit(
         emission_contract="contract.json",
         literal_policy=policy,
     )
-    return emission.status, json.loads(emission.document)
+    document = json.loads(emission.document)
+    if dialect == "duckdb" and (document.get("sql") or "").startswith("WITH "):
+        fenced_ctes(document)
+    return emission.status, document
 
 
 def blockers(document: dict[str, Any]) -> list[tuple[str, str]]:
@@ -2801,6 +2808,95 @@ table result:
     assert int(previous["representation"]["domain"]["max"]) >= 5000
     assert lowest["representation"]["domain"] == low["representation"]["domain"]
     assert average["representation"]["storage"]["kind"] == "arrow_float64"
+
+
+_TOP = "table top:\n    from orders\n"
+_FROM_TOP = "    limit 2\n\ntable result:\n    from top\n    select id\n"
+# Staged statements whose CTE fences and columns follow their reads: a stage
+# read once is inlined, one read twice is fenced, as is a JOIN stage over it
+# on either side, and a stage selects only what a later stage reads, but for
+# DISTINCT, an ordering by position and a set other than UNION ALL. `emit`
+# checks every staged statement against these rules (`fenced_ctes`); here
+# each also has its count of fences.
+STAGED_FENCES = {
+    "read_once": (
+        "table result:\n    from orders\n    let q = price + price\n    select id, q\n",
+        0,
+    ),
+    "read_twice": (_BASE + "table result:\n    union all base, base\n", 1),
+    "shared_ranked_stage": (RANKED_JOINS, 3),
+    "shared_on_the_left": (RANKED_FIRST, 3),
+    "unread_fields": (
+        _BASE + "table result:\n    from base\n    where ok\n    select id\n",
+        0,
+    ),
+    "no_field_read": (
+        _BASE + "table result:\n    from base\n    select n = count()\n",
+        0,
+    ),
+    "distinct": (
+        "table kinds:\n    from orders\n    select distinct ok, note\n\n"
+        "table result:\n    from kinds\n    select n = count()\n",
+        0,
+    ),
+    "union_all_read_once": (
+        _BASE + "table twice:\n    union all base, base\n\n"
+        "table result:\n    from twice\n    select id\n",
+        1,
+    ),
+    "union_distinct": (set_read_in_part("union distinct"), 0),
+    "except_all": (set_read_in_part("except all"), 0),
+    "ordered_by_fields": (
+        _TOP
+        + "    select id, amount, note\n    order by amount desc, id\n"
+        + _FROM_TOP,
+        0,
+    ),
+    "ordered_by_position": (
+        _TOP + "    select id, k = id * 2\n    order by k desc\n" + _FROM_TOP,
+        0,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", STAGED_FENCES)
+def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -> None:
+    body, fenced = STAGED_FENCES[case]
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    fences = fenced_ctes(document)
+    assert fences and sum(fences.values()) == fenced, document["sql"]
+    sql = document["sql"]
+    if case == "unread_fields":
+        # base selects id and ok, the two fields that the next stage reads.
+        assert [f'"c{k}"' in sql for k in range(5)] == [True, False, False, True, False]
+    if case == "no_field_read":
+        assert '"p0" AS (SELECT "c0" AS "e0" FROM temp.main."pietto_arrow_0" AS' in sql
+    if case == "distinct":
+        assert 'DISTINCT "c3" AS "e' in sql and '"c2" AS "e' in sql
+    if case == "union_all_read_once":
+        # base and the UNION ALL select only id, the field that the next stage reads.
+        assert '"p0" AS MATERIALIZED (SELECT "c0" AS "e0" FROM ' in sql
+        assert ' UNION ALL SELECT "e0" AS "e' in sql and sql.count(' AS "e') == 3
+    if case in ("union_distinct", "except_all"):
+        # The set compares id and amount, which no later stage reads: it keeps them.
+        assert (
+            '"s0" AS (SELECT "e0" AS "e4", "e1" AS "e5" FROM "p0"'
+            f' {case.replace("_", " ").upper()} SELECT "e2" AS "e4", "e3" AS "e5"'
+            ' FROM "p1")'
+        ) in sql
+    if case == "ordered_by_fields":
+        # The ordering reads the input's fields, so the stage keeps only id.
+        assert '"p0" AS (SELECT "c0" AS "e0" FROM ' in sql
+        assert (
+            ' ORDER BY "r"."c1" DESC NULLS FIRST, "r"."c0" ASC NULLS LAST LIMIT 2)'
+            in sql
+        )
+    if case == "ordered_by_position":
+        # ORDER BY 2 names k, which no later stage reads: the stage keeps it.
+        assert (
+            ' AS "e1" FROM ' in sql and " ORDER BY 2 DESC NULLS FIRST LIMIT 2)" in sql
+        )
 
 
 @pytest.mark.parametrize(

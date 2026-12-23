@@ -307,7 +307,17 @@ struct Builder<'a> {
     slots: HashMap<IdRef, Slot>,
     tables: HashMap<IdRef, String>,
     statement: DuckDBStages,
-    ctes: usize,
+    // Each CTE: its name, the index of its fence fragment and, for a JOIN stage, the
+    // names of the relations it joins.
+    ctes: Vec<(String, usize, Vec<String>)>,
+    // The second pass writes only the stage columns in `keep`. The first writes them all
+    // and records each read with the stage column that makes it (`None` in a clause or a
+    // stage that keeps its columns; an ordering by position reads every column of its
+    // stage), and the columns of each stage that may drop some.
+    keep: Option<HashSet<IdRef>>,
+    column: Option<IdRef>,
+    reads: Vec<(Option<IdRef>, IdRef)>,
+    stages: Vec<Vec<IdRef>>,
     // The clause being built, and the first node refused in it.
     clause: Option<Refusal>,
     refused: Option<Refusal>,
@@ -364,18 +374,23 @@ impl Builder<'_> {
             self.syntax(owner, ", ");
         }
     }
-    fn slot(&self, id: &IdRef) -> Option<Slot> {
+    /// The slot that holds a value, and the port it is held under.
+    fn slot(&self, id: &IdRef) -> Option<(IdRef, Slot)> {
         let mut current = id;
         for _ in 0..=self.values.carried.len() {
             if let Some(slot) = self.slots.get(current) {
-                return Some(slot.clone());
+                return Some((current.clone(), slot.clone()));
             }
             current = self.values.carried.get(current)?;
         }
         None
     }
+    fn writes(&self, column: &IdRef) -> bool {
+        self.keep.as_ref().is_none_or(|keep| keep.contains(column))
+    }
     fn read(&mut self, id: &IdRef, subject: &IdRef) -> Option<Shape> {
-        let slot = self.slot(id)?;
+        let (key, slot) = self.slot(id)?;
+        self.reads.push((self.column.clone(), key));
         // A staged Decimal with no source field is one that an earlier block computed.
         self.computed |= slot.shape.tag == "Decimal" && slot.shape.source.is_none();
         self.part(subject, "identifier", "column", slot.name);
@@ -1272,7 +1287,7 @@ impl Builder<'_> {
                         let [key] = order.as_slice() else {
                             return None;
                         };
-                        let input = self.slot(key.input.as_ref()?)?.shape;
+                        let input = self.slot(key.input.as_ref()?)?.1.shape;
                         if input.tag != "Int" || input.nullable {
                             return None;
                         }
@@ -1296,11 +1311,66 @@ impl Builder<'_> {
         self.finite_end(id, guard);
         Some(result)
     }
-    fn cte(&mut self, id: &IdRef, name: &str) {
-        self.syntax(id, if self.ctes == 0 { "WITH " } else { ", " });
-        self.ctes += 1;
+    fn cte(&mut self, id: &IdRef, name: &str, joined: Vec<String>) {
+        self.syntax(id, if self.ctes.is_empty() { "WITH " } else { ", " });
         self.part(id, "identifier", "relation", name);
+        let at = self.statement.code.len();
+        self.ctes.push((name.into(), at, joined));
         self.syntax(id, " AS MATERIALIZED (");
+    }
+    /// A CTE that two or more fragments after it read, and a JOIN stage over such a CTE,
+    /// keep `AS MATERIALIZED (`: the first is a shared computation, and the second keeps
+    /// DuckDB from joining two reads of it first. DuckDB inlines any other CTE.
+    fn fence(&mut self) {
+        let code = &mut self.statement.code;
+        // The definition and at least two reads.
+        let shared: HashSet<&str> = self
+            .ctes
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .filter(|name| {
+                code.iter()
+                    .filter(|f| f.role == "relation" && f.text == *name)
+                    .nth(2)
+                    .is_some()
+            })
+            .collect();
+        for (name, at, joined) in &self.ctes {
+            if !shared.contains(name.as_str())
+                && !joined.iter().any(|j| shared.contains(j.as_str()))
+                && let Some(fence) = code.get_mut(*at)
+            {
+                fence.text = " AS (".into();
+            }
+        }
+    }
+    /// The stage columns to write: those that a clause, a stage that keeps its columns or a
+    /// written column reads, and the first column of a stage that no read keeps, since
+    /// DuckDB refuses a relation with no column. Reads point only to earlier stages.
+    fn live(&self) -> HashSet<IdRef> {
+        let mut edges: HashMap<&IdRef, Vec<&IdRef>> = HashMap::new();
+        let mut todo = Vec::new();
+        for (reader, read) in &self.reads {
+            match reader {
+                Some(reader) => edges.entry(reader).or_default().push(read),
+                None => todo.push(read),
+            }
+        }
+        let mut live = HashSet::new();
+        let mut stages = self.stages.iter().rev();
+        loop {
+            while let Some(id) = todo.pop() {
+                if live.insert(id.clone()) {
+                    todo.extend(edges.get(id).into_iter().flatten().copied());
+                }
+            }
+            let Some(columns) = stages.next() else {
+                return live;
+            };
+            if !columns.iter().any(|c| live.contains(c)) {
+                todo.extend(columns.first());
+            }
+        }
     }
     fn stage_value(&mut self, b: &ProjectSQLSelectBlock, out: &IdRef) -> Option<Shape> {
         let v = self.values;
@@ -1430,7 +1500,7 @@ impl Builder<'_> {
             }
             self.syntax(id, " FROM (VALUES ");
         } else {
-            self.cte(id, &table);
+            self.cte(id, &table, vec![]);
             self.syntax(id, "SELECT * FROM (VALUES ");
         }
         for key in &body.columns {
@@ -1527,7 +1597,12 @@ impl Builder<'_> {
             let key = input.producer.as_ref().or(input.predecessor.as_ref())?;
             sources.push(key);
             for field in &input.ports {
-                let Slot { name, shape } = self.slot(field)?;
+                if !self.writes(field) {
+                    continue;
+                }
+                let (held, Slot { name, shape }) = self.slot(field)?;
+                // A read of the input's field is a read of the column that holds it.
+                self.reads.push((Some(field.clone()), held));
                 self.slots.insert(
                     field.clone(),
                     Slot {
@@ -1537,22 +1612,34 @@ impl Builder<'_> {
                 );
             }
         }
-        self.cte(id, &table);
+        let joined = sources
+            .iter()
+            .map(|s| self.tables.get(*s).cloned())
+            .collect::<Option<_>>()?;
+        self.cte(id, &table, joined);
         self.statement.width = self.statement.width.max(j.outputs.len() as i64);
         self.syntax(id, "SELECT ");
-        for (n, key) in j.outputs.iter().enumerate() {
+        let mut n = 0;
+        for key in &j.outputs {
             let port = p
                 .join_ports
                 .iter()
                 .find(|o| o.r#ref == *key && o.block == *id)?;
+            if !self.writes(key) {
+                continue;
+            }
             self.comma(id, n);
+            n += 1;
+            self.column = Some(key.clone());
             let mut shape = self.read(&port.source, key)?;
+            self.column = None;
             shape.nullable |= !port.nulling.is_empty();
             let name = format!("\"j{}\"", key.position);
             self.syntax(key, " AS ");
             self.part(key, "identifier", "label", &name);
             self.slots.insert(key.clone(), Slot { name, shape });
         }
+        self.stages.push(j.outputs.clone());
         self.syntax(id, " FROM ");
         self.relation(sources[0])?;
         self.syntax(id, &format!(" AS \"l\" {} JOIN ", kind[0]));
@@ -1586,7 +1673,7 @@ impl Builder<'_> {
     }
     fn set(&mut self, def: &ProjectSQLDefinition, last: bool) -> Option<()> {
         use crate::_project::project_sql_emission_sets::{KIND_SPELLING, QUANTIFIER_SPELLING};
-        use pietto_ast::ast_nodes::SetOperationKind as K;
+        use pietto_ast::ast_nodes::{SetOperationKind as K, SetOperationQuantifier as Q};
         let p = &self.values.plan;
         let body = p.set_bodies.iter().find(|s| s.definition == def.r#ref)?;
         let id = &body.r#ref;
@@ -1598,11 +1685,14 @@ impl Builder<'_> {
         }
         let table = format!("\"s{}\"", id.position);
         if !last {
-            self.cte(id, &table);
-        } else if self.ctes > 0 {
+            self.cte(id, &table, vec![]);
+        } else if !self.ctes.is_empty() {
             self.syntax(id, " ");
         }
-        let mut shapes: Vec<Shape> = Vec::new();
+        // INTERSECT, EXCEPT and UNION DISTINCT compare every column; UNION ALL compares none.
+        let prunable = !last && body.kind == K::Union && body.quantifier == Q::All;
+        let columns: Vec<IdRef> = def.exports.iter().map(|out| out.r#ref.clone()).collect();
+        let mut shapes: Vec<Option<Shape>> = vec![None; columns.len()];
         self.statement.width = self.statement.width.max(def.exports.len() as i64);
         for _ in 2..body.operands.len() {
             self.syntax(id, "(");
@@ -1628,34 +1718,43 @@ impl Builder<'_> {
                 );
             }
             self.syntax(key, "SELECT ");
+            let mut written = 0;
             for (n, (input, out)) in op.fields.iter().zip(&def.exports).enumerate() {
+                if prunable && !self.writes(&out.r#ref) {
+                    continue;
+                }
                 let f = p
                     .set_inputs
                     .iter()
                     .find(|f| f.r#ref == *input && f.operand == *key && f.position == n as i64)?;
-                self.comma(key, n);
+                self.comma(key, written);
+                written += 1;
+                self.column = prunable.then(|| out.r#ref.clone());
                 let mut shape = self.read(&f.binding.r#ref, input)?;
+                self.column = None;
                 if shape.tag != out.field.evidence.resolved_type.name || data_column(&shape.tag) {
                     return None;
                 }
-                if i == 0 {
-                    shape.source = None;
-                    shape.source_domain = false;
-                    shapes.push(shape);
-                } else {
-                    let current = shapes.get_mut(n)?;
-                    if !current.compatible(&shape) {
-                        return None;
+                match shapes.get_mut(n)? {
+                    Some(current) => {
+                        if !current.compatible(&shape) {
+                            return None;
+                        }
+                        current.nullable = match body.kind {
+                            K::Union => current.nullable || shape.nullable,
+                            K::Except => current.nullable,
+                            K::Intersect => current.nullable && shape.nullable,
+                        };
+                        current.bounds = current
+                            .bounds
+                            .zip(shape.bounds)
+                            .map(|((lo, hi), (l, h))| (lo.min(l), hi.max(h)));
                     }
-                    current.nullable = match body.kind {
-                        K::Union => current.nullable || shape.nullable,
-                        K::Except => current.nullable,
-                        K::Intersect => current.nullable && shape.nullable,
-                    };
-                    current.bounds = current
-                        .bounds
-                        .zip(shape.bounds)
-                        .map(|((lo, hi), (l, h))| (lo.min(l), hi.max(h)));
+                    first => {
+                        shape.source = None;
+                        shape.source_domain = false;
+                        *first = Some(shape);
+                    }
                 }
                 self.syntax(input, " AS ");
                 let label = if last {
@@ -1672,6 +1771,10 @@ impl Builder<'_> {
             }
         }
         for ((out, key), shape) in def.exports.iter().zip(&body.columns).zip(shapes) {
+            // A column that the second pass drops has no shape.
+            let Some(shape) = shape else {
+                continue;
+            };
             if last {
                 self.statement.columns.push(OutputColumn {
                     shape,
@@ -1689,7 +1792,10 @@ impl Builder<'_> {
                 );
             }
         }
-        self.boundaries(&def.r#ref, &body.columns)?;
+        self.boundaries(&def.r#ref, &body.columns, &columns)?;
+        if prunable {
+            self.stages.push(columns);
+        }
         if !last {
             self.syntax(id, ")");
             self.tables.insert(def.r#ref.clone(), table);
@@ -1743,8 +1849,8 @@ impl Builder<'_> {
             &b.predecessor
         };
         if !last {
-            self.cte(id, &name);
-        } else if self.ctes > 0 {
+            self.cte(id, &name, vec![]);
+        } else if !self.ctes.is_empty() {
             self.syntax(id, " ");
         }
         self.part(id, "syntax", "select", "SELECT ");
@@ -1753,7 +1859,8 @@ impl Builder<'_> {
             .iter()
             .filter(|b| b.definition == def.r#ref)
             .collect();
-        if projection && let Some(d) = boundaries.iter().find(|b| b.kind.value() == "distinct") {
+        let distinct = boundaries.iter().find(|b| b.kind.value() == "distinct");
+        if projection && let Some(d) = distinct {
             self.part(&d.r#ref, "syntax", "distinct", "DISTINCT ");
         }
         let mut selected = Vec::new();
@@ -1761,8 +1868,16 @@ impl Builder<'_> {
             .statement
             .width
             .max(b.exports.len().max(b.inputs.len()) as i64);
+        // DISTINCT reads every column of its stage.
+        let prunable = !last && !(projection && distinct.is_some());
+        let mut written = 0;
         for (i, out) in b.exports.iter().enumerate() {
-            self.comma(id, i);
+            if prunable && !self.writes(out) {
+                continue;
+            }
+            self.comma(id, written);
+            written += 1;
+            self.column = prunable.then(|| out.clone());
             let (shape, label) = if projection {
                 let export = def.exports.get(i)?;
                 if export.r#ref != *out {
@@ -1790,9 +1905,13 @@ impl Builder<'_> {
             } else {
                 (self.stage_value(b, out)?, format!("\"f{}\"", out.position))
             };
+            self.column = None;
             self.syntax(out, " AS ");
             self.part(out, "identifier", "label", &label);
             self.slots.insert(out.clone(), Slot { name: label, shape });
+        }
+        if prunable {
+            self.stages.push(b.exports.clone());
         }
         self.syntax(id, " FROM ");
         self.relation(from)?;
@@ -1829,7 +1948,7 @@ impl Builder<'_> {
             }
         }
         if projection {
-            self.boundaries(&def.r#ref, &selected)?;
+            self.boundaries(&def.r#ref, &selected, &b.exports)?;
         }
         if !last {
             self.syntax(id, ")");
@@ -1840,7 +1959,7 @@ impl Builder<'_> {
         }
         Some(())
     }
-    fn boundaries(&mut self, def: &IdRef, selected: &[IdRef]) -> Option<()> {
+    fn boundaries(&mut self, def: &IdRef, selected: &[IdRef], columns: &[IdRef]) -> Option<()> {
         let v = self.values;
         let p = &v.plan;
         let boundaries: Vec<_> = p
@@ -1916,6 +2035,9 @@ impl Builder<'_> {
                                 s.syntax(id, " AS BIGINT)");
                             } else if let Some(n) = selected.iter().position(|x| x == end) {
                                 s.part(id, "literal", "order_key", (n + 1).to_string());
+                                // A position names a place in the select list, so the
+                                // stage keeps every column.
+                                s.reads.extend(columns.iter().map(|c| (None, c.clone())));
                             } else {
                                 if ordered.len() != kinds.len() {
                                     return None;
@@ -2418,7 +2540,7 @@ pub(super) fn build(
     if defs.last().is_none_or(|d| d.r#ref != *selected) || !covered(plan) {
         return (Err(None), false);
     }
-    let mut builder = Builder {
+    let pass = |keep| Builder {
         values,
         slots: HashMap::new(),
         tables: HashMap::new(),
@@ -2428,16 +2550,29 @@ pub(super) fn build(
             width: 0,
             fields: values.width,
         },
-        ctes: 0,
+        ctes: vec![],
+        keep,
+        column: None,
+        reads: vec![],
+        stages: vec![],
         clause: None,
         refused: None,
         wider: false,
         computed: false,
     };
-    let built = builder.definitions(contract, &defs, selected);
+    // The first pass decides admission and finds the stage columns that are read; the
+    // second, a subset of the first, writes only those.
+    let mut builder = pass(None);
+    let mut built = builder.definitions(contract, &defs, selected);
+    let wider = builder.wider;
+    if built.is_some() && builder.statement.columns.len() == plan.exports.len() {
+        builder = pass(Some(builder.live()));
+        built = builder.definitions(contract, &defs, selected);
+    }
     match built {
         Some(()) if builder.statement.columns.len() == plan.exports.len() => {
-            let settled = defs.len() > 1 || (first && !builder.wider);
+            builder.fence();
+            let settled = defs.len() > 1 || (first && !wider);
             (Ok(Arc::new(builder.statement)), settled)
         }
         _ => (Err(builder.refused.or(builder.clause)), defs.len() > 1),

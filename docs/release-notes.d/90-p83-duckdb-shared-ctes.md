@@ -1,0 +1,28 @@
+### DuckDB stages are fenced only where a computation is shared
+
+A DuckDB statement with more than one block wrote every stage as
+`WITH "x" AS MATERIALIZED (...)`. DuckDB then stored each fenced JOIN stage
+whole and joined the stages in their written order: in TPC-H query 8 at
+scale 1, six JOIN stages each stored all 6,001,215 `lineitem` rows before the
+`where` removed most of them, and the statement held 2.6 GiB of buffers
+(21 MiB without the fences). A stage is now `AS MATERIALIZED` only when
+later stages read it two or more times, or when it is a JOIN stage that
+reads such a stage, which keeps its written join order; DuckDB inlines the
+others. Each stage also selects only the columns that a later stage reads,
+or its first column when none is read. A stage with `select distinct` or
+with an `order by` of a value that its `select` computes, a set operation
+other than `union all` and a VALUES source keep all their columns.
+
+The SQL of staged DuckDB statements changes, and its node count and size
+fall. Rows and diagnostics do not change, but for two cases. The limits on
+nodes, SQL bytes and artifact bytes apply to the statement as written, so a
+staged statement that was just over one of them can now emit. And a
+statement that failed with PIE-R3003 only on a check of a value that no
+result row needs can now return its rows: for example a value of a stage
+that the next stage only counts, or of a row that a later `where` or
+`limit` removes. Such failures depend on DuckDB's plan
+([Arithmetic](../spec/duckdb-arrow-route-v1.md#arithmetic)). In our 37
+comparison programs 239 of 262 fences go, and at TPC-H scale 1, under the
+route's session settings, no staged statement needs more than 1 GiB of
+memory: three needed 2 GiB or more before. Emit the SQL of such a
+statement again.

@@ -6,6 +6,7 @@ this helper imports no PyArrow itself."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from _pietto_sql_duckdb import (
     TYPED_FIELDS,
     TYPED_HEADER,
     contract,
+    fenced_ctes,
     filtered,
     joined_contract,
     source_entry,
@@ -45,14 +47,25 @@ def compiled(
     body = filtered(">=") if body is None else body
     header, fields = (TYPED_HEADER, TYPED_FIELDS) if typed else (HEADER, FIELDS)
     write(root, body, contract(source_entry(fields=fields)), header)
-    return execution.compile_query(
-        root,
-        module="main.pietto",
-        kind="query" if body.startswith("query") else "table",
-        name="result",
-        dialect="duckdb",
-        emission_contract="contract.json",
+    return checked(
+        execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query" if body.startswith("query") else "table",
+            name="result",
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
     )
+
+
+def checked(query: execution.CompiledQuery) -> execution.CompiledQuery:
+    """`query`, its emission checked against the rules for multiple stages
+    (`fenced_ctes`) when it is staged."""
+    document = json.loads(query.emission)
+    if document["sql"].startswith("WITH "):
+        fenced_ctes(document)
+    return query
 
 
 def projection(root: Path) -> execution.CompiledQuery:
@@ -68,13 +81,15 @@ def joined(
     """compile_query of `body` over the three joined sources, or over
     `header`'s sources with the contract `document`."""
     write(root, body, joined_contract() if document is None else document, header)
-    return execution.compile_query(
-        root,
-        module="main.pietto",
-        kind="query" if body.startswith("query") else "table",
-        name="result",
-        dialect="duckdb",
-        emission_contract="contract.json",
+    return checked(
+        execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query" if body.startswith("query") else "table",
+            name="result",
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
     )
 
 

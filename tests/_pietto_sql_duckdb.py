@@ -305,6 +305,51 @@ TWIN_JOINED = """table result:
         id = orders.id
         other = twin.id
 """
+# A ranked query that two JOIN stages read, as in a percentile by hand: the
+# row of each `ok` group that ranks last by amount, found twice. RANKED_FIRST
+# finds the same rows with the ranked query on the left of the first JOIN.
+_RANKED = """table ranked:
+    from orders
+    select:
+        ok
+        amount
+        rn = row_number() window(partition by ok order by amount)
+
+table counts:
+    from orders
+    group by ok
+    select ok, n = count()
+
+"""
+RANKED_JOINS = (
+    _RANKED
+    + """table result:
+    from counts
+    let last = ranked
+    inner join last on last.ok == counts.ok and last.rn == counts.n
+    let other = ranked
+    inner join other on other.ok == counts.ok and other.rn == counts.n
+    select:
+        ok = counts.ok
+        n = counts.n
+        high = last.amount
+        again = other.amount
+"""
+)
+RANKED_FIRST = (
+    _RANKED
+    + """table result:
+    from ranked
+    inner join counts on counts.ok == ranked.ok and counts.n == ranked.rn
+    let other = ranked
+    inner join other on other.ok == ranked.ok and other.rn == counts.n
+    select:
+        ok = ranked.ok
+        n = counts.n
+        high = ranked.amount
+        again = other.amount
+"""
+)
 
 
 def joined_contract() -> dict[str, Any]:
@@ -334,6 +379,18 @@ def filtered(operator: str, parameter: str = "min_amount: Int") -> str:
         id
         price
 """
+
+
+def set_read_in_part(operation: str) -> str:
+    """A set stage before the last over (ok, id) and (ok, amount), which differ
+    only in the Int that no later stage reads; a set other than UNION ALL
+    compares it, so it keeps both columns."""
+    return (
+        "table a:\n    from orders\n    select ok, id\n\n"
+        "table b:\n    from orders\n    select ok, amount\n\n"
+        f"table s:\n    {operation}:\n        from a\n        from b\n\n"
+        "table result:\n    from s\n    select ok\n"
+    )
 
 
 def statement(name: str, value: object) -> dict[str, object]:
@@ -388,3 +445,45 @@ def write(
     (root / "main.pietto").write_text(header + "\n" + body, encoding="utf-8")
     (root / "contract.json").write_text(json.dumps(document), encoding="utf-8")
     return root
+
+
+def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
+    """Each CTE of a staged statement, read from its tokens alone, and whether
+    it is `AS MATERIALIZED (`. Asserts the route page's rules for multiple
+    stages: a CTE that two or more later tokens read, and a JOIN stage over
+    one, is fenced, and no other is; and a later token reads every column of
+    a stage, but in a stage of one column and in one that keeps its columns:
+    DISTINCT, an ordering by position, a set other than UNION ALL, VALUES."""
+    sql = document["sql"].encode()
+    tokens = [
+        (sql[r["start"] : r["end"]].decode(), r["kind"], r["role"])
+        for r in document["ranges"]
+    ]
+    found = {}
+    for i, (text, kind, _) in enumerate(tokens):
+        if kind == "syntax" and text in (" AS (", " AS MATERIALIZED ("):
+            depth, end = 1, i
+            while depth:
+                end += 1
+                if tokens[end][1] == "syntax":
+                    depth += tokens[end][0].count("(") - tokens[end][0].count(")")
+            fenced = text == " AS MATERIALIZED ("
+            found[tokens[i - 1][0]] = (fenced, tokens[i + 1 : end], end)
+    reads = {
+        n: sum(t == n and r == "relation" for t, _, r in tokens) - 1 for n in found
+    }
+    for name, (fenced, body, end) in found.items():
+        joined = any(k == "syntax" and " JOIN " in t for t, k, _ in body)
+        inputs = [t for t, _, r in body if r == "relation"]
+        shared = reads[name] > 1 or joined and any(reads.get(t, 0) > 1 for t in inputs)
+        assert fenced == shared, (name, document["sql"])
+        keeps = any(
+            r in ("distinct", "order_key")
+            or (r == "set_operation" and t.strip() != "UNION ALL")
+            or "(VALUES " in t
+            for t, _, r in body
+        )
+        labels = {t for t, _, r in body if r == "label"}
+        later = {t.split(".")[-1] for t, _, r in tokens[end:] if r == "column"}
+        assert keeps or len(labels) < 2 or labels <= later, (name, document["sql"])
+    return {name: fenced for name, (fenced, _, _) in found.items()}

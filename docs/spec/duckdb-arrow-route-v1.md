@@ -156,9 +156,16 @@ table recent:
 Use this path with Arrow or typed VALUES inputs, preserved literals, no header
 parameters and fields of type `Int`, `Float`, `Text`, `Bool`, `Date`,
 `Timestamp` or `Decimal(p, s)` within the limits above. Each stage reads
-the columns of its own inputs by position. A materialized intermediate
-relation preserves a shared computation. A repeated reference gets its
-own binding. The same source, width, node and SQL size limits still apply.
+the columns of its own inputs by position. A stage that later stages read
+two or more times is a shared computation, written `AS MATERIALIZED`. A
+JOIN stage that reads such a stage is written `AS MATERIALIZED` too, so
+that DuckDB keeps the written join order there. DuckDB inlines every other
+stage. Each stage selects only the columns that a later stage reads, in
+their order, or its first column when no later stage reads one. A stage
+with `select distinct` or with an `order by` of a value that its `select`
+computes, a set operation other than `union all` and a VALUES source keep
+all their columns. A repeated reference gets its own binding. The same
+source, width, node and SQL size limits still apply.
 
 - Every block of a staged statement, a JOIN stage, a read of another query,
   a relation or scalar `let`, a window or a `qualify`, takes the expressions
@@ -340,8 +347,10 @@ infinity, a wrapped integer or a zero where binary64 underflowed.
   as `Float(amount) / quantity`'s does unless `quantity` is a `Float` too.
 - A `Float` sign keeps the sign of a zero: `-(0.0)` is `-0.0`. A result is
   NULL when an operand is. Whether a statement fails for a row that a
-  `where` removes, or that lies beyond the `limit`, depends on DuckDB's plan,
-  as for `sum` (failing beyond a `limit` was observed).
+  `where` removes, or that lies beyond the `limit`, or for a value that no
+  result row needs, such as one in a stage that the next stage only counts,
+  depends on DuckDB's plan, as for `sum` (failing beyond a `limit` was
+  observed).
 
 Integer division uses `//` and truncates toward zero. Both `/` and `%`
 require a divisor range that excludes zero (rule 7). The quotient proof
@@ -498,7 +507,8 @@ verifier, and consumes `ProjectSQLPlan`).
   `ORDER BY` and `LIMIT`. The renderer uses a fixed set of builtins and
   SQL operators. A backward asof JOIN uses a correlated subquery.
   [Multiple stages](#multiple-stages) can introduce subqueries and
-  materialized CTEs, including a typed VALUES source.
+  CTEs, including a typed VALUES source; a shared one is written
+  `AS MATERIALIZED`.
 - A physical input reads only `temp.main."pietto_arrow_<i>"`, the name under which the
   route registers the capture of the `i`-th source read (0-based, in FROM
   and JOIN order); two sources with one key, and two reads of one source,

@@ -28,6 +28,7 @@ from _pietto_execution_duckdb import (
     CUSTOMERS,
     ROWS,
     bag,
+    checked,
     compiled,
     customers,
     events,
@@ -49,6 +50,8 @@ from _pietto_sql_duckdb import (
     ORDERED,
     PREDICATED,
     PROJECTION,
+    RANKED_FIRST,
+    RANKED_JOINS,
     SELF_GROUPED,
     SELF_JOINED,
     TWIN_JOINED,
@@ -63,6 +66,7 @@ from _pietto_sql_duckdb import (
     filtered,
     joined_contract,
     narrowed,
+    set_read_in_part,
     source_entry,
     write,
 )
@@ -118,13 +122,15 @@ def test_verified_values_require_empty_access_and_check_pyarrow_on_every_call(
         document,
         header="",
     )
-    query = execution.compile_query(
-        root,
-        module="main.pietto",
-        kind="query",
-        name="q",
-        dialect="duckdb",
-        emission_contract="contract.json",
+    query = checked(
+        execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query",
+            name="q",
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
     )
     assert _refusal(query, access=None) == ("PIE-R1001", "PUBLIC_ACCESS_REQUIRED")
     extra = execution.DuckDBArrowInput("orders", orders(pa))
@@ -2104,13 +2110,15 @@ def _pair(pa: Any, tmp_path: Path, body: str = PAIR_BODY) -> tuple[Any, Any]:
     for field in entry["fields"][1:3]:
         field["representation"]["domain"].update(min=str(-ROOT_63), max=str(ROOT_63))
     root = write(tmp_path / "p", body, contract(entry), PAIR_HEADER)
-    query = execution.compile_query(
-        root,
-        module="main.pietto",
-        kind="table",
-        name="result",
-        dialect="duckdb",
-        emission_contract="contract.json",
+    query = checked(
+        execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="table",
+            name="result",
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
     )
     types = (pa.int64(), pa.int64(), pa.int64(), pa.float64(), pa.float64())
 
@@ -2381,6 +2389,78 @@ def test_staged_float_quotients_and_products_follow_postgres_float8(
             detail,
             "query",
         )
+
+
+_ALL = "table base:\n    from orders\n    select id, amount, note, ok, price\n\n"
+_TOP = "table top:\n    from orders\n"
+_FROM_TOP = "    limit 2\n\ntable result:\n    from top\n    select id\n"
+_RANKED_ROWS = [
+    {"ok": True, "n": 3, "high": 2**63 - 1, "again": 2**63 - 1},
+    {"ok": False, "n": 2, "high": 10, "again": 10},
+]
+# The operands of set_read_in_part over ROWS; neither holds a row twice.
+_BY_ID, _BY_AMOUNT = ({(r[3], r[k]) for r in ROWS} for k in (0, 1))
+# Staged statements with a stage read once (inlined), one read twice (fenced),
+# JOIN stages over a shared ranked stage on either side (fenced, in their
+# written order), stages that drop the fields no later stage reads (a UNION ALL
+# and an ordered limit too), and stages that keep every column (DISTINCT, a
+# set other than UNION ALL, an ordering by position), with the rows the oracle
+# gives over ROWS.
+STAGED_ROWS = {
+    "read_once": (
+        "table result:\n    from orders\n    let q = price + price\n    select id, q\n",
+        [{"id": r[0], "q": r[4] + r[4]} for r in ROWS],
+    ),
+    "read_twice": (
+        _ALL + "table result:\n    union all base, base\n",
+        [dict(zip(("id", "amount", "note", "ok", "price"), r)) for r in ROWS * 2],
+    ),
+    "shared_ranked_stage": (RANKED_JOINS, _RANKED_ROWS),
+    "shared_on_the_left": (RANKED_FIRST, _RANKED_ROWS),
+    "unread_fields": (
+        _ALL + "table result:\n    from base\n    where ok\n    select id\n",
+        [{"id": r[0]} for r in ROWS if r[3]],
+    ),
+    "distinct": (
+        "table kinds:\n    from orders\n    select distinct ok, note\n\n"
+        "table result:\n    from kinds\n    select n = count()\n",
+        [{"n": len({(r[3], r[2]) for r in ROWS})}],
+    ),
+    "union_all_read_once": (
+        _ALL + "table twice:\n    union all base, base\n\n"
+        "table result:\n    from twice\n    select id\n",
+        [{"id": r[0]} for r in ROWS * 2],
+    ),
+    "union_distinct": (
+        set_read_in_part("union distinct"),
+        [{"ok": ok} for ok, _ in _BY_ID | _BY_AMOUNT],
+    ),
+    "except_all": (
+        set_read_in_part("except all"),
+        [{"ok": ok} for ok, _ in _BY_ID - _BY_AMOUNT],
+    ),
+    "ordered_by_fields": (
+        _TOP
+        + "    select id, amount, note\n    order by amount desc, id\n"
+        + _FROM_TOP,
+        [{"id": r[0]} for r in sorted(ROWS, key=lambda r: (-r[1], r[0]))[:2]],
+    ),
+    "ordered_by_position": (
+        _TOP + "    select id, k = id * 2\n    order by k desc\n" + _FROM_TOP,
+        [{"id": r[0]} for r in sorted(ROWS, key=lambda r: -r[0])[:2]],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", STAGED_ROWS)
+def test_staged_fences_and_pruned_columns_keep_the_rows(
+    tmp_path: Path, case: str
+) -> None:
+    pa = _engine()
+    body, expected = STAGED_ROWS[case]
+    rows, handle = run(pa, compiled(tmp_path / "p", body), orders(pa))
+    assert bag(rows) == bag(expected)
+    assert handle.outcome.end == "COMPLETE"
 
 
 def test_staged_float_sums_of_expressions_are_checked(tmp_path: Path) -> None:

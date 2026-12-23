@@ -141,7 +141,8 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         "C22/A3" => "36773c3157610e57d87ee5b3807c7c8da37d1b0e7dcfa7a04ffad28108842020",
         "C22/A4" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
         "C22/B1" => "1fd59b90bef6be809227449bc3aa7fc30b35b0bae29a3be95d7f61286e57d4bb",
-        "C22/T1" => "5990e10b9e69c1b795a1deaa376aa4914c2cc1f49c8b96433bc82138cfb56c2b",
+        // T1's stage, read once, is inlined and selects only the fields read later.
+        "C22/T1" => "008d7fad52e379858cd5fcde7d116f91e98b7caf6e0d81226f7e745085a49d26",
         "C22/T2" => "bc9436a2d73e625c7a763fc72fa51e9bb9cb1b1849bf11f68f7866feb7562347",
         "C22/T3" => "709df4b8ee2d74c22cfa02c57659e41210a104e1f19eb287eafdc3f9790621fc",
         "C24/division-forward" => {

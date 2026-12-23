@@ -661,6 +661,36 @@ fn staged_emission_binds_the_exact_plan_and_token_origins() {
     first.assert_binding_refused(edited);
 }
 
+/// A stage read twice is fenced and one read once is not, and the stage that `where`
+/// writes selects only the field that the next stage reads: a flipped fence or a column
+/// that no later stage reads fails `verify_artifact`.
+#[test]
+fn staged_fences_and_columns_bind_their_bytes() {
+    let emitted = emit_with_body(
+        "literal_amount",
+        Some(
+            "    union all base, base\n\ntable base:\n    from orders\n    where ok\n    select id\n",
+        ),
+    );
+    let sql = &emitted.artifact().sql;
+    let mutants: [(&[u8], &[u8]); 3] = [
+        (b" AS MATERIALIZED (", b" AS ("),
+        (b" AS (", b" AS MATERIALIZED ("),
+        (b"SELECT \"c0\" AS", b"SELECT \"c3\" AS \"f0\", \"c0\" AS"),
+    ];
+    for (old, new) in mutants {
+        assert!(
+            sql.windows(old.len()).any(|w| w == old),
+            "{}",
+            String::from_utf8_lossy(sql)
+        );
+        let mut edited = copy(emitted.artifact());
+        edited.sql = replace_once(sql, old, new);
+        assert!(!emitted.verifies(&edited));
+        emitted.assert_binding_refused(edited);
+    }
+}
+
 /// tests/test_sql_duckdb_emission.py::test_a_forged_artifact_is_refused
 #[test]
 fn test_a_forged_artifact_is_refused() {
