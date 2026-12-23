@@ -56,6 +56,74 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
+    /// MySQL `lpad`: it keeps a longer text, which LPAD() cuts, and fails the statement where
+    /// LPAD() gives NULL for a text past the server's packet. A computed text or width is a column
+    /// of a derived table, so that MySQL computes it once.
+    fn mysql_pad(&mut self, value: &SQLOperation, alias: &str) -> Raises<()> {
+        let reference = Subject::from(value.original.original_ref());
+        let [text, width, fill] = value.operands.as_slice() else {
+            return Err(unrenderable("scalar call"));
+        };
+        let (t, w) = (Some((text, "`text`")), Some((width, "`width`")));
+        let f = Some((fill, ""));
+        let mut parts = vec![("CASE WHEN CHAR_LENGTH(", t), (") >= ", w), (" THEN ", t)];
+        parts.extend(
+            if rows::mysql_guarded_pad(self.ast, self.family(), value) {
+                vec![
+                    (" ELSE COALESCE(LPAD(", t),
+                    (", ", w),
+                    (", ", f),
+                    ("), CASE WHEN ", t),
+                    (" IS NOT NULL AND ", w),
+                    (
+                        " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END",
+                        None,
+                    ),
+                ]
+            } else {
+                vec![(" ELSE LPAD(", t), (", ", w), (", ", f), (") END", None)]
+            },
+        );
+        let columns: Vec<_> = [t, w]
+            .into_iter()
+            .flatten()
+            .filter(|(operand, _)| !rows::repeated_in_place(operand))
+            .collect();
+        let derived = !columns.is_empty();
+        if derived {
+            self.syntax("(SELECT ", "scalar_call_open", &reference)?;
+        }
+        for (index, (part, operand)) in parts.into_iter().enumerate() {
+            let role = match operand {
+                Some(_) if index == 0 && !derived => "scalar_call_open",
+                None if !derived => "scalar_call_close",
+                _ => "scalar_call_separator",
+            };
+            self.syntax(part, role, &reference)?;
+            match operand {
+                Some((operand, _)) if rows::repeated_in_place(operand) => {
+                    self.scalar(operand, alias)?;
+                }
+                Some((_, column)) => {
+                    let read = format!("`pad`.{column}");
+                    self.syntax(&read, "scalar_call_separator", &reference)?;
+                }
+                None => {}
+            }
+        }
+        for (index, (operand, column)) in columns.into_iter().enumerate() {
+            let part = if index == 0 { " FROM (SELECT " } else { ", " };
+            self.syntax(part, "scalar_call_separator", &reference)?;
+            self.scalar(operand, alias)?;
+            let named = format!(" AS {column}");
+            self.syntax(&named, "scalar_call_separator", &reference)?;
+        }
+        if derived {
+            self.syntax(") AS `pad`)", "scalar_call_close", &reference)?;
+        }
+        Ok(())
+    }
+
     /// `scalar` of one scalar call.
     pub(super) fn scalar_call(
         &mut self,
@@ -161,6 +229,7 @@ impl<'a> _Writer<'a> {
                     _ => return Err(unrenderable("scalar call")),
                 }
             }
+            "lpad" if family == "mysql" => self.mysql_pad(value, alias)?,
             "lpad" | "add_months" => {
                 let raise = format!(
                     " AS pg_catalog.int4) END), TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), CAST((SELECT '{DATE_OUT_OF_RANGE}') || '' AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)"
@@ -227,19 +296,6 @@ impl<'a> _Writer<'a> {
                             ", CAST(",
                             " AS pg_catalog.int4), ",
                             ") END)",
-                        ],
-                        &[0, 1, 0, 0, 1, 2],
-                    ),
-                    // MySQL's width takes no int4 cast.
-                    ("lpad", "mysql") => (
-                        &[
-                            "CASE WHEN CHAR_LENGTH(",
-                            ") >= ",
-                            " THEN ",
-                            " ELSE LPAD(",
-                            ", ",
-                            ", ",
-                            ") END",
                         ],
                         &[0, 1, 0, 0, 1, 2],
                     ),

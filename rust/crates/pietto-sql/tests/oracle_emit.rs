@@ -442,6 +442,12 @@ fn handbuilt_calls_match_the_oracle() {
                         .as_deref()
                         .unwrap_or(sql)
                 )
+                // `lpad` to a width that is no literal of at most 256 is guarded: LPAD() is
+                // NULL past the server's packet.
+                .replace(
+                    " ELSE LPAD(`code`, `width`, '0') END",
+                    " ELSE COALESCE(LPAD(`code`, `width`, '0'), CASE WHEN `code` IS NOT NULL AND `width` IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END",
+                )
             }
             (None, Some(sql)) => format!("{}\n", s_ref(sql)),
             (None, None) => oracle_text(out),

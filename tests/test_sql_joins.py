@@ -549,6 +549,9 @@ table nothing:
 table asked:
     from rhs
     select id, key, seen = any(o.key == rhs.id for o in rhs)
+table padded:
+    from rhs
+    select id, code = lpad("ab" if key > 7 else "c", 3, "0")
 table overall:
     from rhs
     select n = count(), top = max(rhs.id)
@@ -636,6 +639,11 @@ _TWICE = {
         + "    select a = lhs.id, b = q.seen",
         "copied",
     ),
+    "pad": (
+        _FULL.format(a="p", table="padded", key="id")
+        + "    select a = lhs.id, b = p.code",
+        "copied",
+    ),
     "full": (
         _FULL.format(a="f", table="paired_full", key="id")
         + "    select a = lhs.id, b = f.rid",
@@ -719,9 +727,9 @@ def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
     declaration."""
     query, expected, *policy = _TWICE[shape]
     body = f"{_VALUES}{_STORED}query result:\n    {query}\n"
-    doc = public(
-        emit(tmp_path, target, body, policy=(policy or ["preserve_literals"])[0])
-    )
+    raw = emit(tmp_path, target, body, policy=(policy or ["preserve_literals"])[0])
+    # The decoder reads no `lpad`.
+    doc = document(raw) if shape == "pad" else public(raw)
     if target == "postgres" or expected in (None, "copied"):
         assert doc["status"] == "VERIFIED"
         sql, ranges = doc["sql"].encode(), doc["ranges"]

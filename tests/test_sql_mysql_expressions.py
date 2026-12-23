@@ -374,6 +374,28 @@ def test_the_test_for_zero_holds_the_guards_of_the_divisor(tmp_path: Path) -> No
     )
 
 
+@pytest.mark.parametrize(
+    ("width", "shown", "checked"),
+    [("5", "5", False), ("256", "256", False), ("-3", "(-3)", False)]
+    + [("257", "257", True), ("id", "`id`", True), ("id + 1", "(`id` + 1)", True)],
+)
+def test_lpad_fails_where_the_packet_makes_it_null(
+    tmp_path: Path, width: str, shown: str, checked: bool
+) -> None:
+    # LPAD() is NULL past max_allowed_packet, whose least value holds 256
+    # characters: only a literal width up to there needs no check.
+    pad = f"LPAD(`email`, {shown}, '0')"
+    if checked:
+        pad = (
+            f"COALESCE({pad}, CASE WHEN `email` IS NOT NULL AND {shown} IS NOT NULL "
+            "THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END)"
+        )
+    assert (
+        f"CASE WHEN CHAR_LENGTH(`email`) >= {shown} THEN `email` ELSE {pad} END AS `a`"
+        in _selected(tmp_path, f'a = lpad(email, {width}, "0")')
+    )
+
+
 def test_a_chain_of_int_quotients_grows_by_one_guard_a_step(tmp_path: Path) -> None:
     chains = [
         _selected(tmp_path, "a = age" + " / age" * length) for length in range(1, 7)

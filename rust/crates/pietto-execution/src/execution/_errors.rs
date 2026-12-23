@@ -1469,8 +1469,8 @@ pub fn native_word(error: &Raised) -> Option<String> {
 /// one SQLSTATE and a translated message to several kinds, and `computing` says that a source of
 /// the statement can raise them too. MySQL's error 1690 quotes what failed: one of Pietto's
 /// guards, the first shared by an `Int` sum and an underflow, or a DOUBLE operation; any other
-/// `Int` operation quotes itself. A Date outside its range fails by a guard on both servers, and
-/// PostgreSQL's `lpad` to a width above its limit by another; PostgreSQL's error quotes its text.
+/// `Int` operation quotes itself. A Date outside its range fails by a guard on both servers, and an
+/// `lpad` past the server's limit by another; PostgreSQL's error quotes its text.
 pub fn numeric_word(
     error: &Raised,
     evidence: &[(&str, &str)],
@@ -1480,10 +1480,11 @@ pub fn numeric_word(
         TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
         TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_DECIMAL as DECIMAL,
         TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+        TARGET_CHECKED_TEXT_PACKET as PACKET,
     };
     use pietto_sql::sql::failures::{
         DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
-        MYSQL_INT_DIVISION_BY_ZERO, mysql_date_raised, mysql_raised,
+        MYSQL_INT_DIVISION_BY_ZERO, MYSQL_LPAD_RESULT_LIMIT, mysql_date_raised, mysql_raised,
     };
     let mysql = error.module == "mysql.connector.errors";
     let kinds: &[&str] = if mysql {
@@ -1494,6 +1495,8 @@ pub fn numeric_word(
             &[INT_DIVISION]
         } else if failed == mysql_raised(MYSQL_FLOAT_DIVISION_BY_ZERO) {
             &[DIVISION]
+        } else if failed == mysql_raised(MYSQL_LPAD_RESULT_LIMIT) {
+            &[PACKET]
         } else if failed == mysql_raised(MYSQL_FLOAT_UNDERFLOW) {
             &[INT, UNDERFLOW]
         } else if failed.starts_with("DOUBLE value is out of range in '") {
@@ -1531,6 +1534,7 @@ pub fn numeric_word(
         DIVISION => Some("float_division_by_zero"),
         // The kind that shares 22003 with an `Int` overflow is the smallest `Int` by -1.
         INT_DIVISION if !kinds.contains(&INT) => Some("int_division_by_zero"),
+        PACKET => Some("lpad_result_limit_exceeded"),
         _ => None,
     }
 }

@@ -757,6 +757,17 @@ END)`) and `division_guard_fail` (`), CAST(9223372036854775807 AS SIGNED) +
 CAST(5 AS SIGNED))`). These open and close its `binary` range in place of
 `binary_open` and `binary_close`.
 
+A MySQL `lpad` whose width has no proven bound of at most 256 ends the
+`evidence` of its `scalar_call` requirement with
+`{"limit_exceeded": "target_checked_text_packet"}`: its
+[SQL](../language.md#expressions) raises error 1690, by a `BIGINT` sum with the
+addend 6, where MySQL's `LPAD` gives NULL for a text past
+`max_allowed_packet`. A computed text or width of a MySQL `lpad` is written
+once, in the derived table `` `pad` ``, after the reads of its column. All of
+the form's own text has the roles `scalar_call_open`, `scalar_call_separator`
+and `scalar_call_close`. A Text result of a MySQL project whose
+`max_characters` is above 16,383 has the storage `my_utf8mb4_text`.
+
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
 `float_division_not_admitted` or `float_remainder_not_admitted`,

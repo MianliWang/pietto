@@ -10842,6 +10842,9 @@ pub const TARGET_CHECKED_BINARY64_UNDERFLOW: &str = "target_checked_binary64_und
 /// A Float `/`, or a PostgreSQL Float `%`, whose zero divisor fails the statement.
 pub const TARGET_CHECKED_BINARY64_DIVISION: &str = "target_checked_binary64_division";
 
+/// A MySQL `lpad` whose result may pass the server's packet, which fails the statement.
+pub const TARGET_CHECKED_TEXT_PACKET: &str = "target_checked_text_packet";
+
 /// An Int `/` or `%`, on MySQL under its guard, whose zero divisor fails the statement; on
 /// PostgreSQL MIN / -1 also fails, with an overflow's SQLSTATE. Kept from the project JSON.
 pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
@@ -10968,11 +10971,14 @@ pub fn target_checked(
 
 /// py: `_project/project_sql_emission_rows.py:7497`
 /// The evidence of each way one realized operation can fail its statement: a checked bigint
-/// range, a zero divisor, or a Float `+`, `-` or `*` that no literal fold proves
-/// finite (E4; on MySQL only in an MC E4 cell).
+/// range, a MySQL `lpad` past the server's packet, a zero divisor, or a Float `+`, `-` or `*`
+/// that no literal fold proves finite (E4; on MySQL only in an MC E4 cell).
 pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Vec<&'static str> {
     if target_checked(ast, family, operation) {
         return vec![TARGET_CHECKED_SIGNED64];
+    }
+    if mysql_guarded_pad(ast, family, operation) {
+        return vec![TARGET_CHECKED_TEXT_PACKET];
     }
     if operation.kind != "arithmetic" {
         return Vec::new();
@@ -13775,9 +13781,9 @@ pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
     Some((tag, result))
 }
 
-/// MySQL LPAD and Float rounding repeat operands. Limit them to leaves
-/// or, for unary rounding only, one sign over a finite inline Float.
-/// Rounding also takes what `mysql_quotient_operands` admits.
+/// MySQL Float rounding repeats its operand. Limit it to a leaf or one
+/// sign over a finite inline Float. Rounding also takes what
+/// `mysql_quotient_operands` admits.
 pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool {
     use pietto_plan::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter};
     if let [value @ RowValue::SQLUnary(unary)] = values {
@@ -13789,6 +13795,44 @@ pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool
     values
         .iter()
         .all(|v| matches!(v, RowValue::SQLStageReference(_) | RowValue::SQLAnchor(_)))
+}
+
+/// Whether MySQL's `lpad` writes this operand again at each use: a column or a constant. It
+/// computes any other once, as a column of a derived table.
+pub(super) fn repeated_in_place(value: &RowValue) -> bool {
+    !matches!(
+        value,
+        RowValue::SQLParameterRead(_)
+            | RowValue::SQLOperation(_)
+            | RowValue::SQLBlockRead(_)
+            | RowValue::SQLListOperation(_)
+    )
+}
+
+/// Whether MySQL reads this value from a subquery: a read of another relation, or a `lpad` that
+/// computes its text or width in a derived table.
+pub(super) fn mysql_subquery(value: &RowValue) -> bool {
+    match value {
+        RowValue::SQLBlockRead(_) => true,
+        RowValue::SQLOperation(operation) => {
+            operation.kind == "scalar_call"
+                && operation.original.callee_name() == Some("lpad")
+                && !(operation.operands.iter().take(2)).all(repeated_in_place)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a MySQL `lpad` can pass `max_allowed_packet`, past which MySQL's LPAD() gives NULL:
+/// unless its width is at most 256, whose text any packet holds.
+pub fn mysql_guarded_pad(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    use pietto_observe::_project::project_sql_emission_portable_schema::MYSQL_PACKET_FLOOR_CHARACTERS;
+    family == "mysql"
+        && operation.kind == "scalar_call"
+        && operation.original.callee_name() == Some("lpad")
+        && !(operation.operands.get(1))
+            .and_then(|width| proven_int_bounds(&realization_of(ast, width, family)))
+            .is_some_and(|(_, high)| i128::from(high) <= MYSQL_PACKET_FLOOR_CHARACTERS as i128)
 }
 
 /// One operand's `_static_literal_value`: `(tag, value)` of a literal or a carried
@@ -14103,8 +14147,8 @@ pub fn resolved_scalar_call_realization(
     if name == "lpad" {
         // Never truncates, so as wide as the text or the width. PostgreSQL's
         // guard fails a width that its lpad() cannot give; a range without an
-        // int4 is refused. The MySQL form repeats only leaves.
-        if !(postgres || family == "mysql" && leaf_operands) || values.len() != 3 || tag != "Text" {
+        // int4 is refused.
+        if !matches!(family, "postgres" | "mysql") || values.len() != 3 || tag != "Text" {
             return Err(SIGNATURE);
         }
         let (text, width, fill) = (&values[0], &values[1], &values[2]);
@@ -14116,14 +14160,7 @@ pub fn resolved_scalar_call_realization(
         {
             return Err(SIGNATURE);
         }
-        let bounds = proven_int_bounds(width);
-        let floor = pietto_observe::_project::project_sql_emission_portable_schema::MYSQL_PACKET_FLOOR_CHARACTERS as i64;
-        if family == "mysql"
-            && !bounds.is_some_and(|(low, high)| 0 <= low && low <= high && high <= floor)
-        {
-            return Err(SIGNATURE);
-        }
-        let (Some(bounds), Some(maximum)) = (bounds, max_characters(text)) else {
+        let (Some(bounds), Some(maximum)) = (proven_int_bounds(width), max_characters(text)) else {
             return Err(("PIE-B1004", "lpad_result_bound_missing"));
         };
         let wide = !int4_bounds(&[bounds.0, bounds.1]);

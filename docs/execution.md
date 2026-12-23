@@ -998,6 +998,10 @@ The guard of a project `lpad` whose width can leave the signed 32-bit range
 does the same: a result above 268,435,454 characters is `PIE-R3003` with the
 `detail` `lpad_result_limit_exceeded` on `postgres_rows` and `postgres_adbc`.
 
+An [`lpad`](language.md#expressions) whose text is past MySQL's
+`max_allowed_packet` fails on `mysql_rows` as `PIE-R3003` with the `detail`
+`lpad_result_limit_exceeded`. A larger packet or a smaller width avoids it.
+
 `Failure` also has two optional keyword-only fields. When a
 [declared-key check](#declared-key-verification) finds a duplicate on
 `postgres_rows`, `postgres_adbc` or `mysql_rows`, `failure.relation` is

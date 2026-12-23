@@ -302,14 +302,14 @@ fn test_tampered_mysql_sum_cell_argument_fails_compiled_replay() {
     }
 }
 
-/// tests/test_execution_compiled_bundle.py::test_a_negative_mysql_lpad_width_literal_fails_compiled_and_pure_readers
+/// A MySQL `lpad` width past 32 bits, which no compile emits, fails both readers of a bundle.
 #[test]
-fn test_a_negative_mysql_lpad_width_literal_fails_compiled_and_pure_readers() {
+fn a_mysql_lpad_width_literal_past_32_bits_fails_compiled_and_pure_readers() {
     let built = built("lpad/negative");
     untouched(&built);
     let forged = rewritten(&built.description, |record| {
         if record.address.kind == "literal" && *field(record, "value") == int(256) {
-            with_field(record, "value", int(-1))
+            with_field(record, "value", int(1 << 31))
         } else {
             record.clone()
         }

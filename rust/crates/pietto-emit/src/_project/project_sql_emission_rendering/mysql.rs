@@ -381,7 +381,7 @@ fn unmerged_lets(units: &[Unit]) -> HashSet<Unit> {
         };
         let nodes = rows::rendered_value_nodes(&column.value);
         let has = |wanted: fn(&RowValue) -> bool| nodes.iter().any(wanted);
-        has(|node| matches!(node, RowValue::SQLBlockRead(_)))
+        has(rows::mysql_subquery)
             && has(|node| {
                 matches!(
                     node,
@@ -429,9 +429,7 @@ fn mysql_stored(unit: &Unit, limited: bool) -> Option<bool> {
         let RowColumn::Value(column) = column else {
             return false;
         };
-        rows::value_nodes(&column.value)
-            .iter()
-            .any(|node| matches!(node, RowValue::SQLBlockRead(_)))
+        (rows::value_nodes(&column.value).iter()).any(rows::mysql_subquery)
     };
     let summed = |column: &RowColumn| {
         matches!(column, RowColumn::Window(c)

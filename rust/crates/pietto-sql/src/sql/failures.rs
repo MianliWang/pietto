@@ -19,8 +19,10 @@ pub const LPAD_RESULT_LIMIT: &str = "Pietto lpad result limit exceeded: the widt
 pub const MYSQL_FLOAT_UNDERFLOW: u8 = 1;
 pub const MYSQL_FLOAT_DIVISION_BY_ZERO: u8 = 4;
 pub const MYSQL_INT_DIVISION_BY_ZERO: u8 = 5;
+/// An `lpad` past the server's packet.
+pub const MYSQL_LPAD_RESULT_LIMIT: u8 = 6;
 
-/// `date_out_of_range`, number 6: a sum of days and 6 to 9223372036854775807 less 6, which fails
+/// `date_out_of_range`: a sum of days and 6 to 9223372036854775807 less 6, which fails
 /// for more than 0 days and else keeps them, so that the guard reads its date once.
 pub const MYSQL_DATE_RAISE: &str = "9223372036854775801 + (DATEDIFF";
 

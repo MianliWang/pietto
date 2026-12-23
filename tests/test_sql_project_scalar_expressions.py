@@ -1172,25 +1172,10 @@ def test_mysql_calendar_calls_keep_each_operand_once(tmp_path, policy):
 # Each body exercises the same operand and result rules in a different clause.
 LPAD_NOW_CASES = probe.LPAD_NOW_CASES
 LPAD_NOW_REFUSAL_BLOCKERS = {
-    "width_257": [("signature", 12, 9, 12, 33, "projection", 1)],
-    "width_16384": [("signature", 12, 9, 12, 35, "projection", 1)],
-    "width_negative": [("signature", 12, 9, 12, 32, "projection", 1)],
-    "width_unary_plus": [("signature", 12, 9, 12, 32, "projection", 1)],
-    "width_field": [("signature", 12, 9, 12, 32, "projection", 1)],
-    "width_conditional": [("signature", 12, 9, 12, 48, "projection", 1)],
-    "width_def_300": [("signature", 13, 9, 13, 28, "projection", 1)],
-    "text_conditional": [("signature", 12, 9, 12, 50, "projection", 1)],
-    "text_coalesce": [("signature", 12, 9, 12, 46, "projection", 1)],
-    "text_capture_read": [("signature", 19, 9, 19, 47, "projection", 2)],
     "grouped_lpad": [("aggregate", 13, 13, 13, 31, "projection", 0)],
     "grouped_now": [("aggregate", 13, 13, 13, 18, "projection", 0)],
     "grouped_having": [("aggregate", 13, 13, 13, 31, "projection", 0)],
     "order_names_the_item": [("order", 13, 5, 13, 15, "selected_plan", 0)],
-    "nested_lpad": [("signature", 12, 9, 12, 45, "projection", 1)],
-    "mixed_multi": [
-        ("signature", 19, 9, 19, 38, "projection", 2),
-        ("signature", 20, 9, 20, 47, "projection", 3),
-    ],
     "capture_body_order_limit": [
         ("correlated", 21, 13, 21, 33, "expression_block_use", 0)
     ],
@@ -1246,13 +1231,6 @@ _RERUN = (
 )
 # Each PIE-B1003 blocker's detail, reason and suggestion.
 _LPAD_NOW_BLOCKERS = {
-    "signature": (
-        "call_signature_not_admitted",
-        "UNSUPPORTED_RULE",
-        "Use an already supported scalar form with its reviewed operand "
-        "carriers, or keep this expression in check/plan. Do not use a cast or "
-        "a different contract to force emission.",
-    ),
     "aggregate": (
         "aggregate_composition_not_admitted",
         "UNSUPPORTED_RULE",
@@ -1291,8 +1269,11 @@ def test_project_lpad_and_now_keep_other_blockers(tmp_path, name, target):
         # The public route stops at the semantic error: no emission, no blocker.
         assert (document["status"], document["blockers"]) == ("BLOCKED", [])
         return
-    if target == "postgres":
+    if target == "mysql" and name == "width_field":
+        expected = [("PIE-B1002", "lpad_width_out_of_range")]
+    else:
         expected = LPAD_NOW_REFUSAL_POSTGRES.get(name, [])
+    if target == "postgres" or name == "width_field":
         assert document["status"] == ("BLOCKED" if expected else "VERIFIED")
         assert [
             (item["code"], item["subject"]["detail"])
@@ -1330,6 +1311,188 @@ def test_project_lpad_and_now_keep_other_blockers(tmp_path, name, target):
             LPAD_NOW_REFUSAL_BLOCKERS[name]
         )
     ]
+
+
+# A computed width whose bound MySQL's smallest packet may not hold, and the end of
+# the form that checks it.
+_WIDE = "sign(id) * 300"
+_PAD_GUARD = (
+    " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END"
+)
+
+
+def _pad_item(tmp_path, item, target="mysql"):
+    """The emission of one selected `p` and the SQL of its value."""
+    _, data = emit(
+        tmp_path, target, f"query result:\n    from rows\n    select p = {item}\n"
+    )
+    document = json.loads(data)
+    if document["status"] != "VERIFIED":
+        return document, None
+    rest = document["sql"].split("*/ " if target == "mysql" else "SELECT ", 1)[1]
+    return document, rest.split(" AS `p` FROM " if target == "mysql" else ' AS "p"')[0]
+
+
+def test_mysql_project_lpad_computes_its_text_and_width_once(tmp_path):
+    column = '`s0`.`text ``"é`'
+    zero = "CAST(X'30' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+    lower, five = f"LOWER({column})", "CAST(5 AS SIGNED)"
+    _, text = _pad_item(tmp_path / "text", 'lpad(lower(text), 5, "0")')
+    assert text == (
+        f"(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= {five} THEN `pad`.`text` "
+        f"ELSE LPAD(`pad`.`text`, {five}, {zero}) END FROM (SELECT {lower} AS `text`) AS `pad`)"
+    )
+    _, both = _pad_item(tmp_path / "both", f'lpad(lower(text), {_WIDE}, "0")')
+    _, width = _pad_item(tmp_path / "width", f'lpad(text, {_WIDE}, "0")')
+    computed = width.removeprefix(
+        f"(SELECT CASE WHEN CHAR_LENGTH({column}) >= `pad`.`width` THEN {column} "
+        f"ELSE COALESCE(LPAD({column}, `pad`.`width`, {zero}), CASE WHEN {column} "
+        f"IS NOT NULL AND `pad`.`width`{_PAD_GUARD} FROM (SELECT "
+    ).removesuffix(" AS `width`) AS `pad`)")
+    assert "`pad`" not in computed and computed.count("300") == 1
+    assert both == (
+        "(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= `pad`.`width` THEN `pad`.`text` "
+        f"ELSE COALESCE(LPAD(`pad`.`text`, `pad`.`width`, {zero}), CASE WHEN `pad`.`text` "
+        f"IS NOT NULL AND `pad`.`width`{_PAD_GUARD} "
+        f"FROM (SELECT {lower} AS `text`, {computed} AS `width`) AS `pad`)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "characters"),
+    [("-3", 64), ("0", 64), ("256", 256), ("5 if id > 1 else 256", 256)]
+    + [("257", 257), ("16383", 16383), ("16384", 16384), (_WIDE, 300)]
+    + [("2147483647", 2147483647), ("300 if id > 1 else 5", 300)],
+)
+def test_mysql_project_lpad_checks_a_text_that_may_pass_the_packet(
+    tmp_path, width, characters
+):
+    # LPAD() is NULL past max_allowed_packet, whose least value holds 256
+    # characters: a wider call fails there, and its requirement says so.
+    guarded = characters > 256
+    for target in TARGETS:
+        document, sql = _pad_item(
+            tmp_path / target, f'lpad(text, {width}, "é")', target
+        )
+        checked = [
+            item["evidence"][1:]
+            for item in document["requirements"]
+            if {"callable": "lpad", "namespace": "callable"} in item["evidence"]
+        ]
+        (column,) = document["columns"]
+        text = column["representation"]
+        assert text["domain"]["max_characters"] == characters
+        if target == "mysql":
+            assert sql.count("CAST(6 AS SIGNED)") == guarded
+            assert checked == [
+                [{"limit_exceeded": "target_checked_text_packet"}] if guarded else []
+            ]
+            assert text["storage"] == (
+                {"kind": "my_varchar", "length": characters}
+                if characters <= 16383
+                else {"kind": "my_utf8mb4_text"}
+            )
+        else:
+            assert checked == [[]]
+
+
+@pytest.mark.parametrize(
+    ("item", "refusal"),
+    [
+        ("coalesce({}, text)", None),
+        ("nullif({}, text)", None),
+        ("{} if id > 1 else text", None),
+        ("trim({})", None),
+        ("substr({}, 2, 3)", None),
+        ("upper(substr({}, 1, 40))", None),
+        ("len({})", None),
+        ("{} == text", None),
+        ('starts_with({}, "0")', None),
+        ("lower({})", ("PIE-B1004", "text_case_result_bound_missing")),
+        ("upper({})", ("PIE-B1004", "text_case_result_bound_missing")),
+        (
+            'replace({}, "0", "1")',
+            ("PIE-B1002", "text_replace_result_out_of_range"),
+        ),
+        ("concat({}, text)", ("PIE-B1003", "call_signature_not_admitted")),
+    ],
+)
+def test_mysql_project_reads_a_text_wider_than_a_varchar(tmp_path, item, refusal):
+    # A route checks the last four against the server's packet by the bound of
+    # their result, which this text passes; a narrower one reads it by substr().
+    for width, expected in ((16384, None), (16777216, None), (16777217, refusal)):
+        document, _ = _pad_item(
+            tmp_path / str(width), item.format(f'lpad(text, {width}, "0")')
+        )
+        if item.startswith("concat") and width > 16384:
+            expected = refusal  # 64 characters more
+        assert [
+            (blocker["code"], blocker["subject"]["detail"])
+            for blocker in document.get("blockers", [])
+        ] == ([expected] if expected else []), width
+
+
+def test_mysql_project_nested_lpad_grows_by_one_table_a_level(tmp_path):
+    # Every level reads the text below it from one derived table: two SELECTs a
+    # level, up to the 64 that a MySQL statement nests here.
+    def nested(levels):
+        item = "lpad(" * levels + "text" + ', 5, "0")' * levels
+        return _pad_item(tmp_path / str(levels), item)
+
+    lengths = [len(nested(levels)[1]) for levels in (2, 3, 4)]
+    assert lengths[1] - lengths[0] == lengths[2] - lengths[1]
+    assert nested(32)[1].count("AS `pad`") == 31
+    document, _ = nested(33)
+    assert [
+        (blocker["code"], blocker["subject"]["detail"])
+        for blocker in document.get("blockers", [])
+    ] == [("PIE-B1007", "select_nesting_limit_exceeded")]
+
+
+_PADDED = f'lpad(lower(text), {_WIDE}, "0")'
+_LPAD_CLAUSES = {
+    "where": f'    from rows\n    where {_PADDED} != "x"\n    select id\n',
+    "where_in": f'    from rows\n    where {_PADDED} in ("x", "y")\n    select id\n',
+    "order": f"    from rows\n    let p = {_PADDED}\n    select id, p\n"
+    "    order by p desc, id\n    limit 5\n",
+    "group": f"    from rows\n    let p = {_PADDED}\n    group by p\n"
+    "    select p, n = count()\n",
+    "distinct": f"    from rows\n    select distinct:\n        p = {_PADDED}\n",
+    "window": f"    from rows\n    let p = {_PADDED}\n    select:\n        id\n"
+    "        n = row_number() window(partition by p order by id)\n"
+    "        m = row_number() window(order by p, id)\n",
+    "qualify": f"    from rows\n    select:\n        id\n        p = {_PADDED}\n"
+    "    qualify row_number() window(order by id) < 5\n",
+    "join": "    let r = rows\n    from rows\n    left join r on r.id == rows.id\n"
+    '    select p = lpad(lower(r.text), sign(rows.id) * 300, "0")\n',
+    "on": "    let r = rows\n    from rows\n    left join r on r.id == rows.id "
+    f"and r.text == {_PADDED.replace('text', 'rows.text').replace('(id', '(r.id')}\n"
+    "    select id = rows.id, other = r.id\n",
+    "any": '    from rows\n    where any(lpad(lower(r.text), 3, "0") == rows.text '
+    "for r in rows)\n    select id\n",
+    "scalar": "    let m:\n        capture rows\n        from inner\n"
+    f"        where inner.id == rows.id\n        select p = {_PADDED}\n"
+    "    from rows\n    select id, p = scalar m.p\n",
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+@pytest.mark.parametrize("name", _LPAD_CLAUSES)
+def test_lpad_of_computed_operands_stands_in_every_clause(
+    tmp_path, name, policy, target
+):
+    before = (
+        "table inner:\n    from rows\n    select id, text\n\n"
+        if name == "scalar"
+        else ""
+    )
+    body = f"{before}query result:\n{_LPAD_CLAUSES[name]}"
+    _, data = emit(tmp_path, target, body, policy)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    assert (" AS `pad`)" in document["sql"]) == (target == "mysql")
+    _verify_execution_replay(tmp_path, target, "query", policy)
 
 
 def public_blockers(data):

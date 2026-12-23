@@ -2291,6 +2291,7 @@ pub fn _document(
                 rows::TARGET_CHECKED_SIGNED64_DIVISION => return None,
                 rows::TARGET_CHECKED_BINARY64_DIVISION => "division_by_zero",
                 rows::TARGET_CHECKED_BINARY64_UNDERFLOW => "underflow",
+                rows::TARGET_CHECKED_TEXT_PACKET => "limit_exceeded",
                 _ => "overflow",
             };
             Some(object(vec![(key, string(token))]))

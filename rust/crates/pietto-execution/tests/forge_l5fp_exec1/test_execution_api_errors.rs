@@ -252,7 +252,7 @@ fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
     use pietto_emit::_project::project_sql_emission_rows::{
         TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
         TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_SIGNED64 as INT,
-        TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
+        TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION, TARGET_CHECKED_TEXT_PACKET as PACKET,
     };
     let quotient = [OVERFLOW, UNDERFLOW, DIVISION].map(|kind| ("arithmetic", kind));
     let (sum, int) = (("aggregate", INT), ("arithmetic", INT));
@@ -296,6 +296,10 @@ fn a_numeric_error_is_named_by_the_only_failure_that_the_statement_records() {
         Some("float_underflow")
     );
     assert_eq!(mysql(&guard(2), &quotient), None);
+    let (pad, packet) = (Some("lpad_result_limit_exceeded"), ("scalar_call", PACKET));
+    assert_eq!(mysql(&guard(6), &[int, underflow_of, packet]), pad);
+    assert_eq!(mysql(&guard(6), &quotient), None);
+    assert_eq!(mysql(&guard(1), &[packet]), None);
     assert_eq!(mysql(double, &quotient), overflow);
     assert_eq!(mysql(double, &[int]), None);
     // An `Int` `/` or `%` names its zero divisor, and not the smallest `Int` by -1 (22003).

@@ -33,7 +33,7 @@ use crate::sql::expressions::{
 };
 use crate::sql::failures::{
     MYSQL_DATE_RAISE, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
-    MYSQL_INT_DIVISION_BY_ZERO, mysql_raise,
+    MYSQL_INT_DIVISION_BY_ZERO, MYSQL_LPAD_RESULT_LIMIT, mysql_raise,
 };
 use crate::sql::joins::{ConditionOf, compared_existence};
 use crate::sql::mysql_render::{mysql_error, quote, quote_qualified_identifier, render_literal};
@@ -1538,10 +1538,16 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             // MySQL LPAD truncates a longer text and is NULL for a negative width; Pietto's
-            // lpad keeps the text.
-            format!(
-                "CASE WHEN CHAR_LENGTH({text}) >= {width} THEN {text} ELSE LPAD({text}, {width}, {fill}) END"
-            )
+            // lpad keeps the text. It is NULL past max_allowed_packet as well, which holds 256
+            // characters at least.
+            let mut padded = format!("LPAD({text}, {width}, {fill})");
+            if _signed_int_literal(&expression.arguments[1]).is_none_or(|width| width > 256) {
+                padded = format!(
+                    "COALESCE({padded}, CASE WHEN {text} IS NOT NULL AND {width} IS NOT NULL THEN {} END)",
+                    mysql_raise(MYSQL_LPAD_RESULT_LIMIT)
+                );
+            }
+            format!("CASE WHEN CHAR_LENGTH({text}) >= {width} THEN {text} ELSE {padded} END")
         }
         // A Timestamp's month arithmetic has no form here yet.
         ("add_months", _)

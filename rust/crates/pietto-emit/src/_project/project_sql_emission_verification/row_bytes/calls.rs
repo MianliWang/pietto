@@ -34,7 +34,85 @@ fn call_spelling(family: &str, name: &str) -> Check<Option<&'static str>> {
     Ok(table.iter().find(|(k, _)| *k == name).map(|(_, v)| *v))
 }
 
+/// A MySQL `lpad` after `CASE WHEN CHAR_LENGTH(`: each operand's position (0 the text, 1 the
+/// width, 2 the fill) and the text after it.
+const PAD: [(usize, &str); 6] = [
+    (0, ") >= "),
+    (1, " THEN "),
+    (0, " ELSE LPAD("),
+    (0, ", "),
+    (1, ", "),
+    (2, ") END"),
+];
+
+/// The same where LPAD() can give NULL for a text past the server's packet, which then raises.
+const GUARDED_PAD: [(usize, &str); 8] = [
+    (0, ") >= "),
+    (1, " THEN "),
+    (0, " ELSE COALESCE(LPAD("),
+    (0, ", "),
+    (1, ", "),
+    (2, "), CASE WHEN "),
+    (0, " IS NOT NULL AND "),
+    (
+        1,
+        " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END",
+    ),
+];
+
+/// Whether the text or width of a MySQL `lpad` is a column of the derived table `pad`: any but
+/// a column read or a constant.
+pub(super) fn pad_column(operand: &RowValue) -> bool {
+    chain_of(operand).is_none()
+        && !matches!(
+            operand,
+            RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_)
+        )
+}
+
 impl RowBytes<'_> {
+    /// A computed text or width is a column of the derived table `pad`, written once behind the
+    /// form that reads it; a column read or a constant stands in the form itself.
+    fn mysql_pad(&mut self, value: &Arc<SQLOperation>, alias: &str) -> Check<()> {
+        let reference = sub(value.original.original_ref());
+        let operands: &[RowValue; 3] =
+            (value.operands.as_slice().try_into()).map_err(|_| "ValueError: scalar call family")?;
+        let columns = ["`text`", "`width`"].into_iter().zip(operands);
+        let columns: Vec<_> = columns.filter(|(_, operand)| pad_column(operand)).collect();
+        let width = rows::realization_of(self.ast, &operands[1], self.family);
+        let form: &[(usize, &str)] = match rows::proven_int_bounds(&width) {
+            Some((_, 257..)) | None => &GUARDED_PAD,
+            Some(_) => &PAD,
+        };
+        let between = "scalar_call_separator";
+        let mut role = "scalar_call_open";
+        if !columns.is_empty() {
+            self.syn(role, &reference, "(SELECT ")?;
+            role = between;
+        }
+        self.syn(role, &reference, "CASE WHEN CHAR_LENGTH(")?;
+        for (index, (position, text)) in form.iter().enumerate() {
+            let operand = &operands[*position];
+            match (columns.iter()).find(|(_, column)| std::ptr::eq(*column, operand)) {
+                Some((name, _)) => self.syn(between, &reference, &format!("`pad`.{name}"))?,
+                None => self.scalar(operand, alias)?,
+            }
+            let last = index + 1 == form.len() && columns.is_empty();
+            let role = if last { "scalar_call_close" } else { between };
+            self.syn(role, &reference, text)?;
+        }
+        for (index, (name, operand)) in columns.iter().enumerate() {
+            let opening = if index == 0 { " FROM (SELECT " } else { ", " };
+            self.syn(between, &reference, opening)?;
+            self.scalar(operand, alias)?;
+            self.syn(between, &reference, &format!(" AS {name}"))?;
+        }
+        if !columns.is_empty() {
+            self.syn("scalar_call_close", &reference, ") AS `pad`)")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn scalar_call(
         &mut self,
         value: &Arc<SQLOperation>,
@@ -134,6 +212,7 @@ impl RowBytes<'_> {
                     _ => return Err("ValueError: scalar call arity"),
                 }
             }
+            "lpad" if self.family == "mysql" => self.mysql_pad(value, alias)?,
             "lpad" | "add_months" => {
                 let (noon, above, below) = (
                     "TIMESTAMP '9000-01-01 12:00:00'",
@@ -201,17 +280,6 @@ impl RowBytes<'_> {
                             (0, ", CAST("),
                             (1, " AS pg_catalog.int4), "),
                             (2, ") END)"),
-                        ],
-                    ),
-                    ("lpad", "mysql") => (
-                        "CASE WHEN CHAR_LENGTH(",
-                        &[
-                            (0, ") >= "),
-                            (1, " THEN "),
-                            (0, " ELSE LPAD("),
-                            (0, ", "),
-                            (1, ", "),
-                            (2, ") END"),
                         ],
                     ),
                     ("add_months", "postgres") => (

@@ -603,8 +603,10 @@ computes a value, and each `where`, is a step like a table of its own. PostgreSQ
 copies the value that `a <= v <= b` tests, and that of `v in (a, b)` once for
 each option that reads a column and once for all the others, so
 `v = 1 if 0 <= v <= 10 else 2` doubles at each step there. MySQL computes the
-first argument of `nullif` twice, and the guard of a
-[`Float` `/`](#float-division) holds its dividend four times.
+first argument of `nullif` twice, the guard of a
+[`Float` `/`](#float-division) holds its dividend four times, and a single file
+writes the text of a MySQL `lpad` three times, or four where the width is no
+literal of at most 256.
 
 A step with GROUP BY, an aggregate, DISTINCT, a window or LIMIT stays apart,
 and its columns count as one node each in what reads them. A filter on such a
@@ -811,7 +813,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | the same count for a field-reading Boolean test. The sum needs the [checked MySQL sum forms](#aggregates-and-grouping) or is PIE-B1004 |
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | as single-file MySQL for a Boolean test that reads a field |
 | `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project |
-| `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END` | emitted for a width with a proven bound; one that can leave the signed 32-bit range has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | direct reads and literals with width proven in 0 to 256 |
+| `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END`; a result past the server's packet fails | emitted for a width with a proven bound; one that can leave the signed 32-bit range has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | emitted for a width proven in the signed 32-bit range; a result past the server's packet fails with `lpad_result_limit_exceeded`; refused for another width (PIE-B1002) and for one without a bound (PIE-B1004) |
 | `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | refused (PIE-B1000) | refused (PIE-B1000) | refused (PIE-B1003 `call_signature_not_admitted`; a unit `date_trunc_unit_not_admitted`; an ORDER BY key `order_expression_not_admitted`) | as PostgreSQL project |
 | `now()` ([Expressions](#expressions)) | `(statement_timestamp() AT TIME ZONE 'UTC')`, in SELECT items and WHERE | `UTC_TIMESTAMP(6)`, in SELECT items and WHERE | emitted, compiled and bound as a template | `UTC_TIMESTAMP(6)` in SELECT items and WHERE, including `date_of(now())` |
@@ -3007,7 +3009,8 @@ memory. A project writes a FULL JOIN as a set operation of its own
 relation with a `sum` window of an `Int` in a derived table that MySQL computes
 for each read, while a relation whose only windows are `Float` totals or other
 functions counts as stored, as does every relation with an `any(...)` or another
-subquery in an output, over a source or a relation. A single file writes a
+subquery in an output, over a source or a relation, or with an `lpad` of a
+calculated text or width ([Expressions](#expressions)). A single file writes a
 FULL JOIN as a derived table inside the SQL of its relation, which MySQL
 merges unless it has one of the forms above; to MySQL
 no column of that derived table is a constant, also one that holds a constant
@@ -3844,7 +3847,8 @@ the left rows without a row of the let, unless a condition reads the let. After
 the CROSS or INNER JOIN of a let with LIMIT, MySQL SQL therefore tests its first
 column, `WHERE NULLIF(m<n>.c0, m<n>.c0) IS NULL`, which every row passes. A let
 without LIMIT needs it only where a selected value reads both a field and another
-relation, such as `known = customer_id in known_ids`: MySQL SQL then also ends
+relation, such as `known = customer_id in known_ids`, or is an `lpad` with a
+calculated text or width: MySQL SQL then also ends
 the let in `LIMIT 18446744073709551615`, which keeps every row.
 
 A let read by `scalar`, `in` or `not in` may end in `order by` and `limit` the
@@ -5512,15 +5516,51 @@ width gives `None` there too. It refuses a width with no value in the signed
 `lpad_width_out_of_range`), a text or width with no proven bound, a
 `None` width included (PIE-B1004 `lpad_result_bound_missing`), and a `None`
 text (PIE-B1003 `call_signature_not_admitted`).
-MySQL project SQL emits the same `CASE WHEN CHAR_LENGTH(s) >= width THEN s
-ELSE LPAD(s, width, 'f') END` as in a file. The operands must be direct
-reads or literals, with a proven width argument in 0 to 256. This avoids
-repeating a nested expression every time a call is expanded. To pad the
-result of a calculation, assign that result to a row `let` first. With
-utf8mb4 the padding can occupy at most 1,024 bytes, which every supported
-server packet limit permits. An input that is already longer passes through
-unchanged. The surrounding WHERE, ORDER BY, JOIN, DISTINCT, window or
-LIMIT follows its own rules.
+MySQL project SQL takes the same texts, and widths that are proven in the signed
+32-bit range, and refuses with the same words; any other width, such as an `Int`
+field stored as `BIGINT`, is `lpad_width_out_of_range` there. It writes the form
+of a single file. A computed text or width, such as `lower(s)`
+or another `lpad`, becomes a column of a derived table, so that MySQL computes
+it once:
+
+```sql
+(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= 5 THEN `pad`.`text`
+ ELSE LPAD(`pad`.`text`, 5, '0') END FROM (SELECT LOWER(s) AS `text`) AS `pad`)
+```
+
+Each such call adds two levels to the
+[64 SELECTs](#statements-too-large-for-the-server) that a MySQL statement
+nests, and MySQL stores a relation with one in an output: a second read of that
+relation gets a copy and a third is refused
+([MySQL relations that a statement reads twice](#mysql-relations-that-a-statement-reads-twice)).
+Name the calculated value in a row `let` first, `let low = lower(s)`, where a
+statement needs more reads. A single file repeats the text in place. The
+surrounding WHERE, ORDER BY, JOIN, DISTINCT, window or LIMIT follows its own
+rules.
+
+MySQL's `LPAD` gives NULL, with a warning only, for a result that may take more
+than `max_allowed_packet` at four bytes a character: from 16,777,217 characters
+at the default of 64 MiB, and from 257 at the least setting. Unless the width
+is a literal of at most 256 in a single file, or has that proven bound in a
+project, both modes therefore write `LPAD(s, width, 'f')` as
+`COALESCE(LPAD(s, width, 'f'), CASE WHEN s IS NOT NULL AND width IS NOT NULL
+THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END)`. The
+statement then fails with error 1690 in place of the lost text, which
+`mysql_rows` reports with the detail
+[`lpad_result_limit_exceeded`](execution.md#errors). PostgreSQL gives the text,
+up to a limit of its own near 268 million characters. Which rows a database
+computes depends on its plan, so a width in a row that a later condition drops
+can fail the statement on one database and not on the other. As the key of an
+ORDER BY or a window, a text of 130,000 bytes
+also overflows MySQL's default `sort_buffer_size` with error 1038 until that is
+raised.
+
+A MySQL project result that may pass 16,383 characters, the most that a
+`VARCHAR` holds, is a `TEXT` value. An `intersect` or `except` refuses it, and
+`lower`, `upper`, `replace` and `concat` refuse a text or result that may pass
+16,777,216 characters, such as an `lpad` to an `INT` field, since a route compares
+the bound of their results with the server's packet;
+`substr(lpad(s, width, "0"), 1, 100)` gives them a shorter one.
 
 `add_months(d, n)` moves the `Date` `d` by `n` whole months, back for a
 negative `n`. When the day does not exist in the month reached, it is that

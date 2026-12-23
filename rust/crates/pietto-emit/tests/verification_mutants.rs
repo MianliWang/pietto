@@ -294,8 +294,8 @@ fn mysql_result(directory: &str, query: &str) -> Arc<dyn EmissionArtifact> {
     (mysql_artifact(directory, query).artifact.clone()).expect("VERIFIED")
 }
 
-/// `rendered` with another text for each token of the roles in `forms`, without the token for an
-/// empty text, every later range moved; and how many tokens that changed.
+/// `rendered` with another text for each token whose role or whole text is in `forms`, without the
+/// token for an empty text, every later range moved; and how many tokens that changed.
 #[allow(clippy::arc_with_non_send_sync)] // the plan's records are not `Send`/`Sync`
 fn reformed(rendered: &RenderedSQL, forms: &[(&str, &str)]) -> (RenderedSQL, usize) {
     let at = |offset: i64| usize::try_from(offset).expect("offset");
@@ -313,13 +313,11 @@ fn reformed(rendered: &RenderedSQL, forms: &[(&str, &str)]) -> (RenderedSQL, usi
     let (mut sql, mut events, mut count) = (Vec::new(), Vec::new(), 0);
     let mut moved = HashMap::from([(0, 0)]);
     for event in &rendered.events {
-        let form = forms.iter().find(|(role, _)| *role == event.role);
+        let token = &rendered.sql[at(event.start)..at(event.end)];
+        let form = (forms.iter()).find(|(of, _)| *of == event.role || of.as_bytes() == token);
         count += usize::from(form.is_some());
         let start = end(&sql);
-        sql.extend(form.map_or(
-            &rendered.sql[at(event.start)..at(event.end)],
-            |(_, text)| text.as_bytes(),
-        ));
+        sql.extend(form.map_or(token, |(_, text)| text.as_bytes()));
         moved.insert(event.end, end(&sql));
         if start < end(&sql) {
             events.push(placed(event, start, end(&sql)));
@@ -490,6 +488,37 @@ fn row_verifier_refuses_a_mysql_int_quotient_without_its_guard() {
         " AS SIGNED)",
     )];
     assert!(!verifies_edited(&*chain, &signed));
+}
+
+/// A MySQL `lpad` whose text may pass the server's packet verifies under its check and with one
+/// column of its derived table for each computed operand, and in no other form.
+#[test]
+fn row_verifier_refuses_a_mysql_lpad_in_another_form() {
+    let artifact = mysql_result(
+        "verification_lpad",
+        "query result:\n    from rows\n    select r = lpad(trim(\"ab\"), sign(id) * 300, \"0\")\n",
+    );
+    let base = artifact.base().expect("base");
+    let verifies = |forms: &[(&str, &str)], tokens: usize| {
+        let (edited, count) = reformed(&base.rendered, forms);
+        assert_eq!(count, tokens, "{forms:?}");
+        verify_row_bytes(&base.arena, &base.ast, &edited).expect("verdict")
+    };
+    assert!(verifies(&[], 0));
+    let check = |addend: u8| {
+        format!(
+            " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST({addend} AS SIGNED) END) END"
+        )
+    };
+    for (token, tokens, other) in [
+        (&*check(6), 1, &*check(1)),
+        (" ELSE COALESCE(LPAD(", 1, " ELSE (LPAD("),
+        ("`pad`.`text`", 4, "`pad`.`width`"),
+        (" AS `width`", 1, " AS `text`"),
+        (") >= ", 1, ") > "),
+    ] {
+        assert!(!verifies(&[(token, other)], tokens), "{token}");
+    }
 }
 
 /// A MySQL statement whose FULL JOIN reads a grouped relation twice, which MySQL keeps in one

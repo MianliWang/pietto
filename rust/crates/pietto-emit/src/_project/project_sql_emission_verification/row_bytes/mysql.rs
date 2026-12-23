@@ -74,14 +74,25 @@ pub(super) fn body_facts(
     (parameters, tied)
 }
 
+/// Whether MySQL reads a value from a subquery: another relation's, or the derived table of a
+/// `lpad` with a computed text or width.
+fn reads_subquery(node: &RowValue) -> bool {
+    match node {
+        RowValue::SQLBlockRead(_) => true,
+        RowValue::SQLOperation(call) => {
+            call.original.callee_name() == Some("lpad")
+                && call.operands.iter().take(2).any(calls::pad_column)
+        }
+        _ => false,
+    }
+}
+
 /// Whether MySQL stores a CTE unit in a temporary table: None when it merges the unit into
 /// its readers, else whether the table can hold more than one row (`every_row`: the unit ends
 /// in that LIMIT).
 pub(super) fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
-    let reads_a_block = |column: &RowColumn| match column {
-        RowColumn::Value(c) => (crate::_project::project_sql_emission_rows::value_nodes(&c.value))
-            .iter()
-            .any(|node| matches!(node, RowValue::SQLBlockRead(_))),
+    let subquery = |column: &RowColumn| match column {
+        RowColumn::Value(c) => rows::value_nodes(&c.value).iter().any(reads_subquery),
         _ => false,
     };
     match unit {
@@ -94,7 +105,7 @@ pub(super) fn stored_rows(unit: &Unit, every_row: bool) -> Option<bool> {
             None => (body.window.is_some()
                 && !(body.columns.iter())
                     .any(|c| matches!(c, RowColumn::Window(c) if checked_outside(c)))
-                || body.columns.iter().any(reads_a_block))
+                || body.columns.iter().any(subquery))
             .then_some(true),
         },
         Unit::Result(body) => (body.distinct.is_some() || body.limit.is_some()).then_some(true),
@@ -541,7 +552,7 @@ pub(super) fn unmerged_bodies(units: &[Unit]) -> HashSet<Unit> {
                     };
                     let (mut field, mut read) = (false, false);
                     for node in rows::rendered_value_nodes(&column.value) {
-                        read |= matches!(node, RowValue::SQLBlockRead(_));
+                        read |= reads_subquery(&node);
                         field |= matches!(
                             node,
                             RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_)

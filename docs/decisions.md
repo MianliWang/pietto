@@ -3313,3 +3313,30 @@ for SQLite follows in a slice of its own.
   detail. For the `Int` forms, the comparison above takes the place of the
   paired cells that D77.21, D77.24 and D77.29 asked for. The text of these
   entries stays as it is.
+
+## MySQL `lpad` of any text and width, 2026-12-21
+
+The owner approved Q32 of the fourth decision sheet, option A, on 2026-12-21
+in Toronto ("approve all your recommendations").
+
+- MySQL `lpad` takes every argument that a PostgreSQL project takes, with
+  its width proven in 32 bits. This replaces the 256
+  limit and the `lpad` cells of D77.23, and R14 of D77.29 for `lpad`.
+- In both modes a text that MySQL's `LPAD` loses past `max_allowed_packet`
+  fails the statement. The check reads a NULL result beside two arguments
+  that are not NULL. A width of at most 256 needs none, since the smallest
+  packet holds 1,024 bytes, and keeps its SQL.
+- `concat` and `replace` get no such check. `mysql_rows` compares their
+  bounds with the server's packet before it runs. SQL that runs outside
+  Pietto on a server with a small packet can still give NULL, and the
+  language page says so.
+- `lower` and `upper` leave R15's known limitation, because the packet does
+  not affect them. `replace` stays in it.
+- In a project the compiler writes a computed text or width into a derived
+  table, so the source needs no `let`. A single file keeps repeating it,
+  because MySQL takes no subquery as a GROUP BY key of its own SELECT
+  (error 1055).
+- A project text of more than 16,383 characters has the storage
+  `my_utf8mb4_text`. `lower`, `upper`, `replace` and `concat` take it up to
+  their bound of 16,777,216 characters, and INTERSECT and EXCEPT refuse it
+  ([the entry on date choices, text and rounding forms](#date-choices-text-and-rounding-forms-in-projects-2026-12-21)).

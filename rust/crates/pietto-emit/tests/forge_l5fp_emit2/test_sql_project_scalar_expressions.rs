@@ -6,7 +6,6 @@ use pyvalue::json::Value;
 
 use crate::forge::{Case, build_case, cases, document, field, param, text};
 use crate::forge_l5fp_emit2::FIXTURE;
-use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::{numeric, numeric_blockers};
 
 const FILE: &str = "test_sql_project_scalar_expressions";
 
@@ -65,13 +64,11 @@ fn test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list() {
     }
 }
 
-/// tests/test_sql_project_scalar_expressions.py::test_mysql_project_nested_lpad_is_refused_in_linear_work
-///
-/// The `build_row_value` call count is a Python performance law and retires as
-/// D-l5fx-pcore-2 (a) rules; the public half, MySQL's refusal at the select item at every
-/// depth, is ported.
+/// The programs of tests/test_sql_project_scalar_expressions.py::
+/// test_mysql_project_nested_lpad_is_refused_in_linear_work: MySQL refused every depth, and now
+/// emits each until its derived tables pass the statement's nesting limit.
 #[test]
-fn test_mysql_project_nested_lpad_is_refused_in_linear_work() {
+fn mysql_project_nested_lpad_emits_up_to_the_nesting_limit() {
     let all = cases(
         FIXTURE,
         FILE,
@@ -79,11 +76,13 @@ fn test_mysql_project_nested_lpad_is_refused_in_linear_work() {
     );
     assert_eq!(all.len(), 5, "depths 4, 8, 16, 32, 64");
     for (id, calls) in all {
-        assert_eq!(
-            numeric_blockers(&build_case(&calls[0])),
-            numeric(&[("PIE-B1003", "call_signature_not_admitted", 12, 9)]),
-            "{id}"
-        );
+        let case = build_case(&calls[0]);
+        if id.contains("64") {
+            let nesting = "select_nesting_limit_exceeded";
+            assert_eq!(details(&case), [nesting], "{id}");
+        } else {
+            assert_eq!(text(field(&document(&case), "status")), "VERIFIED", "{id}");
+        }
     }
 }
 

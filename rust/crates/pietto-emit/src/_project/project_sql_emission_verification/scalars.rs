@@ -1452,9 +1452,9 @@ pub fn _temporal_carrier(realization: &Realization) -> bool {
 pub const TARGET_CHECKED: &str = "target_checked_signed64_narrowing";
 
 /// Independent evidence of the ways an operation can fail on the target: its checked signed 64
-/// bits, a Float result outside binary64 or rounded to zero, and a zero divisor. An Int division
-/// has a kind of its own; a MySQL one by a literal other than 0 cannot fail so, and MySQL's
-/// Float `%` gives NULL for a zero divisor.
+/// bits, a text past MySQL's packet, a Float result outside binary64 or rounded to zero, and a
+/// zero divisor. An Int division has a kind of its own; a MySQL one by a literal other than 0
+/// cannot fail so, and MySQL's Float `%` gives NULL for a zero divisor.
 pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Vec<&'static str> {
     if _target_checked(ast, family, value) {
         return vec![TARGET_CHECKED];
@@ -1462,6 +1462,19 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
     let RowValue::SQLOperation(operation) = value else {
         return Vec::new();
     };
+    // A MySQL `lpad` to more characters than the smallest packet holds.
+    if family == "mysql"
+        && operation.kind == "scalar_call"
+        && operation.original.callee_name() == Some("lpad")
+    {
+        let widest = (operation.operands.get(1))
+            .map(|width| rows::realization_of(ast, width, family))
+            .and_then(|width| rows::proven_int_bounds(&width));
+        return match widest {
+            Some((_, high)) if high <= 256 => Vec::new(),
+            _ => vec!["target_checked_text_packet"],
+        };
+    }
     if operation.kind != "arithmetic" {
         return Vec::new();
     }
