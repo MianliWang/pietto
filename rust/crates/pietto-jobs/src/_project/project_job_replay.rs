@@ -57,7 +57,7 @@ pub const MAX_PURPOSE_BYTES: i64 = 256;
 /// py: `_project/project_job_replay.py:60`: the trusted host wall clock (`time.time`). Python
 /// tests inject explicit boundaries; Rust has no injection point (as the sink's `_wall`).
 pub fn _wall() -> f64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "forge-seam"))]
     if let Some(now) = WALL.get() {
         return now;
     }
@@ -68,6 +68,10 @@ pub fn _wall() -> f64 {
 
 /// py: `_project/project_job_replay.py:61`: `time.monotonic`.
 pub fn _monotonic() -> f64 {
+    #[cfg(any(test, feature = "forge-seam"))]
+    if let Some(now) = MONOTONIC.get() {
+        return now;
+    }
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     let now = (now.tv_sec * 1_000_000_000 + now.tv_nsec) as f64 / 1e9;
     #[cfg(test)]
@@ -75,14 +79,19 @@ pub fn _monotonic() -> f64 {
     now
 }
 
+#[cfg(any(test, feature = "forge-seam"))]
+thread_local! {
+    /// Test-only clock seams (Q2(b): Python's tests patch replay's `_wall`): this thread's wall
+    /// and monotonic clocks, when set (`workspace_oracle` holds both over one short acceptance).
+    pub static WALL: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    pub static MONOTONIC: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only clock seam (L5 ruling Q2(b): Python's tests patch `_monotonic` of replay,
     /// publication and extraction): seconds added to this thread's monotonic clock.
     pub(crate) static MONOTONIC_SHIFT: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
-    /// Test-only clock seam (Q2(b): Python's tests patch replay's `_wall`): this thread's wall
-    /// clock, when set.
-    pub(crate) static WALL: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// Test-only step seam (Q2(b): Python's tests wrap or replace `_rebatch` and `_covered`):
     /// called with the step's name (`rebatch` after a decode, `covered` before the check); an
     /// error is the step's.

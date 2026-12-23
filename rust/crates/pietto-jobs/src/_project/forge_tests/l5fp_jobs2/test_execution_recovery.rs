@@ -11,13 +11,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 
 use super::forge;
 use super::test_jobs_runtime::{
-    Cleanup, Gate, cleanup, database, plan, policy, raises, rows, runtime, setup, unit, wait_for,
+    Cleanup, Gate, Plan, X, cleanup, database, plan, policy, raises, rows, runtime, setup, unit,
+    wait_for,
 };
 use crate::_project::project_job_capture as c;
 use crate::_project::project_job_extraction as x;
@@ -168,25 +170,12 @@ fn test_recoverable_pending_close_reuses_the_s08_single_retry() {
     stored.workspace.close().expect("close");
 }
 
-/// tests/test_execution_recovery.py::test_pending_close_refuses_an_unresolved_single_retry
-///
-/// The retried close blocks past the pending close's one-second wait: RUNTIME_CLOSE_UNJOINED
-/// after one resume, and the runtime stays open (no runtime close). Released, the same
-/// pending close then completes.
-#[test]
-fn test_pending_close_refuses_an_unresolved_single_retry() {
-    let Some(fixture) = setup("recovery-pending-unresolved") else {
-        return;
-    };
-    let generation = fixture.store.generation.clone();
-    let planned = plan(&generation, vec![rows(1)]);
-    let gate = Arc::new(Gate::default());
-    cleanup(
-        &planned,
-        vec![Cleanup::Fail, Cleanup::Block(Arc::clone(&gate))],
-    );
-    let opened = runtime(&fixture, policy());
-    let handle = opened.submit(unit(&fixture, "CAPTURE")).expect("submit");
+/// The pending close of a capture whose owner closes as `steps` say, the first one failing.
+fn waiting(fixture: &X, steps: Vec<Cleanup>) -> (Arc<Plan>, pj::PendingClose) {
+    let planned = plan(&fixture.store.generation, vec![rows(1)]);
+    cleanup(&planned, steps);
+    let opened = runtime(fixture, policy());
+    let handle = opened.submit(unit(fixture, "CAPTURE")).expect("submit");
     assert!(wait_for(
         || {
             (opened.wait(&handle, 0.0).expect("wait").activity.as_deref())
@@ -194,8 +183,27 @@ fn test_pending_close_refuses_an_unresolved_single_retry() {
         },
         60.0
     ));
-    let pending = pj::PendingClose::new(Arc::clone(&opened), &handle);
-    raises(pending.close(), "RUNTIME_CLOSE_UNJOINED");
+    let pending = pj::PendingClose::new(opened, &handle);
+    (planned, pending)
+}
+
+/// tests/test_execution_recovery.py::test_pending_close_refuses_an_unresolved_single_retry
+///
+/// The retried close blocks past the pending close's bound (one second here):
+/// RUNTIME_CLOSE_UNJOINED after one resume, and the runtime stays open (no runtime close).
+/// Released, the same pending close then completes.
+#[test]
+fn test_pending_close_refuses_an_unresolved_single_retry() {
+    let Some(fixture) = setup("recovery-pending-unresolved") else {
+        return;
+    };
+    let gate = Arc::new(Gate::default());
+    let (planned, pending) = waiting(
+        &fixture,
+        vec![Cleanup::Fail, Cleanup::Block(Arc::clone(&gate))],
+    );
+    raises(pending._close(1.0), "RUNTIME_CLOSE_UNJOINED");
+    assert!(gate.entered());
     assert_eq!(planned.closes.load(Ordering::SeqCst), 2, "one resume");
     assert!(
         pending.runtime.lock().expect("slot").is_some(),
@@ -204,4 +212,42 @@ fn test_pending_close_refuses_an_unresolved_single_retry() {
     gate.release();
     let state = pending.close().expect("the released retry");
     assert!(state.is_some_and(|state| state.terminal.is_some()));
+}
+
+/// A retried close that takes longer than a second, as on a loaded host, is waited for.
+#[test]
+fn test_pending_close_waits_for_a_slow_retry() {
+    let Some(fixture) = setup("recovery-pending-slow") else {
+        return;
+    };
+    let gate = Arc::new(Gate::default());
+    let (planned, pending) = waiting(
+        &fixture,
+        vec![Cleanup::Fail, Cleanup::Block(Arc::clone(&gate))],
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(gate.entered());
+            std::thread::sleep(Duration::from_millis(1500));
+            gate.release();
+        });
+        closes_twice(&pending, &planned.closes);
+    });
+}
+
+/// A retried close that fails again is refused without waiting out the bound; the runtime
+/// stays open for the next explicit close.
+#[test]
+fn test_pending_close_refuses_a_failed_retry_at_once() {
+    let Some(fixture) = setup("recovery-pending-failed") else {
+        return;
+    };
+    let (planned, pending) = waiting(&fixture, vec![Cleanup::Fail, Cleanup::Fail]);
+    let started = Instant::now();
+    raises(pending._close(600.0), "RUNTIME_CLOSE_UNJOINED");
+    assert!(started.elapsed() < Duration::from_secs(300));
+    assert_eq!(planned.closes.load(Ordering::SeqCst), 2, "one resume");
+    let state = pending.close().expect("the second retry");
+    assert!(state.is_some_and(|state| state.terminal.is_some()));
+    assert_eq!(planned.closes.load(Ordering::SeqCst), 3);
 }

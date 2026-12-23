@@ -956,6 +956,8 @@ pub struct _Record {
     /// Holds its vector in `Runtime._used`.
     pub reserved: bool,
     pub resume: i64,
+    /// The `resume` count at which the unit last stopped to wait for relief.
+    pub parked: i64,
     pub outbox: Option<Arc<Delivery>>,
     pub acks: VecDeque<Arc<Delivery>>,
     pub counters: BTreeMap<String, i64>,
@@ -996,6 +998,7 @@ impl _Record {
             thread: None,
             reserved: false,
             resume: 0,
+            parked: 0,
             outbox: None,
             acks: VecDeque::new(),
             counters: BTreeMap::new(),
@@ -1426,6 +1429,15 @@ impl Runtime {
         state._record(handle)?.resume += 1;
         self._cond.notify_all();
         Ok(())
+    }
+
+    /// `resume`, then wait (bounded) until the unit ends or, that relief used, waits again.
+    pub fn relieve(&self, handle: &str, timeout: f64) -> JobResult<UnitState> {
+        self.resume(handle)?;
+        let relief = self._lock()._record(handle)?.resume;
+        self._until(handle, timeout, |record| {
+            record.terminal.is_some() || record.parked >= relief
+        })
     }
 
     /// py: line 724
@@ -2056,6 +2068,14 @@ impl Runtime {
         self._cond.notify_all();
     }
 
+    /// The `resume` count that the unit waits to see passed.
+    fn _parking(&self, handle: &str) -> i64 {
+        let mut state = self._lock();
+        let record = state.at(handle);
+        record.parked = record.resume;
+        record.parked
+    }
+
     /// py: line 1142
     pub fn _check(&self, handle: &str) -> Result<(), Raised> {
         let mut state = self._lock();
@@ -2265,7 +2285,7 @@ impl Runtime {
             steps.push(Box::new(move || {
                 owner.borrow_mut().close();
                 while !owner.borrow().closed() {
-                    let seen = runtime._lock().at(&handle).resume;
+                    let seen = runtime._parking(&handle);
                     runtime._activity(&handle, "WAITING_FOR_CLEANUP");
                     runtime
                         ._park(&handle, |record| record.resume != seen)
@@ -2575,7 +2595,7 @@ impl Runtime {
                 return Ok(());
             }
             if step == "BLOCKED" {
-                let seen = self._lock().at(handle).resume;
+                let seen = self._parking(handle);
                 self._activity(handle, "WAITING_FOR_DOWNSTREAM");
                 self._count(handle, "downstream_waits", 1, false);
                 self._park(handle, |record| record.resume != seen)?;

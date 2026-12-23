@@ -155,15 +155,20 @@ impl PendingClose {
         }
     }
     /// py: line 92
+    /// One cleanup retry, bounded as the runtime's own close: a slow host is no refusal.
     pub fn close(&self) -> JobResult<Option<UnitState>> {
+        self._close(60.0)
+    }
+    /// `close`, waiting up to `seconds` for the retried unit; one that waits again is refused
+    /// at once.
+    pub(crate) fn _close(&self, seconds: f64) -> JobResult<Option<UnitState>> {
         #[cfg(all(unix, feature = "forge-seam"))]
         crate::_project::forge_seam::pending_close()?;
         let slot = || self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(opened) = slot().clone() else {
             return Ok(None);
         };
-        opened.resume(&self.handle)?;
-        let state = opened.wait(&self.handle, 1.0)?;
+        let state = opened.relieve(&self.handle, seconds)?;
         if state.terminal.is_none() {
             return Err(JobError::store("RUNTIME_CLOSE_UNJOINED"));
         }

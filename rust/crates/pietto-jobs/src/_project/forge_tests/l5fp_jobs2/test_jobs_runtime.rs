@@ -61,7 +61,7 @@ pub(super) struct Gate {
     released: AtomicBool,
 }
 impl Gate {
-    fn entered(&self) -> bool {
+    pub(super) fn entered(&self) -> bool {
         wait_for(|| self.entered.load(Ordering::SeqCst), TIMEOUT)
     }
     pub(super) fn release(&self) {

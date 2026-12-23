@@ -394,8 +394,10 @@ looked up before a later claim or generation write and returns the factual
 `SaveReply` has `workspace`, `operation`, `job`, `generation`, `admission`,
 `terminal`, `settlement` and `cleanup`. A `FAILED_REMOTE_UNOBSERVED` reply may
 carry a `SaveCloseHandle`; call its `close()` to make one bounded cleanup
-resume/await attempt. Until that returns, `closed` is false and the remote
-outcome remains `UNKNOWN`; this is not an ACK.
+resume/await attempt. It waits up to 60 seconds for the retried cleanup; one that
+fails again is refused at once, and `close()` may be called again. Until that
+returns, `closed` is false and the remote outcome remains `UNKNOWN`; this is
+not an ACK.
 
 R1 is source-free replay of one fixed saved checkpoint. Allocate a caller-held
 identity with `new_consumer_identity()`, then call
@@ -562,9 +564,9 @@ sink_budget_bytes, sink_busy_seconds=5.0, limits=None,
 isolation="stable", values=None, parameters=None) -> RelayReply` starts one fresh live
 capture/relay to that exact descriptor; earlier saved results are not its
 input. `RelayReply` has the save-like factual fields and may carry a
-`RelayCloseHandle`; close it only to settle the retained relay cleanup. A
-reference sink is not a general callback facility and a relay does not promise
-delivery to arbitrary sink code.
+`RelayCloseHandle`; close it only to settle the retained relay cleanup, with
+the same bound. A reference sink is not a general callback facility and a relay
+does not promise delivery to arbitrary sink code.
 
 ### Effects and resource end
 

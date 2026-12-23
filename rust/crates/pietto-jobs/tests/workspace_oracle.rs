@@ -6443,12 +6443,17 @@ fn publication_matches_the_oracle() {
             (
                 "short",
                 Accept {
-                    seconds: 3, // accept_publication rechecks it: room for a slow build
+                    seconds: 3,
                     ..base.clone()
                 },
             ),
         ];
         for (name, a) in cases {
+            if name == "short" {
+                // accept_publication rechecks its bound: hold the clocks, or a slow host expires it.
+                rep::WALL.set(Some(pubn::_wall()));
+                rep::MONOTONIC.set(Some(pubn::_monotonic()));
+            }
             let result = pubn::accept_publication(
                 &ws,
                 &job,
@@ -6466,6 +6471,8 @@ fn publication_matches_the_oracle() {
                 header.as_ref(),
                 &supported,
             );
+            rep::WALL.set(None);
+            rep::MONOTONIC.set(None);
             let value = store_outcome(result, |a| {
                 accepted.insert(name, a.clone());
                 Value::Array(vec![

@@ -112,7 +112,7 @@ pub const SCHEMA: &[&str] = &[
 
 /// py: `_project/project_job_sink.py:91` (`_wall = time.time`): the trusted host wall clock.
 pub fn _wall() -> f64 {
-    #[cfg(all(test, unix))]
+    #[cfg(all(any(test, feature = "forge-seam"), unix))]
     if let Some(now) = crate::_project::project_job_replay::WALL.get() {
         return now;
     }
