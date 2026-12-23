@@ -22,7 +22,9 @@ use pietto_plan::_project::project_sql_plan::ProjectSQLCapture;
 use pietto_plan::_project::project_sql_plan_aggregation::{
     ProjectSQLAggregate, ProjectSQLAggregateProjection, ProjectSQLAggregation, ProjectSQLGroupKey,
 };
-use pietto_plan::_project::project_sql_plan_expressions::{ProjectSQLSite, ProjectSQLStagePort};
+use pietto_plan::_project::project_sql_plan_expressions::{
+    ProjectSQLExpressionRole, ProjectSQLSite, ProjectSQLStagePort,
+};
 use pietto_plan::_project::project_sql_plan_joins::{
     ProjectSQLJoin, ProjectSQLJoinInput, ProjectSQLJoinPort, ProjectSQLRelationshipMatch,
 };
@@ -1165,15 +1167,15 @@ pub fn representation_problem(
     };
     let problem = |code: &str, detail: &str| Some((code.to_owned(), detail.to_owned()));
     let Some(value) = retained_json(&field.representation) else {
-        return problem("PIE-B1002", "physical_storage_or_domain_mismatch");
+        return problem("PIE-B1002", "contract_storage_mismatch");
     };
     let Some(project_field) = field.field.as_project() else {
-        return problem("PIE-B1004", "logical_type_evidence_missing");
+        return problem("PIE-B1004", "logical_type_missing");
     };
     let evidence = &project_field.evidence;
     let logical = &evidence.resolved_type;
     let Some(definition) = evidence.field_def else {
-        return problem("PIE-B1004", "logical_type_evidence_missing");
+        return problem("PIE-B1004", "logical_type_missing");
     };
     let declared = ast.get(definition).type_expr;
     match &field.resolution {
@@ -1181,10 +1183,10 @@ pub fn representation_problem(
             if resolution.reference.type_expr == declared
                 && resolution.canonical_kind == logical.kind
                 && resolution.canonical_name == logical.name => {}
-        _ => return problem("PIE-B1004", "logical_type_evidence_missing"),
+        _ => return problem("PIE-B1004", "logical_type_missing"),
     }
     if logical.kind != ProjectResolvedTypeKind::Builtin {
-        return problem("PIE-B1003", "representation_not_in_initial_domain");
+        return problem("PIE-B1003", "field_storage_not_admitted");
     }
     if matches!(logical.name.as_str(), "Timestamp" | "UUID")
         && !matches!(
@@ -1195,7 +1197,7 @@ pub fn representation_problem(
             Ok(Some(_))
         )
     {
-        return problem("PIE-B1004", "logical_temporal_or_uuid_meaning_missing");
+        return problem("PIE-B1004", "field_meaning_missing");
     }
     let nullability = match project_field.effective_nullability {
         ProjectRowFieldNullability::NonNull => crate::py::BoolOrStr::Bool(false),
@@ -1224,12 +1226,12 @@ pub fn resolved_representation_problem(
 ) -> Option<(String, String)> {
     use pyvalue::json::Value as V;
     let problem = |code: &str, detail: &str| Some((code.to_owned(), detail.to_owned()));
-    let mismatch = || problem("PIE-B1002", "physical_storage_or_domain_mismatch");
+    let mismatch = || problem("PIE-B1002", "contract_storage_mismatch");
     let Some((storage, nullable, domain)) = rows::representation_parts(value) else {
         return mismatch();
     };
     if nullable != *nullability {
-        return problem("PIE-B1002", "nullability_mismatch");
+        return problem("PIE-B1002", "contract_nullability_mismatch");
     }
     let Some(kind) = storage
         .get("kind")
@@ -1284,7 +1286,12 @@ pub fn resolved_representation_problem(
             valid = valid && matches!(kind, "pg_bool" | "my_bool01") && is("kind", "bool01");
         }
         "Text" => {
-            valid = valid && matches!(kind, "pg_text" | "my_varchar") && is("kind", "text");
+            valid = valid
+                && matches!(
+                    kind,
+                    "pg_text" | "pg_varchar" | "pg_char" | "my_varchar" | "my_char" | "my_text"
+                )
+                && is("kind", "text");
             if valid {
                 let expected = if family == "postgres" {
                     ["UTF8", "C", "NO PAD"]
@@ -1295,18 +1302,29 @@ pub fn resolved_representation_problem(
                     .into_iter()
                     .zip(expected)
                     .all(|(key, want)| is(key, want));
-                if kind == "my_varchar" && valid {
-                    valid = matches!(
-                        (domain.get("max_characters"), storage.get("length")),
-                        (Some(V::Int(maximum)), Some(V::Int(length)))
-                            if maximum <= length && *length <= pyvalue::PyInt::from(16383)
-                    );
-                }
+                valid = valid
+                    && match (kind, domain.get("max_characters"), storage.get("length")) {
+                        ("pg_text", ..) | ("pg_varchar", _, Some(V::Null)) => true,
+                        (_, Some(V::Int(maximum)), Some(V::Int(length))) => {
+                            let within = |limit: i64| *length <= pyvalue::PyInt::from(limit);
+                            maximum <= length
+                                && match kind {
+                                    "my_varchar" => within(16383),
+                                    "my_char" => within(255),
+                                    // The bytes that TINYTEXT, TEXT, MEDIUMTEXT and LONGTEXT hold.
+                                    "my_text" => [8, 16, 24, 32].iter().any(|bits| {
+                                        *length == pyvalue::PyInt::from((1i64 << bits) - 1)
+                                    }),
+                                    _ => within(10_485_760),
+                                }
+                        }
+                        _ => false,
+                    };
             }
         }
         "Decimal" => {
             let Some(pair) = decimal else {
-                return problem("PIE-B1004", "validated_decimal_parameters_missing");
+                return problem("PIE-B1004", "decimal_parameters_missing");
             };
             valid = valid && matches!(kind, "pg_numeric" | "my_decimal") && is("kind", "decimal");
             if valid {
@@ -1371,7 +1389,7 @@ pub fn resolved_representation_problem(
             valid =
                 valid && matches!(kind, "pg_float8" | "my_double") && is("kind", "finite_float");
         }
-        _ => return problem("PIE-B1003", "representation_not_in_initial_domain"),
+        _ => return problem("PIE-B1003", "field_storage_not_admitted"),
     }
     if valid { None } else { mismatch() }
 }
@@ -1402,6 +1420,12 @@ pub const PREMISE_VALUES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The premises that each source declares `true`, with the detail of a missing one.
+pub const SOURCE_PREMISES: &[(&str, &str)] = &[
+    ("row_domain_matches", "row_domain_premise_missing"),
+    ("read_only_object", "read_only_premise_missing"),
+];
+
 /// py: `_project/project_sql_emission_ast.py:417`
 #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn operator_premise_problems(
@@ -1421,15 +1445,12 @@ pub fn operator_premise_problems(
             .filter(|p| matches!(p.scope, PremiseScope::Statement) && p.key == *key)
             .collect();
         if found.is_empty() {
-            result.push(("PIE-B1004".to_owned(), format!("{key}_declaration_missing")));
+            result.push(("PIE-B1004".to_owned(), format!("{key}_premise_missing")));
         } else if found
             .iter()
             .any(|p| !premise_value_is(p, premise_value(key, family)))
         {
-            result.push((
-                "PIE-B1005".to_owned(),
-                format!("{key}_declaration_mismatch"),
-            ));
+            result.push(("PIE-B1005".to_owned(), format!("{key}_premise_mismatch")));
         }
     }
     result
@@ -1464,12 +1485,12 @@ pub fn naming_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
     if names.is_empty() {
         vec![(
             "PIE-B1004".to_owned(),
-            "identifier_case_declaration_missing".to_owned(),
+            "identifier_case_premise_missing".to_owned(),
         )]
     } else if names.iter().any(|p| !premise_value_is(p, expected)) {
         vec![(
             "PIE-B1005".to_owned(),
-            "identifier_case_declaration_mismatch".to_owned(),
+            "identifier_case_premise_mismatch".to_owned(),
         )]
     } else {
         Vec::new()
@@ -1480,13 +1501,10 @@ pub fn naming_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
 #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn source_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(String, String)> {
     let mut result = Vec::new();
-    for key in ["row_domain_matches", "read_only_object"] {
-        let mut values = premises.iter().filter(|p| p.key == key).peekable();
+    for (key, detail) in SOURCE_PREMISES {
+        let mut values = premises.iter().filter(|p| p.key == *key).peekable();
         if values.peek().is_none() || values.any(|p| p.value != b"true") {
-            result.push((
-                "PIE-B1001".to_owned(),
-                format!("{key}_declaration_required"),
-            ));
+            result.push(("PIE-B1001".to_owned(), (*detail).to_owned()));
         }
     }
     let clients: Vec<&Arc<Premise>> = premises
@@ -1496,7 +1514,7 @@ pub fn source_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
     if clients.is_empty() {
         result.push((
             "PIE-B1004".to_owned(),
-            "client_encoding_declaration_missing".to_owned(),
+            "client_encoding_premise_missing".to_owned(),
         ));
     } else if clients
         .iter()
@@ -1504,7 +1522,7 @@ pub fn source_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
     {
         result.push((
             "PIE-B1005".to_owned(),
-            "client_encoding_mismatch".to_owned(),
+            "client_encoding_premise_mismatch".to_owned(),
         ));
     }
     result
@@ -1567,7 +1585,7 @@ pub fn emission_blockers(
         |blockers| {
             blockers
                 .iter()
-                .any(|b| guarded.is_none() || b.detail != "original_enforcement_not_fulfilled")
+                .any(|b| guarded.is_none() || b.detail != "requirement_enforcement_missing")
         },
     )
 }
@@ -1607,7 +1625,7 @@ pub fn _float_membership_blockers(ast: &Ast, request: &PreparedEmission) -> Vec<
         .map(|(span, item)| {
             problem(
                 "PIE-B1003",
-                "membership_type_pair_not_admitted",
+                "membership_types_not_admitted",
                 item.r#ref(),
                 Some(span),
             )
@@ -1661,7 +1679,10 @@ pub fn _emission_blockers(
         .flat_map(|source| &source.fields)
         .any(|f| !same_meaning(&f.scalar_meaning))
     {
-        return vec![plan_blocker("PIE-B1008", "scalar_meaning_correspondence")];
+        return vec![plan_blocker(
+            "PIE-B1008",
+            "internal_scalar_meaning_correspondence",
+        )];
     }
     // D-S06-1: a Collect read or an Unnest the target does not admit is refused at its own
     // read or let, once, in source order, whatever else the statement reads (D-S08-4:
@@ -1684,7 +1705,7 @@ pub fn _emission_blockers(
             };
             if let Some(fact) = fact {
                 let span = node_span(ast, fact.expression.raw());
-                let detail = "aggregate_composition_not_admitted_on_target";
+                let detail = "aggregate_composition_not_admitted";
                 nested.push((
                     span.clone(),
                     problem("PIE-B1003", detail, &projection.r#ref, Some(span)),
@@ -1695,7 +1716,7 @@ pub fn _emission_blockers(
     for value in &plan.collects {
         if !collecting::collect_admitted(&plan, value, family) {
             let span = node_span(ast, ast.get(value.semantic.item).expression.raw());
-            let detail = "collect_not_admitted_on_target";
+            let detail = "collect_not_admitted";
             nested.push((
                 span.clone(),
                 problem("PIE-B1003", detail, &value.r#ref, Some(span)),
@@ -1705,7 +1726,7 @@ pub fn _emission_blockers(
     for value in &plan.unnests {
         if !collecting::unnest_admitted(&plan, value, family) {
             let span = ast.get(value.semantic.query_let).span.clone();
-            let detail = "unnest_not_admitted_on_target";
+            let detail = "unnest_not_admitted";
             nested.push((
                 span.clone(),
                 problem("PIE-B1003", detail, &value.r#ref, Some(span)),
@@ -1725,7 +1746,7 @@ pub fn _emission_blockers(
         let join = crate::_project::project_scalar_meaning::refused_join_of(meaning, family);
         let mut blocker = Blocker::new(
             "PIE-B1003",
-            "scalar_meaning_requires_field_projection",
+            "field_meaning_not_admitted",
             BlockerSubject::Other,
             join.map(|join| ast.get(join.source.source.r#use.clause).span.clone()),
         );
@@ -1747,7 +1768,7 @@ pub fn _emission_blockers(
         .find(|(f, _)| *f == family)
         .map(|(_, release)| *release);
     if release != Some(request.release.as_str()) {
-        result.push(plan_blocker("PIE-B1003", "target_release_not_reviewed"));
+        result.push(plan_blocker("PIE-B1003", "target_release_mismatch"));
     }
     // D70.05: generate_series is PostgreSQL only, whatever else is read beside it. Every
     // refused call is reported at its own input, in source order.
@@ -1764,7 +1785,7 @@ pub fn _emission_blockers(
         };
         let definition = ast.get(relation.definition);
         if family != "postgres" {
-            let detail = "table_function_not_admitted_on_target";
+            let detail = "table_function_not_admitted";
             add(
                 &mut result,
                 "PIE-B1003",
@@ -1830,9 +1851,22 @@ pub fn _emission_blockers(
         realization = Some(realized);
     } else if !admitted && !refused {
         let shape_start = result.len();
+        let declared = |owner: &ProjectDeclarationOccurrence| {
+            let definition = pietto_plan::_project::project_sql_plan::owner_definition(owner);
+            ast.node(definition).span().cloned()
+        };
+        let defined = |definition: &Arc<Ref>| {
+            (plan.bindings.definitions.iter())
+                .find(|d| Arc::ptr_eq(&d.r#ref, definition))
+                .and_then(|d| {
+                    declared(&pietto_plan::_project::project_sql_plan::entry_owner(
+                        &d.entry,
+                    ))
+                })
+        };
         // A call, list, chain, conditional or cast that a statement with a JOIN refuses where
-        // it stands is the cause: the JOIN blocker names its place, and the operator and
-        // projection blockers that only follow from it are left out.
+        // it stands is the cause: its own blocker names its clause and its place, and no
+        // clause or JOIN is named beside it.
         let mut refused: Vec<(Span, &ProjectSQLExpression)> = if plan.joins.is_empty() {
             Vec::new()
         } else {
@@ -1859,98 +1893,67 @@ pub fn _emission_blockers(
                     grouping::operator_kind(operator),
                     "relation_input" | "row_filter" | "final_projection"
                 ) {
-                    add(
-                        &mut result,
-                        "PIE-B1003",
-                        "operator_not_implemented_in_slice6",
-                        &block.r#ref,
-                        None,
-                    );
+                    let clause = (plan.expression_sites.iter())
+                        .find(|site| Arc::ptr_eq(&site_block(site), &block.r#ref))
+                        .map(|site| site_span(ast, site));
+                    let location = clause.or_else(|| defined(&block.definition));
+                    let detail = "query_clause_not_admitted";
+                    add(&mut result, "PIE-B1003", detail, &block.r#ref, location);
                 }
-            }
-        }
-        let expressions: HashMap<&Arc<Ref>, &ProjectSQLExpression> =
-            plan.expressions.iter().map(|e| (e.r#ref(), e)).collect();
-        for projection in plan.projections.iter().filter(|_| cause.is_none()) {
-            if !expressions
-                .get(&projection.expression)
-                .is_some_and(|e| ADMITTED_EXPRESSIONS(e))
-            {
-                let span = projection_occurrence_span(ast, projection);
-                let detail = "scalar_projection_requires_later_slice";
-                add(&mut result, "PIE-B1003", detail, &projection.r#ref, span);
             }
         }
         if !setting::bodies_admitted(&plan) {
             for body in &plan.set_bodies {
-                add(
-                    &mut result,
-                    "PIE-B1003",
-                    "set_body_shape_not_admitted",
-                    &body.r#ref,
-                    None,
-                );
+                let location = defined(&body.definition);
+                let detail = "set_operand_not_admitted";
+                add(&mut result, "PIE-B1003", detail, &body.r#ref, location);
             }
         }
-        let way = |form| joining::refused_form_way(ast, &plan, form, &refused, family);
-        // Each blocker of an `on` has the way past the first such form of that `on`.
-        let mut ways = HashMap::new();
-        for (_, form) in &refused {
-            if let ProjectSQLSite::ProjectSQLMatchSite(on) = form.site() {
-                let on = &ast.get(on.occurrence).span;
-                ways.entry(on).or_insert_with(|| way(form));
-            }
-        }
-        // A retained MATCH exercises the same scalar domain; no JOIN SQL exists. An `on` without
-        // such a form holds no operation that the JOIN itself would refuse.
         for (code, detail, subject, location) in rows::match_applicability(ast, request) {
-            let way = ways.get(&location);
-            if way.is_some()
-                || !matches!(
-                    detail,
-                    "match_condition_not_in_row_domain" | "match_binary_operator_not_admitted"
-                )
-            {
-                let way = way.cloned().flatten();
-                result.push(hinted_problem(code, detail, &subject, Some(location), way));
-            }
+            add(&mut result, code, detail, &subject, Some(location));
         }
         match cause {
-            Some((span, form)) => {
-                let detail = "join_shape_not_admitted_in_slice7";
-                let subject = &plan.joins[0].r#ref;
-                let (place, way) = (Some(span.clone()), way(form));
-                result.push(hinted_problem("PIE-B1003", detail, subject, place, way));
+            Some((span, expression)) => {
+                let site = expression.site();
+                let place = match site.role() {
+                    ProjectSQLExpressionRole::Select => site_span(ast, &site),
+                    _ => span.clone(),
+                };
+                let detail = joining::site_word(expression);
+                let way = joining::refused_form_way(ast, &plan, expression, &refused, family);
+                let subject = expression.r#ref();
+                result.push(hinted_problem(
+                    "PIE-B1003",
+                    detail,
+                    subject,
+                    Some(place),
+                    way,
+                ));
             }
             None => {
                 for join in &plan.joins {
-                    add(
-                        &mut result,
-                        "PIE-B1003",
-                        "join_shape_not_admitted_in_slice7",
-                        &join.r#ref,
-                        None,
-                    );
+                    let clause = ast.get(join.source.source.r#use.clause).span.clone();
+                    let detail = "join_shape_not_admitted";
+                    add(&mut result, "PIE-B1003", detail, &join.r#ref, Some(clause));
                 }
             }
         }
         if result.len() == shape_start {
-            result.push(plan_blocker(
+            result.push(Arc::new(Blocker::new(
                 "PIE-B1003",
-                "non_field_projection_or_later_shape",
-            ));
+                "query_shape_not_admitted",
+                BlockerSubject::Other,
+                declared(&plan.scope.selected_owner),
+            )));
         }
     }
     for issue in &request.target_request.issues {
         match issue.value() {
             "profile_target_family_or_release_mismatch" => {
-                result.push(plan_blocker("PIE-B1005", "target_evidence_scope_conflict"));
+                result.push(plan_blocker("PIE-B1005", "target_profile_conflict"));
             }
             "profile_composition_blocked" => {
-                result.push(plan_blocker(
-                    "PIE-B1006",
-                    "original_profile_composition_unresolved",
-                ));
+                result.push(plan_blocker("PIE-B1006", "requirement_profile_conflict"));
             }
             _ => {}
         }
@@ -2003,7 +2006,10 @@ pub fn _emission_blockers(
         }
     }
     if (plan.bind_uses.len() + reads) as i64 > limits.parameters {
-        result.push(plan_blocker("PIE-B1007", "parameter_occurrence_limit"));
+        result.push(plan_blocker(
+            "PIE-B1007",
+            "parameter_occurrence_limit_exceeded",
+        ));
     }
     let bodies: Vec<&Arc<ScopeDefinition>> = request
         .layout
@@ -2045,7 +2051,10 @@ pub fn _emission_blockers(
             .iter()
             .any(|unit| collecting::physical_width(unit) > limits.columns)
         {
-            result.push(plan_blocker("PIE-B1007", "generated_structure_limit"));
+            result.push(plan_blocker(
+                "PIE-B1007",
+                "generated_structure_limit_exceeded",
+            ));
         }
     }
     // A refused realization, or main's derivation of a cell, builds no query: the plan says
@@ -2060,10 +2069,16 @@ pub fn _emission_blockers(
             .any(|d| d.terminals.len() as i64 > limits.columns)
             || nodes > limits.nodes)
     {
-        result.push(plan_blocker("PIE-B1007", "generated_structure_limit"));
+        result.push(plan_blocker(
+            "PIE-B1007",
+            "generated_structure_limit_exceeded",
+        ));
     }
     if realization.is_some() && nodes > limits.nodes {
-        result.push(plan_blocker("PIE-B1007", "generated_structure_limit"));
+        result.push(plan_blocker(
+            "PIE-B1007",
+            "generated_structure_limit_exceeded",
+        ));
     }
     if (admitted || realization.is_some() || cell) && generated_scopes {
         for (code, detail) in naming_premise_problems(&request.premises, family) {
@@ -2076,7 +2091,7 @@ pub fn _emission_blockers(
             .iter()
             .any(|state| matches!(state.value(), "exact_negative" | "conflicting_facts"))
         {
-            let detail = "negative_original_target_evidence";
+            let detail = "requirement_conflict";
             add(
                 &mut result,
                 "PIE-B1006",
@@ -2087,7 +2102,7 @@ pub fn _emission_blockers(
         }
     }
     for obligation in &request.report.report.summary.enforcement_required {
-        let detail = "original_enforcement_not_fulfilled";
+        let detail = "requirement_enforcement_missing";
         add(
             &mut result,
             "PIE-B1006",
@@ -2113,7 +2128,7 @@ pub fn _emission_blockers(
         });
         result.push(Arc::new(Blocker::new(
             "PIE-B1003",
-            "zero_physical_source_not_admitted_on_target",
+            "physical_source_missing",
             BlockerSubject::Other,
             location,
         )));
@@ -2178,7 +2193,7 @@ pub fn _emission_blockers(
                 .collect();
             let mut blocker = Blocker::new(
                 "PIE-B1001",
-                "complete_ordered_source_schema_required",
+                "contract_fields_mismatch",
                 BlockerSubject::Positioned {
                     kind: source.r#ref.kind.value().to_owned(),
                     position: source.r#ref.position,
@@ -2234,7 +2249,7 @@ pub fn _emission_blockers(
                 false,
             ) || columns.contains(&column_key)
             {
-                let detail = "column_identifier_unrepresentable_or_colliding";
+                let detail = "column_identifier_unrepresentable";
                 add(&mut result, "PIE-B1001", detail, subject, None);
             }
             columns.insert(column_key);
@@ -3437,7 +3452,7 @@ pub fn _join_input(
             _ => {
                 return Err(problem(
                     "PIE-B1001",
-                    "join_input_use_not_bound",
+                    "internal_join_input_use_not_bound",
                     &original.r#ref,
                     None,
                 ));
@@ -3478,7 +3493,7 @@ pub fn _join_input(
                         .then(|| ast.get(source.declaration).span.clone());
                     return Err(problem(
                         "PIE-B1001",
-                        "join_input_source_field_not_bound",
+                        "contract_field_missing",
                         port_ref,
                         location,
                     ));
@@ -3486,7 +3501,7 @@ pub fn _join_input(
                 let Some(realization) = rows::field_realization(fields[0]) else {
                     return Err(problem(
                         "PIE-B1004",
-                        "join_input_field_representation_missing",
+                        "join_input_storage_missing",
                         port_ref,
                         None,
                     ));
@@ -3508,7 +3523,7 @@ pub fn _join_input(
             else {
                 return Err(problem(
                     "PIE-B1001",
-                    "named_producer_not_realized",
+                    "internal_named_producer_missing",
                     &original.r#ref,
                     None,
                 ));
@@ -3531,7 +3546,7 @@ pub fn _join_input(
                 {
                     return Err(problem(
                         "PIE-B1001",
-                        "join_input_terminal_drift",
+                        "internal_join_input_terminal_drift",
                         port_ref,
                         None,
                     ));
@@ -3550,7 +3565,7 @@ pub fn _join_input(
         else {
             return Err(problem(
                 "PIE-B1001",
-                "join_predecessor_not_realized",
+                "internal_join_predecessor_missing",
                 &original.r#ref,
                 None,
             ));
@@ -3561,7 +3576,7 @@ pub fn _join_input(
             if !Arc::ptr_eq(column.port_ref(), &port.source) {
                 return Err(problem(
                     "PIE-B1001",
-                    "join_predecessor_port_drift",
+                    "internal_join_predecessor_port_drift",
                     port_ref,
                     None,
                 ));
@@ -3580,7 +3595,7 @@ pub fn _join_input(
                     let Some(read) = &withheld.read else {
                         return Err(problem(
                             "PIE-B1001",
-                            "unnest_source_not_nested",
+                            "internal_unnest_source_not_nested",
                             port_ref,
                             None,
                         ));
@@ -3693,7 +3708,7 @@ pub fn _join_body(
     if unnests.len() > 1 {
         return Err(problem(
             "PIE-B1001",
-            "unnest_join_ambiguity",
+            "internal_unnest_join_ambiguity",
             &join.r#ref,
             None,
         ));
@@ -3707,7 +3722,7 @@ pub fn _join_body(
             if inputs.is_empty() {
                 return Err(problem(
                     "PIE-B1001",
-                    "unnest_without_left_input",
+                    "internal_unnest_without_left_input",
                     reference,
                     None,
                 ));
@@ -3726,7 +3741,7 @@ pub fn _join_body(
                 _ => {
                     return Err(problem(
                         "PIE-B1001",
-                        "unnest_input_use_not_bound",
+                        "internal_unnest_input_use_not_bound",
                         reference,
                         None,
                     ));
@@ -3743,7 +3758,7 @@ pub fn _join_body(
             let [position] = positions.as_slice() else {
                 return Err(problem(
                     "PIE-B1001",
-                    "unnest_source_not_in_left_input",
+                    "internal_unnest_source_not_in_left_input",
                     &unnest.r#ref,
                     None,
                 ));
@@ -3751,7 +3766,7 @@ pub fn _join_body(
             if !matches!(left.columns[*position], Read::NestedRead(_)) {
                 return Err(problem(
                     "PIE-B1001",
-                    "unnest_source_not_nested",
+                    "internal_unnest_source_not_nested",
                     &unnest.r#ref,
                     None,
                 ));
@@ -3771,7 +3786,7 @@ pub fn _join_body(
             if refused {
                 return Err(problem(
                     "PIE-B1003",
-                    "unnest_child_leaf_not_admitted",
+                    "unnest_child_type_not_admitted",
                     &unnest.r#ref,
                     None,
                 ));
@@ -3836,7 +3851,7 @@ pub fn _join_body(
             _ => {
                 return Err(problem(
                     "PIE-B1001",
-                    "relationship_equality_not_retained",
+                    "internal_relationship_equality_not_retained",
                     &join.r#ref,
                     None,
                 ));
@@ -3848,7 +3863,7 @@ pub fn _join_body(
         ) else {
             return Err(problem(
                 "PIE-B1001",
-                "relationship_equality_outside_pre_match_scope",
+                "internal_relationship_equality_outside_pre_match_scope",
                 reference,
                 None,
             ));
@@ -3859,7 +3874,7 @@ pub fn _join_body(
         if first.realization().tag != second.realization().tag {
             return Err(problem(
                 "PIE-B1002",
-                "relationship_equality_type_pair_drift",
+                "internal_relationship_equality_type_pair_drift",
                 reference,
                 None,
             ));
@@ -3909,7 +3924,7 @@ pub fn _join_body(
             else {
                 return Err(problem(
                     "PIE-B1001",
-                    "any_producer_not_realized",
+                    "internal_any_producer_missing",
                     &block_use.r#ref,
                     None,
                 ));
@@ -3930,7 +3945,7 @@ pub fn _join_body(
             let typed = join.kind == AuthoredJoinKind::Full
                 && matches!(
                     detail,
-                    "comparison_type_pair_not_admitted" | "decimal_comparison_parameter_conflict"
+                    "comparison_types_not_admitted" | "decimal_comparison_parameters_conflict"
                 );
             let way = typed.then(|| joining::refused_full_way(ast, &plan, join, family, true));
             hinted_problem(code, detail, on, site_span(), way)
@@ -3944,7 +3959,7 @@ pub fn _join_body(
         {
             return Err(problem(
                 "PIE-B1002",
-                "match_condition_root_not_bool",
+                "internal_match_condition_root_not_bool",
                 on,
                 None,
             ));
@@ -3954,7 +3969,7 @@ pub fn _join_body(
     if matches.is_empty() && predicate.is_none() && join.kind != AuthoredJoinKind::Cross {
         return Err(problem(
             "PIE-B1004",
-            "match_condition_evidence_missing",
+            "join_on_evidence_missing",
             &join.r#ref,
             None,
         ));
@@ -3999,16 +4014,26 @@ pub fn _join_body(
                 {
                     return Err(problem(
                         "PIE-B1001",
-                        "unnest_withheld_port_drift",
+                        "internal_unnest_withheld_port_drift",
                         reference,
                         None,
                     ));
                 }
                 let Some(group) = collecting::original_group(&read.group) else {
-                    return Err(problem("PIE-B1001", "collect_read_drift", reference, None));
+                    return Err(problem(
+                        "PIE-B1001",
+                        "internal_collect_read_drift",
+                        reference,
+                        None,
+                    ));
                 };
                 let Some(retained) = _retained_group(&plan, join, &group, maps.by_join) else {
-                    return Err(problem("PIE-B1001", "collect_read_drift", reference, None));
+                    return Err(problem(
+                        "PIE-B1001",
+                        "internal_collect_read_drift",
+                        reference,
+                        None,
+                    ));
                 };
                 let export = PortObject::Join(port.clone());
                 if retained {
@@ -4094,7 +4119,7 @@ pub fn positive_text_width(domain: &rows::Dict) -> bool {
 }
 
 /// Whether a JOIN keeps a nested read as a whole group (an earlier reader needs it), or None
-/// where Python's `collect_of` raises (`collect_read_drift`).
+/// where Python's `collect_of` raises (`internal_collect_read_drift`).
 fn _retained_group(
     plan: &ProjectSQLPlan,
     join: &ProjectSQLJoin,
@@ -4199,7 +4224,7 @@ pub fn ordered_inline_read_blockers(
         .map(|(block_use, span)| {
             problem(
                 "PIE-B1003",
-                "mysql_correlated_order_or_limit_read_not_admitted",
+                "correlated_read_not_admitted",
                 &block_use.r#ref,
                 Some(span),
             )
@@ -4268,7 +4293,7 @@ pub fn _header_parameter_blockers(
         .map(|p| {
             Arc::new(Blocker::new(
                 "PIE-B1003",
-                "query_parameter_type_not_admitted_on_target",
+                "parameter_type_not_admitted",
                 BlockerSubject::Other,
                 Some(ast.get(p.declaration).span.clone()),
             ))
@@ -4630,7 +4655,12 @@ impl Realizer<'_> {
             Ok(chains) => chains,
             Err(raised) => {
                 structure(raised);
-                self.add("PIE-B1008", "expression_tree_structure", reference, None);
+                self.add(
+                    "PIE-B1008",
+                    "internal_expression_tree_structure",
+                    reference,
+                    None,
+                );
                 return;
             }
         };
@@ -4638,7 +4668,12 @@ impl Realizer<'_> {
             Ok(rendered) => rendered,
             Err(raised) => {
                 structure(raised);
-                self.add("PIE-B1008", "expression_tree_structure", reference, None);
+                self.add(
+                    "PIE-B1008",
+                    "internal_expression_tree_structure",
+                    reference,
+                    None,
+                );
                 return;
             }
         };
@@ -4789,7 +4824,7 @@ impl Realizer<'_> {
                     let Some(producer) = producer else {
                         self.add(
                             "PIE-B1001",
-                            "named_producer_not_realized",
+                            "internal_named_producer_missing",
                             &r#use.r#ref,
                             None,
                         );
@@ -4837,7 +4872,7 @@ impl Realizer<'_> {
                 }
                 };
                 if read.is_none() && !withheld() {
-                    self.add("PIE-B1001", "stage_input_not_bound", port, None);
+                    self.add("PIE-B1001", "internal_stage_input_not_bound", port, None);
                     return None;
                 }
                 incoming.push(read);
@@ -4889,7 +4924,7 @@ impl Realizer<'_> {
                 let Some(target) = target else {
                     self.add(
                         "PIE-B1001",
-                        "expression_block_producer_not_realized",
+                        "internal_expression_block_producer_missing",
                         &block_use.r#ref,
                         None,
                     );
@@ -4922,7 +4957,12 @@ impl Realizer<'_> {
             if kind != "projection" {
                 for reference in &block.exports {
                     let Some(port) = self.stage_ports.get(reference) else {
-                        self.add("PIE-B1001", "stage_export_not_bound", &block.r#ref, None);
+                        self.add(
+                            "PIE-B1001",
+                            "internal_stage_export_not_bound",
+                            &block.r#ref,
+                            None,
+                        );
                         return None;
                     };
                     block_exports.push(port.clone());
@@ -5011,7 +5051,7 @@ impl Realizer<'_> {
                         let label = format!("c{position}");
                         let export = &block_exports[position];
                         if !Arc::ptr_eq(&export.source, &block.inputs[position]) {
-                            self.add_other("PIE-B1001", "stage_carry_port_drift");
+                            self.add_other("PIE-B1001", "internal_stage_carry_port_drift");
                             return None;
                         }
                         match read.as_ref().expect("a stage input is bound") {
@@ -5102,7 +5142,12 @@ impl Realizer<'_> {
                     }
                     let mut claim = |export: &Arc<Ref>, entry: &Arc<Ref>, item: Item| {
                         if claims.contains_key(export) {
-                            self.add("PIE-B1001", "projection_export_conflict", entry, None);
+                            self.add(
+                                "PIE-B1001",
+                                "internal_projection_export_conflict",
+                                entry,
+                                None,
+                            );
                             return false;
                         }
                         claims.insert(export.clone(), item);
@@ -5135,7 +5180,12 @@ impl Realizer<'_> {
                     }
                     for export in &exports {
                         let Some(item) = claims.get(export.r#ref()) else {
-                            self.add("PIE-B1001", "stage_export_denominator", &block.r#ref, None);
+                            self.add(
+                                "PIE-B1001",
+                                "internal_stage_export_denominator",
+                                &block.r#ref,
+                                None,
+                            );
                             return None;
                         };
                         items.push(item.clone());
@@ -5145,7 +5195,12 @@ impl Realizer<'_> {
                         items.push(Item::Let(self.lets[&block.r#ref].clone()));
                     }
                     if items.len() != exports.len() {
-                        self.add("PIE-B1001", "stage_export_denominator", &block.r#ref, None);
+                        self.add(
+                            "PIE-B1001",
+                            "internal_stage_export_denominator",
+                            &block.r#ref,
+                            None,
+                        );
                         return None;
                     }
                 }
@@ -5191,7 +5246,7 @@ impl Realizer<'_> {
                             _ => {
                                 self.add(
                                     "PIE-B1001",
-                                    "aggregate_projection_drift",
+                                    "internal_aggregate_projection_drift",
                                     &item.r#ref,
                                     None,
                                 );
@@ -5227,7 +5282,12 @@ impl Realizer<'_> {
                         let Some(rows::Scoped::Target(target)) =
                             readable.get(&scope_key(&item.r#use))
                         else {
-                            self.add("PIE-B1001", "collect_read_drift", &item.r#ref, None);
+                            self.add(
+                                "PIE-B1001",
+                                "internal_collect_read_drift",
+                                &item.r#ref,
+                                None,
+                            );
                             return None;
                         };
                         let built = collecting::realize_collect(
@@ -5274,7 +5334,7 @@ impl Realizer<'_> {
                             // `lag(x)` of a Decimal typed NULL has no precision either.
                             self.add(
                                 "PIE-B1003",
-                                "scalar_call_signature_not_admitted",
+                                "call_signature_not_admitted",
                                 &item.r#ref,
                                 Some(ast.get(item.semantic.item).span.clone()),
                             );
@@ -5320,7 +5380,12 @@ impl Realizer<'_> {
                             Arc::ptr_eq(&collect.r#ref, &group.collect.r#ref)
                         });
                         if !same {
-                            self.add("PIE-B1001", "collect_read_drift", export.r#ref(), None);
+                            self.add(
+                                "PIE-B1001",
+                                "internal_collect_read_drift",
+                                export.r#ref(),
+                                None,
+                            );
                             return None;
                         }
                         let built = collecting::carry_group(
@@ -5364,7 +5429,7 @@ impl Realizer<'_> {
                     // A visible output has no Decimal precision to report.
                     self.add(
                         "PIE-B1003",
-                        "scalar_call_signature_not_admitted",
+                        "call_signature_not_admitted",
                         item_ref,
                         Some(site_span(ast, &site)),
                     );
@@ -5374,7 +5439,7 @@ impl Realizer<'_> {
                     && let PortObject::Stage(port) = export
                     && !Arc::ptr_eq(&port.source, expression_ref)
                 {
-                    self.add_other("PIE-B1001", "let_export_expression_drift");
+                    self.add_other("PIE-B1001", "internal_let_export_expression_drift");
                     return None;
                 }
                 let terminal = if kind == "projection" {
@@ -5473,7 +5538,12 @@ impl Realizer<'_> {
                         .get("kind")
                         .is_some_and(|kind| rows::str_is(kind, "bool01"))
                 {
-                    self.add("PIE-B1002", "predicate_root_not_bool", &item.r#ref, None);
+                    self.add(
+                        "PIE-B1002",
+                        "internal_predicate_root_not_bool",
+                        &item.r#ref,
+                        None,
+                    );
                     return None;
                 }
                 let effects: Vec<(&str, bool)> = item
@@ -5484,7 +5554,7 @@ impl Realizer<'_> {
                 if effects != RETENTION {
                     self.add(
                         "PIE-B1005",
-                        "predicate_retention_effects_changed",
+                        "predicate_retention_conflict",
                         &item.r#ref,
                         None,
                     );
@@ -5513,7 +5583,7 @@ impl Realizer<'_> {
                         _ => {
                             self.add(
                                 "PIE-B1001",
-                                "result_helper_port_not_bound",
+                                "internal_result_helper_port_not_bound",
                                 &helper.r#ref,
                                 None,
                             );
@@ -5551,7 +5621,7 @@ impl Realizer<'_> {
             if terminals.len() != columns.len() {
                 self.add(
                     "PIE-B1001",
-                    "stage_terminal_denominator",
+                    "internal_stage_terminal_denominator",
                     &block.r#ref,
                     None,
                 );
@@ -5567,7 +5637,7 @@ impl Realizer<'_> {
                     .map(|p| site_span(ast, &filter_site(p.original.project())));
                 self.acc.borrow_mut().fieldless.push(problem(
                     "PIE-B1003",
-                    "zero_column_stage_not_admitted_on_target",
+                    "stage_columns_missing",
                     &block.r#ref,
                     location,
                 ));
@@ -5709,7 +5779,7 @@ impl Realizer<'_> {
         if local.is_empty() {
             self.add(
                 "PIE-B1001",
-                "inline_read_without_capture",
+                "internal_inline_read_without_capture",
                 &block_use.r#ref,
                 None,
             );
@@ -5730,7 +5800,7 @@ impl Realizer<'_> {
                 _ => {
                     self.add(
                         "PIE-B1001",
-                        "capture_outside_read_scope",
+                        "internal_capture_outside_read_scope",
                         &capture.r#ref,
                         None,
                     );
@@ -5752,7 +5822,7 @@ impl Realizer<'_> {
             if inner.is_some() {
                 self.add(
                     "PIE-B1001",
-                    "inline_let_without_body",
+                    "internal_inline_let_without_body",
                     &block_use.r#ref,
                     None,
                 );
@@ -5802,7 +5872,7 @@ impl Realizer<'_> {
                 if !Arc::ptr_eq(&capture.block, &left.original.join) || positions.len() != 1 {
                     return Err(problem(
                         "PIE-B1001",
-                        "capture_outside_read_scope",
+                        "internal_capture_outside_read_scope",
                         &capture.r#ref,
                         None,
                     ));
@@ -5831,7 +5901,7 @@ impl Realizer<'_> {
                 Some(last) => Ok(Some(last.clone())),
                 None => Err(problem(
                     "PIE-B1001",
-                    "inline_let_without_body",
+                    "internal_inline_let_without_body",
                     reference,
                     None,
                 )),
@@ -6030,7 +6100,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
             );
             return refused(vec![Arc::new(Blocker::new(
                 "PIE-B1008",
-                "native_occurrence_allocation",
+                "internal_native_occurrence_allocation",
                 BlockerSubject::Other,
                 None,
             ))]);
@@ -6147,7 +6217,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
                 // A JOIN of inputs without fields: its CTE header would be empty.
                 r.acc.borrow_mut().fieldless.push(problem(
                     "PIE-B1003",
-                    "zero_column_stage_not_admitted_on_target",
+                    "stage_columns_missing",
                     &join.r#ref,
                     join.site
                         .as_ref()
@@ -6171,7 +6241,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
     if !out.units.last().is_some_and(Unit::r#final) {
         acc.problems.push(Arc::new(Blocker::new(
             "PIE-B1001",
-            "selected_body_not_last",
+            "internal_selected_body_not_last",
             BlockerSubject::Other,
             None,
         )));
@@ -7008,7 +7078,7 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
                     // The source key proves SUM's bound. MySQL does no checked narrowing.
                     Vec::new()
                 } else {
-                    grouping::aggregate_evidence(&column.function, tag.as_deref())
+                    grouping::aggregate_evidence(family, &column.function, tag.as_deref())
                 };
                 result.push(
                     operated("aggregate", (&column.aggregate.r#ref()).into(), "R13")
@@ -7043,6 +7113,7 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
                 result.push(
                     operated("window_computation", (&column.window.r#ref()).into(), "R14")
                         .with_evidence(windowing::aggregate_evidence(
+                            family,
                             &column.function,
                             &column.arguments,
                         )),

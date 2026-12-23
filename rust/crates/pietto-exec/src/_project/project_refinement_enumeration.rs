@@ -48,7 +48,7 @@ use crate::_project::project_execution_binding_verification::{
     State, binding_error, binding_state,
 };
 use crate::_project::project_execution_reader::{
-    NativeMeta, check_native_column, decode_native_rows,
+    NativeMeta, check_native_column, declares, decode_native_rows,
 };
 use crate::_project::project_execution_source::{
     RequirementState, SourceAdmissions, requirement_state,
@@ -879,8 +879,19 @@ impl Enumeration {
                 None,
             );
             let ordinal = (public_count + i) as i64;
-            check_native_column(&realization, route, meta, name, ordinal, None, None)
-                .map_err(results_raised)?;
+            let check = |real: &Realization| {
+                check_native_column(real, route, meta, name, ordinal, None, None)
+            };
+            let mut observed = check(&realization);
+            // A Text key that reads a varchar or TEXT column has the type of that column.
+            for kind in ["pg_varchar", "my_text"] {
+                if observed.is_err() && realization.tag == "Text" && declares(&query.output, kind) {
+                    let mut column = realization.clone();
+                    column.storage = dict(&[("kind", kind)]);
+                    observed = check(&column);
+                }
+            }
+            observed.map_err(results_raised)?;
         }
         let (mut previous, committed_rows, committed_bytes) = {
             let s = self.state();

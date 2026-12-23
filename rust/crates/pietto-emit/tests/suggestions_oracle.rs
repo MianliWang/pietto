@@ -2,7 +2,7 @@
 //! (`tools/emit2/dump_suggestions.py`): every (code, detail, family) gives the same text, or
 //! panics where the oracle raises, with the same message.
 
-use pietto_emit::_project::project_sql_emission_suggestions::blocker_suggestion;
+use pietto_emit::_project::project_sql_emission_suggestions::{INTERNAL_CHECK, blocker_suggestion};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 
@@ -50,11 +50,17 @@ fn blocker_suggestions_match_the_oracle() {
             (Some(want), Ok(got)) => {
                 // These families have gained MySQL project forms since the dump.
                 let expected = match detail.as_str() {
+                    // The checks of Pietto's own records share one action now.
+                    _ if want.starts_with("Re-emit from the original checked project")
+                        || detail.starts_with("internal_") =>
+                    {
+                        INTERNAL_CHECK
+                    }
                     _ if code == "PIE-B1008" => &want,
-                    "count_distinct_tuple_not_admitted_on_target" => {
+                    "count_distinct_tuple_not_admitted" => {
                         "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL."
                     }
-                    "window_aggregate_approved_non_support_on_mysql" => {
+                    "window_aggregate_not_admitted" => {
                         "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL."
                     }
                     _ if want.ends_with(
@@ -63,10 +69,10 @@ fn blocker_suggestions_match_the_oracle() {
                     {
                         "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
                     }
-                    "conditional_count_not_admitted_on_target" => {
+                    "conditional_count_not_admitted" => {
                         "Check the predicate and operands of this conditional count on MySQL, or try PostgreSQL."
                     }
-                    "group_test_not_admitted_on_target" => {
+                    "group_test_not_admitted" => {
                         "Check the member predicate of this group test on MySQL, or try PostgreSQL."
                     }
                     _ => named
@@ -104,7 +110,7 @@ const SINGLE_FILE: &str = "emit from a single file, unless the source uses a for
 /// (`refused_form_way`), carries that way itself; without one it keeps the dump's action.
 fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
     let owner = match detail {
-        "decimal_comparison_parameter_conflict" => "PIE-B1005",
+        "decimal_comparison_parameters_conflict" => "PIE-B1005",
         _ if detail.ends_with("_range_proof_missing") => "PIE-B1004",
         _ => "PIE-B1003",
     };
@@ -114,7 +120,13 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
     let one = |family: &str| -> Option<String> {
         let mysql = family == "mysql";
         Some(match detail {
-            "comparison_type_pair_not_admitted" => format!(
+            "float_division_not_admitted" if mysql => "A MySQL project writes each operand of a Float `/` more \
+                 than once. Where an operand reads a query parameter, a bind-safe literal or another relation, or \
+                 nests two quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. \
+                 A JOIN `on` reads no `let`: compute the operand in a table that the JOIN reads, or test the \
+                 quotient in `where` after an INNER JOIN. Keep any other such quotient in check/plan."
+                .to_owned(),
+            "comparison_types_not_admitted" => format!(
                 "Compare two values of one type and carrier. In place of a Text or number literal beside a \
                  Date or Decimal field, read a header parameter of the field's type, such as `query \
                  q(since: Date):` with `where shipped >= since`, outside `any(...)`{}; otherwise, \
@@ -125,14 +137,16 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                     ""
                 }
             ),
-            "decimal_comparison_parameter_conflict" => format!(
+            "decimal_comparison_parameters_conflict" => format!(
                 "A project compares only Decimals of one precision and scale. Declare a header parameter with \
                  those of its field; otherwise, {SINGLE_FILE}."
             ),
             "decimal_aggregate_range_proof_missing" if mysql => format!(
                 "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \
                  with a non-null unique Int key and no `where`, `group by` or JOIN, where it can prove that the \
-                 total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. Do not invent a range in the contract."
+                 total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. A MySQL single file takes a `sum` or a \
+                 grouped `avg` of values of at most 46 digits, and another `avg` of at most 61. Do not invent a \
+                 range in the contract."
             ),
             "decimal_aggregate_range_proof_missing" => format!(
                 "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
@@ -140,7 +154,7 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  block and sum that column where its precision is at most 46; otherwise, {SINGLE_FILE}. Do not \
                  invent a range in the contract."
             ),
-            "sum_int_aggregate_range_proof_missing" if mysql => "The compiler cannot prove that this Int total \
+            "sum_range_proof_missing" if mysql => "The compiler cannot prove that this Int total \
                 fits a signed 64-bit result. Write `sum(qty)` as `sum(qty * 1)`, which MySQL checks at run time, \
                 and `sum(x.qty for x in group if test)` in three queries or `let` blocks: select `v = qty if test \
                 else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`. The test may read a header \

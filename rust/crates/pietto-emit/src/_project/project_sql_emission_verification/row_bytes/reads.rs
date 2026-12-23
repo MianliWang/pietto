@@ -40,6 +40,8 @@ impl RowBytes<'_> {
         };
         self.syn("in_operator", &reference, operator)?;
         self.syn("in_select", &reference, "SELECT ")?;
+        let char = rows::block_char_source(target, 0);
+        self.char_open(char, &use_ref)?;
         self.ident("in_column_scope", &use_ref, &target.symbol.name)?;
         self.syn("in_column_qualifier", &use_ref, ".")?;
         let mut copied = false;
@@ -47,6 +49,7 @@ impl RowBytes<'_> {
             (Some(source), Producer::Source(bound)) => {
                 let relation = sub(&source.r#ref());
                 self.ident("in_source_column", &relation, &name)?;
+                self.char_close(char, &use_ref)?;
                 self.syn("in_from", &reference, " FROM ")?;
                 self.ident("in_namespace", &relation, &bound.namespace)?;
                 self.syn("in_qualifier", &relation, ".")?;
@@ -151,9 +154,12 @@ impl RowBytes<'_> {
         self.ident("in_scope", &use_ref, &target.symbol.name)?;
         if column {
             self.syn("not_in_where", reference, " WHERE ")?;
+            let char = rows::block_char_source(target, 0);
+            self.char_open(char, &use_ref)?;
             self.ident("in_column_scope", &use_ref, &target.symbol.name)?;
             self.syn("in_column_qualifier", &use_ref, ".")?;
             self.ident(role, &subject, &name)?;
+            self.char_close(char, &use_ref)?;
         }
         Ok(())
     }
@@ -174,15 +180,17 @@ impl RowBytes<'_> {
         let mut close = ")";
         let kind: &'static str = match value.kind.as_str() {
             "scalar" => {
-                let (name, _) = value
-                    .column
-                    .and_then(|column| rows::block_column(target, column))
-                    .ok_or("ValueError: scalar read column")?;
+                let at = value.column.ok_or("ValueError: scalar read column")?;
+                let (name, _) =
+                    rows::block_column(target, at).ok_or("ValueError: scalar read column")?;
+                let char = rows::block_char_source(target, at);
                 self.syn("scalar_open", &reference, "(")?;
                 self.syn("scalar_select", &reference, "SELECT ")?;
+                self.char_open(char, &reference)?;
                 self.ident("scalar_scope", &use_ref, &target.symbol.name)?;
                 self.syn("scalar_column_qualifier", &reference, ".")?;
                 self.ident("scalar_column", &reference, &name)?;
+                self.char_close(char, &reference)?;
                 "scalar"
             }
             "exists" => {

@@ -161,9 +161,11 @@ support does not widen this project mode. A missing deeper field diagnostic
 inside an unavailable relation, such as one for `r.t + 1`, does not establish
 that the relation is supported; its own admission/completion diagnostics remain
 authoritative.
-Analysis that reaches the single-file bound (PIE-S2006), such as an expression
-nested past 450 levels in any selected file, leaves only the project model's
-diagnostics, without PIE-S2006, as a project is not held to that bound. The
+The selected files are analyzed as one, so an analysis that reaches the
+single-file bound, such as one with an expression nested past 450 levels in any
+selected file, checks none of them: PIE-S2006, over the file that nests deepest,
+follows the project model's diagnostics, and the project does not check. A
+`schema_version = 2` or `4` project is not held to that bound. The
 diagnostics that a check mode selects (PIE-S2303 for a source without a shape,
 and PIE-S2304) are not reported, as project commands take no check mode. `emit-sql --project` and the forms that only explicit modules
 admit, `collect` and `unnest` included, need `schema_version = 2` or `4`
@@ -1300,13 +1302,11 @@ existing limits. Timestamp UNION ALL/DISTINCT uses the existing exact
 civil-microsecond carrier; Timestamp INTERSECT/EXCEPT and other unreviewed
 set carriers remain refused. A finite `Float` column takes part in
 every set form on PostgreSQL, comparing by Float equality (`-0.0 == 0.0`; see
-[Float values](language.md#float-values)). On MySQL a Float set is UNION ALL
-only: INTERSECT and EXCEPT, either quantifier, are BLOCKED with `PIE-B1003`
-`set_row_equivalence_domain_unsupported` once at the set body, because MySQL
-compares `-0.0` and `0.0` as different values there, and UNION DISTINCT is
-BLOCKED with the same detail because MySQL's deduplicating hash kept them
-apart beside a wide key. A window `percent_rank`/`cume_dist` result takes
-part in every set form on PostgreSQL and keeps UNION ALL only on MySQL.
+[Float values](language.md#float-values)), and so does a window
+`percent_rank`/`cume_dist` result. MySQL takes both in every set form too,
+where it writes a set other than UNION ALL as
+[groups](language.md#mysql-float-sets), because its own set operations keep
+`-0.0` and `0.0` apart.
 
 ### Getting project SQL from Python
 
@@ -1403,7 +1403,7 @@ one) and its `domain`:
 |---|---|---|---|---|---|
 | `Int` | `pg_int2`, `pg_int4`, `pg_int8` | `my_smallint`, `my_int`, `my_bigint` | `arrow_int64` | `sqlite_integer` | `int_range`, with string `min` and `max` inside the storage range |
 | `Bool` | `pg_bool` | `my_bool01` | `arrow_bool` | `sqlite_bool01` | `bool01` |
-| `Text` | `pg_text` | `my_varchar`, with a `length` from `max_characters` to 16383 | `arrow_string` | `sqlite_text` | `text`, with `max_characters`, `encoding` `UTF8` (MySQL `utf8mb4`, SQLite `UTF-8`), `collation` `C` (MySQL `utf8mb4_0900_bin`, SQLite `BINARY`) and `padding` `NO PAD` |
+| `Text` | `pg_text`, `pg_varchar`, `pg_char` | `my_varchar`, `my_char`, `my_text` ([`length`](#text-storages)) | `arrow_string` | `sqlite_text` | `text`, with `max_characters`, `encoding` `UTF8` (MySQL `utf8mb4`, SQLite `UTF-8`), `collation` `C` (MySQL `utf8mb4_0900_bin`, SQLite `BINARY`) and `padding` `NO PAD` |
 | `Decimal(p, s)` | `pg_numeric` | `my_decimal` | `arrow_decimal128`, `p` at most 38 | none | `decimal`; the storage and domain `precision` and `scale` are `p` and `s` |
 | `Float` | `pg_float8` | `my_double` | `arrow_float64` | `sqlite_real` | `finite_float`, with `format` `binary64` |
 | `Timestamp` | `pg_timestamp` | `my_datetime` | `arrow_timestamp_us` | `sqlite_timestamp_text_us` | `timestamp`, with `fractional_seconds` 6 on the PostgreSQL and MySQL storage |
@@ -1411,6 +1411,72 @@ one) and its `domain`:
 | `UUID` | `pg_uuid` | `my_uuid_bytes` | `arrow_uuid_fixed_size_binary_16` | `sqlite_uuid_blob` | `uuid`, with `encoding` `standard_bytes` |
 | `Bytes` | `pg_bytea` | `my_blob`, or `my_varbinary` with a `length` of 1 to 65535 bytes | `arrow_binary` | `sqlite_blob` | `bytes` |
 | `Json` | `pg_json`, `pg_jsonb` | `my_json` | `arrow_json_utf8` | none | `json` |
+
+<a id="text-storages"></a>
+On PostgreSQL and MySQL a `Text` field's `storage` names the type of its
+column. `length` is the length in the column's DDL, and `max_characters` is at
+most that `length`:
+
+| Column | `storage` |
+|---|---|
+| PostgreSQL `text` | `{"kind": "pg_text"}` |
+| PostgreSQL `varchar(n)` | `{"kind": "pg_varchar", "length": n}`, `n` from 1 to 10485760 |
+| PostgreSQL `varchar` without a length | `{"kind": "pg_varchar", "length": null}` |
+| PostgreSQL `char(n)` | `{"kind": "pg_char", "length": n}`, `n` from 1 to 10485760 |
+| MySQL `VARCHAR(n)` | `{"kind": "my_varchar", "length": n}`, `n` up to 16383 |
+| MySQL `CHAR(n)` | `{"kind": "my_char", "length": n}`, `n` from 1 to 255 |
+| MySQL `TINYTEXT`, `TEXT`, `MEDIUMTEXT`, `LONGTEXT` | `{"kind": "my_text", "length": n}`, `n` the column's bytes: 255, 65535, 16777215 or 4294967295 |
+
+The value of a `char(n)` column is its text without the trailing spaces, on
+both targets, so no value of one equals `"ab "`. PostgreSQL pads such a column
+with spaces that some of its operations ignore and others keep, so Pietto's SQL
+reads it as `CAST(column AS pg_catalog.text)` in each place. An index on the
+column itself does not serve such a read; one on `(column::text)` does. The
+cast hides the type of the column, so before the statement both PostgreSQL
+routes look it up in the catalog: a `pg_char` field over a column that is not a
+`char(n)`, and a `char(n)` column under another storage, are refused with
+`PIE-R2007` (`POSTGRES_SOURCE_COLUMN_TYPE`).
+
+MySQL gives a `CHAR` value without the spaces, and its SQL reads the column as
+it is, with two exceptions. In an index on the column `ab ` stands as `ab`, and
+so does `ab c` in an index on the first three characters. MySQL answers two
+shapes wrongly out of such an index:
+
+- `<`, `<=`, `>` and `>=` are written over
+  `CAST(column AS CHAR CHARACTER SET utf8mb4)`, unless the other side is a
+  literal in the SQL that holds no space and no control character.
+- A filtered `min` or `max` without `group by` is written over
+  `COALESCE(argument)`.
+
+MySQL can look up one column by another that a set or an equality ties to it.
+So where a source of the statement has a `my_char` field, even one that the
+query does not use, the two hold for every `Text` column, a `VARCHAR` one
+included, and for every such `min` and `max`. That comparison finds no range in
+an index, and that `min` or `max` reads each row that passes the filter. A shape
+without the `CHAR` column avoids both.
+
+Every other rule for `Text` is the same for each of these columns: what a page
+says of a `VARCHAR` column holds for a `CHAR` one too. MySQL project emission
+refuses a `my_text` column in more places:
+
+- `count_distinct` of several columns, and `count_distinct` beside an `Int`
+  `sum` with `group by`;
+- the key of an `Int` `sum`;
+- `first` and `last`, as the value or in their `order by`;
+- `lag` and `lead` with a default;
+- the `on` of a FULL JOIN;
+- a set operation beside a `VARCHAR` or `CHAR` column or a function's result.
+
+A `max_characters` above 16383 is more than a MySQL `VARCHAR` holds. MySQL
+project emission then also refuses the column in `in` and `not in`, and where
+its text goes into a new value: `coalesce`, `nullif`, `concat`, `trim`,
+`replace`, `lpad`, `lower`, `upper`, `max` or `min` of two values and
+`x if test else y`. Declare the length that the data has, not the bytes that the
+column holds: `{"kind": "my_text", "length": 65535}` with a `max_characters` of
+2000 takes them all.
+
+A result column names the type of the target's text values, not of the column
+it reads: `pg_text`, `my_varchar` or `my_utf8mb4_text`.
 
 DuckDB and SQLite store UUIDs as 16 bytes in network order. For instance,
 `00112233-4455-6677-8899-aabbccddeeff` starts with bytes `00 11 22 33`.
@@ -1444,7 +1510,7 @@ statement premise goes in `environment` with `"scope": "statement"`:
 | `read_only_object` | source | `true` | `true` | `true` | `true` | on every source the statement reads; otherwise `PIE-B1001` |
 | `client_encoding` | statement | `"UTF8"` | `"utf8mb4"` | `"UTF8"` | `"UTF-8"` | whenever the statement reads a source |
 | `operator_environment` | statement | `"builtin_only"` | `"builtin_only"` | `"builtin_only"` | `"builtin_only"` | when the SQL computes more than the selected columns, for example a value, a filter, an ordering or a limit; on DuckDB only when the statement has a `where`, a `having` or arithmetic in its final projection |
-| `identifier_case` | statement | `"quoted_exact"` | `"lower_case_table_names=0"` | none: BLOCKED with `PIE-B1003` `premise_not_admitted_on_target` | none: BLOCKED as on DuckDB | when the SQL needs named stages (a `WITH` clause), for example for `where`, `group by`, `order by`, `limit`, a window, a JOIN, a relation `let`, a set operation, or a read of another table |
+| `identifier_case` | statement | `"quoted_exact"` | `"lower_case_table_names=0"` | none: BLOCKED with `PIE-B1003` `premise_not_admitted` | none: BLOCKED as on DuckDB | when the SQL needs named stages (a `WITH` clause), for example for `where`, `group by`, `order by`, `limit`, a window, a JOIN, a relation `let`, a set operation, or a read of another table |
 | `parameter_protocol` | statement | `"postgres_extended"` | `"mysql_prepared"` | `"duckdb_prepared"` | `"sqlite_prepared"` | when the artifact has a placeholder: a literal under `--literal-policy bind-safe`, or a read of a header parameter |
 
 A needed statement premise that is missing is BLOCKED with `PIE-B1004`, and
@@ -1540,8 +1606,8 @@ hand. Its members come from three places:
   authority for these names, so a source may read a table other than the
   one its connector string names, while a SQLite or DuckDB relation repeats
   its connector's name. Also an `Int` column's width, which picks its
-  `storage` and bounds its `int_range`, and a MySQL `my_varchar`'s
-  `length`.
+  `storage` and bounds its `int_range`, and a `Text` column's type and
+  length ([`Text` storages](#text-storages)).
 - **Your promises, which no catalog states.** Every premise is a fact about the
   database that the compiler cannot see: `row_domain_matches` promises
   that every stored row fits its fields as declared, with no NULL behind a
@@ -1577,7 +1643,7 @@ collation, only the `collation_connection` that a view keeps
 The emitter names what a contract lacks. A source that the statement reads
 and the contract does not describe is BLOCKED with `PIE-B1001`
 `source_mapping_missing`, an entry that leaves out a shape field with
-`complete_ordered_source_schema_required`, whose related locations are the
+`contract_fields_mismatch`, whose related locations are the
 fields left out, and a missing premise with a suggestion that gives the
 JSON to add, such as
 `add {"key":"row_domain_matches","scope":"source","value":true} to the source's "premises"`.
@@ -1607,7 +1673,7 @@ carrying, `==` and `!=`, `count`, `count_distinct`, DISTINCT, GROUP BY and
 for calendar offsets. Date has no literal, parsing, general arithmetic
 operators or time-zone conversion. On PostgreSQL two Date values of one carrier also make a
 conditional (`a if c else b`), so `max(a, b)` and `min(a, b)` of two Date
-values; MySQL refuses it (`conditional_realization_not_admitted`). Timestamp and Date values of one carrier
+values; MySQL refuses it (`conditional_not_admitted`). Timestamp and Date values of one carrier
 also compare with `<`, `<=`, `>`, `>=` and an inclusive comparison chain, in
 WHERE and in a JOIN ON condition alike, order a result or a window, and are
 `min` and `max` arguments, whose result keeps the carrier and admits NULL
@@ -1628,7 +1694,7 @@ an `unnest` let), or with a `where any(...)` or `not any(...)` filter before a
 JOIN (a SEMI or ANTI JOIN), that reads a Timestamp, Date or UUID field of any
 input through any of its JOINs, while a source it reads, directly or through a
 query it reads, has a Timestamp or UUID field, is BLOCKED (`PIE-B1003`
-`scalar_meaning_requires_field_projection`, at the first such JOIN or filter),
+`field_meaning_not_admitted`, at the first such JOIN or filter),
 and its hint names the way that keeps the rows:
 
 - `cross join x` is written `inner join x on True`. Under `--literal-policy
@@ -1727,8 +1793,7 @@ no overflow cast or R13 checked-overflow evidence. The MySQL reader
 checks both precision and scale.
 
 `avg(Decimal)` and Decimal sums outside these rules fail with `PIE-B1004`
-(`decimal_aggregate_range_proof_missing`). MySQL keeps Float `sum`/`avg`
-fail-closed without a finite result proof.
+(`decimal_aggregate_range_proof_missing`).
 
 The earlier qualified scalar-expression rules postdate the published `0.1.2` (GitHub
 pre-release `v0.1.2` and PyPI `0.1.2`) and are not part of those
@@ -1752,7 +1817,7 @@ SELECT aggregate and only over group keys and literals. HAVING and ORDER BY
 may reuse admitted selected outputs; they gain no new expression syntax.
 
 MySQL project emission refuses each authored outer composition in source
-order with PIE-B1003 `aggregate_composition_not_admitted_on_target`.
+order with PIE-B1003 `aggregate_composition_not_admitted`.
 The existing two-query route remains available within its target's existing
 rules. Project Decimal `avg`, nested aggregates and new SELECT parameter
 positions are not admitted; parameter reads there remain PIE-S2355. A legal
@@ -1783,12 +1848,13 @@ Python would give `0.0`: the statement fails and never returns an infinity
 or a wrong value, and, as for checked `bigint`, it may fail while
 PostgreSQL plans it where it reduces the operands to constants. The R05
 requirement of each such `+`, `-` or `*` carries the evidence
-`{"overflow": "target_checked_binary64_overflow"}`, and the emission
-observation lists it; a sign carries none, as it never fails. Arithmetic of
+`{"overflow": "target_checked_binary64_overflow"}`, a `*` also
+`{"underflow": "target_checked_binary64_underflow"}`, and the emission
+observation lists them; a sign carries none, as it never fails. Arithmetic of
 two `Float` literals is still folded and checked when the SQL is emitted: a
 result outside binary64, or a product of two non-zero literals that rounds to
-zero, is `PIE-B1002` `float_result_not_finite`, and a typed `None` operand keeps
-`PIE-B1003` `float_literal_operands_required`. The same arithmetic is
+zero, is `PIE-B1002` `float_result_out_of_range`, and a typed `None` operand keeps
+`PIE-B1003` `float_operand_not_admitted`. The same arithmetic is
 admitted inside an aggregate argument (`sum(price * 2.0)`) and a `let`, so a
 computed `Float` `let` may be a GROUP BY key.
 
@@ -1808,12 +1874,13 @@ result is a finite value in [0, 1] and never `-0.0`. An offset `RANGE` frame
 still needs a non-null `Int` order key, and `count_distinct`, `min` and `max`
 of a distribution result stay BLOCKED.
 
-PostgreSQL project SQL emits `sum` and `avg` of a finite `Float` (`pg_float8`)
-as the single-file `SUM(x)` and `AVG(x)`, uncast, with a nullable `Float`
-(`pg_float8`, `finite_float`) result and the R13 evidence
-`{"overflow": "target_checked_binary64_overflow"}`: PostgreSQL raises SQLSTATE
-22003 instead of returning an infinite sum, and `avg` may also fail where its
-running sum of squares overflows (about |x| > 1e154). It emits `count` and
+Project SQL emits `sum` and `avg` of a finite `Float` (`pg_float8`,
+`my_double`) as [Float totals](language.md#float-totals), uncast, with a nullable
+`Float` result of the same storage and domain and the R13 evidence
+`{"overflow": "target_checked_binary64_overflow"}`, to which PostgreSQL's `avg`
+adds `{"underflow": "target_checked_binary64_underflow"}`: a total outside
+binary64 fails the statement (SQLSTATE 22003, error 1690 on MySQL).
+PostgreSQL project SQL emits `count` and
 `count_distinct` of a `Text`, `Bool`, `Float` or `Decimal` argument and `min`
 and `max` of a `Float` or `Decimal` argument as `COUNT(x)`,
 `COUNT(DISTINCT x)`, `MIN(x)` and `MAX(x)`, when the argument's carrier
@@ -1828,21 +1895,20 @@ stage, as `sum(t)` does (PL.48 (1)). On MySQL,
 [E4B's count cell](language.md#mysql-float-wider-cells) emits `count(-x)`,
 `count(x * 2.0)` or `count(x * w)` over `Float` fields when written directly.
 `let t = -x` with
-`count(t)` keeps `unary_sign_requires_int_operand`, and so does `let t = x`
+`count(t)` keeps `sign_operand_type_mismatch`, and so does `let t = x`
 with `count(-t)`, whose `let` the project keeps as a column of its row
 stage. Over JOIN rows both PostgreSQL and MySQL emit an
 aggregate argument that holds a scalar call such as `lower`, `trim` or `len`
 (`count(lower(r.label))`), while a joined `let t = lower(r.label)` with
-`count(t)` stays BLOCKED with `join_shape_not_admitted_in_slice7` at the
+`count(t)` stays BLOCKED with `joined_let_expression_not_admitted` at the
 call: a joined `let` admits such a call only directly in a SELECT item. MySQL
 emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and row expression arguments such as `count(lower(label))`
 and `sum(qty * 2)`. MySQL supports `count_distinct` on a
 [single finite DOUBLE](language.md#float-values). A wider distinct key
-can separate `-0.0` from `0.0`. A `sum` or `avg` of a `Float` stays BLOCKED
-(`float_aggregate_finite_result_proof_missing`). A direct `sum` of an `Int`
-stays BLOCKED (`sum_int_aggregate_range_proof_missing`) outside the
+can separate `-0.0` from `0.0`. A direct `sum` of an `Int`
+stays BLOCKED (`sum_range_proof_missing`) outside the
 `0.1.12` (Phase77 S02) cell of a direct nullable `BIGINT` field, as `0.2.2`
 (MC G1) widens it to a `BIGINT` or `INT` field, nullable or not, or a value
 `let` that reads one (MC G2: also beside any `count_distinct` of a `BIGINT`,
@@ -1873,8 +1939,8 @@ overflowing accumulation with SQLSTATE 22003, so a returned variance or
 deviation is finite, and the statement may fail where the sum of squares
 overflows (about |x| > 1e154) even when the result itself is finite. MySQL
 project SQL keeps all four BLOCKED for an `Int` argument with `PIE-B1003`
-(`stddev_int_not_admitted_on_target`, `variance_int_not_admitted_on_target`,
-`pvariance_int_not_admitted_on_target`, `pstdev_int_not_admitted_on_target`).
+(`stddev_int_not_admitted`, `variance_int_not_admitted`,
+`pvariance_int_not_admitted`, `pstdev_int_not_admitted`).
 MySQL project SQL emits all four on a direct finite DOUBLE field,
 nullable or required. This includes filtered and grouped queries with
 multiple statistics. The functions `STDDEV_SAMP`, `VAR_SAMP`, `VAR_POP` and
@@ -1894,11 +1960,11 @@ literal policy, as an aggregate argument is). It is VERIFIED with no
 `int_range` requirement and no R13 evidence: the float8 image of any signed
 64-bit value is finite, and so is an interpolation between two of them. Its
 result is a nullable `Float` (`pg_float8`, `finite_float`). A `Float` argument
-is BLOCKED with `PIE-B1004` (`float_aggregate_finite_result_proof_missing`):
+is BLOCKED with `PIE-B1004` (`float_aggregate_range_proof_missing`):
 PostgreSQL interpolates between two finite values more than the largest
 float8 apart to an infinity without an error. MySQL project SQL keeps both
-BLOCKED with `PIE-B1003` (`quantile_not_admitted_on_target`). Compiled bundles
-and live templates carry them unchanged (the compiled description holds a
+BLOCKED with `PIE-B1003` (`quantile_not_admitted`). Live and loaded
+templates carry them unchanged (the compiled description holds a
 `quantile` fraction as its second, literal argument).
 
 PostgreSQL project SQL emits the conditional count of a group,
@@ -1908,7 +1974,7 @@ field, as `COALESCE(CAST(SUM(CASE WHEN TEST THEN CAST(f AS pg_catalog.int8)
 END) AS pg_catalog.int8), 0)`, TEST written as the same row expression in a
 WHERE would be and reading at least one field (a test that reads none,
 such as `if True`, is BLOCKED with `PIE-B1003`
-`conditional_test_reads_no_field`, suggestion ``Test a field of the member,
+`conditional_test_field_missing`, suggestion ``Test a field of the member,
 such as `if o.paid`: a test that reads no field is the same for every
 row.``). Both results are a non-null `Int` (`pg_int8`): the count's domain
 is the count premise `0` to `9223372036854775807`, the sum's the signed
@@ -1917,12 +1983,12 @@ evidence `{"overflow": "target_checked_signed64_narrowing"}` (a sum outside
 signed 64 bits fails with SQLSTATE 22003). MySQL project SQL emits the same
 conditional count when the predicate reads a field and has a proven
 `Bool` representation. It refuses a conditional sum with
-`PIE-B1004` (`sum_int_aggregate_range_proof_missing`), outside the `0.1.12`
+`PIE-B1004` (`sum_range_proof_missing`), outside the `0.1.12`
 (Phase77 S03) conditional sum forms, the conditional sums of the S02 cell
 as `0.2.2` (MC G7) widens it, and the MC s03n conditional forms with one
 clause or source organization that the [language page](language.md)
 states, where it is a non-null `my_signed_int` from S02's guarded `SUM`
-under `COALESCE(..., 0)` with the same R13 evidence. Compiled bundles and live
+under `COALESCE(..., 0)` with the same R13 evidence. Live and loaded
 templates carry them unchanged: the compiled `aggregate_value` function is
 `filtered_count` with the test as its one argument, or `filtered_sum` with
 the field read, then the test.
@@ -1932,18 +1998,18 @@ and `all(TEST for o in group)`, as `(COUNT(CASE WHEN TEST THEN 1 END) > 0)`
 and `(COUNT(CASE WHEN TEST THEN NULL ELSE 1 END) = 0)`, TEST as the
 conditional count's (a test that reads no field, such as `any(True for o in
 group)`, is BLOCKED on both targets with `PIE-B1003`
-`group_test_reads_no_field`, suggestion ``Test a field of the member, such
+`group_test_field_missing`, suggestion ``Test a field of the member, such
 as `any(o.paid for o in group)`: a test that reads no field is the same for
 every row.``). The result is a non-null `Bool` (`pg_bool`, domain `bool01`)
 with no R13 evidence. MySQL projects use the same forms with a non-null
 computed Boolean result. NULL fails the test for `all`. On an empty group,
 `any` returns False and `all` returns True.
-Compiled bundles and live templates carry it unchanged: the compiled
+Live and loaded templates carry it unchanged: the compiled
 `aggregate_value` function is `group_any` or `group_all` with the test as its
 one argument.
 
 MySQL projects emit `COUNT(DISTINCT a, b, ...)` for a tuple of direct signed
-`Int`, `Bool` and `my_varchar` text fields. Text uses `utf8mb4_0900_bin` with
+`Int` and `Bool` fields and text fields of `VARCHAR` and `CHAR` columns. Text uses `utf8mb4_0900_bin` with
 NO PAD. A tuple containing a NULL is skipped. Windows support `count()`
 with a partition or order key and `count` over `Int`, `Date`, `Timestamp`
 and `UUID` fields. Window `min` and `max` support `Int`, `Date` and
@@ -1953,8 +2019,10 @@ PostgreSQL projects also emit signed-`Int` `/` and `%`, same-type `Float`
 `/` and exact binary64 `%`, and a static `Text` literal default of `lag` or
 `lead`, when their physical realization and required evidence close. A zero
 divisor raises the PostgreSQL error 22012; Float arithmetic can also fail
-with checked 22003. MySQL projects accept a static `Text` default for
-`lag` and `lead` over `my_varchar` with `utf8mb4_0900_bin` and NO PAD.
+with checked 22003. MySQL projects emit `Float` `/` of two finite `my_double`
+values under a guard that raises error 1690 where PostgreSQL fails
+([Float division](language.md#float-division)). MySQL projects accept a static `Text` default for
+`lag` and `lead` over a `VARCHAR` or `CHAR` column with `utf8mb4_0900_bin` and NO PAD.
 The result width is the greater of the input's VARCHAR length and the
 literal's UTF-8 byte length. Both must be at most 512. The logical value
 bound uses the character count of the literal. Wider results can appear
@@ -1989,7 +2057,7 @@ declares:
 Projects search with the [native regular expressions](language.md#expressions)
 of PostgreSQL, MySQL and DuckDB. PostgreSQL and MySQL require two
 `Text` operands with compatible text domains. SQLite blocks `matches`
-with PIE-B1003 `sqlite_expression_not_admitted`.
+with PIE-B1003 `expression_not_admitted`.
 
 Projects keep these numeric restrictions on all targets.
 
@@ -2000,40 +2068,38 @@ Projects keep these numeric restrictions on all targets.
   or `ok = amount / 2 > 1`, fails `check --project` with the bare
   `PIE-S2333`, as the quotient has no type. One elsewhere passes
   `check --project` and is BLOCKED, such as one in a `where` test,
-  `where amount / 2 > 1`, with `PIE-B1003`: `expression_evidence_unavailable`
-  on PostgreSQL and MySQL and `duckdb_relation_shape_not_admitted` on DuckDB.
+  `where amount / 2 > 1`, with `PIE-B1003`: `expression_evidence_missing`
+  on PostgreSQL and MySQL and `query_shape_not_admitted` on DuckDB.
 - A grouped or whole-relation `avg` of a `Decimal` passes `check --project`
   and is BLOCKED: `PIE-B1004` `decimal_aggregate_range_proof_missing` on
-  PostgreSQL and MySQL, `PIE-B1003` `duckdb_aggregate_not_admitted` on
+  PostgreSQL and MySQL, `PIE-B1003` `aggregate_not_admitted` on
   DuckDB. In a window it is `PIE-B1004`
   `decimal_aggregate_range_proof_missing` on PostgreSQL. A MySQL Decimal
   `avg` window keeps `PIE-B1003`
-  `window_aggregate_approved_non_support_on_mysql`. DuckDB also refuses
+  `window_aggregate_not_admitted`. DuckDB also refuses
   a Decimal `avg` window.
 - SQLite has no `Decimal` field: its contracts have no `Decimal` storage,
   and a source with a `Decimal` field is BLOCKED with `PIE-B1003`
-  `sqlite_field_type_not_admitted` unless an earlier refusal of the
+  `field_type_not_admitted` unless an earlier refusal of the
   [order](spec/sqlite-project-v1.md#compile-refusals) comes first.
 
 In a single file PostgreSQL emits `matches(...)` as `~` and MySQL as
 `REGEXP_LIKE`. Both emit `Decimal` division and `avg` as `/` and `AVG`.
-SQLite refuses `matches(...)`, binary arithmetic and a `Decimal` field
-with `PIE-B1000`. DuckDB has no single file.
+SQLite refuses `matches(...)`, `/` of two `Int` values, `%` and a `Decimal`
+field with `PIE-B1000`. DuckDB has no single file.
 
 On MySQL `emit-sql --project` also reports BLOCKED the `Float` forms that
 PostgreSQL emits (above): arithmetic and a sign on a `Float`
 field (`price * 2.0`, `-price`) outside the
 [E4 cell](language.md#mysql-float-arithmetic-cell) and
 [E4B's cells](language.md#mysql-float-wider-cells), a `Float` window
-`partition by` or `order by` key, and `group by`, `order by`,
-`select distinct:` and the set forms other than UNION ALL over a window
-`percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
+`partition by` or `order by` key, and `group by`, `order by` and
+`select distinct:` over a window `percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
 A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
 direct keys and excludes Float equality. MySQL also reports
 BLOCKED `group by` over a `Float` outside the one-source forms that
 [Float values](language.md#float-values) lists (since `0.1.12`),
-a composite `select distinct:` key containing a `Float`, a Float UNION DISTINCT, INTERSECT or
-EXCEPT, and a Float `==` or `!=` whose two operands both read rows (a JOIN
+a composite `select distinct:` key containing a `Float`, and a Float `==` or `!=` whose two operands both read rows (a JOIN
 `on`, a WHERE comparison across inputs, a correlated
 `any`/`exists`/scalar/capture predicate, or two fields of one row, such as
 `price == cost` or `not (price != cost)`) outside the same-row, JOIN and
@@ -2054,8 +2120,9 @@ dialects. On MySQL 8.4.12, DISTINCT, GROUP BY and UNION DISTINCT kept
 EXCEPT compared them as different values, and a semijoin forced to
 materialize over such a key returned outer rows twice. Narrow keys and every
 JOIN tried matched `-0.0` with `0.0`, but Pietto does not choose MySQL's
-plan, and MySQL's parser turns `NOT (x <> y)` into `x = y`. A relation
-`order by` over a `Float` is emitted on both dialects: MySQL's sort key writes
+plan, and MySQL's parser turns `NOT (x <> y)` into `x = y`. So a Float
+[set](language.md#mysql-float-sets) is emitted as groups by `x + 0e0`, one key
+for both zeros. A relation `order by` over a `Float` is emitted on both dialects: MySQL's sort key writes
 `-0.0` and `0.0` alike, so they tie, as the Float order law says.
 
 Admitting these forms needs reviewed SQL and a real-database differential on
@@ -2083,7 +2150,7 @@ which the `let` blocks read, and an `any(...)` that reads a parameter, or a
 column of a JOIN on one, becomes
 [a JOIN](#a-filter-that-reads-a-header-parameter). Only an asof JOIN that
 matches columns of both sides of a JOIN on a parameter has no way. On MySQL a
-`sum(qty)` that then reads an earlier query is written
+`sum(qty)` of an `Int` that then reads an earlier query is written
 [`sum(qty * 1)`](language.md#mysql-project-sumint-forms).
 
 #### A FULL JOIN as a union all

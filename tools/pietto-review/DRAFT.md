@@ -87,9 +87,11 @@ SQLite keeps NULL in a key column that is not the rowid, so the draft
 reports `nullable: null` there. A key, serial or auto-increment column
 declared `NULL`, and a key over an undeclared column, are refused.
 
-`gender` has `suggestion: null`. The compiler has no storage kind for a
-PostgreSQL `VARCHAR(n)`, `CHAR(n)` or `TIMESTAMP(0)`, and the draft does
-not substitute another type. MySQL `VARCHAR(n)` up to 16,383 characters
+`gender` has `suggestion: null`. The draft suggests no storage for a
+PostgreSQL `VARCHAR(n)`, `CHAR(n)` or `TIMESTAMP(0)` and does not substitute
+another type. A contract can name the first two with
+[storages of their own](../../docs/project-package.md#text-storages); the
+compiler has none for `TIMESTAMP(0)`. MySQL `VARCHAR(n)` up to 16,383 characters
 becomes `my_varchar` with that `length`. Its character set and collation
 come from the column, the table options or the server, so check them.
 MySQL `DOUBLE` becomes `my_double`, and a display width as in `INT(11)`

@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
+use pietto_emit::_project::project_sql_emission_rows::char_field;
 use pietto_plan::_project::project_sql_emission_parameters::{DecimalValue, PyValue, same_value};
 use pyvalue::PyInt;
 
@@ -446,6 +447,12 @@ pub fn verify_catalog(
         )?;
         let path = vec![text("root"), int(i as i128)];
         check.visit(oid, &PyValue::Bool(true), path, &session)?;
+        if let Some(source) = temporal_sources.get(i) {
+            char_columns(
+                source,
+                &check.rows("attributes", std::slice::from_ref(oid))?,
+            )?;
+        }
         if i < temporal_sources.len() && requires_temporal_uuid_catalog(&temporal_sources[i]) {
             const IDENTITY: &str = "POSTGRES_SOURCE_CATALOG_IDENTITY";
             let temporal = check.rows("temporal_attributes", std::slice::from_ref(oid))?;
@@ -491,6 +498,18 @@ pub fn verify_catalog(
     }
     need(check.used.iter().all(|u| *u), "POSTGRES_SOURCE_EXTRA_REPLY")?;
     Ok(check.paths)
+}
+
+/// Require that a field is a `pg_char` exactly where the catalog has a `char(n)` column. No result
+/// shows it: the statement casts a `pg_char` column to text, and a filter gives no column at all.
+fn char_columns(source: &BoundSource, attributes: &[Vec<PyValue>]) -> Result<(), ExecutionError> {
+    for field in &source.fields {
+        let column = text(&field.column);
+        let char = (attributes.iter())
+            .any(|row| matches!(&row[..], [_, name, typ, ..] if py_eq(name, &column) && is_int(typ, 1042)));
+        need(char == char_field(field), "POSTGRES_SOURCE_COLUMN_TYPE")?;
+    }
+    Ok(())
 }
 
 /// One security path: `(path, oid, inherit, permission role, child role, session role)`.

@@ -3219,7 +3219,9 @@ impl<'a> CellWalk<'a> {
             };
             let loaded = json_value(physical)?;
             match object_get(object_get(&loaded, "storage")?, "kind")? {
-                pyvalue::json::Value::Str(kind) => kind.as_str().map(str::to_owned),
+                pyvalue::json::Value::Str(kind) => {
+                    kind.as_str().map(|kind| text_carrier(kind).to_owned())
+                }
                 _ => None,
             }
         })())
@@ -8676,6 +8678,11 @@ impl StageColumn {
             window: None,
         }
     }
+    /// Whether this is a `char(n)` column of PostgreSQL itself, not a later stage's copy of it.
+    pub fn char_source(&self) -> bool {
+        self.source_port.as_ref() == Some(&self.terminal)
+            && self.field.as_deref().is_some_and(char_field)
+    }
     /// `column.realization`; a nested group's column has none, where Python's attribute read
     /// of None fails (AttributeError).
     pub fn realization(&self) -> &std::sync::Arc<Realization> {
@@ -9309,6 +9316,14 @@ pub fn block_column(
     Some((cte.get(at)?.name.clone(), realization))
 }
 
+/// Whether `block_column` reads a source's `char_field`.
+pub fn block_char_source(target: &SQLBlockTarget, column: i64) -> bool {
+    target.source.is_some()
+        && source_fields(target).is_some_and(|fields| {
+            (fields.iter()).any(|field| field.ordinal == column && char_field(field))
+        })
+}
+
 /// py: `_project/project_sql_emission_rows.py:6555`
 pub fn scalar_read_realization(read: &Realization) -> std::sync::Arc<Realization> {
     std::sync::Arc::new(Realization::new(
@@ -9373,10 +9388,45 @@ pub fn proven_int_bounds(realization: &Realization) -> Option<(i64, i64)> {
     (low <= high).then_some((low, high))
 }
 
+/// The storage kind of the values that a source column of a Text storage kind gives.
+pub fn text_carrier(kind: &str) -> &str {
+    match kind {
+        "pg_varchar" | "pg_char" => "pg_text",
+        "my_char" => "my_varchar",
+        "my_text" => "my_utf8mb4_text",
+        other => other,
+    }
+}
+
 /// py: `_project/project_sql_emission_rows.py:6593`
+///
+/// The value that a read of a source column gives: an Int with its proven range, and Text in the
+/// storage of the target's text values. The declared storage stays in the contract's field.
 pub fn source_realization(
     realization: &std::sync::Arc<Realization>,
 ) -> Option<std::sync::Arc<Realization>> {
+    use crate::_project::project_sql_emission_contract::str_of;
+    if realization.tag == "Text" {
+        let kind = realization.storage.get("kind").and_then(str_of)?;
+        let carrier = text_carrier(kind);
+        if carrier == kind {
+            return Some(realization.clone());
+        }
+        let mut storage = dict(&[("kind", carrier)]);
+        if carrier == "my_varchar" {
+            storage.insert(
+                "length".to_owned(),
+                realization.storage.get("length")?.clone(),
+            );
+        }
+        return Some(std::sync::Arc::new(Realization::new(
+            &realization.tag,
+            storage,
+            realization.nullable.clone(),
+            realization.domain.clone(),
+            realization.proven_int_range,
+        )));
+    }
     if realization.tag != "Int" {
         return Some(realization.clone());
     }
@@ -9436,6 +9486,102 @@ pub fn field_realization(
         domain,
         None,
     )))
+}
+
+/// Whether the contract stores one field in PostgreSQL's `char(n)`. That type ignores its trailing
+/// spaces in a comparison and keeps them in a result. Each read casts it to `text`, which has none.
+pub fn char_field(field: &crate::_project::project_sql_emission_contract::BoundField) -> bool {
+    declared_storage(field).as_deref() == Some("pg_char")
+}
+
+/// Whether a source column is a `char(n)`. A statement that reads its sources in CTEs of their own
+/// casts such a column there, for the reasons that `char_field` and `char_sources` give.
+pub fn char_column(
+    source: &crate::_project::project_sql_emission_contract::BoundSource,
+    column: &str,
+) -> bool {
+    (source.fields.iter().filter(|field| field.column == column)).any(|field| {
+        matches!(
+            declared_storage(field).as_deref(),
+            Some("pg_char" | "my_char")
+        )
+    })
+}
+
+/// The storage kind that the contract gives one field.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub fn declared_storage(
+    field: &crate::_project::project_sql_emission_contract::BoundField,
+) -> Option<String> {
+    use crate::_project::project_sql_emission_contract::str_of;
+    let (storage, _, _) = representation_parts(&retained_json(&field.representation)?)?;
+    storage.get("kind").and_then(str_of).map(str::to_owned)
+}
+
+/// Whether a source of a MySQL statement has a `char(n)` column.
+///
+/// MySQL cuts the text that it looks up in an index over such a column to the length of the index
+/// part, which can be a prefix of the column, and drops its trailing spaces: `ab ` is looked up as
+/// `ab`, and so is `ab c` in an index over three characters. It tests the rows of an equality
+/// again, but a range up to `ab ` ends at `ab` and loses the rows that hold `ab` and a tab, and a
+/// MIN or MAX without GROUP BY takes the row that the lookup finds. Other columns can stand for
+/// such a column in a lookup: those of a set or of an equality.
+pub fn char_sources(
+    family: &str,
+    sources: &[std::sync::Arc<crate::_project::project_sql_emission_contract::BoundSource>],
+) -> bool {
+    family == "mysql"
+        && (sources.iter().flat_map(|source| &source.fields))
+            .any(|field| declared_storage(field).as_deref() == Some("my_char"))
+}
+
+/// Whether an ordered comparison of `operands` must keep MySQL from an index lookup for the Text
+/// column at `position` of a statement with `char_sources`: another operand is not a literal whose
+/// every character sorts after the space. Such a literal bounds the same rows at every index length.
+pub fn char_range(char_sources: bool, operands: &[RowValue], position: usize) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+    use pietto_plan::py::SQLLiteralOrSQLParameter;
+    let column = match operands.get(position) {
+        Some(RowValue::SQLStageReference(read)) => &read.column,
+        Some(RowValue::SQLCapturedReference(read)) => &read.column,
+        _ => return false,
+    };
+    let kept = |value: &RowValue| {
+        let RowValue::SQLAnchor(anchor) = value else {
+            return false;
+        };
+        let SQLLiteralOrSQLParameter::SQLLiteral(literal) = &anchor.operand else {
+            return false;
+        };
+        matches!(&literal.value, PyValue::Str(text)
+            if text.code_points().all(|point| point > u32::from(' ')))
+    };
+    char_sources
+        && (column.realization.as_ref()).is_some_and(|realization| realization.tag == "Text")
+        && (operands.iter().enumerate()).any(|(at, other)| at != position && !kept(other))
+}
+
+/// Whether MySQL could take a MIN or MAX of this body from an index lookup for a `char(n)` column:
+/// it has no GROUP BY, and it or a stage below has a condition.
+pub fn char_extreme(
+    char_sources: bool,
+    body: &crate::_project::project_sql_emission_ast::RowBody,
+) -> bool {
+    use crate::_project::project_sql_emission_ast::Scan;
+    let filtered = || {
+        let mut at = body;
+        loop {
+            match &at.scan {
+                _ if at.predicate.is_some() => return true,
+                Scan::Source(_) => return false,
+                Scan::Stage(stage) => at = &stage.body,
+                _ => return true,
+            }
+        }
+    };
+    char_sources
+        && (body.aggregation.as_ref()).is_some_and(|stage| stage.keys.is_empty())
+        && filtered()
 }
 
 /// A constant row value as the plan's literal chain, or None for another node.

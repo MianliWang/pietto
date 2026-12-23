@@ -391,9 +391,10 @@ fn test_mysql_nullable_join_input_retains_bijective_materialization() {
 
 /// The refined statement of a MySQL DISTINCT set whose column may be NULL, against 0.2.3's by its
 /// SHA-256 (RG-P49-2): a UNION is a UNION ALL, an INTERSECT or EXCEPT reads the column through
-/// `CASE WHEN (TRUE)`, and the set's one reader takes DISTINCT.
+/// `CASE WHEN (TRUE)`, the set's one reader takes DISTINCT, and a hint pins the switches (RG-P95-1).
 #[test]
 fn test_mysql_distinct_sets_with_a_nullable_column_beside_0_2_3() {
+    let hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
     let (bare, through) = (
         "SELECT `s`.`k` AS `k` ",
         "SELECT CASE WHEN (TRUE) THEN `s`.`k` ELSE NULL END AS `k` ",
@@ -420,6 +421,8 @@ fn test_mysql_distinct_sets_with_a_nullable_column_beside_0_2_3() {
     ] {
         let (artifact, query) = refined_of(&format!("rows/S_set_forms/{case}/mysql"), 1);
         let sql = String::from_utf8(render_of(&query.statement, &artifact).sql).expect("UTF-8");
+        assert_eq!(sql.matches(hint).count(), 1, "{sql}");
+        let sql = sql.replace(hint, "");
         assert!(sql.contains(now), "{sql}");
         assert_eq!(sql.matches("SELECT DISTINCT ").count(), 1, "{sql}");
         let undone = (sql.replace(now, older)).replace("SELECT DISTINCT ", "SELECT ");

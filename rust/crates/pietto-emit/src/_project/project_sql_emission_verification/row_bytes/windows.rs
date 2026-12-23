@@ -83,9 +83,11 @@ impl RowBytes<'_> {
                     self.syn("window_partition_separator", reference, ", ")?;
                 }
                 let terminal = sub(&read.terminal);
+                self.char_open(read.char_source(), reference)?;
                 self.ident("window_partition_scope", &terminal, alias)?;
                 self.syn("window_partition_qualifier", reference, ".")?;
                 self.ident("window_partition_column", &terminal, &read.name)?;
+                self.char_close(read.char_source(), reference)?;
             }
         }
         if !specification.orders.is_empty() {
@@ -98,9 +100,11 @@ impl RowBytes<'_> {
                     self.syn("window_order_separator", reference, ", ")?;
                 }
                 let terminal = sub(&item.read.terminal);
+                self.char_open(item.read.char_source(), reference)?;
                 self.ident("window_order_scope", &terminal, alias)?;
                 self.syn("window_order_qualifier", reference, ".")?;
                 self.ident("window_order_column", &terminal, &item.read.name)?;
+                self.char_close(item.read.char_source(), reference)?;
                 let direction = if item.direction == "asc" {
                     " ASC"
                 } else {
@@ -272,9 +276,11 @@ impl RowBytes<'_> {
                     self.syn("window_argument_coalesce_open", &reference, "COALESCE(")?;
                 }
                 let terminal = sub(&read.terminal);
+                self.char_open(read.char_source(), &reference)?;
                 self.ident("window_argument_scope", &terminal, alias)?;
                 self.syn("window_argument_qualifier", &reference, ".")?;
                 self.ident("window_argument_column", &terminal, &read.name)?;
+                self.char_close(read.char_source(), &reference)?;
                 if coalesced {
                     self.syn("window_argument_coalesce_close", &reference, ")")?;
                 }

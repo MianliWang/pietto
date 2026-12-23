@@ -65,21 +65,18 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   reads (an INNER or LEFT JOIN matched on a unique key of its own input no
   longer appears) and ends with the two-level route of PIE-S2381. A project's
   PIE-S2381 names the JOINs by the same rule.
-- PIE-B1003 `comparison_type_pair_not_admitted` says that a header parameter of
+- PIE-B1003 `comparison_types_not_admitted` says that a header parameter of
   the field's type stands in for a literal beside a `Date` or `Decimal` field (on
   MySQL in a query that reads one source with no clause but `where`), and PIE-B1005
-  `decimal_comparison_parameter_conflict` says that a project compares only
+  `decimal_comparison_parameters_conflict` says that a project compares only
   Decimals of one precision and scale. Each names the single file for the rest.
 - A call, list, chain, conditional or cast that a project statement with a JOIN
-  refuses is one PIE-B1003 `join_shape_not_admitted_in_slice7` blocker at that
-  form, without the `operator_not_implemented_in_slice6` and
-  `scalar_projection_requires_later_slice` blockers that only followed from it.
-  Its suggestion names the way for the place of the form: comparisons for a
-  chain, a list or `same_value` that reads no relation; otherwise an earlier
-  query or `let` block; and the single file for the types that a project takes in
-  no such form. A `match_condition_not_in_row_domain` or
-  `match_binary_operator_not_admitted` blocker names the way for the form in its
-  JOIN `on`, and is no longer reported for an `on` without one.
+  refuses is one PIE-B1003 blocker at that form, whose word names its clause,
+  without the `query_clause_not_admitted` and `select_expression_not_admitted`
+  blockers that only followed from it. Its suggestion names the way for the
+  place of the form: comparisons for a chain, a list or `same_value` that reads
+  no relation; otherwise an earlier query or `let` block; and the single file for
+  the types that a project takes in no such form.
 - Each refusal of a FULL JOIN `on` says which equalities of fields the target
   takes, and names a key that is `None` where a test over one side fails and,
   for any other condition, a `union all`. For two types, which no project
@@ -88,7 +85,7 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 - An INNER JOIN whose `on` tests a column that an earlier query computes by a
   comparison, `and`, `or`, `matches(...)` or a conditional of tests now emits
   in a project. It was PIE-B1002 `join_output_nullability_drift`.
-- PIE-B1003 `scalar_meaning_requires_field_projection` is located at the FULL or
+- PIE-B1003 `field_meaning_not_admitted` is located at the FULL or
   CROSS JOIN, or the `where any(...)` or `not any(...)` filter before a JOIN,
   that it refuses, says that the statement reads a `Date`, `Timestamp` or `UUID`
   column through a JOIN, and names a way that the project emits: for
@@ -98,7 +95,7 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
 - A new section of the project page writes these ways out, with an example of
   each: "Queries for what a project refuses".
 - PIE-B1004 `decimal_aggregate_range_proof_missing` and
-  `sum_int_aggregate_range_proof_missing` say which form a project emits, such as
+  `sum_range_proof_missing` say which form a project emits, such as
   `sum(qty * 1)` and a conditional sum in three queries on MySQL, where the test
   may read a header parameter and the summed value may not. A message that names
   a single file says when that is no way: where the source uses a form that a

@@ -1395,9 +1395,30 @@ fn source_reader_reads_sources_then_registry_relations_in_contract_order() {
     }
 }
 
+/// How many of `commands` read rows of the source; each pins MySQL's optimizer switches once, so
+/// no `optimizer_switch` of the session matters. The probe of its columns (`LIMIT 0`) reads none.
+fn pinned_reads(commands: &[Cmd]) -> usize {
+    let source = format!("`{}`", SOURCE.1);
+    let texts = commands.iter().filter_map(|command| match command {
+        Cmd::Query(sql) | Cmd::Prepare(sql) => Some(sql),
+        _ => None,
+    });
+    let reads: Vec<&String> = texts
+        .filter(|sql| sql.starts_with("SELECT ") || sql.starts_with("WITH "))
+        .filter(|sql| sql.contains(&source) && !sql.ends_with(" LIMIT 0"))
+        .collect();
+    let pins = "SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ ";
+    for sql in &reads {
+        assert_eq!(sql.matches("SET_VAR(").count(), 1, "{sql}");
+        assert!(sql.contains(pins), "{sql}");
+    }
+    reads.len()
+}
+
 /// An R2 run whose source admission completes (`MySQLSourceAdmission::verify` at each page): the
 /// source is an invoker view over `t`, its registry row, definition and injective token column
-/// match the retained requirement, and the enumeration's one page delivers both rows.
+/// match the retained requirement, and the enumeration's one page delivers both rows. The read
+/// of the tokens and the page are pinned.
 #[test]
 fn retained_source_admission_completes_and_pages_rows() {
     pins();
@@ -1475,6 +1496,7 @@ fn retained_source_admission_completes_and_pages_rows() {
     delivers_two_rows(&mut owner, &server);
     let progress = owner.enumeration.as_ref().map(|e| e.progress());
     assert_eq!(progress, Some((2, 1, true, false)));
+    assert!(pinned_reads(&server.commands(0)) >= 2);
 }
 
 /// `test_open_verification_is_inside_attempt_deadline_before_connect`: a deadline that passes
@@ -1646,36 +1668,21 @@ fn internal_metadata_bytes_cannot_escape_execution_budget() {
     assert!(owner._charge_internal(&[vec![text(24)]]).is_ok());
 }
 
-/// MySQL 8.4.12's default `@@optimizer_switch`, 579 bytes.
-const OPTIMIZER_SWITCH: &str = "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,subquery_materialization_cost_based=on,use_index_extensions=on,condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,derived_condition_pushdown=on,hash_set_operations=on";
-
-/// The context read counts under `max_bytes` with the other qualifying reads: a budget below it,
-/// here the engine cells' 64 bytes under MySQL's default `@@optimizer_switch`, fails the attempt
-/// as it opens with `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never an unclassified error, and
-/// before any source is read; the default budget admits the same session.
+/// The context read counts under `max_bytes` with the other qualifying reads: a budget below one
+/// value of it, here 32 bytes under a `@@sql_mode` of 59, fails the attempt as it opens with
+/// `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never an unclassified error, and before any source is
+/// read; the default budget admits the same session.
 #[test]
 fn context_read_counts_under_max_bytes() {
     let artifact = bag();
-    for max_bytes in [64, ExecutionLimits::default().max_bytes] {
-        let w = world(&artifact);
-        let base = w.clone();
-        let script = move |s: &mut Session, cmd: &Cmd| match cmd {
-            Cmd::Query(sql) if sql == CONTEXT_SQL => {
-                let mut row = base.context(s);
-                row[17] = Some(OPTIMIZER_SWITCH.to_owned());
-                let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                Some(Reply::Packets(simple_result(&names, &[row], s.status())))
-            }
-            _ => None,
-        };
-        let server = Server::start(w, script);
+    for max_bytes in [32, ExecutionLimits::default().max_bytes] {
+        let server = Server::start(world(&artifact), healthy());
         let limits = ExecutionLimits {
             max_bytes,
             ..ExecutionLimits::default()
         };
         let mut owner = owner(&artifact, server.port, limits);
-        if max_bytes == 64 {
+        if max_bytes == 32 {
             assert_eq!(code(owner.open()), exec("EXECUTION_RESOURCE_LIMIT"));
             let catalog = |sql: &String| sql.contains("information_schema");
             assert!(!server.queries(0).iter().any(catalog));
@@ -1849,44 +1856,35 @@ fn native_context_binds_packet_capacity_and_rejects_retry_mutation() {
     assert_eq!(owner.context.as_ref().map(Vec::len), Some(15));
 }
 
-/// A session whose internal temporary tables are `MEMORY` tables, or whose `optimizer_switch`
-/// has `derived_merge=off`, is `MYSQL_NATIVE_CONTEXT` before any source is read; Pietto's MySQL
-/// SQL takes `TempTable` tables and MySQL's merges. The two settings are what the statement reads
-/// beyond 0.2.3's (RG-P65-3).
+/// A session whose internal temporary tables are `MEMORY` tables is `MYSQL_NATIVE_CONTEXT` before
+/// any source is read; Pietto's MySQL SQL takes `TempTable` tables. The setting is what
+/// the statement reads beyond 0.2.3's (RG-P65-3).
 #[test]
 fn native_context_requires_temptable_temporary_tables() {
     let older = "SELECT VERSION(),CURRENT_USER(),CURRENT_ROLE(),CONNECTION_ID(),DATABASE(),\
         @@transaction_isolation,@@character_set_client,@@character_set_connection,\
         @@character_set_results,@@collation_connection,@@sql_mode,@@time_zone,\
         @@lower_case_table_names,@@cte_max_recursion_depth,@@server_uuid,@@max_allowed_packet";
-    let settings = ",@@internal_tmp_mem_storage_engine,@@optimizer_switch";
-    assert_eq!(CONTEXT_SQL, format!("{older}{settings}"));
+    let setting = ",@@internal_tmp_mem_storage_engine";
+    assert_eq!(CONTEXT_SQL, format!("{older}{setting}"));
     let artifact = bag();
-    for (at, value) in [
-        (16, "MEMORY"),
-        (
-            17,
-            "index_merge=on,derived_merge=off,derived_condition_pushdown=on",
-        ),
-    ] {
-        let w = world(&artifact);
-        let base = w.clone();
-        let script = move |s: &mut Session, cmd: &Cmd| match cmd {
-            Cmd::Query(sql) if sql == CONTEXT_SQL => {
-                let mut row = base.context(s);
-                row[at] = Some(value.to_owned());
-                let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                Some(Reply::Packets(simple_result(&names, &[row], s.status())))
-            }
-            _ => None,
-        };
-        let server = Server::start(w, script);
-        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
-        assert_eq!(code(owner.open()), exec("MYSQL_NATIVE_CONTEXT"), "{value}");
-        let catalog = |sql: &String| sql.contains("information_schema");
-        assert!(!server.queries(0).iter().any(catalog));
-    }
+    let w = world(&artifact);
+    let base = w.clone();
+    let script = move |s: &mut Session, cmd: &Cmd| match cmd {
+        Cmd::Query(sql) if sql == CONTEXT_SQL => {
+            let mut row = base.context(s);
+            row[16] = Some("MEMORY".to_owned());
+            let names: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            Some(Reply::Packets(simple_result(&names, &[row], s.status())))
+        }
+        _ => None,
+    };
+    let server = Server::start(w, script);
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    assert_eq!(code(owner.open()), exec("MYSQL_NATIVE_CONTEXT"));
+    let catalog = |sql: &String| sql.contains("information_schema");
+    assert!(!server.queries(0).iter().any(catalog));
 }
 
 /// A Text operation whose result can grow past its input.
@@ -2172,8 +2170,8 @@ fn keyed_template() -> Arc<ExecutionTemplate> {
 
 /// [`keyed_template`]'s scans with the default limits' 20 s (the hint's 10 s cap), in key order.
 const KEY_SCANS: [&str; 2] = [
-    "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`order.id` IS NOT NULL) GROUP BY `order.id` HAVING (count(*) > 1) LIMIT 1",
-    "SELECT /*+ MAX_EXECUTION_TIME(10000) */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`text ``\"é` IS NOT NULL) AND (`ratio value` IS NOT NULL) GROUP BY `text ``\"é` COLLATE utf8mb4_0900_bin, CASE WHEN `ratio value` = 0 THEN 0e0 ELSE `ratio value` END HAVING (count(*) > 1) LIMIT 1",
+    "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`order.id` IS NOT NULL) GROUP BY `order.id` HAVING (count(*) > 1) LIMIT 1",
+    "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`text ``\"é` IS NOT NULL) AND (`ratio value` IS NOT NULL) GROUP BY `text ``\"é` COLLATE utf8mb4_0900_bin, CASE WHEN `ratio value` = 0 THEN 0e0 ELSE `ratio value` END HAVING (count(*) > 1) LIMIT 1",
 ];
 
 /// What the scripted server answers a key scan.
@@ -2250,7 +2248,8 @@ fn keyed_attempt(on: bool, scan: Scan) -> (Result<usize, (String, String)>, Vec<
 fn verify_keys_scans_last_as_a_mysql_rows_attempt_opens() {
     let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
         .expect("UTF-8");
-    let scan = |c: &Cmd| matches!(c, Cmd::Query(sql) if sql.starts_with("SELECT /*+ "));
+    let scan =
+        |c: &Cmd| matches!(c, Cmd::Query(sql) if sql.starts_with("SELECT /*+ MAX_EXECUTION_TIME("));
     let prepared = |c: &Cmd| matches!(c, Cmd::Prepare(sql) if *sql == statement);
 
     let (off, off_sent, bound) = keyed_attempt(false, Scan::Found);
@@ -2266,6 +2265,7 @@ fn verify_keys_scans_last_as_a_mysql_rows_attempt_opens() {
         .collect();
     let last = first + block.len() - 1;
     assert_eq!(on_sent[first..=last], block, "{on_sent:#?}");
+    assert_eq!(pinned_reads(&on_sent), KEY_SCANS.len() + 1);
     let mut without = on_sent.clone();
     without.drain(first..=last);
     assert_eq!(without, off_sent);

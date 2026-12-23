@@ -63,7 +63,12 @@ pub fn page_query(now: bool) -> Arc<RefinedQuery> {
     if now {
         source += "        seen = now()\n";
     }
-    let outcome = emission(&source, &contract, policy);
+    refined(&source, &contract, policy)
+}
+
+/// The query named `result`, refined as `page_query` refines its own.
+pub fn refined(source: &str, contract: &str, policy: ProjectSQLLiteralPolicy) -> Arc<RefinedQuery> {
+    let outcome = emission(source, contract, policy);
     assert_eq!(outcome.status, "VERIFIED", "{:?}", outcome.diagnostics);
     let artifact = artifact(&outcome);
     prepare_refinement(
@@ -97,16 +102,23 @@ pub fn admission(
         definition: req.definition.clone(),
         token_types: vec![TokenType::Postgres(20)],
         collision_rows: Vec::new(),
-        schema: vec![NativeMeta::Postgres(PgColumnMeta {
-            name: "__pietto_source_0".to_owned(),
-            type_code: 20,
-            null_ok: None,
-            precision: None,
-            scale: None,
-            display_size: None,
-            internal_size: Some(8),
-        })],
-        collations: Vec::new(),
+        schema: (reads[0].iter().enumerate())
+            .map(|(i, column)| {
+                NativeMeta::Postgres(PgColumnMeta {
+                    name: format!("__pietto_source_{i}"),
+                    type_code: if column == "order.id" { 20 } else { 1043 },
+                    null_ok: None,
+                    precision: None,
+                    scale: None,
+                    display_size: None,
+                    internal_size: None,
+                })
+            })
+            .collect(),
+        collations: (reads[0].iter())
+            .filter(|column| *column != "order.id")
+            .map(|column| (column.clone(), "C".to_owned()))
+            .collect(),
         terminals: vec!["NORMAL".to_owned(); 6],
     });
     admit_observed_sources(
@@ -152,19 +164,14 @@ pub fn observed_enumerator(
     )
 }
 
-/// `page_metadata(query)`: one PostgreSQL column per output label and final key name.
+/// `page_metadata(query)`: one PostgreSQL column per output label and final order and key name.
 pub fn page_metadata(query: &RefinedQuery) -> Vec<NativeMeta> {
     let labels = (query.output.columns.iter()).map(|c| match c {
         Column::Output(c) => c.label.clone(),
         Column::Nested(_) => panic!("a nested column"),
     });
-    let keys = query
-        .units
-        .last()
-        .expect("a unit")
-        .key_names
-        .iter()
-        .cloned();
+    let unit = query.units.last().expect("a unit");
+    let keys = (unit.order_names.iter().chain(&unit.key_names)).cloned();
     (labels.chain(keys))
         .map(|name| {
             NativeMeta::Postgres(PgColumnMeta {

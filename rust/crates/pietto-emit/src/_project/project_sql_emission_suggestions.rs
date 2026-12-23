@@ -3,7 +3,7 @@
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 
-use crate::_project::project_sql_emission_ast::PREMISE_VALUES;
+use crate::_project::project_sql_emission_ast::{PREMISE_VALUES, SOURCE_PREMISES};
 use crate::_project::project_sql_emission_contract::{CODES, RELEASES};
 use crate::_project::project_sql_emission_windows as windowing;
 use pietto_project_core::_project::project_completed_semantics::SINGLE_FILE;
@@ -32,42 +32,34 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     for (key, values) in PREMISE_VALUES {
         let value = lookup(values, family).expect("PREMISE_VALUES[key][family]");
         let premise = premise_text(key, "statement", Value::Str(PyStr::from(value)));
-        if detail == format!("{key}_declaration_missing") {
+        if detail == format!("{key}_premise_missing") {
             return Some(format!("add {premise} to \"environment\""));
         }
-        if detail == format!("{key}_declaration_mismatch") || detail == format!("{key}_mismatch") {
+        if detail == format!("{key}_premise_mismatch") {
             return Some(format!("the reviewed {family} value is {premise}"));
         }
     }
-    if matches!(
-        detail,
-        "row_domain_matches_declaration_required" | "read_only_object_declaration_required"
-    ) {
-        let key = detail
-            .strip_suffix("_declaration_required")
-            .unwrap_or(detail);
+    if let Some((key, _)) = SOURCE_PREMISES.iter().find(|(_, word)| *word == detail) {
         let premise = premise_text(key, "source", Value::Bool(true));
         return Some(format!("add {premise} to the source's \"premises\""));
     }
-    if detail == "complete_ordered_source_schema_required" {
+    if detail == "contract_fields_mismatch" {
         return Some(
             "map every field of the source's shape once in \"fields\", in shape order; related lists the fields left out or out of order".to_owned(),
         );
     }
-    if detail == "target_release_not_reviewed" {
+    if detail == "target_release_mismatch" {
         let release = lookup(RELEASES, family).expect("RELEASES[family]");
         return Some(format!("the reviewed {family} release is \"{release}\""));
     }
-    if detail == "order" {
+    if detail == "order_by_evidence_missing" {
         return Some(
             "without GROUP BY, a key must be an input field, a restated selected expression or a selected let name, of a type that orders".to_owned(),
         );
     }
     if matches!(
         detail,
-        "arithmetic_outside_physical_range"
-            | "unary_result_outside_physical_range"
-            | "abs_result_outside_physical_range"
+        "arithmetic_result_out_of_range" | "unary_result_out_of_range" | "abs_result_out_of_range"
     ) {
         if family == "postgres" {
             return Some(
@@ -80,6 +72,10 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     }
     None
 }
+
+/// The action of every `internal_*` detail. Such a check often fails because of what another
+/// blocker of the statement names, a wrong contract entry for one.
+pub const INTERNAL_CHECK: &str = "Repair each blocker beside this one whose detail does not start with internal_, then emit again. If only internal_ details remain, report this code and the whole detail as a defect of Pietto; do not edit generated SQL, ranges or requirements.";
 
 /// `_ACTIONS[detail]` after the module body merged `_GROUPS` into it (the module asserts the two are disjoint).
 fn action(detail: &str) -> Option<&'static str> {
@@ -95,385 +91,244 @@ fn action(detail: &str) -> Option<&'static str> {
 pub const _GROUPS: &[(&[&str], &str)] = &[
     (
         &[
-            "aggregate_projection_denominator",
-            "aggregate_projection_drift",
-            "capture_outside_read_scope",
-            "captured_field_outside_scope",
-            "collect_children_drift",
-            "collect_order_key_not_visible",
-            "collect_ordinal_inside_distinct",
-            "collect_read_drift",
-            "collect_terminal_without_order",
-            "collect_terminal_without_ordinal",
-            "distinct_boundary_evidence_missing",
-            "distinct_over_nested_group",
-            "distinct_tuple_includes_hidden_value",
-            "element_read_outside_list_scope",
-            "expression_block_producer_not_realized",
-            "expression_block_use_outside_scope",
-            "inline_let_without_body",
-            "inline_read_without_capture",
-            "let_export_expression_drift",
-            "list_read_outside_stage_scope",
-            "match_reference_outside_pre_match_scope",
-            "named_producer_not_realized",
-            "order_boundary_evidence_missing",
-            "order_expression_inventory_drift",
-            "order_item_inventory_drift",
-            "order_over_nested_group",
-            "order_use_inventory_drift",
-            "order_value_port_missing",
-            "projection_export_conflict",
-            "reference_outside_its_admitted_scope",
-            "reference_outside_stage_scope",
-            "result_boundary_input_drift",
-            "result_boundary_output_drift",
-            "result_helper_port_not_bound",
-            "result_projection_not_a_closed_stage",
-            "result_projection_port_drift",
-            "result_terminal_denominator",
-            "result_terminal_drift",
-            "result_visible_tuple_drift",
-            "scalar_read_column_not_realized",
-            "selected_body_not_last",
-            "set_column_inventory_drift",
-            "set_inventory_drift",
-            "set_operand_inventory_drift",
-            "set_operand_terminal_not_bound",
-            "set_operand_use_not_bound",
-            "set_terminal_denominator",
-            "stage_carry_port_drift",
-            "stage_export_denominator",
-            "stage_export_not_bound",
-            "stage_input_not_bound",
-            "stage_terminal_denominator",
-            "values_column_inventory_drift",
-            "values_inventory_drift",
-        ],
-        "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata.",
-    ),
-    (
-        &[
-            "generated_structure_limit",
-            "parameter_occurrence_limit",
-            "public_artifact_byte_limit",
-            "sql_byte_limit",
+            "generated_structure_limit_exceeded",
+            "parameter_occurrence_limit_exceeded",
+            "artifact_byte_limit_exceeded",
+            "sql_byte_limit_exceeded",
         ],
         "Reduce the selected query structure, parameter occurrences or output size to fit the reviewed emission limits; do not bypass the limit.",
     ),
     (
         &[
-            "any_reference_logical_type_or_null_drift",
-            "avg_result_logical_type_or_argument_drift",
-            "captured_field_logical_type_drift",
-            "captured_field_null_drift",
-            "comparison_result_not_bool",
-            "count_result_not_non_null_int",
-            "decimal_result_outside_physical_range",
-            "distinct_field_temporal_physical_representation_mismatch",
-            "distinct_field_uuid_physical_representation_mismatch",
-            "element_read_logical_type_drift",
-            "element_read_null_drift",
-            "empty_membership_not_non_null_bool",
-            "existence_result_not_non_null_bool",
-            "extrema_result_logical_type_drift",
-            "extrema_result_must_admit_empty_input_null",
-            "filtered_count_result_not_non_null_int",
-            "filtered_sum_result_not_non_null_int",
-            "first_last_result_logical_type_drift",
-            "float_result_not_finite",
-            "group_key_logical_type_or_null_drift",
-            "group_key_outside_bool_domain",
-            "group_key_temporal_physical_representation_mismatch",
-            "group_key_uuid_physical_representation_mismatch",
-            "group_test_result_not_non_null_bool",
-            "join_output_nullability_drift",
-            "join_port_logical_type_drift",
-            "list_operation_type_drift",
-            "literal_leaf_representation",
-            "logical_operand_outside_bool_domain",
-            "lpad_width_outside_physical_range",
-            "null_test_result_not_non_null_bool",
-            "nullability_mismatch",
-            "physical_storage_or_domain_mismatch",
-            "pre_match_port_nullability_drift",
-            "predicate_root_not_bool",
-            "pstdev_result_logical_type_or_argument_drift",
-            "pvariance_result_logical_type_or_argument_drift",
-            "quantile_result_logical_type_or_argument_drift",
-            "reference_logical_type_or_null_drift",
-            "relation_membership_result_not_nullable_bool",
-            "round_result_outside_physical_range",
+            "decimal_result_out_of_range",
+            "distinct_field_storage_mismatch",
+            "float_result_out_of_range",
+            "group_key_out_of_range",
+            "group_key_storage_mismatch",
+            "literal_unrepresentable",
+            "logical_operand_out_of_range",
+            "lpad_width_out_of_range",
+            "contract_nullability_mismatch",
+            "contract_storage_mismatch",
+            "round_result_out_of_range",
             "scalar_read_type_mismatch",
-            "set_column_logical_type_drift",
-            "set_column_nullability_drift",
-            "set_column_physical_representation_mismatch",
-            "stddev_result_logical_type_or_argument_drift",
-            "string_agg_result_logical_type_drift",
-            "substring_index_outside_physical_range",
-            "sum_result_logical_type_or_argument_drift",
-            "text_length_outside_physical_range",
-            "unary_logical_type_mismatch",
-            "unary_result_representation",
-            "values_cell_representation",
-            "variance_result_logical_type_or_argument_drift",
-            "window_default_integer_out_of_signed64_range",
-            "window_distribution_result_not_float",
-            "window_frame_offset_out_of_signed64_range",
-            "window_order_comparison_domain_unsupported",
-            "window_partition_comparison_domain_unsupported",
-            "window_range_boundary_out_of_signed64_range",
-            "window_range_key_domain_out_of_storage_range",
-            "window_rank_result_not_non_null_int",
-            "window_result_logical_type_drift",
-            "window_value_domain_out_of_storage_range",
+            "set_column_storage_mismatch",
+            "substring_index_out_of_range",
+            "text_length_out_of_range",
+            "unary_result_unrepresentable",
+            "values_cell_unrepresentable",
+            "window_default_out_of_range",
+            "window_frame_offset_out_of_range",
+            "window_order_key_not_admitted",
+            "window_partition_key_not_admitted",
+            "window_range_boundary_out_of_range",
+            "window_range_key_out_of_range",
+            "window_value_out_of_range",
         ],
         "Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof.",
     ),
     (
         &[
-            "avg_int_range_evidence_missing",
+            "avg_range_proof_missing",
             "decimal_aggregate_range_proof_missing",
-            "decimal_source_carrier_missing",
-            "expression_logical_type_evidence_missing",
-            "float_aggregate_finite_result_proof_missing",
-            "float_carrier_missing",
+            "decimal_field_storage_missing",
+            "expression_type_missing",
+            "float_aggregate_range_proof_missing",
+            "float_field_storage_missing",
             "group_key_decimal_parameters_missing",
-            "group_key_int_range_evidence_missing",
-            "group_key_text_comparison_domain_missing",
+            "group_key_range_proof_missing",
+            "group_key_collation_missing",
             "int_range_proof_missing",
-            "join_port_logical_type_evidence_missing",
-            "limit_static_evidence_missing",
-            "logical_temporal_or_uuid_meaning_missing",
-            "logical_type_evidence_missing",
+            "join_field_type_missing",
+            "limit_static_value_missing",
+            "field_meaning_missing",
+            "logical_type_missing",
             "lpad_result_bound_missing",
-            "match_condition_evidence_missing",
-            "match_reference_logical_type_missing",
+            "join_on_evidence_missing",
+            "join_on_field_type_missing",
             "membership_condition_missing",
-            "membership_typed_null_context_missing",
-            "order_direction_evidence_missing",
-            "set_operand_field_representation_missing",
+            "membership_null_type_missing",
+            "order_direction_missing",
+            "set_operand_storage_missing",
             "substring_result_bound_missing",
-            "sum_int_aggregate_range_proof_missing",
+            "sum_range_proof_missing",
             "text_case_result_bound_missing",
             "text_concat_result_bound_missing",
             "text_length_bound_missing",
             "text_replace_result_bound_missing",
-            "window_bucket_static_evidence_missing",
-            "window_count_parameter_evidence_missing",
-            "window_default_static_evidence_missing",
-            "window_frame_bound_evidence_missing",
-            "window_frame_offset_evidence_missing",
-            "window_offset_static_evidence_missing",
-            "window_order_direction_evidence_missing",
-            "window_policy_evidence_missing",
-            "window_position_static_evidence_missing",
-            "window_range_arithmetic_evidence_missing",
-            "window_result_anchor_missing",
-            "window_value_argument_evidence_missing",
+            "window_bucket_static_value_missing",
+            "window_count_parameter_missing",
+            "window_default_static_value_missing",
+            "window_frame_bound_missing",
+            "window_frame_offset_missing",
+            "window_offset_static_value_missing",
+            "window_order_direction_missing",
+            "window_policy_missing",
+            "window_position_static_value_missing",
+            "window_range_arithmetic_proof_missing",
+            "window_value_argument_type_missing",
         ],
         "Keep this expression in check/plan, or select a direct field with a reviewed carrier: the compiler lacks the required proof. Do not invent a range, meaning or bound in the contract.",
     ),
     (
         &[
-            "decimal_comparison_parameter_conflict",
+            "decimal_comparison_parameters_conflict",
             "field_domain_premise_mismatch",
-            "inconsistent_declared_scope",
-            "mysql_window_count_exceeds_target_resource_limit",
-            "predicate_retention_effects_changed",
-            "set_column_decimal_parameter_mismatch",
-            "set_column_text_domain_mismatch",
-            "target_evidence_scope_conflict",
-            "text_comparison_domain_conflict",
+            "declared_scope_conflict",
+            "window_count_limit_exceeded",
+            "predicate_retention_conflict",
+            "set_column_decimal_parameters_mismatch",
+            "set_column_collation_mismatch",
+            "target_profile_conflict",
+            "text_collation_conflict",
         ],
         "Make the source and contract describe the same actual carrier and target premises. Keep incompatible operations separate; do not discard a conflicting requirement to force emission.",
     ),
     (
         &[
-            "negative_original_target_evidence",
-            "original_enforcement_not_fulfilled",
-            "original_profile_composition_unresolved",
+            "requirement_conflict",
+            "requirement_enforcement_missing",
+            "requirement_profile_conflict",
         ],
         "Choose a target whose reviewed capabilities satisfy the original requirement, or keep this declaration in check/plan. Do not drop the requirement.",
     ),
     (
         &[
-            "any_predicate_requires_bool",
-            "arithmetic_requires_signed_int_operands",
-            "between_type_pair_not_admitted",
+            "any_predicate_type_mismatch",
+            "arithmetic_operand_not_admitted",
+            "between_types_not_admitted",
             "binary_operator_not_admitted",
-            "cast_realization_not_admitted",
+            "cast_not_admitted",
             "comparison_operator_not_admitted",
-            "comparison_type_pair_not_admitted",
-            "conditional_realization_not_admitted",
-            "date_trunc_unit_not_a_static_supported_text",
-            "decimal_direct_source_operands_required",
+            "comparison_types_not_admitted",
+            "conditional_not_admitted",
+            "date_trunc_unit_not_admitted",
+            "decimal_operand_not_admitted",
             "decimal_scale_mismatch",
-            "float_division_not_realized",
-            "float_literal_operands_required",
-            "float_remainder_exact_binary64_not_realized",
-            "like_text_domain_not_admitted",
+            "float_division_not_admitted",
+            "float_operand_not_admitted",
+            "float_remainder_not_admitted",
+            "like_collation_not_admitted",
             "list_operation_operand_not_admitted",
-            "literal_type_or_sign_context_not_supported",
-            "logical_operands_require_bool",
-            "membership_realization_not_admitted",
-            "membership_type_pair_not_admitted",
-            "operator_not_implemented_in_slice6",
-            "relation_membership_width_not_one",
-            "round_scale_not_a_static_supported_int",
-            "row_expression_not_admitted_in_slice6",
-            "scalar_call_signature_not_admitted",
-            "scalar_expression_not_in_literal_sign_domain",
-            "typed_null_sign_not_admitted",
-            "unary_not_requires_bool_operand",
+            "literal_context_not_admitted",
+            "logical_operand_type_mismatch",
+            "membership_not_admitted",
+            "membership_types_not_admitted",
+            "query_clause_not_admitted",
+            "membership_relation_width_mismatch",
+            "round_digits_not_admitted",
+            "expression_not_admitted",
+            "join_where_predicate_not_admitted",
+            "joined_let_expression_not_admitted",
+            "let_expression_not_admitted",
+            "qualify_predicate_not_admitted",
+            "where_predicate_not_admitted",
+            "call_signature_not_admitted",
+            "sign_operand_not_admitted",
+            "null_sign_not_admitted",
+            "not_operand_type_mismatch",
             "unary_operator_not_admitted",
-            "unary_sign_requires_int_operand",
+            "sign_operand_type_mismatch",
         ],
         "Use an already supported scalar form with its reviewed operand carriers, or keep this expression in check/plan. Do not use a cast or a different contract to force emission.",
     ),
     (
         &[
-            "aggregate_argument_not_a_direct_established_field",
-            "aggregate_function_not_promised_in_slice8",
-            "distinct_field_comparison_domain_unsupported",
-            "first_last_order_key_outside_reviewed_order_domain",
-            "group_key_type_outside_reviewed_comparison_domain",
-            "hidden_strict_fd_order_approved_non_support",
-            "non_field_projection_or_later_shape",
-            "order_carrier_not_recognized",
-            "order_comparison_domain_unsupported",
-            "order_expression_requires_established_port",
-            "representation_not_in_initial_domain",
-            "scalar_meaning_requires_field_projection",
-            "set_body_shape_not_admitted",
-            "string_agg_argument_requires_postgres_text",
+            "aggregate_argument_not_admitted",
+            "aggregate_function_not_admitted",
+            "distinct_field_not_admitted",
+            "first_last_order_key_not_admitted",
+            "group_key_type_not_admitted",
+            "hidden_order_key_not_admitted",
+            "query_shape_not_admitted",
+            "order_key_storage_not_admitted",
+            "order_key_not_admitted",
+            "order_expression_not_admitted",
+            "field_storage_not_admitted",
+            "field_meaning_not_admitted",
+            "set_operand_not_admitted",
+            "string_agg_argument_not_admitted",
         ],
         "Use a reviewed direct projection or grouping/order/set form with matching carriers, or keep this declaration in check/plan; do not widen equality or coerce operands to force emission.",
     ),
     (
         &[
-            "full_join_condition_not_an_equality",
-            "full_join_condition_not_an_equality_tree",
-            "full_join_condition_uses_or",
-            "full_join_equality_operand_not_a_direct_field",
-            "full_join_equality_outside_reviewed_int_domain",
-            "full_join_equality_within_one_input",
-            "full_join_requires_cross_input_equality",
-            "match_binary_operator_not_admitted",
-            "match_comparison_operator_not_admitted",
-            "match_condition_not_in_row_domain",
-            "mysql_full_join_approved_non_support",
+            "full_join_condition_not_admitted",
+            "full_join_operand_not_admitted",
+            "full_join_operand_type_not_admitted",
+            "full_join_equality_not_admitted",
+            "full_join_equality_missing",
+            "join_on_expression_not_admitted",
+            "full_join_not_admitted",
         ],
         "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins.",
     ),
     (
         &[
-            "aggregate_composition_not_admitted_on_target",
-            "collect_not_admitted_on_target",
-            "group_key_type_not_admitted",
-            "list_operation_not_admitted_on_target",
-            "mysql_correlated_order_or_limit_read_not_admitted",
-            "query_parameter_type_not_admitted_on_target",
-            "table_function_not_admitted_on_target",
-            "unnest_not_admitted_on_target",
-            "zero_physical_source_not_admitted_on_target",
+            "aggregate_composition_not_admitted",
+            "collect_not_admitted",
+            "list_operation_not_admitted",
+            "correlated_read_not_admitted",
+            "parameter_type_not_admitted",
+            "table_function_not_admitted",
+            "unnest_not_admitted",
+            "physical_source_missing",
         ],
         "Keep this declaration in check/plan or select an artifact using the forms reviewed for the requested target. Do not relabel the target or source carrier to bypass this refusal.",
     ),
     (
         &[
-            "window_argument_role_not_realized_yet",
-            "window_default_literal_kind_not_realized_yet",
-            "window_frame_unit_not_promised_in_phase66",
-            "window_from_last_approved_non_support_in_phase66",
-            "window_function_not_promised_in_phase66",
-            "window_ignore_nulls_approved_non_support_in_phase66",
-            "window_parameter_value_kind_not_realized_yet",
+            "window_argument_not_admitted",
+            "window_default_not_admitted",
+            "window_frame_unit_not_admitted",
+            "window_from_last_not_admitted",
+            "window_function_not_admitted",
+            "window_ignore_nulls_not_admitted",
+            "window_parameter_not_admitted",
         ],
         "Use the documented window function, argument and frame surface for this target, or keep this window in check/plan; unsupported modifiers cannot be enabled by a contract premise.",
     ),
     (
         &[
-            "active_output_unavailable",
-            "call_authority_unavailable",
-            "distinct",
-            "expression_evidence_unavailable",
-            "group",
-            "ir_stage",
-            "join",
-            "limit",
-            "qualify",
-            "satisfying",
-            "semantic_result_unsuccessful",
-            "set_operation",
-            "static_source_unavailable",
-            "window",
+            "output_evidence_missing",
+            "call_evidence_missing",
+            "distinct_evidence_missing",
+            "expression_evidence_missing",
+            "group_by_evidence_missing",
+            "group_test_evidence_missing",
+            "join_evidence_missing",
+            "limit_evidence_missing",
+            "qualify_evidence_missing",
+            "semantic_check_failed",
+            "set_operation_evidence_missing",
+            "source_evidence_missing",
+            "stage_evidence_missing",
+            "window_evidence_missing",
         ],
         "Run check --project and resolve the declaration diagnostics or missing planning prerequisite, then emit again. Keep a still-unsupported declaration in check/plan rather than fabricating plan evidence.",
     ),
     (
         &[
-            "aggregate_projection_outside_result_scope",
-            "aggregate_result_denominator",
-            "aggregate_result_port_drift",
-            "any_producer_not_realized",
-            "any_reference_outside_input_scope",
-            "any_reference_outside_lexical_scope",
-            "group_key_outside_pre_aggregate_input",
-            "group_key_result_port_drift",
-            "join_input_terminal_drift",
-            "join_input_use_not_bound",
-            "join_predecessor_not_realized",
-            "join_predecessor_port_drift",
-            "limit_boundary_evidence_missing",
-            "nested_read_without_group",
-            "relationship_equality_not_retained",
-            "relationship_equality_outside_pre_match_scope",
-            "unnest_children_drift",
-            "unnest_collect_drift",
-            "unnest_input_use_not_bound",
-            "unnest_join_ambiguity",
-            "unnest_join_kind_drift",
-            "unnest_source_not_in_left_input",
-            "unnest_source_not_nested",
-            "unnest_withheld_port_drift",
-            "unnest_without_left_input",
-            "window_export_denominator",
-            "window_order_outside_pre_window_input",
-            "window_partition_outside_pre_window_input",
-            "window_projection_drift",
-            "window_projection_outside_result_scope",
-            "window_projection_reads_non_window_port",
-            "window_result_port_drift",
-            "window_value_outside_pre_window_input",
-        ],
-        "Re-emit from the original checked project and emission contract. If this correspondence error persists, report its code and detail; do not edit generated SQL or metadata.",
-    ),
-    (
-        &[
-            "match_condition_root_not_bool",
-            "postgres_window_structural_argument_out_of_int32_range",
-            "relationship_equality_type_pair_drift",
+            "window_argument_out_of_range",
             "table_function_binding_unrepresentable",
         ],
         "Use a value within the reviewed logical and physical domain for this operation. Keep unsupported arguments in check/plan; do not change the contract to claim a different carrier.",
     ),
     (
         &[
-            "aggregate_argument_signature_not_admitted",
-            "aggregate_requires_its_authored_argument",
-            "distinct_field_equivalence_unsupported",
-            "sum_avg_result_realization_rule_not_reviewed_in_phase66",
-            "window_argument_signature_not_admitted",
+            "aggregate_signature_not_admitted",
+            "aggregate_argument_missing",
+            "distinct_field_equality_not_admitted",
+            "aggregate_result_not_admitted",
+            "window_signature_not_admitted",
         ],
         "Use the reviewed argument and result carrier for the selected aggregate, window or equality operation, or keep this declaration in check/plan.",
     ),
     (
         &[
-            "aggregate_result_logical_type_evidence_missing",
-            "group_key_logical_type_evidence_missing",
-            "window_named_declaration_evidence_missing",
-            "window_result_logical_type_evidence_missing",
+            "aggregate_result_type_missing",
+            "group_key_type_missing",
+            "window_result_type_missing",
         ],
         "Run check --project and retain the source declaration that establishes this type or window. If the compiler still cannot prove it, keep the expression in check/plan; do not fabricate evidence.",
     ),
@@ -482,35 +337,39 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
 /// py: `_project/project_sql_emission_suggestions.py:468`
 pub const _ACTIONS: &[(&str, &str)] = &[
     (
-        "merged_expression_exceeds_target_resource_limit",
+        "window_key_missing",
+        "Give this window a partition or order key, or count a field that is never NULL: count() without a key reads no field, and this target has no rule for such a window.",
+    ),
+    (
+        "merged_expression_limit_exceeded",
         "The server puts each table, query and let into every read of it, so a value that each step reads twice doubles at each step, here past 100000 expression nodes in one SELECT. Read the repeated value once, aggregate between the steps, or split the query.",
     ),
     (
-        "mysql_select_nesting_exceeds_target_resource_limit",
+        "select_nesting_limit_exceeded",
         "MySQL takes at most 64 SELECTs inside one another, and each let, filter, table or query that is read through another is one more. Put several lets into one expression, read fewer tables through one another, or split the query.",
     ),
     (
-        "mysql_relation_copies_exceed_target_resource_limit",
+        "relation_copy_limit_exceeded",
         "MySQL writes a table, query or let again for each read of it, here more than 30000 SELECTs with a JOIN counting as ten; a FULL JOIN reads its inputs twice. Read each relation once at each step, or split the query.",
     ),
     (
-        "join_input_source_field_not_bound",
+        "contract_field_missing",
         "Map every field of the JOIN input shape in the emission contract, in shape order, using its actual physical column.",
     ),
     (
-        "join_input_field_representation_missing",
+        "join_input_storage_missing",
         "Use a source shape with an admitted representation for every JOIN input field; omitting an unsupported field only in SELECT does not establish that representation.",
     ),
     (
-        "mysql_bool_window_result_representation_not_supported_in_phase66",
+        "window_bool_result_not_admitted",
         "Keep this Bool window result in check/plan; the current MySQL window path does not establish its required Bool representation.",
     ),
     (
-        "mysql_window_integer_result_origin_not_supported_in_phase66",
+        "window_int_argument_not_admitted",
         "Use a reviewed direct-source Int argument for this MySQL window, or keep the computed argument in check/plan; its result carrier has not been established.",
     ),
     (
-        "unnest_child_leaf_not_admitted",
+        "unnest_child_type_not_admitted",
         "Use an admitted Int, Bool or bounded Text collection child for Unnest; wider child types remain outside this execution/emission path.",
     ),
     (
@@ -526,7 +385,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
         "Map the source to its actual physical relation using identifiers supported by the requested target; do not substitute a different relation.",
     ),
     (
-        "column_identifier_unrepresentable_or_colliding",
+        "column_identifier_unrepresentable",
         "Map each source field to its actual physical column, using distinct target-representable identifiers; do not invent columns or aliases in the contract.",
     ),
     (
@@ -534,95 +393,95 @@ pub const _ACTIONS: &[(&str, &str)] = &[
         "Choose a projection label within the requested target's identifier limits.",
     ),
     (
-        "validated_decimal_parameters_missing",
+        "decimal_parameters_missing",
         "Declare this field, or the type alias it uses, as Decimal(p, s) with the precision and scale of its column, such as Decimal(12, 2); a plain Decimal has none to match the contract.",
     ),
     (
-        "set_row_equivalence_domain_unsupported",
-        "Use Int, Bool, Text, Decimal or Float with exact matching carriers. On MySQL a Float set, a window distribution result included, is limited to UNION ALL, and Timestamp to UNION ALL/DISTINCT; keep other unreviewed set carriers in check --project.",
+        "set_row_types_not_admitted",
+        "Use Int, Bool, Text, Decimal or Float with exact matching carriers. Timestamp is limited to UNION ALL/DISTINCT; keep other unreviewed set carriers in check --project.",
     ),
     (
-        "conditional_count_not_admitted_on_target",
+        "conditional_count_not_admitted",
         "Check the predicate and operands of this conditional count on MySQL, or try PostgreSQL.",
     ),
     (
-        "conditional_test_reads_no_field",
+        "conditional_test_field_missing",
         "Test a field of the member, such as `if o.paid`: a test that reads no field is the same for every row.",
     ),
     (
-        "group_test_not_admitted_on_target",
+        "group_test_not_admitted",
         "Check the member predicate of this group test on MySQL, or try PostgreSQL.",
     ),
     (
-        "group_test_reads_no_field",
+        "group_test_field_missing",
         "Test a field of the member, such as `any(o.paid for o in group)`: a test that reads no field is the same for every row.",
     ),
     (
-        "join_shape_not_admitted_in_slice7",
+        "join_shape_not_admitted",
         "Use the admitted JOIN shape and scalar SELECT projection, or keep this query in check/plan; complex ON, joined LET and WHERE sites remain separately restricted.",
     ),
     (
-        "scalar_projection_requires_later_slice",
+        "select_expression_not_admitted",
         "Use an admitted scalar SELECT projection; keep other unsupported expression sites in check/plan.",
     ),
     (
-        "offset_range_requires_exactly_one_order_key",
+        "range_frame_key_count_mismatch",
         "Use exactly one reviewed ORDER key for an offset RANGE frame, or keep this frame in check/plan.",
     ),
     (
-        "offset_range_requires_a_non_null_order_key",
+        "range_frame_nullable_key_not_admitted",
         "Use a non-null signed-Int ORDER key for an offset RANGE frame; do not declare a nullable source non-null in the contract.",
     ),
     (
-        "offset_range_requires_a_signed_int_order_key",
+        "range_frame_key_type_not_admitted",
         "Use a signed-Int ORDER key for an offset RANGE frame, or keep the frame in check/plan.",
     ),
     (
-        "count_distinct_tuple_not_admitted_on_target",
+        "count_distinct_tuple_not_admitted",
         "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL.",
     ),
     (
-        "first_last_not_admitted_on_target",
+        "first_last_not_admitted",
         "Emit this first or last for PostgreSQL, or keep it in check/plan: this first or last form is not admitted on MySQL yet.",
     ),
     (
-        "quantile_not_admitted_on_target",
+        "quantile_not_admitted",
         "Emit this median or quantile for PostgreSQL, or keep it in check/plan: MySQL has no interpolated percentile.",
     ),
     (
-        "rewrite_rules_not_admitted_on_target",
+        "rewrite_rules_not_admitted",
         "MySQL emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL 18.6",
     ),
     (
-        "stddev_int_not_admitted_on_target",
+        "stddev_int_not_admitted",
         "Emit this Int stddev for PostgreSQL, or keep it in check/plan: MySQL computes an integer deviation in DOUBLE, which loses Int accuracy; casting the input does not restore it.",
     ),
     (
-        "variance_int_not_admitted_on_target",
+        "variance_int_not_admitted",
         "Emit this Int variance for PostgreSQL, or keep it in check/plan: MySQL computes an integer variance in DOUBLE, which loses Int accuracy; casting the input does not restore it.",
     ),
     (
-        "pvariance_int_not_admitted_on_target",
+        "pvariance_int_not_admitted",
         "Emit this Int pvariance for PostgreSQL, or keep it in check/plan: MySQL computes an integer variance in DOUBLE, which loses Int accuracy; casting the input does not restore it.",
     ),
     (
-        "pstdev_int_not_admitted_on_target",
+        "pstdev_int_not_admitted",
         "Emit this Int pstdev for PostgreSQL, or keep it in check/plan: MySQL computes an integer deviation in DOUBLE, which loses Int accuracy; casting the input does not restore it.",
     ),
     (
-        "mysql_stored_relation_read_twice",
+        "relation_read_limit_exceeded",
         "Read this relation at most twice in the statement, and once a relation that picks among tied rows (a limit, a row_number, ntile, lag, lead, first_value, last_value or nth_value window, or a rows frame), an INTERSECT or EXCEPT or a relation whose SQL holds a parameter, or emit it for PostgreSQL: MySQL 8.4.12 keeps a grouped, DISTINCT, windowed or limited relation, a set operation, VALUES, a FULL JOIN or a relation with a subquery output in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation; a third copy would cost more than twice the time, and two copies of a relation that picks among tied rows could differ.",
     ),
     (
-        "mysql_every_row_relation_read_twice",
+        "outer_relation_read_limit_exceeded",
         "Select a column of this relation that is never None for a row that exists, such as its table's key, so that the outer JOIN tests that column and the relation needs no LIMIT 18446744073709551615, or read it at most twice, or emit it for PostgreSQL: MySQL 8.4.12 keeps the limited relation in one temporary table for the whole statement and loses rows of a second read once that table leaves memory, so Pietto gives each of two reads its own copy of the relation.",
     ),
     (
-        "window_aggregate_approved_non_support_on_mysql",
+        "window_aggregate_not_admitted",
         "For a MySQL sum or avg window use a direct signed Int field. Check this aggregate window for PostgreSQL.",
     ),
     (
-        "zero_column_stage_not_admitted_on_target",
+        "stage_columns_missing",
         "Give the source's shape a field and map it in the contract, or keep this declaration in check/plan: a WHERE or JOIN carries every field of its input, and its CTE cannot have an empty column list (MySQL has no SELECT without a column).",
     ),
 ];
@@ -633,14 +492,14 @@ pub const _MYSQL_SUM_INT: &str = "On MySQL, the project sum(Int) forms that emit
 /// The conditional sum that MySQL has no range proof for, in the queries that it checks at run time.
 pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in three queries or `let` blocks: select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`";
 
-/// The way past a B1003, B1004 or B1005 refusal of a project, in user words. Another code with these
-/// details keeps its general action.
+/// The way past a B1003, B1004 or B1005 refusal of a project, in user words, and past a storage or
+/// domain (B1002) that is not one of the field's type, which only the contract repairs. Another code
+/// with these details keeps its general action.
 pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String> {
     let owner = match detail {
-        "decimal_aggregate_range_proof_missing" | "sum_int_aggregate_range_proof_missing" => {
-            "PIE-B1004"
-        }
-        "decimal_comparison_parameter_conflict" => "PIE-B1005",
+        "decimal_aggregate_range_proof_missing" | "sum_range_proof_missing" => "PIE-B1004",
+        "contract_storage_mismatch" => "PIE-B1002",
+        "decimal_comparison_parameters_conflict" => "PIE-B1005",
         _ => "PIE-B1003",
     };
     if code != owner {
@@ -652,21 +511,38 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         ""
     };
     let way = match detail {
-        "comparison_type_pair_not_admitted" => format!(
+        "contract_storage_mismatch" => format!(
+            "Give this field in the contract the storage of its column and a domain that the storage holds, \
+             from the {} column of docs/project-package.md#emission-contract-values. For Text, `length` is {}, \
+             and `max_characters` is at most `length`.",
+            if family == "mysql" {
+                "MySQL"
+            } else {
+                "PostgreSQL"
+            },
+            if family == "mysql" {
+                "at most 16383 for my_varchar, at most 255 for my_char, and 255, 65535, 16777215 or 4294967295 \
+                 for my_text"
+            } else {
+                "at most 10485760"
+            }
+        ),
+        "comparison_types_not_admitted" => format!(
             "Compare two values of one type and carrier. In place of a Text or number literal beside a Date \
              or Decimal field, read a header parameter of the field's type, such as `query q(since: \
              Date):` with `where shipped >= since`, outside `any(...)`{one_source}; otherwise, \
              {SINGLE_FILE}."
         ),
-        "decimal_comparison_parameter_conflict" => format!(
+        "decimal_comparison_parameters_conflict" => format!(
             "A project compares only Decimals of one precision and scale. Declare a header parameter with \
              those of its field; otherwise, {SINGLE_FILE}."
         ),
         "decimal_aggregate_range_proof_missing" if family == "mysql" => format!(
             "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \
              with a non-null unique Int key and no `where`, `group by` or JOIN, where it can prove that the \
-             total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. Do not invent a range in the \
-             contract."
+             total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. A MySQL single file takes a `sum` or \
+             a grouped `avg` of values of at most 46 digits, and another `avg` of at most 61. Do not \
+             invent a range in the contract."
         ),
         // `decimal_sum_parameters` adds 19 digits to the field's own, within 65.
         "decimal_aggregate_range_proof_missing" => format!(
@@ -675,8 +551,14 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              `let` block and sum that column where its precision is at most 46; otherwise, {SINGLE_FILE}. \
              Do not invent a range in the contract."
         ),
+        "float_division_not_admitted" if family == "mysql" => "A MySQL project writes each operand of a Float `/` more than once. \
+             Where an operand reads a query parameter, a bind-safe literal or another relation, or nests two \
+             quotients, name it in a `let` and divide by the name: `let rate = b`, then `y / rate`. A JOIN \
+             `on` reads no `let`: compute the operand in a table that the JOIN reads, or test the quotient \
+             in `where` after an INNER JOIN. Keep any other such quotient in check/plan."
+            .to_owned(),
         // PostgreSQL emits every Int sum, and a MySQL single file no conditional one.
-        "sum_int_aggregate_range_proof_missing" if family == "mysql" => format!(
+        "sum_range_proof_missing" if family == "mysql" => format!(
             "The compiler cannot prove that this Int total fits a signed 64-bit result. Write `sum(qty)` as \
              `sum(qty * 1)`, which MySQL checks at run time, and {MYSQL_CONDITIONAL_SUM}. The test may \
              read a header parameter; a summed value such as `qty + low` may not. Do not invent a range \
@@ -716,16 +598,11 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
             .collect::<Vec<_>>()
             .join("; ");
     }
-    if detail == super::project_sql_emission_lineage::LINEAGE_MISMATCH {
-        return "The column lineage and the plan of this statement name different source fields for one output, \
-                a defect in Pietto. Please report this code and detail with the statement; no edit of the \
-                contract or of the generated SQL repairs it."
-            .to_owned();
+    // Only internal checks give PIE-B1008.
+    if code == "PIE-B1008" || detail.starts_with("internal_") {
+        return INTERNAL_CHECK.to_owned();
     }
-    if code == "PIE-B1008" {
-        return "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements.".to_owned();
-    }
-    if detail == "sum_int_aggregate_range_proof_missing" && family == Some("mysql") {
+    if detail == "sum_range_proof_missing" && family == Some("mysql") {
         return format!(
             "{} {_MYSQL_SUM_INT}",
             action(detail).expect("_ACTIONS[detail]")
@@ -750,30 +627,25 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
         "filtered_count",
         "filtered_sum",
     ];
-    if detail == "group_test_argument_outside_reviewed_bool_domain"
+    if detail == "group_test_argument_type_not_admitted"
         || detail
-            .strip_suffix("_argument_outside_reviewed_int_domain")
+            .strip_suffix("_argument_type_not_admitted")
             .is_some_and(|name| INT_DOMAIN.contains(&name))
     {
         return "Use the aggregate's reviewed direct argument carrier, or keep it in check/plan; do not coerce its input to force emission.".to_owned();
     }
-    let targets = ["postgres", "mysql"];
-    if ["rows", "range", "groups"].iter().any(|unit| {
-        targets
-            .iter()
-            .any(|target| detail == format!("window_frame_{unit}_approved_non_support_on_{target}"))
-    }) {
+    if ["rows", "range", "groups"]
+        .iter()
+        .any(|unit| detail == format!("window_frame_{unit}_not_admitted"))
+    {
         return "Use a frame unit reviewed for the requested target, or keep this window in check/plan.".to_owned();
     }
-    if targets
-        .iter()
-        .any(|target| detail == format!("window_frame_exclusion_approved_non_support_on_{target}"))
-    {
+    if detail == "window_frame_exclusion_not_admitted" {
         return "Use NO OTHERS or an exclusion reviewed for the requested target, or keep this window in check/plan.".to_owned();
     }
     if let Some(function) = detail
         .strip_prefix("window_")
-        .and_then(|rest| rest.strip_suffix("_exclude_ties_approved_non_support_on_postgres"))
+        .and_then(|rest| rest.strip_suffix("_exclude_ties_not_admitted"))
         .filter(|function| windowing::FRAME_VALUE.contains(function))
     {
         return format!(

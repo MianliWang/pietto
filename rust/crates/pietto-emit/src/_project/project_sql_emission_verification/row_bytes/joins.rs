@@ -49,9 +49,11 @@ impl RowBytes<'_> {
                     self.syn("equality_operator", &reference, " = ")?;
                 }
                 let scope = scope.as_ref().ok_or("AttributeError: scope")?;
+                self.char_open(read.char_source(), &reference)?;
                 self.ident("equality_scope", &sub(port), &scope.name)?;
                 self.syn("equality_qualifier", &reference, ".")?;
                 self.ident("equality_column", &sub(&read.terminal), &read.name)?;
+                self.char_close(read.char_source(), &reference)?;
             }
             self.syn("equality_close", &reference, ")")?;
             self.span("relationship_equality", &reference, start);
@@ -167,9 +169,11 @@ impl RowBytes<'_> {
                         self.ident("null_extension_column", &read, &marker.name)?;
                         self.syn("null_extension_then", &port, " IS NULL, NULL, ")?;
                     }
+                    self.char_open(c.read.char_source(), &port)?;
                     self.ident("join_column_scope", &sub(&c.r#match.r#ref()), &scope.name)?;
                     self.syn("join_column_qualifier", &port, ".")?;
                     self.ident("join_column", &sub(&c.read.terminal), &c.read.name)?;
+                    self.char_close(c.read.char_source(), &port)?;
                     if marker.is_some() {
                         self.syn("null_extension_close", &port, ")")?;
                     }

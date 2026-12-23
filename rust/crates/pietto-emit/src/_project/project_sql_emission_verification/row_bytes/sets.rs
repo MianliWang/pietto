@@ -49,9 +49,11 @@ impl RowBytes<'_> {
             if nullable {
                 self.syn("set_nullable_open", &subject, "IF(TRUE, ")?;
             }
+            self.char_open(column.char_source(), &subject)?;
             self.ident("set_input_scope", &subject, alias)?;
             self.syn("set_input_qualifier", &subject, ".")?;
             self.ident("set_input_column", &sub(&column.terminal), &column.name)?;
+            self.char_close(column.char_source(), &subject)?;
             if nullable {
                 self.syn("set_nullable_close", &subject, ", NULL)")?;
             }

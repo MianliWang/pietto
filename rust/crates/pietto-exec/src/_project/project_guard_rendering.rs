@@ -9,6 +9,7 @@ use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use pietto_emit::_project::project_sql_emission_rendering::{
     _Writer, _join_condition, RenderingEvent, Subject, spaced,
 };
+use pietto_emit::_project::project_sql_emission_rows::char_column;
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue};
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_verification_scope::entry;
@@ -24,7 +25,7 @@ use crate::_project::project_guard_program::{
 };
 use crate::_project::project_guard_verification::{strict, verify_native_guard, verify_statement};
 use crate::_project::project_refinement_rendering::{
-    _parameters, ParameterLeaf, ParameterUse, UseOwnerValue, render,
+    _parameters, ParameterLeaf, ParameterUse, UseOwnerValue, render, text_suffix,
 };
 use crate::py::ArtifactFields;
 
@@ -246,6 +247,7 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                 ArtifactFields::Project(a) => _Writer::new(&a.arena, &a.request),
                 ArtifactFields::Compiled(a) => _Writer::compiled(&empty, &a.request),
             };
+            writer.read_text_sources();
             _join_condition(&mut writer, unit)?;
             let leaves = match &unit.predicate {
                 Some(predicate) => _parameters(predicate)?,
@@ -327,7 +329,13 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                 if j > 0 {
                     out.text(", ")?;
                 }
-                out.column("s", name)?;
+                if char_column(source, name) {
+                    out.text("CAST(")?;
+                    out.column("s", name)?;
+                    out.text(text_suffix(postgres))?;
+                } else {
+                    out.column("s", name)?;
+                }
             }
             if !postgres || reads.is_empty() {
                 if !reads.is_empty() {

@@ -93,11 +93,13 @@ reported, never replaced by another type.
 |---|---|---|
 | PostgreSQL | `smallint`, `integer`, `bigint` | `pg_int2`, `pg_int4`, `pg_int8`, `Int` |
 | | `boolean`, `text`, `double precision`, `date`, `uuid`, `bytea`, `json`, `jsonb` | `pg_bool`, `pg_text`, `pg_float8`, `pg_date`, `pg_uuid`, `pg_bytea`, `pg_json`, `pg_jsonb` |
+| | `varchar(n)`, `varchar`, `char(n)` | `pg_varchar` with `length` `n` or `null`, `pg_char` with `length` `n`, `Text` |
 | | `numeric(p, s)` with `1 <= p <= 65` and `0 <= s <= p` | `pg_numeric`, `Decimal(p, s)` |
 | | `timestamp(6)` | `pg_timestamp`, `Timestamp` |
 | MySQL | signed `smallint`, `int`, `bigint` | `my_smallint`, `my_int`, `my_bigint`, `Int` |
 | | `tinyint(1)` | `my_bool01`, `Bool` |
 | | `utf8mb4` `varchar(n)`, `n <= 16383` | `my_varchar` with `length` `n`, `Text` |
+| | `utf8mb4` `char(n)`, `n >= 1`; `tinytext`, `text`, `mediumtext`, `longtext` | `my_char` with `length` `n`; `my_text` with the column's bytes as `length`, `Text` |
 | | `decimal(p, s)`, `double`, `date`, `datetime(6)`, `json` | `my_decimal`, `my_double`, `my_date`, `my_datetime`, `my_json` |
 | | `tinyblob`, `blob`, `mediumblob`, `longblob`; `varbinary(n)`; `binary(16)` | `my_blob`; `my_varbinary`; `my_uuid_bytes`, `UUID` |
 | DuckDB | `BIGINT`, `BOOLEAN`, `VARCHAR`, `DOUBLE`, `DATE`, `TIMESTAMP`, `BLOB`, `JSON`, `DECIMAL(p, s)` with `p <= 38` | the Arrow storage of the type DuckDB exports to Arrow: `arrow_int64`, `arrow_bool`, `arrow_string`, `arrow_float64`, `arrow_date32`, `arrow_timestamp_us`, `arrow_binary`, `arrow_json_utf8`, `arrow_decimal128` |
@@ -108,13 +110,11 @@ reported, never replaced by another type.
 The PostgreSQL and MySQL `Timestamp` and `UUID` rows are the catalog types
 the routes require ([execution](../execution.md#known-limitations)), and the
 SQLite rows the declared types `sqlite_file` admits; a test holds the table
-to the routes' own type codes and rules. PostgreSQL `varchar(n)`,
-`char(n)`, `real`, `timestamptz`, `timestamp` without a precision,
-`timestamp(p)` with `p < 6` and a `numeric` that is unconstrained or wider
-than 65 digits, MySQL `char(n)`, the `text` types, `float`, `timestamp` and
-unsigned integers, DuckDB `INTEGER` (DuckDB exports it as `int32`) and
-`UUID` (exported as a string), and SQLite `ANY` columns have no storage
-yet.
+to the routes' own type codes and rules. PostgreSQL `real`, `timestamptz`,
+`timestamp` without a precision, `timestamp(p)` with `p < 6` and a `numeric`
+that is unconstrained or wider than 65 digits, MySQL `float`, `timestamp` and
+unsigned integers, DuckDB `INTEGER` (DuckDB exports it as `int32`) and `UUID`
+(exported as a string), and SQLite `ANY` columns have no storage yet.
 
 ## Draft
 

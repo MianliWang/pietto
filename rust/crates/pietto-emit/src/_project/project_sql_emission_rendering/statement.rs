@@ -44,7 +44,12 @@ pub fn render_sql(
                     _ => return Err(unrenderable("literal column")),
                 },
                 C::SQLColumn(c) => match &body.scan {
-                    Scanned::SQLScan(_) => read(w, &c.input_port.r#ref, &c.source_port.r#ref)?,
+                    Scanned::SQLScan(_) => {
+                        let char = rows::char_field(&c.source_field);
+                        w.char_open(char, &projection)?;
+                        read(w, &c.input_port.r#ref, &c.source_port.r#ref)?;
+                        w.char_close(char, &projection)?;
+                    }
                     Scanned::SQLNamedUse(_) => {
                         let PlanRef::Project(port) = terminal_plan_ref(&c.producer.terminal) else {
                             return Err(unrenderable("column terminal"));

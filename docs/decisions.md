@@ -2944,6 +2944,213 @@ approval.
   Versions stay `0.2.x`. A release still needs its own approval of scope,
   bytes and channel (PL.154 (1)).
 
+## Refused forms named by their clause, 2026-12-21
+
+The owner approved every recommendation of the second decision sheet on
+2026-12-21 at 00:36Z. This entry covers the part of its question Q12, option C,
+that splits the emitter's catch-all blockers by cause.
+
+- A PostgreSQL or MySQL project statement with a JOIN that refuses a form of
+  expression gives one blocker, at the first such form of the source. Its
+  [detail word](spec/diagnostics.md#detail-words) names the clause, such as
+  `join_where_predicate_not_admitted`. It replaces the JOIN blocker and the
+  blockers that only followed from it.
+- Without such a form, the blocker of a JOIN, clause, set operation or query
+  shape is located at the JOIN, the clause or the declaration.
+- The codes, the JSON members, the SQL and what is admitted stay as they were.
+- Not taken: only new names for the old catch-alls (A and B), and numbered
+  subcodes or a structured detail (D and E).
+
+## Optimizer switches that a MySQL statement pins, 2026-12-21
+
+Q19 of the comparison sheet v2, option B, which the owner approved as
+recommended on 2026-12-21 at about 00:36Z.
+
+- Each MySQL statement that Pietto generates pins, by one `SET_VAR` hint after
+  its own `SELECT`, the optimizer switches that its rows depend on. This
+  replaces "never ... hints" in the wording of PL.105 for these pins alone; the
+  rest of PL.105 stays.
+- A switch enters only with a recorded measurement of the wrong rows that it
+  cures. A hint for speed stays out.
+- Two are adopted, measured on MySQL 8.4.12: `derived_merge=on` (with it off, a
+  statement that reads a relation twice lost rows) and `firstmatch=on` (with it
+  off, a `NOT EXISTS` condition gave wrong rows). Both are the server's
+  defaults. `derived_condition_pushdown=off`, which the question named as an
+  example, is not pinned: no statement that Pietto writes today needs it.
+- `mysql_rows` no longer refuses a session for its `optimizer_switch`. It still
+  refuses `internal_tmp_mem_storage_engine=MEMORY`, which a hint can change only
+  for an account with an administrative privilege.
+
+## `Float` division by zero, 2026-12-21
+
+- A `Float` division by zero is one run-time failure on every target, in
+  projects and in single files (sheet v2, Q18, whose recommendation the owner
+  approved). This replaces the rule that a single file follows its target,
+  under which MySQL gave NULL, and D77.38's refusal of the division in MySQL
+  projects: a guard now fails where PostgreSQL's operator does.
+  PostgreSQL, MySQL and DuckDB follow it from this slice; SQLite follows with
+  Q14.
+- The failure is `PIE-R3003` with the detail `float_division_by_zero`, and
+  `float_overflow` and `float_underflow` replace the two DuckDB words, by the
+  naming rule of Q12. The DuckDB message says what failed, why and how to
+  write the test.
+
+## Checked `Float` results in SQLite projects, 2026-12-21
+
+The owner approved every recommendation of the second decision sheet on
+2026-12-21 at 00:36Z. This entry covers the `Float` part of its question Q14,
+option B, for projects.
+
+- A SQLite project emits `+`, `-`, `*` and `/` of two `Float` values and `sum`
+  and `avg` of `Float`, also as windows. The SQL
+  [checks each result](spec/sqlite-project-v1.md#checked-float-results) and
+  fails where PostgreSQL's float8 operators fail, by a JSON path that names
+  the cause, which `sqlite_file` gives as the detail word of the other routes.
+- The value of an `and`, an `or` or a range does not run an operation that its
+  left operand or lower bound makes needless, as in PostgreSQL. The parts of a
+  `where` keep no order: SQLite reorders them by its indexes, and a fixed
+  order would take its indexes away.
+- This replaces the refusals of these forms with `expression_not_admitted`,
+  `aggregate_not_admitted` and `window_not_admitted`. A `Float`
+  `%`, a moving `Float` window and `stddev` and `variance` stay refused.
+- Single files and the `Decimal` part of Q14 follow in their own changes.
+
+## JOINs, arithmetic and sums in SQLite single files, 2026-12-21
+
+The owner approved every recommendation of the second decision sheet on
+2026-12-21 at 00:36Z. This entry covers the single-file part of its question
+Q14, option B.
+
+- `emit-sql FILE --dialect sqlite` writes INNER, LEFT, RIGHT, FULL and CROSS
+  JOINs of `sqlite.table` sources, `Int` and `Float` arithmetic, and `sum` and
+  `avg` of both types ([SQLite single files](language.md#sqlite-single-files)).
+- A single file has no contract and so no value range. Its SQL checks each
+  `Int` result at run time, and SQLite's own `integer overflow` fails the
+  statement. The `sum` of an `Int` adds two halves of 32 bits, so it is exact
+  in every row order. `Float` results carry the checks of project SQL.
+- This replaces the PIE-B1000 refusals of these forms and the words "flat
+  subset" and "no arithmetic" of D78.01. `/` of two `Int` values, `%`,
+  windows, asof JOINs, a relation `any(...)` and a read of another table or
+  query stay refused.
+
+## MySQL set operations over `Float` rows, 2026-12-21
+
+- In a MySQL project, emit UNION DISTINCT, INTERSECT, EXCEPT, INTERSECT ALL
+  and EXCEPT ALL whose rows hold a `Float`, a window `percent_rank` or
+  `cume_dist` result included, wherever another set stands. The SQL groups the
+  UNION ALL of the operands by `x + 0e0`, one key for `-0.0` and `0.0`, and by
+  the other columns, and shows `ANY_VALUE(x)`. Tags say which operands have a
+  row, and the ALL forms number the copies of each row. The owner approved
+  this on 2026-12-21 in Toronto (question Q30 of decision sheet v4 and the set
+  part of its rule for the zero of a MySQL key: "approve all your
+  recommendations").
+- It replaces, for set operations: D77.08, which refused a canonical zero and
+  kept `Float` INTERSECT and EXCEPT refused; the set shapes of D77.29 (R16) and
+  the rewritten MySQL SQL that it did not take; and the sentence of D74.09
+  that keeps `Float` set operations refused. The sheet's rule on opening a
+  MySQL form also takes the place, here, of the paired cells and the owner's
+  answer that D77.21, D77.24 and D77.29 ask for: the lead approves a design
+  and its two-database differential, both fixed beforehand.
+- MySQL's own set operators stay for rows without a `Float`, and UNION ALL
+  for every row. A canonical zero inside MySQL's own INTERSECT or EXCEPT was
+  not taken: it would change the value that the set shows, and that table
+  loses copies of an ALL.
+- MySQL R2 refuses a query with such a set, as D77.67 rules for every form that
+  `0.1.11` refused.
+
+## Query bundles that carry their inputs, 2026-12-21
+
+The owner approved every recommendation of the second decision sheet on
+2026-12-21 at 00:36Z. This entry covers its question Q17, option E: a bundle
+holds the canonical inputs of the compile, and a load compiles them.
+
+- A `pietto.compiled-execution.v3` bundle holds the text of every module in the
+  import closure of the query's module, in canonical form and without comments,
+  the contract as far as the query reads it, the selector, the dialect, the
+  literal policy and the code identity. Saved jobs, R2 and relay hold the same
+  bytes ([Query bundles](execution.md#query-bundles)).
+- `load_bundle` computes the producer from the bytes and compares it with
+  `accepted_producer` before it compiles anything. The loader could not do that
+  before: it checked that some source could give the records, not that the
+  accepted producer's source did, so `where qty > 3` changed to `30` loaded.
+- PL.70's promise stays as written: only queries that `compile_query` can
+  produce are loaded. Its means go. The replay no longer restates the source's
+  laws, so PL.70 (1)'s refusal of forged aggregate arguments with `PIE-R1004`
+  is now `PIE-R1008`, `bundle_producer_mismatch` or `bundle_inputs_failed`.
+- D70.02 stays: a query with unbound parameters exports and loads. The marker
+  `pietto.compiled-execution.v2` of such bundles retires with `v1`.
+- An export compiles its own bytes and refuses to return them if they give
+  another query (`internal_bundle_mismatch`).
+- One query has one bundle: a load refuses inputs that compile but are not what
+  an export of their query writes (`bundle_format_mismatch`), such as a module
+  that the query's module does not import.
+- The refusal of package roots stays (PC2.02). DuckDB and SQLite queries, which
+  Q17 opens too, follow in their own change.
+- Not taken: narrowing the page (A), an order field in the records (B), inputs
+  beside the records (C) and signatures (D).
+
+## Float `sum` and `avg` on MySQL and PostgreSQL, 2026-12-21
+
+- The owner approved decision sheet v4 on 2026-12-21 in Toronto with
+  "approve all your recommendations". This entry records its question Q29,
+  option A. MySQL projects open `sum` and `avg` of a `Float` ungrouped,
+  grouped, over JOIN rows whose fan-out is proved, staged and over windows,
+  and single files write the same SQL but for the place of PostgreSQL's zero
+  ([Float totals](language.md#float-totals)).
+- On PostgreSQL and MySQL `avg` is the sum over the count, so a sum of
+  squares can no longer fail it. A partial sum outside binary64 still
+  fails the statement, also where the mean is finite. Both add a zero to
+  the sum, so a sum of zeros has one sign on every target. DuckDB and
+  SQLite keep their forms.
+- A MySQL statement with a window that adds DOUBLE values sets
+  `windowing_use_high_precision=ON` for itself, beside the optimizer
+  switches.
+- Not taken: an average that scales large values first (B), refusing the
+  windows alone (C) and refusing both (D).
+- The guard on MySQL is not the sheet's text. The sheet wrote `* 1e0` for
+  groups and compared the largest DOUBLE with the sum of the halves for
+  windows. On MySQL 8.4.12 the first returns the largest DOUBLE without an
+  error where MySQL stores the total before the product, as with an index on
+  the group key and an ORDER BY of the total. The second accepts a wrong
+  total of `M, M, -M, -M, -M` with `M` the largest DOUBLE. One guard serves
+  both places: the sum itself below 1e300, else twice the sum of the halves.
+  The sheet names PostgreSQL alone for the sign of a zero sum. MySQL keeps
+  it too where it groups in a temporary table, so its small sum adds `0e0`.
+- A PostgreSQL single file writes `SUM(x + 0.0)`, not the sheet's
+  `SUM(x) + 0.0`. A file cannot see that its column is a `real`, whose `SUM`
+  adds in `real` and stops growing at 2^24 rows of `1.0`; `x + 0.0` adds them in
+  double precision and keeps a `numeric` exact. A project's contract admits
+  double precision alone and keeps the sheet's text.
+- For this family the sheet's rule for new MySQL forms, a design and then a
+  differential on PostgreSQL 18.6 and MySQL 8.4.12, replaces the paired
+  qualification cells and the owner that D77.21, D77.24 and D77.29 name.
+- This replaces (R05) in D77.29, and the rule that MySQL single files refuse
+  a window total of a `Float`. The text of the old entries stays.
+
+## Text column storages in emission contracts, 2026-12-21
+
+The owner approved every recommendation of the second decision sheet on
+2026-12-21 at 00:36Z. This entry covers item 4 of its question Q13, option D:
+contracts name the text columns that ordinary schemas use. The
+[storage table](project-package.md#text-storages) lists them.
+
+- The kinds are `pg_varchar`, `pg_char`, `my_char` and `my_text`. The sheet
+  left the meaning of `char(n)` open. Its value is the text without trailing
+  spaces on both targets, because PostgreSQL ignores the padding in some
+  operations and keeps it in others.
+- PostgreSQL reads a `char(n)` column as `CAST(c AS pg_catalog.text)`
+  everywhere. Such a read does not use a plain index on the column. SQL that
+  uses it for a literal without trailing spaces is left for later.
+- The design read a MySQL `CHAR` column as written. MySQL 8.4.12 answers two
+  shapes wrongly out of an index on one: a range whose bound holds a space or a
+  control character, and a filtered `min` or `max` without `group by`. Those two
+  alone read the column through a cast or the argument through `COALESCE`.
+- Both PostgreSQL routes look up in the catalog that a field is `pg_char`
+  exactly where its column is a `char(n)`, because neither the cast nor a filter
+  shows the type of the column.
+- `postgres_adbc` checks the type of each `Text` result column against its
+  declared storage, as `postgres_rows` does.
+
 ## Database campaign limits, 2026-12-22
 
 - PL.14's limit rises from three to six containers of each engine at a time

@@ -17,7 +17,7 @@ use pietto_ast::ast_nodes::AuthoredJoinKind;
 use pietto_emit::_project::project_sql_emission_ast::{OrCompiled, Producer, Unit};
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use pietto_emit::_project::project_sql_emission_rendering::{RenderingEvent, Subject};
-use pietto_emit::_project::project_sql_emission_rows::PlanRef;
+use pietto_emit::_project::project_sql_emission_rows::{PlanRef, char_column};
 use pietto_emit::py::ResultColumnOrResultGroupColumn as R;
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue, same_value};
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -556,7 +556,18 @@ impl<'a> _Read<'a> {
                 if j > 0 {
                     self.take(", ")?;
                 }
+                let char = char_column(source, field);
+                if char {
+                    self.take("CAST(")?;
+                }
                 self.column("s", field)?;
+                if char {
+                    self.take(if mysql {
+                        " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+                    } else {
+                        " AS pg_catalog.text)"
+                    })?;
+                }
             }
             if mysql || reads.is_empty() {
                 if !reads.is_empty() {

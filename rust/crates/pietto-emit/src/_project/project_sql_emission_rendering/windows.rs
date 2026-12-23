@@ -17,9 +17,11 @@ pub fn _window_specification(
                 w.syntax(", ", "window_partition_separator", reference)?;
             }
             let terminal = Subject::from(&read.terminal);
+            w.char_open(read.char_source(), reference)?;
             w.identifier(alias, "window_partition_scope", &terminal)?;
             w.syntax(".", "window_partition_qualifier", reference)?;
             w.identifier(&read.name, "window_partition_column", &terminal)?;
+            w.char_close(read.char_source(), reference)?;
         }
     }
     if !specification.orders.is_empty() {
@@ -32,9 +34,11 @@ pub fn _window_specification(
                 w.syntax(", ", "window_order_separator", reference)?;
             }
             let terminal = Subject::from(&item.read.terminal);
+            w.char_open(item.read.char_source(), reference)?;
             w.identifier(alias, "window_order_scope", &terminal)?;
             w.syntax(".", "window_order_qualifier", reference)?;
             w.identifier(&item.read.name, "window_order_column", &terminal)?;
+            w.char_close(item.read.char_source(), reference)?;
             let direction = match item.direction.as_str() {
                 "asc" => " ASC",
                 "desc" => " DESC",
@@ -199,9 +203,11 @@ pub fn _window_value(
                 w.syntax("COALESCE(", "window_argument_coalesce_open", &reference)?;
             }
             let terminal = Subject::from(&read.terminal);
+            w.char_open(read.char_source(), &reference)?;
             w.identifier(alias, "window_argument_scope", &terminal)?;
             w.syntax(".", "window_argument_qualifier", &reference)?;
             w.identifier(&read.name, "window_argument_column", &terminal)?;
+            w.char_close(read.char_source(), &reference)?;
             if coalesced {
                 w.syntax(")", "window_argument_coalesce_close", &reference)?;
             }

@@ -38,6 +38,19 @@ fn int(value: &pyvalue::json::Value) -> i64 {
     }
 }
 
+/// The Arrow metadata of a dumped ADBC column. The dumps left out the type that the driver gives
+/// with a text column: `POSTGRESQL:type` is `text`.
+fn adbc_metadata(arrow_type: &str, dumped: Vec<(String, String)>) -> Vec<(String, String)> {
+    if arrow_type == "string" && dumped.is_empty() {
+        vec![(
+            "504f535447524553514c3a74797065".to_owned(),
+            "74657874".to_owned(),
+        )]
+    } else {
+        dumped
+    }
+}
+
 #[path = "binding_oracle.rs"]
 mod binding_oracle;
 #[path = "compiled_guarded_oracle.rs"]

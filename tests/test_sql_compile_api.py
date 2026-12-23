@@ -634,10 +634,11 @@ def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation
 def test_compile_query_locates_the_refusal_of_a_cross_join_and_names_a_way(
     tmp_path: Path,
 ) -> None:
-    """RG-MSGS-2: a CROSS JOIN that carries a Timestamp, which 0.2.3 refused as `older`."""
+    """RG-MSGS-2: a CROSS JOIN that carries a Timestamp, which 0.2.3 refused as `older`,
+    under a word that Q12 renamed."""
+    old, word = "scalar_meaning_requires_field_projection", "field_meaning_not_admitted"
     older = (
-        "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1003 UNSUPPORTED_RULE: scalar_meaning_requires_field_projection",
+        f"pietto.sql-emission.v1 BLOCKED\nblocker PIE-B1003 UNSUPPORTED_RULE: {old}",
         "Use a reviewed direct projection or grouping/order/set form with matching "
         "carriers, or keep this declaration in check/plan; do not widen equality or "
         "coerce operands to force emission.",
@@ -650,7 +651,7 @@ def test_compile_query_locates_the_refusal_of_a_cross_join_and_names_a_way(
         execution.compile_query(tmp_path, **single("postgres", kind="query"))
     assert refused.value.status == "BLOCKED"
     head, hint = str(refused.value).split("\n  hint: ")
-    assert head == f"{older[0]} (main.pietto:{line}:5)"
+    assert head == f"{older[0].replace(old, word)} (main.pietto:{line}:5)"
     assert hint != older[1] and "CROSS JOIN" in hint
     assert "`inner join r on True`" in hint
 

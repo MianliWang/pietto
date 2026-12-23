@@ -215,6 +215,35 @@ pub(crate) fn invalid_mysql_default(r: &Realization, token: &Value) -> bool {
             || r.domain.get("padding") != Some(&s("NO PAD")))
 }
 
+/// Whether PostgreSQL or MySQL stores this `Float`, whose rows every set form compares. The
+/// oracle refused MySQL's but in UNION ALL.
+pub(crate) fn float_in_sets(r: &Realization) -> bool {
+    let is = |dict: &Dict, pairs: &[(&str, &str)]| {
+        dict.len() == pairs.len() && (pairs.iter()).all(|(k, v)| dict.get(*k) == Some(&s(v)))
+    };
+    r.tag == "Float"
+        && (is(&r.storage, &[("kind", "pg_float8")]) || is(&r.storage, &[("kind", "my_double")]))
+        && (is(&r.domain, rows::FINITE_FLOAT) || is(&r.domain, rows::DISTRIBUTION_FLOAT))
+}
+
+/// The nullability of a `Float` column of a set whose operands have one carrier.
+pub(crate) fn float_set(kind: SetOperationKind, inputs: &[&Realization]) -> Option<BoolOrStr> {
+    let first = inputs[0];
+    if (inputs.iter()).any(|r| r.storage != first.storage || r.domain != first.domain) {
+        return None;
+    }
+    let holds = |state: &BoolOrStr| inputs.iter().any(|r| r.nullable == *state);
+    let (never, may) = (BoolOrStr::Bool(false), BoolOrStr::Bool(true));
+    let unknown = BoolOrStr::Str("unknown".to_owned());
+    Some(match kind {
+        SetOperationKind::Except => first.nullable.clone(),
+        SetOperationKind::Intersect if holds(&never) => never,
+        _ if holds(&unknown) => unknown,
+        _ if holds(&may) => may,
+        _ => never,
+    })
+}
+
 // The historical oracle supplied a whole-query pairing bit even for invalid
 // low-level inputs. Re-evaluate the affected domains independently of that bit.
 fn mysql_aggregate_expected(
@@ -234,7 +263,73 @@ fn mysql_aggregate_expected(
             )
             && value.domain.get("kind") == Some(&s("bool01"))
     };
+    let float =
+        |index: &Value| *index != Value::Null && get(index).is_some_and(|r| r.tag == "Float");
     match law {
+        // MySQL groups the rows of a set with a Float column by one key of both zeros.
+        "set_column_realization" => {
+            let refused = blocked("set_row_types_not_admitted");
+            let inputs: Vec<&Realization> =
+                items(&args[3]).iter().map(get).collect::<Option<_>>()?;
+            if !float_in_sets(inputs[0]) || *old != Value::Array(vec![Value::Null, refused]) {
+                return None;
+            }
+            let mismatch = |detail| {
+                Some(Value::Array(vec![
+                    Value::Null,
+                    Value::Array(vec![s("PIE-B1002"), s(detail)]),
+                ]))
+            };
+            let Some(state) = float_set(set_kind(&args[0]), &inputs) else {
+                return mismatch("set_column_storage_mismatch");
+            };
+            if state != nullable(&args[2]) {
+                return mismatch("internal_set_column_nullability_drift");
+            }
+            if items(&args[4]).iter().any(|reason| *reason != Value::Null) {
+                return None;
+            }
+            let (storage, domain) = (inputs[0].storage.clone(), inputs[0].domain.clone());
+            let column = Realization::new("Float", storage, state, domain, None);
+            Some(Value::Array(vec![encode(Some(&column)), Value::Null]))
+        }
+        // MySQL has Float totals, which the earlier oracle refused there.
+        "argument_cast" | "result_cast"
+            if args[0] == s("mysql")
+                && matches!(text(&args[1]).as_str(), "sum" | "filtered_sum" | "avg")
+                && float(&args[2]) =>
+        {
+            Some(Value::Null)
+        }
+        "result_realization"
+            if args[0] == s("mysql")
+                && matches!(text(&args[1]).as_str(), "sum" | "avg")
+                && float(&args[2]) =>
+        {
+            let total = Realization::new(
+                "Float",
+                [("kind".into(), s("my_double"))].into_iter().collect(),
+                nullable(&Value::Bool(true)),
+                [
+                    ("kind".into(), s("finite_float")),
+                    ("format".into(), s("binary64")),
+                ]
+                .into_iter()
+                .collect(),
+                None,
+            );
+            let retained = args[3] == Value::Array(vec![s("Float"), Value::Bool(true)]);
+            retained.then(|| Value::Array(vec![encode(Some(&total)), Value::Null]))
+        }
+        "window_aggregate_casts"
+            if args[0] == s("mysql")
+                && matches!(text(&args[1]).as_str(), "sum" | "avg")
+                && items(&args[2])
+                    .first()
+                    .is_some_and(|argument| float(&items(argument)[1])) =>
+        {
+            Some(Value::Array(vec![Value::Null, Value::Null]))
+        }
         // The old oracle refused a field of unknown nullability, such as a computed test, in a
         // JOIN whose condition admits none of its NULLs.
         "resolved_port_realization"
@@ -242,7 +337,10 @@ fn mysql_aggregate_expected(
                 && args[3] == Value::Bool(true)
                 && args[4] == Value::Bool(true)
                 && items(old)[1]
-                    == Value::Array(vec![s("PIE-B1002"), s("join_output_nullability_drift")]) =>
+                    == Value::Array(vec![
+                        s("PIE-B1002"),
+                        s("internal_join_output_nullability_drift"),
+                    ]) =>
         {
             let carrier = get(&args[2])?;
             let (storage, domain) = (carrier.storage.clone(), carrier.domain.clone());
@@ -562,7 +660,7 @@ fn aggregation_laws_match_the_oracle() {
             }
             "signature_arity" => Value::Bool(agg::signature_arity(&text(&args[0]), int(&args[1]))),
             "aggregate_evidence" => Value::Array(
-                agg::aggregate_evidence(&text(&args[0]), opt_text(&args[1]).as_deref())
+                agg::aggregate_evidence("mysql", &text(&args[0]), opt_text(&args[1]).as_deref())
                     .iter()
                     .map(|e| s(e))
                     .collect(),
@@ -790,10 +888,14 @@ fn aggregation_laws_match_the_oracle() {
                 Value::Array(vec![opt_str(a), opt_str(r)])
             }
             "window_aggregate_evidence" => Value::Array(
-                win::aggregate_evidence(&text(&args[0]), &window_arguments(&args[1], &catalog))
-                    .iter()
-                    .map(|e| s(e))
-                    .collect(),
+                win::aggregate_evidence(
+                    "mysql",
+                    &text(&args[0]),
+                    &window_arguments(&args[1], &catalog),
+                )
+                .iter()
+                .map(|e| s(e))
+                .collect(),
             ),
             other => panic!("unknown fn {other}"),
         }));
@@ -806,4 +908,21 @@ fn aggregation_laws_match_the_oracle() {
         cases += 1;
     }
     assert!(cases > 80_000, "{cases}");
+}
+
+/// The recorded evidence is one for both databases. PostgreSQL's average of Float has one more:
+/// its `/` fails when a mean that is not zero rounds to zero.
+#[test]
+fn a_postgres_float_average_can_underflow() {
+    let evidence = |family, function| agg::aggregate_evidence(family, function, Some("Float"));
+    let overflow = "target_checked_binary64_overflow";
+    let both = [overflow, "target_checked_binary64_underflow"];
+    assert_eq!(evidence("postgres", "avg"), both);
+    for (family, function) in [("postgres", "sum"), ("mysql", "sum"), ("mysql", "avg")] {
+        assert_eq!(
+            evidence(family, function),
+            [overflow],
+            "{family} {function}"
+        );
+    }
 }

@@ -494,6 +494,26 @@ pub fn joined_expression_refused(
         && !nullsafe.contains(expression.r#ref())
 }
 
+/// The word of an expression the emitter refuses, by the clause it stands in.
+pub fn site_word(expression: &ProjectSQLExpression) -> &'static str {
+    use pietto_plan::_project::project_sql_plan_expressions::{
+        ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
+    };
+    let site = expression.site();
+    let joined = matches!(site, Site::ProjectSQLJoinedSite(_));
+    match site.role() {
+        Role::Match => "join_on_expression_not_admitted",
+        Role::Where if joined => "join_where_predicate_not_admitted",
+        Role::Where => "where_predicate_not_admitted",
+        Role::Let if joined => "joined_let_expression_not_admitted",
+        Role::Let => "let_expression_not_admitted",
+        Role::Select => "select_expression_not_admitted",
+        Role::AggregateArgument => "aggregate_argument_not_admitted",
+        Role::Satisfying => "group_test_not_admitted",
+        Role::Qualify => "qualify_predicate_not_admitted",
+    }
+}
+
 /// The way past the form `expression` that `joined_expression_refused` refuses, by where it stands;
 /// `refused` holds every such form of the statement. Each way keeps the rows of the source as
 /// written, and docs/project-package.md shows it. PostgreSQL and MySQL only.
@@ -565,10 +585,10 @@ pub fn refused_form_way(
         });
     }
     if typed {
-        return named_way("PIE-B1003", "comparison_type_pair_not_admitted", family);
+        return named_way("PIE-B1003", "comparison_types_not_admitted", family);
     }
     // The comparisons write an operand twice, which a relation read does not allow
-    // (`mysql_stored_relation_read_twice`, PIE-S2370).
+    // (`relation_read_limit_exceeded`, PIE-S2370).
     let mut below: HashMap<&Arc<Ref>, Vec<&Arc<Ref>>> = HashMap::new();
     for operand in &plan.operands {
         below
@@ -621,7 +641,7 @@ pub fn refused_form_way(
                  x != 2)`",
             ),
         };
-        // `resolved_comparison_realization`: PIE-B1005 `decimal_comparison_parameter_conflict`.
+        // `resolved_comparison_realization`: PIE-B1005 `decimal_comparison_parameters_conflict`.
         let scales = if first == Some("Decimal") {
             format!(
                 " No project compares Decimals of two precisions or scales: there, {SINGLE_FILE}."
@@ -732,10 +752,10 @@ pub fn refused_full_way(
     family: &str,
     typed: bool,
 ) -> String {
-    // MySQL admits no conditional over a Date (`conditional_realization_not_admitted`).
+    // MySQL admits no conditional over a Date (`conditional_not_admitted`).
     let (fields, key) = if family == "mysql" {
         (
-            "fields of its two sides that have one type other than Float",
+            "fields of its two sides that have one type other than Float and are no `TEXT` columns",
             "the key of that side, unless it is a Date",
         )
     } else {
@@ -818,13 +838,16 @@ pub fn staged_sum(ast: &Ast, plan: &ProjectSQLPlan, family: &str) -> String {
     let has = |function: &str| {
         family == "mysql"
             && plan.aggregates.iter().any(|a| {
+                // The total of a Float needs no proof.
                 grouping::function_name(ast, &a.source).is_some_and(|name| name == function)
+                    && (a.arguments.first())
+                        .and_then(|read| plan.expressions.get(read.position as usize))
+                        .is_some_and(|read| read.value_type().resolved_type.name == "Int")
             })
     };
     let mut text = String::new();
     if has("sum") {
-        text +=
-            " On MySQL a `sum(qty)` that then reads an earlier query is written `sum(qty * 1)`.";
+        text += " On MySQL a `sum(qty)` of an Int that then reads an earlier query is written `sum(qty * 1)`.";
     }
     if has("filtered_sum") {
         text += &format!(" On MySQL write {MYSQL_CONDITIONAL_SUM}.");

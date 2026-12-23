@@ -111,7 +111,6 @@ def test_the_review_names_what_the_catalog_does_not_prove(tmp_path: Path):
     for item in [
         ("source_collation_mismatch", "edge", "d"),
         ("source_null_unproven", "edge", "d"),
-        ("source_column_unrepresentable", "edge", "v"),
         ("source_column_type_mismatch", "edge", "i4"),
         ("source_null_unproven", "edge", "nv"),
         ("source_column_missing", "edge", "gone"),
@@ -126,7 +125,7 @@ def test_the_review_names_what_the_catalog_does_not_prove(tmp_path: Path):
     ]
     assert keys == ["no valid key of the catalog proves edge_k"]
     fields = run.json["contract"]["sources"][0]["fields"]
-    assert [f["name"] for f in fields] == ["id", "t", "d", "nv", "k", "ts6"]
+    assert [f["name"] for f in fields] == ["id", "t", "d", "v", "nv", "k", "ts6"]
     assert fields[-1]["representation"]["storage"] == {
         "kind": "pg_timestamp",
         "fractional_seconds": 6,
@@ -137,6 +136,39 @@ def test_the_review_names_what_the_catalog_does_not_prove(tmp_path: Path):
     # The relation's unmapped columns are listed once, on the first missing column.
     assert first["related"][:2] == ["p", "ch"]
     assert second["related"] == []
+
+
+@pytest.mark.parametrize(
+    "dialect, storages",
+    [
+        (
+            "postgres",
+            {
+                "v": {"kind": "pg_varchar", "length": 10},
+                "ch": {"kind": "pg_char", "length": 5},
+            },
+        ),
+        (
+            "mysql",
+            {
+                "c": {"kind": "my_char", "length": 3},
+                "tx": {"kind": "my_text", "length": 65535},
+            },
+        ),
+    ],
+)
+def test_a_text_column_is_drafted_with_its_own_type_and_checks_clean(
+    tmp_path: Path, dialect: str, storages: dict
+):
+    fields = "".join(f"    {name}: Text | None\n" for name in storages)
+    text = f'shape Edge:\n{fields}\nsource edge: Edge = {dialect}.table("extra.edge")\n'
+    root = cli.project(tmp_path, {"main.pietto": text})
+    snapshot = contract.write_snapshot(tmp_path, dialect)
+    run = contract.draft(root, dialect, "--from", snapshot, "--write")
+    found = run.json["contract"]["sources"][0]["fields"]
+    assert {f["name"]: f["representation"]["storage"] for f in found} == storages
+    checked = contract.check(root, snapshot, "--format", "json").json["findings"]
+    assert {i["detail"] for i in checked} <= {"source_collation_mismatch"}
 
 
 def test_unmapped_columns_are_listed_once_per_relation(tmp_path: Path):

@@ -884,13 +884,20 @@ pub fn result_realization(
         );
     }
     if matches!(function, "sum" | "avg") && float_argument(argument) {
-        if family != "postgres" || tag != "Float" || !is_true {
+        if !float_total_argument(family, argument) || tag != "Float" || !is_true {
             return refuse(
                 "PIE-B1002",
                 format!("internal_{function}_result_logical_type_or_argument_drift"),
             );
         }
-        return (float8("pg_float8"), None);
+        return (
+            float8(if family == "postgres" {
+                "pg_float8"
+            } else {
+                "my_double"
+            }),
+            None,
+        );
     }
     if function == "sum" {
         if (family == "postgres" || family == "mysql" && !window)
@@ -1029,6 +1036,11 @@ pub fn rendered_direction(function: &str, direction: &str) -> (String, String) {
 /// `argument` is the argument node's realization, or None.
 pub fn float_argument(argument: Option<&Realization>) -> bool {
     argument.is_some_and(|argument| argument.tag == "Float")
+}
+
+/// Whether the database has a `float_total` of the argument.
+fn float_total_argument(family: &str, argument: Option<&Realization>) -> bool {
+    matches!(family, "postgres" | "mysql") && float_argument(argument)
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:1129`
@@ -1579,7 +1591,10 @@ pub fn resolved_argument_problem(
         return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
     }
     if matches!(function, "sum" | "avg") && tag == "Float" {
-        if family == "postgres" && rows::float_carrier(realization, Some(family), false) {
+        if rows::extended_expressions(family)
+            && rows::float_carrier(realization, Some(family), false)
+            && !(family == "mysql" && realization.binding)
+        {
             return None;
         }
         return problem("PIE-B1004", "float_aggregate_range_proof_missing");
@@ -1649,7 +1664,7 @@ pub fn argument_cast(
     if !matches!(function, "avg" | "sum") {
         return None;
     }
-    if family == "postgres" && float_argument(argument) {
+    if float_total_argument(family, argument) {
         return None;
     }
     let Some(realization) = argument else {
@@ -1706,7 +1721,7 @@ pub fn result_cast(
     } else {
         function
     };
-    if function != "sum" || family == "postgres" && float_argument(argument) {
+    if function != "sum" || float_total_argument(family, argument) {
         return None;
     }
     if family == "mysql" && argument.is_some_and(rows::mysql_s03_operand) {
@@ -1764,13 +1779,81 @@ pub fn mysql_sum_guarded(ast: &Ast, family: &str, column: &AggregateValueColumn)
             .is_some_and(|argument| rows::realization_of(ast, argument, family).tag == "Int")
 }
 
+/// One part of a Float total's SQL: a token, or a call over its argument.
+pub enum TotalPart {
+    /// A token's role and text.
+    Syntax(&'static str, &'static str),
+    Sum,
+    /// SUM of the halves of the argument.
+    Halves,
+    Count,
+}
+
+/// The SQL of a Float `sum` or `avg`, grouped or over a window. Adding zero drops the sign that
+/// PostgreSQL, and a temporary table of MySQL, keeps of a sum of negative zeros, and SUM / COUNT
+/// has no sum of squares to overflow, as PostgreSQL's AVG has. MySQL raises no error when a
+/// DOUBLE SUM overflows: the client gets 0.0, and a temporary table or a window keeps the largest
+/// DOUBLE. The sum of the halves is in range when the sum is; doubled, it is that sum, or error
+/// 1690 past the largest DOUBLE, whatever stored it. A half loses the last bit of a subnormal
+/// value, so a sum below 1e300, which no overflow gives, is read as it is.
+pub fn float_total(family: &str, function: &str) -> &'static [TotalPart] {
+    use TotalPart::{Count, Halves, Sum, Syntax};
+    match (family, function) {
+        ("postgres", "sum") => &[Sum, Syntax("total_zero", " + 0.0")],
+        ("postgres", _) => &[
+            Syntax("mean_open", "("),
+            Sum,
+            Syntax("total_zero", " + 0.0"),
+            Syntax("mean_close", ")"),
+            Syntax("mean_divide", " / "),
+            Count,
+        ],
+        (_, "sum") => &[
+            Syntax("total_guard_open", "CASE WHEN ABS("),
+            Sum,
+            Syntax("total_guard_small", ") < 1e300 THEN "),
+            Sum,
+            Syntax("total_guard_else", " + 0e0 ELSE "),
+            Halves,
+            Syntax("total_guard_close", " * 2e0 END"),
+        ],
+        _ => &[
+            Syntax("total_guard_open", "CASE WHEN ABS("),
+            Sum,
+            Syntax("total_guard_small", ") < 1e300 THEN "),
+            Sum,
+            Syntax("total_guard_else", " + 0e0 ELSE "),
+            Halves,
+            Syntax("total_guard_close", " * 2e0 END"),
+            Syntax("mean_divide", " / "),
+            Count,
+        ],
+    }
+}
+
+/// Whether a value column is a `float_total`.
+pub fn totals_float(ast: &Ast, family: &str, column: &AggregateValueColumn) -> bool {
+    matches!(column.function.as_str(), "sum" | "avg")
+        && column
+            .argument
+            .as_ref()
+            .is_some_and(|argument| rows::realization_of(ast, argument, family).tag == "Float")
+}
+
 /// py: `_project/project_sql_emission_aggregation.py:1725`
-pub fn aggregate_evidence(function: &str, argument_tag: Option<&str>) -> Vec<String> {
+pub fn aggregate_evidence(family: &str, function: &str, argument_tag: Option<&str>) -> Vec<String> {
     if matches!(function, "sum" | "filtered_sum") && argument_tag == Some("Int") {
         return vec![rows::TARGET_CHECKED_SIGNED64.to_owned()];
     }
     if function == "sum" && argument_tag == Some("Decimal") {
         return vec![rows::TARGET_CHECKED_DECIMAL.to_owned()];
+    }
+    if family == "postgres" && function == "avg" && argument_tag == Some("Float") {
+        // Its `/` fails too when a mean that is not zero rounds to zero.
+        return vec![
+            rows::TARGET_CHECKED_BINARY64.to_owned(),
+            rows::TARGET_CHECKED_BINARY64_UNDERFLOW.to_owned(),
+        ];
     }
     if (matches!(function, "sum" | "avg") || SPREAD_FUNCTIONS.contains(&function))
         && argument_tag == Some("Float")
@@ -3405,6 +3488,13 @@ pub fn build_stage(
             let place = location.clone();
             Err(hinted_problem(code, detail, &value.r#ref, place, way))
         };
+        // A function without a rule is refused at its call.
+        let unsupported = |function: Option<&str>| {
+            let (code, detail) = unsupported_function(function);
+            let call = plan_aggregation::aggregate_call(ast, &value.source);
+            let location = Some(ast.get(call).span.clone());
+            Err(problem(&code, &detail, &value.r#ref, location))
+        };
         let arguments = plan_aggregation::arguments(ast, &value.source)
             .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
         if function.as_deref() == Some("count_distinct") && arguments.len() > 1 {
@@ -3414,8 +3504,7 @@ pub fn build_stage(
             .clone()
             .filter(|f| SPELLING.iter().any(|(name, _)| name == f))
         else {
-            let (code, detail) = unsupported_function(function.as_deref());
-            return fail(&code, &detail);
+            return unsupported(function.as_deref());
         };
         let function = function.as_str();
         let ordered = &ast
@@ -3450,8 +3539,7 @@ pub fn build_stage(
             extra_arguments = realized.collect();
         } else if function == "string_agg" {
             if family != "postgres" {
-                let (code, detail) = unsupported_function(Some(function));
-                return fail(&code, &detail);
+                return unsupported(Some(function));
             }
             let mut realized = Vec::new();
             for argument_ref in &value.arguments {

@@ -16,7 +16,9 @@ use pietto_emit::_project::project_sql_emission_inspection::{
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput, NATIVE_KINDS};
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
-use pietto_emit::_project::project_sql_emission_rows::{Realization, RowValue, StageColumn};
+use pietto_emit::_project::project_sql_emission_rows::{
+    Realization, RowValue, StageColumn, char_column,
+};
 use pietto_emit::_project::project_sql_emission_sets::{SetBody, SetColumn};
 use pietto_emit::py::{
     BoolOrStr, ResultColumnOrResultGroupColumn as ResultCol,
@@ -155,6 +157,16 @@ fn not(value: Arc<Expr>) -> Arc<Expr> {
 
 fn cast_integer(value: Arc<Expr>) -> Arc<Expr> {
     unary("cast_integer", value)
+}
+
+/// A source column as its CTE reads it: a `char(n)` as text.
+fn source_column(source: &BoundSource, alias: &str, column: &str) -> Arc<Expr> {
+    let read = r#ref(alias, column);
+    if char_column(source, column) {
+        unary("cast_text", read)
+    } else {
+        read
+    }
 }
 
 fn original_scalar(value: RowValue, alias: &str) -> Arc<Expr> {
@@ -1211,7 +1223,9 @@ pub fn lower(
                 i64::MAX,
             ))
         }));
-        let mut columns = reads(&alias, &fields);
+        let mut columns: Vec<_> = (fields.iter())
+            .map(|n| (n.clone(), source_column(source, &alias, n)))
+            .collect();
         columns.push((key_names[0].clone(), cast_integer(integer(at))));
         columns.extend(
             (key_names[1..].iter())

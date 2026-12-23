@@ -16,7 +16,7 @@ use std::sync::Arc;
 use pietto_emit::_project::project_sql_emission_contract::BoundField;
 use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;
 use pietto_emit::_project::project_sql_emission_rows::{
-    Dict, Realization, field_realization, str_is,
+    Dict, Realization, declared_storage, field_realization, str_is,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_results::_project::project_arrow_result::{_value, Value};
@@ -138,6 +138,17 @@ fn family_of(artifact: &InspectionArtifact) -> String {
     }
 }
 
+/// Whether a source of this output's statement has a Text column of this declared storage kind.
+pub(crate) fn declares(output: &GeneralOutput, kind: &str) -> bool {
+    let sources = match &output.artifact {
+        InspectionArtifact::Project(a) => a.fields().map(|base| &base.request.sources),
+        InspectionArtifact::Compiled(a) => Some(&a.request.sources),
+    };
+    (sources.into_iter().flatten())
+        .flat_map(|source| &source.fields)
+        .any(|field| declared_storage(field).as_deref() == Some(kind))
+}
+
 /// py: `_project/project_execution_reader.py:38`
 pub fn bind_native_projection(
     request: &ExecutionRequest,
@@ -200,6 +211,8 @@ pub const CODES: &[(&str, i64)] = &[
     ("pg_bool", 16),
     ("pg_float8", 701),
     ("pg_text", 25),
+    ("pg_varchar", 1043),
+    ("pg_char", 1042),
     ("pg_bytea", 17),
     ("pg_json", 114),
     ("pg_jsonb", 3802),
@@ -216,6 +229,8 @@ pub const CODES: &[(&str, i64)] = &[
     ("my_double", 5),
     ("my_varchar", 253),
     ("my_utf8mb4_text", 253),
+    ("my_char", 254),
+    ("my_text", 252),
     ("my_decimal", 246),
     ("my_date", 10),
     ("my_datetime", 12),
@@ -235,6 +250,8 @@ const MYSQL_COMPUTED_CODES: &[(&str, i64)] = &[
     ("my_bool01", 3),
     ("my_smallint", 3),
     ("my_int", 8),
+    // A value of CHAR columns alone.
+    ("my_varchar", 254),
 ];
 
 /// The Arrow type of each storage on postgres_adbc.
@@ -245,6 +262,8 @@ const ARROW_TYPES: &[(&str, &str)] = &[
     ("pg_bool", "bool"),
     ("pg_float8", "double"),
     ("pg_text", "string"),
+    ("pg_varchar", "string"),
+    ("pg_char", "string"),
     ("pg_bytea", "binary"),
     ("pg_json", "extension<arrow.json>"),
     ("pg_jsonb", "extension<arrow.json>"),
@@ -302,13 +321,28 @@ pub fn check_native_column(
     if !["postgres_rows", "postgres_adbc", "mysql_rows"].contains(&route) {
         return fail("EXECUTION_METADATA_ROUTE");
     }
-    let storage = str_of(&real.storage, "kind")?;
+    let mut storage = str_of(&real.storage, "kind")?;
+    // A Text column of a source has the type that its contract declares, except that Pietto's SQL
+    // reads `char(n)` of PostgreSQL as text.
+    let declared = (source_field.filter(|_| real.tag == "Text"))
+        .and_then(|field| declared_storage(field))
+        .filter(|kind| kind != "pg_char" || result.is_none());
+    // PostgreSQL gives varchar for some values computed from varchar columns alone.
+    let computed_varchar = source_field.is_none()
+        && storage == "pg_text"
+        && (result.as_ref()).is_some_and(|result| declares(result.output, "pg_varchar"));
+    if let Some(declared) = declared {
+        storage = declared;
+    }
     let nullable = match route {
         "postgres_rows" => {
             let NativeMeta::Postgres(meta) = meta else {
                 return attribute("name");
             };
-            if meta.name != label || Some(meta.type_code) != lookup(CODES, &storage) {
+            if meta.name != label
+                || (Some(meta.type_code) != lookup(CODES, &storage)
+                    && !(computed_varchar && meta.type_code == 1043))
+            {
                 return metadata_error();
             }
             if real.tag == "Decimal" {
@@ -327,6 +361,10 @@ pub fn check_native_column(
                 return metadata_error();
             };
             let mut expected = lookup(CODES, &storage);
+            // Recovery reads a CHAR column as text, which MySQL describes as VARCHAR.
+            if storage == "my_char" && result.is_some() && meta.type_code == 253 {
+                expected = Some(253);
+            }
             let text_blob = real.tag == "Text"
                 && ["my_varchar", "my_utf8mb4_text"].contains(&storage.as_str())
                 && (250..=252).contains(&meta.type_code);
@@ -372,9 +410,11 @@ pub fn check_native_column(
                 if text_blob {
                     // Text that may pass 512 characters is TEXT in a temporary table, and an
                     // expression that may pass 65,535 bytes is MEDIUMTEXT or LONGTEXT. MySQL
-                    // describes each with 16 bytes a character.
+                    // describes each with 16 bytes a character, and a value of TINYTEXT columns
+                    // with 16 for each of its 255 bytes.
+                    let tiny = meta.column_length == 16 * 255 && declares(output, "my_text");
                     if !blob_flags
-                        || meta.column_length <= 16 * 512
+                        || (meta.column_length <= 16 * 512 && !tiny)
                         || (meta.type_code != 252 && !expression)
                     {
                         return metadata_error();
@@ -395,7 +435,9 @@ pub fn check_native_column(
                     if int_of(real.storage.get("length"))? <= 512 {
                         return metadata_error();
                     }
-                } else if storage == "my_signed_int" && !fits(16)? {
+                } else if (storage == "my_signed_int" && !fits(16)?)
+                    || (storage == "my_varchar" && !declares(output, "my_char"))
+                {
                     return metadata_error();
                 }
                 expected = Some(meta.type_code);
@@ -438,7 +480,8 @@ pub fn check_native_column(
                     return metadata_error();
                 }
             }
-            if (real.tag == "Text" && meta.charset != 309)
+            // ENUM and SET have CHAR's type code and a flag of their own.
+            if (real.tag == "Text" && (meta.charset != 309 || meta.flags & (256 | 2048) != 0))
                 || (real.tag == "UUID" && (meta.charset != 63 || meta.column_length != 16))
             {
                 return metadata_error();
@@ -489,6 +532,9 @@ pub fn check_native_column(
                 return metadata_error();
             }
             let typename = match real.tag.as_str() {
+                "Text" if storage == "pg_varchar" => Some("varchar"),
+                "Text" if storage == "pg_char" => Some("bpchar"),
+                "Text" => Some("text"),
                 "Decimal" => Some("numeric"),
                 "UUID" => Some("uuid"),
                 "Date" => Some("date"),
@@ -506,7 +552,11 @@ pub fn check_native_column(
                     .iter()
                     .filter(|(k, _)| *k == key)
                     .map(|(_, v)| v);
-                if found.next() != Some(&hex(typename.as_bytes())) || found.next().is_some() {
+                let is = |found: Option<&String>, name: &str| found == Some(&hex(name.as_bytes()));
+                let first = found.next();
+                if !(is(first, typename) || computed_varchar && is(first, "varchar"))
+                    || found.next().is_some()
+                {
                     return metadata_error();
                 }
             }
@@ -671,7 +721,7 @@ pub fn _bind_output(
             Column::Nested(column) => {
                 let span = &metadata[position..position + 1 + column.children.len()];
                 position += span.len();
-                let (count, children) = _nested_observation(column, &family, span, stored)?;
+                let (count, children) = _nested_observation(output, column, &family, span, stored)?;
                 observations.push(Observed::Nested(count, children));
             }
             Column::Output(column) => {
@@ -710,20 +760,21 @@ pub fn _bind_output(
 /// column is checked by position against its exact alias, the count's int8 and its child's
 /// array OID.
 pub fn _nested_observation(
+    output: &GeneralOutput,
     column: &NestedOutputColumn,
     family: &str,
     metadata: &[Option<&NativeMeta>],
     stored: bool,
 ) -> Result<(ProducerObservation, Vec<ProducerObservation>), Raise> {
     let protocol =
-        |meta: Option<&NativeMeta>, alias: &str, oid: i64| -> Result<Option<bool>, Raise> {
+        |meta: Option<&NativeMeta>, alias: &str, oids: [i64; 2]| -> Result<Option<bool>, Raise> {
             if stored {
                 return Ok(None);
             }
             let Some(NativeMeta::Postgres(meta)) = meta else {
                 return attribute("name");
             };
-            if meta.name != alias || meta.type_code != oid {
+            if meta.name != alias || !oids.contains(&meta.type_code) {
                 return metadata_error();
             }
             Ok(meta.null_ok)
@@ -731,25 +782,29 @@ pub fn _nested_observation(
     let mut arrays = Vec::new();
     for child in &column.children {
         let real = child.realization.as_ref().expect("verified output");
-        match lookup(PG_ARRAYS, &str_of(&real.storage, "kind")?) {
-            Some(oid) => arrays.push(oid),
+        let declared = child.source_field.as_deref().and_then(declared_storage);
+        // `varchar[]` for the values of a varchar column, and for some computed from one.
+        arrays.push(match lookup(PG_ARRAYS, &str_of(&real.storage, "kind")?) {
+            Some(1009) if declared.is_none() && declares(output, "pg_varchar") => [1009, 1015],
+            Some(1009) if declared.as_deref() == Some("pg_varchar") => [1015; 2],
+            Some(oid) => [oid; 2],
             None => return fail("PRODUCER_UNSUPPORTED"),
-        }
+        });
     }
     let mut count = ProducerObservation::new(column.ordinal, &column.label, family, "pg_int8");
     count.lower = Some(0);
     count.upper = Some(MAX_CHILD_ROWS);
-    count.protocol_nullable = protocol(metadata[0], &column.aliases[0], 20)?;
+    count.protocol_nullable = protocol(metadata[0], &column.aliases[0], [20; 2])?;
     count.domain = "child_count".to_owned();
     let mut children = Vec::new();
-    for (((child, meta), alias), oid) in column
+    for (((child, meta), alias), oids) in column
         .children
         .iter()
         .zip(&metadata[1..])
         .zip(&column.aliases[1..])
         .zip(&arrays)
     {
-        let nullable = protocol(*meta, alias, *oid)?;
+        let nullable = protocol(*meta, alias, *oids)?;
         children.push(_observation(
             child,
             "postgres_rows",

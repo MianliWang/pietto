@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import re
 from pathlib import Path
 
 import pytest
 
+import _pietto_sql_emission as probe
 from _pietto_semantic_expressions import emitted_sql
 from pietto import cli
 
@@ -330,3 +333,33 @@ def test_postgres_distinct_precedes_order_and_limit() -> None:
         < distinct.index("ORDER BY")
         < distinct.index("LIMIT 2")
     )
+
+
+def test_a_char_column_is_read_as_text_without_its_padding(tmp_path: Path) -> None:
+    """PostgreSQL's `char(n)` ignores trailing spaces in `=` and pads its results; `varchar` and
+    `text` do neither, and an index on such a column serves the comparison as it is written."""
+    body = (
+        "    from rows\n"
+        '    where code == "ab" and code like "a%"\n'
+        "    select:\n        code\n        n = len(code)\n"
+    )
+
+    def sql(name: str, **storage: object) -> str:
+        _, data = probe.temporal_case(
+            tmp_path / name,
+            "postgres",
+            body,
+            fields=(("id", "Int", False), ("code", "Text", False)),
+            representations={"code": probe.text_column(**storage)},
+        )
+        document = json.loads(data)
+        assert document["status"] == "VERIFIED", document
+        return document["sql"]
+
+    text = sql("text", kind="pg_text")
+    assert sql("varchar", kind="pg_varchar", length=8) == text
+    assert sql("unbounded", kind="pg_varchar", length=None) == text
+    char = sql("char", kind="pg_char", length=8)
+    assert char.count('"code"') == text.count('"code"')
+    assert "CAST(" + '"s0"."code"' + " AS pg_catalog.text)" in char
+    assert char == re.sub(r'("\w+"\."code")', r"CAST(\1 AS pg_catalog.text)", text)

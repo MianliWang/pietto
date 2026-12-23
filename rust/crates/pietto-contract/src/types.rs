@@ -68,6 +68,16 @@ impl Logical {
     }
 }
 
+/// A Text storage that names its column's length.
+fn sized(kind: &'static str, length: i64) -> Vec<(Storage, Logical)> {
+    let length = Some(length);
+    let storage = Storage {
+        length,
+        ..Storage::plain(kind)
+    };
+    vec![(storage, Logical::Text)]
+}
+
 /// The largest Text length of a column whose type states none.
 #[must_use]
 pub fn unbounded_characters(dialect: &str) -> i64 {
@@ -138,6 +148,10 @@ pub fn storages(column: &Column) -> Vec<(Storage, Logical)> {
             20 => one("pg_int8", Logical::Int),
             16 => one("pg_bool", Logical::Bool),
             25 => one("pg_text", Logical::Text),
+            1043 if *typmod == -1 => one("pg_varchar", Logical::Text),
+            1043 if *typmod > 4 => sized("pg_varchar", typmod - 4),
+            // `bpchar` without a length is no `char(n)`.
+            1042 if *typmod > 4 => sized("pg_char", typmod - 4),
             701 => one("pg_float8", Logical::Float),
             1700 => numeric_typmod(*typmod)
                 .and_then(|(p, s)| decimal("pg_numeric", p, s, 65))
@@ -183,17 +197,25 @@ pub fn storages(column: &Column) -> Vec<(Storage, Logical)> {
                 "json" => one("my_json", Logical::Json),
                 "tinyblob" | "blob" | "mediumblob" | "longblob" => one("my_blob", Logical::Bytes),
                 "varchar" if character_set.as_deref() == Some("utf8mb4") => match max_characters {
-                    Some(n @ 1..=16383) => vec![(
-                        Storage {
-                            kind: "my_varchar",
-                            length: Some(*n),
-                            precision: None,
-                            scale: None,
-                        },
-                        Logical::Text,
-                    )],
+                    Some(n @ 1..=16383) => sized("my_varchar", *n),
                     _ => Vec::new(),
                 },
+                "char" if character_set.as_deref() == Some("utf8mb4") => match max_characters {
+                    Some(n @ 1..=255) => sized("my_char", *n),
+                    _ => Vec::new(),
+                },
+                // The length of these four is in bytes.
+                "tinytext" | "text" | "mediumtext" | "longtext"
+                    if character_set.as_deref() == Some("utf8mb4") =>
+                {
+                    let bytes = match data_type.as_str() {
+                        "tinytext" => 255,
+                        "text" => 65_535,
+                        "mediumtext" => 16_777_215,
+                        _ => 4_294_967_295,
+                    };
+                    sized("my_text", bytes)
+                }
                 "varbinary" => match max_characters {
                     Some(n @ 1..=65535) => vec![(
                         Storage {
@@ -308,10 +330,10 @@ mod tests {
         assert_eq!(pg(1114, 6), ["pg_timestamp Timestamp"]);
         assert!(pg(1114, -1).is_empty(), "timestamp without a precision");
         assert!(pg(1114, 0).is_empty(), "timestamp(0)");
-        assert!(
-            pg(1043, 14).is_empty(),
-            "varchar(10) has no storage kind yet"
-        );
+        assert_eq!(pg(1043, 14), ["pg_varchar(10) Text"]);
+        assert_eq!(pg(1043, -1), ["pg_varchar Text"]);
+        assert_eq!(pg(1042, 14), ["pg_char(10) Text"]);
+        assert!(pg(1042, -1).is_empty(), "bpchar without a length");
     }
 
     fn lite(declared: &str) -> Vec<(&'static str, String)> {
@@ -418,6 +440,11 @@ mod tests {
             ("mediumblob", 252),
             ("longblob", 252),
             ("varchar", 253),
+            ("char", 254),
+            ("tinytext", 252),
+            ("text", 252),
+            ("mediumtext", 252),
+            ("longtext", 252),
             ("varbinary", 253),
             ("binary", 254),
         ];

@@ -2400,13 +2400,22 @@ or a successful semantic check alone establishes none of those premises.
   lateral read or a derived table with LIMIT. The rows route takes the
   descriptions that MySQL 8.4.12 gives: `TINYINT`, `INT` or `BIGINT` for a
   computed `Bool`; `SMALLINT`, `INT` or `BIGINT` for a computed `Int` whose
-  compiled range fits; `TEXT` or a longer text type for `Text`; and `BLOB` for
+  compiled range fits; `TEXT` or a longer text type for `Text`, and `CHAR` for
+  `Text` computed from `CHAR(n)` columns; and `BLOB` for
   `Bytes` stored as `VARBINARY(n)` with `n` over 512. The Arrow type stays that of
   `pa.schema(result)`, and every value is checked against the compiled range
   or width. MySQL would compute the negation of a negative constant, such as
   `-(-7)`, in `DECIMAL`, which does not fail where the signed 64-bit operation
   overflows, so Pietto writes it as
   [`CAST(0 AS SIGNED) - x`](language.md#aggregates-and-grouping), a `BIGINT`.
+- On both PostgreSQL routes a `Text` result column that reads a source column
+  must have the type of its declared
+  [storage](project-package.md#text-storages): a `varchar` column declared
+  `pg_text` is refused with `PIE-R3005` (`EXECUTION_METADATA`). The catalog
+  tells a `char(n)` column, whatever the query does with it: one that is not
+  declared `pg_char`, or a `pg_char` field over another type or over no column,
+  is refused with `PIE-R2007` (`POSTGRES_SOURCE_COLUMN_TYPE`) before the
+  statement.
 - A `string_agg` result of PostgreSQL has no declared width. Only the limits
   bound it: a row that needs more than `batch_bytes` fails the attempt with
   `PIE-R3004`.

@@ -24,7 +24,7 @@ use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pyvalue::{PyInt, PyStr};
 
 use super::common::{catalog, values_artifact};
-use crate::forge::{bind, int, pg_access, prepare_bound, template};
+use crate::forge::{artifact, bind, emission, fixture, int, pg_access, prepare_bound, template};
 
 fn text(value: &str) -> PyValue {
     PyValue::Str(PyStr::from(value))
@@ -202,21 +202,24 @@ fn test_unqualified_read_paths_and_copied_native_forgeries() {
     }
 }
 
-/// tests/test_execution_postgres_source_assurance.py::test_date_source_requires_exact_builtin_io_even_beside_other_columns
-#[test]
-fn test_date_source_requires_exact_builtin_io_even_beside_other_columns() {
-    let (context, raw, original) = catalog();
-    let mut replies = original.clone();
-    let at = replies
-        .iter()
-        .position(|r| r.kind == "attributes")
-        .expect("attributes");
+/// `replies` with one more column of `public.items`, and the replies for its type. Synthetic
+/// catalog OIDs; names, signatures and closed native replies are checked here, while the PG
+/// campaign observes the actual catalog OIDs. `functions` are the type's input and output
+/// functions as `(name, arguments, output, volatility)`, from OID 60000.
+fn with_column(
+    replies: &[CatalogReply],
+    column: &str,
+    (oid, name): (i64, &str),
+    functions: [(&str, &str, i64, &str); 4],
+) -> Vec<CatalogReply> {
+    let mut replies = replies.to_vec();
+    let at = (replies.iter().position(|r| r.kind == "attributes")).expect("attributes");
     let attribute = replies[at].clone();
     let mut attributes = attribute.rows.clone();
     attributes.push(vec![
         int(2),
-        text("day"),
-        int(1082),
+        text(column),
+        int(oid),
         int(0),
         text(""),
         PyValue::None,
@@ -226,51 +229,58 @@ fn test_date_source_requires_exact_builtin_io_even_beside_other_columns() {
         native: native_rows(&attribute.native, attributes),
         ..attribute
     };
-    // Synthetic catalog OIDs; names, signatures and closed native replies are checked here,
-    // while the PG campaign observes the actual catalog OIDs.
-    let functions: [(i64, &str, &str, i64, &str); 4] = [
-        (60000, "date_in", "2275", 1082, "s"),
-        (60001, "date_out", "1082", 2275, "s"),
-        (60002, "date_recv", "2281", 1082, "i"),
-        (60003, "date_send", "1082", 17, "i"),
-    ];
     let mut type_row = vec![
-        int(1082),
+        int(oid),
         text("pg_catalog"),
-        text("date"),
+        text(name),
         text("b"),
         int(0),
         int(0),
     ];
-    type_row.extend(functions.iter().map(|f| int(f.0)));
+    type_row.extend((60000..60004).map(int));
     type_row.push(PyValue::Bool(false));
-    replies.push(reply("type", vec![int(1082)], vec![type_row]));
-    let function_row = |oid: i64, name: &str, arguments: &str, output: i64, volatility: &str| {
-        vec![
-            int(oid),
-            text("pg_catalog"),
-            text(name),
-            text("internal"),
-            text(name),
-            PyValue::None,
-            text(arguments),
-            int(output),
-            text(volatility),
-            PyValue::Bool(false),
-            text("f"),
-            PyValue::Bool(false),
-            PyValue::None,
-            int(0),
-            PyValue::Bool(false),
-        ]
-    };
-    for (oid, name, arguments, output, volatility) in functions {
+    replies.push(reply("type", vec![int(oid)], vec![type_row]));
+    for (oid, (name, arguments, output, volatility)) in (60000..).zip(functions) {
         replies.push(reply(
             "function",
             vec![int(oid)],
-            vec![function_row(oid, name, arguments, output, volatility)],
+            vec![vec![
+                int(oid),
+                text("pg_catalog"),
+                text(name),
+                text("internal"),
+                text(name),
+                PyValue::None,
+                text(arguments),
+                int(output),
+                text(volatility),
+                PyValue::Bool(false),
+                text("f"),
+                PyValue::Bool(false),
+                PyValue::None,
+                int(0),
+                PyValue::Bool(false),
+            ]],
         ));
     }
+    replies
+}
+
+/// tests/test_execution_postgres_source_assurance.py::test_date_source_requires_exact_builtin_io_even_beside_other_columns
+#[test]
+fn test_date_source_requires_exact_builtin_io_even_beside_other_columns() {
+    let (context, raw, original) = catalog();
+    let replies = with_column(
+        &original,
+        "day",
+        (1082, "date"),
+        [
+            ("date_in", "2275", 1082, "s"),
+            ("date_out", "1082", 2275, "s"),
+            ("date_recv", "2281", 1082, "i"),
+            ("date_send", "1082", 17, "i"),
+        ],
+    );
     let tagged = |paths: Vec<CatalogPath>| format!("{paths:?}");
     assert_eq!(
         tagged(verify(&replies, &context, &raw).expect("with a date column")),
@@ -291,6 +301,82 @@ fn test_date_source_requires_exact_builtin_io_even_beside_other_columns() {
         row[position] = value;
         damaged[index] = reply("function", damaged[index].arguments.clone(), vec![row]);
         assert_py_err!(verify(&damaged, &context, &raw), ["ExecutionError"]);
+    }
+}
+
+/// A field is a `pg_char` exactly where its column is a `char(n)`: the statement casts such a
+/// column to text, so neither its result nor a filter shows the type.
+#[test]
+fn a_char_field_needs_a_char_column() {
+    let (context, raw, original) = catalog();
+    let (source, contract, policy) = fixture("bag/postgres");
+    let columns = [
+        (
+            (25, "text"),
+            [
+                ("textin", "2275", 25, "i"),
+                ("textout", "25", 2275, "i"),
+                ("textrecv", "2281", 25, "s"),
+                ("textsend", "25", 17, "s"),
+            ],
+        ),
+        (
+            (1043, "varchar"),
+            [
+                ("varcharin", "2275 26 23", 1043, "i"),
+                ("varcharout", "1043", 2275, "i"),
+                ("varcharrecv", "2281 26 23", 1043, "s"),
+                ("varcharsend", "1043", 17, "s"),
+            ],
+        ),
+        (
+            (1042, "bpchar"),
+            [
+                ("bpcharin", "2275 26 23", 1042, "i"),
+                ("bpcharout", "1042", 2275, "i"),
+                ("bpcharrecv", "2281 26 23", 1042, "s"),
+                ("bpcharsend", "1042", 17, "s"),
+            ],
+        ),
+    ];
+    for storage in [
+        r#"{"kind":"pg_text"}"#,
+        r#"{"kind":"pg_varchar","length":64}"#,
+        r#"{"kind":"pg_char","length":64}"#,
+    ] {
+        let contract = contract.replace(r#"{"kind":"pg_text"}"#, storage);
+        let contract = contract.replace("phase66 source é", "items");
+        let sources = artifact(&emission(&source, &contract, policy))
+            .fields()
+            .sources()
+            .to_vec();
+        let column = &sources[0].fields[2].column;
+        let qualify = |replies: &[CatalogReply]| {
+            verify_catalog(
+                &[("public".to_owned(), "items".to_owned())],
+                &[int(50000)],
+                replies,
+                &context,
+                &strings(&["public", "pg_catalog"]),
+                Some(&raw),
+                &sources,
+            )
+        };
+        let char = storage.contains("pg_char");
+        for (typ, functions) in columns {
+            let qualified = qualify(&with_column(&original, column, typ, functions));
+            if char == (typ.1 == "bpchar") {
+                qualified.unwrap_or_else(|e| panic!("{storage} {typ:?}: {e:?}"));
+            } else {
+                assert_py_err!(
+                    qualified,
+                    ["ExecutionError"],
+                    "^POSTGRES_SOURCE_COLUMN_TYPE$"
+                );
+            }
+        }
+        // A missing column is the server's refusal, but nothing shows it for a cast.
+        assert_eq!(qualify(&original).is_err(), char, "{storage}");
     }
 }
 

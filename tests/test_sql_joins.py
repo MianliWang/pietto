@@ -569,6 +569,14 @@ table rest:
     except distinct:
         from lhs
         from rhs
+table left_part:
+    from lhs
+    select id, part = Float(id)
+table right_part:
+    from rhs
+    select id, part = Float(id)
+table common_part:
+    intersect distinct left_part, right_part
 table bumped:
     from rhs
     select id, key, seen = any(o.key == rhs.id and o.id > 1 for o in rhs)
@@ -591,12 +599,12 @@ _TWICE = {
     "limit": (
         _FULL.format(a="x", table="limited", key="id")
         + "    select a = lhs.id, b = x.key",
-        ("mysql_stored_relation_read_twice", "limited"),
+        ("relation_read_limit_exceeded", "limited"),
     ),
     "numbered": (
         _FULL.format(a="n", table="numbered", key="id")
         + "    select a = lhs.id, b = n.row",
-        ("mysql_stored_relation_read_twice", "numbered"),
+        ("relation_read_limit_exceeded", "numbered"),
     ),
     "distinct": (
         _FULL.format(a="o", table="once", key="id")
@@ -646,22 +654,27 @@ _TWICE = {
         _FULL.format(a="t", table="totals", key="key")
         + "    let u = totals\n    left join u on u.key == lhs.key\n"
         "    select a = lhs.id, b = t.n, c = u.n",
-        ("mysql_stored_relation_read_twice", "totals"),
+        ("relation_read_limit_exceeded", "totals"),
     ),
     "intersect": (
         _FULL.format(a="c", table="common", key="id")
         + "    select a = lhs.id, b = c.key",
-        ("mysql_stored_relation_read_twice", "common"),
+        ("relation_read_limit_exceeded", "common"),
     ),
     "except": (
         _FULL.format(a="e", table="rest", key="id")
         + "    select a = lhs.id, b = e.key",
-        ("mysql_stored_relation_read_twice", "rest"),
+        ("relation_read_limit_exceeded", "rest"),
+    ),
+    "float intersect": (
+        _FULL.format(a="c", table="common_part", key="id")
+        + "    select a = lhs.id, b = c.part",
+        "copied",
     ),
     "parameter": (
         _FULL.format(a="b", table="bumped", key="id")
         + "    select a = lhs.id, b = b.seen",
-        ("mysql_stored_relation_read_twice", "bumped"),
+        ("relation_read_limit_exceeded", "bumped"),
         "bind_safe_literals",
     ),
     "literal": (
@@ -671,7 +684,7 @@ _TWICE = {
     ),
     "operands": (
         "union all:\n        from limited\n        from limited\n        from limited",
-        ("mysql_stored_relation_read_twice", "limited"),
+        ("relation_read_limit_exceeded", "limited"),
     ),
     "aggregate": (
         _FULL.format(a="o", table="overall", key="n")
@@ -700,8 +713,8 @@ def test_mysql_copies_a_stored_relation_that_a_statement_reads_twice(
     rows of its second read once that table leaves memory, so each of two reads reads a
     copy of the relation's SQL, which MySQL computes apart; the definition stays, read
     nowhere. A third read, a relation that picks among tied rows (a limit or a window
-    over the order of tied rows), which two copies could pick differently, an INTERSECT
-    or EXCEPT, or a copy that would repeat a parameter is refused at the first JOIN
+    over the order of tied rows), which two copies could pick differently, MySQL's own
+    INTERSECT or EXCEPT, or a copy that would repeat a parameter is refused at the first JOIN
     that reads it, with the relation's own declaration beside it, or at that
     declaration."""
     query, expected, *policy = _TWICE[shape]
@@ -851,10 +864,7 @@ def test_the_two_level_route_counts_per_key_then_sums_on_postgresql_only(
         assert [
             (item["code"], item["subject"]["detail"], item["location"]["line"])
             for item in doc["blockers"]
-        ] == [
-            ("PIE-B1004", "sum_int_aggregate_range_proof_missing", line)
-            for line in (23, 24)
-        ]
+        ] == [("PIE-B1004", "sum_range_proof_missing", line) for line in (23, 24)]
         # The checked form that each hint names emits over the counted rows.
         for item in doc["blockers"]:
             assert "Write `sum(qty)` as `sum(qty * 1)`, " in item["suggestion"]
@@ -930,7 +940,8 @@ _HINT_BACK_SHOWN = (
     f"{_HINT_BACK_TEXT} docs/project-package.md#a-form-beside-a-join shows it."
 )
 _HINT_SUM_TEXT = (
-    " On MySQL a `sum(qty)` that then reads an earlier query is written `sum(qty * 1)`."
+    " On MySQL a `sum(qty)` of an Int that then reads an earlier query is written"
+    " `sum(qty * 1)`."
 )
 # The types that no project takes in such a form, such as Decimals of two scales.
 _HINT_ELSE = f" If it is refused there too, {probe.SINGLE_FILE}."
@@ -1044,6 +1055,20 @@ _FORM_HINTS = {
         "    select k, n = sum(id * 1)\n",
         {"postgres": "", "mysql": _HINT_SUM_TEXT},
     ),
+    # The total of a Float needs no proof on MySQL.
+    "where, sum of a Float": (
+        "table parts:\n    from rhs\n    select id, key, part = Float(id)\n"
+        + _HINT_FROM.format("parts")
+        + "    left join r on r.id == lhs.id\n    where coalesce(r.key, 0) == 1\n"
+        "    group by lhs.key\n    select k = lhs.key, n = sum(r.part)\n",
+        "table parts:\n    from rhs\n    select id, key, part = Float(id)\n"
+        "table joined:\n    from lhs\n    let r = parts\n"
+        "    left join r on r.id == lhs.id\n"
+        "    select k = lhs.key, part = r.part, key = r.key\n"
+        "query result:\n    from joined\n    where coalesce(key, 0) == 1\n    group by k\n"
+        "    select k, n = sum(part)\n",
+        "",
+    ),
     "aggregate": (
         f"table joined:\n{_HINT_ROWS}    select a = lhs.id, k = r.key\n"
         "query result:\n    from joined\n    group by a\n"
@@ -1148,6 +1173,16 @@ _FORM_HINTS = {
         _HINT_BACK_SHOWN,
     ),
 }
+# The detail word of a refused form, by the clause that the first word of a case names.
+_FORM_WORDS = {
+    "on": "join_on_expression_not_admitted",
+    "filter": "join_on_expression_not_admitted",
+    "full": "join_on_expression_not_admitted",
+    "where": "join_where_predicate_not_admitted",
+    "let": "joined_let_expression_not_admitted",
+    "aggregate": "aggregate_argument_not_admitted",
+    "qualify": "qualify_predicate_not_admitted",
+}
 # Three forms that comparisons replace where they stand, as their hints say.
 _IN_PLACE = {
     "chain": (
@@ -1191,15 +1226,13 @@ def test_a_form_that_a_join_statement_refuses_emits_by_the_named_way(tmp_path, t
         source = {"main.pietto": header + body}
         return public(emit(tmp_path / name, target, source, policy=policy))
 
-    form = "join_shape_not_admitted_in_slice7"
     for place, (refused, way, last) in _FORM_HINTS.items():
         # MySQL emits no `collect`.
         if (target, place) == ("mysql", "where, collected"):
             continue
-        blockers = emitted(place, refused)["blockers"]
-        assert blockers[-1]["subject"]["detail"] == form, place
-        # The `match_condition` blocker of the same `on` has the same way past it.
-        (hint,) = {blocker["suggestion"] for blocker in blockers}
+        (blocker,) = emitted(place, refused)["blockers"]
+        assert blocker["subject"]["detail"] == _FORM_WORDS[re.split("[ ,]", place)[0]]
+        hint = blocker["suggestion"]
         last = last[target] if type(last) is dict else last
         for text in (_HINT_BACK_TEXT, _HINT_SUM_TEXT, probe.BESIDE_ANY):
             assert (text in hint) == (text in last), (place, hint)
@@ -1212,12 +1245,12 @@ def test_a_form_that_a_join_statement_refuses_emits_by_the_named_way(tmp_path, t
             # An aggregate takes a scalar call.
             if (name, place) == ("same_value", "aggregate"):
                 continue
-            blockers = emitted(f"{name}, {place}", body.format(refused))["blockers"]
-            assert blockers[-1]["subject"]["detail"] == form, (name, place)
-            assert {blocker["suggestion"] for blocker in blockers} == {
+            (blocker,) = emitted(f"{name}, {place}", body.format(refused))["blockers"]
+            assert blocker["subject"]["detail"] == _FORM_WORDS[place], (name, place)
+            assert blocker["suggestion"] == (
                 "A project statement with a JOIN does not admit"
                 f" {tests}, which gives the same rows."
-            }, (name, place)
+            ), (name, place)
             outcome = emitted(f"{name}, {place}, way", body.format(way))
             assert outcome["status"] == "VERIFIED", (name, place, outcome["blockers"])
 
@@ -1411,7 +1444,7 @@ _FULL_FIELDS = {
         "the key of that side",
     ),
     "mysql": (
-        "fields of its two sides that have one type other than Float",
+        "fields of its two sides that have one type other than Float and are no `TEXT` columns",
         "the key of that side, unless it is a Date",
     ),
 }
@@ -1420,22 +1453,23 @@ _FULL_FIELDS = {
 @pytest.mark.parametrize("target", TARGETS)
 def test_a_full_join_on_another_condition_emits_as_a_union(tmp_path, target):
     """The LEFT JOIN on the condition, then the rows of the joined side without a match."""
-    form = "join_shape_not_admitted_in_slice7"
+    form = "join_on_expression_not_admitted"
     fields, key, mysql = {
         "postgres": (*_FULL_FIELDS["postgres"], None),
-        "mysql": (*_FULL_FIELDS["mysql"], "mysql_full_join_approved_non_support"),
+        "mysql": (*_FULL_FIELDS["mysql"], "full_join_not_admitted"),
     }[target]
-    for detail, on in {
-        "full_join_condition_uses_or": "{0}.id == {1}.id or {0}.key == {1}.key",
-        "full_join_condition_not_an_equality": "{0}.key < {1}.id",
-        "full_join_condition_not_an_equality_tree": "True",
-        "full_join_equality_within_one_input": "{1}.id == {1}.key",
-        form: "{0}.id == {1}.id and {1}.key in (1, 2)",
+    tree = "full_join_condition_not_admitted"
+    for name, (detail, on) in {
+        "or": (tree, "{0}.id == {1}.id or {0}.key == {1}.key"),
+        "less": (tree, "{0}.key < {1}.id"),
+        "literal": (tree, "True"),
+        "one input": ("full_join_equality_not_admitted", "{1}.id == {1}.key"),
+        "form": (form, "{0}.id == {1}.id and {1}.key in (1, 2)"),
     }.items():
 
-        def emitted(name, body):
+        def emitted(case, body):
             source = {"main.pietto": _PROVED_HEADER.format(target=target) + body}
-            return public(emit(tmp_path / detail / name, target, source))
+            return public(emit(tmp_path / name / case, target, source))
 
         blockers = emitted(
             "refused",
@@ -1464,7 +1498,42 @@ def test_a_full_join_on_another_condition_emits_as_a_union(tmp_path, target):
             "    select a = l.id, b = rhs.key\n"
             "query result:\n    union all matched, unmatched\n",
         )
-        assert way["status"] == "VERIFIED", (detail, way["blockers"])
+        assert way["status"] == "VERIFIED", (name, way["blockers"])
+
+
+def test_a_mysql_full_join_on_a_text_column_emits_as_a_union(tmp_path):
+    """A `TEXT` column is no key of a FULL JOIN (docs/project-package.md, Text storages)."""
+
+    def emitted(name, body, entry="table result:", **storage):
+        fields = (("id", "Int", False), ("code", "Text", False))
+        column = {"code": probe.text_column(**storage)}
+        directory = tmp_path / name
+        _, data = probe.temporal_case(
+            directory, "mysql", body, fields=fields, representations=column, entry=entry
+        )
+        return json.loads(data)
+
+    text = {"kind": "my_text", "length": 65535}
+    full = (
+        "    from rows\n    let r = rows\n    full join r on rows.code == r.code\n"
+        "    select a = rows.id, b = r.id\n"
+    )
+    assert emitted("varchar", full, kind="my_varchar", length=8)["status"] == "VERIFIED"
+    (blocker,) = emitted("text", full, **text)["blockers"]
+    assert blocker["subject"]["detail"] == "full_join_not_admitted"
+    fields, key = _FULL_FIELDS["mysql"]
+    assert blocker["suggestion"].startswith(
+        f"A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. "
+        f"Put a test over one side in {key}, "
+    )
+    left = "    from rows\n    let r = rows\n    left join r on rows.code == r.code\n"
+    union = (
+        f"{left}    select a = rows.id, b = r.id\n"
+        f"table unmatched:\n{left}    where r.id is None\n    select a = r.id, b = rows.id\n"
+        "query result:\n    union all matched, unmatched\n"
+    )
+    outcome = emitted("union", union, "table matched:", **text)
+    assert outcome["status"] == "VERIFIED", outcome["blockers"]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1595,7 +1664,7 @@ def test_a_window_value_of_a_shape_field_blocks_as_any_window_of_its_source(
         (
             "PIE-B1001",
             {
-                "detail": "stage_input_not_bound",
+                "detail": "internal_stage_input_not_bound",
                 "reference": {"kind": "stage_port", "position": 2},
             },
             None,
@@ -1603,7 +1672,7 @@ def test_a_window_value_of_a_shape_field_blocks_as_any_window_of_its_source(
         (
             "PIE-B1003",
             {
-                "detail": "representation_not_in_initial_domain",
+                "detail": "field_storage_not_admitted",
                 "reference": {"kind": "source_port", "position": 2},
             },
             field,
@@ -1675,7 +1744,7 @@ def test_a_window_of_a_join_relation_computed_column_emits(tmp_path, target):
         ] == [
             (
                 "PIE-B1002",
-                "mysql_window_integer_result_origin_not_supported_in_phase66",
+                "window_int_argument_not_admitted",
                 # The `last = last_value(v) ...` line of the query.
                 19,
             )
@@ -1702,3 +1771,144 @@ def test_a_window_of_a_join_relation_computed_column_emits(tmp_path, target):
         (column["label"], column["logical_type"]["name"], column["nullable"])
         for column in published["columns"]
     ] == [("id", "Int", False), ("last", "Int", True), ("previous", "Int", True)]
+
+
+# --------------------------------------------------------------------------
+# A form that a JOIN statement refuses: one word per clause, at the form
+# --------------------------------------------------------------------------
+
+
+_LEFT = (
+    "query result:\n    from lhs\n    let r = rhs\n    left join r on lhs.id == r.id"
+)
+_ROWS = _LEFT.replace("query result", "table joined") + (
+    "\n    select:\n        a = lhs.id\n        b = r.key\n"
+)
+_ITEM = "\n    select:\n        a = lhs.id\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "form", "word"),
+    [
+        # An admitted comparison in the `on` is no second cause.
+        (
+            f"{_LEFT} and lhs.key + 1 > 2\n    where lhs.id in (1, 2){_ITEM}"
+            "        c = r.key\n",
+            "lhs.id in (1, 2)",
+            "join_where_predicate_not_admitted",
+        ),
+        (
+            f"{_LEFT}\n    where lhs.id > 1 and 1 <= lhs.key <= 2{_ITEM}",
+            "1 <= lhs.key <= 2",
+            "join_where_predicate_not_admitted",
+        ),
+        (
+            f"{_LEFT}\n    let k = abs(lhs.key)\n    where lhs.id in (1, 2){_ITEM}",
+            "abs(lhs.key)",
+            "joined_let_expression_not_admitted",
+        ),
+        (
+            f"{_LEFT} and abs(r.key) == 1{_ITEM}",
+            "abs(r.key)",
+            "join_on_expression_not_admitted",
+        ),
+        (
+            "query result:\n    from lhs\n    let r = rhs\n"
+            f"    where any(abs(e.id) == lhs.id for e in rhs)\n    cross join r{_ITEM}",
+            "abs(e.id)",
+            "join_on_expression_not_admitted",
+        ),
+        (
+            f"{_LEFT}{_ITEM}        n = row_number() window(order by lhs.id)\n"
+            "    qualify n in (1, 2)\n",
+            "n in (1, 2)",
+            "qualify_predicate_not_admitted",
+        ),
+        (
+            f"{_ROWS}query result:\n    from joined\n    group by a\n    select:\n"
+            "        a\n        n = sum(1 for x in group if x.b in (1, 2))\n",
+            "x.b in (1, 2)",
+            "aggregate_argument_not_admitted",
+        ),
+    ],
+    ids=["where", "chain", "let", "on", "any", "qualify", "aggregate"],
+)
+def test_a_refused_form_of_a_join_statement_is_one_blocker_at_the_form(
+    tmp_path, target, body, form, word
+):
+    outcome = document(emit(tmp_path, target, body))
+    assert (outcome["status"], outcome["diagnostics"]) == ("BLOCKED", [])
+    [blocker] = outcome["blockers"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == ("PIE-B1003", word)
+    assert blocker["subject"]["reference"]["kind"] == "expression"
+    place = blocker["location"]
+    source = (tmp_path / "main.pietto").read_text(encoding="utf-8").splitlines()
+    assert place["line"] == place["end_line"]
+    line = source[place["line"] - 1]
+    assert line[place["column"] - 1 : place["end_column"] - 1] == form
+    assert blocker["suggestion"].endswith((_HINT_ELSE, "which gives the same rows."))
+
+
+_FULL = _LEFT.replace("left join", "full join")
+_RULE = ("A FULL JOIN `on` takes only equalities, joined by `and`, ", _HINT_FULL_ELSE)
+_SAME = "which gives the same rows."
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "ways"),
+    [
+        # A FULL JOIN `on` takes the form neither as comparisons nor as a column.
+        (f"{_FULL} and r.key in (1, 2){_ITEM}", _RULE),
+        (
+            _FULL.replace("lhs.id == r.id", "same_value(lhs.key, r.key)") + _ITEM,
+            _RULE,
+        ),
+        # Elsewhere comparisons take its place.
+        (
+            f"{_FULL}\n    let q = rhs\n    left join q on q.key in (1, 2){_ITEM}",
+            ("A project statement with a JOIN does not admit", _SAME),
+        ),
+        (
+            _FULL.replace(
+                "    full", "    where any(e.key in (1, 2) for e in rhs)\n    full"
+            )
+            + _ITEM,
+            ("A project statement with a JOIN does not admit", _SAME),
+        ),
+        (
+            f"{_FULL}\n    where r.key in (1, 2){_ITEM}",
+            ("A project statement with a JOIN does not admit", _SAME),
+        ),
+    ],
+    ids=["on", "same_value", "left", "any", "where"],
+)
+def test_the_way_past_a_refused_form_keeps_to_the_rules_of_a_full_join(
+    tmp_path, target, body, ways
+):
+    outcome = document(emit(tmp_path, target, body))
+    [blocker] = outcome["blockers"]
+    start, end = ways
+    assert blocker["suggestion"].startswith(start)
+    assert blocker["suggestion"].endswith(end)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{_LEFT}{_ITEM}        c = lhs.id in (1, 2)\n        d = abs(r.key)\n",
+        # The way past a form in an aggregate: a SELECT item, no `let`, of the JOIN query.
+        f"{_ROWS}        hi = r.key in (1, 2)\nquery result:\n    from joined\n"
+        "    group by a\n    select:\n        a\n"
+        "        n = sum(1 for x in group if x.hi)\n",
+        f"{_LEFT}\n    group by lhs.id\n    select:\n        a = lhs.id\n"
+        "        n = count()\n    having 1 < n < 3\n",
+    ],
+    ids=["select", "aggregated", "having"],
+)
+def test_a_join_statement_takes_a_form_in_a_select_item_and_a_chain_in_having(
+    tmp_path, target, body
+):
+    assert public(emit(tmp_path, target, body))["status"] == "VERIFIED"

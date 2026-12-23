@@ -880,6 +880,18 @@ an inner SELECT. The outer SELECT checks both bounds before returning
 a signed result. Its guard uses `frame_guard_open`, `frame_guard_high`,
 `frame_guard_low` and `frame_guard_close` on that window.
 
+A `Text` result column that reads a source column gives the storage of the
+target's text values, whatever [the column's own](../project-package.md#text-storages)
+is: `pg_text`, `my_varchar` or `my_utf8mb4_text`. Over a source with a `char(n)`
+column the additive `ranges` roles are `syntax` roles. PostgreSQL writes
+`char_text_open` (`CAST(`) and `char_text_close` (` AS pg_catalog.text)`) around
+each read of the column. MySQL writes `char_range_open` (`CAST(`) and
+`char_range_close` (` AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin`)
+around each `Text` column in a `<`, `<=`, `>`, `>=` or BETWEEN whose other side is
+not a literal without spaces and control characters, and `aggregate_argument_coalesce_open` (`COALESCE(`) and
+`aggregate_argument_coalesce_close` (`)`) around the argument of a filtered
+`min` or `max` without GROUP BY.
+
 The MySQL project [FULL JOIN](../language.md#mysql-project-full-join)
 has two arms with the same projections, input bindings and equalities.
 `full_union` separates them. `full_orphan` introduces the second arm's

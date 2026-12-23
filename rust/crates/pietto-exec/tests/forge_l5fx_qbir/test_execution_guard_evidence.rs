@@ -110,3 +110,47 @@ fn test_data_only_success_and_violation_are_distinct() {
         verify_native_guard(&native).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     }
 }
+
+/// A guard statement reads a `char(n)` column of its source as text, and is refused without the
+/// cast: the column itself ignores or loses the spaces at its end.
+#[test]
+fn a_guard_statement_reads_a_char_column_as_text() {
+    for (index, target, stored, char, column, close) in [
+        (
+            2,
+            "postgres",
+            r#"\"kind\": \"pg_text\""#,
+            r#"\"kind\": \"pg_char\", \"length\": 255"#,
+            "\"s\".\"key value\"",
+            " AS pg_catalog.text)",
+        ),
+        (
+            3,
+            "mysql",
+            r#"\"kind\": \"my_varchar\""#,
+            r#"\"kind\": \"my_char\""#,
+            "`s`.`key value`",
+            " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+        ),
+    ] {
+        let preparation =
+            guard_fixture::edited(index, "source_text_wide", target, "char", |line| {
+                line.replace("1024", "255").replace(stored, char)
+            });
+        let program = prepare_program(&preparation, None, None).expect("prepare_program");
+        let statement = statement_for(&program, "combined", None).expect("statement_for");
+        let honest = render_guard(&statement).expect("render_guard");
+        verify_native_guard(&honest).expect("the cast verifies");
+        let sql = String::from_utf8(honest.sql.clone()).expect("UTF-8");
+        let read = format!("CAST({column}{close}");
+        assert_eq!(sql.matches(&read).count(), 2, "{target}: {sql}");
+        let plain = sql.replace(&read, column);
+        let forged = native(
+            &honest,
+            plain.into_bytes(),
+            honest.uses.clone(),
+            honest.arguments.clone(),
+        );
+        assert!(verify_native_guard(&forged).is_err(), "{target}");
+    }
+}

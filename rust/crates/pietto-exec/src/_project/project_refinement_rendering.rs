@@ -558,6 +558,15 @@ pub fn _parameters(value: &RowValue) -> Result<Vec<ParameterLeaf>, Raised> {
         .collect())
 }
 
+/// The end of the cast that reads a `rows::char_column` as text.
+pub(crate) fn text_suffix(postgres: bool) -> &'static str {
+    if postgres {
+        " AS pg_catalog.text)"
+    } else {
+        " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+    }
+}
+
 fn refused(code: &str) -> Raised {
     Raised::value_error(code)
 }
@@ -760,6 +769,11 @@ impl Renderer<'_, '_> {
                     " AS SIGNED)"
                 })?;
             }
+            "cast_text" => {
+                self.emit("CAST(")?;
+                self.expression(sub(0)?.as_ref())?;
+                self.emit(text_suffix(self.family == "postgres"))?;
+            }
             "case" => {
                 self.emit("CASE WHEN ")?;
                 self.expression(sub(0)?.as_ref())?;
@@ -790,7 +804,7 @@ impl Renderer<'_, '_> {
                 else {
                     return Err(shape(k));
                 };
-                _aggregate_value(&mut self.w, column, alias)?;
+                _aggregate_value(&mut self.w, column, alias, false)?;
                 if let Some(argument) = &column.argument {
                     self.original_uses(argument)?;
                 }
@@ -1112,6 +1126,7 @@ pub fn render(
     if clock.is_some() {
         w.clock_index = Some(clock_index);
     }
+    w.read_text_sources();
     let mut r = Renderer {
         w,
         subject,

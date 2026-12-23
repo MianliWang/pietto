@@ -143,10 +143,12 @@ fn decode(meta: &Value) -> NativeMeta {
             ordinal: int(&f[0]),
             name: s(&f[1]),
             r#type: s(&f[2]),
-            metadata: items(&f[3])
-                .iter()
-                .map(|pair| (s(&items(pair)[0]), s(&items(pair)[1])))
-                .collect(),
+            metadata: crate::adbc_metadata(
+                &s(&f[2]),
+                (items(&f[3]).iter())
+                    .map(|pair| (s(&items(pair)[0]), s(&items(pair)[1])))
+                    .collect(),
+            ),
             nullable: optional(&f[4], boolean),
         }),
         other => panic!("meta kind {other}"),
@@ -778,6 +780,19 @@ fn mysql_output(
     representation: &str,
     derived: &str,
 ) -> Arc<pietto_results::_project::project_result_output::GeneralOutput> {
+    let query = format!(
+        "query result{header}:\n    from rows\n    select:\n        direct = other\n        derived = {derived}\n"
+    );
+    family_output("mysql", tag, representation, &query)
+}
+
+/// The output of `query` over one source of an Int `id` and a nullable `other` of `tag`.
+fn family_output(
+    family: &str,
+    tag: &str,
+    representation: &str,
+    query: &str,
+) -> Arc<pietto_results::_project::project_result_output::GeneralOutput> {
     use crate::forge::{artifact, contract, emission, supported};
     use pietto_exec::_project::project_execution_template::prepare_live_template;
 
@@ -785,16 +800,18 @@ fn mysql_output(
         "shape Row:
     id: Int
     other: {tag} | None
-source rows: Row = mysql.table(\"opaque.result.fixture\")
-query result{header}:
-    from rows
-    select:
-        direct = other
-        derived = {derived}
-"
+source rows: Row = {family}.table(\"opaque.result.fixture\")
+{query}"
     );
-    let contract = contract("mysql", 0, 100, None).replace(
-        r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
+    let bigint = if family == "mysql" {
+        "my_bigint"
+    } else {
+        "pg_int8"
+    };
+    let contract = contract(family, 0, 100, None).replace(
+        &format!(
+            r#"{{"kind": "{bigint}"}}, "nullable": true, "domain": {{"kind": "int_range", "min": "0", "max": "100"}}"#
+        ),
         representation,
     );
     let outcome = emission(
@@ -1037,6 +1054,214 @@ fn mysql_computed_columns_take_only_the_types_the_server_returns() {
     }
 }
 
+/// A Text column of a source has the type that its contract declares, but PostgreSQL's `char(n)`,
+/// which the statement reads as text. A computed one has a type that the servers gave for values
+/// of such columns: MySQL 8.4.12 as `(type, flags, charset, length, decimals)`.
+#[test]
+fn text_columns_take_only_the_type_of_their_declared_storage() {
+    let mysql = |name: &str, (type_code, flags, charset, column_length, decimals)| {
+        NativeMeta::MySQL(MySQLColumnMeta {
+            name: name.to_owned(),
+            type_code,
+            null_ok: Some(1),
+            flags,
+            charset,
+            column_length,
+            decimals,
+        })
+    };
+    let pg = |name: &str, (_, type_code): (&str, i64)| {
+        NativeMeta::Postgres(PgColumnMeta {
+            name: name.to_owned(),
+            type_code,
+            null_ok: None,
+            precision: None,
+            scale: None,
+            display_size: None,
+            internal_size: None,
+        })
+    };
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let adbc = |ordinal, name: &str, (typename, _): (&str, i64)| {
+        NativeMeta::Adbc(AdbcColumnMeta {
+            ordinal,
+            name: name.to_owned(),
+            r#type: "string".to_owned(),
+            metadata: vec![(hex("POSTGRESQL:type"), hex(typename))],
+            nullable: Some(true),
+        })
+    };
+    let accepts = |output: &Arc<_>, route, metadata: &[NativeMeta]| match bind_native_output(
+        output,
+        route,
+        Some(metadata),
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            assert_py_err!(Err::<(), _>(error), ["ResultError"], "^EXECUTION_METADATA$");
+            false
+        }
+    };
+    let nullif = "nullif(other, \"n\")";
+    let (varchar, char) = ((253, 128, 309, 32, 0), (254, 128, 309, 32, 0));
+    let (tiny, text) = (
+        (252, 16 | 128, 309, 1020, 0),
+        (252, 16 | 128, 309, 262_140, 0),
+    );
+    // Computed: `NULLIF` of the column, the column of a UNION and a value window.
+    let (char_value, varchar_value) = ((254, 128, 309, 32, 31), (253, 128, 309, 32, 31));
+    let (tiny_value, tiny_union) = ((252, 128, 309, 4080, 31), (252, 16 | 128, 309, 4080, 0));
+    let (text_value, enumerated) = ((252, 128, 309, 1_048_560, 31), (254, 256 | 128, 309, 32, 0));
+    let set = (254, 2048 | 128, 309, 32, 0);
+    let known = [
+        varchar,
+        char,
+        tiny,
+        text,
+        char_value,
+        varchar_value,
+        tiny_value,
+        tiny_union,
+        text_value,
+        enumerated,
+        set,
+    ];
+    for (storage, columns, values) in [
+        (
+            r#"{"kind": "my_varchar", "length": 8}"#,
+            // Long text stands in a temporary table as TEXT.
+            vec![varchar, varchar_value, text, text_value],
+            vec![varchar, varchar_value, text, text_value],
+        ),
+        (
+            r#"{"kind": "my_char", "length": 8}"#,
+            // Recovery reads the column as text.
+            vec![char, char_value, varchar, varchar_value],
+            vec![varchar, char, char_value, varchar_value, text, text_value],
+        ),
+        (
+            r#"{"kind": "my_text", "length": 255}"#,
+            vec![tiny, text, tiny_value, tiny_union, text_value],
+            vec![
+                varchar,
+                varchar_value,
+                tiny_value,
+                tiny_union,
+                text,
+                text_value,
+            ],
+        ),
+    ] {
+        let output = mysql_output(
+            "",
+            "Text",
+            &format!(
+                r#"{storage}, "nullable": true, "domain": {{"kind": "text", "max_characters": 8, "encoding": "utf8mb4", "collation": "utf8mb4_0900_bin", "padding": "NO PAD"}}"#
+            ),
+            nullif,
+        );
+        for described in known {
+            let metadata = |direct, derived| [mysql("direct", direct), mysql("derived", derived)];
+            assert_eq!(
+                accepts(&output, "mysql_rows", &metadata(described, values[0])),
+                columns.contains(&described),
+                "{storage} {described:?}"
+            );
+            assert_eq!(
+                accepts(&output, "mysql_rows", &metadata(columns[0], described)),
+                values.contains(&described),
+                "{nullif} over {storage} {described:?}"
+            );
+        }
+    }
+    let types = [
+        ("text", 25),
+        ("varchar", 1043),
+        ("bpchar", 1042),
+        ("name", 19),
+    ];
+    let [text, varchar, ..] = types;
+    for (storage, column, values) in [
+        (r#"{"kind": "pg_text"}"#, text, vec![text]),
+        (
+            r#"{"kind": "pg_varchar", "length": null}"#,
+            varchar,
+            vec![text, varchar],
+        ),
+        (r#"{"kind": "pg_char", "length": 8}"#, text, vec![text]),
+    ] {
+        let representation = format!(
+            r#"{storage}, "nullable": true, "domain": {{"kind": "text", "max_characters": 8, "encoding": "UTF8", "collation": "C", "padding": "NO PAD"}}"#
+        );
+        let query = |items: &str| {
+            format!("table kin:\n    from rows\n    select key = id, other\nquery result:\n{items}")
+        };
+        let output = family_output(
+            "postgres",
+            "Text",
+            &representation,
+            &query(&format!(
+                "    from rows\n    select:\n        direct = other\n        derived = {nullif}\n"
+            )),
+        );
+        let collected = family_output(
+            "postgres",
+            "Text",
+            &representation,
+            &query(&format!(
+                "    let kids:\n        capture rows\n        from kin\n        where kin.key == rows.id\n        select:\n            direct = other\n            derived = {nullif}\n        order by:\n            key\n    from rows\n    select kids = collect kids\n"
+            )),
+        );
+        let arrays = [("text", 1009), ("varchar", 1015), ("bpchar", 1014)];
+        for (array, described) in arrays.into_iter().zip(types) {
+            for (direct, derived, expected) in [
+                (array, arrays[0], described == column),
+                (
+                    arrays[usize::from(column == varchar)],
+                    array,
+                    values.contains(&described),
+                ),
+            ] {
+                let metadata = [
+                    pg("kids", ("int8", 20)),
+                    pg("direct", direct),
+                    pg("derived", derived),
+                ];
+                assert_eq!(
+                    accepts(&collected, "postgres_rows", &metadata),
+                    expected,
+                    "{storage} {direct:?} {derived:?}"
+                );
+            }
+        }
+        for described in types {
+            for (route, direct, derived) in [
+                (
+                    "postgres_rows",
+                    [pg("direct", described), pg("derived", text)],
+                    [pg("direct", column), pg("derived", described)],
+                ),
+                (
+                    "postgres_adbc",
+                    [adbc(0, "direct", described), adbc(1, "derived", text)],
+                    [adbc(0, "direct", column), adbc(1, "derived", described)],
+                ),
+            ] {
+                assert_eq!(
+                    accepts(&output, route, &direct),
+                    described == column,
+                    "{route} {storage} {described:?}"
+                );
+                assert_eq!(
+                    accepts(&output, route, &derived),
+                    values.contains(&described),
+                    "{route} {nullif} over {storage} {described:?}"
+                );
+            }
+        }
+    }
+}
+
 /// PostgreSQL's `string_agg` returns `text` without a declared width.
 #[test]
 fn postgres_string_agg_reads_text_of_any_length() {
@@ -1073,7 +1298,11 @@ fn postgres_string_agg_reads_text_of_any_length() {
             ordinal: 0,
             name: "names".to_owned(),
             r#type: r#type.to_owned(),
-            metadata: Vec::new(),
+            // The hexadecimal of `POSTGRESQL:type` and `text`.
+            metadata: vec![(
+                "504f535447524553514c3a74797065".to_owned(),
+                "74657874".to_owned(),
+            )],
             nullable: Some(true),
         })
     };

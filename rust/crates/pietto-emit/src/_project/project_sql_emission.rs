@@ -265,7 +265,7 @@ pub fn realize_project_sql(
         |outcome| {
             // No other derivation makes the statement small enough for its server.
             let limited = matches!(&outcome.blockers[..], [blocker]
-                if blocker.detail.ends_with("_target_resource_limit"));
+                if SERVER_LIMITS.contains(&blocker.detail.as_str()));
             outcome.status == "BLOCKED" && !limited
         },
     );
@@ -385,33 +385,32 @@ fn render_failure(
 ) -> Arc<EmissionOutcome> {
     use crate::_project::project_sql_emission_rendering::SQLSizeLimit;
     if error.class == SQLSizeLimit::CLASS {
-        blocked(diagnostics, one("PIE-B1007", "sql_byte_limit"))
+        blocked(diagnostics, one("PIE-B1007", "sql_byte_limit_exceeded"))
     } else {
-        blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"))
+        blocked(
+            diagnostics,
+            one("PIE-B1008", "internal_plan_ast_correspondence"),
+        )
     }
 }
+
+/// The details of [`server_limit_blocker`].
+const SERVER_LIMITS: &[&str] = &[
+    "merged_expression_limit_exceeded",
+    "select_nesting_limit_exceeded",
+    "relation_copy_limit_exceeded",
+    "window_count_limit_exceeded",
+];
 
 /// The blocker of a statement that its server cannot take, whatever its shape.
 fn server_limit_blocker(family: &str, sql: &[u8]) -> Option<Arc<Blocker>> {
     use pietto_sql::sql::server_limits::{Excess, excess};
     let (code, detail) = match excess(sql, family == "mysql")? {
-        Excess::Nodes => (
-            "PIE-B1007",
-            "merged_expression_exceeds_target_resource_limit",
-        ),
-        Excess::Nesting => (
-            "PIE-B1007",
-            "mysql_select_nesting_exceeds_target_resource_limit",
-        ),
-        Excess::Copies => (
-            "PIE-B1007",
-            "mysql_relation_copies_exceed_target_resource_limit",
-        ),
+        Excess::Nodes => ("PIE-B1007", "merged_expression_limit_exceeded"),
+        Excess::Nesting => ("PIE-B1007", "select_nesting_limit_exceeded"),
+        Excess::Copies => ("PIE-B1007", "relation_copy_limit_exceeded"),
         // The code that the count of one window stage has had.
-        Excess::Windows => (
-            "PIE-B1005",
-            "mysql_window_count_exceeds_target_resource_limit",
-        ),
+        Excess::Windows => ("PIE-B1005", "window_count_limit_exceeded"),
     };
     Some(Arc::new(Blocker::new(
         code,
@@ -452,7 +451,7 @@ fn verified_outcome(
                 .map(|issue| {
                     Arc::new(Blocker::new(
                         "PIE-B1008",
-                        issue,
+                        &format!("internal_{issue}"),
                         BlockerSubject::Other,
                         None,
                     ))
@@ -477,7 +476,10 @@ fn verified_outcome(
         && i64::try_from(document.len() + 1).unwrap_or(i64::MAX)
             > resource_limits(request).artifact_bytes
     {
-        return blocked(diagnostics, one("PIE-B1007", "public_artifact_byte_limit"));
+        return blocked(
+            diagnostics,
+            one("PIE-B1007", "artifact_byte_limit_exceeded"),
+        );
     }
     Arc::new(outcome)
 }
@@ -507,7 +509,10 @@ pub fn _realize_prepared_sql(
         return blocked(diagnostics, blockers);
     }
     let Ok(plan) = request.plan() else {
-        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+        return blocked(
+            diagnostics,
+            one("PIE-B1008", "internal_plan_ast_correspondence"),
+        );
     };
     if !projection_chain_shape(ast, &plan) {
         return _realize_row_query(ast, request, diagnostics);
@@ -515,7 +520,10 @@ pub fn _realize_prepared_sql(
     let select = build_sql_ast(ast, request);
     let query = Q::SQLSelect(select.clone());
     if !verify_sql_ast(ast, request, &query, None) {
-        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+        return blocked(
+            diagnostics,
+            one("PIE-B1008", "internal_plan_ast_correspondence"),
+        );
     }
     let rendered = match render_sql(ast, &select) {
         Ok(rendered) => rendered,
@@ -574,7 +582,7 @@ pub fn _realize_row_query(
         return blocked(
             diagnostics,
             if problems.is_empty() {
-                one("PIE-B1008", "row_realization_unavailable")
+                one("PIE-B1008", "internal_row_lowering_unavailable")
             } else {
                 problems.to_vec()
             },
@@ -582,7 +590,10 @@ pub fn _realize_row_query(
     };
     #[cfg(test)]
     if crate::_project::seam::ROW_QUERY_REFUSED.get() {
-        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+        return blocked(
+            diagnostics,
+            one("PIE-B1008", "internal_plan_ast_correspondence"),
+        );
     }
     #[cfg(feature = "forge-hooks")]
     let verify_row_query = crate::_project::forge_hooks::hook::<
@@ -595,13 +606,19 @@ pub fn _realize_row_query(
     >("emission.verify_row_query")
     .unwrap_or(verify_row_query);
     if !verify_row_query(ast, request, &query, None) {
-        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+        return blocked(
+            diagnostics,
+            one("PIE-B1008", "internal_plan_ast_correspondence"),
+        );
     }
     let rendered = match &query {
         Q::SQLJoinQuery(join) => render_join_sql(ast, join),
         Q::SQLRowQuery(row) => render_row_sql(ast, &R::SQLRowQuery(row.clone())),
         Q::SQLSelect(_) | Q::CompiledSQLQuery(_) => {
-            return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+            return blocked(
+                diagnostics,
+                one("PIE-B1008", "internal_plan_ast_correspondence"),
+            );
         }
     };
     let rendered = match rendered {
@@ -655,7 +672,10 @@ pub fn _realize_row_query(
     }
     let (original, generated) = build_row_requirements(ast, request, &query);
     let Ok(plan) = request.plan() else {
-        return blocked(diagnostics, one("PIE-B1008", "plan_ast_correspondence"));
+        return blocked(
+            diagnostics,
+            one("PIE-B1008", "internal_plan_ast_correspondence"),
+        );
     };
     let uses = row_parameter_leaves(query_units(&query))
         .iter()
@@ -1165,8 +1185,18 @@ pub fn _public_document(outcome: &EmissionOutcome) -> Value {
             C::SQLColumn(column) => {
                 let field = &column.source_field;
                 let logical = &field.field.evidence.resolved_type;
-                let representation =
+                let mut representation =
                     crate::_project::project_sqlite_emission::json_value(&field.representation);
+                // The storage that the statement gives, as for a column of any other shape.
+                if let Some(read) = rows::field_realization(field)
+                    && read.tag == "Text"
+                    && let Value::Object(members) = &mut representation
+                    && let Some((_, storage)) = (members.iter_mut()).find(
+                        |(key, _)| matches!(key, Key::Str(k) if k.as_str() == Some("storage")),
+                    )
+                {
+                    *storage = dict_value(&read.storage);
+                }
                 columns.push(object(vec![
                     ("ordinal", int(column.ordinal)),
                     ("label", string(&column.label)),
@@ -2254,13 +2284,16 @@ pub fn _document(
                 subject_ref(&item.subject),
             ));
         }
-        // A bigint result the target bounds with its checked signed 64-bit operation or
-        // narrowing (SQLSTATE 22003) rather than a static range.
-        evidence.extend(
-            item.evidence
-                .iter()
-                .map(|token| object(vec![("overflow", string(token))])),
-        );
+        // How the target itself may fail this operation, in place of a static proof.
+        evidence.extend(item.evidence.iter().filter_map(|token| {
+            let key = match token.as_str() {
+                rows::TARGET_CHECKED_SIGNED64_DIVISION => return None,
+                rows::TARGET_CHECKED_BINARY64_DIVISION => "division_by_zero",
+                rows::TARGET_CHECKED_BINARY64_UNDERFLOW => "underflow",
+                _ => "overflow",
+            };
+            Some(object(vec![(key, string(token))]))
+        }));
         requirements.push(object(vec![
             ("denominator", string("generated")),
             ("ordinal", int(i as i64)),
@@ -2676,9 +2709,9 @@ pub fn serialize_project_sql_emission(outcome: &Arc<EmissionOutcome>) -> Result<
                 {
                     return Ok(data);
                 }
-                one("PIE-B1007", "public_artifact_byte_limit")
+                one("PIE-B1007", "artifact_byte_limit_exceeded")
             }
-            _ => one("PIE-B1008", "artifact_correspondence"),
+            _ => one("PIE-B1008", "internal_artifact_correspondence"),
         };
         replaced = Arc::new(EmissionOutcome::failure(
             "BLOCKED",

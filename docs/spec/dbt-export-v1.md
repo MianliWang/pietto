@@ -214,6 +214,10 @@ the [dbt 1.12 receipt](support-matrix-v1.md#receipts)).
 | `pg_uuid` | refused (R4): dbt-postgres has no type code for `uuid`, so every contracted build of such a model fails under `--warn-error` |
 | `pg_column_arrays_v1` (a `collect` carrier) | refused (R3) |
 
+A column that reads a `varchar` or `char(n)` column of a source has the storage
+`pg_text` ([`Text` storages](../project-package.md#text-storages)). A `view`
+gives the first as `character varying`.
+
 dbt-postgres's contract check compares type families, not types:
 `smallint` and `integer` are one family, as are `text` and `varchar`,
 `real` and `double precision`, and every `numeric(p,s)`. So dbt cannot tell

@@ -544,9 +544,12 @@ def test_mysql_decimal_sum_requires_a_bounded_global_input(tmp_path, case):
     assert [(b["code"], b["subject"]["detail"]) for b in blockers] == [
         ("PIE-B1004", "decimal_aggregate_range_proof_missing")
     ]
-    # The single file that the hint names emits the source.
-    assert f"; otherwise, {probe.SINGLE_FILE}." in blockers[0]["suggestion"]
-    assert probe.file_emits(source, "mysql")
+    # The single file that the hint names emits the source within the digits it names.
+    assert (
+        f"; otherwise, {probe.SINGLE_FILE}. A MySQL single file takes a `sum` or a grouped"
+        " `avg` of values of at most 46 digits, and another `avg` of at most 61."
+    ) in blockers[0]["suggestion"]
+    assert probe.file_emits(source, "mysql") == (precision <= 46)
 
 
 def test_a_postgres_decimal_total_without_a_proof_emits_by_each_named_way(tmp_path):
@@ -614,7 +617,7 @@ def test_a_mysql_int_total_without_a_proof_emits_by_each_named_way(tmp_path, par
         "        total = sum(value)\n        paid = sum(x.value for x in group if x.flag)\n",
     )
     assert [b["subject"]["detail"] for b in refused["blockers"]] == [
-        "sum_int_aggregate_range_proof_missing"
+        "sum_range_proof_missing"
     ] * 2
     hint = (
         "The compiler cannot prove that this Int total fits a signed 64-bit result. Write"

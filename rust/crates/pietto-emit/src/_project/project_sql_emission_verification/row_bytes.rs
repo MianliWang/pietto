@@ -75,9 +75,9 @@ pub(super) fn verify(
         return Ok(false);
     }
     std::str::from_utf8(&rendered.sql).map_err(|_| "UnicodeError")?;
-    let (family, premises) = match (request, compiled) {
-        (Some(r), _) => (r.family.as_str(), &r.premises),
-        (None, Some(c)) => (c.family.as_str(), &c.premises),
+    let (family, premises, sources) = match (request, compiled) {
+        (Some(r), _) => (r.family.as_str(), &r.premises, &r.sources),
+        (None, Some(c)) => (c.family.as_str(), &c.premises, &c.sources),
         (None, None) => unreachable!("matched above"),
     };
     if i64::try_from(rendered.sql.len()).unwrap_or(i64::MAX)
@@ -109,6 +109,7 @@ pub(super) fn verify(
         unhinted: false,
         window_hint: false,
         adds_doubles: false,
+        char_sources: rows::char_sources(family, sources),
     };
     let (last, ctes) = units.split_last().ok_or("IndexError")?;
     r.names = (ctes.iter().enumerate())
@@ -213,6 +214,8 @@ struct RowBytes<'a> {
     unhinted: bool,
     window_hint: bool,
     adds_doubles: bool,
+    /// `rows::char_sources` of a MySQL statement.
+    char_sources: bool,
 }
 
 impl RowBytes<'_> {
@@ -223,6 +226,36 @@ impl RowBytes<'_> {
             self.window_hint = self.t.statement_hint(subject)?;
         }
         Ok(())
+    }
+
+    /// The cast around a read of a source's `char(n)` column (`rows::char_field`).
+    fn char_open(&mut self, char: bool, subject: &RenderSubject) -> Check<()> {
+        if !char {
+            return Ok(());
+        }
+        self.syn("char_text_open", subject, "CAST(")
+    }
+
+    /// One operand of an ordered comparison: `rows::char_range` tells whether it is cast.
+    fn ordered(&mut self, value: &Arc<SQLOperation>, position: usize, alias: &str) -> Check<()> {
+        let char = rows::char_range(self.char_sources, &value.operands, position);
+        let reference = sub(value.original.original_ref());
+        if char {
+            self.syn("char_range_open", &reference, "CAST(")?;
+        }
+        self.operand(value, position, alias)?;
+        if char {
+            let close = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin";
+            self.syn("char_range_close", &reference, close)?;
+        }
+        Ok(())
+    }
+
+    fn char_close(&mut self, char: bool, subject: &RenderSubject) -> Check<()> {
+        if !char {
+            return Ok(());
+        }
+        self.syn("char_text_close", subject, " AS pg_catalog.text)")
     }
 
     fn ident(&mut self, role: &str, subject: &RenderSubject, name: &str) -> Check<()> {

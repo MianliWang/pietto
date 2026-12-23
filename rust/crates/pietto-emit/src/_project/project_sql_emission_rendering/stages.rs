@@ -75,6 +75,7 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                 continue;
             }
             RowColumn::Carry(c) => {
+                w.char_open(c.read.char_source(), &export)?;
                 w.identifier(alias, "carry_scope", &Subject::from(&c.input_port))?;
                 w.syntax(".", "carry_qualifier", &export)?;
                 w.identifier(
@@ -82,8 +83,10 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                     "carry_column",
                     &Subject::from(&c.read.terminal),
                 )?;
+                w.char_close(c.read.char_source(), &export)?;
             }
             RowColumn::AggregateKey(c) => {
+                w.char_open(c.read.char_source(), &export)?;
                 w.identifier(alias, "group_key_scope", &Subject::from(&c.input_port))?;
                 w.syntax(".", "group_key_qualifier", &export)?;
                 w.identifier(
@@ -91,6 +94,7 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                     "group_key_column",
                     &Subject::from(&c.read.terminal),
                 )?;
+                w.char_close(c.read.char_source(), &export)?;
             }
             RowColumn::AggregateProjection(c) => {
                 w.identifier(alias, "result_scope", &Subject::from(&c.input_port))?;
@@ -109,7 +113,10 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &RowBody) -> Raises<()> {
                         .find(|(ranked, _)| Arc::ptr_eq(ranked, c))
                 }) {
                     Some((_, rank)) => _ranked_value(w, c, alias, rank)?,
-                    None => _aggregate_value(w, c, alias)?,
+                    None => {
+                        let looked_up = rows::char_extreme(w.char_sources, body);
+                        _aggregate_value(w, c, alias, looked_up)?;
+                    }
                 }
             }
             RowColumn::Window(c) => {
@@ -256,6 +263,7 @@ fn group_by(w: &mut _Writer<'_>, stage: &AggregateStage, alias: &str) -> Raises<
             w.syntax(", ", "group_separator", &subject)?;
         }
         let start = w.offset;
+        w.char_open(key.read.char_source(), &subject)?;
         w.identifier(alias, "grouping_scope", &Subject::from(&key.input_port))?;
         w.syntax(".", "grouping_qualifier", &subject)?;
         w.identifier(
@@ -263,6 +271,7 @@ fn group_by(w: &mut _Writer<'_>, stage: &AggregateStage, alias: &str) -> Raises<
             "grouping_column",
             &Subject::from(&key.read.terminal),
         )?;
+        w.char_close(key.read.char_source(), &subject)?;
         w.enclose("grouping", &subject, start);
     }
     Ok(())

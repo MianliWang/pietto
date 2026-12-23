@@ -166,6 +166,29 @@ fn source_only_binds_the_logical_names_and_quotes_physical_columns() {
     );
 }
 
+/// A dimension over `char(n)` gives the value that Pietto's SQL reads: text without the padding.
+#[test]
+fn a_source_char_column_is_a_text_dimension() {
+    let char = TEXT.replace(r#""pg_text""#, r#""pg_char","length":64"#);
+    let varchar = TEXT.replace(r#""pg_text""#, r#""pg_varchar","length":null"#);
+    let input = source(
+        "m.pietto",
+        "rows",
+        ITEMS,
+        &[("code", "code", &char), ("name", "name", &varchar)],
+    );
+    let shape = "shape Row:\n    code: Text\n    name: Text\n\nsource rows: Row = postgres.table(\"app.items\")\n";
+    let root = project(&[("m.pietto", shape.into())], &[input]);
+    let result = export(&root, None, None, None);
+    let yaml = success(&result);
+    for dimension in [
+        "name: 'code'\n        sql: 'CAST({CUBE}.\"code\" AS pg_catalog.text)'\n        type: 'string'",
+        "name: 'name'\n        sql: '{CUBE}.\"name\"'\n        type: 'string'",
+    ] {
+        assert!(yaml.contains(dimension), "{yaml}");
+    }
+}
+
 #[test]
 fn every_written_string_rejects_cube_syntax_and_yaml_controls() {
     for code in [

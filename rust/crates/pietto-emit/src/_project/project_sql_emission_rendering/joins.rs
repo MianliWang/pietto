@@ -57,6 +57,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             let scope = scope
                 .as_ref()
                 .ok_or_else(|| unrenderable("JOIN equality scope"))?;
+            w.char_open(read.char_source(), &reference)?;
             w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
             w.syntax(".", "equality_qualifier", &reference)?;
             w.identifier(
@@ -64,6 +65,7 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
                 "equality_column",
                 &Subject::from(&read.terminal),
             )?;
+            w.char_close(read.char_source(), &reference)?;
         }
         w.syntax(")", "equality_close", &reference)?;
         w.enclose("relationship_equality", &reference, start);
@@ -180,6 +182,7 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
             )?;
             w.syntax(" IS NULL, NULL, ", "null_extension_then", &port)?;
         }
+        w.char_open(column.read.char_source(), &port)?;
         w.identifier(
             &scope.name,
             "join_column_scope",
@@ -191,6 +194,7 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
             "join_column",
             &Subject::from(&column.read.terminal),
         )?;
+        w.char_close(column.read.char_source(), &port)?;
         if marker.is_some() {
             w.syntax(")", "null_extension_close", &port)?;
         }

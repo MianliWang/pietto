@@ -41,8 +41,8 @@ pietto contract check --project . --emission-contract contract.json --against ca
 
 The commands and their documents are [kept alpha](../spec/compatibility-policy-v1.md#alpha-surfaces);
 see [offline contracts](../spec/contract-snapshot-v1.md). Types without a
-storage kind yet, such as PostgreSQL `varchar(n)` and `char(n)` and MySQL
-`char(n)` and `text`, are listed for review and left out of the draft.
+storage kind yet, such as PostgreSQL `real` and `timestamptz` and MySQL
+`float` and `timestamp`, are listed for review and left out of the draft.
 
 **Compatibility.** The main parser's usage, help and invalid-choice texts
 list the new `contract` command; exit codes are unchanged. Project

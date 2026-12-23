@@ -238,9 +238,6 @@ fn project_artifact(family: &str, directory: &str, query: &str) -> Arc<EmissionO
     } else {
         ("18.6", "UTF8", "pg_int8", "")
     };
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("dir");
     let field = |ordinal: usize, column: &str, nullable: bool| {
         format!(
             r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":{nullable},"storage":{{"kind":"{storage}"}}}}}}"#
@@ -261,18 +258,26 @@ fn project_artifact(family: &str, directory: &str, query: &str) -> Arc<EmissionO
     let main = format!(
         "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = {family}.table(\"rows\")\nsource others: Row = {family}.table(\"others\")\n{query}"
     );
+    emitted(directory, family, &main, &contract)
+}
+
+/// The emission of `result` in a new project of one module and its contract.
+fn emitted(directory: &str, family: &str, main: &str, contract: &str) -> Arc<EmissionOutcome> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("dir");
     for (file, text) in [
         (
             "pietto.toml",
             "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
         ),
-        ("main.pietto", &main),
-        ("contract.json", &contract),
+        ("main.pietto", main),
+        ("contract.json", contract),
     ] {
         std::fs::write(root.join(file), text).expect("file");
     }
     let context = _prepare_emission_context(&root, &"contract.json".into())
-        .unwrap_or_else(|_| panic!("context"));
+        .unwrap_or_else(|_| panic!("no emission context: {main}"));
     let owner = (context.owners.iter())
         .find(|owner| owner.identity.declared_name == "result")
         .expect("result");
@@ -803,6 +808,233 @@ fn row_verifier_refuses_a_mysql_set_of_floats_of_other_groups() {
     }
 }
 
+/// The VERIFIED artifact of `result` over two sources of an Int and three Text columns, each
+/// stored in `storage`, the last one nullable.
+fn text_result(name: &str, storage: &str, query: &str) -> Arc<dyn EmissionArtifact> {
+    let family = if storage.contains("pg_") {
+        "postgres"
+    } else {
+        "mysql"
+    };
+    let (int, domain, environment, release) = match family {
+        "postgres" => (
+            "pg_int8",
+            r#""encoding":"UTF8","collation":"C""#,
+            ["UTF8", "quoted_exact"],
+            "18.6",
+        ),
+        _ => (
+            "my_bigint",
+            r#""encoding":"utf8mb4","collation":"utf8mb4_0900_bin""#,
+            ["utf8mb4", "lower_case_table_names=0"],
+            "8.4.12",
+        ),
+    };
+    let text = |ordinal: usize, column: &str, nullable: bool| {
+        format!(
+            r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"text","max_characters":4,{domain},"padding":"NO PAD"}},"nullable":{nullable},"storage":{storage}}}}}"#
+        )
+    };
+    let source = |name: &str| {
+        format!(
+            r#"{{"fields":[{{"column":"id","name":"id","ordinal":0,"representation":{{"domain":{{"kind":"int_range","max":"5","min":"0"}},"nullable":false,"storage":{{"kind":"{int}"}}}}}},{},{},{}],"premises":[{{"key":"row_domain_matches","scope":"source","value":true}},{{"key":"read_only_object","scope":"source","value":true}}],"relation":{{"name":"{name}","namespace":"app"}},"scan":"relation_rows","selector":{{"kind":"source","module":"main.pietto","name":"{name}"}}}}"#,
+            text(1, "code", false),
+            text(2, "kind", false),
+            text(3, "note", true),
+        )
+    };
+    let contract = format!(
+        r#"{{"environment":[{{"key":"client_encoding","scope":"statement","value":"{}"}},{{"key":"operator_environment","scope":"statement","value":"builtin_only"}},{{"key":"identifier_case","scope":"statement","value":"{}"}}],"format":"pietto.emission-contract.v1","sources":[{},{}],"target":{{"family":"{family}","release":"{release}"}}}}"#,
+        environment[0],
+        environment[1],
+        source("rows"),
+        source("others"),
+    );
+    let main = format!(
+        "shape Row:\n    id: Int\n    code: Text\n    kind: Text\n    note: Text | None\nsource rows: Row = {family}.table(\"rows\")\nsource others: Row = {family}.table(\"others\")\n{query}"
+    );
+    let outcome = emitted(name, family, &main, &contract);
+    let artifact = outcome.artifact.clone();
+    artifact.unwrap_or_else(|| panic!("{name}: {:?}", outcome.blockers))
+}
+
+/// `result` over sources in `storage` is the statement over sources in `plain` with `tokens` more
+/// tokens, those of the `roles`, and does not verify without them.
+fn refuses_the_plain_statement(
+    name: &str,
+    (storage, plain): (&str, &str),
+    query: &str,
+    roles: [&str; 2],
+    tokens: usize,
+) {
+    let artifact = text_result(name, storage, query);
+    let base = artifact.base().expect("base");
+    let verify = match &base.ast {
+        Q::SQLSelect(_) => verify_sql_bytes,
+        _ => verify_row_bytes,
+    };
+    let verdict = |sql: &RenderedSQL| verify(&base.arena, &base.ast, sql).expect("verdict");
+    assert!(verdict(&base.rendered), "{name}");
+    let sql = |rendered: &RenderedSQL| String::from_utf8(rendered.sql.clone()).expect("UTF-8");
+    let (bare, changed) = reformed(&base.rendered, &roles.map(|role| (role, "")));
+    assert_eq!(changed, tokens, "{name}: {}", sql(&base.rendered));
+    let plain = text_result(&format!("{name}_plain"), plain, query);
+    assert_eq!(sql(&bare), sql(&plain.base().expect("base").rendered));
+    assert!(tokens == 0 || !verdict(&bare), "{name}");
+}
+
+const ROWS: &str = "table result:\n    from rows\n";
+
+/// PostgreSQL's `char(n)` ignores trailing spaces in a comparison and pads its results, so each
+/// place that reads such a column of a source reads it as `text`.
+#[test]
+fn row_verifier_refuses_a_postgres_char_column_read_as_it_is() {
+    let storages = (
+        r#"{"kind":"pg_char","length":4}"#,
+        r#"{"kind":"pg_varchar","length":4}"#,
+    );
+    let joined = |rest: &str| {
+        format!("{ROWS}    let o = others\n    left join o on o.code == rows.code\n{rest}")
+    };
+    for (name, query, reads) in [
+        ("select", format!("{ROWS}    select code, note\n"), 2),
+        (
+            "scalars",
+            format!(
+                "{ROWS}    where code >= \"ab\" and code like \"a%\" and note is not None\n    select id, c = coalesce(note, code), n = len(code)\n"
+            ),
+            6,
+        ),
+        (
+            "groups",
+            format!(
+                "{ROWS}    group by code\n    select code, n = count(), k = count_distinct(kind)\n"
+            ),
+            3,
+        ),
+        (
+            "windows",
+            format!(
+                "{ROWS}    select:\n        id\n        r = rank() window(partition by code order by kind, id)\n        l = lag(note) window(partition by code order by id)\n"
+            ),
+            7,
+        ),
+        (
+            "joins",
+            joined("    select id = rows.id, k = rows.kind, n = o.note\n"),
+            8,
+        ),
+        (
+            "membership",
+            format!(
+                "table codes:\n    from others\n    select note\n{ROWS}    where rows.code in codes\n    select id = rows.id\n"
+            ),
+            5,
+        ),
+        (
+            "missing",
+            format!(
+                "{ROWS}    where not any(o.kind == rows.kind for o in others)\n    select id = rows.id\n"
+            ),
+            5,
+        ),
+        (
+            "sets",
+            "table a:\n    from rows\n    select code\ntable b:\n    from others\n    select code = note\ntable result:\n    union distinct:\n        from a\n        from b\n".to_owned(),
+            2,
+        ),
+    ] {
+        refuses_the_plain_statement(
+            &format!("verification_char_{name}"),
+            storages,
+            &query,
+            ["char_text_open", "char_text_close"],
+            2 * reads,
+        );
+    }
+}
+
+/// MySQL cuts the bound of an index range over a `CHAR(n)` column to the length of the index part,
+/// drops the spaces at its end and loses the rows between. A comparison does not read the column,
+/// nor one that can stand for it, as it is, unless each character of its bound is above the space.
+#[test]
+fn row_verifier_refuses_a_mysql_range_that_a_char_index_cuts() {
+    let storages = (
+        r#"{"kind":"my_char","length":4}"#,
+        r#"{"kind":"my_varchar","length":4}"#,
+    );
+    for (name, condition, reads) in [
+        ("kept", "code < \"ab\" and \"!bcdé\" <= code", 0),
+        ("equal", "code == \"ab \" and code in (\"a \", \"b\")", 0),
+        ("like", "code like \"ab %\"", 0),
+        ("space", "code < \"ab \"", 1),
+        ("reversed", "\"ab \" >= code", 1),
+        // An index over three characters looks `ab c` up as `ab`.
+        ("inside", "code <= \"ab c\"", 1),
+        ("control", "code >= \"ab\\t\"", 1),
+        ("first", "code > \" a\"", 1),
+        ("between", "\"a\" <= code <= \"ab \"", 1),
+        ("columns", "code < note", 2),
+        ("computed", "code < concat(kind, \" \")", 1),
+    ] {
+        refuses_the_plain_statement(
+            &format!("verification_range_{name}"),
+            storages,
+            &format!("{ROWS}    where {condition}\n    select id\n"),
+            ["char_range_open", "char_range_close"],
+            2 * reads,
+        );
+    }
+}
+
+/// Without GROUP BY, MySQL takes a MIN or MAX from the row that an index lookup finds and tests no
+/// condition again: `MIN(id)` where a `CHAR(4)` is `ab ` gives the `id` of an `ab`. Such an argument
+/// is not the column as it is.
+#[test]
+fn row_verifier_refuses_a_mysql_extreme_that_a_char_index_answers() {
+    let storages = (
+        r#"{"kind":"my_char","length":4}"#,
+        r#"{"kind":"my_varchar","length":4}"#,
+    );
+    let filtered = "    where code == \"ab \"\n";
+    for (name, query, extremes) in [
+        (
+            "both",
+            format!("{ROWS}{filtered}    select low = min(id), high = max(id)\n"),
+            2,
+        ),
+        (
+            "below",
+            format!(
+                "table s:\n    from rows\n    select id, code\ntable result:\n    from s\n{filtered}    select low = min(id)\n"
+            ),
+            1,
+        ),
+        ("every_row", format!("{ROWS}    select low = min(id)\n"), 0),
+        (
+            "grouped",
+            format!("{ROWS}{filtered}    group by kind\n    select kind, low = min(id)\n"),
+            0,
+        ),
+        (
+            "count",
+            format!("{ROWS}{filtered}    select n = count(id)\n"),
+            0,
+        ),
+    ] {
+        refuses_the_plain_statement(
+            &format!("verification_extreme_{name}"),
+            storages,
+            &query,
+            [
+                "aggregate_argument_coalesce_open",
+                "aggregate_argument_coalesce_close",
+            ],
+            2 * extremes,
+        );
+    }
+}
+
 /// Phase88 88A (J3): the emission verifier's rewritten-site role over the rows with
 /// `"role": "rewritten_site"` (kept by hand): the owner's statement emitted again from its
 /// request carrying each rewrite of `cases`: no records, and R1's own certificates (its form at
@@ -1148,7 +1380,7 @@ fn row_verifier_reads_the_value_spaces_from_the_bytes() {
         std::fs::write(root.join(file), text).expect("file");
     }
     let context = _prepare_emission_context(&root, &"contract.json".into())
-        .unwrap_or_else(|_| panic!("context"));
+        .unwrap_or_else(|_| panic!("no emission context: {main}"));
     let owner = (context.owners.iter())
         .find(|owner| owner.identity.declared_name == "result")
         .expect("result");

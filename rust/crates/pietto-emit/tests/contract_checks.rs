@@ -144,7 +144,7 @@ fn contract_checks_match_oracle() {
                 // The input oracle predates binary and JSON source fields.
                 let message = s(&e[1])
                     .replace("finite_float, date.", "finite_float, date, bytes, json.")
-                    .replace("pg_date, my_date.", "pg_date, my_date, pg_bytea, pg_json, pg_jsonb, my_blob, my_varbinary, my_json.");
+                    .replace("pg_date, my_date.", "pg_date, my_date, pg_bytea, pg_json, pg_jsonb, my_blob, my_varbinary, my_json, pg_varchar, pg_char, my_char, my_text.");
                 (s(&e[0]), message, os(&e[2]))
             })
             .collect();

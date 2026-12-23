@@ -63,7 +63,9 @@ fn dimension_type(storage: &str) -> Option<&'static str> {
     match storage {
         "pg_int2" | "pg_int4" | "pg_int8" | "pg_numeric" | "pg_float8" => Some("number"),
         "pg_bool" => Some("boolean"),
-        "pg_text" | "pg_uuid" | "pg_date" | "pg_timestamp" => Some("string"),
+        "pg_text" | "pg_varchar" | "pg_char" | "pg_uuid" | "pg_date" | "pg_timestamp" => {
+            Some("string")
+        }
         _ => None,
     }
 }
@@ -506,7 +508,11 @@ impl Cube {
                     .and_then(dimension_type)
                     .expect("unmapped storage refused"),
             };
-            let sql = format!("{{CUBE}}.{}", identifier(&field.column));
+            let mut sql = format!("{{CUBE}}.{}", identifier(&field.column));
+            if field.storage.as_deref() == Some("pg_char") {
+                // The same read as in Pietto's own SQL: text without the padding of `char(n)`.
+                sql = format!("CAST({sql} AS pg_catalog.text)");
+            }
             yaml.push_str(&format!(
                 "      - name: {}\n        sql: {}\n        type: {}\n",
                 quote(&field.name),

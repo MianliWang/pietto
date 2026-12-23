@@ -5959,6 +5959,22 @@ TEMPORAL_FIELDS = (
 )
 
 
+def text_column(kind, *, nullable=False, most=8, **storage):
+    """The contract representation of a Text field over a column of ``kind``."""
+    pg = kind.startswith("pg_")
+    return {
+        "storage": {"kind": kind, **storage},
+        "nullable": nullable,
+        "domain": {
+            "kind": "text",
+            "max_characters": most,
+            "encoding": "UTF8" if pg else "utf8mb4",
+            "collation": "C" if pg else "utf8mb4_0900_bin",
+            "padding": "NO PAD",
+        },
+    }
+
+
 def temporal_project(
     directory,
     target,
@@ -5996,12 +6012,15 @@ def temporal_project(
             {"kind": "decimal", "precision": 9, "scale": 2},
         ),
     }
+    given = representations or {}
     contract["sources"][0]["fields"] = [
         {
             "ordinal": i,
             "name": name,
             "column": name,
-            "representation": {
+            "representation": given[name]
+            if name in given
+            else {
                 "storage": physical[kind][0],
                 "nullable": nullable,
                 "domain": physical[kind][1],
@@ -6009,10 +6028,6 @@ def temporal_project(
         }
         for i, (name, kind, nullable) in enumerate(fields)
     ]
-    for field in contract["sources"][0]["fields"]:
-        field["representation"] = (representations or {}).get(
-            field["name"], field["representation"]
-        )
     contract["environment"].extend(environment)
     source = (
         "shape Row:\n"

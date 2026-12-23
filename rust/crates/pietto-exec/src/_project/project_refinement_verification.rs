@@ -26,7 +26,8 @@ use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
 use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
-    Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, int_of, realization_of,
+    Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, char_column, int_of,
+    realization_of,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
 use pietto_emit::_project::project_sql_emission_verification::value_spaces;
@@ -395,7 +396,15 @@ impl<'a> _Rules<'a> {
             let keys = self.names("k", capability.token_columns.len() + 1);
             let mut selected: Vec<(String, Arc<Expr>)> = names
                 .iter()
-                .map(|n| (n.clone(), r#ref(&alias, n)))
+                .map(|n| {
+                    let read = r#ref(&alias, n);
+                    let read = if char_column(source, n) {
+                        expr("cast_text", vec![read])
+                    } else {
+                        read
+                    };
+                    (n.clone(), read)
+                })
                 .collect();
             selected.push((keys[0].clone(), cast_integer(integer(at_index))));
             for (name, physical) in keys[1..].iter().zip(&capability.token_columns) {
@@ -2464,6 +2473,15 @@ impl<'a> _Bytes<'a> {
                     " AS BIGINT)"
                 } else {
                     " AS SIGNED)"
+                })?;
+            }
+            "cast_text" => {
+                self.take("CAST(")?;
+                self.expression(Self::arg(args, 0)?.as_ref())?;
+                self.take(if self.family == "postgres" {
+                    " AS pg_catalog.text)"
+                } else {
+                    " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
                 })?;
             }
             "case" => {

@@ -260,6 +260,10 @@ pub struct _Writer<'a> {
     window_hint: bool,
     /// Whether a window written so far adds up DOUBLE values on MySQL.
     adds_doubles: bool,
+    /// `rows::char_sources` of a MySQL statement.
+    char_sources: bool,
+    /// Whether the statement's CTEs cast the `rows::char_column`s as they read each source.
+    text_sources: bool,
 }
 
 impl<'a> _Writer<'a> {
@@ -295,9 +299,9 @@ impl<'a> _Writer<'a> {
         request: WriterRequest<'a>,
         subjects: Option<&'a IndexMap<MapSubject, Arc<ProjectSQLMappedSubject>>>,
     ) -> Self {
-        let (family, premises) = match request {
-            WriterRequest::Project(r) => (r.family.as_str(), &r.premises),
-            WriterRequest::Compiled(r) => (r.family.as_str(), &r.premises),
+        let (family, premises, sources) = match request {
+            WriterRequest::Project(r) => (r.family.as_str(), &r.premises, &r.sources),
+            WriterRequest::Compiled(r) => (r.family.as_str(), &r.premises, &r.sources),
         };
         Self {
             ast,
@@ -321,6 +325,8 @@ impl<'a> _Writer<'a> {
             unhinted: false,
             window_hint: false,
             adds_doubles: false,
+            char_sources: rows::char_sources(family, sources),
+            text_sources: false,
         }
     }
 
@@ -408,6 +414,39 @@ impl<'a> _Writer<'a> {
         let quote = self.quote;
         let text = format!("{quote}{}{quote}", value.replace(quote, &quote.repeat(2)));
         self.emit(&text, "identifier", role, subject)
+    }
+
+    /// Reads the sources as `text`: the statement casts each `rows::char_column` in a CTE.
+    pub fn read_text_sources(&mut self) {
+        self.text_sources = true;
+        self.char_sources = false;
+    }
+
+    /// Opens and closes the cast of `rows::char_field`, when `char` says the read needs one.
+    fn char_open(&mut self, char: bool, subject: &Subject) -> Raises<()> {
+        if char && !self.text_sources {
+            self.syntax("CAST(", "char_text_open", subject)?;
+        }
+        Ok(())
+    }
+
+    /// One operand of an ordered comparison (`rows::char_range`).
+    fn ordered(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
+        if !rows::char_range(self.char_sources, &value.operands, position) {
+            return self.operand(value, position, alias);
+        }
+        let reference = Subject::from(value.original.original_ref());
+        self.syntax("CAST(", "char_range_open", &reference)?;
+        self.operand(value, position, alias)?;
+        let close = parameters::anchor_suffix("my_utf8mb4_text", None)?;
+        self.syntax(&close, "char_range_close", &reference)
+    }
+
+    fn char_close(&mut self, char: bool, subject: &Subject) -> Raises<()> {
+        if char && !self.text_sources {
+            self.syntax(" AS pg_catalog.text)", "char_text_close", subject)?;
+        }
+        Ok(())
     }
 
     /// py: line 304

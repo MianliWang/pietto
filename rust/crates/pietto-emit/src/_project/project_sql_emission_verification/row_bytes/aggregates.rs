@@ -148,6 +148,7 @@ impl RowBytes<'_> {
         &mut self,
         column: &AggregateValueColumn,
         alias: &str,
+        looked_up: bool,
     ) -> Check<()> {
         let reference = sub(&column.aggregate.r#ref());
         let start = self.t.offset;
@@ -377,7 +378,14 @@ impl RowBytes<'_> {
             if column.argument_cast.is_some() {
                 self.syn("aggregate_argument_cast_open", &reference, "CAST(")?;
             }
+            let coalesced = looked_up && ["min", "max"].contains(&function);
+            if coalesced {
+                self.syn("aggregate_argument_coalesce_open", &reference, "COALESCE(")?;
+            }
             self.scalar(argument()?, alias)?;
+            if coalesced {
+                self.syn("aggregate_argument_coalesce_close", &reference, ")")?;
+            }
             if let Some(cast) = &column.argument_cast {
                 let close = format!(" AS {cast})");
                 self.syn("aggregate_argument_cast_close", &reference, &close)?;

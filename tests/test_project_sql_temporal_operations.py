@@ -6,13 +6,17 @@ import re
 import uuid
 
 import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 import pytest
+from _pietto_sql_emission_document import MYSQL_HINT
+
+from pietto import _native
 
 
 def _emitted(tmp_path, target, body, entry="table result:", **project):
     """The public emission document of `pietto.compiler.compile_sql`."""
     _, data = probe.temporal_case(tmp_path, target, body, entry=entry, **project)
-    return probe.decode_public(data)
+    return emission_public.decode_public(data)
 
 
 def _file_emits(tmp_path, target):
@@ -49,7 +53,7 @@ def test_temporal_filters_compare_one_carrier_and_refuse_the_rest(tmp_path, targ
     ):
         public = _emitted(tmp_path / name, target, body)
         assert public["status"] == "BLOCKED"
-        assert _blockers(public) == [("PIE-B1003", "comparison_type_pair_not_admitted")]
+        assert _blockers(public) == [("PIE-B1003", "comparison_types_not_admitted")]
 
 
 # The declaration that a query with header parameters needs.
@@ -68,7 +72,7 @@ def test_a_date_beside_a_literal_gets_a_parameter_or_the_single_file(tmp_path, t
     body = "    from rows\n    where d >= {}\n    select id\n"
     literal = tmp_path / "literal"
     public = _emitted(literal, target, body.format('"2024-05-06"'), "query result:")
-    assert _blockers(public) == [("PIE-B1003", "comparison_type_pair_not_admitted")]
+    assert _blockers(public) == [("PIE-B1003", "comparison_types_not_admitted")]
     hint = public["blockers"][0]["suggestion"]
     assert hint.endswith(f"; otherwise, {probe.SINGLE_FILE}.")
     assert _file_emits(literal, target)
@@ -161,7 +165,37 @@ def test_source_and_derived_dates_group_count_distinct_and_compare(tmp_path, tar
         "    from rows\n    select distinct:\n        day = d\n        maybe = d2\n",
     )
     assert public["status"] == "VERIFIED", public["blockers"]
-    assert "SELECT DISTINCT " in public["sql"]
+    select = (
+        f"SELECT {MYSQL_HINT} DISTINCT " if target == "mysql" else "SELECT DISTINCT "
+    )
+    assert select in public["sql"]
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("name,other", (("ts", "d"), ("d", "ts"), ("u", "d")))
+def test_distinct_names_a_wrong_storage_with_a_registered_word(
+    tmp_path, target, name, other
+):
+    """A contract that gives a `distinct` field another type's storage is refused
+    at the DISTINCT field and at the source field; the registry has each word
+    for the code that it stands beside."""
+    body = f"    from rows\n    select distinct:\n        key = {name}\n"
+    _, contract = probe.temporal_project(tmp_path / "right", target, body)
+    fields = {
+        f["name"]: f["representation"]
+        for f in json.loads(contract)["sources"][0]["fields"]
+    }
+    wrong = fields[other] | {"nullable": fields[name]["nullable"]}
+    _, data = probe.temporal_case(
+        tmp_path / "wrong", target, body, representations={name: wrong}
+    )
+    found = _blockers(emission_public.decode_public(data))
+    assert found == [
+        ("PIE-B1003", "distinct_field_storage_mismatch"),
+        ("PIE-B1002", "contract_storage_mismatch"),
+    ]
+    for code, word in found:
+        assert code in _native._detail_words()[word][0]
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -199,7 +233,7 @@ def test_date_join_keys_follow_each_targets_equality_domain(tmp_path, target):
             "    select:\n        x = rows.d\n",
             probe.encoded(contract).decode(),
         )
-        public = probe.decode_public(data)
+        public = emission_public.decode_public(data)
         if kind != "full join" or not pg:
             assert public["status"] == "VERIFIED", public["blockers"]
             if kind == "full join":
@@ -210,7 +244,7 @@ def test_date_join_keys_follow_each_targets_equality_domain(tmp_path, target):
         assert _blockers(public) == [
             (
                 "PIE-B1003",
-                "full_join_equality_outside_reviewed_int_domain",
+                "full_join_operand_type_not_admitted",
             )
         ]
 
@@ -334,7 +368,7 @@ def _hinted(join, tail, suggestion):
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, target):
-    refused = [("PIE-B1003", "scalar_meaning_requires_field_projection")]
+    refused = [("PIE-B1003", "field_meaning_not_admitted")]
     for kind, join, spelled in (
         ("full", "full join r on rows.id == r.id", "FULL JOIN"),
         ("cross", "cross join r", "CROSS JOIN"),
@@ -618,9 +652,10 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
                 )
 
             public = emitted(root, join, where)
-            assert _blockers(public) == [
-                ("PIE-B1003", "scalar_meaning_requires_field_projection")
-            ], (name, kind)
+            assert _blockers(public) == [("PIE-B1003", "field_meaning_not_admitted")], (
+                name,
+                kind,
+            )
             assert public["blockers"][0]["suggestion"] == REFUSED_JOIN.format(
                 refused, way
             ), (name, kind)
@@ -771,9 +806,7 @@ def test_explicit_microseconds_keep_the_timestamp_source_law(tmp_path, target):
     for precision in ("Timestamp(3)", "Timestamp(7)"):
         blocked = document(precision)
         assert blocked["status"] == "BLOCKED"
-        assert _blockers(blocked) == [
-            ("PIE-B1004", "logical_temporal_or_uuid_meaning_missing")
-        ]
+        assert _blockers(blocked) == [("PIE-B1004", "field_meaning_missing")]
     explicit = document("Timestamp(6)")
     assert explicit["status"] == "VERIFIED"
     assert explicit["sql"] == default["sql"]

@@ -635,14 +635,14 @@ def test_duckdb_emission_prints_writes_and_batches_its_own_document(
     assert (code, out) == (1, b"")
     assert err == (
         "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_not_reviewed\n"
+        "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_mismatch\n"
         '  hint: the reviewed duckdb release is "2.0.1"\n'
     )
 
 
 # --- rewrite rules (PL.161 (6)) ----------------------------------------------------
 
-REWRITES_REFUSED = "rewrite_rules_not_admitted_on_target"
+REWRITES_REFUSED = "rewrite_rules_not_admitted"
 
 
 def refused_rewrites_hint(target: str) -> str:
@@ -721,7 +721,7 @@ def test_rewrite_rules_v1_blocks_mysql_beside_the_default_blockers(
     main = root / "main.pietto"
     main.write_text(
         main.read_text(encoding="utf-8")
-        + "\nquery halved:\n    from rows\n    select:\n        half = ratio / 2.0\n",
+        + "\nquery halved:\n    from rows\n    select:\n        half = -ratio / 2.0\n",
         encoding="utf-8",
     )
     halved = argv(root, "mysql", kind="query")
@@ -740,8 +740,8 @@ def test_rewrite_rules_v1_blocks_mysql_beside_the_default_blockers(
     (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
     default = blockers(run(argv(root, "mysql"))[1])
     assert default[:2] == [
-        ("PIE-B1005", "inconsistent_declared_scope"),
-        ("PIE-B1003", "target_release_not_reviewed"),
+        ("PIE-B1005", "declared_scope_conflict"),
+        ("PIE-B1003", "target_release_mismatch"),
     ]
     found = blockers(run(argv(root, "mysql", rewrite_rules="v1"))[1])
     assert found == [*default[:2], ("PIE-B1003", REWRITES_REFUSED), *default[2:]]
@@ -780,8 +780,8 @@ def test_rewrite_rules_v1_is_rule_3a_on_duckdb_and_sqlite(
     )
     assert (code, err) == (1, "")
     assert blockers(out) == [
-        ("PIE-B1003", "target_release_not_reviewed"),
-        ("PIE-B1003", "literal_policy_not_admitted_on_target"),
+        ("PIE-B1003", "target_release_mismatch"),
+        ("PIE-B1003", "literal_policy_not_admitted"),
         ("PIE-B1003", REWRITES_REFUSED),
     ]
     assert run(argv(root, family, rewrite_rules="off")) == run(argv(root, family))
@@ -962,7 +962,7 @@ def test_a_selected_file_name_that_is_not_utf8_rejects_emission(
     if target == "mysql":
         assert [item["subject"]["detail"] for item in document["blockers"]] == [
             "decimal_aggregate_range_proof_missing",
-            "identifier_case_declaration_missing",
+            "identifier_case_premise_missing",
         ]
     # AVG remains refused before source-path serialization on both targets.
     main.write_text(main.read_text().replace("n = sum(money)", "n = avg(money)"))
@@ -972,7 +972,7 @@ def test_a_selected_file_name_that_is_not_utf8_rejects_emission(
     # Only the PostgreSQL contract above gained the identifier_case it needs.
     assert [item["subject"]["detail"] for item in document["blockers"]] == [
         "decimal_aggregate_range_proof_missing",
-        *(["identifier_case_declaration_missing"] if target == "mysql" else []),
+        *(["identifier_case_premise_missing"] if target == "mysql" else []),
     ]
     assert kinds(run(changed(8, "nosuch"))[1]) == [("emission_selector", None)]
     (root / "empty.json").write_text("{}")
@@ -1386,7 +1386,7 @@ def test_a_correlated_order_and_limit_read_emits_only_for_postgres(
     ] == [
         (
             "PIE-B1003",
-            "mysql_correlated_order_or_limit_read_not_admitted",
+            "correlated_read_not_admitted",
             line,
             13,
         )
@@ -2430,17 +2430,17 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
             for detail, place, way in found
         )
 
-    # The call in the JOIN query's WHERE is the one blocker, at the call: no
-    # operator, SELECT item or `on` blocker follows from it. Its way keeps the rows
-    # for its place: a filter in a LEFT JOIN `on` stays in that `on`.
-    form, page = "join_shape_not_admitted_in_slice7", "docs/project-package.md"
+    # The refused form is the one blocker, at the form, and its word names the
+    # clause: no operator, SELECT item or `on` blocker follows from it. Its way keeps
+    # the rows for its place: a filter in a LEFT JOIN `on` stays in that `on`.
+    page = "docs/project-package.md"
     # Such as a `coalesce` of Decimals of two scales, which no project takes.
     other = f" If it is refused there too, {probe.SINGLE_FILE}."
     for name, *expected in (
         (
             "compared",
             (
-                "comparison_type_pair_not_admitted",
+                "comparison_types_not_admitted",
                 "51:5",
                 "Compare two values of one type and carrier. In place of a Text or number"
                 " literal beside a Date or Decimal field, read a header parameter of the"
@@ -2451,7 +2451,7 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
         (
             "joined_call",
             (
-                form,
+                "join_where_predicate_not_admitted",
                 "58:11",
                 "A project query with a JOIN admits this scalar call only directly in a"
                 " SELECT item, not in its `where` or `let`: select the joined rows and the"
@@ -2459,30 +2459,23 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
                 f" later clause in a query that reads that one with `from`.{other}",
             ),
         ),
-        # The `match_condition` blocker of the comparison has the hint too.
         (
             "joined_on",
-            *(
-                (
-                    detail,
-                    place,
-                    "A project statement with a JOIN does not admit this scalar call in a"
-                    " JOIN `on` or a filter before a JOIN: select it as a column, such as"
-                    " `low = lower(name)`, in a query or `let` block that this one reads"
-                    " in place of its input, and match the column."
-                    f" {page}#a-form-beside-a-join shows a form over both sides or over"
-                    f" earlier JOINs.{other}",
-                )
-                for detail, place in (
-                    ("match_condition_not_in_row_domain", "64:21"),
-                    (form, "64:49"),
-                )
+            (
+                "join_on_expression_not_admitted",
+                "64:49",
+                "A project statement with a JOIN does not admit this scalar call in a"
+                " JOIN `on` or a filter before a JOIN: select it as a column, such as"
+                " `low = lower(name)`, in a query or `let` block that this one reads"
+                " in place of its input, and match the column."
+                f" {page}#a-form-beside-a-join shows a form over both sides or over"
+                f" earlier JOINs.{other}",
             ),
         ),
         (
             "joined_test",
             (
-                form,
+                "aggregate_argument_not_admitted",
                 "76:44",
                 "A project statement with a JOIN admits this conditional inside an"
                 " aggregate only as a column: select it under a name in one query or `let`"
@@ -2493,30 +2486,24 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
         ),
         (
             "joined_full",
-            *(
-                (
-                    detail,
-                    place,
-                    "A FULL JOIN `on` takes only equalities, joined by `and`, between Int or"
-                    " Float fields of its two sides that have one stored type. Put a test"
-                    " over one side in the key of that side, in a query or `let` block"
-                    " that the JOIN reads, such as `k = id if region == 3 else None`."
-                    " Write any other FULL JOIN as a `union all` of a `left join` on its"
-                    " condition and of the rows of `other` without a match;"
-                    f" {page}#a-full-join-as-a-union-all shows it. If a project refuses"
-                    f" the test there too, {probe.SINGLE_FILE}; that section shows its FULL"
-                    " JOIN.",
-                )
-                for detail, place in (
-                    ("match_condition_not_in_row_domain", "81:21"),
-                    (form, "81:49"),
-                )
+            (
+                "join_on_expression_not_admitted",
+                "81:49",
+                "A FULL JOIN `on` takes only equalities, joined by `and`, between Int or"
+                " Float fields of its two sides that have one stored type. Put a test"
+                " over one side in the key of that side, in a query or `let` block"
+                " that the JOIN reads, such as `k = id if region == 3 else None`."
+                " Write any other FULL JOIN as a `union all` of a `left join` on its"
+                " condition and of the rows of `other` without a match;"
+                f" {page}#a-full-join-as-a-union-all shows it. If a project refuses"
+                f" the test there too, {probe.SINGLE_FILE}; that section shows its FULL"
+                " JOIN.",
             ),
         ),
         (
             "joined_window",
             (
-                form,
+                "qualify_predicate_not_admitted",
                 "91:13",
                 "A project statement with a JOIN does not admit this scalar call in"
                 " `qualify`: select the window and the columns the form reads in one query"
@@ -2557,14 +2544,15 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
     assert _reasons(tmp_path, "renamed", contract) == (
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1003 UNSUPPORTED_RULE: order (main.pietto:32:5)\n"
+        "blocker PIE-B1003 UNSUPPORTED_RULE: order_by_evidence_missing"
+        " (main.pietto:32:5)\n"
         "  hint: without GROUP BY, a key must be an input field, a restated"
         " selected expression or a selected let name, of a type that orders\n",
     )
     assert _reasons(tmp_path, "arithmetic", contract) == (
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1002 REPRESENTATION: arithmetic_outside_physical_range"
+        "blocker PIE-B1002 REPRESENTATION: arithmetic_result_out_of_range"
         " (main.pietto:37:9)\n"
         "  hint: every value of this result lies outside a signed 64-bit"
         " integer, so PostgreSQL's checked bigint operation could only fail\n",
@@ -2579,9 +2567,9 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
     ) == (
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_not_reviewed\n"
+        "blocker PIE-B1003 UNSUPPORTED_RULE: target_release_mismatch\n"
         '  hint: the reviewed postgres release is "18.6"\n'
-        "blocker PIE-B1004 MISSING_EVIDENCE: client_encoding_declaration_missing\n"
+        "blocker PIE-B1004 MISSING_EVIDENCE: client_encoding_premise_missing\n"
         '  hint: add {"key":"client_encoding","scope":"statement","value":"UTF8"}'
         ' to "environment"\n',
     )
@@ -2594,7 +2582,7 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
         "blocker PIE-B1001 SOURCE_REALIZATION:"
-        " complete_ordered_source_schema_required (main.pietto:9:1)\n"
+        " contract_fields_mismatch (main.pietto:9:1)\n"
         "  related: main.pietto:6:5\n"
         '  hint: map every field of the source\'s shape once in "fields", in shape'
         " order; related lists the fields left out or out of order\n",
@@ -2632,8 +2620,8 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         (blocker["subject"]["detail"], blocker["location"]["line"])
         for blocker in failure(run(arguments)[1])["blockers"]
     ] == [
-        ("join_input_source_field_not_bound", 9),
-        ("complete_ordered_source_schema_required", 9),
+        ("contract_field_missing", 9),
+        ("contract_fields_mismatch", 9),
     ]
 
 
@@ -2652,7 +2640,7 @@ def test_a_plain_decimal_field_names_the_decimal_type_to_declare(
     assert (code, out) == (1, b"")
     assert err == (
         "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1004 MISSING_EVIDENCE: validated_decimal_parameters_missing"
+        "blocker PIE-B1004 MISSING_EVIDENCE: decimal_parameters_missing"
         " (main.pietto:6:5)\n"
         "  hint: Declare this field, or the type alias it uses, as Decimal(p, s)"
         " with the precision and scale of its column, such as Decimal(12, 2); a"
@@ -2946,6 +2934,73 @@ def test_a_package_root_emits_only_its_root_package_tables_and_queries(
         assert destination.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("storage", "limits", "carrier"),
+    [
+        ({"kind": "pg_varchar", "length": 8}, (0, 10485761), {"kind": "pg_text"}),
+        ({"kind": "pg_varchar", "length": None}, (), {"kind": "pg_text"}),
+        ({"kind": "pg_char", "length": 8}, (0, None, 10485761), {"kind": "pg_text"}),
+        (
+            {"kind": "my_char", "length": 8},
+            (0, None, 256),
+            {"kind": "my_varchar", "length": 8},
+        ),
+        *(
+            (
+                {"kind": "my_text", "length": size},
+                (0, None, size + 1),
+                {"kind": "my_utf8mb4_text"},
+            )
+            for size in (255, 65535, 16777215, 4294967295)
+        ),
+    ],
+)
+def test_a_text_field_names_the_type_and_length_of_its_column(
+    tmp_path, storage, limits, carrier
+):
+    target = "postgres" if storage["kind"].startswith("pg_") else "mysql"
+    fields = (("id", "Int", False), ("code", "Text", False))
+
+    def compiled(name, body="    select code\n", most=8, **changed):
+        column = probe.text_column(**{**storage, **changed}, most=most)
+        _, data = probe.temporal_case(
+            tmp_path / name,
+            target,
+            "    from rows\n" + body,
+            fields=fields,
+            representations={"code": column},
+        )
+        return json.loads(data)
+
+    # Each shape gives the storage of the value, not of the column that it reads.
+    for name, body in (
+        ("read", "    select code\n"),
+        ("grouped", "    group by code\n    select code, n = count()\n"),
+    ):
+        document = compiled(name, body)
+        assert document["status"] == "VERIFIED", document
+        representation = document["columns"][0]["representation"]
+        assert representation == {
+            **probe.text_column(**storage),
+            "storage": carrier,
+        }
+    for length in limits:
+        document = compiled(f"length-{length}", length=length)
+        problems = [
+            *(error["kind"] for error in document["cli_errors"]),
+            *(blocker["subject"]["detail"] for blocker in document["blockers"]),
+        ]
+        assert problems == [
+            "contract_storage_mismatch" if length else "emission_contract_schema"
+        ]
+    if storage["length"]:
+        document = compiled("domain", most=storage["length"] + 1)
+        assert [b["code"] for b in document["blockers"]] == ["PIE-B1002"]
+        # Only the contract repairs it, so the hint names the lengths of the target's storages.
+        limit = "10485760" if target == "postgres" else "16777215 or 4294967295"
+        assert limit in document["blockers"][0]["suggestion"]
+
+
 @pytest.mark.parametrize("target", TARGETS)
 def test_each_public_blocker_suggestion_is_the_text_hint(tmp_path, target):
     root, _ = project(tmp_path, target)
@@ -2980,29 +3035,34 @@ RANKED = """query ranked:
 @pytest.mark.parametrize(
     "target,relation,value,detail",
     [
-        ("mysql", "rows", "ratio / 2.0", "float_division_not_realized"),
-        ("mysql", "rows", "ratio / ratio", "float_division_not_realized"),
-        ("mysql", "rows", "ratio % 0.1", "float_remainder_exact_binary64_not_realized"),
+        # The guard repeats a MySQL quotient's operands: at most two levels.
+        (
+            "mysql",
+            "rows",
+            "ratio / (ratio / (ratio / ratio))",
+            "float_division_not_admitted",
+        ),
+        ("mysql", "rows", "ratio % 0.1", "float_remainder_not_admitted"),
         # S15 opens a MySQL `%` over fields only as a whole SELECT item.
         (
             "mysql",
             "rows",
             "ratio % ratio * ratio",
-            "float_remainder_exact_binary64_not_realized",
+            "float_remainder_not_admitted",
         ),
-        ("postgres", "rows", "ratio / None", "float_division_not_realized"),
+        ("postgres", "rows", "ratio / None", "float_division_not_admitted"),
         (
             "postgres",
             "rows",
             "None % ratio",
-            "float_remainder_exact_binary64_not_realized",
+            "float_remainder_not_admitted",
         ),
-        ("postgres", "ranked", "f / 2.0", "float_division_not_realized"),
+        ("postgres", "ranked", "f / 2.0", "float_division_not_admitted"),
         (
             "postgres",
             "ranked",
             "f % 2.0",
-            "float_remainder_exact_binary64_not_realized",
+            "float_remainder_not_admitted",
         ),
         # The form these are located and remedied as, still refused on MySQL
         # (R08 opens a field over a literal of 2 or more only).
@@ -3012,12 +3072,12 @@ RANKED = """query ranked:
 def test_project_float_division_and_remainder_are_deterministic_refusals(
     tmp_path: Path, target: str, relation: str, value: str, detail: str, policy: str
 ) -> None:
-    """A Float `/` or `%` the target cannot realize, a MySQL one over a literal
-    or field operand, a PostgreSQL one with a `None` operand and one over a
-    distribution result read from another relation, is refused at its select
-    item with the suggestion of
-    `binary_operator_not_admitted`, alike in JSON and text and for both
-    literal policies."""
+    """A Float `/` or `%` the target cannot realize, a MySQL `/` of three nested
+    levels or `%` over a literal, a PostgreSQL one with a `None` operand and one
+    over a distribution result read from another relation, is refused at its select
+    item, alike in JSON and text and for both literal policies. The MySQL `/` names
+    the `let` that works, any other has the suggestion of
+    `binary_operator_not_admitted`."""
     item = "g = " + value
     body = (
         f"query result:\n    from {relation}\n    select:\n        id\n        {item}\n"
@@ -3038,7 +3098,14 @@ def test_project_float_division_and_remainder_are_deterministic_refusals(
         "path": "main.pietto",
     }
     hint = (
-        "Use an already supported scalar form with its reviewed operand carriers,"
+        "A MySQL project writes each operand of a Float `/` more than once. Where an"
+        " operand reads a query parameter, a bind-safe literal or another relation, or"
+        " nests two quotients, name it in a `let` and divide by the name: `let rate ="
+        " b`, then `y / rate`. A JOIN `on` reads no `let`: compute the operand in a"
+        " table that the JOIN reads, or test the quotient in `where` after an INNER"
+        " JOIN. Keep any other such quotient in check/plan."
+        if (target, detail) == ("mysql", "float_division_not_admitted")
+        else "Use an already supported scalar form with its reviewed operand carriers,"
         " or keep this expression in check/plan. Do not use a cast or a different"
         " contract to force emission."
     )

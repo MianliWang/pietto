@@ -684,6 +684,10 @@ pub const STORAGE_KEYS: &[(&str, &[&str])] = &[
     ("my_blob", &["kind"]),
     ("my_varbinary", &["kind", "length"]),
     ("my_json", &["kind"]),
+    ("pg_varchar", &["kind", "length"]),
+    ("pg_char", &["kind", "length"]),
+    ("my_char", &["kind", "length"]),
+    ("my_text", &["kind", "length"]),
 ];
 
 fn keys_of(
@@ -813,7 +817,10 @@ pub fn _representation(value: &Value, path: &str, errors: &mut Vec<Arc<InputErro
                         _invalid(errors, &storage_path);
                     }
                 }
-                if has("length") && !_integer(member(items, "length"), 1) {
+                // A PostgreSQL `varchar` may have no declared length.
+                let unbounded =
+                    kind == Some("pg_varchar") && matches!(member(items, "length"), Value::Null);
+                if has("length") && !unbounded && !_integer(member(items, "length"), 1) {
                     _invalid(errors, &storage_path);
                 }
                 if has("fractional_seconds")

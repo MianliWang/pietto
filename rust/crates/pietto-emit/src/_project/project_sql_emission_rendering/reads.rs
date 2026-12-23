@@ -16,15 +16,17 @@ impl<'a> _Writer<'a> {
         let use_ref = Subject::from(&target.r#use.r#ref());
         let compared = self.compares(value);
         if kind == "scalar" {
-            let (name, _) = value
-                .column
-                .and_then(|at| rows::block_column(target, at))
-                .ok_or_else(|| unrenderable("scalar read"))?;
+            let at = value.column.ok_or_else(|| unrenderable("scalar read"))?;
+            let (name, _) =
+                rows::block_column(target, at).ok_or_else(|| unrenderable("scalar read"))?;
+            let char = rows::block_char_source(target, at);
             self.syntax("(", "scalar_open", &reference)?;
             self.syntax("SELECT ", "scalar_select", &reference)?;
+            self.char_open(char, &reference)?;
             self.identifier(&target.symbol.name, "scalar_scope", &use_ref)?;
             self.syntax(".", "scalar_column_qualifier", &reference)?;
             self.identifier(&name, "scalar_column", &reference)?;
+            self.char_close(char, &reference)?;
         } else if kind == "exists" {
             let open = if compared { "(EXISTS (" } else { "EXISTS (" };
             self.syntax(open, "exists_open", &reference)?;
@@ -134,9 +136,12 @@ impl<'a> _Writer<'a> {
         };
         self.syntax(operator, "in_operator", &reference)?;
         self.syntax("SELECT ", "in_select", &reference)?;
+        let char = rows::block_char_source(target, 0);
+        self.char_open(char, &use_ref)?;
         self.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
         self.syntax(".", "in_column_qualifier", &use_ref)?;
         self.identifier(&name, role, &subject)?;
+        self.char_close(char, &use_ref)?;
         self.syntax(" FROM ", "in_from", &reference)?;
         self.block_producer(target, "in", &use_ref)?;
         let close = if compared { ")) = 1)" } else { "))" };
@@ -166,9 +171,12 @@ impl<'a> _Writer<'a> {
             w.block_producer(target, "in", &use_ref)?;
             if column {
                 w.syntax(" WHERE ", "not_in_where", &reference)?;
+                let char = rows::block_char_source(target, 0);
+                w.char_open(char, &use_ref)?;
                 w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
                 w.syntax(".", "in_column_qualifier", &use_ref)?;
                 w.identifier(&name, role, &subject)?;
+                w.char_close(char, &use_ref)?;
             }
             Ok(())
         };

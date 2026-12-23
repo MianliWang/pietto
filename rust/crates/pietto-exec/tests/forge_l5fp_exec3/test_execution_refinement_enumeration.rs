@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use pietto_exec::_project::project_execution_reader::NativeMeta;
 use pietto_exec::_project::project_refinement_enumeration::{Enumeration, PageRequest};
 use pietto_exec::_project::project_refinement_order::{
     Coordinate, CoordinateAddress, before, check_coordinates, check_value, compare,
     integer_coordinate,
 };
-use pietto_exec::_project::project_refinement_rendering::r#ref;
+use pietto_exec::_project::project_refinement_rendering::{NativeStatement, r#ref, render};
+use pietto_exec::_project::project_refinement_verification::verify_native;
 use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue,
 };
@@ -19,8 +21,10 @@ use pyvalue::PyStr;
 use pyvalue::json::Value as Json;
 
 use super::common::{
-    CLOCK, Truth, environment, int, observed_enumerator, page_metadata, page_query, sql_truth, text,
+    CLOCK, Truth, environment, int, observed_enumerator, page_metadata, page_query, refined,
+    sql_truth, text,
 };
+use crate::forge::fixture;
 
 const LOW: i64 = i64::MIN;
 const HIGH: i64 = i64::MAX;
@@ -216,6 +220,84 @@ fn test_full_page_is_not_eof_and_equal_payload_copies_survive() {
         ["ValueError"],
         "PAGE_LIFETIME"
     );
+}
+
+/// A recovery page reads a `char(n)` column of its source as text, and does not verify without the
+/// cast: the column itself ignores or loses the spaces at its end.
+#[test]
+fn a_page_reads_a_char_column_as_text() {
+    for (target, stored, char, column, close) in [
+        (
+            "postgres",
+            r#"{"kind":"pg_text"}"#,
+            r#"{"kind":"pg_char","length":64}"#,
+            "\"text `\"\"é\"",
+            " AS pg_catalog.text)",
+        ),
+        (
+            "mysql",
+            r#"{"kind":"my_varchar","length":64}"#,
+            r#"{"kind":"my_char","length":64}"#,
+            "`text ``\"é`",
+            " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+        ),
+    ] {
+        let (source, contract, policy) = fixture(&format!("bag/{target}"));
+        let sql = |native: &NativeStatement| String::from_utf8(native.sql.clone()).expect("UTF-8");
+        let page = |contract: &str| {
+            let query = refined(&source, contract, policy);
+            let native = render(&query.statement, &query.original, &[], None, None);
+            (query, native.expect("rendered"))
+        };
+        let (query, honest) = page(&contract.replace(stored, char));
+        verify_native(&honest, &query, None, None, None).expect("the cast verifies");
+        // The source's CTE reads the column once, as `alias.column`.
+        let cast = sql(&honest);
+        let end = cast.find(&format!("{column}{close}")).expect("a cast read");
+        let open = cast[..end].rfind("CAST(").expect("its CAST");
+        let read = &cast[open + "CAST(".len()..end + column.len()];
+        let plain = cast.replace(&format!("CAST({read}{close}"), read);
+        assert_eq!(plain, sql(&page(&contract).1), "{target}");
+        let forged = NativeStatement {
+            statement: honest.statement.clone(),
+            sql: plain.into_bytes(),
+            uses: honest.uses.clone(),
+            arguments: honest.arguments.clone(),
+        };
+        assert!(verify_native(&forged, &query, None, None, None).is_err());
+    }
+}
+
+/// A page's Text key that reads a varchar column has the type of that column.
+#[test]
+fn a_text_key_has_the_type_of_the_column_that_it_reads() {
+    let (base, contract, policy) = fixture("bag/postgres");
+    let source = base
+        .split("table result:")
+        .next()
+        .expect("prefix")
+        .to_owned()
+        + "table result:\n    from rows\n    select:\n        id\n    order by text\n";
+    let named = r#"[{"key":"identifier_case","scope":"statement","value":"quoted_exact"},"#;
+    let varchar = contract
+        .replace(r#""environment":["#, &format!(r#""environment":{named}"#))
+        .replace(r#""kind":"pg_text""#, r#""kind":"pg_varchar","length":64"#);
+    let query = refined(&source, &varchar, policy);
+    assert_eq!(query.units.last().expect("a unit").order_names.len(), 1);
+    let page = |type_code| {
+        let stream = observed_enumerator(&query, 2, None, None).expect("enumeration");
+        let page = stream.request_page(None, None).expect("page");
+        let mut metadata = page_metadata(&query);
+        let NativeMeta::Postgres(key) = &mut metadata[1] else {
+            panic!("a PostgreSQL column")
+        };
+        key.type_code = type_code;
+        stream.check_page(&page, &metadata, &[], "NORMAL", None, None)
+    };
+    for type_code in [25, 1043] {
+        page(type_code).expect("a text or varchar key");
+    }
+    assert_py_err!(page(1042), ["ResultError"], "EXECUTION_METADATA");
 }
 
 /// tests/test_execution_refinement_enumeration.py::test_bad_pages_do_not_advance

@@ -77,13 +77,15 @@ choose its own outer ordering.
 
 Source fields in ordinal order and statement output columns in result
 order become dimensions. The dimension keeps the logical label and its
-SQL refers to the quoted physical column through `{CUBE}`.
+SQL refers to the quoted physical column through `{CUBE}`. A source's
+`char(n)` column is read as `CAST({CUBE}."column" AS pg_catalog.text)`, its
+[value](../project-package.md#text-storages) without the padding.
 
 | PostgreSQL storage | Cube type |
 | --- | --- |
 | `pg_int2`, `pg_int4`, `pg_int8`, `pg_numeric`, `pg_float8` | `number` |
 | `pg_bool` | `boolean` |
-| `pg_text`, `pg_uuid`, `pg_date`, `pg_timestamp` | `string` |
+| `pg_text`, `pg_varchar`, `pg_char`, `pg_uuid`, `pg_date`, `pg_timestamp` | `string` |
 
 By default, date and timestamp dimensions are strings. Use
 `--time-dimensions` to export both as [Cube time dimensions](https://docs.cube.dev/reference/data-modeling/dimensions).

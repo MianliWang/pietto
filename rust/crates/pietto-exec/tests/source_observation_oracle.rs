@@ -123,9 +123,12 @@ fn meta(value: &Value) -> NativeMeta {
             ordinal: int(&f[0]),
             name: s(&f[1]),
             r#type: s(&f[2]),
-            metadata: (items(&f[3]).iter())
-                .map(|pair| (s(&items(pair)[0]), s(&items(pair)[1])))
-                .collect(),
+            metadata: crate::adbc_metadata(
+                &s(&f[2]),
+                (items(&f[3]).iter())
+                    .map(|pair| (s(&items(pair)[0]), s(&items(pair)[1])))
+                    .collect(),
+            ),
             nullable: optional(&f[4], |v| matches!(v, Value::Bool(true))),
         }),
         other => panic!("meta kind {other}"),

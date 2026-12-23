@@ -37,6 +37,7 @@ pub fn _set_operand_select(
         if nullable {
             w.syntax("IF(TRUE, ", "set_nullable_open", &subject)?;
         }
+        w.char_open(column.char_source(), &subject)?;
         w.identifier(alias, "set_input_scope", &subject)?;
         w.syntax(".", "set_input_qualifier", &subject)?;
         w.identifier(
@@ -44,6 +45,7 @@ pub fn _set_operand_select(
             "set_input_column",
             &Subject::from(&column.terminal),
         )?;
+        w.char_close(column.char_source(), &subject)?;
         if nullable {
             w.syntax(", NULL)", "set_nullable_close", &subject)?;
         }

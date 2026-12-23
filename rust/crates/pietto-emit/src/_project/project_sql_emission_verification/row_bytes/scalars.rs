@@ -126,18 +126,24 @@ impl RowBytes<'_> {
             RowValue::SQLBlockRead(v) => self.block_read(v, alias, start),
             RowValue::SQLCapturedReference(v) => {
                 let reference = sub(v.original.original_ref());
+                let char = v.column.char_source();
+                self.char_open(char, &reference)?;
                 self.ident("capture_scope", &sub(&v.capture.r#ref()), &v.scope.name)?;
                 self.syn("capture_qualifier", &reference, ".")?;
                 self.ident("capture_column", &sub(&v.column.terminal), &v.column.name)?;
+                self.char_close(char, &reference)?;
                 self.span("capture", &reference, start);
                 Ok(())
             }
             RowValue::SQLStageReference(v) => {
                 let reference = sub(v.original.original_ref());
                 let scope = v.scope.as_ref().map_or(alias, |s| s.name.as_str());
+                let char = v.column.char_source();
+                self.char_open(char, &reference)?;
                 self.ident("value_scope", &sub(&v.port), scope)?;
                 self.syn("value_qualifier", &reference, ".")?;
                 self.ident("value_column", &sub(&v.column.terminal), &v.column.name)?;
+                self.char_close(char, &reference)?;
                 self.span("reference", &reference, start);
                 Ok(())
             }
@@ -396,11 +402,11 @@ impl RowBytes<'_> {
                     (" BETWEEN ", " AND ")
                 };
                 self.syn("between_open", &reference, "(")?;
-                self.scalar(at(0)?, alias)?;
+                self.ordered(value, 0, alias)?;
                 self.syn("between_operator", &reference, operator)?;
-                self.scalar(at(1)?, alias)?;
+                self.ordered(value, 1, alias)?;
                 self.syn("between_separator", &reference, separator)?;
-                self.scalar(at(2)?, alias)?;
+                self.ordered(value, 2, alias)?;
                 self.syn("between_close", &reference, ")")?;
                 self.span("between", &reference, start);
                 return Ok(());
@@ -555,14 +561,20 @@ impl RowBytes<'_> {
             .find(|(kind, _)| *kind == value.kind)
             .map(|(_, roles)| *roles)
             .ok_or("KeyError: operation kind")?;
+        let ordered = value.kind == "comparison" && matches!(operator, "<" | "<=" | ">" | ">=");
+        let side = if ordered {
+            Self::ordered
+        } else {
+            Self::operand
+        };
         self.syn(roles[0], &reference, "(")?;
-        self.operand(value, 0, alias)?;
+        side(self, value, 0, alias)?;
         self.syn(
             roles[1],
             &reference,
             &operator_token(value, operator).ok_or("KeyError: operator")?,
         )?;
-        self.operand(value, 1, alias)?;
+        side(self, value, 1, alias)?;
         self.syn(roles[2], &reference, ")")?;
         self.span(roles[3], &reference, start);
         Ok(())

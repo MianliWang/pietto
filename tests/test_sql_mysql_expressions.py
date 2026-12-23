@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 import _pietto_cli_public as cli_public
+import _pietto_sql_emission as probe
 import pietto.sql as sql_api
 
 SHAPE = (
@@ -391,3 +393,52 @@ def test_add_months_fails_where_mysql_gives_null(tmp_path: Path) -> None:
 
 def test_mysql_expression_renderer_stays_out_of_the_public_sql_api() -> None:
     assert "render_mysql_expression" not in sql_api.__all__
+
+
+def _over_columns(directory: Path, body: str, **storage: object) -> str:
+    """The project SQL of ``body`` over a Text column of ``storage``."""
+    _, data = probe.temporal_case(
+        directory,
+        "mysql",
+        "    from rows\n" + body,
+        fields=(("id", "Int", False), ("code", "Text", False)),
+        representations={"code": probe.text_column(**storage)},
+    )
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    return document["sql"]
+
+
+@pytest.mark.parametrize(
+    ("body", "plain", "guarded"),
+    [
+        # An index range over a CHAR column ends at a bound without its trailing spaces.
+        ('    where code < "ab "\n    select id\n', "(`s0`.`code` <", 1),
+        ('    where "a" <= code <= "ab "\n    select id\n', "(`s0`.`code` BETWEEN", 1),
+        # An index over a prefix of the column ends the bound earlier, at any of its spaces, and
+        # an `ab c` stands there as `ab`, before `ab` and a tab.
+        ('    where code < "ab c"\n    select id\n', "(`s0`.`code` <", 1),
+        ('    where code >= "ab\\t"\n    select id\n', "(`s0`.`code` >=", 1),
+        ('    where code < "ab"\n    select id\n', "(`s0`.`code` <", 0),
+        ('    where code == "ab "\n    select id\n', "(`s0`.`code` =", 0),
+        # A MIN or MAX without GROUP BY is the row that a lookup of `ab` finds.
+        ('    where code == "ab "\n    select low = min(id)\n', "MIN(`t1`.`c0`)", 1),
+        ("    select low = min(id)\n", "MIN(`s0`.`id`)", 0),
+    ],
+)
+def test_a_char_column_gives_no_answer_out_of_its_index(
+    body: str, plain: str, guarded: int, tmp_path: Path
+) -> None:
+    varchar = _over_columns(tmp_path / "varchar", body, kind="my_varchar", length=8)
+    text = _over_columns(tmp_path / "text", body, kind="my_text", length=65535)
+    char = _over_columns(tmp_path / "char", body, kind="my_char", length=8)
+    assert text == varchar
+    assert varchar.count(plain) == 1
+    assert char.count(plain) == 1 - guarded
+    if guarded:
+        read = plain.strip("(").split(" ")[0].removeprefix("MIN(").removesuffix(")")
+        cast = f"CAST({read} AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+        wrapped = f"COALESCE({read})" if "MIN" in plain else cast
+        assert char == varchar.replace(plain, plain.replace(read, wrapped))
+    else:
+        assert char == varchar

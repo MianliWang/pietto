@@ -272,9 +272,12 @@ fn meta(item: &Value) -> NativeMeta {
             ordinal: int(&item[1]),
             name: s(&item[2]),
             r#type: s(&item[3]),
-            metadata: (items(&item[5]).iter())
-                .map(|p| (s(&items(p)[0]), s(&items(p)[1])))
-                .collect(),
+            metadata: crate::adbc_metadata(
+                &s(&item[3]),
+                (items(&item[5]).iter())
+                    .map(|p| (s(&items(p)[0]), s(&items(p)[1])))
+                    .collect(),
+            ),
             nullable: opt_bool(&item[4]),
         }),
     }

@@ -311,6 +311,8 @@ impl<'a> _Writer<'a> {
             RowValue::SQLListOperation(operation) => return self.list_operation(operation, alias),
             RowValue::SQLCapturedReference(captured) => {
                 let reference = Subject::from(captured.original.original_ref());
+                let char = captured.column.char_source();
+                self.char_open(char, &reference)?;
                 self.identifier(
                     &captured.scope.name,
                     "capture_scope",
@@ -322,6 +324,7 @@ impl<'a> _Writer<'a> {
                     "capture_column",
                     &Subject::from(&captured.column.terminal),
                 )?;
+                self.char_close(char, &reference)?;
                 self.enclose("capture", &reference, start);
                 return Ok(());
             }
@@ -331,6 +334,8 @@ impl<'a> _Writer<'a> {
                     .scope
                     .as_ref()
                     .map_or(alias, |symbol| symbol.name.as_str());
+                let char = stage.column.char_source();
+                self.char_open(char, &reference)?;
                 self.identifier(scope, "value_scope", &Subject::from(&stage.port))?;
                 self.syntax(".", "value_qualifier", &reference)?;
                 self.identifier(
@@ -338,6 +343,7 @@ impl<'a> _Writer<'a> {
                     "value_column",
                     &Subject::from(&stage.column.terminal),
                 )?;
+                self.char_close(char, &reference)?;
                 self.enclose("reference", &reference, start);
                 return Ok(());
             }
@@ -392,7 +398,7 @@ impl<'a> _Writer<'a> {
                 self.enclose("is_null", &reference, start);
                 return Ok(());
             }
-            ("between", [operand, low, high]) => {
+            ("between", [_, low, _]) => {
                 // PostgreSQL takes a COLLATE in the lower bound only inside parentheses.
                 let collated = match low {
                     RowValue::SQLAnchor(anchor) => anchor.physical_type == "pg_text",
@@ -405,11 +411,11 @@ impl<'a> _Writer<'a> {
                     (" BETWEEN ", " AND ")
                 };
                 self.syntax("(", "between_open", &reference)?;
-                self.scalar(operand, alias)?;
+                self.ordered(value, 0, alias)?;
                 self.syntax(open, "between_operator", &reference)?;
-                self.scalar(low, alias)?;
+                self.ordered(value, 1, alias)?;
                 self.syntax(close, "between_separator", &reference)?;
-                self.scalar(high, alias)?;
+                self.ordered(value, 2, alias)?;
                 self.syntax(")", "between_close", &reference)?;
                 self.enclose("between", &reference, start);
                 return Ok(());
@@ -563,10 +569,16 @@ impl<'a> _Writer<'a> {
             .map(|(_, roles)| *roles)
             .ok_or_else(|| unrenderable("operation"))?;
         self.syntax("(", roles[0], &reference)?;
-        self.operand(value, 0, alias)?;
+        let ordered = value.kind == "comparison" && matches!(operator, "<" | "<=" | ">" | ">=");
+        let side = if ordered {
+            Self::ordered
+        } else {
+            Self::operand
+        };
+        side(self, value, 0, alias)?;
         let token = operator_token(value, operator).ok_or_else(|| unrenderable("operator"))?;
         self.syntax(&token, roles[1], &reference)?;
-        self.operand(value, 1, alias)?;
+        side(self, value, 1, alias)?;
         self.syntax(")", roles[2], &reference)?;
         self.enclose(roles[3], &reference, start);
         Ok(())

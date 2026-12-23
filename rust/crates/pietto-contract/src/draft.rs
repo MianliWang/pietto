@@ -346,6 +346,8 @@ fn storage_json(storage: &Storage) -> Value {
     let mut members = vec![("kind", string(storage.kind))];
     if let Some(length) = storage.length {
         members.push(("length", int(length)));
+    } else if storage.kind == "pg_varchar" {
+        members.push(("length", Value::Null));
     }
     if let (Some(p), Some(s)) = (storage.precision, storage.scale) {
         members.push(("precision", int(p)));

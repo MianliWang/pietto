@@ -1227,6 +1227,15 @@ As with `def`, the `return` line may instead follow the header's ':', as in
 This source spelling does not turn constraints or derivations into general
 runtime-callable functions; their existing semantic roles remain unchanged.
 
+### Text values
+
+A `Text` is a sequence of characters, and the spaces at its end count:
+`"ab" == "ab "` is False. A project's emission contract names the type of each
+column ([`Text` storages](project-package.md#text-storages)). There the value of
+a PostgreSQL or MySQL `CHAR(n)` column is its text without the spaces at the
+end, whatever the server pads it with: a stored `ab` equals `"ab"`, and no such
+column equals `"ab "`.
+
 ### Float values
 
 A `Float` is a finite IEEE-754 binary64 value. NaN and ±Infinity are not
@@ -2784,7 +2793,8 @@ write a direct equality such as `orders.customer_id == customers.id`.
 Each additional condition must also compare a field from each side using
 `==`, joined with `and`. Both fields must have the same type and a
 supported comparison representation. These include `Int`, `Bool`, `Text`,
-matching `Decimal(p, s)`, `Date`, `Timestamp`, `UUID` and `Bytes` keys.
+matching `Decimal(p, s)`, `Date`, `Timestamp`, `UUID` and `Bytes` keys; a `Text`
+key of a MySQL `TEXT` column is refused (PIE-B1003 `full_join_not_admitted`).
 The usual source, comparison and output checks still apply. A disjunction,
 an inequality or a null-safe comparison cannot provide this proof.
 
@@ -7110,8 +7120,9 @@ Without the `CASE`, `COUNT(DISTINCT (a, b))` would count a row such as
 `COUNT(DISTINCT a, b)`, which skips a row in which any field is NULL and
 counts `-0.0` and `0.0` as one value, as a two-database differential
 measured. MySQL projects emit `COUNT(DISTINCT a, b)` for direct signed
-`Int`, `Bool` and `Text` fields. Each text field must use `my_varchar` with
-`utf8mb4_0900_bin` and NO PAD, so trailing spaces remain significant.
+`Int`, `Bool` and `Text` fields. Each text field must be a `VARCHAR` or `CHAR`
+column in `utf8mb4_0900_bin` and NO PAD, so `'ab'` and `'ab '` count as two in a
+`VARCHAR` column; a `CHAR` column holds [no text that ends in a space](#text-values).
 Other tuple members such as Float and Decimal are refused with PIE-B1003
 `count_distinct_tuple_not_admitted`. A
 `schema_version = 1` project refuses it with PIE-S2334

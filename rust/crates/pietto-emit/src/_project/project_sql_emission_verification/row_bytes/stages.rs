@@ -106,9 +106,11 @@ impl RowBytes<'_> {
             };
             match (carried, column) {
                 (Some((roles, input_port, read)), _) => {
+                    self.char_open(read.char_source(), &export)?;
                     self.ident(roles[0], &input_port, alias)?;
                     self.syn(roles[1], &export, ".")?;
                     self.ident(roles[2], &sub(&read.terminal), &read.name)?;
+                    self.char_close(read.char_source(), &export)?;
                 }
                 (None, RowColumn::AggregateValue(c)) => {
                     if let Some((_, layout)) = &ranked {
@@ -120,7 +122,8 @@ impl RowBytes<'_> {
                             .ok_or("KeyError: rank")?;
                         self.ranked_value(c, alias, rank)?;
                     } else {
-                        self.aggregate_value(c, alias)?;
+                        let looked_up = rows::char_extreme(self.char_sources, body);
+                        self.aggregate_value(c, alias, looked_up)?;
                     }
                 }
                 (None, RowColumn::Window(c)) => {
@@ -256,10 +259,12 @@ impl RowBytes<'_> {
                                 self.syn("group_separator", &key, ", ")?;
                             }
                             let start = self.t.offset;
+                            let read = &column.read;
+                            self.char_open(read.char_source(), &key)?;
                             self.ident("grouping_scope", &sub(&column.input_port), alias)?;
                             self.syn("grouping_qualifier", &key, ".")?;
-                            let read = &column.read;
                             self.ident("grouping_column", &sub(&read.terminal), &read.name)?;
+                            self.char_close(read.char_source(), &key)?;
                             self.span("grouping", &key, start);
                         }
                     }

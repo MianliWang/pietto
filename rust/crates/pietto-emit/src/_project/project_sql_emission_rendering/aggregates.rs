@@ -146,11 +146,13 @@ pub(super) fn float_total(
 }
 
 /// py: `_project/project_sql_emission_rendering.py:1217`: one aggregate occurrence, its own
-/// spelling over its own exact argument.
+/// spelling over its own exact argument, inside a COALESCE when MySQL must read the rows for a MIN or
+/// MAX and not an index (`rows::char_extreme`).
 pub fn _aggregate_value(
     w: &mut _Writer<'_>,
     column: &AggregateValueColumn,
     alias: &str,
+    looked_up: bool,
 ) -> Raises<()> {
     let family = w.family();
     let function = column.function.as_str();
@@ -360,7 +362,14 @@ pub fn _aggregate_value(
         if column.argument_cast.is_some() {
             w.syntax("CAST(", "aggregate_argument_cast_open", &reference)?;
         }
+        let coalesced = looked_up && matches!(function, "min" | "max");
+        if coalesced {
+            w.syntax("COALESCE(", "aggregate_argument_coalesce_open", &reference)?;
+        }
         w.scalar(argument(column)?, alias)?;
+        if coalesced {
+            w.syntax(")", "aggregate_argument_coalesce_close", &reference)?;
+        }
         if let Some(cast) = &column.argument_cast {
             w.syntax(
                 &format!(" AS {cast})"),
