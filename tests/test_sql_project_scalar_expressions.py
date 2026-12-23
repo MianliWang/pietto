@@ -495,7 +495,82 @@ def test_a_mysql_float_quotient_that_repeats_too_much_names_the_let_that_works(
     assert refused["status"] == "BLOCKED"
     (blocker,) = refused["blockers"]
     assert blocker["subject"]["detail"] == "float_division_not_admitted"
-    assert "name it in a `let` and divide by the name" in blocker["suggestion"]
+    assert "a `let` names it too" in blocker["suggestion"]
+
+
+@pytest.mark.parametrize("joined", (False, True))
+@pytest.mark.parametrize(
+    ("detail", "header", "dividend", "operand"),
+    [
+        ("float_division_not_admitted", "low: Float", "ratio", "low"),
+        ("float_division_not_admitted", "", "ratio", "ratio / (ratio / 2.0)"),
+        ("binary_operator_not_admitted", "low: Int", "id", "id if id > low else None"),
+    ],
+)
+def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
+    tmp_path, joined, detail, header, dividend, operand
+):
+    """QUALIFY reads no `let` whose value reads a parameter, nor beside a JOIN any computed
+    one, and a `let` with `capture` lines takes no `let`: a column of an earlier query, or
+    of a `let` block, holds the operand. An ORDER BY key names the whole quotient."""
+    columns = f"        from rows\n        select id, {dividend}, part = {operand}\n"
+    columns = columns.replace("id, id,", "id,")
+
+    def document(name, target, body, source):
+        directory = tmp_path / f"{name} {target}"
+        directory.mkdir()
+        head = f"query result({header}):\n" if header else "query result:\n"
+        if source == "t" and header:
+            head += f"    let t:\n{columns}"
+        elif source == "t":
+            head = "table t:\n" + columns.replace(" " * 8, " " * 4) + head
+        body = head + body.replace("$", source)
+        # The contract of `bind_safe_literals` admits a query parameter.
+        policy = ("preserve_literals", "bind_safe_literals")[bool(header)]
+        return json.loads(emit(directory, target, body, policy)[1])
+
+    join = "    let o = rows\n    left join o on o.id == $.id\n" if joined else ""
+    value = operand.replace("id", "$.id").replace("ratio", "$.ratio")
+    lets = f"    let part = {value}\n"
+    tail = f"    from $\n{join}{{}}    select:\n        k = $.id\n"
+    qualify = "        n = row_number() window(order by $.id)\n"
+    qualify = f"{tail}{qualify}    qualify n < 9 and $.{dividend} / {{}} > {{}}\n"
+    one = "1.0" if dividend == "ratio" else "1"
+    direct = qualify.format("", f"({value})", one)
+    assert document("direct", "postgres", direct, "rows")["status"] == "VERIFIED"
+    (blocker,) = document("direct", "mysql", direct, "rows")["blockers"]
+    assert blocker["subject"]["detail"] == detail
+    if detail.startswith("float"):
+        assert (
+            "Select it as a column of an earlier query, or of a `let` block where it reads"
+            " a header parameter, and write that column in its place."
+        ) in blocker["suggestion"]
+    order = f"{lets}    let share = $.{dividend} / part\n"
+    order = f"{tail.format(order)}    order by share, $.id\n"
+    capture = f"""    let r:
+        capture rows
+        from $
+        where $.id == rows.id
+        select share = $.{dividend} / $.part
+        order by $.id
+        limit 1
+    from rows
+    left join r on True
+    select id = rows.id, r.share
+"""
+    for target in TARGETS:
+        named = document("let", target, qualify.format(lets, "part", one), "rows")
+        if header or joined:
+            (unknown,) = named["diagnostics"]
+            assert unknown["message"] == "Unknown QUALIFY reference: part"
+        else:
+            assert named["status"] == "VERIFIED"
+        for name, body, source in (
+            ("qualify", qualify.format("", "$.part", one), "t"),
+            ("order", order, "rows"),
+            ("capture", capture, "t"),
+        ):
+            assert document(name, target, body, source)["status"] == "VERIFIED", name
 
 
 # Relations that a query reads by `scalar`, `exists` or `in`, each read as a Float and
@@ -538,9 +613,8 @@ def test_a_mysql_float_quotient_over_a_relation_read_names_the_earlier_query(
         (blocker,) = document(place, "mysql", direct)["blockers"]
         assert blocker["subject"]["detail"] == "float_division_not_admitted"
         assert (
-            "Where it reads a relation by `scalar`, `exists` or `in`, which no such `let`"
-            " takes, select it as a column of an earlier query (a `let` block for a header"
-            " parameter) and divide by that column."
+            "a `let` names it too, unless it reads a relation by `scalar`, `exists` or"
+            " `in`: `let rate = b`, then `y / rate`."
         ) in blocker["suggestion"]
         named = query.format("rows", f"    let rate = {value}\n{body.format('rate')}")
         (refused,) = document(f"{place} let", "mysql", named)["diagnostics"]
@@ -623,9 +697,7 @@ def test_a_mysql_float_quotient_in_a_join_on_names_the_ways_without_a_let(tmp_pa
     (blocker,) = refused["blockers"]
     assert blocker["subject"]["detail"] == "float_division_not_admitted"
     assert (
-        "A JOIN `on` reads no such name: compute the operand in a table that the JOIN"
-        " reads, or, where it reads a query parameter, in a `let` block of the query; or,"
-        " after an INNER JOIN, test the quotient in `where`."
+        "After an INNER JOIN, a `where` can test the quotient that its `on` refuses."
     ) in blocker["suggestion"]
     named = f"    let part = {nested}\n"
     (unknown,) = document(

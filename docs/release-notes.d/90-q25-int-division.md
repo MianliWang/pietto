@@ -40,7 +40,8 @@ literal over a field or a field over a literal. `%` takes a header parameter and
 bind-safe `?` can hide a NULL, such as `(a if a > 5 else None) % 2`, and one that
 reads a `let` with `capture` lines in a statement with a `?`; and a `/` with a
 `?` whose dividend can be `None` and whose divisor computes, such as
-`a / (b - n)` with a parameter `n`: name the operand in a `let` first.
+`a / (b - n)` with a parameter `n`: name the operand first, in a `let` or, for a
+JOIN `on` or a `qualify`, in an earlier query or a `let` block.
 
 The guard writes an operand twice. An operand that reads a relation which picks
 among tied rows, such as `scalar top.m` where `top` has a `limit`, is therefore

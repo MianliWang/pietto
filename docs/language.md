@@ -2036,7 +2036,10 @@ value other than a field, without GROUP BY or aggregate, that a JOIN reads or
 that a relation with JOIN inputs reads with FROM, `check --project` reports the
 key with PIE-S2102. In each case compute the value in an earlier query, or in a
 `let` block where it reads a header parameter, and order by its column in a query
-that reads that one with `from`. On PostgreSQL and MySQL, and on DuckDB without
+that reads that one with `from`. Two values have no such way: on DuckDB any in a
+query with a header parameter, beside which its project SQL reads no earlier query
+and no `let` block, and in a `let` with `capture` lines one that reads a captured
+field. On PostgreSQL and MySQL, and on DuckDB without
 a JOIN, a `let` name that the SELECT lists is such a key too, unless its value
 reads a relation by `scalar`, `exists` or `in`, which no such `let` takes. On
 PostgreSQL and MySQL the expression written again as the key emits only where
@@ -4533,9 +4536,13 @@ literal-list `in` and `Float` conversion and the value arguments of `lower`,
 the prefix or suffix), `coalesce` (all), `nullif` (both) and `sign`, in these
 positions:
 
-- `let` bindings, `where`, JOIN `on` and the SELECT items of a query without
-  GROUP BY, HAVING or aggregates;
-- `having` comparisons and `qualify`;
+- `let` bindings, `where`, JOIN `on` (a read itself: an `on` names no such `let`)
+  and the SELECT items of a query without GROUP BY, HAVING or aggregates;
+- `having` comparisons, which take a read itself or an aggregate output whose
+  value reads one, not such a group key;
+- `qualify`, which takes a read itself or a window or aggregate output whose value
+  reads one. A `let` or another output whose value reads one is no name there
+  (PIE-S2332): select the value in a `let` block of the query and read its column;
 - ORDER BY keys that name a `let` binding or restate a selected expression
   (`order by id + cutoff` with `id` and `s = id + cutoff` selected); a restated
   key reuses that SELECT value, so a read in an ORDER key renders no placeholder
@@ -4858,9 +4865,9 @@ A MySQL project emits such a `/` of two finite `DOUBLE` values (fields,
 guard writes each operand again, so an operand that reads a header parameter,
 a bind-safe `?` or another relation is refused with PIE-B1003
 `float_division_not_admitted`, and so is one with quotients nested two deep
-(`a / (b / (c / d))`, `a / b / c / d`, also through `abs` or `coalesce`). Name
-such an operand in a `let` and divide by the name, as the suggestion says; this
-includes one that holds `any(...)`:
+(`a / (b / (c / d))`, `a / b / c / d`, also through `abs` or `coalesce`). Give
+such an operand a name, as the suggestion says. In a SELECT item, a `where` or
+another `let`, a `let` names it, also where it holds `any(...)`:
 
 ```pietto PIE-S2346
 query scaled(rate: Float):
@@ -4873,13 +4880,36 @@ No such `let` takes a read of a relation by `scalar`, `exists` or `in`
 (PIE-S2348, PIE-S2349, PIE-S2350). Select an operand that holds one as a column
 of an earlier query, such as `select y, rate = scalar big.m` in `table rated:`,
 and divide by that column in a query that reads it: `from rated` and `y / rate`.
-A `let` block of the query does the same where a header parameter is read too.
 
-A JOIN `on` reads no such name. Compute such an operand in a table that the JOIN
-reads, or test the quotient in `where` after an INNER JOIN. A table takes no
-header parameter, and no JOIN reads a query that has one (PIE-S2356), so compute an
-operand that reads one in a `let` block of the query and join that block, as
-[the project page](project-package.md#queries-for-what-a-project-refuses) shows.
+The earlier query also serves each place that reads no such `let`:
+
+- a JOIN `on`, where the JOIN reads the earlier query; after an INNER JOIN a
+  `where` can test the quotient instead;
+- `qualify`, which reads a `let` that names a field and, in a query without a JOIN
+  or GROUP BY, one computed from fields, but no other, such as one that reads a
+  header parameter (PIE-S2332);
+- an operand over the row of an `any(...)`, which reads the earlier query then;
+- a `let` with `capture` lines, which takes no `let` of its own (PIE-S2370).
+
+A table takes no header parameter, and no relation reads a query that has one
+(PIE-S2356), so select an operand that reads one in a `let` block of the query and
+read or join that block, as
+[the project page](project-package.md#queries-for-what-a-project-refuses) shows:
+
+```pietto PIE-S2346 PIE-S2345
+query leading(rate: Float):
+    let rated:
+        from samples
+        select y, divisor = rate
+    from rated
+    select:
+        y
+        n = row_number() window(order by y desc)
+    qualify n <= 10 and y / divisor > 1.0
+```
+
+An `order by` key names the whole quotient: `let share = y / divisor`, then
+`order by share`.
 
 A `let` or a relation that divides the last one's quotient multiplies the
 expression that MySQL makes of the statement by four. A project that chains
@@ -4932,7 +4962,8 @@ under `--literal-policy bind-safe`, is refused with PIE-B1003
 capturing `let` in a statement with a `?`, and a `/` that reads a `?` where the
 dividend can be `None` and the divisor holds arithmetic, a conversion, `abs` or
 a relation read, such as `a / (b - n)` with a parameter `n`: MySQL would not
-see that divisor fail. Name the operand in a `let` first.
+see that divisor fail. Name the operand first, in a `let` or as a column of an
+earlier query, as for a [`Float` quotient](#float-division).
 
 The guard writes an operand twice, so an operand that reads another relation
 reads it twice too. A relation that MySQL stores then counts as

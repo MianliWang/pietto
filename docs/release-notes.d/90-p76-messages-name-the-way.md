@@ -94,8 +94,9 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   FULL JOIN, or a JOIN in a `let` block where it reads a header parameter.
 - A new section of the project page writes these ways out: "Queries for what a project refuses".
 - PIE-S2102 for an ORDER BY key that names a SELECT output which a project cannot
-  order by yet names the way that emits on PostgreSQL, MySQL and DuckDB: compute
-  the value in an earlier query and order by its column. The hint of PIE-B1003
+  order by yet names the way that emits on PostgreSQL, MySQL and, in a query
+  without a header parameter, DuckDB: compute the value in an earlier query and
+  order by its column. The hint of PIE-B1003
   `order_by_evidence_missing` names a `let`, or that earlier query for a value
   that reads a relation by `scalar`, `exists` or `in`. Both sent the reader first
   to restate the selected expression, which is refused unless the SELECT also

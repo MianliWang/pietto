@@ -3023,16 +3023,16 @@ def test_project_float_division_and_remainder_are_deterministic_refusals(
         "path": "main.pietto",
     }
     hint = (
-        "A MySQL project writes each operand of a Float `/` more than once. Where an"
-        " operand reads a query parameter, a bind-safe literal or `any(...)`, or"
-        " nests two quotients, name it in a `let` and divide by the name: `let rate ="
-        " b`, then `y / rate`. Where it reads a relation by `scalar`, `exists` or `in`,"
-        " which no such `let` takes, select it as a column of an earlier query (a `let`"
-        " block for a header parameter) and divide by that column."
-        " A JOIN `on` reads no such name: compute the operand"
-        " in a table that the JOIN reads, or, where it reads a query parameter, in a"
-        " `let` block of the query; or, after an INNER JOIN, test the quotient in"
-        " `where`. Keep any other such quotient in check/plan."
+        "A MySQL project writes each operand of a Float `/` more than once, so one"
+        " that reads a header parameter, a bind-safe literal, `any(...)` or another"
+        " relation, or that nests two quotients, needs a name. Select it as a column"
+        " of an earlier query, or of a `let` block where it reads a header parameter,"
+        " and write that column in its place. In a SELECT item, a `where` or another"
+        " `let`, but not inside a `let` with `capture` lines, a `let` names it too,"
+        " unless it reads a relation by `scalar`, `exists` or `in`: `let rate = b`,"
+        " then `y / rate`. An `order by` key names the whole quotient: `let share = y"
+        " / rate`, then `order by share`. After an INNER JOIN, a `where` can test the"
+        " quotient that its `on` refuses. Keep any other such quotient in check/plan."
         if (target, detail) == ("mysql", "float_division_not_admitted")
         else "Use an already supported scalar form with its reviewed operand carriers,"
         " or keep this expression in check/plan. Do not use a cast or a different"
