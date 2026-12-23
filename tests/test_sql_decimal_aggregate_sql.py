@@ -669,6 +669,30 @@ def test_mysql_counts_the_digits_of_a_computed_value_before_summing_it(
         assert f"SUM(`{name}`) AS `total`" in sql[name]
 
 
+def test_mysql_refuses_a_sum_whose_digits_double_in_each_relation(
+    tmp_path: Path,
+) -> None:
+    """Relations that each square a value ten times double its digits past every
+    integer; the count stops far above MySQL's 65 digits, so the sum stays refused."""
+    squares = "".join(f"    let w{i} = w{i - 1} * w{i - 1}\n" for i in range(1, 11))
+    tables = "".join(
+        f"table s{i}:\n    from s{i - 1}\n    let w0 = v\n{squares}"
+        "    select:\n        id\n        v = w10\n    order by id\n    limit 100\n"
+        for i in range(1, 8)
+    )
+    source = (
+        "shape Row:\n    id: Int\n    a: Decimal(20, 0)\n    row_key = unique(id)\n"
+        'source h: Row = mysql.table("h")\n'
+        "table s0:\n    from h\n    select:\n        id\n        v = a\n"
+        f"{tables}query q:\n    from s7\n    select total = sum(v)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 1, run.json
+    message = run.json["diagnostics"][-1]["message"]
+    assert "clamps a larger total without an error" in message
+
+
 def test_mysql_refuses_a_clamped_sum_after_its_server_limits(tmp_path: Path) -> None:
     # The relation's other refusals keep their text: here MySQL's 127 windows in one SELECT.
     ranks = "".join(

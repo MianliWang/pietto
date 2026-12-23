@@ -2017,9 +2017,9 @@ pub fn _fanout_clause(
     let joins = &region.region.joins;
     let final_grain = &first.final_grain;
     let r#final: _Factors = final_grain.active.iter().cloned().collect();
-    // Each refused aggregate's seed with the dependencies only it may use and the LEFT JOINs
-    // that keep every row it reads without a match (`unmatched_only_joins`); without
-    // `unmatched_only`, as though there were none of these.
+    // Each refused aggregate's seed with the dependencies only it may use (without
+    // `unmatched_only`, as though no JOIN matched nothing) and the LEFT JOINs that keep every
+    // row it reads without a match (`unmatched_only_joins`).
     let seeds_of = |unmatched_only: bool| -> Result<Vec<_Seed>, pyvalue::PyError> {
         use crate::_project::project_joined_aggregation as aggregation;
         risky
@@ -2035,11 +2035,7 @@ pub fn _fanout_clause(
                         )
                     })
                     .collect();
-                let unmatched = if unmatched_only {
-                    aggregation::unmatched_only_joins(ast, aggregate)?
-                } else {
-                    BTreeSet::new()
-                };
+                let unmatched = aggregation::unmatched_only_joins(ast, aggregate)?;
                 let seed = linkage.combined_seed.factors.iter().cloned().collect();
                 Ok((seed, own, unmatched))
             })
@@ -2277,8 +2273,10 @@ pub fn _fanout_clause(
     }
 
     // The JOINs that may repeat what these aggregates read, and whether one that matches
-    // nothing is left out.
-    let repeating_joins = |seeds: &[_Seed]| -> Result<(Vec<&Arc<Join>>, bool), pyvalue::PyError> {
+    // nothing is left out: without `own_row` each of them, else those whose earlier side the
+    // aggregate reads, which such a JOIN never repeats.
+    type Repeating<'a> = Result<(Vec<&'a Arc<Join>>, bool), pyvalue::PyError>;
+    let repeating_joins = |seeds: &[_Seed], own_row: bool| -> Repeating<'_> {
         let (mut repeating, mut left_out) = (Vec::new(), false);
         for (position, join) in joins.iter().enumerate() {
             if disconnected.iter().any(|item| Arc::ptr_eq(item, join)) {
@@ -2310,7 +2308,7 @@ pub fn _fanout_clause(
                     let (read_source, read_target) =
                         (source.is_subset(&reached), target.is_subset(&reached));
                     if read_source != read_target && !(read_source && at_most_one) {
-                        if unmatched_only.contains(&position) {
+                        if unmatched_only.contains(&position) && !(own_row && read_target) {
                             left_out = true;
                             continue;
                         }
@@ -2322,12 +2320,12 @@ pub fn _fanout_clause(
         }
         Ok((repeating, left_out))
     };
-    let (mut repeating, left_out) = repeating_joins(&seeds)?;
+    let (mut repeating, left_out) = repeating_joins(&seeds, false)?;
     // A JOIN that matches nothing repeats at most its own row of NULLs. Where no other JOIN is
     // named, these aggregates are judged again without the rule that any input determines that
     // row, so it is named only for one that reads the row.
     if repeating.is_empty() && left_out {
-        (repeating, _) = repeating_joins(&seeds_of(false)?)?;
+        (repeating, _) = repeating_joins(&seeds_of(false)?, true)?;
     }
     let repeated: Vec<String> = repeating
         .iter()
@@ -4312,7 +4310,11 @@ fn compiled_repeatable(
     let operands = (_compiled_tuple(record.get("operands")?)?.iter())
         .map(_compiled_address)
         .collect::<_Compiled<Vec<_>>>()?;
-    let computed = matches!(operands[..], [operand] if operand.kind == "operation");
+    // A signed literal is an operation here and a literal to emission.
+    let computed = match operands[..] {
+        [operand] => operand.kind == "operation" && !_compiled_float_literal(records, operand)?,
+        _ => false,
+    };
     let copying = token == "/" || role == "scalar_call" && token == "round" && computed;
     let float = copying && _declared(record.get("logical")?)?.resolved_type.name == "Float";
     let copies = copies + usize::from(float);

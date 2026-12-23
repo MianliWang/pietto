@@ -180,11 +180,12 @@ pub fn resolved_window_value_result(
         {
             let current = match domain.get("max_characters") {
                 None => return Err("KeyError"),
-                Some(value) => py_number(value).ok_or("TypeError")?,
+                Some(Value::Int(current)) => current.clone(),
+                Some(value) => py_number(value).ok_or("TypeError")?.into(),
             };
             domain.insert(
                 "max_characters".to_owned(),
-                int_value(current.max(width.into())),
+                Value::Int(current.max(width.into())),
             );
         }
         return Ok(Realization::new(tag, storage, nullable, domain, None));

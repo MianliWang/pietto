@@ -279,3 +279,57 @@ fn verify_leaf_matches_oracle() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(total > 0);
 }
+
+/// Nested `replace` calls give a width past an i64, which no text reaches: the reader observes
+/// none, and the leaf agrees.
+#[test]
+fn a_text_width_past_an_i64_is_no_observed_width() {
+    let canonical = ProjectResolvedType {
+        name: "Text".into(),
+        kind: K::Builtin,
+        symbol: None,
+        nested: None,
+    };
+    let mut observed = ProducerObservation::new(0, "v", "postgres", "pg_text");
+    (observed.domain, observed.carrier) = ("text".into(), "str".into());
+    let mut check = |width: &str, seen: Option<i64>| {
+        let realized = format!(
+            r#"{{"storage": {{"kind": "pg_text"}}, "domain": {{"kind": "text", "max_characters": {width}, "encoding": "UTF8", "collation": "C", "padding": "NO PAD"}}}}"#
+        );
+        let realized = loads(&PyStr::from(realized.as_str()), &mut Hooks::default()).expect("JSON");
+        observed.text = Some(TextObservation {
+            max_characters: seen,
+            encoding: "UTF8".into(),
+            collation: "C".into(),
+            padding: "NO PAD".into(),
+            storage_length: None,
+        });
+        outcome(_verify_leaf(
+            "postgres",
+            &_storages("postgres", false),
+            false,
+            0,
+            &observed,
+            false,
+            "v",
+            &canonical,
+            N::NonNull,
+            Some(&Realization {
+                tag: "Text".into(),
+                storage: dict(field(&realized, "storage")),
+                nullable: BoolOrStr::Bool(false),
+                domain: dict(field(&realized, "domain")),
+                proven_int_range: None,
+                binding: false,
+                obligation: None,
+            }),
+            None,
+            &|| Ok(None),
+        ))
+    };
+    assert_eq!(check("9223372036854775807", Some(i64::MAX)), "ok");
+    // The first width past an i64, and the one that 128 bits hold last.
+    assert_eq!(check("9223372036854775808", None), "ok");
+    assert_eq!(check("170141183460469231731687303715884105727", None), "ok");
+    assert_ne!(check("9223372036854775807", None), "ok");
+}

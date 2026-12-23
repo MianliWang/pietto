@@ -50,8 +50,10 @@ proof comes from something only one of them reads:
 A refusal names the JOINs and the remedies that this proof still misses, so
 the text of PIE-S2381 can differ from before, and so can that of PIE-S2333
 after a JOIN whose `on` relates two earlier inputs, after such a FULL JOIN, or
-after a LEFT JOIN whose input WHERE keeps None: that LEFT JOIN is not named
-where another JOIN is. A refused single-file aggregate over the own side of a
-FULL JOIN, for example, now names the remedy that a project names,
+after a LEFT JOIN whose input WHERE keeps None. A single file does not name that
+LEFT JOIN where it joins a source; a project can name it where an aggregate or a
+GROUP BY key reads its None, or where its `on` reads no earlier input. A refused
+single-file aggregate over the own side of a FULL JOIN, for example, now names
+the remedy that a project names,
 `read no row that JOIN customers keeps without a match`. The SQL of programs
 that Pietto accepted before does not change.

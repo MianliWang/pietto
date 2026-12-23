@@ -796,7 +796,8 @@ pub fn _verify_leaf(
                 return domain_error();
             }
             text = Some(TextObservation {
-                max_characters: maximum.map(|m| m as i64),
+                // No text reaches a width past an i64, so the reader observes none there.
+                max_characters: maximum.and_then(|m| i64::try_from(m).ok()),
                 encoding: expected.0.into(),
                 collation: expected.1.into(),
                 padding: expected.2.into(),

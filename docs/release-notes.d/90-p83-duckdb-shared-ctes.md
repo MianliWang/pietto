@@ -11,9 +11,10 @@ reads such a stage, which keeps its written join order; DuckDB inlines the
 others. Each stage also selects only the columns that a later stage reads,
 or its first column when none is read. A stage with `select distinct`, a set
 operation other than `union all` and a VALUES source keep all their columns,
-as does a stage with an `order by` key that names an output of its own
-`select` such as `k = -amount`, `k = amount + 1` or, without `group by`,
-`k = amount` of an `Int` field.
+as does a stage with an `order by` key that names an output which its own
+`select` computes: with `group by` any output but a field, a single aggregate
+or a window, such as `k = len(note)` or `k = count() + 1`, else `k = -amount`,
+`k = amount + 1` or `k = amount` of an `Int` field.
 
 The SQL of staged DuckDB statements changes, and its node count and size
 fall. Rows and diagnostics do not change, but for three cases. The limits on

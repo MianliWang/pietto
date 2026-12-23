@@ -320,15 +320,14 @@ pub fn column_realization(
 }
 
 /// `int(value)` of a JSON domain value (an int, a decimal string or a bool).
-/// shortcut: widths beyond i128 panic, a character count never reaches them.
-fn py_int(value: &Value) -> i128 {
+/// A contract may state a width of any size, so this stays an integer of any size.
+fn py_int(value: &Value) -> pyvalue::PyInt {
     match value {
-        Value::Int(v) => v.decimal_unlimited().parse().expect("i128 max_characters"),
-        Value::Bool(b) => i128::from(*b),
-        Value::Str(s) => s
-            .as_str()
-            .and_then(|s| s.trim().parse::<i128>().ok())
-            .expect("ValueError: int() of a non-integer max_characters"),
+        Value::Int(v) => v.clone(),
+        Value::Bool(b) => pyvalue::PyInt::from(i64::from(*b)),
+        Value::Str(s) => {
+            pyvalue::PyInt::parse(s).expect("ValueError: int() of a non-integer max_characters")
+        }
         _ => panic!("TypeError: int() of a non-number max_characters"),
     }
 }
@@ -458,7 +457,7 @@ pub fn resolved_column_realization(
             let widest = if widths().any(|width| matches!(width, Value::Null)) {
                 Value::Null
             } else {
-                Value::Int(widths().map(py_int).max().expect("operands").into())
+                Value::Int(widths().map(py_int).max().expect("operands"))
             };
             domain.insert("max_characters".to_owned(), widest);
         } else if tag == "Decimal" {

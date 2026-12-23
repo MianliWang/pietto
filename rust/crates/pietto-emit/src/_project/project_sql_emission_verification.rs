@@ -717,10 +717,6 @@ fn py_number(value: &Value) -> Option<i128> {
     }
 }
 
-fn int_value(value: i128) -> Value {
-    Value::Int(PyInt::from(i64::try_from(value).expect("an i64 width")))
-}
-
 /// A dict of JSON values in this insertion order.
 fn dict_pairs(pairs: &[(&str, Value)]) -> rows::Dict {
     pairs

@@ -6433,7 +6433,7 @@ pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
             clauses.push(Lv::t([
                 Lv::s(&line_node.operator),
                 output.clone(),
-                int_lv(value),
+                int_lv(value)?,
             ]));
         }
         let level = Lv::t([
@@ -6502,15 +6502,12 @@ pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
         )
 }
 
-/// An authored int literal as a level value (shortcut: a literal past i64 panics, as no
-/// paired form reads one).
-fn int_lv(value: &pyvalue::PyInt) -> crate::_project::project_sql_emission_sum_forms::Lv {
-    crate::_project::project_sql_emission_sum_forms::Lv::Int(
-        value
-            .decimal_unlimited()
-            .parse()
-            .expect("an Int literal within i64"),
-    )
+/// An authored int literal as a level value; None for one past i64, which no paired form reads.
+fn int_lv(value: &pyvalue::PyInt) -> Option<crate::_project::project_sql_emission_sum_forms::Lv> {
+    let value = value.decimal_unlimited().parse().ok()?;
+    Some(crate::_project::project_sql_emission_sum_forms::Lv::Int(
+        value,
+    ))
 }
 
 /// py: `_project/project_sql_emission_rows.py:4985`
@@ -6668,7 +6665,7 @@ pub fn _mysql_s03_test(
             {
                 return None;
             }
-            vec![Some(Lv::s(">")), read(c.left), Some(int_lv(value))]
+            vec![Some(Lv::s(">")), read(c.left), int_lv(value)]
         }
         Expr::BinaryExpr(b)
             if matches!(ast.get(b).operator.as_str(), "and" | "or")
@@ -14133,10 +14130,8 @@ pub fn resolved_scalar_call_realization(
         else {
             return Err(("PIE-B1004", "text_replace_result_bound_missing"));
         };
-        // shortcut: the product of two contract widths fits i128; a wider one panics.
-        let maximum = input_maximum
-            .checked_mul(replacement_maximum.max(1))
-            .expect("width product within i128");
+        // A PostgreSQL text holds 1 GB, so a bound that stops at i128's largest value holds.
+        let maximum = input_maximum.saturating_mul(replacement_maximum.max(1));
         if !checked_text(Some(maximum)) {
             return Err(("PIE-B1002", "text_replace_result_out_of_range"));
         }
@@ -14217,10 +14212,7 @@ pub fn resolved_scalar_call_realization(
         let Some(widths) = widths else {
             return Err(("PIE-B1004", "text_concat_result_bound_missing"));
         };
-        let total = widths
-            .into_iter()
-            .try_fold(0_i128, i128::checked_add)
-            .ok_or(("PIE-B1004", "text_concat_result_bound_missing"))?;
+        let total = widths.into_iter().fold(0, i128::saturating_add);
         if checked_text(Some(total))
             && let Some(result) =
                 _text_carrier_result(family, values, nullable, Some(&wide_value(total)))

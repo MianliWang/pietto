@@ -27,6 +27,8 @@ from _pietto_sql_emission_state import _State
 
 # A MySQL Int negation of anything but a literal: `-x` of a constant below zero is a DECIMAL.
 _ZERO_MINUS = "(CAST(0 AS SIGNED) - "
+# The largest bound of a computed text; a larger one stops here.
+_WIDEST = 2**127 - 1
 
 
 def _unguarded(node):
@@ -1220,6 +1222,14 @@ class _Scalars(_State):
                     close in {") AS CHAR) AS DATETIME(6))", ") AS CHAR) AS DATE)"},
                     "nullif text cast",
                 )
+            elif opening in {"CAST(CONCAT(", "CAST(REPLACE("}:
+                # MySQL: the bound that this cast writes is judged with the value.
+                operands = [self.row_parse(block, port_kind)]
+                while self.peek() == "scalar_call_separator":
+                    self.take("syntax", "scalar_call_separator", ", ", original)
+                    operands.append(self.row_parse(block, port_kind))
+                name = opening[5:-1].lower()
+                _, close = self.lexical[self.cursor]
             elif opening == "CAST(" and self.family == "postgres":
                 operands, name, close = (
                     [self.row_parse(block, port_kind)],
@@ -1295,7 +1305,9 @@ class _Scalars(_State):
                 "name": name,
                 "operands": operands,
                 "widened": name == "abs" and widened,
-                "text_cast": close if opening == "CAST(CAST(NULLIF(" else None,
+                "text_cast": close
+                if opening in {"CAST(CAST(NULLIF(", "CAST(CONCAT(", "CAST(REPLACE("}
+                else None,
                 "round_cast": round_cast,
             }
         if role == "exists_open":
@@ -2051,14 +2063,33 @@ class _Scalars(_State):
             if maximum is not None:
                 domain["max_characters"] = maximum
             if self.family == "mysql":
-                _need(domain["max_characters"] <= 16383, "Text result bound")
-                storage = {"kind": "my_varchar", "length": domain["max_characters"]}
+                width = domain["max_characters"]
+                _need(width <= 16_777_216, "Text result bound")
+                storage = (
+                    {"kind": "my_varchar", "length": width}
+                    if width <= 16383
+                    else {"kind": "my_utf8mb4_text"}
+                )
             return {
                 "tag": "Text",
                 "storage": storage,
                 "nullable": nullable,
                 "domain": domain,
             }
+
+        def grown_text_cast(bound):
+            # MySQL types a CONCAT, and a REPLACE that can grow, too short: only
+            # those cast their value to its bound.
+            _need(
+                node.get("text_cast")
+                == (
+                    f") AS CHAR({bound}) CHARACTER SET utf8mb4)"
+                    " COLLATE utf8mb4_0900_bin"
+                    if self.family == "mysql" and bound is not None
+                    else None
+                ),
+                "grown text cast",
+            )
 
         def text_carrier_result(values, maximum=None):
             concrete = [item for item in values if not item.get("null")]
@@ -2369,23 +2400,24 @@ class _Scalars(_State):
                     ),
                     "replace operands",
                 )
-                return text_carrier_result(
-                    (text, needle, replacement),
-                    text["domain"]["max_characters"]
-                    * max(1, replacement["domain"]["max_characters"]),
+                width = text["domain"]["max_characters"]
+                bound = min(
+                    width * max(1, replacement["domain"]["max_characters"]), _WIDEST
                 )
+                grown_text_cast(bound if bound > width else None)
+                return text_carrier_result((text, needle, replacement), bound)
             if name == "concat" and len(operands) >= 2:
                 _need(
                     all(item["tag"] == "Text" for item in operands), "concat operands"
                 )
-                return text_carrier_result(
-                    operands,
-                    sum(
-                        item["domain"]["max_characters"]
-                        for item in operands
-                        if not item.get("null")
-                    ),
+                bound = sum(
+                    item["domain"]["max_characters"]
+                    for item in operands
+                    if not item.get("null")
                 )
+                bound = min(bound, _WIDEST)
+                grown_text_cast(bound)
+                return text_carrier_result(operands, bound)
             if name == "same_value":
                 # NULL-safe equality of two values `==` compares: never NULL.
                 _need(len(operands) == 2, "same_value arity")

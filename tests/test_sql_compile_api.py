@@ -611,6 +611,9 @@ def selected_value(tmp_path: Path, target: str, value: str) -> Path:
         ("mysql", "round(round(coalesce(ratio, 2.0)))"),
         ("mysql", "Text(id)"),
         ("mysql", "replace(text, text, text)"),
+        # A round of a signed literal is no computed `round` in either reading.
+        ("mysql", "round(round(-2.5) / ratio)"),
+        ("mysql", "round(round(-(-2.5)) / ratio)"),
         ("postgres", 'lpad(text, id, "0")'),
     ],
 )

@@ -237,7 +237,13 @@ fn value_digits(
             let ((p1, s1), (p2, s2)) = (count(&binary.left)?, count(&binary.right)?);
             let scale = s1.max(s2);
             match binary.operator.as_str() {
-                "*" => Ok((p1 + p2, s1 + s2)),
+                // Relations that each square a value double its digits; a bound far past every
+                // limit stands for a larger one.
+                "*" => {
+                    let sum = |a: i64, b: i64| (a + b).min(1 << 60);
+                    let scale = sum(s1, s2);
+                    Ok((sum(p1 - s1, p2 - s2) + scale, scale))
+                }
                 "+" | "-" => Ok(((p1 - s1).max(p2 - s2) + 1 + scale, scale)),
                 // A remainder is below its divisor and at most its dividend (T8), so an Int sum,
                 // a MySQL DECIMAL(41, 0), can give one of more than 19 digits.
@@ -799,10 +805,11 @@ fn copy_reads(
         seen.iter().any(|&body| picks_tied_rows(&bodies[body]))
     };
     for i in (0..count).rev() {
-        let times = relation_reads(sql, &quoted[i]).len()
-            + (i + 1..count)
-                .map(|j| relation_reads(&bodies[j], &quoted[i]).len() * each[j])
-                .sum::<usize>();
+        // Reads can double at each relation, so their number stops at the largest one.
+        let times = (i + 1..count).fold(relation_reads(sql, &quoted[i]).len(), |times, j| {
+            let reads = relation_reads(&bodies[j], &quoted[i]).len();
+            times.saturating_add(reads.saturating_mul(each[j]))
+        });
         copied[i] = stored[i] && !one_row(&dependencies[i]) && times == 2 && !tied(i);
         each[i] = if stored[i] && !copied[i] {
             times.min(1)

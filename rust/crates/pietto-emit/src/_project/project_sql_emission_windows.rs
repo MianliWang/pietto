@@ -1986,7 +1986,9 @@ pub fn default_interval(default: Option<&str>) -> Option<(i128, i128)> {
     if default == BINDING_DEFAULT {
         return Some((I64_MIN.into(), I64_MAX.into()));
     }
-    let number: i128 = default.parse().expect("int(default)");
+    let digits = default.trim_start_matches(['+', '-']);
+    assert!(digits.bytes().all(|b| b.is_ascii_digit()), "int(default)");
+    let number = literal_int(default);
     Some((number, number))
 }
 
@@ -2050,11 +2052,14 @@ pub fn resolved_value_result(
         {
             let current = domain
                 .get("max_characters")
-                .and_then(rows::int_of)
+                .and_then(|current| match current {
+                    pyvalue::json::Value::Int(current) => Some(current.clone()),
+                    _ => None,
+                })
                 .expect("int max_characters");
             domain.insert(
                 "max_characters".to_owned(),
-                rows::int_value(current.max(width)),
+                pyvalue::json::Value::Int(current.max(width.into())),
             );
         }
         return (

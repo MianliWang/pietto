@@ -908,7 +908,7 @@ def test_mysql_concat_declares_the_sum_of_character_bounds(
     """A UTF-8 literal can take several bytes per character. The cast gives
     the declared character bound even when the storage is wider."""
     _, data = emit(tmp_path, "mysql", body, policy)
-    document = json.loads(data)
+    document = emission_public.decode_public(data)
     assert document["status"] == "VERIFIED", document["blockers"]
     assert document["sql"].count("CAST(CONCAT(") == len(widths)
     for width in widths:
@@ -937,7 +937,7 @@ def mysql_text(tmp_path, value, length, name="result", rest=""):
     text = contract["sources"][0]["fields"][2]["representation"]
     text["storage"]["length"] = text["domain"]["max_characters"] = length
     _, data = probe.compile_case(tmp_path, item["source"], json.dumps(contract))
-    return json.loads(data)
+    return emission_public.decode_public(data)
 
 
 @pytest.mark.parametrize(
@@ -1041,12 +1041,62 @@ def test_a_mysql_replace_that_can_grow_is_typed_by_its_bound(tmp_path, value, wi
     _, data = emit(
         tmp_path, "mysql", f"table result:\n    from rows\n    select item = {value}\n"
     )
-    document = json.loads(data)
+    document = emission_public.decode_public(data)
     assert document["status"] == "VERIFIED"
     assert document["sql"].count("CAST(REPLACE(") == (width is not None)
     if width is not None:
         close = f" AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
         assert document["sql"].count(close) == 1
+
+
+def grown(levels, by="text"):
+    """`text` with ``levels`` nested `replace` calls, each by ``by``."""
+    return "replace(" * levels + "text" + f", text, {by})" * levels
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Each call multiplies the bound of 64 by 64, and by 268,435,454.
+        grown(20),
+        grown(21),
+        grown(40),
+        grown(5, 'lpad(text, id, "0")'),
+        f"concat({grown(20)}, {grown(20)})",
+    ],
+)
+def test_a_postgres_text_bound_past_every_integer_stands(tmp_path, value):
+    """PostgreSQL fails a text of more than 1 GB itself, so the bound of a nested
+    `replace` stops at the largest one that the document holds."""
+    _, data = emit(
+        tmp_path,
+        "postgres",
+        f"table wide:\n    from rows\n    select:\n        id\n        w = {value}\n"
+        "\ntable both:\n    union all wide, wide\n"
+        "\ntable result:\n    from both\n    select:\n        w\n"
+        '        before = lag(w, 1, "none") window(order by id)\n',
+    )
+    # The reader takes no guarded `lpad`.
+    read = json.loads if "lpad" in value else emission_public.decode_public
+    document = read(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    w, before = [c["representation"]["domain"] for c in document["columns"]]
+    assert w == before
+    assert w["max_characters"] == (64**21 if value == grown(20) else 2**127 - 1)
+
+
+def test_a_window_default_past_every_integer_is_refused(tmp_path):
+    for target in TARGETS:
+        for default in (2**63, 2**127, 10**60):
+            body = (
+                "table result:\n    from rows\n"
+                f"    select item = lag(id, 1, {default}) window(order by id)\n"
+            )
+            _, data = emit(tmp_path / f"{target}{default}", target, body)
+            assert [
+                (b["code"], b["subject"]["detail"])
+                for b in json.loads(data)["blockers"]
+            ] == [("PIE-B1002", "window_default_out_of_range")]
 
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))

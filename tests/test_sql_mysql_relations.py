@@ -691,6 +691,25 @@ def test_mysql_copies_a_relation_that_a_full_join_reads_twice(
         assert ("FROM `kept`" in sql or "JOIN `kept`" in sql) == (copies == 0)
 
 
+def test_mysql_counts_reads_that_double_at_each_relation(tmp_path: Path) -> None:
+    """Each table reads the one before it twice, so the reads of the first pass any
+    integer, where a build with overflow checks ended in a panic."""
+    tables = "".join(
+        f"table s{i}:\n    from s{i - 1}\n    let other = s{i - 1}\n"
+        "    cross join other\n    select age = other.age\n"
+        for i in range(1, 66)
+    )
+    source = (
+        f"{SOURCE}table s0:\n    from users\n    select age\n{tables}"
+        "query result:\n    from s65\n    select age\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 1
+    message = run.json["diagnostics"][0]["message"]
+    assert "makes more than 30000 SELECTs of its SQL" in message
+
+
 @pytest.mark.parametrize(
     ("join", "reads", "copies"),
     [

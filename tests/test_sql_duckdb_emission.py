@@ -2193,7 +2193,7 @@ TYPED_REFUSALS = {
             ("decimal_scale_beyond_38", "big > 0.00000000001"),
         )
     },
-    # A select takes year(day); a where takes no call but a Bool one.
+    # A select takes year(day); the where of a single query takes no call but a Bool one.
     "calendar_call_in_a_where": ("where year(day) == 2024", "", FILTER),
     "calendar_call_as_an_order_key": (
         "select:\n        id\n    order by year(day)",
@@ -2265,6 +2265,27 @@ def test_typed_forms_beyond_the_route_are_refused(tmp_path: Path, case: str) -> 
         body += "    select:\n        id\n"
     status, document = emit(_typed(tmp_path / "p", body), body)
     assert (status, blockers(document)) == ("BLOCKED", expected)
+
+
+def test_a_where_over_an_earlier_table_takes_the_calendar_calls_of_a_select(
+    tmp_path: Path,
+) -> None:
+    documents = {}
+    for call in ("year(day)", "quarter(day)"):
+        body = (
+            "table days:\n    from orders\n    select id, day\n\n"
+            f"table result:\n    from days\n    where {call} == 1\n    select id\n"
+        )
+        documents[call] = emit(_typed(tmp_path / call[:4], body), body)
+    status, document = documents["year(day)"]
+    assert status == "VERIFIED", document
+    assert ' WHERE (year("e' in document["sql"]
+    # A call that no select takes is refused there too.
+    status, document = documents["quarter(day)"]
+    assert (status, blockers(document)) == (
+        "BLOCKED",
+        [("PIE-B1003", "filter_predicate_not_admitted")],
+    )
 
 
 @pytest.mark.parametrize(
@@ -3131,7 +3152,7 @@ def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -
 
 
 @pytest.mark.parametrize("value", ["len(note)", "amount * id", "1 + amount", "note"])
-def test_a_stage_orders_by_no_other_value_of_its_own_select(
+def test_an_ungrouped_stage_orders_by_no_other_value_of_its_own_select(
     tmp_path: Path, value: str
 ) -> None:
     body = _TOP + f"    select id, k = {value}\n    order by k\n" + _FROM_TOP
@@ -3159,6 +3180,33 @@ def test_a_key_over_a_join_that_names_an_output_names_the_earlier_query(
     assert sent("let", f"query result:\n{join}{named}")[0] == "BLOCKED"
     way = "query result:\n    from t\n    select id, k\n    order by k\n"
     assert sent("way", f"{way}table t:\n{join}{select}")[0] == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    ("value", "computed"),
+    [
+        ("len(note)", True),
+        ("amount * id", True),
+        ("1 + amount", True),
+        ("count() + 1", True),
+        ("note", False),
+        ("amount", False),
+        ("sum(amount)", False),
+    ],
+)
+def test_a_grouped_stage_that_orders_by_a_computed_output_keeps_every_column(
+    tmp_path: Path, value: str, computed: bool
+) -> None:
+    body = (
+        _TOP + "    group by id, amount, note\n    select:\n        id\n"
+        f"        n = count()\n        k = {value}\n    order by k\n" + _FROM_TOP
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    # The next stage reads only id; an ordering by position keeps n and k too.
+    sql = document["sql"]
+    assert sql.count(' AS "e') == (3 if computed else 1), sql
+    assert (" ORDER BY 3 ASC NULLS LAST LIMIT 2)" in sql) is computed
 
 
 @pytest.mark.parametrize(

@@ -5635,10 +5635,11 @@ _LINES_WITHOUT_ORDER = (
 
 
 @pytest.mark.parametrize(
-    ("joins", "call", "cause"),
+    ("joins", "unmatched", "call", "cause"),
     [
         pytest.param(
             _LINES_WITHOUT_ORDER,
+            ("orders",),
             "count(orders.amount)",
             "repeated by JOIN orders",
             id="of_that_input",
@@ -5646,6 +5647,7 @@ _LINES_WITHOUT_ORDER = (
         pytest.param(
             _LINES_WITHOUT_ORDER
             + "    left join payments on payments.id == orders.id\n",
+            ("orders",),
             "count(payments.paid)",
             "repeated by JOIN orders",
             id="of_an_input_that_determines_it",
@@ -5654,6 +5656,7 @@ _LINES_WITHOUT_ORDER = (
             _LINES_WITHOUT_ORDER
             + "    left join payments on payments.order_id == orders.customer_id "
             "or payments.channel == 3\n",
+            ("orders",),
             "count(payments.paid)",
             "repeated by JOIN payments",
             id="of_an_input_whose_on_reads_it",
@@ -5661,22 +5664,34 @@ _LINES_WITHOUT_ORDER = (
         pytest.param(
             "    from items\n    left join orders on orders.id == items.order_id\n"
             "    cross join customers\n",
+            ("orders",),
             "sum(customers.region)",
             f"that a JOIN repeats; match a unique key of items in `on`, {_OTHERS_REMEDY}",
             id="of_an_input_beside_it",
         ),
+        # Neither never-matched JOIN repeats a customer; each item does.
+        pytest.param(
+            "    from items\n    left join orders on orders.id == items.order_id\n"
+            "    cross join customers\n"
+            "    left join payments on payments.channel == customers.id\n",
+            ("orders", "payments"),
+            "sum(customers.region)",
+            f"that a JOIN repeats; match a unique key of items in `on`, {_OTHERS_REMEDY}",
+            id="of_an_input_beside_two_of_them",
+        ),
     ],
 )
 def test_a_never_matched_join_is_named_only_for_an_aggregate_that_reads_its_row(
-    joins: str, call: str, cause: str, tmp_path: Path
+    joins: str, unmatched: tuple[str, ...], call: str, cause: str, tmp_path: Path
 ) -> None:
     """Under `orders.id is None` the LEFT JOIN gives every row the same row of
     NULLs: it repeats that row and nothing else."""
 
+    never = " and ".join(f"{name}.id is None" for name in unmatched)
     source = (
         _JOINED_ROWS + "query lines:\n    from items\n    select:\n"
         "        order_id = items.order_id\n"
-        f"query q:\n{joins}    where orders.id is None\n    select:\n        n = {call}\n"
+        f"query q:\n{joins}    where {never}\n    select:\n        n = {call}\n"
     )
     assert _fanout_check(tmp_path, "never_matched", source) == [
         ("PIE-S2333", f"{_UNAVAILABLE}q (an aggregate may read rows {cause}{_ROUTE})")

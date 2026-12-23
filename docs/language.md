@@ -2391,7 +2391,9 @@ three bytes do. It fails for some numbers of rows and not for others, so raise t
 variable for such rows. An INTERSECT or EXCEPT over a text that can pass 16,383
 characters is refused on MySQL with PIE-B1003 `set_text_width_limit_exceeded`:
 MySQL ended one with error 1037 where its rows just filled
-`set_operations_buffer_size`. UNION takes such a text.
+`set_operations_buffer_size`. UNION takes such a text beside another one; every
+set operation refuses it beside a text of at most 16,383 characters, such as a
+`VARCHAR` column, with PIE-B1002 `set_column_storage_mismatch`.
 `except all a, b, c` takes away the copies in `b` and in `c` together, so there
 one number runs through the UNION ALL of `b` and `c`. An index lookup in
 MySQL's table of a UNION DISTINCT finds no NULL, so a MySQL relation that is a
@@ -5468,10 +5470,16 @@ of up to 16,383 characters is a `VARCHAR` and a longer one a `TEXT`, up to
 16,777,216 characters, four bytes each of which fill MySQL's default
 `max_allowed_packet` of 64 MiB; a longer `concat` is refused (PIE-B1003). The
 execution route checks space for four bytes per character against the
-server's packet limit before running the query. SQL that you run yourself on a
-server with a smaller limit can give NULL for such a value, with a warning and
-no error. An `intersect` or `except` over a text that can pass 16,383
-characters is refused (PIE-B1003 `set_text_width_limit_exceeded`). MySQL sorts
+server's packet limit before running the query. For SQL that you run yourself,
+MySQL compares the bound with its limit: where `max_allowed_packet`, in bytes,
+is smaller than the number of characters in the bound, the cast gives NULL for
+every value, a short one too, with warning 1301 and no error. With a larger
+limit only a text of more bytes than the limit gives NULL. Raise the limit, or
+shorten an operand with `substr`, which lowers the bound. An `intersect` or
+`except` over a text that can pass 16,383 characters is refused (PIE-B1003
+`set_text_width_limit_exceeded`), and so is any set operation of one with a
+text of at most 16,383 characters, such as a `VARCHAR` column (PIE-B1002
+`set_column_storage_mismatch`): MySQL stores the two in different ways. MySQL sorts
 long texts, columns and computed ones alike, only in a `sort_buffer_size`
 several times their size: with the default 256 KiB an `order by` or a window
 took texts of 20,000 bytes and ended with error 1038 at 30,000, which a route
@@ -8051,9 +8059,11 @@ aggregate reads the rows that JOIN keeps without a match, and the remedy says
 aggregate already reads none of those rows, another JOIN repeats its rows, and
 a single file does not name that input. An input whose key only the `on` of
 FULL JOINs after it matches is not named either; the refusal then names
-only the last two remedies. In both modes, a LEFT JOIN whose input WHERE
-keeps NULL-extended on every row (`where payments.id is None`) is not named as
-repeating, and its `on` does not count as matching a key: with
+only the last two remedies. A single file does not name the LEFT JOIN of a
+source that WHERE keeps NULL-extended on every row (`where payments.id is
+None`) as repeating; a project can still name it where an aggregate or a GROUP
+BY key reads its None, or where its `on` reads no earlier input. In both modes
+its `on` does not count as matching a key: with
 `left join orders ... left join payments on payments.order_id == orders.id`
 and that WHERE, the refusal asks for a unique key of orders, not for rows
 that JOIN payments keeps without a match, which are the only rows WHERE

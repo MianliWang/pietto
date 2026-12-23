@@ -108,30 +108,26 @@ pub fn resolved_set_column_realization(
             if reads.iter().any(|r| keys(r) != keys(first)) {
                 return Err("set text domain");
             }
-            let mut widest = i128::MIN;
+            let mut widest = None;
             let mut unbounded = false;
             for r in reads {
-                widest = widest.max(match r.domain.get("max_characters") {
-                    None => 0,
+                let width = match r.domain.get("max_characters") {
+                    None => PyInt::from(0i64),
                     Some(Value::Null) => {
                         unbounded = true;
                         continue;
                     }
-                    Some(Value::Str(text)) => PyInt::parse(text)
-                        .map_err(|_| "invalid literal for int()")?
-                        .decimal_unlimited()
-                        .parse()
-                        .expect("an i128 width"),
-                    Some(other) => py_number(other).ok_or("TypeError")?,
-                });
+                    Some(Value::Str(text)) => {
+                        PyInt::parse(text).map_err(|_| "invalid literal for int()")?
+                    }
+                    Some(Value::Int(width)) => width.clone(),
+                    Some(other) => py_number(other).ok_or("TypeError")?.into(),
+                };
+                widest = widest.max(Some(width));
             }
             domain.insert(
                 "max_characters".to_owned(),
-                if unbounded {
-                    Value::Null
-                } else {
-                    int_value(widest)
-                },
+                (widest.filter(|_| !unbounded)).map_or(Value::Null, Value::Int),
             );
         } else if tag == "Decimal" {
             fn pair(r: &Realization) -> (Option<&Value>, Option<&Value>) {
