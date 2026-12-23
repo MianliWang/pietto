@@ -4194,6 +4194,37 @@ def test_staged_derived_self_join_and_typed_values_match_by_ordinal(
     assert math.copysign(1, unknown["cost"]) < 0
 
 
+@pytest.mark.parametrize(
+    ("kind", "alone"),
+    (
+        ("inner", ()),
+        ("left", ((3, None),)),
+        ("right", ((None, 3),)),
+        ("full", ((3, None), (None, 3))),
+    ),
+)
+def test_same_value_joins_two_null_keys_and_two_zeros(
+    tmp_path: Path, kind: str, alone: tuple[tuple[int | None, int | None], ...]
+) -> None:
+    pa = _engine()
+    body = f"""query result:
+    from orders
+    let other = orders
+    {kind} join other on same_value(orders.note, other.note) and same_value(other.price, orders.price) and orders.amount == other.id
+    select a = orders.id, b = other.id
+"""
+    query = compiled(tmp_path / "p", body)
+    data = (
+        (1, 2, None, True, 0.0),
+        (2, 1, None, True, -0.0),
+        (3, 1, "a", True, 1.0),
+    )
+    rows, _ = run(pa, query, orders(pa, data))
+    assert sorted((tuple(row.values()) for row in rows), key=repr) == sorted(
+        ((1, 2), (2, 1), *alone), key=repr
+    )
+
+
 def test_staged_group_by_having_order_and_signed_sum(tmp_path: Path) -> None:
     pa = _engine()
     body = """table result:

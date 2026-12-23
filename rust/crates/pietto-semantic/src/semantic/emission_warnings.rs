@@ -192,8 +192,8 @@ pub fn emission_warnings(
 /// py: `semantic/emission_warnings.py:147` — mirror PostgreSQL's FULL JOIN
 /// rule (sql/joins.py): no `where [not] any(...)` filter may be pending
 /// before it, and each `and` conjunct of its `on`, a relationship call read
-/// as its body, must equate an Int field of the target with an Int field of
-/// an earlier input.
+/// as its body, must equate, by `==` or `same_value`, an Int field of the
+/// target with an Int field of an earlier input.
 pub fn _full_join_warnings(
     ast: &Ast,
     info: &Arc<RelationJoinsInfo>,
@@ -285,16 +285,26 @@ pub fn _full_conjunct_detail(
     type_expansions: &TypeExpansions,
     expression_value_types: &ValueTypes,
 ) -> Option<String> {
-    let Expr::ComparisonExpr(id) = condition else {
+    let sides = match condition {
+        Expr::ComparisonExpr(id) if ast.get(id).operator == "==" => {
+            Some((ast.get(id).left, ast.get(id).right))
+        }
+        Expr::CallExpr(id) => match (ast.get(id).callee, ast.get(id).arguments.as_slice()) {
+            (pietto_ast::ast_nodes::NameOrDotted::NameExpr(name), [left, right])
+                if ast.get(name).name == "same_value" =>
+            {
+                Some((*left, *right))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((left_side, right_side)) = sides else {
         return Some(_FULL_FORM.to_owned());
     };
-    let comparison = ast.get(id);
-    if comparison.operator != "==" {
-        return Some(_FULL_FORM.to_owned());
-    }
     let (Some(left), Some(right)) = (
-        info.field_reads.get(&comparison.left),
-        info.field_reads.get(&comparison.right),
+        info.field_reads.get(&left_side),
+        info.field_reads.get(&right_side),
     ) else {
         return Some(_FULL_FORM.to_owned());
     };
@@ -306,15 +316,13 @@ pub fn _full_conjunct_detail(
     {
         return Some(_FULL_FORM.to_owned());
     }
-    if !(_canonical_int(
-        ast,
-        expression_value_types.get(&comparison.left),
-        type_expansions,
-    ) && _canonical_int(
-        ast,
-        expression_value_types.get(&comparison.right),
-        type_expansions,
-    )) {
+    if !(_canonical_int(ast, expression_value_types.get(&left_side), type_expansions)
+        && _canonical_int(
+            ast,
+            expression_value_types.get(&right_side),
+            type_expansions,
+        ))
+    {
         return Some(_FULL_TYPES.to_owned());
     }
     None

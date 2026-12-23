@@ -869,8 +869,10 @@ def test_recover_names_the_records_that_are_not_the_querys(tmp_path, target):
         "left join r on lhs.id == r.id\n"
         "    select:\n        a = lhs.id\n"
         "        n = row_number() window(order by lhs.id)\n    qualify n < 3 and 1 <= r.key <= 2",
+        "left join r on same_value(lhs.key, r.key)\n    select a = lhs.id",
+        "full join r on lhs.id == r.id and same_value(lhs.key, r.key)\n    select a = lhs.id",
     ),
-    ids=["on", "where", "let", "qualify"],
+    ids=["on", "where", "let", "qualify", "same_value on", "same_value full on"],
 )
 def test_a_mysql_recovery_refuses_a_scalar_form_that_a_join_query_opened(
     tmp_path, clauses

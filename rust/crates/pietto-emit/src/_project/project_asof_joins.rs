@@ -135,11 +135,63 @@ pub(crate) fn latest_row(
 }
 
 /// The comparisons of an `and` tree, in source order; None for any other node.
-pub(crate) fn comparisons(
+fn comparisons(
     ast: &Ast,
     plan: &ProjectSQLPlan,
     root: &Ref,
 ) -> Option<Vec<Arc<ProjectSQLComparison>>> {
+    (conjuncts(ast, plan, root)?.into_iter())
+        .map(|test| match test {
+            E::ProjectSQLComparison(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A test of a DuckDB JOIN's `on`: its ref, its operands and its operator, which for a
+/// `same_value` call is that name.
+pub(crate) struct JoinTest {
+    pub r#ref: Arc<Ref>,
+    pub left: Arc<Ref>,
+    pub right: Arc<Ref>,
+    pub operator: String,
+}
+
+impl JoinTest {
+    pub(crate) fn of(ast: &Ast, test: &ProjectSQLComparison) -> Self {
+        Self {
+            r#ref: test.r#ref.clone(),
+            left: test.left.clone(),
+            right: test.right.clone(),
+            operator: ast.get(test.expression).operator.clone(),
+        }
+    }
+}
+
+/// The comparisons and `same_value` calls of an `and` tree, in source order; None for any other
+/// node.
+pub(crate) fn join_tests(ast: &Ast, plan: &ProjectSQLPlan, root: &Ref) -> Option<Vec<JoinTest>> {
+    (conjuncts(ast, plan, root)?.into_iter())
+        .map(|test| match test {
+            E::ProjectSQLComparison(c) => Some(JoinTest::of(ast, c)),
+            E::ProjectSQLScalarCall(call) if call.callee_symbol.name == "same_value" => {
+                let [left, right] = call.arguments.as_slice() else {
+                    return None;
+                };
+                Some(JoinTest {
+                    r#ref: call.r#ref.clone(),
+                    left: left.clone(),
+                    right: right.clone(),
+                    operator: "same_value".to_owned(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The operands of an `and` tree, in source order.
+fn conjuncts<'p>(ast: &Ast, plan: &'p ProjectSQLPlan, root: &'p Ref) -> Option<Vec<&'p E>> {
     let mut tests = Vec::new();
     let mut pending = vec![root];
     while let Some(operand) = pending.pop() {
@@ -151,8 +203,7 @@ pub(crate) fn comparisons(
                 pending.push(&b.right);
                 pending.push(&b.left);
             }
-            E::ProjectSQLComparison(c) => tests.push(c.clone()),
-            _ => return None,
+            test => tests.push(test),
         }
     }
     Some(tests)

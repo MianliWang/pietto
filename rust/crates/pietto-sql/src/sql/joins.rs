@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    _field_refs, _input_of, BinaryIR, ComparisonIR, ExistsIR, ExpressionIR, FieldRefIR, JoinIR,
-    JoinKindIR, LiteralIR, RelationIR, StaticValue, TypeKindIR, UnaryIR,
+    _field_refs, _input_of, BinaryIR, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldRefIR,
+    IsNullIR, JoinIR, JoinKindIR, LiteralIR, RelationIR, StaticValue, SymbolId, SymbolNamespace,
+    TypeKindIR, UnaryIR,
 };
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
@@ -116,7 +117,9 @@ pub fn render_join_sql(
         if let Some(condition) = &join.condition {
             // A latest row and an existence test hold the condition in a WHERE of their own.
             let on = join.latest.is_none() && _exists_keyword(kind).is_none();
-            conjuncts.push(if target.native_full {
+            conjuncts.push(if on && target.name == POSTGRESQL.name {
+                (target.render)(&null_safe_equalities(condition, join.target_input))?
+            } else if target.native_full {
                 (target.render)(condition)?
             } else {
                 let of = if _exists_keyword(kind).is_none() {
@@ -192,6 +195,116 @@ pub fn render_join_sql(
         ));
     }
     Ok((lines, pending))
+}
+
+/// A PostgreSQL JOIN condition with each conjunct `same_value` of the joined relation and earlier
+/// inputs written as equalities, `(a IS NULL) = (b IS NULL) AND COALESCE(a, c) = COALESCE(b, c)`.
+/// PostgreSQL sorts and hashes both sides by those; by `IS NOT DISTINCT FROM` it joins only row by
+/// row, and no FULL JOIN.
+fn null_safe_equalities(condition: &ExpressionIR, target_input: i64) -> ExpressionIR {
+    match condition {
+        ExpressionIR::BinaryIR(node) if node.operator == "and" => {
+            ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+                left: null_safe_equalities(&node.left, target_input),
+                right: null_safe_equalities(&node.right, target_input),
+                ..(**node).clone()
+            }))
+        }
+        ExpressionIR::CallIR(call) if call.callee == "same_value" => {
+            let [left, right] = call.arguments.as_slice() else {
+                return condition.clone();
+            };
+            let (Some(one), Some(other)) =
+                (one_side(left, target_input), one_side(right, target_input))
+            else {
+                return condition.clone();
+            };
+            let Some(value) = null_stand_in(left).filter(|_| one != other) else {
+                return condition.clone();
+            };
+            let (span, value_type) = (&call.span, &call.value_type);
+            let equal = |part: &dyn Fn(&ExpressionIR) -> ExpressionIR| {
+                ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+                    span: span.clone(),
+                    value_type: value_type.clone(),
+                    left: part(left),
+                    operator: "==".to_owned(),
+                    right: part(right),
+                }))
+            };
+            ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+                span: span.clone(),
+                value_type: value_type.clone(),
+                left: equal(&|side| {
+                    ExpressionIR::IsNullIR(Arc::new(IsNullIR {
+                        span: span.clone(),
+                        value_type: value_type.clone(),
+                        value: side.clone(),
+                        negated: false,
+                    }))
+                }),
+                operator: "and".to_owned(),
+                right: equal(&|side| {
+                    let callee = "coalesce".to_owned();
+                    ExpressionIR::CallIR(Arc::new(CallIR {
+                        span: span.clone(),
+                        value_type: side.value_type().clone(),
+                        callee_symbol: Some(Arc::new(SymbolId {
+                            namespace: SymbolNamespace::Callable,
+                            name: callee.clone(),
+                        })),
+                        callee,
+                        arguments: vec![
+                            side.clone(),
+                            ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+                                span: span.clone(),
+                                value_type: side.value_type().clone(),
+                                value: value.clone(),
+                            })),
+                        ],
+                    }))
+                }),
+            }))
+        }
+        _ => condition.clone(),
+    }
+}
+
+/// Whether `value` reads the joined relation (`true`) or earlier inputs. None for one that reads
+/// both, no input, or another relation by `any`.
+fn one_side(value: &ExpressionIR, target_input: i64) -> Option<bool> {
+    let mut side = None;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            ExpressionIR::ExistsIR(_) => return None,
+            ExpressionIR::FieldRefIR(field) => {
+                let joined = _input_of(field) == Some(target_input);
+                if side.replace(joined).is_some_and(|other| other != joined) {
+                    return None;
+                }
+            }
+            _ => pending.extend(value.nested_expressions()),
+        }
+    }
+    side
+}
+
+/// The value that stands for NULL in the keys of `null_safe_equalities`; any value of the type does,
+/// as the first equality keeps NULL apart. None for other types, which keep `IS NOT DISTINCT FROM`.
+fn null_stand_in(value: &ExpressionIR) -> Option<StaticValue> {
+    let value_type = value.value_type();
+    if value_type.canonical_kind != TypeKindIR::Builtin {
+        return None;
+    }
+    Some(match value_type.canonical_name.as_str() {
+        "Int" | "Float" | "Decimal" => StaticValue::Int(0),
+        "Bool" => StaticValue::Bool(false),
+        "Text" | "Bytes" => StaticValue::Str(String::new()),
+        "UUID" => StaticValue::Str("00000000-0000-0000-0000-000000000000".to_owned()),
+        "Date" | "Timestamp" => StaticValue::Date(1970, 1, 1),
+        _ => return None,
+    })
 }
 
 /// Whether a SEMI or ANTI JOIN reads no earlier input.
@@ -313,9 +426,11 @@ pub fn render_conjunction_sql(conjuncts: &[String]) -> String {
         .join(" AND ")
 }
 
-/// py: `sql/joins.py:170`: the earlier-input field of a FULL JOIN's first conjunct, if exact.
-pub fn full_join_key(join: &JoinIR) -> Option<Arc<FieldRefIR>> {
-    let mut sides: Vec<(ExpressionIR, ExpressionIR)> = join
+/// py: `sql/joins.py:170`: an earlier-input field of a FULL JOIN's ON, if the ON is exact: of its
+/// first `==`, which leaves the field NULL only in an unmatched row. Without one, of its first
+/// `same_value`, and `true`: a matched row can hold NULL there too.
+pub fn full_join_key(join: &JoinIR) -> Option<(Arc<FieldRefIR>, bool)> {
+    let mut sides: Vec<(ExpressionIR, ExpressionIR, bool)> = join
         .hops
         .iter()
         .flat_map(|hop| hop.equalities.iter())
@@ -323,6 +438,7 @@ pub fn full_join_key(join: &JoinIR) -> Option<Arc<FieldRefIR>> {
             (
                 ExpressionIR::FieldRefIR(equality.left.clone()),
                 ExpressionIR::FieldRefIR(equality.right.clone()),
+                false,
             )
         })
         .collect();
@@ -335,12 +451,28 @@ pub fn full_join_key(join: &JoinIR) -> Option<Arc<FieldRefIR>> {
                 pending.push_front(binary.left.clone());
             }
             ExpressionIR::ComparisonIR(comparison) if comparison.operator == "==" => {
-                sides.push((comparison.left.clone(), comparison.right.clone()));
+                sides.push((comparison.left.clone(), comparison.right.clone(), false));
+            }
+            ExpressionIR::CallIR(call) if call.callee == "same_value" => {
+                let [left, right] = call.arguments.as_slice() else {
+                    return None;
+                };
+                // MySQL's `coalesced` columns stand for the columns.
+                let column = |side: &ExpressionIR| match side {
+                    ExpressionIR::CallIR(call) if call.callee == "coalesce" => {
+                        match call.arguments.as_slice() {
+                            [value, same] if value == same => value.clone(),
+                            _ => side.clone(),
+                        }
+                    }
+                    _ => side.clone(),
+                };
+                sides.push((column(left), column(right), true));
             }
             _ => return None,
         }
     }
-    for (left, right) in &sides {
+    for (left, right, _) in &sides {
         let inputs = [_int_field_input(left), _int_field_input(right)];
         if inputs.contains(&None)
             || inputs
@@ -352,8 +484,10 @@ pub fn full_join_key(join: &JoinIR) -> Option<Arc<FieldRefIR>> {
             return None;
         }
     }
-    let (left, right) = sides
-        .first()
+    let (left, right, null_safe) = sides
+        .iter()
+        .find(|(_, _, null_safe)| !null_safe)
+        .or(sides.first())
         .expect("IndexError: a FULL JOIN with no conjunct");
     let key = if _int_field_input(left) == Some(join.target_input) {
         right
@@ -361,7 +495,7 @@ pub fn full_join_key(join: &JoinIR) -> Option<Arc<FieldRefIR>> {
         left
     };
     match key {
-        ExpressionIR::FieldRefIR(reference) => Some(reference.clone()),
+        ExpressionIR::FieldRefIR(reference) => Some((reference.clone(), *null_safe)),
         _ => unreachable!("an Int field input is a FieldRefIR"),
     }
 }

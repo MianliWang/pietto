@@ -835,9 +835,16 @@ impl _Statement<'_> {
             return Err(refused());
         }
         _value_type(&call.value_type, "a function result")?;
+        let bytes = name == "same_value" && args[0].value_type().canonical_name == "Bytes";
         let sql = args
             .iter()
-            .map(|arg| self.option(arg, keys))
+            .map(|arg| {
+                if bytes {
+                    self.render_value(arg, true, keys, true)
+                } else {
+                    self.option(arg, keys)
+                }
+            })
             .collect::<SqlResultOf<Vec<_>>>()?;
         Ok(match name {
             "sign" => format!("SIGN({})", sql[0]),

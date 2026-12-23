@@ -1,7 +1,6 @@
-//! `tests/test_sql_project_scalar_expressions.py`: the MySQL scalar cells, their rule two (a
-//! refused cell statement reports main's list) and the work bound of nested calls.
+//! `tests/test_sql_project_scalar_expressions.py`: the MySQL scalar cells and the work
+//! bound of nested calls.
 
-use pietto_emit::_project::forge_hooks::patch;
 use pyvalue::json::Value;
 
 use crate::forge::{Case, build_case, cases, document, field, param, text};
@@ -18,47 +17,6 @@ fn details(case: &Case) -> Vec<String> {
     (blockers.iter())
         .map(|b| text(field(field(b, "subject"), "detail")))
         .collect()
-}
-
-/// tests/test_sql_project_scalar_expressions.py::test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list
-///
-/// `patch.setattr(rows, "as_main_if_refused", lambda request, derive, refused: derive())`: the
-/// `forge-hooks` end-to-end form (the hook makes the rule answer its own derivation).
-#[test]
-fn test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_null_safe_join_cell_refused_for_another_reason_reports_mains_list",
-    );
-    assert_eq!(all.len(), 6, "two targets by three reasons");
-    for (id, calls) in all {
-        assert_eq!(calls.len(), 2, "{id}");
-        let name = param(&id, &["node_limit", "long_column", "long_label"]);
-        let detail = match name {
-            "node_limit" => "generated_structure_limit_exceeded",
-            "long_column" => "column_identifier_unrepresentable",
-            _ => "output_label_unrepresentable",
-        };
-        let alone = {
-            let _rule = patch::<fn()>("rows.as_main_if_refused", || {});
-            details(&build_case(&calls[0]))
-        };
-        assert!(alone.iter().any(|d| d == detail), "{id}: {alone:?}");
-        assert!(
-            !alone.iter().any(|d| d == "join_on_expression_not_admitted"),
-            "{id}: {alone:?}"
-        );
-        let reported = details(&build_case(&calls[1]));
-        if name == "node_limit" {
-            // Pietto emits the cell, so the contract's limit is the one reason.
-            assert_eq!(reported, [detail], "{id}");
-            continue;
-        }
-        for expected in ["join_on_expression_not_admitted", detail] {
-            assert!(reported.iter().any(|d| d == expected), "{id}: {reported:?}");
-        }
-    }
 }
 
 /// The programs of tests/test_sql_project_scalar_expressions.py::

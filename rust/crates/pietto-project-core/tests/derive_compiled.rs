@@ -315,14 +315,6 @@ impl CompletionPort for Stub {
     ) -> _Compiled<BTreeSet<Address>> {
         Ok(BTreeSet::new())
     }
-    fn nullsafe_join_fields(
-        &self,
-        family: &str,
-        structure: &str,
-        carrier: &str,
-    ) -> Vec<pyvalue::json::Value> {
-        Vec::new()
-    }
     fn parameter_realization(
         &self,
         family: &str,
@@ -596,15 +588,6 @@ impl CompletionPort for Stub {
         &[]
     }
     fn mysql_float_key_cell(&self, cell: &Cell) -> bool {
-        false
-    }
-    fn nullsafe_join_structure(&self, signature: &Cell) -> Option<String> {
-        None
-    }
-    fn nullsafe_join_carriers(&self, family: &str) -> Vec<String> {
-        Vec::new()
-    }
-    fn nullsafe_join_cell(&self, cell: &Cell) -> bool {
         false
     }
     fn compiled_join_rejections(

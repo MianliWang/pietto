@@ -261,7 +261,6 @@ pub fn realize_project_sql(
     }
     // Keep the existing blocker precedence of the narrower physical cells.
     let outcome = crate::_project::project_sql_emission_rows::as_main_if_refused(
-        ast,
         request,
         || _realize_prepared_sql(ast, request),
         |outcome| {

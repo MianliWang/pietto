@@ -1075,6 +1075,7 @@ _KEY_TYPE_ON = {
     "float_float": ("txns.f == a.flt", True),
     "int_alias": ("txns.i == a.code", True),
     "timestamp_date": ("txns.ts == a.day", True),
+    "int_same_value": ("same_value(txns.i, a.id)", False),
 }
 
 
@@ -1115,7 +1116,8 @@ def test_an_on_equality_matches_a_key_only_where_it_keeps_its_distinctions(
     a relationship body, or an `Any` with an Int or an `Any` key, matches no
     key, so an aggregate over txns gets the refusal of an unmatched key:
     PIE-S2381 in a single file, PIE-S2333 in a project. An `==` of one type
-    but `Any`, an alias, Int with Decimal or Timestamp with Date matches it."""
+    but `Any`, an alias, Int with Decimal or Timestamp with Date matches it; a
+    `same_value` matches none, even of two fields that are never None."""
 
     assert float(2**53) == float(2**53 + 1)
     on, admitted = _KEY_TYPE_ON[case]

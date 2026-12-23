@@ -256,6 +256,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         .ok_or_else(|| unrenderable("empty query"))?;
     if w.family() == "mysql" {
         w.nullable = nullable_units(units);
+        w.equated = equated_types(w.ast, units);
         (w.markers, w.stored) = null_extensions(w.ast, units, &w.nullable);
     }
     if !cte_units.is_empty() {

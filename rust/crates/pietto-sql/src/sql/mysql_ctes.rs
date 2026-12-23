@@ -19,9 +19,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    _field_refs, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
-    FieldRefRewrite, JoinIR, JoinKindIR, NamedWindowLocalSpecIR, RelationIR, SymbolId,
-    SymbolNamespace, TypeKindIR, rewrite_local_spec,
+    _field_refs, BinaryIR, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
+    FieldRefRewrite, JoinIR, JoinKindIR, NamedWindowLocalSpecIR, NullabilityIR, RelationIR,
+    SymbolId, SymbolNamespace, TypeKindIR, rewrite_local_spec,
 };
 
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
@@ -215,6 +215,7 @@ impl Ctes {
             }));
         }
         self.hashes_apart(&mut written);
+        equalities_apart(&mut written);
         Ok(written)
     }
 
@@ -963,7 +964,7 @@ impl Reader<'_> {
         for (before, join) in relation.joins.iter().enumerate() {
             // The emulation of a FULL JOIN asks whether its key is NULL.
             if join.kind == JoinKindIR::Full
-                && let Some(key) = full_join_key(join)
+                && let Some((key, false)) = full_join_key(join)
                 && let Some((_, false)) = self.column(&key, before).constant
             {
                 kept.insert(input_of(&key, relation).clone());
@@ -1682,6 +1683,107 @@ fn coalesced(value: &ExpressionIR) -> ExpressionIR {
         })),
         callee,
         arguments: vec![value.clone(), value.clone()],
+    }))
+}
+
+/// Write each `same_value` of two columns so that neither is a value that MySQL looks the other up
+/// by, where the statement compares two columns of the type by `=`, or by `<>`, which NOT makes
+/// `=`. Where an index lookup by `a <=> b` serves a table, MySQL 8.4 drops `a = b` there and keeps
+/// two NULLs, or with batched key access pairs a NULL with a 0. The columns of the `same_value` can
+/// be of a type that is never NULL only by the equality that MySQL drops.
+fn equalities_apart(statement: &mut [Arc<RelationIR>]) {
+    let mut types = HashSet::new();
+    let mut equated = |sides: [&ExpressionIR; 2]| {
+        let nullable =
+            |side: &&ExpressionIR| side.value_type().nullability != NullabilityIR::NonNull;
+        if sides.iter().any(nullable)
+            && let Some(names) = column_types(sides)
+        {
+            types.extend(names.map(str::to_owned));
+        }
+    };
+    for item in &*statement {
+        let hops = item.joins.iter().flat_map(|join| &join.hops);
+        for equality in hops.flat_map(|hop| &hop.equalities) {
+            equated([
+                &ExpressionIR::FieldRefIR(equality.left.clone()),
+                &ExpressionIR::FieldRefIR(equality.right.clone()),
+            ]);
+        }
+        for part in source_order(relation_expressions(item)) {
+            match &part {
+                ExpressionIR::ComparisonIR(node) if matches!(&*node.operator, "==" | "!=") => {
+                    equated([&node.left, &node.right]);
+                }
+                ExpressionIR::MembershipIR(node) => {
+                    for option in &node.options {
+                        equated([&node.value, option]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if types.is_empty() {
+        return;
+    }
+    for item in statement {
+        let mut apart = (**item).clone();
+        for place in places(&mut apart) {
+            if let Place::Expression(part) | Place::Condition(part, _) = place {
+                *part = same_value_apart(part, &types);
+            }
+        }
+        if apart != **item {
+            *item = Arc::new(apart);
+        }
+    }
+}
+
+/// The types of two columns.
+fn column_types([left, right]: [&ExpressionIR; 2]) -> Option<[&str; 2]> {
+    Some([column_type(left)?, column_type(right)?])
+}
+
+/// The type of a column, below any unary plus, which MySQL leaves out.
+fn column_type(value: &ExpressionIR) -> Option<&str> {
+    match value {
+        ExpressionIR::UnaryIR(node) if node.operator == "+" => column_type(&node.operand),
+        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => {
+            Some(&value.value_type().canonical_name)
+        }
+        _ => None,
+    }
+}
+
+/// `a <=> b` of `equalities_apart` as `COALESCE(a, a) <=> b AND a <=> COALESCE(b, b)`, which
+/// leaves MySQL an index lookup of either.
+fn same_value_apart(expression: &ExpressionIR, types: &HashSet<String>) -> ExpressionIR {
+    let apart = expression.map_expression_fields(|part| same_value_apart(part, types));
+    let ExpressionIR::CallIR(call) = &apart else {
+        return apart;
+    };
+    let [left, right] = call.arguments.as_slice() else {
+        return apart;
+    };
+    if call.callee != "same_value"
+        || !column_types([left, right])
+            .is_some_and(|names| names.iter().any(|name| types.contains(*name)))
+    {
+        return apart;
+    }
+    let same = |left: ExpressionIR, right: ExpressionIR| {
+        ExpressionIR::CallIR(Arc::new(CallIR {
+            arguments: vec![left, right],
+            ..(**call).clone()
+        }))
+    };
+    ExpressionIR::BinaryIR(Arc::new(BinaryIR {
+        span: call.span.clone(),
+        value_type: call.value_type.clone(),
+        left: same(coalesced(left), right.clone()),
+        operator: "and".to_owned(),
+        right: same(left.clone(), coalesced(right)),
     }))
 }
 

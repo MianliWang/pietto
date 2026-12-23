@@ -2374,18 +2374,6 @@ query compared:
     where amount >= 5
     select id
 
-query joined_same:
-    from items
-    let other = items
-    left join other on items.id == other.id and not other.qty + 1 > items.qty and same_value(items.label, other.label)
-    select a = items.id, b = other.qty
-
-query joined_full:
-    from items
-    let other = items
-    full join other on same_value(items.id, other.id)
-    select a = items.id, b = other.id
-
 query joined_forms:
     from items
     let other = items
@@ -2404,59 +2392,20 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
     )
     arguments = argv(root, "postgres", kind="query")
 
-    def blockers(*found: tuple[str, str, str]) -> tuple[int, str]:
-        return 1, "pietto.sql-emission.v1 BLOCKED\n" + "".join(
-            f"blocker PIE-B1003 UNSUPPORTED_RULE: {detail} (main.pietto:{place})\n"
-            f"  hint: {way}\n"
-            for detail, place, way in found
-        )
-
     # The refused form is the one blocker, at the form, and its word names the
-    # clause: no operator, SELECT item or `on` blocker follows from it. `same_value` is
-    # the one form that a JOIN `on` refuses, and its way keeps it in that `on`.
-    for name, *expected in (
-        (
-            "compared",
-            (
-                "comparison_types_not_admitted",
-                "51:5",
-                "Compare two values of one type and carrier. A Date or Timestamp also"
-                " compares with the other of the two and with a Text literal that writes its"
-                ' value in full, such as "2024-03-01" or "2024-03-01 12:30:00". In place of'
-                " any other Text or number literal beside a Date or Decimal field, read a"
-                " header parameter of the field's type, such as `query q(since: Date):` with"
-                f" `where shipped >= since`, outside `any(...)`; otherwise, {probe.SINGLE_FILE}.",
-            ),
-        ),
-        (
-            "joined_same",
-            (
-                "join_on_expression_not_admitted",
-                "57:83",
-                "A project statement admits `same_value` in a JOIN `on` only in a query that"
-                " does nothing but join two sources: write `same_value(a, b)` as `(a is None"
-                " and b is None or a is not None and b is not None and a == b)`, which gives"
-                " the same rows.",
-            ),
-        ),
-        (
-            "joined_full",
-            (
-                "join_on_expression_not_admitted",
-                "63:24",
-                "A FULL JOIN `on` takes only equalities, joined by `and`, between two Int or"
-                " two Float fields of its two sides. Put a test over one side in the key of"
-                " that side, in an earlier query that the JOIN reads, such as `k = id if"
-                " region == 3 else None`. Write any other FULL JOIN as a `union all` of a"
-                " `left join` on its condition and of the rows of `other` without a match;"
-                " docs/project-package.md#a-full-join-as-a-union-all shows it. If a project"
-                f" refuses the test there too, {probe.SINGLE_FILE}; that section shows its"
-                " FULL JOIN.",
-            ),
-        ),
-    ):
-        arguments[8] = name
-        assert run([*arguments, "--format", "text"])[::2] == blockers(*expected), name
+    # clause: no operator, SELECT item or `on` blocker follows from it.
+    arguments[8] = "compared"
+    assert run([*arguments, "--format", "text"])[::2] == (
+        1,
+        "pietto.sql-emission.v1 BLOCKED\n"
+        "blocker PIE-B1003 UNSUPPORTED_RULE: comparison_types_not_admitted (main.pietto:51:5)\n"
+        "  hint: Compare two values of one type and carrier. A Date or Timestamp also"
+        " compares with the other of the two and with a Text literal that writes its"
+        ' value in full, such as "2024-03-01" or "2024-03-01 12:30:00". In place of'
+        " any other Text or number literal beside a Date or Decimal field, read a"
+        " header parameter of the field's type, such as `query q(since: Date):` with"
+        f" `where shipped >= since`, outside `any(...)`; otherwise, {probe.SINGLE_FILE}.\n",
+    )
     arguments[8] = "joined_forms"
     code, out, err = run(arguments)
     assert (code, err) == (0, ""), err

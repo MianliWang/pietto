@@ -114,13 +114,6 @@ pub fn rows_apart(
     })
 }
 
-/// The `target` parameter of a case (`'postgres'` or `'mysql'`).
-pub fn target(params: &Json) -> String {
-    crate::forge_l5fp_plan1::lane::text(crate::forge_l5fp_plan1::lane::get(params, "target"))
-        .trim_matches('\'')
-        .to_owned()
-}
-
 /// Replays `function` with the test's own replacements (`specific`, by patch name and the case's
 /// parameters) before the shared ones; every recorded call is replayed, at least one of them under
 /// replacements.

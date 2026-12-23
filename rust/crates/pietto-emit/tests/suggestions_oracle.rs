@@ -78,7 +78,7 @@ fn blocker_suggestions_match_the_oracle() {
                         "Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
                     ) =>
                     {
-                        "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
+                        "For FULL JOIN use direct == or same_value comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
                     }
                     "join_shape_not_admitted" => {
                         "Use an admitted JOIN shape, or keep this query in check/plan."

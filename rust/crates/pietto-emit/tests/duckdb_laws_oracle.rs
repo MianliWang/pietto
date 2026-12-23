@@ -78,7 +78,7 @@ fn duckdb_table_laws_match_the_oracle() {
                     (Value::Str(want), Ok(got))
                         if want.as_str() == Some("Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.") =>
                     {
-                        got == "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
+                        got == "For FULL JOIN use direct == or same_value comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
                     }
                     // A JOIN `on` admits every operator that a `where` does: no text is left.
                     (Value::Str(_), Err(_)) => detail == "match_binary_operator_not_admitted",

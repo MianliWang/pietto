@@ -2551,7 +2551,8 @@ or a successful semantic check alone establishes none of those premises.
   unsupported expression domain includes conditional CASE, BETWEEN,
   literal-list IN, CAST, scalar calls other than `now()` and NOT, and R2 does
   not read the null-safe comparison of `same_value` wherever it appears (a
-  SELECT item, WHERE, a `let` or a JOIN `on`), an ordered `first` or `last`,
+  SELECT item, WHERE, a `let` or a JOIN `on`, where PostgreSQL writes it with
+  `COALESCE`), an ordered `first` or `last`,
   or a window function argument that reads a header parameter either. Modern
   source spellings such as an inclusive comparison chain or `Float(value)`
   still lower to the corresponding SQL operations and do not remove this
@@ -2570,8 +2571,8 @@ or a successful semantic check alone establishes none of those premises.
   public reason.
 - On MySQL, `save_recoverable` and `recover` refuse a query in a form that
   `0.1.11` refused, including a predicate or projection that requires
-  the direct `Int` lower bound, the forms that Phase77 opens in `0.1.12`, the MySQL
-  `Float` `same_value` in a null-safe JOIN `on` that `0.2.1` opens, a
+  the direct `Int` lower bound, the forms that Phase77 opens in `0.1.12`, each
+  `same_value` in a JOIN `on`, a
   [set of `Float` rows](language.md#mysql-float-sets) other than `union all`, the
   `Float` [`+`, `-`, `*`, `/` and signs](language.md#mysql-float-arithmetic-cell),
   and values computed from aggregates, such as `count() + 1`, with

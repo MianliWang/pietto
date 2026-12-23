@@ -31,8 +31,8 @@ use crate::_project::project_sql_emission_aggregation::{
     self as grouping, AggregateStage, AggregateValueColumn, StageKey,
 };
 use crate::_project::project_sql_emission_ast::{
-    Producer, RowBody, RowColumn, SQLSymbol, Scan, Unit, ValueRoot, inline_body, inline_chain,
-    inline_values, row_value_roots, spliced_value_nodes, unit_column,
+    Producer, RowBody, RowColumn, SQLSymbol, Scan, Unit, ValueRoot, beside_equality, equated_types,
+    inline_body, inline_chain, inline_values, row_value_roots, spliced_value_nodes, unit_column,
 };
 use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
@@ -251,6 +251,10 @@ pub struct _Writer<'a> {
     outer: bool,
     /// The existence and membership tests of such a condition that compare with 1.
     compared: Vec<Arc<SQLBlockRead>>,
+    /// The `null_safe_keys` of the JOINs that a PostgreSQL statement has written.
+    keyed: Vec<Arc<SQLOperation>>,
+    /// `equated_types` of a MySQL statement.
+    equated: HashSet<String>,
     /// `null_extensions` of a MySQL statement.
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that a LIMIT keeps MySQL from merging, so that it pushes no condition into them
@@ -329,6 +333,8 @@ impl<'a> _Writer<'a> {
             unguarded: false,
             outer: false,
             compared: Vec::new(),
+            keyed: Vec::new(),
+            equated: HashSet::new(),
             markers: HashMap::new(),
             stored: HashSet::new(),
             nullable: HashSet::new(),

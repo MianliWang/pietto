@@ -44,30 +44,19 @@ thread_local! {
 }
 
 /// py: `_project/project_sql_emission_rows.py:52`
-/// `derive()`; when `refused` holds of it for a MySQL statement or a null-safe JOIN cell,
-/// `derive()` once more as main (AS_MAIN), unless it already is. When main does not refuse it
+/// `derive()`; when `refused` holds of it for a MySQL statement, `derive()` once more as main (AS_MAIN), unless it already is. When main does not refuse it
 /// and its plan holds an R01 Float membership (mysql_float_memberships), the first derivation
 /// stands: that refusal. So does one that is `limited`, a limit of the contract, where main
 /// refuses too: main's words would name a form that Pietto does emit.
 pub fn as_main_if_refused<T>(
-    ast: &Ast,
     request: &PreparedEmission,
     derive: impl Fn() -> T,
     refused: impl Fn(&T) -> bool,
     limited: impl Fn(&T) -> bool,
 ) -> T {
     let _frame = crate::frames::enter("as_main_if_refused");
-    // Test seam: installed, the rule answers its own derivation (Python's
-    // `lambda request, derive, refused: derive()`).
-    #[cfg(feature = "forge-hooks")]
-    if crate::_project::forge_hooks::hook::<fn()>("rows.as_main_if_refused").is_some() {
-        return crate::frames::genexpr(&derive);
-    }
     let result = crate::frames::genexpr(&derive);
-    if AS_MAIN.get()
-        || !refused(&result)
-        || request.family != "mysql" && nullsafe_join_cell(ast, request, false).is_none()
-    {
+    if AS_MAIN.get() || !refused(&result) || request.family != "mysql" {
         return result;
     }
     // The ContextVar token: reset even when `derive` unwinds.
@@ -12277,11 +12266,6 @@ pub fn mysql_float_cell(
     {
         return replaced(ast, request, expression);
     }
-    if let Some((cell, calls)) = nullsafe_join_cell(ast, request, false)
-        && calls.contains(expression.r#ref())
-    {
-        return Some(cell);
-    }
     if AS_MAIN.get() {
         return None;
     }
@@ -12740,415 +12724,42 @@ pub fn mysql_float_key_admitted(
         && mysql_float_key_cell(ast, request).is_some()
 }
 
-/// py: `_project/project_sql_emission_rows.py:8947`
-/// `{signature: structure}` of the seven qualified null-safe JOIN ON trees, each signature the
-/// Python tuple as a `Cell`.
-pub static NULLSAFE_JOIN_STRUCTURES: std::sync::LazyLock<Vec<(Cell, &'static str)>> =
-    std::sync::LazyLock::new(|| {
-        let side =
-            |name: &str, position: i64| Cell::Tuple(vec![Cell::s(name), Cell::Int(position)]);
-        let test = |token: &str, position: i64, reversed: bool| {
-            let (o, i) = (side("o", position), side("i", position));
-            Cell::Tuple(if reversed {
-                vec![Cell::s(token), i, o]
-            } else {
-                vec![Cell::s(token), o, i]
+/// Whether `call`, a `same_value` of `values`, stands in the ON of an INNER, LEFT or RIGHT JOIN of
+/// two source tables and reads only these. MySQL stores no row of these on its way to the test, so
+/// that `<=>` holds for -0.0 and 0.0 there; a MEMORY table keeps the two apart, and MySQL may store
+/// the relation of an `any`.
+pub fn joins_sources(plan: &ProjectSQLPlan, call: &PlanExpr, values: &[RowValue]) -> bool {
+    use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
+    let Site::ProjectSQLMatchSite(site) = call.site() else {
+        return false;
+    };
+    let reads_input = |node: RowValue| match node {
+        RowValue::SQLStageReference(read) => {
+            matches!(&*read.original, PlanExpr::ProjectSQLMatchReference(_))
+        }
+        RowValue::SQLCapturedReference(_) | RowValue::SQLBlockRead(_) => false,
+        _ => true,
+    };
+    if !values.iter().flat_map(value_nodes).all(reads_input) {
+        return false;
+    }
+    let at_site = |join: &&std::sync::Arc<_>| {
+        let join: &pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin = join;
+        (join.site.as_ref()).is_some_and(|own| std::sync::Arc::ptr_eq(own, &site))
+    };
+    (plan.joins.iter().find(at_site)).is_some_and(|join| {
+        matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
+            && [&join.inputs.0, &join.inputs.1].iter().all(|input| {
+                (plan.join_inputs.iter())
+                    .find(|item| std::sync::Arc::ptr_eq(&item.r#ref, input))
+                    .and_then(|item| item.producer.as_ref())
+                    .is_some_and(|producer| {
+                        (plan.sources.iter())
+                            .any(|source| std::sync::Arc::ptr_eq(&source.r#ref, producer))
+                    })
             })
-        };
-        let node = |token: &str, items: Vec<Cell>| {
-            Cell::Tuple(std::iter::once(Cell::s(token)).chain(items).collect())
-        };
-        let same = test("same_value", 1, false);
-        vec![
-            (same.clone(), "S1"),
-            (test("same_value", 1, true), "S1r"),
-            (node("and", vec![same.clone(), test("==", 2, false)]), "S2"),
-            (node("and", vec![test("==", 2, false), same.clone()]), "S2r"),
-            (
-                node("and", vec![same.clone(), test("same_value", 2, false)]),
-                "S3",
-            ),
-            (node("not", vec![same.clone()]), "S4"),
-            (node("or", vec![same, test("==", 2, false)]), "S5"),
-        ]
-    });
-
-/// py: `_project/project_sql_emission_rows.py:8961`
-pub const NULLSAFE_JOIN_THIRD: &[(&str, &str)] =
-    &[("S2", "k"), ("S2r", "k"), ("S3", "w"), ("S5", "k")];
-
-/// py: `_project/project_sql_emission_rows.py:8962`
-pub const _SAFE_INT: &[(&str, &str)] = &[
-    ("kind", "int_range"),
-    ("min", "-9007199254740993"),
-    ("max", "9007199254740993"),
-];
-
-/// py: `_project/project_sql_emission_rows.py:8968`
-/// family -> carrier -> (contract storage, domain), in the qualification's order.
-pub static NULLSAFE_JOIN_CARRIERS: std::sync::LazyLock<
-    indexmap::IndexMap<&'static str, indexmap::IndexMap<&'static str, (Dict, Dict)>>,
-> = std::sync::LazyLock::new(|| {
-    let numbered = |kind: &str, precision: i64, scale: i64| {
-        let mut d = dict(&[("kind", kind)]);
-        d.insert("precision".to_owned(), int_value(precision));
-        d.insert("scale".to_owned(), int_value(scale));
-        d
-    };
-    let text = |encoding: &str, collation: &str| {
-        let mut d = dict(&[("kind", "text")]);
-        d.insert("max_characters".to_owned(), int_value(64));
-        d.extend(dict(&[
-            ("encoding", encoding),
-            ("collation", collation),
-            ("padding", "NO PAD"),
-        ]));
-        d
-    };
-    let uuid = dict(&[("kind", "uuid"), ("encoding", "standard_bytes")]);
-    let mut varchar = dict(&[("kind", "my_varchar")]);
-    varchar.insert("length".to_owned(), int_value(64));
-    let family = |int: &str,
-                  text: (Dict, Dict),
-                  decimal: &str,
-                  date: &str,
-                  timestamp: &str,
-                  uuid_kind: &str,
-                  float: &str| {
-        indexmap::IndexMap::from([
-            ("int", (dict(&[("kind", int)]), dict(_SAFE_INT))),
-            ("text", text),
-            (
-                "decimal",
-                (numbered(decimal, 12, 2), numbered("decimal", 12, 2)),
-            ),
-            ("date", (dict(&[("kind", date)]), dict(&[("kind", "date")]))),
-            (
-                "timestamp",
-                (microseconds(timestamp), dict(&[("kind", "timestamp")])),
-            ),
-            ("uuid", (dict(&[("kind", uuid_kind)]), uuid.clone())),
-            ("float", (dict(&[("kind", float)]), dict(FINITE_FLOAT))),
-        ])
-    };
-    indexmap::IndexMap::from([
-        (
-            "postgres",
-            family(
-                "pg_int8",
-                (dict(&[("kind", "pg_text")]), text("UTF8", "C")),
-                "pg_numeric",
-                "pg_date",
-                "pg_timestamp",
-                "pg_uuid",
-                "pg_float8",
-            ),
-        ),
-        (
-            "mysql",
-            family(
-                "my_bigint",
-                (varchar, text("utf8mb4", "utf8mb4_0900_bin")),
-                "my_decimal",
-                "my_date",
-                "my_datetime",
-                "my_uuid_bytes",
-                "my_double",
-            ),
-        ),
-    ])
-});
-
-/// py: `_project/project_sql_emission_rows.py:9021`
-/// (family, kind, structure, carrier); the structures are NULLSAFE_JOIN_STRUCTURES' names.
-pub static NULLSAFE_JOIN_CELLS: std::sync::LazyLock<std::collections::HashSet<Cell>> =
-    std::sync::LazyLock::new(|| {
-        let structures = ["S1", "S1r", "S2", "S2r", "S3", "S4", "S5"];
-        let mut cells = std::collections::HashSet::new();
-        for (family, carriers) in NULLSAFE_JOIN_CARRIERS.iter() {
-            for kind in ["inner", "left", "right"] {
-                for structure in structures {
-                    for carrier in carriers.keys() {
-                        cells.insert(Cell::strs(&[family, kind, structure, carrier]));
-                    }
-                }
-            }
-        }
-        cells
-    });
-
-/// py: `_project/project_sql_emission_rows.py:9030`
-/// The contract representations (`{"domain", "nullable", "storage"}`) of each source's fields
-/// in a cell: the Int key, the value, then the structure's third field.
-pub fn nullsafe_join_fields(
-    family: &str,
-    structure: &str,
-    carrier: &str,
-) -> Vec<pyvalue::json::Value> {
-    use pyvalue::json::{Key, Value};
-    let carriers = &NULLSAFE_JOIN_CARRIERS[family];
-    let object = |d: &Dict| {
-        Value::Object(
-            d.iter()
-                .map(|(k, v)| (Key::Str(pyvalue::PyStr::from(k.as_str())), v.clone()))
-                .collect(),
-        )
-    };
-    let representation = |domain: &Dict, nullable: bool, storage: &Dict| {
-        Value::Object(vec![
-            (Key::Str(pyvalue::PyStr::from("domain")), object(domain)),
-            (
-                Key::Str(pyvalue::PyStr::from("nullable")),
-                Value::Bool(nullable),
-            ),
-            (Key::Str(pyvalue::PyStr::from("storage")), object(storage)),
-        ])
-    };
-    let (storage, domain) = &carriers[carrier];
-    let key = representation(&dict(_SAFE_INT), false, &carriers["int"].0);
-    let value = representation(domain, true, storage);
-    let third = NULLSAFE_JOIN_THIRD
-        .iter()
-        .find(|(s, _)| *s == structure)
-        .map_or("", |(_, third)| *third);
-    let mut fields = vec![key.clone(), value.clone()];
-    match third {
-        "k" => fields.push(key),
-        "w" => fields.push(value),
-        _ => {}
-    }
-    fields
-}
-
-/// py: `_project/project_sql_emission_rows.py:9043`
-/// The cell (family, kind, structure, carrier) of a JOIN `on` `same_value` statement, with its
-/// `same_value` calls (see the Python docstring). None outside NULLSAFE_JOIN_CELLS, and while
-/// emission derives as main (AS_MAIN) unless `as_written`.
-pub fn nullsafe_join_cell(
-    ast: &Ast,
-    request: &PreparedEmission,
-    as_written: bool,
-) -> Option<(Cell, PlanCells)> {
-    use std::sync::Arc;
-    let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let plan = &*plan;
-    if AS_MAIN.get() && !as_written {
-        return None;
-    }
-    let kind = _unit_query(plan, true)?.expect("a JOIN frame has a kind");
-    let at = |reference: Option<&Arc<ProjectSQLPlanRef>>| _planned(plan, reference?);
-    let (join, inputs) = (&plan.joins[0], &plan.join_inputs);
-    let producers = [&inputs[0].producer, &inputs[1].producer];
-    let is = |a: &Option<Arc<ProjectSQLPlanRef>>, b: &Arc<ProjectSQLPlanRef>| {
-        a.as_ref().is_some_and(|a| Arc::ptr_eq(a, b))
-    };
-    let found: Vec<Option<&Arc<crate::_project::project_sql_emission_contract::BoundSource>>> =
-        producers
-            .iter()
-            .flat_map(|producer| plan.sources.iter().filter(move |p| is(producer, &p.r#ref)))
-            .map(|p| {
-                let owner = p.source.owner();
-                request
-                    .sources
-                    .iter()
-                    .find(|s| Arc::ptr_eq(&s.owner, &owner))
-            })
-            .collect();
-    let sources: Vec<_> = found.iter().flatten().copied().collect();
-    let ports: Vec<Vec<&Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPort>>> = producers
-        .iter()
-        .map(|producer| {
-            plan.source_ports
-                .iter()
-                .filter(|port| is(producer, &port.owner))
-                .collect()
-        })
-        .collect();
-    if found.len() != 2
-        || sources.len() != 2
-        || (&sources[0].namespace, &sources[0].name) == (&sources[1].namespace, &sources[1].name)
-        || plan.bindings.definitions.iter().any(|definition| {
-            let owner = definition.entry.owner();
-            sources.iter().any(|s| Arc::ptr_eq(&s.owner, &owner))
-                && !definition
-                    .entry
-                    .active_properties()
-                    .relational
-                    .keys
-                    .is_empty()
-        })
-    {
-        return None;
-    }
-    let sides: [(&str, usize); 2] = if kind == "right" {
-        [("o", 1), ("i", 0)]
-    } else {
-        [("o", 0), ("i", 1)]
-    };
-    let mut seen: std::collections::HashSet<*const ProjectSQLPlanRef> =
-        std::collections::HashSet::new();
-    let mut calls = PlanCells::new();
-    // A Python tuple holding None matches no structure, so None stands for the whole signature.
-    fn signature<'p>(
-        ast: &Ast,
-        plan: &'p ProjectSQLPlan,
-        node: Option<&'p PlanExpr>,
-        walk: &mut dyn FnMut(&PlanExpr) -> bool,
-        read: &mut dyn FnMut(Option<&'p PlanExpr>) -> Option<Cell>,
-        calls: &mut PlanCells,
-    ) -> Option<Cell> {
-        let at = |reference: &std::sync::Arc<ProjectSQLPlanRef>| _planned(plan, reference);
-        let node = node?;
-        if !walk(node) {
-            return None;
-        }
-        let (token, operands) = match node {
-            PlanExpr::ProjectSQLBinary(binary)
-                if matches!(ast.get(binary.expression).operator.as_str(), "and" | "or") =>
-            {
-                let left = signature(ast, plan, at(&binary.left), walk, read, calls)?;
-                let right = signature(ast, plan, at(&binary.right), walk, read, calls)?;
-                return Some(Cell::Tuple(vec![
-                    Cell::s(&ast.get(binary.expression).operator),
-                    left,
-                    right,
-                ]));
-            }
-            PlanExpr::ProjectSQLUnary(unary) if ast.get(unary.expression).operator == "not" => {
-                let operand = signature(ast, plan, at(&unary.operand), walk, read, calls)?;
-                return Some(Cell::Tuple(vec![Cell::s("not"), operand]));
-            }
-            PlanExpr::ProjectSQLComparison(comparison)
-                if ast.get(comparison.expression).operator == "==" =>
-            {
-                ("==", vec![&comparison.left, &comparison.right])
-            }
-            PlanExpr::ProjectSQLScalarCall(call)
-                if call.callee_symbol.namespace
-                    == pietto_ir::ir::model::SymbolNamespace::Callable
-                    && call.callee_symbol.name == "same_value"
-                    && call.arguments.len() == 2 =>
-            {
-                calls.insert(call.r#ref.clone());
-                ("same_value", call.arguments.iter().collect())
-            }
-            _ => return None,
-        };
-        let mut items = vec![Cell::s(token)];
-        for item in operands {
-            items.push(read(at(item))?);
-        }
-        Some(Cell::Tuple(items))
-    }
-    let seen_cell = std::cell::RefCell::new(&mut seen);
-    let mut walk = |node: &PlanExpr| seen_cell.borrow_mut().insert(Arc::as_ptr(node.r#ref()));
-    let mut read = |node: Option<&PlanExpr>| -> Option<Cell> {
-        let node = node?;
-        if !seen_cell.borrow_mut().insert(Arc::as_ptr(node.r#ref())) {
-            return None;
-        }
-        let found = match node {
-            PlanExpr::ProjectSQLMatchReference(reference) => {
-                _mysql_float_field(request, plan, &reference.port)
-            }
-            _ => None,
-        };
-        let (port, _) = found?;
-        sides.iter().find_map(|(side, index)| {
-            ports[*index]
-                .iter()
-                .position(|p| Arc::ptr_eq(p, &port))
-                .map(|position| Cell::Tuple(vec![Cell::s(side), Cell::Int(position as i64)]))
-        })
-    };
-    let structure = signature(
-        ast,
-        plan,
-        at(join.on.as_ref()),
-        &mut walk,
-        &mut read,
-        &mut calls,
-    )
-    .and_then(|signature| {
-        NULLSAFE_JOIN_STRUCTURES
-            .iter()
-            .find(|(key, _)| *key == signature)
-            .map(|(_, name)| *name)
-    });
-    let seen = seen_cell.into_inner().len();
-    let selected: Vec<Option<&PlanExpr>> = plan
-        .projections
-        .iter()
-        .map(|item| at(Some(&item.expression)))
-        .collect();
-    let reads: Vec<_> = selected
-        .iter()
-        .map(|item| match item {
-            Some(PlanExpr::ProjectSQLJoinedReference(reference)) => {
-                _mysql_float_field(request, plan, &reference.port)
-            }
-            _ => None,
-        })
-        .collect();
-    let written: Vec<Vec<pyvalue::json::Value>> = sources
-        .iter()
-        .map(|source| {
-            source
-                .fields
-                .iter()
-                .map(|field| {
-                    json_value(std::str::from_utf8(&field.representation).expect("UTF-8"))
-                        .expect("a contract representation is JSON")
-                })
-                .collect()
-        })
-        .collect();
-    let family = request.family.as_str();
-    let carrier = NULLSAFE_JOIN_CARRIERS.get(family).and_then(|carriers| {
-        carriers.keys().copied().find(|name| {
-            written[0].len() > 1
-                && py_eq(&written[0][1], &nullsafe_join_fields(family, "S1", name)[1])
-        })
-    });
-    let (Some(structure), Some(carrier)) = (structure, carrier) else {
-        return None;
-    };
-    let expected = nullsafe_join_fields(family, structure, carrier);
-    let read_ports: Vec<_> = reads.iter().flatten().map(|(port, _)| port).collect();
-    let all_ports: Vec<_> = ports[0].iter().chain(&ports[1]).copied().collect();
-    let cell = Cell::strs(&[family, kind, structure, carrier]);
-    if plan.expressions.len() != selected.len() + seen
-        || reads.iter().any(Option::is_none)
-        || read_ports.len() != all_ports.len()
-        || read_ports
-            .iter()
-            .zip(&all_ports)
-            .any(|(a, b)| !Arc::ptr_eq(a, b))
-        || written.iter().any(|item| {
-            item.len() != expected.len() || item.iter().zip(&expected).any(|(a, b)| !py_eq(a, b))
-        })
-        || !NULLSAFE_JOIN_CELLS.contains(&cell)
-        || !_unit_written(ast, plan, false)
-    {
-        return None;
-    }
-    Some((cell, calls))
-}
-
-/// py: `_project/project_sql_emission_rows.py:9166`
-/// The JOIN `on` `same_value` calls emission admits (nullsafe_join_cell); empty outside every
-/// cell and while emission derives as main.
-pub fn nullsafe_join_calls(ast: &Ast, request: &PreparedEmission) -> PlanCells {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&Ast, &PreparedEmission) -> PlanCells,
-    >("rows.nullsafe_join_calls")
-    {
-        return replaced(ast, request);
-    }
-    nullsafe_join_cell(ast, request, false)
-        .map(|(_, calls)| calls)
-        .unwrap_or_default()
+    })
 }
 
 /// py: `_project/project_sql_emission_rows.py:9173`
@@ -13236,9 +12847,8 @@ pub fn resolved_comparison_realization(
         return Err(PAIR);
     }
     let qualified = || {
-        float_cell.is_some_and(|cell| {
-            MYSQL_FLOAT_ROW_CELLS.contains(cell) || NULLSAFE_JOIN_CELLS.contains(cell)
-        }) && float_carrier(left, Some(family), false)
+        float_cell.is_some_and(|cell| MYSQL_FLOAT_ROW_CELLS.contains(cell))
+            && float_carrier(left, Some(family), false)
             && float_carrier(right, Some(family), false)
     };
     if left.tag == "Float"
@@ -13377,7 +12987,8 @@ pub fn _scalar_call(
             .map(|value| realization_of(ast, value, family))
             .collect()
     });
-    let rows_both_sides = crate::frames::genexpr(|| values.iter().all(_reads_row));
+    let rows_both_sides = crate::frames::genexpr(|| values.iter().all(_reads_row))
+        && !(symbol.name == "same_value" && joins_sources(&plan, expression, &values));
     let statics: Vec<StaticValue> = crate::frames::genexpr(|| {
         values
             .iter()
@@ -14670,8 +14281,7 @@ pub fn demand_rule(
 
 /// py: `_project/project_sql_emission_rows.py:10198`
 /// Check the field reads of the retained ON trees; never build JOIN SQL. Each problem is
-/// `(code, detail, expression ref, span of the read)`. A form that a statement refuses in an
-/// `on` is `joined_expression_refused`'s.
+/// `(code, detail, expression ref, span of the read)`.
 pub fn match_applicability(
     ast: &Ast,
     request: &PreparedEmission,

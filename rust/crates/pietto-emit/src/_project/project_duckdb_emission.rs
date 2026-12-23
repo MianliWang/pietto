@@ -64,7 +64,7 @@ use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
-use crate::_project::project_asof_joins::{comparisons, latest_row};
+use crate::_project::project_asof_joins::{JoinTest, join_tests, latest_row};
 use crate::_project::project_duckdb_contract::{
     DuckDBContract, DuckDBField, DuckDBSource as ContractSource, FAMILY, RELEASE, conflicts,
     read_duckdb_contract,
@@ -1022,12 +1022,12 @@ fn scalar_types(node: &DuckDBComputed, kinds: &[Option<FieldKind>]) -> bool {
 }
 
 /// The approved JOIN together with the plan origins for both its authored
-/// comparisons and the optional project ASOF latest-row test.
+/// tests and the optional project ASOF latest-row test.
 struct JoinEvidence {
     node: DuckDBJoin,
-    tests: Vec<Arc<ProjectSQLComparison>>,
+    tests: Vec<JoinTest>,
     latest: Option<Arc<Ref>>,
-    later: Vec<Arc<ProjectSQLComparison>>,
+    later: Vec<JoinTest>,
 }
 
 impl<'a> _Values<'a> {
@@ -1219,6 +1219,9 @@ impl<'a> _Values<'a> {
         // ASOF is lowered by project analysis to the written ON followed
         // by AND NOT ANY over the very same source. No user-authored
         // relation read may stand in for the generated use.
+        let tests_of = |tests: &[Arc<ProjectSQLComparison>]| {
+            Vec::from_iter(tests.iter().map(|test| JoinTest::of(self.ast, test)))
+        };
         let (tests, latest) = if asof {
             let same = |a: &Arc<Ref>, b: &Arc<Ref>| match (self.origin(a), self.origin(b)) {
                 (Some(a), Some(b)) => self.number(&a) == self.number(&b),
@@ -1229,9 +1232,9 @@ impl<'a> _Values<'a> {
             {
                 return None;
             }
-            (row.tests.clone(), Some(row))
+            (tests_of(&row.tests), Some(row))
         } else {
-            (self.comparisons(on)?, None)
+            (join_tests(self.ast, &self.plan, on)?, None)
         };
         for (n, test) in tests.iter().enumerate() {
             let read = |operand: &Ref| {
@@ -1250,7 +1253,7 @@ impl<'a> _Values<'a> {
             {
                 return None;
             }
-            let op = self.ast.get(test.expression).operator.as_str();
+            let op = test.operator.as_str();
             if asof && n + 1 == tests.len() {
                 let expected = if left < start { ">=" } else { "<=" };
                 if op != expected
@@ -1258,23 +1261,19 @@ impl<'a> _Values<'a> {
                 {
                     return None;
                 }
-            } else if op != "==" {
+            } else if op != "==" && op != "same_value" {
                 return None;
             }
-            node.on.push((left, right));
+            node.on.push((left, right, op == "same_value"));
         }
         Some(JoinEvidence {
             node,
             tests,
             latest: latest.as_ref().map(|row| row.any.r#ref.clone()),
-            later: latest.map(|row| row.later).unwrap_or_default(),
+            later: latest.map_or_else(Vec::new, |row| tests_of(&row.later)),
         })
     }
 
-    /// Keep source order and multiplicity. Disjunctions are not key lists.
-    fn comparisons(&self, root: &Ref) -> Option<Vec<Arc<ProjectSQLComparison>>> {
-        comparisons(self.ast, &self.plan, root)
-    }
     fn expression(&self, r#ref: &Ref) -> &ProjectSQLExpression {
         &self.plan.expressions[r#ref.position as usize]
     }

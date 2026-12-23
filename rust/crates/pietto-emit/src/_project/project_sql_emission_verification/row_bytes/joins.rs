@@ -30,6 +30,9 @@ impl RowBytes<'_> {
     }
 
     fn join_condition(&mut self, unit: &JoinBody) -> Check<()> {
+        if self.family == "postgres" {
+            self.keyed.extend(unit.null_safe_keys(self.ast));
+        }
         let mut written = 0;
         for item in &unit.equalities {
             let reference = sub(&item.original.r#ref());
@@ -82,12 +85,14 @@ impl RowBytes<'_> {
             return self.join_arm(unit, unit.kind());
         }
         let reference = sub(&unit.join.r#ref());
-        let (port, key) = unit.mysql_full_left_key().ok_or("missing FULL key")?;
-        let marker = self.markers.get(port).cloned();
-        let key = marker.as_deref().unwrap_or(key);
         self.join_arm(unit, AuthoredJoinKind::Left)?;
         self.syn("full_union", &reference, " UNION ALL ")?;
         self.join_arm(unit, AuthoredJoinKind::Right)?;
+        let Some((port, key)) = unit.mysql_full_left_key() else {
+            return self.syn("full_orphan", &reference, " WHERE `m`.`c0` IS NULL");
+        };
+        let marker = self.markers.get(port).cloned();
+        let key = marker.as_deref().unwrap_or(key);
         self.syn("full_orphan", &reference, " WHERE ")?;
         self.ident("full_key_scope", &reference, &unit.inputs.0.symbol.name)?;
         self.syn("full_key_qualifier", &reference, ".")?;
@@ -189,8 +194,18 @@ impl RowBytes<'_> {
         self.syn("from", &reference, " FROM ")?;
         self.join_relation(left)?;
         let Some(membership) = unit.membership else {
+            // The RIGHT arm of a MySQL FULL JOIN whose keys a pair can leave NULL reads a row
+            // that is there with each left row and only then.
+            let marked = kind != unit.kind()
+                && kind == AuthoredJoinKind::Right
+                && unit.mysql_full_left_key().is_none();
             let kind = NATIVE_KINDS(kind).ok_or("KeyError: join kind")?;
-            self.syn("join_kind", &reference, &format!(" {kind} "))?;
+            let text = if marked {
+                format!(" CROSS JOIN (SELECT 1 AS `c0`) AS `m` {kind} ")
+            } else {
+                format!(" {kind} ")
+            };
+            self.syn("join_kind", &reference, &text)?;
             // The WHERE of a LATERAL input becomes part of its LEFT JOIN's ON.
             let inside = self.outer;
             self.outer = inside

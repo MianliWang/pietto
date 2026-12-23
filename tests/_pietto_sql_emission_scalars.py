@@ -122,6 +122,23 @@ def _read_once(node):
     return [_read_once(item) for item in node] if type(node) is list else node
 
 
+# What COALESCE writes for a NULL key of a `same_value` that PostgreSQL joins by `=`.
+NULL_STAND_INS = {
+    **dict.fromkeys(("Int", "Float", "Decimal"), "0"),
+    "Bool": "FALSE",
+    **dict.fromkeys(("Text", "Bytes"), "''"),
+    **dict.fromkeys(("Date", "Timestamp"), "'1970-01-01'"),
+    "UUID": "'00000000-0000-0000-0000-000000000000'",
+}
+
+
+def reads_column(node):
+    """Whether a value is one column, below any unary plus, which MySQL leaves out."""
+    while node["kind"] == "sign" and node["operator"] == "+":
+        node = node["operands"][0]
+    return node["kind"] == "reference"
+
+
 class _Scalars(_State):
     def expression_ref(self, positional, allow_seen=False):
         """The expression a token declares.
@@ -1107,7 +1124,8 @@ class _Scalars(_State):
                     "COALESCE(": "coalesce",
                 },
             }[self.family]
-            round_cast = None
+            round_cast = stand_ins = None
+            coalesced = False
             if opening == "CAST(ROUND(" and self.family == "mysql":
                 operands = [self.row_parse(block, port_kind)]
                 if self.peek() == "scalar_call_separator":
@@ -1271,6 +1289,40 @@ class _Scalars(_State):
                 # ... and in a MySQL project's cells.
                 _need(self.family == "mysql", "now family")
                 operands, name, close = [], "now", ")"
+            elif opening == "((" or opening == "(COALESCE(" and self.family == "mysql":
+                # `same_value` between the inputs of a PostgreSQL JOIN, by `=`, which
+                # alone hashes and merges, and on MySQL of two columns beside a `=` of
+                # such columns: each operand twice.
+                coalesced = opening != "(("
+                _need(coalesced or self.family == "postgres", "null-safe key family")
+                operands, copies = [], []
+                for separator in (
+                    (") <=> ", " AND ")
+                    if coalesced
+                    else (" IS NULL) = (", " IS NULL) AND COALESCE(")
+                ):
+                    token, ranges = self.cursor, len(self.expected_ranges)
+                    operands.append(self.tested_operand(block, port_kind, original))
+                    copies.append(
+                        (
+                            self.lexical[token : self.cursor],
+                            self.expected_ranges[ranges:],
+                        )
+                    )
+                    self.take("syntax", "scalar_call_separator", separator, original)
+                self.repeated_tokens(*copies[0])
+                _, first = self.take(
+                    "syntax", "scalar_call_separator", subject=original
+                )
+                self.repeated_tokens(*copies[1])
+                close = self.lexical[self.cursor][1]
+                if coalesced:
+                    _need(
+                        (first, close) == (" <=> COALESCE(", "))"), "null-safe copies"
+                    )
+                else:
+                    stand_ins = [first, close]
+                name = "same_value"
             elif opening == "(":
                 # PostgreSQL concat, same_value and matches differ at the separator.
                 operands = [self.tested_operand(block, port_kind, original)]
@@ -1452,6 +1504,8 @@ class _Scalars(_State):
                 "name": name,
                 "operands": operands,
                 "widened": name == "abs" and widened,
+                "stand_ins": stand_ins,
+                "coalesced": coalesced,
                 "text_cast": close
                 if opening in {"CAST(CAST(NULLIF(", "CAST(CONCAT(", "CAST(REPLACE("}
                 else None,
@@ -2080,6 +2134,8 @@ class _Scalars(_State):
                 ),
                 "membership read carrier",
             )
+            if reads_column(node["operands"][0]) and left["nullable"]:
+                self.equated.add(left["tag"])
             self.row_generated[slot] = (
                 "relation_membership",
                 ("opaque", "relation_membership"),
@@ -2360,6 +2416,15 @@ class _Scalars(_State):
             literal = value.get("value") or value.get("literal")
             return None if literal is None else literal.get("value")
 
+        def columns(first, second):
+            """The types of two operands that are columns."""
+            read = all(reads_column(node["operands"][i]) for i in (first, second))
+            return {operands[i]["tag"] for i in (first, second)} if read else set()
+
+        def equate(first, second):
+            if operands[first]["nullable"] or operands[second]["nullable"]:
+                self.equated |= columns(first, second)
+
         def comparison_pair(left, right, operator):
             if left["tag"] == "Bytes":
                 _need(
@@ -2610,6 +2675,13 @@ class _Scalars(_State):
                 # NULL-safe equality of two values `==` compares: never NULL.
                 _need(len(operands) == 2, "same_value arity")
                 comparison_pair(operands[0], operands[1], " = ")
+                if node["stand_ins"] is not None:
+                    first, last = (NULL_STAND_INS[item["tag"]] for item in operands)
+                    _need(
+                        node["stand_ins"] == [f", {first}) = COALESCE(", f", {last}))"],
+                        "null-safe key constants",
+                    )
+                self.same_values.append((columns(0, 1), node["coalesced"]))
                 return self.row_bool(False)
             if (
                 name in {"contains", "starts_with", "ends_with", "matches"}
@@ -3255,6 +3327,8 @@ class _Scalars(_State):
                     "membership type pair",
                 )
                 result = self.row_bool(nullable)
+                for i in range(1, len(operands)):
+                    equate(0, i)
         elif node["kind"] == "cast":
             _need(
                 operands[0]["tag"] == "Int" and not operands[0].get("null"),
@@ -3294,6 +3368,8 @@ class _Scalars(_State):
         else:
             comparison_pair(operands[0], operands[1], node["operator"])
             result = self.row_bool(nullable)
+            if node["operator"] in {" = ", " <> "}:
+                equate(0, 1)
         _need(self.source_within(original, owner))
         spelling = (
             {"callable": node["name"], "namespace": "callable"}

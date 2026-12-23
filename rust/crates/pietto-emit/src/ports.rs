@@ -321,14 +321,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     ) -> _Compiled<BTreeSet<Address>> {
         crate::_project::project_sql_emission_rows::mysql_s03_compiled(records, entry)
     }
-    fn nullsafe_join_fields(
-        &self,
-        family: &str,
-        structure: &str,
-        carrier: &str,
-    ) -> Vec<pyvalue::json::Value> {
-        crate::_project::project_sql_emission_rows::nullsafe_join_fields(family, structure, carrier)
-    }
     fn parameter_realization(
         &self,
         family: &str,
@@ -767,24 +759,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     }
     fn mysql_float_key_cell(&self, cell: &pietto_project_core::ports::Cell) -> bool {
         crate::_project::project_sql_emission_rows::MYSQL_FLOAT_KEY_CELLS.contains(cell)
-    }
-    fn nullsafe_join_structure(
-        &self,
-        signature: &pietto_project_core::ports::Cell,
-    ) -> Option<String> {
-        crate::_project::project_sql_emission_rows::NULLSAFE_JOIN_STRUCTURES
-            .iter()
-            .find(|(key, _)| key == signature)
-            .map(|(_, structure)| (*structure).to_owned())
-    }
-    fn nullsafe_join_carriers(&self, family: &str) -> Vec<String> {
-        crate::_project::project_sql_emission_rows::NULLSAFE_JOIN_CARRIERS
-            .get(family)
-            .map(|carriers| carriers.keys().map(|name| (*name).to_owned()).collect())
-            .unwrap_or_default()
-    }
-    fn nullsafe_join_cell(&self, cell: &pietto_project_core::ports::Cell) -> bool {
-        crate::_project::project_sql_emission_rows::NULLSAFE_JOIN_CELLS.contains(cell)
     }
     fn aggregate_spelling(&self) -> &'static [(&'static str, &'static str)] {
         crate::_project::project_sql_emission_aggregation::SPELLING

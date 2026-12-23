@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::_project::project_sql_emission_aggregation::{AggregateValueColumn, StageKey};
-use crate::_project::project_sql_emission_ast::{RowBody, RowColumn, Scan};
+use crate::_project::project_sql_emission_ast::{
+    RowBody, RowColumn, Scan, beside_equality, equated_types,
+};
 use crate::_project::project_sql_emission_joins::{NATIVE_KINDS, SENTINEL, null_rejected_ports};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
 use crate::_project::project_sql_emission_rendering::{MysqlNeeds, OPERATORS, operator_token};
@@ -99,6 +101,8 @@ pub(super) fn verify(
         guarded: false,
         outer: false,
         compared: Vec::new(),
+        keyed: Vec::new(),
+        equated: HashSet::new(),
         markers: HashMap::new(),
         stored: HashSet::new(),
         body: 0,
@@ -128,6 +132,7 @@ pub(super) fn verify(
         stored.extend(rerun_units(ast, units, &r.extended, &stored));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
         r.stored = stored;
+        r.equated = equated_types(ast, units);
     }
     if !ctes.is_empty() {
         let scope = match request {
@@ -198,6 +203,10 @@ struct RowBytes<'a> {
     /// membership tests of such a condition, which must compare with 1.
     outer: bool,
     compared: Vec<Arc<SQLBlockRead>>,
+    /// The `same_value` conjuncts between the inputs of the PostgreSQL JOINs read so far.
+    keyed: Vec<Arc<SQLOperation>>,
+    /// The types that a MySQL statement compares by `=`.
+    equated: HashSet<String>,
     /// `extended_values` of a MySQL statement.
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that end in a LIMIT which keeps every row: those of `extended_values`, the

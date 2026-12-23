@@ -231,12 +231,12 @@ class _Mysql(_State):
                 counts[name] = 0, 0, 0
         return found
 
-    def repeated_tokens(self, tokens, ranges, *, right_join=None):
+    def repeated_tokens(self, tokens, ranges, *, right_join=None, join=" RIGHT JOIN "):
         """Check one repeated SQL fragment and all nested byte ranges."""
         bounds = {}
         for old, token in tokens:
             if old["role"] == "join_kind" and old["subject"] == right_join:
-                token = " RIGHT JOIN "
+                token = join
             new, _ = self.take(old["kind"], old["role"], token, old["subject"])
             _need(new["origins"] == old["origins"])
             bounds[old["start"]] = new["start"]

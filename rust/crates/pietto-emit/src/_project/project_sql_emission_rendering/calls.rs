@@ -52,6 +52,19 @@ pub fn now(value: &RowValue) -> bool {
             && operation.operands.is_empty())
 }
 
+/// A PostgreSQL constant of the type `tag` that COALESCE writes for a NULL key of a `same_value`,
+/// whose NULL tests are compared beside it.
+fn null_stand_in(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "Int" | "Float" | "Decimal" => "0",
+        "Bool" => "FALSE",
+        "Text" | "Bytes" => "''",
+        "Date" | "Timestamp" => "'1970-01-01'",
+        "UUID" => "'00000000-0000-0000-0000-000000000000'",
+        _ => return None,
+    })
+}
+
 impl<'a> _Writer<'a> {
     /// `_ClockWriter.scalar` of a `now()` read: the one statement-time parameter.
     pub(super) fn clock_read(&mut self, operation: &SQLOperation, index: i64) -> Raises<()> {
@@ -456,19 +469,46 @@ impl<'a> _Writer<'a> {
                 }
             }
             "same_value" => {
-                if operands.len() != 2 {
+                let [left, right] = operands.as_slice() else {
                     return Err(unrenderable("scalar call"));
-                }
-                self.syntax("(", "scalar_call_open", &reference)?;
-                self.operand(value, 0, alias)?;
-                let operator = if postgres {
-                    " IS NOT DISTINCT FROM "
-                } else {
-                    " <=> "
                 };
-                self.syntax(operator, "scalar_call_separator", &reference)?;
-                self.operand(value, 1, alias)?;
-                self.syntax(")", "scalar_call_close", &reference)?;
+                let keyed = (self.keyed.iter()).any(|key| std::ptr::eq(&**key, value));
+                let stand_in = |operand| {
+                    null_stand_in(&rows::realization_of(self.ast, operand, family).tag)
+                        .filter(|_| keyed)
+                };
+                if let (Some(a), Some(b)) = (stand_in(left), stand_in(right)) {
+                    self.syntax("((", "scalar_call_open", &reference)?;
+                    for (position, text) in [
+                        (0, " IS NULL) = ("),
+                        (1, " IS NULL) AND COALESCE("),
+                        (0, &format!(", {a}) = COALESCE(")),
+                    ] {
+                        self.operand(value, position, alias)?;
+                        self.syntax(text, "scalar_call_separator", &reference)?;
+                    }
+                    self.operand(value, 1, alias)?;
+                    self.syntax(&format!(", {b}))"), "scalar_call_close", &reference)?;
+                } else if beside_equality(self.ast, &self.equated, operands) {
+                    self.syntax("(COALESCE(", "scalar_call_open", &reference)?;
+                    for (position, text) in [(0, ") <=> "), (1, " AND "), (0, " <=> COALESCE(")] {
+                        self.operand(value, position, alias)?;
+                        self.syntax(text, "scalar_call_separator", &reference)?;
+                    }
+                    self.operand(value, 1, alias)?;
+                    self.syntax("))", "scalar_call_close", &reference)?;
+                } else {
+                    let operator = if postgres {
+                        " IS NOT DISTINCT FROM "
+                    } else {
+                        " <=> "
+                    };
+                    self.syntax("(", "scalar_call_open", &reference)?;
+                    self.operand(value, 0, alias)?;
+                    self.syntax(operator, "scalar_call_separator", &reference)?;
+                    self.operand(value, 1, alias)?;
+                    self.syntax(")", "scalar_call_close", &reference)?;
+                }
             }
             "matches" => {
                 let [value, pattern] = operands.as_slice() else {

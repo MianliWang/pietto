@@ -15,6 +15,7 @@ import _pietto_project_package_compilation as packages
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_parameters as emission_parameters
 import _pietto_sql_emission_public as emission_public
+import pietto.cli as cli
 
 TARGETS = ("postgres", "mysql")
 KINDS = ("cross", "inner", "left", "right", "full", "semi", "anti")
@@ -1828,7 +1829,7 @@ def test_a_full_join_on_another_condition_emits_as_a_union(tmp_path, target):
         )["blockers"]
         assert blockers[-1]["subject"]["detail"] == (mysql or detail)
         assert {blocker["suggestion"] for blocker in blockers} == {
-            f"A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a"
+            f"A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. Put a"
             f" test over one side in {key}, in an earlier query that the JOIN reads, such as"
             " `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all`"
             " of a `left join` on its condition and of the rows of `r` without a match;"
@@ -1916,7 +1917,7 @@ def test_a_mysql_full_join_on_a_text_column_emits_as_a_union(tmp_path):
     assert blocker["subject"]["detail"] == "full_join_not_admitted"
     fields, key = _FULL_FIELDS["mysql"]
     assert blocker["suggestion"].startswith(
-        f"A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. "
+        f"A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. "
         f"Put a test over one side in {key}, "
     )
     left = "    from rows\n    let r = rows\n    left join r on rows.code == r.code\n"
@@ -1943,7 +1944,7 @@ def test_a_full_join_on_two_types_emits_from_a_single_file(tmp_path, target):
         "mysql": ("MySQL project", ""),
     }[target]
     hint = (
-        f"A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a"
+        f"A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. Put a"
         f" test over one side in {key}, in an earlier query that the JOIN reads, such as"
         f" `k = id if region == 3 else None`. No {project} compares these types:"
         f"{parameter} {probe.SINGLE_FILE};"
@@ -2317,115 +2318,202 @@ def replayed(directory, target, policy):
     )
 
 
-_WRITTEN = "({a} is None and {b} is None or {a} is not None and {b} is not None and {a} == {b})"
-_IN_ON = (
-    "`same_value` in a JOIN `on` only in a query that does nothing but join two sources"
-)
-_IN_FILTER = (
-    "no `same_value` in a `where any(...)` or `not any(...)` filter before a JOIN"
-)
-_FILTERED = """query result:
-    from lhs
-    where {}any({} for o in rhs)
-    let r = rhs
-    left join r on lhs.id == r.id
-    select a = lhs.id, b = r.id
-"""
+def null_safe(target, left, right, stand_in="0"):
+    """`same_value` of two inputs' values as a JOIN's own condition."""
+    if target == "mysql":
+        return f"({left} <=> {right})"
+    keys = f"COALESCE({left}, {stand_in}) = COALESCE({right}, {stand_in})"
+    return f"(({left} IS NULL) = ({right} IS NULL) AND {keys})"
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_same_value_joins_on_two_null_keys(tmp_path, target, kind):
+    """PostgreSQL joins by hash or merge on `=` alone, and by FULL JOIN on nothing else, so
+    a `same_value` between the inputs is written by `=`; a membership test keeps its own."""
+    select = "        a = lhs.id\n"
+    body = kinds_body(kind, predicate="same_value(lhs.key, r.key)", select=select)
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED", doc
+    sql = doc["sql"].replace("`", '"')
+    left, right = ('"m0"."key value"', '"m1"."key value"')
+    if kind in MEMBERSHIP and target == "postgres":
+        assert f"({left} IS NOT DISTINCT FROM {right})" in sql
+    else:
+        assert null_safe(target, left, right) in sql
+    if (kind, target) == ("full", "mysql"):
+        # A pair can leave each key NULL: the orphans are the rows without the left row
+        # that a generated value stands beside.
+        assert sql.count(' CROSS JOIN (SELECT 1 AS "c0") AS "m" RIGHT JOIN ') == 1
+        assert sql.count(' WHERE "m"."c0" IS NULL') == 1
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
 @pytest.mark.parametrize(
-    ("kind", "left", "right"),
+    ("beside", "coalesced"),
     [
-        ("inner", "lhs.key", "r.key"),
-        ("left", "lhs.key", "r.key"),
-        ("right", "lhs.key", "r.key"),
-        ("any", "lhs.key", "o.key"),
-        ("not any", "lhs.key", "o.key"),
-        ("left", "Float(lhs.key)", "Float(r.key)"),
-        ("left", "lhs.key", "Float(r.key)"),
-        ("any", "lhs.key", "Float(o.key)"),
+        ("lhs.key == r.key", True),
+        ("not r.key != lhs.key", True),
+        ("(lhs.key == r.key or lhs.id < r.id)", True),
+        ("+lhs.key == r.key", True),
+        ("lhs.key == r.id", True),
+        ("lhs.id == r.id", False),
+        ("lhs.key <= r.key", False),
     ],
 )
-def test_same_value_beside_a_join_stays_refused_and_its_way_names_what_emits(
-    tmp_path, target, kind, left, right
+def test_mysql_keeps_an_equality_beside_a_null_safe_test_of_its_columns(
+    tmp_path, kind, beside, coalesced
 ):
-    """The way says the clause, and names the test written out where the target takes its
-    `==`: not over two types, nor over a MySQL Float. Written out, two NULL keys match."""
-    filtered = kind.endswith("any")
+    """MySQL 8.4 drops `a = b` where an index lookup by `a <=> b` serves a table, and then
+    keeps two NULLs: no lookup by a column itself is left to it."""
+    predicate = f"same_value(lhs.key, r.key) and {beside}"
+    select = "        a = lhs.id\n"
+    body = kinds_body(kind, predicate=predicate, select=select)
+    doc = public(emit(tmp_path, "mysql", body))
+    full = {"lhs.key == r.key", "lhs.key == r.id", "lhs.id == r.id"}
+    if kind == "full" and beside not in full:
+        assert doc["status"] == "BLOCKED"
+        return
+    assert doc["status"] == "VERIFIED", doc
+    left, right = "`m0`.`key value`", "`m1`.`key value`"
+    apart = f"(COALESCE({left}) <=> {right} AND {left} <=> COALESCE({right}))"
+    assert (apart in doc["sql"]) == coalesced
+    assert (f"({left} <=> {right})" in doc["sql"]) != coalesced
 
-    def statement(test):
-        if filtered:
-            return _FILTERED.format(kind.removesuffix("any"), test)
-        return kinds_body(
-            kind,
-            predicate=f"lhs.id == r.id and {test}",
-            select="        a = lhs.id\n        b = r.id\n",
-        )
 
-    doc = public(
-        emit(tmp_path / "call", target, statement(f"same_value({left}, {right})"))
-    )
-    (blocker,) = doc["blockers"]
-    assert blocker["subject"]["detail"] == "join_on_expression_not_admitted"
-    written = public(
-        emit(tmp_path / "written", target, statement(_WRITTEN.format(a=left, b=right)))
-    )
-    floats = [side.startswith("Float(") for side in (left, right)]
-    emits = floats == [False, False] or (floats == [True, True] and target != "mysql")
-    assert (written["status"] == "VERIFIED") == emits, written
-    if emits:
-        place = _IN_FILTER if filtered else _IN_ON
-        assert blocker["suggestion"] == (
-            f"A project statement admits {place}: write `same_value(a, b)` as"
-            f" `{_WRITTEN.format(a='a', b='b')}`, which gives the same rows."
-        )
+_EQUAL = "    inner join r on lhs.key == r.key\n"
+_SHOWN = "    select:\n        a = lhs.id\n"
+
+
+@pytest.mark.parametrize("mode", ["project", "single file"])
+@pytest.mark.parametrize(
+    "clauses",
+    [
+        _EQUAL + "    where same_value(lhs.key, r.key)\n" + _SHOWN,
+        _EQUAL + "    let same = same_value(r.key, lhs.key)\n    where same\n" + _SHOWN,
+        _EQUAL
+        + "    let j = rhs\n    left join j on j.id < 9 and same_value(lhs.key, r.key)\n"
+        + _SHOWN,
+        _EQUAL + "    where any(same_value(z.key, lhs.key) for z in rhs)\n" + _SHOWN,
+        _EQUAL + "    select:\n        a = same_value(lhs.key, r.key)\n",
+        "    inner join r on not lhs.key != r.id\n"
+        "    where same_value(lhs.key, r.id)\n" + _SHOWN,
+        "    left join r on same_value(+lhs.key, r.key) and lhs.key == r.key\n"
+        + _SHOWN,
+        "    left join r on same_value(lhs.key, r.key)\n    where +(+r.key) == lhs.key\n"
+        + _SHOWN,
+        "    left join r on same_value(lhs.id, r.key) and r.key == lhs.id\n" + _SHOWN,
+        "    left join r on same_value(r.id, lhs.key) and lhs.key in (+r.id, 7)\n"
+        + _SHOWN,
+    ],
+)
+def test_mysql_keeps_an_equality_beside_each_null_safe_test_of_the_statement(
+    tmp_path, capsys, clauses, mode
+):
+    """The fields of the null-safe test may be typed as never None only by the equality that
+    MySQL would drop, one of them may never be, and MySQL leaves out a unary plus."""
+    body = f"query result:\n    from lhs\n    let r = rhs\n{clauses}"
+    if mode == "project":
+        doc = public(emit(tmp_path, "mysql", body))
+        assert doc["status"] == "VERIFIED", doc
+        sql = doc["sql"]
     else:
-        assert blocker["suggestion"].startswith("Compare two values of one type")
-        assert blocker["suggestion"].endswith(f"{probe.SINGLE_FILE}.")
+        path = tmp_path / "main.pietto"
+        path.write_text(probe.join_witness("mysql", body)["source"], encoding="utf-8")
+        assert cli.main(["emit-sql", str(path), "--dialect", "mysql"]) == 0
+        sql = capsys.readouterr().out
+    assert sql.count(" <=> ") == 2 * sql.count(" <=> COALESCE(") > 0
 
 
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
-    ("right", "emits"), [('"2024-01-01"', True), ('"2024-1-1"', False)]
+    ("clauses", "admitted"),
+    [
+        ("    left join r on same_value(lhs.label, r.label)\n", True),
+        (
+            "    inner join r on same_value(coalesce(lhs.label, 0.5), r.label)"
+            " and lhs.id == r.id\n",
+            True,
+        ),
+        ("    full join r on same_value(lhs.label, r.label)\n", False),
+        (
+            "    left join r on lhs.id == r.id\n    let j = rhs\n"
+            "    left join j on same_value(r.label, j.label)\n",
+            False,
+        ),
+        (
+            "    left join r on lhs.id == r.id"
+            " and any(same_value(z.label, lhs.label) for z in rhs)\n",
+            False,
+        ),
+        (
+            "    left join r on lhs.id == r.id"
+            " and not any(same_value(r.label, lhs.label) and z.id == 1 for z in rhs)\n",
+            False,
+        ),
+    ],
 )
-def test_same_value_of_a_date_and_a_literal_in_an_on_names_what_emits(
-    tmp_path, target, right, emits
+def test_mysql_takes_a_null_safe_test_of_floats_only_over_the_sources_of_its_join(
+    tmp_path, target, clauses, admitted
 ):
-    """The way is the test written out where the text writes the date in full."""
-
-    def document(name, test):
-        body = (
-            _HINT_FROM.format("rhs") + f"    left join r on lhs.id == r.id and {test}\n"
-        )
-        return _typed(tmp_path / name, target, body + "    select a = lhs.id\n")[0]
-
-    (blocker,) = document("call", f"same_value(r.due, {right})")["blockers"]
-    written = document("written", _WRITTEN.format(a="r.due", b=right))
-    assert (written["status"] == "VERIFIED") == emits, written
-    way = f"A project statement admits {_IN_ON}: " if emits else "Compare two values"
-    assert blocker["suggestion"].startswith(way)
+    """A table that MySQL keeps in memory tells -0.0 from 0.0."""
+    body = f"query result:\n    from lhs\n    let r = rhs\n{clauses}{_SHOWN}"
+    item = probe.labelled_join_witness(target, body)
+    source = json.dumps(item["source"]).replace("label: Text", "label: Float")
+    contract = json.loads(item["contract"])
+    for described in contract["sources"]:
+        described["fields"][2]["representation"] = {
+            "storage": {"kind": probe.FLOAT_STORAGE[target]},
+            "domain": {"kind": "finite_float", "format": "binary64"},
+            "nullable": True,
+        }
+    _, outcome = probe.compile_case(
+        tmp_path, json.loads(source), json.dumps(contract), item["policy"]
+    )
+    doc = public(outcome)
+    if admitted or target == "postgres":
+        assert doc["status"] == "VERIFIED", doc
+    else:
+        details = {item["subject"]["detail"] for item in doc["blockers"]}
+        assert details == {"comparison_types_not_admitted"}, doc
 
 
 @pytest.mark.parametrize("target", TARGETS)
-def test_same_value_in_an_on_is_one_blocker_at_the_first_call(tmp_path, target):
-    """Neither an admitted comparison of the `on` nor a later call is a second cause."""
-    body = (
-        "query result:\n    from lhs\n    let r = rhs\n"
-        "    left join r on lhs.id == r.id and lhs.key + 1 > 2 and same_value(lhs.key, r.key)"
-        " and same_value(r.key, 3)\n"
-        "    where same_value(lhs.key, r.key)\n    select a = lhs.id\n"
-    )
-    (blocker,) = document(emit(tmp_path, target, body))["blockers"]
-    assert blocker["subject"]["reference"]["kind"] == "expression"
-    place = blocker["location"]
-    line = (
-        (tmp_path / "main.pietto")
-        .read_text(encoding="utf-8")
-        .splitlines()[place["line"] - 1]
-    )
-    form = line[place["column"] - 1 : place["end_column"] - 1]
-    assert form == "same_value(lhs.key, r.key)"
+@pytest.mark.parametrize(
+    "predicate", ["same_value(lhs.key, r.key) and r.id == lhs.id", "lhs.id == r.id"]
+)
+def test_a_full_join_tells_its_orphans_by_an_equality_key(tmp_path, target, predicate):
+    doc = public(emit(tmp_path, target, kinds_body("full", predicate=predicate)))
+    assert doc["status"] == "VERIFIED", doc
+    assert " CROSS JOIN " not in doc["sql"]
+    assert doc["sql"].count(" WHERE `m0`.`order.id` IS NULL") == (target == "mysql")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("kind", ["inner", "left", "right"])
+@pytest.mark.parametrize(
+    ("predicate", "keyed"),
+    [
+        ("same_value(r.key, lhs.key) and lhs.id < r.id", True),
+        ("same_value(lhs.key + 1, r.key - 1)", True),
+        ("same_value(coalesce(lhs.key, 7), r.key)", True),
+        ("same_value(lhs.key, 7) and lhs.id == r.id", False),
+        ("same_value(lhs.id, lhs.key) and lhs.id == r.id", False),
+        ("same_value(lhs.key + r.key, r.id)", False),
+        ("same_value(lhs.key, r.key) or lhs.id == r.id", False),
+        ("not same_value(lhs.key, r.key)", False),
+    ],
+)
+def test_same_value_stands_in_an_on_as_an_equality_does(
+    tmp_path, target, kind, predicate, keyed
+):
+    """Beside another clause too; a key by `=` is a conjunct between the two inputs."""
+    body = kinds_body(kind, predicate=predicate)
+    body = body.replace("    select:", "    where lhs.id > 0\n    select:")
+    doc = public(emit(tmp_path, target, body))
+    assert doc["status"] == "VERIFIED", doc
+    native = " IS NOT DISTINCT FROM " in doc["sql"]
+    assert native == (target == "postgres" and not keyed)
 
 
 @pytest.mark.parametrize(

@@ -362,13 +362,14 @@ pub fn _row_realization(
         None
     };
     let at = |index: usize| operands.get(index).ok_or("IndexError");
-    let rows_both_sides = crate::frames::genexpr(|| operand_values.iter().all(_reads_row));
-    let float_cell = (mysql
-        && rows_both_sides
-        && (matches!(operator, Some("==" | "!="))
-            || kind == "scalar_call" && callee(expression) == Some("same_value")))
-    .then(|| rows::mysql_float_cell(ast, request, expression))
-    .flatten();
+    let plan = request.plan().map_err(|_| "ValueError")?;
+    let same_value = kind == "scalar_call" && callee(expression) == Some("same_value");
+    let rows_both_sides = crate::frames::genexpr(|| operand_values.iter().all(_reads_row))
+        && !(same_value && rows::joins_sources(&plan, expression, operand_values));
+    let float_cell =
+        (mysql && rows_both_sides && (matches!(operator, Some("==" | "!=")) || same_value))
+            .then(|| rows::mysql_float_cell(ast, request, expression))
+            .flatten();
     let resolved = match kind {
         "scalar_call" => {
             let symbol = match expression {

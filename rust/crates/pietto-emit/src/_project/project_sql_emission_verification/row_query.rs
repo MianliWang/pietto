@@ -100,12 +100,7 @@ fn _verify_row_query(
             && matches!(query, Q::SQLJoinQuery(_))
                 == (joined || !plan.set_bodies.is_empty() || !plan.values_bodies.is_empty())
             && (if joined {
-                joining::admitted_join_shape(
-                    ast,
-                    &plan,
-                    &request.family,
-                    &rows::nullsafe_join_calls(ast, request),
-                )
+                joining::admitted_join_shape(ast, &plan, &request.family)
             } else {
                 admitted_row_shape(ast, &plan)
             })

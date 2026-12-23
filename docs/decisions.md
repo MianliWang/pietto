@@ -3559,3 +3559,42 @@ cures. This entry adds one switch under that rule.
 - An INTERSECT or EXCEPT over a text that can pass 16,383 characters stays
   refused (`set_text_width_limit_exceeded`). Its reason was that hash table; no
   run has measured the older one with such texts yet.
+
+## `same_value` in every JOIN `on`, 2026-12-21
+
+On 2026-12-21 in Toronto the owner approved decision sheet v4 ("approve all your
+recommendations"), Q35 option A.
+
+- A JOIN `on` takes `same_value` wherever it takes `==`, in single files and in
+  projects, on the four targets, in every kind of JOIN but an asof JOIN. It does
+  not prove that a row matches at most one row, so an aggregate that needs this
+  still asks for `==` on the unique key.
+- PostgreSQL writes a `same_value` between the two inputs, as the whole `on` or
+  under `and`, by `=`: `(a IS NULL) = (b IS NULL) AND COALESCE(a, c) =
+  COALESCE(b, c)` with a constant `c` of the type. FULL JOIN can be written in no
+  other way, and INNER, LEFT and RIGHT JOINs can then hash and merge.
+  The SQL of the statements that were admitted before changes with it.
+- MySQL keeps `<=>`. Where a FULL JOIN has no `==`, the unmatched rows of the
+  right input are told by a generated value beside the left input that is never
+  NULL, not by a NULL key. DuckDB and SQLite keep `IS NOT DISTINCT FROM`.
+- The differential found that MySQL 8.4 drops `a = b` where an index lookup by
+  `a <=> b` serves the table, and keeps a pair of NULLs, or with batched key
+  access pairs a NULL with a 0. A statement that also compares two fields of the
+  type, one of which can be NULL, by `==`, `!=` or `in` therefore writes
+  `COALESCE(a) <=> b AND a <=> COALESCE(b)`, which has no difference and leaves
+  both lookups, instead of being refused. This holds at every `same_value` of two
+  fields of the type, also where an `==` before it leaves them no NULL, and below
+  a unary `+`, which MySQL drops. In a select item, where MySQL looks nothing up
+  by it, the form is not needed and costs one more comparison: the statement has
+  one rule.
+- For this form the sheet's rule for new MySQL forms, a design and then a
+  differential on PostgreSQL 18.6 and MySQL 8.4.12, replaces the cells. It left
+  two MySQL `Float` row values in the `on` of a JOIN of two sources and refused
+  them where `==` is refused, over a query or an earlier JOIN or in an `any`:
+  there a table that MySQL keeps in the MEMORY engine tells `-0.0` from `0.0`.
+- An asof JOIN keeps `==` for its keys. Two None keys that match would tie rows
+  that the declared `unique(...)` does not tell apart.
+- This replaces D77.41, points O1, O2, O3 and O5 of D77.52, the scope of
+  D77.77's narrow experiment, and the sentence on `same_value` in the entry
+  [Forms beside a JOIN and groups over derived rows](#forms-beside-a-join-and-groups-over-derived-rows-2026-12-21).
+  Their text stays.

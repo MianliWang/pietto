@@ -884,7 +884,7 @@ fn join(
     base: &DuckDBJoin,
     kind: Option<&str>,
     start: Option<i64>,
-    on: Option<Vec<(i64, i64)>>,
+    on: Option<Vec<(i64, i64, bool)>>,
 ) -> Arc<DuckDBJoin> {
     Arc::new(DuckDBJoin {
         kind: kind.map_or_else(|| base.kind.clone(), Into::into),
@@ -912,7 +912,8 @@ fn test_a_forged_join_is_refused() {
         joins,
         ..(**ast).clone()
     };
-    let reversed: Vec<(i64, i64)> = first.on.iter().rev().copied().collect();
+    let reversed: Vec<(i64, i64, bool)> = first.on.iter().rev().copied().collect();
+    let null_safe: Vec<_> = first.on.iter().map(|&(a, b, _)| (a, b, true)).collect();
     let asof = |base: &DuckDBJoin| {
         Arc::new(DuckDBJoin {
             asof: true,
@@ -941,16 +942,20 @@ fn test_a_forged_join_is_refused() {
             second.clone(),
         ]),
         joins(vec![
+            join(first, None, None, Some(null_safe.clone())),
+            second.clone(),
+        ]),
+        joins(vec![
             join(first, None, None, Some(first.on[..1].to_vec())),
             second.clone(),
         ]),
         joins(vec![
             first.clone(),
-            join(second, None, None, Some(vec![(0, 8)])),
+            join(second, None, None, Some(vec![(0, 8, false)])),
         ]),
         joins(vec![
             first.clone(),
-            join(second, None, None, Some(vec![(9, 0)])),
+            join(second, None, None, Some(vec![(9, 0, false)])),
         ]),
         // Its fields then belong to the first JOIN's input.
         joins(vec![first.clone()]),
@@ -962,10 +967,15 @@ fn test_a_forged_join_is_refused() {
             "forgery {index}"
         );
     }
-    let on =
-        |pairs: Vec<(i64, i64)>| joins(vec![join(first, None, None, Some(pairs)), second.clone()]);
+    let on = |pairs: Vec<(i64, i64, bool)>| {
+        joins(vec![join(first, None, None, Some(pairs)), second.clone()])
+    };
     let broken = [
         joins(vec![asof(first), asof(second)]),
+        joins(vec![
+            asof(&join(first, None, None, Some(null_safe))),
+            second.clone(),
+        ]),
         joins(vec![
             asof(&join(first, Some("FULL"), None, None)),
             second.clone(),
@@ -979,12 +989,12 @@ fn test_a_forged_join_is_refused() {
         joins(vec![first.clone(), join(second, None, Some(5), None)]),
         joins(vec![first.clone(), join(second, None, Some(11), None)]),
         on(vec![]),
-        on(vec![(5, 6)]),
-        on(vec![(0, 1)]),
-        on(vec![(1, 8)]),
+        on(vec![(5, 6, false)]),
+        on(vec![(0, 1, false)]),
+        on(vec![(1, 8, false)]),
         // One side of an equality in a later input, or before the first.
-        on(vec![(6, 9)]),
-        on(vec![(-1, 6)]),
+        on(vec![(6, 9, false)]),
+        on(vec![(-1, 6, false)]),
     ];
     for (index, select) in broken.into_iter().enumerate() {
         assert!(!holds(select, fields, &names), "broken {index}");

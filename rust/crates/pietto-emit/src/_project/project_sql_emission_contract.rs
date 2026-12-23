@@ -1156,8 +1156,7 @@ pub fn _structure_limit_blocker(
         .count();
     if columns as i64 <= limit / 2
         || projection_chain_shape(ast, plan)
-        || !(admitted_row_shape(ast, plan)
-            || admitted_join_shape(ast, plan, family, &Default::default()))
+        || !(admitted_row_shape(ast, plan) || admitted_join_shape(ast, plan, family))
     {
         return None;
     }

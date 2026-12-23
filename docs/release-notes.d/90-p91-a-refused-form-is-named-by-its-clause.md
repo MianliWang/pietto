@@ -3,8 +3,8 @@
 Where a PostgreSQL or MySQL project statement with a JOIN refuses a form of
 expression, `emit-sql`, `compile_sql`, `compile_all_sql` and `compile_query`
 give one PIE-B1003 blocker, at the first such form of the source, and its detail
-word names the clause. The one form left is a `same_value` in the `on` of a JOIN,
-or in a `where any(...)` before one: `join_on_expression_not_admitted`.
+word names the clause: `join_on_expression_not_admitted` for the `on` of a JOIN
+and for a `where any(...)` before one. No current query is refused with it.
 
 The whole `on` was reported before, as `match_condition_not_in_row_domain`,
 beside blockers of the SELECT items and of the JOIN that only followed from it.

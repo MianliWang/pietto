@@ -304,6 +304,47 @@ def test_a_date_beside_a_timestamp_is_cast_wherever_mysql_tests_the_pair(tmp_pat
         emission_public.decode_public(probe.encoded(joined))
 
 
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_join_matches_a_date_and_a_timestamp_by_same_value(tmp_path, target):
+    """Each operand that the null-safe forms repeat keeps its cast."""
+    q = '"' if target == "postgres" else "`"
+    date, stamp = f"{q}m1{q}.{q}d2{q}", f"{q}m0{q}.{q}ts2{q}"
+    literal = f"CAST({_text(target, '2024-01-01')} AS {CIVIL[target][0]})"
+    if target == "mysql":
+        date = f"CAST({date} AS DATETIME(6))"
+    for name, on, mysql, postgres in (
+        (
+            "pair",
+            "same_value(s.d2, rows.ts2)",
+            f"({date} <=> {stamp})",
+            f"(({date} IS NULL) = ({stamp} IS NULL)"
+            f" AND COALESCE({date}, '1970-01-01') = COALESCE({stamp}, '1970-01-01'))",
+        ),
+        (
+            "beside an equality",
+            "same_value(s.d2, rows.ts2) and s.d2 == rows.ts2",
+            f"(COALESCE({date}) <=> {stamp} AND {date} <=> COALESCE({stamp}))",
+            f"({date} = {stamp})",
+        ),
+        (
+            "literal",
+            'same_value(rows.d2, "2024-01-01") and s.id == rows.id',
+            f"({q}m0{q}.{q}d2{q} <=> {literal})",
+            f"({q}m0{q}.{q}d2{q} IS NOT DISTINCT FROM {literal})",
+        ),
+    ):
+        public = _emitted(
+            tmp_path / name,
+            target,
+            f"    from rows\n    let s = rows\n    left join s on {on}\n"
+            "    select:\n        id = rows.id\n        other = s.id\n",
+            entry="query result:",
+        )
+        assert public["status"] == "VERIFIED", (name, public["blockers"])
+        expected = postgres if target == "postgres" else mysql
+        assert expected in public["sql"], (name, public["sql"])
+
+
 # Q3: the 16 bytes compared as unsigned big-endian values. A signed first
 # byte, the little-endian `bytes_le` field order or a version-aware order
 # each disagrees with it somewhere in this ascending witness.

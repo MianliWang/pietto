@@ -154,7 +154,8 @@ _FULL_TYPES = "this FULL JOIN equality is not between canonical Int fields"
 
 
 # PostgreSQL emits a FULL JOIN only when each `and` conjunct of its `on`
-# equates an Int field of the target with an Int field of an earlier input.
+# equates, by `==` or `same_value`, an Int field of the target with an Int
+# field of an earlier input.
 @pytest.mark.parametrize(
     ("condition", "expected"),
     (
@@ -170,6 +171,9 @@ _FULL_TYPES = "this FULL JOIN equality is not between canonical Int fields"
         ("rows.text == other.text and rows.id == other.id", [(24, _FULL_TYPES)]),
         ("rows.id == other.id", []),
         ("other.value == rows.id and rows.id == other.id", []),
+        ("same_value(rows.id, other.id)", []),
+        ("same_value(rows.id, 1)", [(24, _FULL_FORM)]),
+        ("same_value(rows.text, other.text)", [(24, _FULL_TYPES)]),
     ),
 )
 def test_full_join_warns_for_each_conjunct_postgresql_cannot_join_on(

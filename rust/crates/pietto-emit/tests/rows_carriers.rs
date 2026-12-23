@@ -687,37 +687,12 @@ fn rows_carrier_laws_match_the_oracle() {
             "mysql_float_key_carrier" => {
                 rows::mysql_float_key_carrier(&text(&a[0]), &text(&a[1])).map_or(Value::Null, s)
             }
-            "MYSQL_FLOAT_ROW_CELLS" | "NULLSAFE_JOIN_CELLS" => {
-                let set: &HashSet<Cell> = match name.as_str() {
-                    "MYSQL_FLOAT_ROW_CELLS" => &rows::MYSQL_FLOAT_ROW_CELLS,
-                    _ => &rows::NULLSAFE_JOIN_CELLS,
-                };
-                if *set == cell_set(want) {
+            "MYSQL_FLOAT_ROW_CELLS" => {
+                if *rows::MYSQL_FLOAT_ROW_CELLS == cell_set(want) {
                     want.clone()
                 } else {
                     Value::Null
                 }
-            }
-            "NULLSAFE_JOIN_CARRIERS" => {
-                let key = |k: &str| Key::Str(PyStr::from(k));
-                Value::Object(
-                    rows::NULLSAFE_JOIN_CARRIERS
-                        .iter()
-                        .map(|(family, carriers)| {
-                            let inner = carriers
-                                .iter()
-                                .map(|(carrier, (storage, domain))| {
-                                    let pair = Value::Array(vec![
-                                        encode_dict(storage),
-                                        encode_dict(domain),
-                                    ]);
-                                    (key(carrier), pair)
-                                })
-                                .collect();
-                            (key(family), Value::Object(inner))
-                        })
-                        .collect(),
-                )
             }
             "null_cast_close" => s(&rows::null_cast_close(&text(&a[0]))),
             "resolved_binary_realization" => binary(a, &real(&a[4]), &real(&a[5])),
@@ -816,11 +791,6 @@ fn rows_carrier_laws_match_the_oracle() {
                     &real(&a[1]),
                 ),
             ),
-            "nullsafe_join_fields" => Value::Array(rows::nullsafe_join_fields(
-                &text(&a[0]),
-                &text(&a[1]),
-                &text(&a[2]),
-            )),
             "mysql_float_cell_items" => Value::Array(
                 rows::mysql_float_cell_items(&cell(&a[0]).unwrap())
                     .iter()

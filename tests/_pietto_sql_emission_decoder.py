@@ -373,6 +373,11 @@ class _FixedDecoder(
         self.rowless_tests: list[dict[str, Any]] = []
         self.inline_depth = [0]
         self.conditions: list[tuple[Any, Any, str | None, bool, str]] = []
+        # The types of two columns that `=` or `<>` compares, one of which can be NULL, and
+        # those of the columns of each `same_value`, with whether MySQL reads it through
+        # COALESCE: it drops such a `=` beside an index lookup by `<=>`.
+        self.equated: set[str] = set()
+        self.same_values: list[tuple[set[str], bool]] = []
         self.condition_cte: list[str | None] = [None]
         self.outer_on = [False]
 
@@ -521,6 +526,14 @@ class _FixedDecoder(
             self.cursor == len(self.lexical)
             and self.used == len(self.uses)
             and self.used_slots == set(range(len(self.fixed)))
+        )
+        _need(
+            all(
+                coalesced
+                == (self.family == "mysql" and not self.equated.isdisjoint(tags))
+                for tags, coalesced in self.same_values
+            ),
+            "MySQL reads a same_value of two columns through COALESCE beside their =",
         )
         _need(not self.compared_tests, "a compared test outside a condition")
         self.extended = self.extended_ctes() if self.family == "mysql" else set()

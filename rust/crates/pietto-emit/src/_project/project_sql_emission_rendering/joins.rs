@@ -36,6 +36,9 @@ pub fn _join_relation(w: &mut _Writer<'_>, item: &JoinInput) -> Raises<()> {
 /// py: `_project/project_sql_emission_rendering.py:2123`: every effective condition
 /// component, each in its own role.
 pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
+    if w.family() == "postgres" {
+        w.keyed.extend(unit.null_safe_keys(w.ast));
+    }
     let mut written = 0;
     for item in &unit.equalities {
         let reference = Subject::from(&item.original.r#ref());
@@ -101,14 +104,14 @@ pub fn _join_select(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
     // Both arms refer to the same named inputs. No source query or
     // parameter is copied. UNION ALL preserves duplicate pairs and orphans.
     let reference = Subject::from(&unit.join.r#ref());
-    let (port, key) = unit
-        .mysql_full_left_key()
-        .ok_or_else(|| unrenderable("MySQL FULL key"))?;
-    let marker = w.markers.get(port).cloned();
-    let key = marker.as_deref().unwrap_or(key);
     join_arm(w, unit, AuthoredJoinKind::Left)?;
     w.syntax(" UNION ALL ", "full_union", &reference)?;
     join_arm(w, unit, AuthoredJoinKind::Right)?;
+    let Some((port, key)) = unit.mysql_full_left_key() else {
+        return w.syntax(" WHERE `m`.`c0` IS NULL", "full_orphan", &reference);
+    };
+    let marker = w.markers.get(port).cloned();
+    let key = marker.as_deref().unwrap_or(key);
     w.syntax(" WHERE ", "full_orphan", &reference)?;
     w.identifier(&unit.inputs.0.symbol.name, "full_key_scope", &reference)?;
     w.syntax(".", "full_key_qualifier", &reference)?;
@@ -209,9 +212,19 @@ fn join_arm(w: &mut _Writer<'_>, unit: &JoinBody, kind: AuthoredJoinKind) -> Rai
     w.syntax(" FROM ", "from", &reference)?;
     _join_relation(w, left)?;
     let Some(membership) = unit.membership else {
-        let kind = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
+        let native = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
             .ok_or_else(|| unrenderable("JOIN kind"))?;
-        w.syntax(&format!(" {kind} "), "join_kind", &reference)?;
+        // A pair can leave each key of a `same_value` NULL, so an orphan is told by a column
+        // that every left row has.
+        let marked = kind == AuthoredJoinKind::Right
+            && unit.kind() == AuthoredJoinKind::Full
+            && unit.mysql_full_left_key().is_none();
+        let marker = if marked {
+            " CROSS JOIN (SELECT 1 AS `c0`) AS `m`"
+        } else {
+            ""
+        };
+        w.syntax(&format!("{marker} {native} "), "join_kind", &reference)?;
         // MySQL merges the WHERE of a LATERAL input into the ON of its LEFT JOIN.
         let nullable = w.outer;
         w.outer = nullable

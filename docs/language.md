@@ -476,8 +476,8 @@ single-file facts already show that SQL emission will refuse a relation,
 `check` also reports PIE-S2385 WARNING at the cause. PostgreSQL and MySQL
 emission both refuse a RANGE frame offset; an effective `ignore nulls` or
 `from last` modifier; a FULL JOIN `on` conjunct, a relationship call read as
-its body, that is not an equality between an `Int` field of the target and
-one of an earlier input (such as `a.id == b.id and b.kind == "x"`,
+its body, that is not an equality (`==` or `same_value`) between an `Int`
+field of the target and one of an earlier input (such as `a.id == b.id and b.kind == "x"`,
 `a.id < b.id`, `True` or an `or`); and a FULL JOIN after a `where any(...)`
 or `where not any(...)` that no RIGHT JOIN takes into its `on`. In a relation
 whose FROM does not end at a `mysql.table` source, `check` also warns for an
@@ -943,7 +943,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | Feature | PostgreSQL single file | MySQL single file | PostgreSQL project | MySQL project |
 | --- | --- | --- | --- | --- |
 | `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) or a binding-width `Text` (PIE-B1004) | emitted for a common text profile and a known result width up to 16,777,216 characters |
-| `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE, `let` and `qualify`, also after a JOIN; `Float` where `==` is, not `Bool`, and in a JOIN `on` only in the null-safe JOIN statements of [Expressions](#expressions) | as PostgreSQL, a `Float` only beside an operand that reads no row or of two `Float` fields in the qualified forms of [Float values](#float-values) or in those null-safe JOIN statements (other two row `Float` operands PIE-B1003), and not a GROUP BY key or DISTINCT column |
+| `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE, `let` and `qualify`, also after a JOIN; and a JOIN `on`, where a comparison of the two inputs is written with `=` ([Expressions](#expressions)); `Float` where `==` is | as PostgreSQL, always `<=>`, a `Float` only beside an operand that reads no row, of two `Float` fields in the qualified forms of [Float values](#float-values) or in the `on` of a JOIN of two sources (other two row `Float` operands PIE-B1003), and not a GROUP BY key or DISTINCT column |
 | `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `STDDEV_SAMP` as the only select item of a global aggregate over one direct nullable `Float` field of one source with no `let`, other clause or header parameter |
 | `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
 | `median(x)`, `quantile(x, q)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`PERCENTILE_CONT ... WITHIN GROUP`) | refused (PIE-B1000) | `Int`; `Float` refused (PIE-B1004) | refused (PIE-B1003) |
@@ -975,7 +975,7 @@ or a JOIN of such sources directly, with `where`, `select`, `order by`,
 `min`, `max`, `sum` and `avg`, over
 `Int`, `Text`, `Bool` and `Float` fields. A `Bytes` field can be selected
 directly, tested for NULL or compared to another `Bytes` field with
-`==` or `!=`. It cannot supply a grouping, DISTINCT or ordering key.
+`==`, `!=` or `same_value`. It cannot supply a grouping, DISTINCT or ordering key.
 The other expressions are fields, literals, a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two
 values of one type, inclusive ranges, `in` and `not in` lists of the same
 type, `and`, `or`, `not`, `is None` and `is not None`. A NULL list item
@@ -1022,8 +1022,8 @@ text, and a bare name in WHERE, GROUP BY or ORDER BY can name an output.
 An INNER, LEFT, RIGHT, FULL or CROSS JOIN follows the rules of
 [single-file JOINs](#single-file-joins). An `on` holds the expressions of a
 `where`, and each input is a `sqlite.table` source, which may be read more
-than once. A FULL JOIN takes only equalities of `Int` fields, as on the other
-targets:
+than once. A FULL JOIN takes only equalities (`==` or `same_value`) of `Int`
+fields, as on the other targets:
 
 ```pietto
 shape Item:
@@ -1501,9 +1501,8 @@ a non-null `Int` (BIGINT), a nullable Float and NOT NULL binary `Text`
 fields of width 64 and 1000, and `i`'s other fields are free. The one `let`
 it may declare is a relation alias of `i` that the `any(...)` reads (`let z
 = i` with `for z in z`). A `same_value` of two Float fields also emits in
-the JOIN `on` of the null-safe JOIN statements of [Expressions](#expressions)
-(D77.77); any other `same_value` in an `on` keeps the refusal that section
-gives, PIE-B1003 `join_on_expression_not_admitted`. Every other form,
+the `on` of an INNER, LEFT or RIGHT JOIN of two sources
+([Expressions](#expressions)). Every other form,
 `any(...)` and every other `not any(...)` included, is PIE-B1003
 `comparison_types_not_admitted`.
 A statement of these forms that emission refuses for another reason, such
@@ -2914,23 +2913,27 @@ single-file JOIN cannot use DISTINCT. See also
 ### MySQL project FULL JOIN
 
 Use `full join` when both inputs must keep unmatched rows. In a project,
-write a direct equality such as `orders.customer_id == customers.id`.
+write a direct equality such as `orders.customer_id == customers.id`, or
+`same_value(orders.customer_id, customers.id)` to match two NULL keys too.
 Each additional condition must also compare a field from each side using
-`==`, joined with `and`. Both fields must have the same type and a
+`==` or `same_value`, joined with `and`. Both fields must have the same type and a
 supported comparison representation. These include `Int`, `Bool`, `Text`,
 matching `Decimal(p, s)`, `Date`, `Timestamp`, `UUID` and `Bytes` keys; a `Text`
 key of a MySQL `TEXT` column is refused (PIE-B1003 `full_join_not_admitted`).
-The usual source, comparison and output checks still apply. A disjunction,
-an inequality or a null-safe comparison cannot provide this proof.
+The usual source, comparison and output checks still apply. A disjunction
+or an inequality cannot provide this proof.
 
 The SQL uses a LEFT JOIN followed by UNION ALL with the unmatched part of
-a RIGHT JOIN over the same inputs. A matched row must have a non-null left
-key. The second branch tests that key for NULL, even if the condition names
+a RIGHT JOIN over the same inputs. Where the condition has an `==`, a matched
+row must have a non-null left key. The second branch tests that key for NULL, even if the condition names
 the right field first; for a key that its relation computes it tests the
 column that [the next section](#mysql-project-values-behind-an-outer-join)
 describes. Two left rows and three right rows with the same
 non-null key yield six rows. A NULL key on each side adds two unmatched
-rows. Each later JOIN reads the published columns of the previous stage.
+rows. Where each condition is `same_value`, a matched row can have only NULL
+keys, so the second branch reads one generated row beside the left input,
+``CROSS JOIN (SELECT 1 AS `c0`) AS `m` ``, and tests that value, which is NULL
+in an unmatched row alone; a NULL key on each side then matches. Each later JOIN reads the published columns of the previous stage.
 A FULL JOIN reads it in both branches, so the SELECTs that MySQL makes of the
 SQL double, and a query with an 11th FULL JOIN is
 [too large for the server](#statements-too-large-for-the-server).
@@ -3227,7 +3230,9 @@ query order_prices:
   aggregates can check it at run time ([Types and shapes](#types-and-shapes)).
   If the check runs, duplicate keys fail the attempt. Without the check, a
   single file returns one of the tied rows and a project returns each of them.
-- **None.** A `None` key or time, on either side, matches nothing. A matched
+- **None.** A `None` key or time, on either side, matches nothing, so
+  `same_value` is no key (PIE-S2336): it would match two `None` keys, which a
+  `unique(...)` lets repeat, and so tie several rows. A matched
   row whose other fields are `None` is still a match.
 - **Rows.** `asof left join` keeps every earlier row, with the joined fields
   `None` where nothing matches; `asof inner join` drops those rows. Equal
@@ -4493,11 +4498,9 @@ output `z = None`); one whose stages carry more columns than half its
 generated-node limit, refused with PIE-B1007 `generated_structure_limit_exceeded`
 before it is assessed; one whose statement has a table-function input (such
 as a read of a `generate_series` query), a Collect read or an
-Unnest; one refused with `field_meaning_not_admitted`; one whose shape emission does
+Unnest; one refused with `field_meaning_not_admitted`; and one whose shape emission does
 not write (`query_clause_not_admitted`, `set_operand_not_admitted`,
-`join_shape_not_admitted` or `query_shape_not_admitted`); and one with a
-JOIN whose `on` calls `same_value` outside the statements that
-[Expressions](#expressions) lists (`join_on_expression_not_admitted`).
+`join_shape_not_admitted` or `query_shape_not_admitted`).
 
 DuckDB project SQL writes a `Decimal(p, s)`, `Date` or `Timestamp` read as
 `CAST($n AS DECIMAL(p,s))`, `CAST($n AS DATE)` or `CAST($n AS TIMESTAMP)`.
@@ -5395,7 +5398,8 @@ query matched_visits:
         same_ref = same_value(visits.member_ref, m.ref)
 ```
 
-PostgreSQL writes `(a IS NOT DISTINCT FROM b)` and MySQL `(a <=> b)`.
+PostgreSQL writes `(a IS NOT DISTINCT FROM b)`, or an equality in a JOIN `on`
+(below), and MySQL `(a <=> b)`.
 On MySQL a `Text` comparison follows the target's binary collation premise
 `utf8mb4_0900_bin`; under another collation `'a'` and `'A'` would be the same
 value. A JOIN `on` with `same_value` matches no key: NULL keys match each
@@ -5406,16 +5410,16 @@ drops a LEFT JOIN's unmatched rows (PIE-S2383): it is True for an unmatched
 row whose other operand is `None`.
 
 In an EXPLICIT_MODULES project, `emit-sql --project` admits `same_value`
-wherever it admits a built-in call but in a JOIN `on` and in a `where any(...)` or
-`not any(...)` before a JOIN: a select item, WHERE, `let`, `qualify` and the test of
-a group's rows, also after a JOIN, over the operand pairs that `==` admits there. On PostgreSQL and MySQL, `Bool` operands support all six
+wherever it admits a built-in call: a select item, WHERE,
+`let`, `qualify`, a JOIN `on` and the test of a group's rows, also after a JOIN, over the
+operand pairs that `==` admits there. On PostgreSQL and MySQL, `Bool` operands support all six
 comparisons and `same_value` when both represent Boolean values. False
 sorts before True. Each ordinary comparison gives NULL for a NULL operand. `same_value` always gives a Boolean.
 It emits a `Float` `same_value` exactly where it emits a `Float` `==`: on
 PostgreSQL, and on MySQL only beside an operand that reads no row, such as
 `same_value(ratio, 1.5)`, written with `<=>`; a MySQL `same_value` of two
 row `Float` operands is PIE-B1003 `comparison_types_not_admitted`, as
-their `==` is. On MySQL, a
+their `==` is, but in the `on` of a JOIN of two sources. On MySQL, a
 `same_value` value that is a GROUP BY key (`let k = same_value(a, b)`,
 `group by k`) or a SELECT DISTINCT column, also when that value is read
 through a `let` name, a named relation (`from t0`, also after a JOIN or
@@ -5428,79 +5432,55 @@ column) is not refused; it was not run on a database. MySQL returns
 `<=>` grouped or deduplicated as a 4-byte `INT`, not the declared
 `my_signed_bool`. PostgreSQL emits both.
 
-In a JOIN `on`, a project emits `same_value` (since `0.1.12`,
-[its note](release-notes-archive.md#null-safe-same_value-in-a-project-join-on)) only in the
-statements the Phase77 null-safe JOIN qualification matched on PostgreSQL
-18.6 and MySQL 8.4.12. The query reads two sources over different tables
-directly in one INNER, LEFT or RIGHT JOIN and holds nothing else: no WHERE,
-ORDER BY, LIMIT, GROUP BY, DISTINCT, window, second JOIN, `let` (a relation
-alias such as `let r = rhs` included), header parameter, named window,
-`def` call or other query. Each source declares no key and has, selected or
-not, exactly these fields in this order, under any names: a non-null `Int`
-(BIGINT) `id`, a nullable `v` and, as the `on` needs, a non-null `Int`
-(BIGINT) `k` or a nullable `w` of `v`'s type; `v` and `w` are an `Int`
-(BIGINT), a `Text` of 64 characters in the binary collation, a
-`Decimal(12, 2)`, a `Date`, a `Timestamp`, a `UUID` or a `Float` (on MySQL,
-see below). Each field's representation in the emission contract (storage,
-width or precision, and domain) is exactly the qualification's: an `Int` is
-`pg_int8` or `my_bigint` with the domain `int_range` from -9007199254740993
-to 9007199254740993, so a wider one, such as the whole 64-bit range, is
-refused. The SELECT reads every field of the left input and then of the
-right, in order. With `o` the preserved side (the left
-input of an INNER JOIN) and `i` the other, the whole `on` is
-`same_value(o.v, i.v)`, the same with its operands reversed,
-`same_value(o.v, i.v) and o.k == i.k`, `o.k == i.k and same_value(o.v, i.v)`,
-`same_value(o.v, i.v) and same_value(o.w, i.w)`, `not same_value(o.v, i.v)`
-or `same_value(o.v, i.v) or o.k == i.k`. The statement is the one the same
-program emits with `==`, each `same_value` written
-`(x IS NOT DISTINCT FROM y)` or `(x <=> y)`. An INNER JOIN does not make
-the operands of `same_value` non-null, as it does those of `==`. PostgreSQL
-cannot hash or merge `IS NOT DISTINCT FROM`, so an `on` with no `==`
-joined to it by `and` (an `==` under `or` does not count) runs as a nested
-loop; Pietto promises no plan. After a LEFT JOIN
+A JOIN `on` takes `same_value` wherever it takes `==`: over fields, literals
+and computed values, alone or under `and`, `or` and `not`, in every kind of
+JOIN and beside every other clause but one, in single files and in projects.
+Only `==` on every field of a `unique(...)` shows that a row matches at most
+one row of the other input, so an aggregate that needs this after the JOIN is
+refused (PIE-S2381 in a single file, PIE-S2333 in a project) where the `on` has
+`same_value` for such a field, even if neither field can be NULL. The `on`
+of a FULL JOIN takes it as it takes `==`, between a field of each input
+([MySQL project FULL JOIN](#mysql-project-full-join)). An
+[asof JOIN](#backward-asof-join) does not: its `on` keeps the fixed form.
+
+PostgreSQL hashes and merges a JOIN only on `=`. A `same_value` that is the
+whole `on` or stands in it under `and`, and that compares a value of one input
+with a value of the other, is therefore written with `=` there, with a constant
+of the type in the place of NULL:
+
+```sql
+(("m0"."v" IS NULL) = ("m1"."v" IS NULL) AND COALESCE("m0"."v", 0) = COALESCE("m1"."v", 0))
+```
+
+Any other `same_value` stays `(x IS NOT DISTINCT FROM y)`: one under `or` or
+`not`, and one whose operands do not read one input each. An `on` that has only
+such tests runs as a nested loop.
+Pietto promises no plan. In a single file, a `Text` field over a column of
+another type, such as a PostgreSQL enum or `uuid`, fails on the server with
+this form, which needs a value of the column's type; a JOIN on `==` reads such
+a column.
+
+MySQL writes `(x <=> y)` everywhere, and DuckDB and SQLite write
+`IS NOT DISTINCT FROM`. Where a MySQL statement also compares two fields of
+that type by `==`, `!=` or `in`, and one of these two can be NULL, each
+`same_value` of two fields of the type is written
+`(COALESCE(x) <=> y AND x <=> COALESCE(y))` (a single file writes
+`COALESCE(x, x)`), also one in a select item, with a unary `+` before a field, or
+of fields that can no longer be NULL after an `==`. MySQL 8.4 drops `x = y`
+where it looks `y` up in an index by `x <=> y`, and then keeps a pair of NULLs,
+or with batched key access pairs a NULL with a 0. Either column can still be
+looked up in an index. An INNER JOIN does not make the operands of
+`same_value` non-null, as it does those of `==`. After a LEFT JOIN
 on `same_value`, `r.v is None` does not tell an unmatched row: a left row
 whose `v` is `None` pairs with every right row whose `v` is `None`, so test
 a non-null field of the right side instead.
 
-A `Float` `v` or `w` compares as Python floats do on both targets:
-`-0.0` and `0.0` match and each row keeps its own bits, and two finite
-values match only when they are equal, so neighbours such as `1.0` and the
-next double, or the smallest subnormal and `0.0`, never do. MySQL `<=>` and
-PostgreSQL `IS NOT DISTINCT FROM` agree on every value of the contract's
-`finite_float` domain: a MySQL `DOUBLE` cannot hold NaN or an infinity, and
-the PostgreSQL `NaN` that `IS NOT DISTINCT FROM` matches with itself is
-outside that domain. A MySQL `Float` `==` of two fields stays refused in
-the `on` of these statements (Phase72 B10), so a MySQL `Float` statement
-is the one its form emits over `Int` fields, byte for byte. The MySQL
-`Float` statements opened after their own native campaign matched every
-one of them on both databases, with `-0.0`, `0.0`, `None`, the largest
-finite values, the smallest normal value and subnormal values beside their
-neighbours (D77.77).
-
-`==` in a JOIN `on` also admits literal and computed operands, but
-`same_value` there admits one field of each side only, an exception to
-`same_value` being admitted where `==` is. Every other `same_value` in an
-`on` stays refused, with PIE-B1003 `join_on_expression_not_admitted` at
-the call: a FULL JOIN, `any(...)` before a later
-JOIN, a literal, computed or same-side operand, a `Bool`, an operand
-declared non-null, another width, precision or type on either side, a
-source with another field or a declared key, any other SELECT, and every
-other clause, JOIN or query beside it. Outside a FULL JOIN, tests for `None`
-[stand in for the call there](project-package.md#a-form-beside-a-join). A
-statement of the emitted forms
-that emission refuses for another reason, such as an output label past 256
-characters, an identifier too long for the target or a resource limit,
-reports the whole list `0.1.11` reports for it too (rule two, D77.37),
-which names the reason only where `0.1.11` does: the label and the
-identifier, not the resource limit. One whose contract has no
-`operator_environment` or `identifier_case`, or another value, also
-reports each premise its emitted statement needs, after the shape
-refusals of that list: PIE-B1004 `operator_environment_premise_missing`
-or PIE-B1005 `operator_environment_premise_mismatch`, then PIE-B1004
-`identifier_case_premise_missing` or PIE-B1005
-`identifier_case_premise_mismatch`. So the same MySQL `Float` pair is
-`comparison_types_not_admitted` in a select item or WHERE and this list
-in an `on`. A query
+A `Float` compares as Python floats do: `-0.0` and `0.0` match and each row
+keeps its own bits. A MySQL project takes a `same_value` of two `Float` row
+values in the `on` of an INNER, LEFT or RIGHT JOIN of two sources; in the `on`
+of a JOIN that reads a query or an earlier JOIN, and in an `any(...)` in an
+`on`, it is PIE-B1003 `comparison_types_not_admitted`, as `==` is, because a
+MySQL table in memory keeps `-0.0` and `0.0` apart. A query
 header parameter is not yet a `same_value` operand: `where same_value(a, k)`
 is PIE-S2355 (`Query parameters are not available in this position`), while
 `where a == k` is admitted. A `having` condition admits no function call, so

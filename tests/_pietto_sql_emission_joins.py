@@ -220,6 +220,9 @@ class _Joins(_State):
                 ("relationship_equality", match, start, closed["end"])
             )
             equalities.append({"match": match, "left": left, "right": right})
+            keys = [side["read"]["realization"] for side in (left, right)]
+            if any(key["nullable"] for key in keys):
+                self.equated.update(key["tag"] for key in keys)
         if equalities:
             if self.peek() == "condition_separator":
                 self.take("syntax", "condition_separator", " AND ")
@@ -231,6 +234,32 @@ class _Joins(_State):
             "an emitted JOIN condition needs one component",
         )
         return equalities, predicate, scopes
+
+    def null_safe_keys(self, predicate):
+        """PostgreSQL writes a conjunct `same_value` between the two inputs by `=`, and no
+        other `same_value`."""
+
+        def nodes(node):
+            return [node, *(n for o in node.get("operands", ()) for n in nodes(o))]
+
+        def aliases(node):
+            return {n["alias"] for n in nodes(node) if n["kind"] == "reference"}
+
+        conjuncts = [] if predicate is None else [predicate]
+        for node in conjuncts:
+            if node["kind"] == "logical" and node["operator"] == " AND ":
+                conjuncts.extend(node["operands"])
+        for node in nodes(predicate) if predicate else ():
+            if node["kind"] != "scalar_call" or node["name"] != "same_value":
+                continue
+            left, right = map(aliases, node["operands"])
+            crosses = len(left) == len(right) == 1 and left != right
+            crosses = crosses and any(node is conjunct for conjunct in conjuncts)
+            direct = all(n["kind"] == "reference" for n in node["operands"])
+            keyed = node["stand_ins"] is not None
+            _need(
+                crosses if keyed else not (crosses and direct) or self.family == "mysql"
+            )
 
     def join_equality_side(self, scopes, match):
         """One equality operand: an exact pre-match port of one of the inputs."""
@@ -306,7 +335,8 @@ class _Joins(_State):
         self, join_ref, arm_start, range_start, left, equalities, predicate
     ):
         """Prove disjointness using a left key that must be non-null on a match, or a
-        left column that is never NULL where MySQL computes the key."""
+        left column that is never NULL where MySQL computes the key; where each key is
+        `same_value`, using a generated row that is there with each left row."""
         matches = [
             side["read"]
             for item in equalities
@@ -319,18 +349,24 @@ class _Joins(_State):
             if node["kind"] == "logical" and node["operator"] == " AND ":
                 pending.extend(node["operands"])
                 continue
-            _need(node["kind"] == "comparison" and node["operator"] == " = ")
             a, b = node["operands"]
             _need(a["kind"] == b["kind"] == "reference" and a["alias"] != b["alias"])
+            if node["kind"] == "scalar_call" and node["name"] == "same_value":
+                continue
+            _need(node["kind"] == "comparison" and node["operator"] == " = ")
             matches.extend(v for v in (a, b) if v["alias"] == left["alias"])
 
         # Copy the already checked projections, bindings and condition exactly.
         # Match endpoints again because RIGHT and LEFT have different widths.
         arm = self.lexical[arm_start : self.cursor]
         self.take("syntax", "full_union", " UNION ALL ", join_ref)
-        self.repeated_tokens(
-            arm, self.expected_ranges[range_start:], right_join=join_ref
-        )
+        ranges = self.expected_ranges[range_start:]
+        if not matches:
+            join = " CROSS JOIN (SELECT 1 AS `c0`) AS `m` RIGHT JOIN "
+            self.repeated_tokens(arm, ranges, right_join=join_ref, join=join)
+            self.take("syntax", "full_orphan", " WHERE `m`.`c0` IS NULL", join_ref)
+            return
+        self.repeated_tokens(arm, ranges, right_join=join_ref)
         self.take("syntax", "full_orphan", " WHERE ", join_ref)
         self.take("identifier", "full_key_scope", left["alias"], join_ref)
         self.take("syntax", "full_key_qualifier", ".", join_ref)
@@ -495,6 +531,7 @@ class _Joins(_State):
                 equalities, predicate, scopes = self.join_condition(
                     (left, right), join_ref, join_ref
                 )
+                self.null_safe_keys(predicate)
                 self.outer_on[0] = False
                 if self.peek() == "full_union":
                     _need(self.family == "mysql" and kind == "left")

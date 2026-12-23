@@ -1769,7 +1769,7 @@ mod semantic_verifier {
 
     use crate::common::Exec;
     use crate::forge_l5fp_plan1::hooks::{
-        Cells, Guard as Installed, emission, hooked, none, rows_apart, semantics, target,
+        Cells, Guard as Installed, emission, hooked, none, rows_apart, semantics,
     };
 
     fn cell(items: &[&str]) -> _Compiled<Option<Cell>> {
@@ -1928,37 +1928,6 @@ mod semantic_verifier {
                 "{verified:?}"
             );
         }
-    }
-
-    fn nullsafe(params: &Json, name: &str) -> Option<Installed> {
-        let inner: Cells = |_, _, _| cell(&["postgres", "inner", "S1", "int"]);
-        let mysql: Cells = |_, _, _| cell(&["mysql", "inner", "S1", "int"]);
-        (name == "project_completed_semantics._compiled_nullsafe_cell").then(|| {
-            let replacement = if target(params) == "mysql" {
-                mysql
-            } else {
-                inner
-            };
-            semantics("semantics._compiled_nullsafe_cell", replacement)
-        })
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_compiled_null_safe_join_outside_its_cell_is_refused
-    #[test]
-    fn test_a_compiled_null_safe_join_outside_its_cell_is_refused() {
-        hooked(
-            "test_a_compiled_null_safe_join_outside_its_cell_is_refused",
-            &nullsafe,
-        );
-    }
-
-    /// tests/test_execution_compiled_families.py::test_a_tampered_compiled_null_safe_join_is_refused
-    #[test]
-    fn test_a_tampered_compiled_null_safe_join_is_refused() {
-        hooked(
-            "test_a_tampered_compiled_null_safe_join_is_refused",
-            &nullsafe,
-        );
     }
 
     /// tests/test_execution_compiled_families.py::test_a_compiled_float_membership_of_two_row_reads_is_refused_on_mysql

@@ -436,7 +436,8 @@ pub struct DuckDBOrderKey {
 pub struct DuckDBJoin {
     pub kind: String,
     pub start: i64,
-    pub on: Vec<(i64, i64)>,
+    /// The two fields of each test in their written order, and whether it is `same_value`.
+    pub on: Vec<(i64, i64, bool)>,
     /// The final authored test is the backward time comparison.
     pub asof: bool,
 }
@@ -615,7 +616,12 @@ impl Renderer<'_> {
             }
             for (side, field) in [sides.0, sides.1].into_iter().enumerate() {
                 if side > 0 {
-                    self.emit(" = ", "syntax", "operator", &equality);
+                    let operator = if sides.2 {
+                        " IS NOT DISTINCT FROM "
+                    } else {
+                        " = "
+                    };
+                    self.emit(operator, "syntax", "operator", &equality);
                 }
                 let subject = with(&equality, I(side as i64));
                 self.value(Some(field), None, &[], false, &[], &subject);
@@ -635,7 +641,7 @@ impl Renderer<'_> {
         let last = join.on.len().saturating_sub(1);
         // Each test's earlier and joined fields and its column in "m" and "lb".
         let sides: Vec<(i64, i64, String)> = (join.on.iter().enumerate())
-            .map(|(pair, &(a, b))| {
+            .map(|(pair, &(a, b, _))| {
                 let (earlier, joined) = if a < join.start { (a, b) } else { (b, a) };
                 let name = if pair == last {
                     "t".into()
@@ -1471,9 +1477,13 @@ pub fn _joins_hold(joins: &[Arc<DuckDBJoin>], fields: i64) -> bool {
     }
     let ends = starts[2..].iter().copied().chain([fields]);
     for (join, end) in joins.iter().zip(ends) {
-        for &(a, b) in &join.on {
+        for &(a, b, same_value) in &join.on {
             let inside = |field: i64| join.start <= field && field < end;
-            if inside(a) == inside(b) || !(0..end).contains(&a) || !(0..end).contains(&b) {
+            if join.asof && same_value
+                || inside(a) == inside(b)
+                || !(0..end).contains(&a)
+                || !(0..end).contains(&b)
+            {
                 return false;
             }
         }

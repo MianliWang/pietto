@@ -271,6 +271,133 @@ def test_readme_quick_start_emits_the_guide_sql_and_detects_join_mistakes(
         assert [(d["code"], d["severity"]) for d in diagnostics] == [(code, severity)]
 
 
+def _nullable_join(
+    dialect: str, kind: str, on: str, path: Path, capsys: pytest.CaptureFixture[str]
+) -> str:
+    fields = "Int Float Text Bool Date Timestamp UUID Bytes".split()
+    path.write_text(
+        "shape Row:\n    id: Int\n"
+        + "".join(f"    f{i}: {name} | None\n" for i, name in enumerate(fields))
+        + f'source t: Row = {dialect}.table("t")\nsource u: Row = {dialect}.table("u")\n'
+        + f"query q:\n    from t\n    let r = u\n    {kind} join r on {on}\n"
+        + "    select:\n        a = t.id\n        b = r.id\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["emit-sql", str(path), "--dialect", dialect]) == 0
+    return capsys.readouterr().out.removesuffix(";\n")
+
+
+@pytest.mark.parametrize("kind", ["inner", "left", "right"])
+@pytest.mark.parametrize(
+    ("field", "constant"),
+    [
+        ("f0", "0"),
+        ("f1", "0"),
+        ("f2", "''"),
+        ("f3", "FALSE"),
+        ("f4", "DATE '1970-01-01'"),
+        ("f5", "DATE '1970-01-01'"),
+        ("f6", "'00000000-0000-0000-0000-000000000000'"),
+        ("f7", "''"),
+    ],
+)
+def test_postgresql_joins_two_null_keys_by_an_equality(
+    kind: str,
+    field: str,
+    constant: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PostgreSQL can hash and merge on `=` alone, never on IS NOT DISTINCT FROM."""
+    on = f"same_value(t.{field}, r.{field})"
+    sql = _nullable_join("postgres", kind, on, tmp_path / "q.pietto", capsys)
+    assert (
+        f' ON (("t"."{field}" IS NULL) = ("r"."{field}" IS NULL)) AND '
+        f'(COALESCE("t"."{field}", {constant}) = COALESCE("r"."{field}", {constant}))'
+    ) in sql
+
+
+@pytest.mark.parametrize(
+    "on",
+    [
+        "same_value(t.f0, r.f0) or t.id == r.id",
+        "not same_value(t.f0, r.f0)",
+        "same_value(t.f0, 1) and t.id == r.id",
+        "same_value(t.f0, t.id) and t.id == r.id",
+    ],
+)
+def test_postgresql_keeps_the_native_test_where_it_is_no_join_key(
+    on: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sql = _nullable_join("postgres", "left", on, tmp_path / "q.pietto", capsys)
+    assert " IS NOT DISTINCT FROM " in sql
+    assert "COALESCE" not in sql
+
+
+@pytest.mark.parametrize("kind", ["inner", "left", "right", "full"])
+@pytest.mark.parametrize(
+    "test", ["t.f0 == r.f0", "not r.f0 != t.f0", "(r.f0 == t.f0 or t.id == 1)"]
+)
+def test_mysql_keeps_an_equality_beside_a_null_safe_test_of_its_columns(
+    kind: str, test: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MySQL 8.4 drops `a = b` where an index lookup by `a <=> b` serves a table, and then
+    keeps two NULLs: no lookup by a column itself is left to it."""
+    path = tmp_path / "q.pietto"
+    same = "same_value(t.f0, r.f0)"
+    if kind == "full":
+        test = "t.f0 == r.f0"
+    sql = _nullable_join("mysql", kind, f"{same} and {test}", path, capsys)
+    assert (
+        "((COALESCE(`t`.`f0`, `t`.`f0`) <=> `r`.`f0`) AND "
+        "(`t`.`f0` <=> COALESCE(`r`.`f0`, `r`.`f0`)))"
+    ) in sql
+    exists = f"any(same_value(z.f0, t.f0) and ({test.replace('r.', 'z.')}) for z in u)"
+    if kind != "full":
+        sql = _nullable_join("mysql", kind, exists, path, capsys)
+        assert "`f0`) <=> `t`.`f0`) AND " in sql
+        assert "`f0` <=> `t`.`f0`" not in sql
+    # Columns of another type, and columns that are never NULL, are no such equality.
+    other = f"{same} and t.f2 == r.f2 and t.id == r.id"
+    if kind != "full":
+        assert "(`t`.`f0` <=> `r`.`f0`)" in _nullable_join(
+            "mysql", kind, other, path, capsys
+        )
+
+
+def test_a_full_join_matches_two_null_keys_on_each_dialect(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "q.pietto"
+    same = "same_value(r.f0, t.f0)"
+    assert _nullable_join("postgres", "full", same, path, capsys).endswith(
+        'FULL JOIN "u" AS "r" ON (("r"."f0" IS NULL) = ("t"."f0" IS NULL)) AND '
+        '(COALESCE("r"."f0", 0) = COALESCE("t"."f0", 0))'
+    )
+    assert _nullable_join("sqlite", "full", same, path, capsys).endswith(
+        "FULL JOIN `u` AS `r` ON `r`.`f0` IS NOT DISTINCT FROM `t`.`f0`"
+    )
+    # Beside a JOIN SQLite compares two Bytes fields so too.
+    bytes_test = "same_value(t.f7, r.f7) and t.id == r.id"
+    assert _nullable_join("sqlite", "left", bytes_test, path, capsys).endswith(
+        "LEFT JOIN `u` AS `r` ON (`t`.`f7` IS NOT DISTINCT FROM `r`.`f7`)"
+        " AND (`t`.`id` = `r`.`id`)"
+    )
+    # A matched row can have only NULL keys: the value beside `t` tells the unmatched ones.
+    assert _nullable_join("mysql", "full", same, path, capsys).endswith(
+        "FROM `t` AS `t`\nCROSS JOIN (SELECT 1 AS `m`) AS `__pietto_left`\n"
+        "RIGHT JOIN `u` AS `r` ON (`r`.`f0` <=> `t`.`f0`)\n"
+        "WHERE `__pietto_left`.`m` IS NULL\n) AS `__pietto_full`"
+    )
+    # Beside an equality its left key does, as in a FULL JOIN on equalities alone.
+    both = f"{same} and t.id == r.id"
+    assert _nullable_join("mysql", "full", both, path, capsys).endswith(
+        "FROM `t` AS `t`\n"
+        "RIGHT JOIN `u` AS `r` ON (`r`.`f0` <=> `t`.`f0`) AND (`t`.`id` = `r`.`id`)\n"
+        "WHERE `t`.`id` IS NULL\n) AS `__pietto_full`"
+    )
+
+
 @pytest.mark.parametrize("output_format", ["text", "json"])
 @pytest.mark.parametrize(
     ("dialect", "joins", "reason", "warning"),

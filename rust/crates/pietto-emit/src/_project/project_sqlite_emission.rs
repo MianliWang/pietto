@@ -1417,10 +1417,12 @@ impl<'a> _View<'a> {
             "coalesce" | "nullif" => all(output),
             "same_value" => {
                 let operand = _tag(args[0])?;
-                return (output == "Bool"
-                    && TYPES.contains(&operand.as_str())
-                    && _tag(args[1]).as_ref() == Some(&operand))
-                .then_some((function, operand == "Text"));
+                // As `==` compares them: BLOBs between two fields.
+                let admitted = KEYS.contains(&operand.as_str())
+                    || matches!(operand.as_str(), "Bytes" | "UUID")
+                        && args.iter().all(|arg| self.direct(arg).is_some());
+                return (output == "Bool" && admitted && _tag(args[1]).as_ref() == Some(&operand))
+                    .then_some((function, binary_collation(Some(&operand))));
             }
             "contains" | "starts_with" | "ends_with" => output == "Bool" && all("Text"),
             "like" | "not like" => {

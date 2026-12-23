@@ -579,6 +579,47 @@ def test_civil_values_compare_group_and_order_by_their_fixed_width_text(
     assert (status, document["sql"]) == ("VERIFIED", sql), document
 
 
+@pytest.mark.parametrize("field", ("d", "ts"))
+@pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))
+def test_same_value_of_civil_values_joins(
+    tmp_path: Path, field: str, kind: str
+) -> None:
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    body = (
+        "query result:\n    from events\n    let other = events\n"
+        f"    {kind} join other on same_value(events.{field}, other.{field})\n"
+        "    select a = events.id, b = other.id\n"
+    )
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
+    assert status == "VERIFIED", document
+    assert document["sql"].endswith(
+        f" {kind.upper()} JOIN `main`.`events` AS `s1`"
+        f" ON `s0`.`{field}` COLLATE BINARY IS NOT DISTINCT FROM `s1`.`{field}`"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "header", "left", "right"),
+    [
+        (sqlite.BLOB_FIELDS, sqlite.BLOB_HEADER, "x", "y"),
+        (sqlite.UUID_FIELDS, sqlite.UUID_HEADER, "u", "u"),
+    ],
+)
+def test_same_value_of_stored_bytes_and_uuids(
+    tmp_path: Path, fields: Any, header: str, left: str, right: str
+) -> None:
+    body = (
+        f"query result:\n    from orders\n    where same_value({left}, {right})\n"
+        f"    select a = id, b = same_value({right}, {left})\n"
+    )
+    contract = sqlite.contract(sqlite.source_entry(fields=fields))
+    status, document = emit(tmp_path, body, contract, header)
+    assert status == "VERIFIED", document
+    one, other = f"`s0`.`{left}`", f"`s0`.`{right}`"
+    assert f" WHERE {one} IS NOT DISTINCT FROM {other}" in document["sql"]
+    assert f"{other} IS NOT DISTINCT FROM {one} AS `b`" in document["sql"]
+
+
 @pytest.mark.parametrize("literal", ('"2024-13-01"', '"2024-02-29T00:00:00"'))
 def test_a_text_literal_that_spells_no_civil_value_is_refused(
     tmp_path: Path, literal: str

@@ -1258,7 +1258,7 @@ pub fn _render_mysql_full_relation(
         asof_beside_full,
         false,
     )?;
-    let (right, _) = render_join_sql(
+    let (mut right, _) = render_join_sql(
         &prefix,
         &inputs,
         &MYSQL,
@@ -1266,7 +1266,28 @@ pub fn _render_mysql_full_relation(
         asof_beside_full,
         false,
     )?;
-    let key = full_join_key(full).expect("a FULL JOIN has a key");
+    let (key, null_safe) = full_join_key(full).expect("a FULL JOIN has a key");
+    // The rows of the second arm that match no earlier row. A `same_value` matches NULL with NULL,
+    // so its key does not tell: a column that is 1 in every earlier row does.
+    let unmatched = if null_safe {
+        let mut used: BTreeSet<String> = _join_aliases(relation)
+            .iter()
+            .map(|alias| casefold(alias))
+            .collect();
+        let alias = generated_name(
+            std::iter::once("__pietto_left".to_owned())
+                .chain((2..).map(|n| format!("__pietto_left{n}"))),
+            &mut used,
+        )
+        .expect("an endless candidate list always has a free name");
+        right.insert(
+            right.len() - 1,
+            format!("CROSS JOIN (SELECT 1 AS `m`) AS `{alias}`"),
+        );
+        format!("`{alias}`.`m`")
+    } else {
+        render_mysql_expression(&ExpressionIR::FieldRefIR(key.clone()))?
+    };
     let binding = &relation.inputs[ordinal].binding;
     let name = derived_name(relation, relations, derived, "__pietto_full");
     let (outer, ports) = _full_outer_stage(relation, ordinal, &name).map_err(as_mysql)?;
@@ -1280,7 +1301,7 @@ pub fn _render_mysql_full_relation(
         }
     }
     let ports = if ports.is_empty() {
-        IndexMap::from([(format!("{name}_0"), key.clone())])
+        IndexMap::from([(format!("{name}_0"), key)])
     } else {
         ports
     };
@@ -1289,10 +1310,7 @@ pub fn _render_mysql_full_relation(
     parts.extend(left);
     parts.extend(["UNION ALL".to_owned(), select]);
     parts.extend(right);
-    parts.push(format!(
-        "WHERE {} IS NULL",
-        render_mysql_expression(&ExpressionIR::FieldRefIR(key))?
-    ));
+    parts.push(format!("WHERE {unmatched} IS NULL"));
     let mut full_sql = parts.join("\n");
     // MySQL pushes a condition of the rest into both branches (`Column::limited`).
     let conditions = (outer.filter.iter().map(|item| &item.expression)).chain(

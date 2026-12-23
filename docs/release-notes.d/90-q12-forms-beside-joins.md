@@ -23,13 +23,6 @@ PostgreSQL, and on MySQL the types that
 [its section](../language.md#mysql-project-full-join) lists. A window beside a JOIN
 is still partitioned and ordered only by fields, not by a computed `let`.
 
-`same_value` in an `on` stays refused outside the null-safe JOIN statements of
-[Expressions](../language.md#expressions), and so does one in a
-`where any(...)` or `not any(...)` before a JOIN. Where the target takes `==` of
-the two operands, the refusal now writes the same test out: `(a is None and b is
-None or a is not None and b is not None and a == b)`. For two numeric types, and
-for `Float` on MySQL, it names a single file instead.
-
 MySQL R2 `save_recoverable` and `recover` refuse a query with one of these forms,
 and one that groups over a set or a graph walk
 ([below](#grouping-over-values-sets-series-and-graph-walks)), with PIE-R1004

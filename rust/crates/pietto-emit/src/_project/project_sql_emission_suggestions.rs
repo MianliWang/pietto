@@ -262,7 +262,7 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
             "join_on_expression_not_admitted",
             "full_join_not_admitted",
         ],
-        "For FULL JOIN use direct == comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins.",
+        "For FULL JOIN use direct == or same_value comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins.",
     ),
     (
         &[

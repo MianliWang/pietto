@@ -26,17 +26,19 @@ use pietto_plan::_project::project_sql_plan_joins::{
     ProjectSQLJoin, ProjectSQLJoinInput, ProjectSQLJoinPort, ProjectSQLJoinPortKind,
     ProjectSQLJoinRows, ProjectSQLJoinTail,
 };
+use pietto_plan::py::SQLLiteralOrSQLParameter;
 
 use pietto_plan::_project::project_sql_plan_joins::ProjectSQLRelationshipMatch;
 
 use crate::_project::project_sql_emission_aggregation as grouping;
 use crate::_project::project_sql_emission_ast::{OrCompiled, Producer, SQLSymbol};
+use crate::_project::project_sql_emission_rendering::now;
 use crate::_project::project_sql_emission_results as resulting;
 use crate::_project::project_sql_emission_rows::{
-    self as rows, PlanRef, Realization, RowValue, StageColumn,
+    self as rows, PlanRef, Realization, RowValue, SQLOperation, StageColumn,
 };
 use crate::_project::project_sql_emission_sets as setting;
-use crate::_project::project_sql_emission_suggestions::{MYSQL_CONDITIONAL_SUM, named_way};
+use crate::_project::project_sql_emission_suggestions::MYSQL_CONDITIONAL_SUM;
 use crate::_project::project_sql_emission_unnest as unnesting;
 use crate::_project::project_sql_emission_windows as windowing;
 use crate::py::BoolOrStr;
@@ -183,46 +185,91 @@ pub struct JoinBody {
 }
 
 impl JoinBody {
-    /// In a conjunction of ordinary cross-input equalities the key from
-    /// the earlier input can be NULL in the RIGHT arm only on an orphan.
+    /// In a conjunction of cross-input equalities the key from the earlier input of an
+    /// ordinary one can be NULL in the RIGHT arm only on an orphan; the first such key, with
+    /// the port that reads it. None where each is `same_value`, whose key a pair can leave NULL.
     /// Use the resolved scope, even when the author wrote the keys in reverse.
-    /// The port that reads the key comes with it.
     pub(super) fn mysql_full_left_key(&self) -> Option<(&PlanRef, &StageColumn)> {
-        let (a, b) = if let Some(pair) = self.equalities.first() {
-            (
-                (pair.left_scope.as_ref()?, (&pair.left_port, &*pair.left)),
-                (pair.right_scope.as_ref()?, (&pair.right_port, &*pair.right)),
-            )
-        } else {
-            let mut node = self.predicate.as_ref()?;
-            loop {
-                let RowValue::SQLOperation(op) = node else {
-                    return None;
-                };
-                if op.kind == "logical" {
-                    node = op.operands.first()?;
-                    continue;
-                }
-                let [
-                    RowValue::SQLStageReference(x),
-                    RowValue::SQLStageReference(y),
-                ] = op.operands.as_slice()
-                else {
-                    return None;
-                };
-                break (
-                    (x.scope.as_ref()?, (&x.port, &*x.column)),
-                    (y.scope.as_ref()?, (&y.port, &*y.column)),
-                );
+        let (left, right) = &self.inputs;
+        let key = |a: (&Option<Arc<SQLSymbol>>, _), b: (&Option<Arc<SQLSymbol>>, _)| {
+            let of = |scope: &Option<Arc<SQLSymbol>>, item: &JoinInput| {
+                (scope.as_ref()).is_some_and(|scope| Arc::ptr_eq(scope, &item.symbol))
+            };
+            if of(a.0, left) && of(b.0, right) {
+                Some(a.1)
+            } else if of(b.0, left) && of(a.0, right) {
+                Some(b.1)
+            } else {
+                None
             }
         };
-        let (left, right) = &self.inputs;
-        if Arc::ptr_eq(a.0, &left.symbol) && Arc::ptr_eq(b.0, &right.symbol) {
-            Some(a.1)
-        } else if Arc::ptr_eq(b.0, &left.symbol) && Arc::ptr_eq(a.0, &right.symbol) {
-            Some(b.1)
+        if let Some(pair) = self.equalities.first() {
+            return key(
+                (&pair.left_scope, (&pair.left_port, &*pair.left)),
+                (&pair.right_scope, (&pair.right_port, &*pair.right)),
+            );
+        }
+        let mut pending = Vec::from_iter(&self.predicate);
+        while let Some(RowValue::SQLOperation(operation)) = pending.pop() {
+            match operation.operands.as_slice() {
+                [
+                    RowValue::SQLStageReference(x),
+                    RowValue::SQLStageReference(y),
+                ] if operation.kind == "comparison" => {
+                    return key(
+                        (&x.scope, (&x.port, &*x.column)),
+                        (&y.scope, (&y.port, &*y.column)),
+                    );
+                }
+                operands if operation.kind == "logical" => pending.extend(operands.iter().rev()),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The `same_value` conjuncts of a row JOIN's ON that compare one input with the other.
+    /// PostgreSQL merges and hashes a JOIN on `=` alone, so it writes these by `=`: each
+    /// operand twice, hence no parameter in them.
+    pub(super) fn null_safe_keys(&self, ast: &Ast) -> Vec<Arc<SQLOperation>> {
+        let side = |operand: &RowValue| {
+            let mut sides = [false; 2];
+            for node in rows::value_nodes(operand) {
+                match &node {
+                    RowValue::SQLStageReference(read) => {
+                        let scope = read.scope.as_ref()?;
+                        let inputs = [&self.inputs.0, &self.inputs.1];
+                        sides[inputs.iter().position(|i| Arc::ptr_eq(scope, &i.symbol))?] = true;
+                    }
+                    RowValue::SQLOperation(_) if !now(&node) => {}
+                    RowValue::SQLNull(_) => {}
+                    RowValue::SQLAnchor(anchor)
+                        if matches!(anchor.operand, SQLLiteralOrSQLParameter::SQLLiteral(_)) => {}
+                    _ => return None,
+                }
+            }
+            (sides[0] != sides[1]).then_some(sides[1])
+        };
+        let mut keys = Vec::new();
+        let mut pending = Vec::from_iter(&self.predicate);
+        while let Some(value) = pending.pop() {
+            let RowValue::SQLOperation(operation) = value else {
+                continue;
+            };
+            if operation.kind == "logical" && operation.original.operator(ast) == Some("and") {
+                pending.extend(&operation.operands);
+            } else if let [left, right] = operation.operands.as_slice()
+                && same_value(operation)
+                && let (Some(a), Some(b)) = (side(left), side(right))
+                && a != b
+            {
+                keys.push(operation.clone());
+            }
+        }
+        if self.membership.is_some() {
+            Vec::new()
         } else {
-            None
+            keys
         }
     }
 
@@ -314,43 +361,24 @@ pub fn SITED(expression: &ProjectSQLExpression) -> bool {
     )
 }
 
-/// Whether `expression` is a `same_value` call, which a JOIN `on` admits only in a null-safe
-/// cell (D77.52).
-pub fn same_value_call(expression: &ProjectSQLExpression) -> bool {
-    matches!(expression, E::ProjectSQLScalarCall(call)
-        if call.callee_symbol.namespace == pietto_ir::ir::model::SymbolNamespace::Callable
-            && call.callee_symbol.name == "same_value")
-}
-
 /// py: `_project/project_sql_emission_joins.py:140`
 /// Whether a statement with a JOIN admits this SITED form or aggregate argument's call: each at
-/// every site but a `same_value` in `on`, and in a MySQL recovery a SELECT item alone.
+/// every site, and in a MySQL recovery a SELECT item alone.
 pub fn sited_admitted(expression: &ProjectSQLExpression, family: &str) -> bool {
     use pietto_plan::_project::project_sql_plan_expressions::{
         ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
     };
-    let site = expression.site();
-    if matches!(&site, Site::ProjectSQLJoinedSite(site) if site.role == Role::Select) {
-        return SITED(expression);
-    }
-    rows::extended_expressions(family)
-        && match expression {
-            E::ProjectSQLAggregateArgumentCall(_) => true,
-            _ => {
-                SITED(expression)
-                    && !(matches!(site, Site::ProjectSQLMatchSite(_))
-                        && same_value_call(expression))
-            }
-        }
+    let selected =
+        matches!(expression.site(), Site::ProjectSQLJoinedSite(site) if site.role == Role::Select);
+    SITED(expression) && (selected || rows::extended_expressions(family))
+        || matches!(expression, E::ProjectSQLAggregateArgumentCall(_))
+            && !selected
+            && rows::extended_expressions(family)
 }
 
 /// Whether a statement with a JOIN refuses `expression` where it stands: a form that
 /// `sited_admitted` does not admit there (`admitted_join_shape`).
-pub fn joined_expression_refused(
-    expression: &ProjectSQLExpression,
-    family: &str,
-    nullsafe: &HashSet<Arc<Ref>>,
-) -> bool {
+pub fn joined_expression_refused(expression: &ProjectSQLExpression, family: &str) -> bool {
     !matches!(
         expression,
         E::ProjectSQLLiteral(_)
@@ -374,7 +402,6 @@ pub fn joined_expression_refused(
             | E::ProjectSQLResultReference(_)
             | E::ProjectSQLWindowReference(_)
     ) && !sited_admitted(expression, family)
-        && !nullsafe.contains(expression.r#ref())
 }
 
 /// The word of an expression the emitter refuses, by the clause it stands in.
@@ -395,80 +422,6 @@ pub fn site_word(expression: &ProjectSQLExpression) -> &'static str {
         Role::Satisfying => "group_test_not_admitted",
         Role::Qualify => "qualify_predicate_not_admitted",
     }
-}
-
-/// The way past a `same_value` that a JOIN `on`, or a `where any(...)` filter before a JOIN,
-/// refuses; it keeps the rows of the source as written, and docs/project-package.md shows it.
-/// PostgreSQL and MySQL only; a MySQL recovery refuses other forms too and shows no way.
-pub fn refused_form_way(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    expression: &ProjectSQLExpression,
-    family: &str,
-) -> Option<String> {
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
-    let (E::ProjectSQLScalarCall(call), Site::ProjectSQLMatchSite(on)) =
-        (expression, expression.site())
-    else {
-        return None;
-    };
-    if !matches!(family, "postgres" | "mysql") || !same_value_call(expression) {
-        return None;
-    }
-    let join =
-        (plan.joins.iter()).find(|join| join.site.as_ref().is_some_and(|s| Arc::ptr_eq(s, &on)))?;
-    let values: Vec<&ProjectSQLExpression> = (plan.expressions.iter())
-        .filter(|e| call.arguments.contains(e.r#ref()))
-        .collect();
-    let operands: Vec<_> = (values.iter())
-        .map(|e| {
-            let name = e.value_type().resolved_type.name.as_str();
-            (name, rows::authored_text(ast, e))
-        })
-        .collect();
-    let civil = pietto_semantic::semantic::constants::civil_literals(&operands);
-    let mut types =
-        (operands.iter().zip(civil)).map(|((name, _), civil)| match civil.unwrap_or(name) {
-            // A project compares a Date with a Timestamp.
-            "Timestamp" => "Date",
-            name => name,
-        });
-    let first = types.next();
-    // Its comparisons, and the call in any other query, are refused for their types.
-    let typed = types.any(|name| Some(name) != first)
-        || family == "mysql"
-            && first == Some("Float")
-            && !(values.iter())
-                .any(|e| matches!(e, E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)));
-    if join.kind == AuthoredJoinKind::Full {
-        let way = refused_full_way(ast, plan, join, family, typed);
-        return Some(if typed {
-            way
-        } else {
-            format!(
-                "{way} If a project refuses the test there too, {SINGLE_FILE}; that section shows its FULL \
-                 JOIN."
-            )
-        });
-    }
-    if typed {
-        return named_way("PIE-B1003", "comparison_types_not_admitted", family);
-    }
-    let place = if MEMBERSHIP(join.kind).is_some() {
-        "no `same_value` in a `where any(...)` or `not any(...)` filter before a JOIN"
-    } else {
-        "`same_value` in a JOIN `on` only in a query that does nothing but join two sources"
-    };
-    // `resolved_comparison_realization`: PIE-B1005 `decimal_comparison_parameters_conflict`.
-    let scales = if first == Some("Decimal") {
-        format!(" No project compares Decimals of two precisions or scales: there, {SINGLE_FILE}.")
-    } else {
-        String::new()
-    };
-    Some(format!(
-        "A project statement admits {place}: write `same_value(a, b)` as `(a is None and b is None \
-         or a is not None and b is not None and a == b)`, which gives the same rows.{scales}"
-    ))
 }
 
 /// The rows of a refused FULL JOIN from the queries that a project emits.
@@ -527,7 +480,7 @@ pub fn refused_full_way(
         ""
     };
     format!(
-        "A FULL JOIN `on` takes only equalities, joined by `and`, between {fields}. Put a test over one \
+        "A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between {fields}. Put a test over one \
          side in the key of that side, in {stage} that the JOIN reads, such as `k = id if region == 3 \
          else None`.{copied}{beside} {rest}"
     )
@@ -628,14 +581,7 @@ pub fn staged_sum(ast: &Ast, plan: &ProjectSQLPlan, family: &str) -> String {
 }
 
 /// Ordered JOIN chains over admitted inputs with the existing row tail.
-/// `nullsafe` holds the refs of the JOIN `on` `same_value` calls a cell
-/// admits (rows.nullsafe_join_calls); every other call keeps its limits.
-pub fn admitted_join_shape(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    family: &str,
-    nullsafe: &HashSet<Arc<Ref>>,
-) -> bool {
+pub fn admitted_join_shape(ast: &Ast, plan: &ProjectSQLPlan, family: &str) -> bool {
     if plan.joins.is_empty() || !resulting::boundaries_admitted(plan) {
         return false;
     }
@@ -645,7 +591,7 @@ pub fn admitted_join_shape(
     if plan
         .expressions
         .iter()
-        .any(|expression| joined_expression_refused(expression, family, nullsafe))
+        .any(|expression| joined_expression_refused(expression, family))
     {
         return false;
     }
@@ -1003,8 +949,12 @@ pub fn full_admissible(
     None
 }
 
+fn same_value(operation: &SQLOperation) -> bool {
+    operation.kind == "scalar_call" && operation.original.callee_name() == Some("same_value")
+}
+
 /// py: `_project/project_sql_emission_joins.py:485`
-/// Collect the ordered AND tree of direct cross-input builtin equalities.
+/// Collect the ordered AND tree of direct cross-input builtin equalities and `same_value` calls.
 pub fn _condition_equalities(
     ast: &Ast,
     predicate: Option<&RowValue>,
@@ -1025,7 +975,8 @@ pub fn _condition_equalities(
         }
         return None;
     }
-    if predicate.kind != "comparison" || predicate.original.operator(ast) != Some("==") {
+    let equal = predicate.kind == "comparison" && predicate.original.operator(ast) == Some("==");
+    if !equal && !same_value(predicate) {
         return Some(("PIE-B1003", "full_join_condition_not_admitted"));
     }
     let [left, right] = predicate.operands.as_slice() else {

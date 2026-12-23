@@ -212,7 +212,7 @@ fn select(v: &Value) -> d::DuckDBSelect {
                     asof: false,
                     on: arr(&j[2])
                         .iter()
-                        .map(|p| (i(&arr(p)[0]), i(&arr(p)[1])))
+                        .map(|p| (i(&arr(p)[0]), i(&arr(p)[1]), false))
                         .collect(),
                 })
             })

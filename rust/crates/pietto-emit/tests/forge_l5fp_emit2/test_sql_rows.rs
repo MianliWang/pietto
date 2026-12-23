@@ -9,7 +9,7 @@ use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::forge_hooks::patch;
 use pietto_emit::_project::project_sql_emission::EmissionArtifact;
 use pietto_emit::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
-use pietto_emit::_project::project_sql_emission_rows::{Cell, PlanCells, RowValue};
+use pietto_emit::_project::project_sql_emission_rows::{Cell, RowValue};
 use pietto_emit::_project::project_sql_emission_verification::verify_project_sql_emission;
 use pietto_emit::ports::GuardPort;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
@@ -111,42 +111,6 @@ fn test_a_forged_anti_source_only_difference_is_refused_live() {
     assert_eq!(all.len(), 5);
     for (id, calls) in all {
         assert_live_refusal(&forged_anti(&calls[0]), &id, false);
-    }
-}
-
-/// `_forged_nullsafe`'s replacement: every `same_value` call of the plan is a JOIN cell call.
-fn every_same_value(_: &Ast, request: &PreparedEmission) -> PlanCells {
-    let plan = request.plan().expect("a plan");
-    (plan.expressions.iter())
-        .filter_map(|expression| match expression {
-            PlanExpr::ProjectSQLScalarCall(call) if call.callee_symbol.name == "same_value" => {
-                Some(call.r#ref.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// tests/test_sql_rows.py::test_a_null_safe_join_condition_forged_past_its_cell_is_refused
-///
-/// The pure-boundary half retires with its helpers (09:18Z harness-helper class).
-#[test]
-fn test_a_null_safe_join_condition_forged_past_its_cell_is_refused() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_null_safe_join_condition_forged_past_its_cell_is_refused",
-    );
-    assert_eq!(all.len(), 42);
-    for (id, calls) in all {
-        let case = {
-            let _calls = patch::<fn(&Ast, &PreparedEmission) -> PlanCells>(
-                "rows.nullsafe_join_calls",
-                every_same_value,
-            );
-            build_case(&calls[0])
-        };
-        assert_live_refusal(&case, &id, false);
     }
 }
 

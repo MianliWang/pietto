@@ -72,13 +72,8 @@ blockers of a JOIN and the INNER JOIN below; the message, the JSON `suggestion`
   `where`), and PIE-B1005
   `decimal_comparison_parameters_conflict` says that a project compares only
   Decimals of one precision and scale. Each names the single file for the rest.
-- A `same_value` that a JOIN `on`, or a `where any(...)` before a JOIN, refuses
-  is one PIE-B1003 blocker at the call, whose word names its clause, without the
-  `query_clause_not_admitted` and `select_expression_not_admitted` blockers that
-  only followed from it. Its suggestion writes the same test out with `==` and
-  `is None`, and names the single file for the types that no project compares.
-- Each refusal of a FULL JOIN `on` says which equalities of fields the target
-  takes, and names a key that is `None` where a test over one side fails and,
+- Each refusal of a FULL JOIN `on` says which `==` and `same_value` tests of fields
+  the target takes, and names a key that is `None` where a test over one side fails and,
   for any other condition, a `union all`. For two types, which no project
   compares, it names the single file, and on PostgreSQL a header parameter in
   place of a literal.

@@ -407,16 +407,57 @@ impl RowBytes<'_> {
                 if operands.len() != 2 {
                     return Err("ValueError: scalar call arity");
                 }
-                self.syn("scalar_call_open", &reference, "(")?;
-                self.civil_operand(value, 0, alias)?;
-                let operator = if pg {
-                    " IS NOT DISTINCT FROM "
-                } else {
-                    " <=> "
+                // An equality of COALESCE and one of the NULL tests, over a value of each type.
+                let zero = |operand: &RowValue| {
+                    let tag = &rows::realization_of(self.ast, operand, self.family).tag;
+                    match tag.as_str() {
+                        "Int" | "Float" | "Decimal" => Some("0"),
+                        "Bool" => Some("FALSE"),
+                        "Text" | "Bytes" => Some("''"),
+                        "Date" | "Timestamp" => Some("'1970-01-01'"),
+                        "UUID" => Some("'00000000-0000-0000-0000-000000000000'"),
+                        _ => None,
+                    }
                 };
-                self.syn("scalar_call_separator", &reference, operator)?;
-                self.civil_operand(value, 1, alias)?;
-                self.syn("scalar_call_close", &reference, ")")?;
+                let keyed = (self.keyed.iter()).any(|key| Arc::ptr_eq(key, value));
+                let between = "scalar_call_separator";
+                match (zero(at(0)?), zero(at(1)?)) {
+                    (Some(left), Some(right)) if keyed => {
+                        self.syn("scalar_call_open", &reference, "((")?;
+                        self.civil_operand(value, 0, alias)?;
+                        self.syn(between, &reference, " IS NULL) = (")?;
+                        self.civil_operand(value, 1, alias)?;
+                        self.syn(between, &reference, " IS NULL) AND COALESCE(")?;
+                        self.civil_operand(value, 0, alias)?;
+                        self.syn(between, &reference, &format!(", {left}) = COALESCE("))?;
+                        self.civil_operand(value, 1, alias)?;
+                        self.syn("scalar_call_close", &reference, &format!(", {right}))"))?;
+                    }
+                    // An index lookup by one column would stand for an equality of the two.
+                    _ if beside_equality(self.ast, &self.equated, operands) => {
+                        self.syn("scalar_call_open", &reference, "(COALESCE(")?;
+                        self.civil_operand(value, 0, alias)?;
+                        self.syn(between, &reference, ") <=> ")?;
+                        self.civil_operand(value, 1, alias)?;
+                        self.syn(between, &reference, " AND ")?;
+                        self.civil_operand(value, 0, alias)?;
+                        self.syn(between, &reference, " <=> COALESCE(")?;
+                        self.civil_operand(value, 1, alias)?;
+                        self.syn("scalar_call_close", &reference, "))")?;
+                    }
+                    _ => {
+                        self.syn("scalar_call_open", &reference, "(")?;
+                        self.civil_operand(value, 0, alias)?;
+                        let operator = if pg {
+                            " IS NOT DISTINCT FROM "
+                        } else {
+                            " <=> "
+                        };
+                        self.syn(between, &reference, operator)?;
+                        self.civil_operand(value, 1, alias)?;
+                        self.syn("scalar_call_close", &reference, ")")?;
+                    }
+                }
             }
             "matches" => {
                 if operands.len() != 2 {

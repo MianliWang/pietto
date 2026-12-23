@@ -1296,14 +1296,13 @@ call, a cast, a conditional, a literal list or a comparison chain may stand: an
 `on`, a WHERE, a `let`, a `qualify`, a SELECT item and the test of a group's rows
 all take it, in the query with the JOIN and in the queries beside it. Each
 operation must have a supported argument and result representation on the
-selected target. Two exceptions remain: `same_value` in an `on` or in a
-`where any(...)` before a JOIN ([Expressions](language.md#expressions)), and the
-`partition by` and `order by` of a window beside a JOIN, which take only fields:
+selected target. One exception remains: the
+`partition by` and `order by` of a window beside a JOIN take only fields:
 a `let` with a computed value is PIE-S2103 there, so compute it in an earlier
 query and join that one. An `on` keeps the filter with its
 JOIN: `left join r on l.id == r.id and lower(r.label) == "x"` returns every row
 of `l`. A FULL JOIN takes only
-[equalities of fields](language.md#mysql-project-full-join).
+[equalities of fields](language.md#mysql-project-full-join), `==` or `same_value`.
 Timestamp UNION ALL/DISTINCT uses the existing exact
 civil-microsecond carrier; Timestamp INTERSECT/EXCEPT and other unreviewed
 set carriers remain refused. A finite `Float` column takes part in
@@ -2313,7 +2312,7 @@ query orders_and_customers:
   second FULL JOIN. That query selects the two keys and a constant, and no row
   needs a number.
 - A scalar call, list, chain, conditional or cast in the condition stands in the
-  `on` of both LEFT JOINs, and a `same_value` written [as below](#a-form-beside-a-join).
+  `on` of both LEFT JOINs.
 - A test over one side needs no `union all`: with `k = id if region == 3 else
   None` in a query over that side, `full join` matches `k`. On MySQL, where a
   header parameter puts `k` in a `let` block and JOINs make the rows of that
@@ -2429,18 +2428,14 @@ query unvisited_orders(low: Int):
 
 #### A form beside a JOIN
 
-A project statement with a JOIN admits a scalar call, an in-list, a chained
-comparison, a conditional or a cast wherever it has a condition, but for
-`same_value` in a JOIN `on` or in a `where any(...)` or `not any(...)` filter
-before a JOIN. These emit only in the null-safe JOIN statements of
-[Expressions](language.md#expressions).
+A project statement with a JOIN admits a scalar call, `same_value` included, an
+in-list, a chained comparison, a conditional or a cast wherever it has a
+condition, but for the `on` of a FULL JOIN, which takes only `==` and
+`same_value` between fields.
 
-- Outside a FULL JOIN `on`, comparisons in parentheses replace the call where it
-  stands, with the same rows. `same_value(a, b)` is `(a is None and b is None or
-  a is not None and b is not None and a == b)`.
-- Some types pass in no query of a project: Decimals of two precisions or scales
-  in one form. A single file emits them, unless the source uses a form that it
-  refuses, such as an imported name, a header parameter or a set operation.
+Some types pass in no query of a project: Decimals of two precisions or scales
+in one form. A single file emits them, unless the source uses a form that it
+refuses, such as an imported name, a header parameter or a set operation.
 
 ## Installing a release
 

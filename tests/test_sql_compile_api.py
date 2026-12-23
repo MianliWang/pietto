@@ -984,21 +984,6 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         BOTH,
-        f"{JOINED} and same_value(others.id, 1)\n    select rows.id\n",
-        "join_on_expression_not_admitted",
-        "| the call |",
-        "same_value(others.id, 1)",
-    ),
-    (
-        BOTH,
-        f"{JOINED} and others.mood == rows.mood and same_value(others.id, 1)\n"
-        "    select rows.id\n",
-        "join_on_field_type_missing",
-        "such as one typed by an enum, which `check --project` accepts | the field in",
-        "others.mood",
-    ),
-    (
-        BOTH,
         f"{ROWS}    group by doc\n    select doc, n = count()\n",
         "group_key_type_not_admitted",
         "inside an aggregate: `Bytes` and `Json` on PostgreSQL and MySQL",

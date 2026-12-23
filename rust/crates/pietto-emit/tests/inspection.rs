@@ -6,6 +6,7 @@
 //! The queries of `O_result_sharing/order_limit_self_join` and `S_set_boundaries/distinct_operand`,
 //! which read a relation that MySQL stores twice, are dropped: round 4 of lane marker refused both,
 //! and the second now reads a copy of that relation for each read, which this record does not hold.
+//! So is `V_join_nullsafe/inner_nulls/postgres`, whose `same_value` JOIN PostgreSQL now writes by `=`.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 
 use std::collections::HashMap;

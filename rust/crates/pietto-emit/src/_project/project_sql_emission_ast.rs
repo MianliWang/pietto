@@ -1575,7 +1575,6 @@ pub fn emission_blockers(
 ) -> Vec<Arc<Blocker>> {
     let _frame = crate::frames::enter("emission_blockers");
     rows::as_main_if_refused(
-        ast,
         request,
         || {
             let mut blockers = _emission_blockers(ast, request, guarded);
@@ -1850,13 +1849,7 @@ pub fn _emission_blockers(
         result.extend(_header_parameter_blockers(ast, &plan, family));
     } else if !admitted
         && !refused
-        && (admitted_row_shape(ast, &plan)
-            || joining::admitted_join_shape(
-                ast,
-                &plan,
-                family,
-                &rows::nullsafe_join_calls(ast, request),
-            ))
+        && (admitted_row_shape(ast, &plan) || joining::admitted_join_shape(ast, &plan, family))
     {
         let realized = realize_rows(ast, request);
         result.extend(realized.problems().iter().cloned());
@@ -1882,10 +1875,9 @@ pub fn _emission_blockers(
         let mut refused: Vec<(Span, &ProjectSQLExpression)> = if plan.joins.is_empty() {
             Vec::new()
         } else {
-            let nullsafe = rows::nullsafe_join_calls(ast, request);
             plan.expressions
                 .iter()
-                .filter(|e| joining::joined_expression_refused(e, family, &nullsafe))
+                .filter(|e| joining::joined_expression_refused(e, family))
                 .filter_map(|e| Some((ast.node(e.node()).span().cloned()?, e)))
                 .collect()
         };
@@ -1932,15 +1924,8 @@ pub fn _emission_blockers(
                     _ => span.clone(),
                 };
                 let detail = joining::site_word(expression);
-                let way = joining::refused_form_way(ast, &plan, expression, family);
                 let subject = expression.r#ref();
-                result.push(hinted_problem(
-                    "PIE-B1003",
-                    detail,
-                    subject,
-                    Some(place),
-                    way,
-                ));
+                result.push(problem("PIE-B1003", detail, subject, Some(place)));
             }
             None => {
                 for join in &plan.joins {
@@ -2006,12 +1991,7 @@ pub fn _emission_blockers(
             .iter()
             .filter(|a| a.parameter.is_some())
             .count();
-    // Main's derivation of a null-safe JOIN cell (rule two) refuses its shape before any
-    // realization; the statement premises the cell's emission checks are still checked.
-    let cell = realization.is_none()
-        && rows::AS_MAIN.get()
-        && rows::nullsafe_join_cell(ast, request, true).is_some();
-    if scalar_nodes > 0 || realization.is_some() || cell {
+    if scalar_nodes > 0 || realization.is_some() {
         let parameterized = !plan.literal_slots.is_empty() || reads > 0;
         for (code, detail) in operator_premise_problems(&request.premises, family, parameterized) {
             result.push(plan_blocker(&code, &detail));
@@ -2069,10 +2049,9 @@ pub fn _emission_blockers(
             ));
         }
     }
-    // A refused realization, or main's derivation of a cell, builds no query: the plan says
-    // whether the statement needs named stages, so its naming premise is still checked. An
-    // inlined capturing `let` is no stage.
-    if realization.as_ref().is_some_and(|r| r.query().is_none()) || cell {
+    // A refused realization builds no query: the plan says whether the statement needs named
+    // stages, so its naming premise is still checked. An inlined capturing `let` is no stage.
+    if realization.as_ref().is_some_and(|r| r.query().is_none()) {
         generated_scopes = planned_unit_count(request) > 1;
     }
     if admitted
@@ -2092,7 +2071,7 @@ pub fn _emission_blockers(
             "generated_structure_limit_exceeded",
         ));
     }
-    if (admitted || realization.is_some() || cell) && generated_scopes {
+    if (admitted || realization.is_some()) && generated_scopes {
         for (code, detail) in naming_premise_problems(&request.premises, family) {
             result.push(plan_blocker(&code, &detail));
         }
@@ -7442,6 +7421,80 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
         }
     }
     result
+}
+
+/// The realization of a read of one column, below any unary plus, which MySQL leaves out.
+fn column_read<'a>(ast: &Ast, value: &'a RowValue) -> Option<&'a rows::Realization> {
+    match value {
+        RowValue::SQLStageReference(read) => Some(&read.realization),
+        RowValue::SQLCapturedReference(read) => Some(&read.realization),
+        RowValue::SQLOperation(sign)
+            if sign.kind == "sign" && sign.original.operator(ast) == Some("+") =>
+        {
+            column_read(ast, sign.operands.first()?)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a `same_value` of `operands` compares two columns, one of the `types` of
+/// `equated_types`. That it reads them as never NULL can rest on the equality that MySQL drops.
+pub(super) fn beside_equality(ast: &Ast, types: &HashSet<String>, operands: &[RowValue]) -> bool {
+    let reads: Option<Vec<_>> = operands.iter().map(|v| column_read(ast, v)).collect();
+    reads.is_some_and(|reads| reads.iter().any(|read| types.contains(&read.tag)))
+}
+
+/// The types of each two columns, one of which can be NULL, that a statement compares by `=`, or
+/// by `<>`, which NOT makes `=`. Where an index lookup by `a <=> b` serves a table, MySQL drops
+/// `a = b` there and keeps two NULLs, or with batched key access pairs a NULL with a 0, so that a
+/// `same_value` of two columns of such a type gives it no column to look up by.
+pub(super) fn equated_types(ast: &Ast, units: &[Unit]) -> HashSet<String> {
+    let mut types = HashSet::new();
+    let mut equated = |left: &rows::Realization, right: &rows::Realization| {
+        if rows::truthy(&left.nullable) || rows::truthy(&right.nullable) {
+            types.extend([left.tag.clone(), right.tag.clone()]);
+        }
+    };
+    for unit in units {
+        if let Unit::Join(join) = unit {
+            for pair in &join.equalities {
+                if let (Some(left), Some(right)) = (&pair.left.realization, &pair.right.realization)
+                {
+                    equated(left, right);
+                }
+            }
+        }
+    }
+    for root in row_value_roots(units) {
+        let ValueRoot::Value(value) = root else {
+            continue;
+        };
+        for node in spliced_value_nodes(std::slice::from_ref(&value)) {
+            match &node {
+                RowValue::SQLOperation(operation) => {
+                    let equal = match operation.kind.as_str() {
+                        "comparison" => {
+                            matches!(operation.original.operator(ast), Some("==" | "!="))
+                        }
+                        kind => kind == "membership",
+                    };
+                    let mut reads = operation.operands.iter().map(|v| column_read(ast, v));
+                    if equal && let Some(Some(first)) = reads.next() {
+                        for read in reads.flatten() {
+                            equated(first, read);
+                        }
+                    }
+                }
+                RowValue::SQLBlockRead(read) => {
+                    if let Some(first) = read.operands.first().and_then(|v| column_read(ast, v)) {
+                        equated(first, first);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    types
 }
 
 /// py: `_project/project_sql_emission_ast.py:3905`

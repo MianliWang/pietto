@@ -184,9 +184,6 @@ pub trait CompletionPort: Send + Sync {
     // `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_CELL_TABLES` (a value; called from `project_completed_semantics:2785`)
     // `pietto._project.project_sql_emission_rows.MYSQL_FLOAT_KEY_CELLS` (a value; called from `project_completed_semantics:3069`)
     // `pietto._project.project_sql_emission_rows.NULLABILITY` (a value; called from `project_completed_semantics:3584`, `project_completed_semantics:5004`)
-    // `pietto._project.project_sql_emission_rows.NULLSAFE_JOIN_CARRIERS` (a value; called from `project_completed_semantics:3244`)
-    // `pietto._project.project_sql_emission_rows.NULLSAFE_JOIN_CELLS` (a value; called from `project_completed_semantics:3244`)
-    // `pietto._project.project_sql_emission_rows.NULLSAFE_JOIN_STRUCTURES` (a value; called from `project_completed_semantics:3244`)
     // `pietto._project.project_sql_emission_rows.SIGNED64` (a value; called from `project_completed_semantics:3584`)
     /// `pietto._project.project_sql_emission_rows._bool` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn _bool(&self, family: &str, nullable: &BoolOrStr) -> Arc<Realization>;
@@ -268,13 +265,6 @@ pub trait CompletionPort: Send + Sync {
         records: &_CompiledRecords,
         entry: &Record,
     ) -> _Compiled<BTreeSet<Address>>;
-    /// `pietto._project.project_sql_emission_rows.nullsafe_join_fields` (called from `project_completed_semantics:3244`)
-    fn nullsafe_join_fields(
-        &self,
-        family: &str,
-        structure: &str,
-        carrier: &str,
-    ) -> Vec<pyvalue::json::Value>;
     /// `pietto._project.project_sql_emission_rows.parameter_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn parameter_realization(
         &self,
@@ -504,12 +494,6 @@ pub trait CompletionPort: Send + Sync {
     fn mysql_float_cell_key_widths(&self) -> &'static [i64];
     /// `cell in pietto._project.project_sql_emission_rows.MYSQL_FLOAT_KEY_CELLS`
     fn mysql_float_key_cell(&self, cell: &Cell) -> bool;
-    /// `pietto._project.project_sql_emission_rows.NULLSAFE_JOIN_STRUCTURES.get(signature)`
-    fn nullsafe_join_structure(&self, signature: &Cell) -> Option<String>;
-    /// The carriers of `pietto._project.project_sql_emission_rows.NULLSAFE_JOIN_CARRIERS.get(family, {})`, in order
-    fn nullsafe_join_carriers(&self, family: &str) -> Vec<String>;
-    /// `cell in pietto._project.project_sql_emission_rows.NULLSAFE_JOIN_CELLS`
-    fn nullsafe_join_cell(&self, cell: &Cell) -> bool;
     /// `pietto._project.project_sql_plan_joins.compiled_join_rejections` (called from `project_completed_semantics:4140`, `project_completed_semantics:5645`): (use, port) address pairs
     fn compiled_join_rejections(
         &self,

@@ -3816,41 +3816,6 @@ pub fn compiled_literals(
         .collect()
 }
 
-/// Python `==` of two loaded JSON values: dicts in any key order, bool, int and float as numbers.
-fn _json_eq(left: &pyvalue::json::Value, right: &pyvalue::json::Value) -> bool {
-    use pyvalue::json::Value as V;
-    // shortcut: an int beyond 2**53 never equals a bool or float here; contract dicts hold
-    // small ints only.
-    let number = |value: &V| match value {
-        V::Bool(flag) => Some(f64::from(u8::from(*flag))),
-        V::Float(number) => Some(*number),
-        V::Int(number) => number
-            .decimal_unlimited()
-            .parse::<i64>()
-            .ok()
-            .filter(|number| number.unsigned_abs() <= 1 << 53)
-            .map(|number| number as f64),
-        _ => None,
-    };
-    match (left, right) {
-        (V::Object(a), V::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, value)| {
-                    b.iter()
-                        .any(|(other, item)| key == other && _json_eq(value, item))
-                })
-        }
-        (V::Array(a), V::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| _json_eq(x, y))
-        }
-        (V::Int(a), V::Int(b)) => a == b,
-        _ => match (number(left), number(right)) {
-            (Some(a), Some(b)) => a == b,
-            _ => left == right,
-        },
-    }
-}
-
 /// py: `_project/project_completed_semantics.py:2450`
 #[derive(Debug)]
 pub struct CompiledScalarFact {
@@ -4566,9 +4531,8 @@ fn _same_multiset(
 
 /// py: `_project/project_completed_semantics.py:2761`. The cell (`rows.MYSQL_FLOAT_ROW_CELLS`) of
 /// the MySQL Float comparison or `same_value` call at `address`, re-derived from the bundle's own
-/// records as emission derives it from its plan (Phase77 S06, ANTI R02, MC E4B P9); a JOIN `on`
-/// `same_value` call of a null-safe JOIN cell has that cell (`_compiled_nullsafe_cell`). None
-/// outside every cell.
+/// records as emission derives it from its plan (Phase77 S06, ANTI R02, MC E4B P9). None outside
+/// every cell.
 pub fn _compiled_float_cell(
     port: &dyn crate::ports::CompletionPort,
     records: &_CompiledRecords,
@@ -4586,9 +4550,6 @@ pub fn _compiled_float_cell(
         return replaced(port, records, address);
     }
     use crate::ports::Cell;
-    if let Some(nullsafe) = _compiled_nullsafe_cell(port, records, address)? {
-        return Ok(Some(nullsafe));
-    }
     let by_kind = _by_kind(records);
     let get = |kind: &str| by_kind.get(kind).map(Vec::as_slice).unwrap_or(&[]);
     let (sources, joins, rows, uses) = (
@@ -5237,312 +5198,45 @@ pub fn compiled_float_key_admitted(
         && _compiled_float_key_cell(port, records)?.is_some())
 }
 
-/// py: `_project/project_completed_semantics.py:3210`. Whether the operation at `address` lies in
-/// a JOIN's `on` tree.
-pub fn _compiled_in_on(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
+/// Whether the operation at `address` lies in the `on` tree of an INNER, LEFT or RIGHT JOIN of
+/// two source tables and reads only these (`rows.joins_sources`).
+pub fn _compiled_joins_sources(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
     let mut pending = Vec::new();
-    for record in records.values() {
-        if record.address.kind == "join" && !record.get("predicate")?.is_none() {
-            pending.push(record.get("predicate")?.clone());
+    for record in records.values().filter(|r| r.address.kind == "join") {
+        let kind = record.get("kind")?;
+        let mut sources = ["inner", "left", "right"].iter().any(|k| _is_str(kind, k));
+        for input in _compiled_tuple(record.get("inputs")?)? {
+            let input = _compiled_at(records, _compiled_address(input)?)?;
+            let producer = input.get("producer")?.address();
+            sources &= producer.is_some_and(|producer| producer.kind == "source");
+        }
+        if sources {
+            pending.push((record.get("predicate")?.clone(), false));
         }
     }
     let mut seen = std::collections::HashSet::new();
-    while let Some(item) = pending.pop() {
-        if item.address() == Some(address) {
-            return Ok(true);
-        }
+    let mut found = false;
+    while let Some((item, within)) = pending.pop() {
+        let within = within || item.address() == Some(address);
+        found |= within;
         let Some(record) = _compiled_get(records, &item) else {
             continue;
         };
-        if seen.contains(&item) || record.address.kind != "operation" {
+        if record.address.kind != "operation" || !seen.insert(item) {
             continue;
         }
-        pending.extend(_compiled_tuple(record.get("operands")?)?.iter().cloned());
-        seen.insert(item);
-    }
-    Ok(false)
-}
-
-/// The state of `_compiled_nullsafe_cell`'s `signature` walk: the JOIN sides in order, the
-/// operations seen and the `same_value` calls met.
-struct _NullsafeWalk<'a> {
-    records: &'a _CompiledRecords,
-    sides: [(&'static str, &'a Arc<Record>); 2],
-    seen: std::collections::HashSet<Value>,
-    calls: Vec<Value>,
-}
-
-impl _NullsafeWalk<'_> {
-    /// `signature(item)`; None also stands for a tuple holding a None, which is no structure.
-    fn signature(&mut self, item: &Value) -> _Compiled<Option<crate::ports::Cell>> {
-        use crate::ports::Cell;
-        let Some(record) = _compiled_get(self.records, item) else {
-            return Ok(None);
-        };
-        if self.seen.contains(item) || record.address.kind != "operation" {
-            return Ok(None);
+        let role = _compiled_tuple(record.get("operator")?)?.first();
+        let reads_relation = ["exists", "scalar", "relation_membership"];
+        if role.is_some_and(|role| reads_relation.iter().any(|name| _is_str(role, name))) {
+            if within {
+                return Ok(false);
+            }
+            continue;
         }
-        self.seen.insert(item.clone());
-        let operator = record.get("operator")?;
         let operands = _compiled_tuple(record.get("operands")?)?;
-        let token = |operator: &Value| match operator.tuple() {
-            Some([_, Value::Str(token)]) => Ok(Cell::Str(token.clone())),
-            _ => Err(SchemaError::Python("IndexError")),
-        };
-        let mut parts = Vec::new();
-        if (operator.is_pair("binary", "and") || operator.is_pair("binary", "or"))
-            && operands.len() == 2
-        {
-            parts.push(Some(token(operator)?));
-            for child in operands {
-                parts.push(self.signature(child)?);
-            }
-        } else if operator.is_pair("not", "not") && operands.len() == 1 {
-            parts.push(Some(Cell::s("not")));
-            parts.push(self.signature(&operands[0])?);
-        } else {
-            if operator.is_pair("scalar_call", "same_value") {
-                self.calls.push(item.clone());
-            } else if !operator.is_pair("comparison", "==") {
-                return Ok(None);
-            }
-            parts.push(Some(token(operator)?));
-            for child in operands {
-                parts.push(self.read(child)?);
-            }
-        }
-        Ok(parts
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .map(Cell::Tuple))
+        pending.extend(operands.iter().map(|operand| (operand.clone(), within)));
     }
-
-    /// `read(item)`: `(side, port index)` of a direct read of one JOIN input's port.
-    fn read(&self, item: &Value) -> _Compiled<Option<crate::ports::Cell>> {
-        use crate::ports::Cell;
-        let Some(record) = _compiled_get(self.records, item) else {
-            return Ok(None);
-        };
-        if record.address.kind != "read" || !_is_str(record.get("role")?, "value") {
-            return Ok(None);
-        }
-        for (side, r#use) in self.sides {
-            if record.get("use")?.address() == Some(&r#use.address) {
-                let ports = _compiled_tuple(r#use.get("ports")?)?;
-                let port = record.get("port")?;
-                if let Some(index) = ports.iter().position(|item| item == port) {
-                    return Ok(Some(Cell::Tuple(vec![
-                        Cell::s(side),
-                        Cell::Int(index as i64),
-                    ])));
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// py: `_project/project_completed_semantics.py:3230`. The cell (`rows.NULLSAFE_JOIN_CELLS`) of
-/// the JOIN `on` `same_value` call at `address`, re-derived from the bundle's own records as
-/// emission derives it from its plan (`rows.nullsafe_join_cell`). None outside every cell.
-pub fn _compiled_nullsafe_cell(
-    port: &dyn crate::ports::CompletionPort,
-    records: &_CompiledRecords,
-    address: &Address,
-) -> _Compiled<Option<crate::ports::Cell>> {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(
-            &dyn crate::ports::CompletionPort,
-            &_CompiledRecords,
-            &Address,
-        ) -> _Compiled<Option<crate::ports::Cell>>,
-    >("semantics._compiled_nullsafe_cell")
-    {
-        return replaced(port, records, address);
-    }
-    use crate::ports::Cell;
-    let by_kind = _by_kind(records);
-    let get = |kind: &str| by_kind.get(kind).map(Vec::as_slice).unwrap_or(&[]);
-    let (sources, joins, rows, targets) = (get("source"), get("join"), get("row"), get("target"));
-    if !by_kind
-        .keys()
-        .all(|kind| *kind != "source_unique" && _FLOAT_CELL_KINDS.contains(kind))
-        || get("operation").len() > 7
-        || get("entry").len() != 1
-        || targets.len() != 1
-        || joins.len() != 1
-        || sources.len() != 2
-        || rows.len() != 1
-    {
-        return Ok(None);
-    }
-    for record in get("literal") {
-        // A source's connector or a Decimal(p, s) type argument only.
-        let Some(site) = _compiled_get(records, record.get("site")?) else {
-            return Ok(None);
-        };
-        let role = site.get("role")?;
-        if !_is_str(role, "connector") && !_is_str(role, "type_argument") {
-            return Ok(None);
-        }
-    }
-    let (family, join, projection) = (targets[0].get("family")?, joins[0], rows[0]);
-    let mut inputs = Vec::new();
-    for r#use in _compiled_tuple(join.get("inputs")?)? {
-        inputs.push(_compiled_at(records, _compiled_address(r#use)?)?);
-    }
-    let kind = join.get("kind")?;
-    if !(_is_str(kind, "inner") || _is_str(kind, "left") || _is_str(kind, "right"))
-        || _truthy(join.get("equalities")?)
-        || inputs.len() != 2
-    {
-        return Ok(None);
-    }
-    let (left, right) = (inputs[0].get("producer")?, inputs[1].get("producer")?);
-    let (first, second) = (&sources[0].address, &sources[1].address);
-    let mut names = Vec::new();
-    for source in sources {
-        let name = (
-            source.get("namespace")?.clone(),
-            source.get("name")?.clone(),
-        );
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if !(left.address() == Some(first) && right.address() == Some(second)
-        || left.address() == Some(second) && right.address() == Some(first))
-        || names.len() != 2
-        || !_is_str(projection.get("stage")?, "projection")
-        || projection.get("input")?.address() != Some(&join.address)
-        || !projection.get("predicate")?.is_none()
-    {
-        return Ok(None);
-    }
-    let sides = if _is_str(kind, "right") {
-        [("o", inputs[1]), ("i", inputs[0])]
-    } else {
-        [("o", inputs[0]), ("i", inputs[1])]
-    };
-    let mut walk = _NullsafeWalk {
-        records,
-        sides,
-        seen: std::collections::HashSet::new(),
-        calls: Vec::new(),
-    };
-    let signature = walk.signature(join.get("predicate")?)?;
-    let structure = signature.and_then(|signature| port.nullsafe_join_structure(&signature));
-    let mut fields = Vec::new();
-    for r#use in &inputs {
-        let producer = _compiled_at(records, _compiled_address(r#use.get("producer")?)?)?;
-        let mut physical = Vec::new();
-        for item in _compiled_tuple(producer.get("fields")?)? {
-            physical.push(
-                _compiled_at(records, _compiled_address(item)?)?
-                    .get("physical")?
-                    .clone(),
-            );
-        }
-        fields.push(physical);
-    }
-    // `NULLSAFE_JOIN_CARRIERS.get(family, {})`: no carrier for a family that is no str.
-    let family_text = match family {
-        Value::Str(family) => family.as_str(),
-        _ => "",
-    };
-    let mut carrier = None;
-    if fields[0].len() > 1 {
-        let second = _json_value(&fields[0][1]);
-        for name in port.nullsafe_join_carriers(family_text) {
-            let expected = port.nullsafe_join_fields(family_text, "S1", &name);
-            let expected = expected.get(1).ok_or(SchemaError::Python("IndexError"))?;
-            if second
-                .as_ref()
-                .is_some_and(|second| _json_eq(second, expected))
-            {
-                carrier = Some(name);
-                break;
-            }
-        }
-    }
-    let (Some(structure), Some(carrier)) = (structure, carrier) else {
-        return Ok(None);
-    };
-    if !walk.calls.contains(&Value::Address(address.clone()))
-        || get("operation").len() != walk.seen.len()
-    {
-        return Ok(None);
-    }
-    // A projection value reads a JOIN output whose value reads an input port.
-    let carried = |item: &Value| -> _Compiled<Value> {
-        let Some(read) = _compiled_get(records, item) else {
-            return Ok(Value::None);
-        };
-        let Some(port) = _compiled_get(records, read.get("port")?) else {
-            return Ok(Value::None);
-        };
-        let Some(value) = _compiled_get(records, port.get("source")?) else {
-            return Ok(Value::None);
-        };
-        if read.address.kind != "read"
-            || port.get("owner")?.address() != Some(&join.address)
-            || value.address.kind != "join_value"
-        {
-            return Ok(Value::None);
-        }
-        Ok(
-            _compiled_at(records, _compiled_address(value.get("input")?)?)?
-                .get("port")?
-                .clone(),
-        )
-    };
-    let mut values = Vec::new();
-    for item in _compiled_tuple(projection.get("values")?)? {
-        values.push(carried(item)?);
-    }
-    let mut ports = _compiled_tuple(inputs[0].get("ports")?)?.to_vec();
-    ports.extend_from_slice(_compiled_tuple(inputs[1].get("ports")?)?);
-    if values != ports {
-        return Ok(None);
-    }
-    let expected = port.nullsafe_join_fields(family_text, &structure, &carrier);
-    for source in &fields {
-        let loaded: Vec<Option<pyvalue::json::Value>> = source.iter().map(_json_value).collect();
-        if loaded.len() != expected.len()
-            || !loaded
-                .iter()
-                .zip(&expected)
-                .all(|(item, expected)| item.as_ref().is_some_and(|item| _json_eq(item, expected)))
-        {
-            return Ok(None);
-        }
-    }
-    let Value::Str(kind) = kind else {
-        return Ok(None);
-    };
-    let cell = Cell::Tuple(vec![
-        Cell::s(family_text),
-        Cell::Str(kind.clone()),
-        Cell::Str(structure),
-        Cell::Str(carrier),
-    ]);
-    Ok(port.nullsafe_join_cell(&cell).then_some(cell))
-}
-
-/// py: `_project/project_completed_semantics.py:3380`. `json.loads(text)`; None when it fails
-/// (TypeError, ValueError) or loads `null`.
-pub fn _json_value(text: &Value) -> Option<pyvalue::json::Value> {
-    let Value::Str(text) = text else {
-        return None;
-    };
-    match pyvalue::json_read::loads(
-        &pyvalue::PyStr::from(text.as_str()),
-        &mut pyvalue::json_read::Hooks::default(),
-    ) {
-        Ok(pyvalue::json::Value::Null) | Err(_) => None,
-        Ok(value) => Some(value),
-    }
+    Ok(found)
 }
 
 /// py: `_project/project_completed_semantics.py:3389`. Whether this argument of aggregate
@@ -7583,13 +7277,14 @@ pub fn derive_compiled_semantics(
                                 })
                             })
                             .collect();
-                        let rows_both_sides = reads_rows()?;
+                        let rows_both_sides = reads_rows()?
+                            && !(token == "same_value" && _compiled_joins_sources(records, &r)?);
                         let float_cell = if family == "mysql" && token == "same_value" {
                             _compiled_float_cell(port, records, &r)?
                         } else {
                             None
                         };
-                        let resolved = port.resolved_scalar_call_realization(
+                        port.resolved_scalar_call_realization(
                             family,
                             token,
                             tag,
@@ -7600,16 +7295,7 @@ pub fn derive_compiled_semantics(
                             float_cell.as_ref(),
                             compiled_repeatable_operands(records, token, tag, &operands)?,
                             mysql_checked.contains(&*r),
-                        );
-                        if token == "same_value"
-                            && _compiled_in_on(records, &r)?
-                            && _compiled_nullsafe_cell(port, records, &r)?.is_none()
-                        {
-                            // A JOIN `on` `same_value` emits only in a cell.
-                            Err(("PIE-B1003", "join_on_expression_not_admitted"))
-                        } else {
-                            resolved
-                        }
+                        )
                     } else if role == "conditional" {
                         port.resolved_conditional_realization(family, tag, &nullable, &inputs)
                     } else if role == "membership" {
@@ -9445,13 +9131,15 @@ pub fn verify_compiled_semantics(
                                 })
                             })
                             .collect();
-                        let rows_both_sides = reads_rows(&children, true)?;
+                        let rows_both_sides = reads_rows(&children, true)?
+                            && !(token == "same_value"
+                                && _compiled_joins_sources(records, &current)?);
                         let float_cell = if family == "mysql" && token == "same_value" {
                             _compiled_float_cell(port, records, &current)?
                         } else {
                             None
                         };
-                        let realized = domain(port.resolved_scalar_call_realization(
+                        Some(domain(port.resolved_scalar_call_realization(
                             family,
                             token,
                             tag,
@@ -9462,14 +9150,7 @@ pub fn verify_compiled_semantics(
                             float_cell.as_ref(),
                             compiled_repeatable_operands(records, token, tag, &children)?,
                             mysql_checked.contains(&current),
-                        ))?;
-                        need(
-                            token != "same_value"
-                                || !_compiled_in_on(records, &current)?
-                                || _compiled_nullsafe_cell(port, records, &current)?.is_some(),
-                            "SEMANTIC_DOMAIN",
-                        )?;
-                        Some(realized)
+                        ))?)
                     } else if role == "conditional" {
                         Some(domain(port.resolved_conditional_realization(
                             family,
@@ -9910,7 +9591,7 @@ mod tests {
     }
 
     #[test]
-    fn compiled_on_trees_ordered_values_and_json() {
+    fn compiled_on_trees_and_ordered_values() {
         use pietto_semantic::semantic::model::EffectiveNullability;
         let address = |kind: &str, position| Address::new(kind, position);
         let a = |kind: &str, position| Value::Address(address(kind, position));
@@ -9922,21 +9603,48 @@ mod tests {
             };
             records.insert(Arc::new(record.address.clone()), Arc::new(record));
         };
-        // JOIN 0's `on` is operation 0 = and(operation 1, read 0); operation 2 is elsewhere.
-        let mut join = vec![Value::None; 10];
-        join[7] = a("operation", 0);
-        put("join", 0, join);
-        let and = |operands: Vec<Value>| {
+        // JOIN 0, of two sources, has `on` operation 0; JOIN 1, whose right input is a row, has
+        // operation 2.
+        let mut join = |position, kind: &str, right: &str, on| {
+            let input = |ordinal| a("use", 2 * position + ordinal);
+            for (ordinal, producer) in [(0, "source"), (1, right)] {
+                let values = vec![Value::None, a(producer, ordinal), Value::None, Value::None];
+                put("use", 2 * position + ordinal, values);
+            }
+            let mut fields = vec![Value::None; 10];
+            fields[2] = Value::str(kind);
+            fields[5] = Value::Tuple(vec![input(0), input(1)]);
+            fields[7] = a("operation", on);
+            put("join", position, fields);
+        };
+        join(0, "left", "source", 0);
+        join(1, "inner", "row", 2);
+        join(2, "full", "source", 3);
+        let node = |role: &str, operator: &str, operands: Vec<Value>| {
             vec![
-                Value::Tuple(vec![Value::str("binary"), Value::str("and")]),
+                Value::Tuple(vec![Value::str(role), Value::str(operator)]),
                 Value::Tuple(operands),
                 Value::None,
                 Value::None,
             ]
         };
-        put("operation", 0, and(vec![a("operation", 1), a("read", 0)]));
+        let and = |operands| node("binary", "and", operands);
+        let any = |operands| node("exists", "exists", operands);
+        // Operation 4 is an `any` of operation 5, and operation 6 reads one.
+        let tests = vec![
+            a("operation", 1),
+            a("read", 0),
+            a("operation", 4),
+            a("operation", 6),
+        ];
+        put("operation", 0, and(tests));
         put("operation", 1, and(vec![]));
+        put("operation", 4, any(vec![a("operation", 5)]));
+        put("operation", 5, and(vec![]));
+        put("operation", 6, and(vec![a("operation", 7)]));
+        put("operation", 7, any(vec![]));
         put("operation", 2, and(vec![]));
+        put("operation", 3, and(vec![]));
         // `first` 0 under a global aggregate only, `first` 1 under both modes, `count` 2.
         let aggregate = |mode: &str, values: Vec<Value>| {
             let mut fields = vec![Value::None; 9];
@@ -9965,9 +9673,12 @@ mod tests {
         put("aggregate_value", 0, value("first"));
         put("aggregate_value", 1, value("first"));
         put("aggregate_value", 2, value("count"));
-        let on = |position| _compiled_in_on(&records, &address("operation", position)).unwrap();
-        assert!(on(1) && !on(2));
-        assert!(_compiled_in_on(&records, &address("read", 0)).unwrap());
+        let on = |kind: &str, position| {
+            _compiled_joins_sources(&records, &address(kind, position)).unwrap()
+        };
+        assert!(on("operation", 1) && on("read", 0));
+        assert!(!on("operation", 2) && !on("operation", 3));
+        assert!(!on("operation", 5) && !on("operation", 6));
         let typed = compiled_nested_value();
         let ordered = |position| {
             let record = &records[&address("aggregate_value", position)];
@@ -9979,20 +9690,6 @@ mod tests {
         );
         assert!(ordered(1).is_none());
         assert!(Arc::ptr_eq(&ordered(2).unwrap(), &typed));
-        // JSON: dicts in any key order, `true == 1`; `null` and bad text load as None.
-        let load = |text: &str| _json_value(&Value::str(text));
-        let (left, right) = (
-            load(r#"{"a": 1, "b": [true]}"#),
-            load(r#"{"b": [1], "a": 1.0}"#),
-        );
-        assert!(_json_eq(left.as_ref().unwrap(), right.as_ref().unwrap()));
-        assert!(!_json_eq(
-            left.as_ref().unwrap(),
-            load(r#"{"a": 2, "b": [1]}"#).as_ref().unwrap()
-        ));
-        assert!(
-            load("null").is_none() && load("{").is_none() && _json_value(&Value::None).is_none()
-        );
     }
 
     #[test]

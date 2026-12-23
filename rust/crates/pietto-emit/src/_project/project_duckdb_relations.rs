@@ -1,7 +1,7 @@
 //! Project blocks whose values must be evaluated once before a later stage reads them.
 //! Only checked references identify fields. User labels appear at the final boundary.
 use super::*;
-use crate::_project::project_asof_joins::latest_row;
+use crate::_project::project_asof_joins::{join_tests, latest_row};
 use crate::_project::project_duckdb_sql as sql;
 use crate::_project::project_sql_emission_results::{IntKey, bound_int_key};
 use crate::_project::project_sql_emission_windows as frames;
@@ -1700,10 +1700,10 @@ impl Builder<'_> {
                     return None;
                 }
                 let fields = |arg: &IdRef| v.expression(arg).port();
-                for test in v.comparisons(on)? {
+                for test in join_tests(v.ast, &v.plan, on)? {
                     let a = fields(&test.left)?;
                     let b = fields(&test.right)?;
-                    if v.ast.get(test.expression).operator != "=="
+                    if !matches!(test.operator.as_str(), "==" | "same_value")
                         || !(left.ports.contains(a) && right.ports.contains(b)
                             || left.ports.contains(b) && right.ports.contains(a))
                     {

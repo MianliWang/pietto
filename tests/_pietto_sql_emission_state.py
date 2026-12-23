@@ -66,6 +66,7 @@ class _State:
     document: Any
     enclosures: Any
     end: Any
+    equated: Any
     every_row: Any
     evidence: Any
     evidence_item: Any
@@ -133,6 +134,7 @@ class _State:
     node_expression: Any
     null_cast_operand: Any
     null_expression_positions: Any
+    null_safe_keys: Any
     offset: Any
     open_tests: Any
     ordinal_parse: Any
@@ -208,6 +210,7 @@ class _State:
     rowless_tests: Any
     rule: Any
     running: Any
+    same_values: Any
     scalar: Any
     scalar_ids: Any
     scalar_nodes: Any
