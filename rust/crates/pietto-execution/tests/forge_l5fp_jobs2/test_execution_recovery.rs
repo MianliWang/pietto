@@ -356,8 +356,8 @@ fn test_recovery_acceptance_refuses_invalid_caller_declaration_before_source() {
         "{reached:?}"
     );
     for (purpose, seconds, reason) in [
-        ("", 60, "purpose_not_admitted"),
-        ("recovery", 0, "seconds_out_of_range"),
+        ("", 60, "ACCEPTANCE_PURPOSE"),
+        ("recovery", 0, "ACCEPTANCE_BOUND"),
     ] {
         super::forge::raises_store(call(purpose, seconds), reason);
     }

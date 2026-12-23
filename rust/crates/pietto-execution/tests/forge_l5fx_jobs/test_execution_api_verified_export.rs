@@ -449,16 +449,16 @@ fn test_verified_export_rechecks_cache_before_a_held_member() {
         let expected = match failure {
             "expired" => {
                 acceptance.forge(Some(0.0), None);
-                "ACCEPTANCE_EXPIRED"
+                "internal_acceptance_expired"
             }
             "foreign" => {
                 let other = rustix::process::Pid::from_raw(i32::MAX).expect("a pid");
                 acceptance.forge(None, Some(other));
-                "ACCEPTANCE_FOREIGN_PROCESS"
+                "internal_acceptance_foreign_process"
             }
             _ => {
                 exported._reader.close();
-                "READER_CLOSED"
+                "internal_reader_closed"
             }
         };
         assert_eq!(

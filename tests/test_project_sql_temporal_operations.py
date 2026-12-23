@@ -625,8 +625,8 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
             test,
         ),
     }
+    on = "{{0}}.id == {{1}}.{0} and {{1}}.{0} > 1"
     if target == "postgres":
-        on = "{{0}}.id == {{1}}.{0} and {{1}}.{0} > 1"
         refusals["full"] = (f"full join r on {on}", "", AS_UNION, "")
     for name, (entry, r, where, select, own) in PROJECT_ONLY.items():
         if (target, name) == ("mysql", "table function"):

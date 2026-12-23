@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -395,7 +396,7 @@ def test_mysql_expression_renderer_stays_out_of_the_public_sql_api() -> None:
     assert "render_mysql_expression" not in sql_api.__all__
 
 
-def _over_columns(directory: Path, body: str, **storage: object) -> str:
+def _over_columns(directory: Path, body: str, **storage: Any) -> str:
     """The project SQL of ``body`` over a Text column of ``storage``."""
     _, data = probe.temporal_case(
         directory,

@@ -1,6 +1,7 @@
 """Complete original named families are the source-side differential reference."""
 
 import json
+from typing import Any
 
 import pytest
 
@@ -652,8 +653,8 @@ def test_a_mysql_set_of_float_rows_loads_and_is_not_recovered(tmp_path, form, po
     )
 
 
-def _assert_order_unqualified(tmp_path, query, bundle, *sources, word):
-    """Both R2 entry points must reject the form before opening the workspace."""
+def _live_request(tmp_path, query, sources) -> dict[str, Any]:
+    """The arguments that both R2 entry points take, over a workspace that does not exist."""
     from pietto import execution
 
     namespace = sources[0]["relation"]["namespace"]
@@ -683,42 +684,68 @@ def _assert_order_unqualified(tmp_path, query, bundle, *sources, word):
         )
         for each in sources
     )
-    workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
-    operation = execution.new_operation()
-    route = query.dialect + "_rows"
-    limits = execution.ExecutionLimits()
+    return {
+        "workspace": execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32),
+        "query": query,
+        "source_requirements": requirements,
+        "operation": execution.new_operation(),
+        "route": query.dialect + "_rows",
+        "access": access,
+        "premise": premise,
+        "limits": execution.ExecutionLimits(),
+    }
+
+
+def _recovery(bundle) -> dict[str, Any]:
+    """What recover takes beside the live request, with the records of ``bundle``."""
+    return {
+        "job": "job-" + "1" * 32,
+        "generation": "gen-" + "2" * 32,
+        "checkpoint": None,
+        "expected_pin": bundle.pin,
+        "accepted_producer": bundle.producer,
+        "accepted_compatibility": bundle.compatibility,
+        "purpose": "replay",
+        "seconds": 60,
+    }
+
+
+def _assert_order_unqualified(tmp_path, query, bundle, *sources, word):
+    """Both R2 entry points must reject the form before opening the workspace."""
+    from pietto import execution
+
+    request = _live_request(tmp_path, query, sources)
     with pytest.raises(execution.RequestRejected) as save:
-        execution.save_recoverable(
-            workspace,
-            query,
-            source_requirements=requirements,
-            operation=operation,
-            route=route,
-            access=access,
-            premise=premise,
-            limits=limits,
-        )
+        execution.save_recoverable(**request)
     with pytest.raises(execution.RequestRejected) as restore:
-        execution.recover(
-            workspace,
-            job="job-" + "1" * 32,
-            generation="gen-" + "2" * 32,
-            checkpoint=None,
-            query=query,
-            expected_pin=bundle.pin,
-            accepted_producer=bundle.producer,
-            accepted_compatibility=bundle.compatibility,
-            purpose="replay",
-            seconds=60,
-            source_requirements=requirements,
-            operation=operation,
-            route=route,
-            access=access,
-            premise=premise,
-            limits=limits,
-        )
+        execution.recover(**request, **_recovery(bundle))
     for refusal in (save, restore):
         assert (refusal.value.code, refusal.value.detail) == ("PIE-R1004", word)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_recover_names_the_records_that_are_not_the_querys(tmp_path, target):
+    """No bundle bytes are read here, so load_bundle's reasons alone would all be false."""
+    import _pietto_sql_emission as probe
+    from pietto import execution
+
+    item = probe.parameterized_fixture(
+        target, "query result:\n    from rows\n    select id\n    order by id\n"
+    )
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
+    request = _live_request(tmp_path, query, json.loads(item["contract"])["sources"])
+    for record in ("expected_pin", "accepted_producer", "accepted_compatibility"):
+        recovery = _recovery(bundle)
+        recovery[record] = "0" * 64
+        with pytest.raises(execution.RequestRejected) as refusal:
+            execution.recover(**request, **recovery)
+        error = refusal.value
+        assert (error.code, error.detail) == ("PIE-R1008", "recovery_trust_mismatch")
+        assert "compatibility given to recover() is not the one of the query" in str(
+            error
+        )
 
 
 @pytest.mark.parametrize(

@@ -46,6 +46,10 @@ fails such a check keeps `PIE-R1009`, now with the same word:
 | `PIE-R1008` | `bundle_producer_mismatch` | `COMPILED_COMPATIBILITY`, and the other `COMPILED_*` words for a changed query |
 | `PIE-R1008` | `bundle_inputs_failed` | none |
 
+The message of `PIE-R1008` names these reasons. It also names the reason of
+`recover`, which refuses with this code a pin, producer or compatibility that is
+not the one of the query's bundle.
+
 `export_bundle` and the calls that save a job refuse with `PIE-R1004`
 `bundle_inputs_unrepresentable` a query with a module of more than 1 MiB in
 canonical form, inputs of more than 32 MiB, or an emission document that is over

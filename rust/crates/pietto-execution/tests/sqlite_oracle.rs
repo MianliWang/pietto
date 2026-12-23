@@ -269,8 +269,20 @@ fn sqlite_attempts_match_the_oracle() {
     let (mut equal, mut differ) = (0, Vec::new());
     let (mut run_equal, mut run_differ) = (0, Vec::<String>::new());
     for (number, raw) in text.lines().enumerate() {
-        let line = pyvalue::json_read::loads(&PyStr::from(raw), &mut Default::default()).unwrap();
-        let line = words::public(line);
+        // 0.2.3 had one label for a NULL and for another value that the source's fields do not
+        // admit, and one for `batch_bytes` and for the limits of the whole result. Line 1223 passes
+        // `batch_bytes` without `vary`; the second batch of line 1235 passes `max_rows`.
+        let raw = if raw.contains("/null-in-a-non-null-field\"") {
+            raw.replace("SQLITE_SOURCE_VALUES", "SQLITE_SOURCE_NULL")
+        } else if number + 1 == 1223
+            || raw.contains("\"vary\": [\"batch_bytes\"") && number + 1 != 1235
+        {
+            raw.replace("EXECUTION_RESOURCE_LIMIT", "LIMIT")
+        } else {
+            raw.to_owned()
+        };
+        let line = pyvalue::json_read::loads(&PyStr::from(raw.as_str()), &mut Default::default());
+        let line = words::public(line.unwrap());
         let input = string(get(&line, "input"));
         let query = queries.entry(input.clone()).or_insert_with(|| {
             let args = get(&line, "args");

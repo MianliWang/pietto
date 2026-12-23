@@ -112,14 +112,20 @@ def test_a_refusal_carries_a_word_of_the_table(tmp_path):
 
     words = _native._detail_words()
     for expected, call in (
-        ("payload_missing", lambda: execution.load_bundle(None, **records)),
+        (
+            "payload_missing",
+            lambda: execution.load_bundle(None, **records),  # type: ignore[arg-type]
+        ),
         ("bundle_size_out_of_range", lambda: execution.load_bundle(b"", **records)),
         ("bundle_pin_mismatch", lambda: execution.load_bundle(torn, **records)),
         (
             "bundle_format_mismatch",
             lambda: execution.load_bundle(torn, **(records | {"expected_pin": pin})),
         ),
-        ("query_type_mismatch", lambda: execution.export_bundle(bundle)),
+        (
+            "query_type_mismatch",
+            lambda: execution.export_bundle(bundle),  # type: ignore[arg-type]
+        ),
         ("route_not_admitted", lambda: execute(route="mysql")),
         ("route_dialect_mismatch", lambda: execute(route="sqlite_file")),
         ("slot_count_mismatch", lambda: execute(values=(1,) * 9)),

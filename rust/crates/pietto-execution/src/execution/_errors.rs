@@ -69,7 +69,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R1008",
         &[
             "BUNDLE_NOT_ACCEPTED",
-            "the bundle bytes are not what export_bundle() writes, name other code than the accepted compatibility, hold other inputs than the accepted producer names, or hold inputs that do not compile",
+            "the bundle bytes are not what export_bundle() writes, name other code than the accepted compatibility, hold other inputs than the accepted producer names, or hold inputs that do not compile; or a pin, producer or compatibility given to recover() is not the one of the query's bundle",
         ],
     ),
     (

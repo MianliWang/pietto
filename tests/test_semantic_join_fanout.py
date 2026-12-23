@@ -857,11 +857,13 @@ def test_ordered_value_key_cannot_prove_the_value_is_not_repeated(
         "    group by customers.region_id\n"
         f'    select value = coalesce({function}(r.label, order by customers.id), "")\n'
     )
-    # A single file refuses the call over any JOIN rows, without the fan-out
-    # rule (test_first_and_last_keep_their_own_join_refusal); a project's rule
-    # does not read the order key as the value's input either.
+    # Both modes refuse the call over any JOIN rows, a single file without the
+    # fan-out rule (test_first_and_last_keep_their_own_join_refusal); a project's
+    # rule does not read the order key as the value's input either.
     assert [item.code for item in check(source).diagnostics] == ["PIE-S2334"]
-    ((code, *_, message),) = _check(tmp_path, capsys, {"main.pietto": source})
+    fanout, call = _check(tmp_path, capsys, {"main.pietto": source})
+    assert call[0] == "PIE-S2334"
+    code, *_, message = fanout
     clause = _repeated("JOIN r", _match("customers"))
     assert (code, message) == (
         "PIE-S2333",

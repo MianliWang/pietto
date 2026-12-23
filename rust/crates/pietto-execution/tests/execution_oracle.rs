@@ -808,6 +808,18 @@ fn unmade(args: &Json, made: &[String]) -> bool {
         || made.iter().any(|root| args.contains(root.as_str()))
 }
 
+/// A step's recorded result with the word `to` for the word `from`.
+fn reworded(result: &Json, from: &str, to: &str) -> Json {
+    Json::Array(
+        (items(result).iter())
+            .map(|item| match item {
+                Json::Str(word) if word.as_str() == Some(from) => Json::Str(PyStr::from(to)),
+                other => other.clone(),
+            })
+            .collect(),
+    )
+}
+
 /// A public step off the qualified build: the store's profile refusal, or a step on an object an
 /// earlier refused step would have made (`missing`).
 fn unqualified_step(actual: &Json) -> bool {
@@ -879,8 +891,14 @@ fn execution_matches_the_oracle() {
     // The roots the oracle's workspace and sink steps made.
     let mut made_roots: Vec<String> = vec![];
     for (n, text) in data.lines().enumerate() {
+        // 0.2.3 had one label for a NULL and for another value that a source does not admit.
+        let text = if text.contains("\"case\":\"null_float\"") {
+            text.replace("SQLITE_SOURCE_VALUES", "SQLITE_SOURCE_NULL")
+        } else {
+            text.to_owned()
+        };
         let line = pyvalue::json_read::loads(
-            &PyStr::from(text),
+            &PyStr::from(text.as_str()),
             &mut pyvalue::json_read::Hooks::default(),
         )
         .unwrap();
@@ -929,7 +947,8 @@ fn execution_matches_the_oracle() {
                          compatibility other than the accepted ones",
                         "the bundle bytes are not what export_bundle() writes, name other code \
                          than the accepted compatibility, hold other inputs than the accepted \
-                         producer names, or hold inputs that do not compile",
+                         producer names, or hold inputs that do not compile; or a pin, producer or \
+                         compatibility given to recover() is not the one of the query's bundle",
                     )
                 };
                 assert_eq!(text, recorded(get(&line, "str")), "{at}");
@@ -2467,7 +2486,13 @@ fn saved_reads_match_the_oracle() {
             let step = items(step);
             let name = string(&step[0]);
             let (actual, batch) = run.step(&name, &string(&step[1]), &step[2]);
-            let expected = saved::batch_checked(&step[3], batch.as_ref());
+            let expected = match name.as_str() {
+                // 0.2.3 gave the store's bound of `batch_rows` the word of `seconds`.
+                "open batch rows huge" => {
+                    reworded(&step[3], "seconds_out_of_range", "batch_rows_out_of_range")
+                }
+                _ => saved::batch_checked(&step[3], batch.as_ref()),
+            };
             let (expected, actual) = (
                 saved::numbered(&expected, &mut seen_o),
                 saved::numbered(&actual, &mut seen_r),
@@ -2897,16 +2922,9 @@ fn r2_requests_match_the_oracle() {
             };
             let want = match name.as_str() {
                 // 0.2.3 gave a route that reads another dialect the word of an unknown one.
-                "save route other" | "recover route other" => Json::Array(
-                    (items(&step[3]).iter())
-                        .map(|item| match item {
-                            Json::Str(word) if word.as_str() == Some("route_not_admitted") => {
-                                Json::Str(PyStr::from("route_dialect_mismatch"))
-                            }
-                            other => other.clone(),
-                        })
-                        .collect(),
-                ),
+                "save route other" | "recover route other" => {
+                    reworded(&step[3], "route_not_admitted", "route_dialect_mismatch")
+                }
                 _ => step[3].clone(),
             };
             if actual == want {
@@ -3157,6 +3175,18 @@ mod r2 {
         pub fn store_bundle(&self, root: &str) {
             let store = rusqlite::Connection::open(format!("{root}/store.sqlite")).unwrap();
             let (new, old) = (&self.bundle, &self.recorded);
+            // The job's generation and operations name the bundle too: its pin, producer and size.
+            for (table, column) in [("generation", "description"), ("operation", "request")] {
+                let update = format!(
+                    "UPDATE {table} SET {column} = (SELECT replace(replace(replace({column}, \
+                     pin, ?1), producer, ?2), '\"bytes\":' || length(bundle), ?3) FROM job \
+                     WHERE pin = ?4) WHERE instr({column}, ?4)"
+                );
+                let size = format!("\"bytes\":{}", new.payload.len());
+                let changed =
+                    store.execute(&update, rusqlite::params![new.pin, new.producer, size, old]);
+                assert!(changed.unwrap() > 0, "{table}");
+            }
             let changed = store.execute(
                 "UPDATE job SET bundle = ?, pin = ?, producer = ? WHERE pin = ?",
                 rusqlite::params![new.payload, new.pin, new.producer, old],

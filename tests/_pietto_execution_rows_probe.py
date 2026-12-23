@@ -179,8 +179,10 @@ def seven_sql(precision, state, target="postgres"):
     def field(name):
         return quote + name + quote
 
+    hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ "
     return (
         "SELECT "
+        + (hint if target == "mysql" else "")
         + ", ".join(
             field("s0") + "." + field(name) + " AS " + field(label)
             for name, label in zip(

@@ -208,7 +208,7 @@ class _Mysql(_State):
             if item["whole"]:
                 return 0, 0, 0
             outer = int(item["kind"] in {"LEFT", "RIGHT"})
-            parts = [(outer, int(item["kind"] is not None), 0)]
+            parts: list[tuple[int, ...]] = [(outer, int(item["kind"] is not None), 0)]
             parts += [counts[name] for name in sum(item["reads"], [])]
             for test in item["tests"]:
                 if test[0] == "join_input":

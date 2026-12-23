@@ -620,6 +620,7 @@ def test_compile_query_reads_back_a_form_that_the_sql_writes_more_than_once(
     """A compiled query is replayed from its own records before it is returned."""
     root = selected_value(tmp_path, target, value)
     query = execution.compile_query(root, **single(target, kind="query"))
+    assert query.emission is not None
     assert json.loads(query.emission)["status"] == "VERIFIED"
 
 

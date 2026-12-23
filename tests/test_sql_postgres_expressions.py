@@ -12,6 +12,7 @@ import io
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -344,7 +345,7 @@ def test_a_char_column_is_read_as_text_without_its_padding(tmp_path: Path) -> No
         "    select:\n        code\n        n = len(code)\n"
     )
 
-    def sql(name: str, **storage: object) -> str:
+    def sql(name: str, **storage: Any) -> str:
         _, data = probe.temporal_case(
             tmp_path / name,
             "postgres",
