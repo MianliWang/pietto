@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{
     _field_refs, BinaryIR, CallIR, ComparisonIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
-    FieldRefRewrite, JoinIR, JoinKindIR, LiteralIR, NamedWindowLocalSpecIR, NullabilityIR,
-    RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR, field_rewrite,
-    rewrite_local_spec,
+    FieldRefRewrite, JoinIR, JoinKindIR, LiteralIR, MembershipIR, NamedWindowLocalSpecIR,
+    NullabilityIR, RelationIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR,
+    field_rewrite, rewrite_local_spec,
 };
 
 use crate::sql::joins::{_exists_keyword, ConditionOf, full_join_key, joined_tests, rowless};
@@ -246,6 +246,7 @@ impl Ctes {
         self.zeros_apart(&mut written);
         // After it: a sum with zero gives MySQL no column to look up by.
         equalities_apart(&mut written);
+        memberships_apart(&mut written);
         Ok(written)
     }
 
@@ -2172,19 +2173,68 @@ fn equalities_apart(statement: &mut [Arc<RelationIR>]) {
     }
 }
 
+/// Write the column of the row outside that an IN of two or more options tests, within an `any` in
+/// a GROUP BY key or in the argument of an aggregate beside one, so that it is no column. MySQL
+/// 8.4.12 and 8.4.13.1 group in a temporary table and may plan the ranges of the relation of the
+/// `any` again for each row; for such an IN, and for no other test, they then look for a range over
+/// the column of the temporary table, and the connection is lost. The test never gives a range
+/// there, so the form costs none.
+fn memberships_apart(statement: &mut [Arc<RelationIR>]) {
+    for item in statement {
+        if item.group_keys.is_empty() {
+            continue;
+        }
+        let mut apart = (**item).clone();
+        for place in places(&mut apart) {
+            if let Place::Expression(part) = place {
+                *part = membership_apart(part, false);
+            }
+        }
+        if apart != **item {
+            *item = Arc::new(apart);
+        }
+    }
+}
+
+fn membership_apart(expression: &ExpressionIR, within_any: bool) -> ExpressionIR {
+    let within_any = within_any || matches!(expression, ExpressionIR::ExistsIR(_));
+    let apart = expression.map_expression_fields(|part| membership_apart(part, within_any));
+    match &apart {
+        // A column of the row of an `any` is an AnyFieldIR.
+        ExpressionIR::MembershipIR(node)
+            if within_any
+                && node.options.len() > 1
+                && matches!(without_plus(&node.value), ExpressionIR::FieldRefIR(_)) =>
+        {
+            ExpressionIR::MembershipIR(Arc::new(MembershipIR {
+                value: coalesced(&node.value),
+                ..(**node).clone()
+            }))
+        }
+        _ => apart,
+    }
+}
+
 /// The types of two columns.
 fn column_types([left, right]: [&ExpressionIR; 2]) -> Option<[&str; 2]> {
     Some([column_type(left)?, column_type(right)?])
 }
 
-/// The type of a column, below any unary plus, which MySQL leaves out.
+/// The type of a column.
 fn column_type(value: &ExpressionIR) -> Option<&str> {
-    match value {
-        ExpressionIR::UnaryIR(node) if node.operator == "+" => column_type(&node.operand),
+    match without_plus(value) {
         ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) => {
             Some(&value.value_type().canonical_name)
         }
         _ => None,
+    }
+}
+
+/// A value without the unary plus before it, which MySQL leaves out.
+fn without_plus(value: &ExpressionIR) -> &ExpressionIR {
+    match value {
+        ExpressionIR::UnaryIR(node) if node.operator == "+" => without_plus(&node.operand),
+        _ => value,
     }
 }
 

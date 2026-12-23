@@ -666,10 +666,10 @@ MySQL 8.4 merges a CTE into the relation that reads it unless the CTE has
 grouping, DISTINCT, LIMIT, windows or an output with an `any` that reads, or
 stands beside, a column of its row that is not a constant, and then misreads
 some of the CTE's columns. It also misreads a CTE that it keeps, when a
-statement reads it more than once. For the shapes below, which MySQL may refuse
-or answer with other rows than PostgreSQL, the SQL takes these forms, also in a
-statement of such a shape that MySQL would read right; other statements keep
-the plain SQL:
+statement reads it more than once. For the shapes below, which MySQL may refuse,
+answer with other rows than PostgreSQL or lose its connection over, the SQL takes
+these forms, also in a statement of such a shape that MySQL would read right;
+other statements keep the plain SQL:
 
 - **`MIN(key)`**, for a `Text` key `MIN(ANY_VALUE(key))`, in a `having`. It is
   the key, as every row of a group has the same one. MySQL would not find the
@@ -680,6 +680,18 @@ the plain SQL:
   MySQL would take an output of the same name for it. Where the other relation
   reads a table of that name too, the query reads its own as `__pietto_input`,
   or the first of `__pietto_input2`, `__pietto_input3`, ... that is free.
+- **`COALESCE(t.id, t.id) IN (1, 2)`** for `t.id in (1, 2)`, or `not in`, with
+  two or more options and a column of the query's own row before the `in`,
+  within an `any` that stands in a GROUP BY key, or in a `let` whose `min` or
+  `max` a query with `group by` takes. With
+  `let z = any(t.id in (1, 2) and r.b > t.b for r in u)` and
+  `let n = 1 if z else 0`, these are `group by z`, and `max(n)` beside
+  `group by t.k`. With an index on `u.b`, MySQL 8.4.12 and 8.4.13.1 can lose the
+  connection over the plain column. The form is the same test and costs no
+  index, as MySQL finds no row of `u` by it. A `Float` column that has its [sum
+  with zero](#mysql-float-equality) there, `t.x + 0.0`, keeps that, which is no
+  plain column either. A project computes such a key or value in a relation of
+  its own and keeps the plain column.
 - **`LIMIT 18446744073709551615`** at the end of a relation whose column MySQL
   would compute for a row that an outer JOIN may leave out, where the column is
   `None`. Such a column is a constant, such as `seen = True` or `-1`, or has a

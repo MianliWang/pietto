@@ -803,4 +803,82 @@ def test_mysql_reads_each_form_of_computed_group_key(
     assert _mysql_grouped(tmp_path, body) == expected
 
 
-# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.
+@pytest.mark.parametrize(
+    ("test", "expected"),
+    [
+        (
+            "orders.amount in (1, 2)",
+            "COALESCE(`orders`.`amount`, `orders`.`amount`) IN (1, 2)",
+        ),
+        (
+            "+orders.amount in (1, 2)",
+            "COALESCE((+`orders`.`amount`), (+`orders`.`amount`)) IN (1, 2)",
+        ),
+        (
+            "orders.status not in (o.status, 'x')",
+            "COALESCE(`orders`.`status`, `orders`.`status`) NOT IN "
+            "(`_pietto_value_1`.`status`, 'x')",
+        ),
+        # MySQL reads one option as `=`, may look its own row up and reads no column in the last.
+        ("orders.amount in (1,)", "`orders`.`amount` IN (1)"),
+        ("o.amount in (1, 2)", "`_pietto_value_1`.`amount` IN (1, 2)"),
+        ("orders.amount + 1 in (1, 2)", "(`orders`.`amount` + 1) IN (1, 2)"),
+    ],
+)
+def test_mysql_reads_no_column_of_the_grouped_row_by_an_in_list_within_an_any_key(
+    tmp_path: Path, test: str, expected: str
+) -> None:
+    """MySQL 8.4.12 and 8.4.13.1 can lose the connection where they plan the ranges of the
+    relation of the `any` again for each row and find an IN of the grouped row there."""
+    any_ = f"any({test} and o.id > orders.tax for o in orders)"
+    exists = (
+        "EXISTS (SELECT 1 FROM `orders` AS `_pietto_value_1` WHERE "
+        f"({expected}) AND (`_pietto_value_1`.`id` > `orders`.`tax`))"
+    )
+    assert _mysql_grouped(
+        tmp_path,
+        f"    let k = {any_}\n    group by k\n    select k, n = count()\n    order by k\n",
+    ) == (
+        f"SELECT {MYSQL_HINT} MIN({exists}) AS `k`, COUNT(*) AS `n` "
+        f"FROM `orders` AS `orders` GROUP BY {exists} ORDER BY MIN({exists}) ASC"
+    )
+
+
+@pytest.mark.parametrize("function", ["min", "max"])
+@pytest.mark.parametrize(
+    ("group", "value"),
+    [
+        (" GROUP BY `status`", "COALESCE(`orders`.`amount`, `orders`.`amount`)"),
+        # MySQL needs no temporary table for the one group of all rows.
+        ("", "`orders`.`amount`"),
+    ],
+)
+def test_mysql_reads_no_column_of_the_grouped_row_by_an_in_list_within_an_any_of_an_aggregate(
+    tmp_path: Path, function: str, group: str, value: str
+) -> None:
+    """The key is a plain column here: the connection is lost over the argument alone."""
+    case = (
+        "(CASE WHEN EXISTS (SELECT 1 FROM `orders` AS `_pietto_value_1` WHERE "
+        f"({value} IN (1, 2)) AND (`_pietto_value_1`.`id` > `orders`.`tax`)) THEN 1 ELSE 0 END)"
+    )
+    assert _mysql_grouped(
+        tmp_path,
+        "    let k = 1 if any(orders.amount in (1, 2) and o.id > orders.tax for o in orders) else 0\n"
+        + ("    group by status\n" if group else "")
+        + f"    select v = {function}(k)\n",
+    ) == (
+        f"SELECT {MYSQL_HINT} {function.upper()}({case}) AS `v` FROM `orders` AS `orders`{group}"
+    )
+
+
+def test_mysql_keeps_an_in_list_of_the_row_outside_within_an_any_of_a_where(
+    tmp_path: Path,
+) -> None:
+    """MySQL may make a join of a WHERE and look the row outside up by the IN."""
+    any_ = "any(orders.amount in (1, 2) and o.id > orders.tax for o in orders)"
+    for tail in ("select id", "group by id\n    select id, n = count()"):
+        sql = _mysql_grouped(tmp_path, f"    where {any_}\n    {tail}\n")
+        assert (
+            "WHERE EXISTS (SELECT 1 FROM `orders` AS `_pietto_value_1` WHERE "
+            "(`orders`.`amount` IN (1, 2)) AND (`_pietto_value_1`.`id` > `orders`.`tax`))"
+        ) in sql
