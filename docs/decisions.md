@@ -3551,9 +3551,11 @@ cures. This entry adds one switch under that rule.
   connection, at default settings; with the switch off none of 6,120 did. A
   statement that can fail by chance counts here as one that can give wrong rows.
 - The switch is not the server's default, unlike the first two, and it costs
-  time: at most 4.3 times as long, for narrow rows from 300,000 on with few
-  duplicates, and less time for wide rows
-  ([the numbers](language.md#mysql-set-memory)).
+  time once the table of the set outgrows `tmp_table_size`, 16 MiB by default:
+  narrow rows with few duplicates then took 1.4 to 5.3 times as long, and rows
+  with a text of 1,000 characters less time
+  ([the numbers](language.md#mysql-set-memory)). A `tmp_table_size` that holds
+  the table avoids the cost.
 - Not taken: a larger `set_operations_buffer_size` in the hint. It costs nothing,
   but only moves the size of the set from which a statement can fail.
 - An INTERSECT or EXCEPT over a text that can pass 16,383 characters stays

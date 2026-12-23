@@ -154,8 +154,9 @@ def _without(document, role, text):
 def test_mysql_sets_number_their_copies_and_keep_none(
     tmp_path, target, columns, form, numbers, unions, distinct
 ):
-    """MySQL loses copies of a row in an INTERSECT ALL or EXCEPT ALL that outgrows its
-    buffer, so each operand numbers them and DISTINCT compares the numbered rows; what
+    """MySQL's hash table for sets loses copies of a row in an INTERSECT ALL or EXCEPT ALL
+    that outgrows its buffer, and a view loses the hint that turns the table off, so each
+    operand numbers the copies and DISTINCT compares the numbered rows; what
     the operands of EXCEPT take away adds up, so one number runs through all of them.
     A key lookup in the table of a UNION DISTINCT finds no NULL, so such a CTE that may
     hold one is SELECT DISTINCT over a UNION ALL."""

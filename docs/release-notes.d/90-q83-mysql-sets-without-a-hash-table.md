@@ -19,9 +19,12 @@ bundles, the statements and guards of `mysql_rows`, and those that
 `save_recoverable` and `recover` send. A statement without an INTERSECT or EXCEPT,
 as one whose set holds a `Float`, keeps its text.
 
-Up to 100,000 rows on each side it takes 0.3 to 1.4 times as long. From 300,000
-rows, narrow rows with few duplicates take up to 4.3 times as long, and wide rows
-less time than before ([the numbers](../language.md#mysql-set-memory)).
+It takes about as long as before while MySQL's table for the set fits in
+`tmp_table_size`, 16 MiB by default. Past that, narrow rows with few duplicates
+took 1.4 to 5.3 times as long (2.9 s in place of 0.5 s for 400,000 rows of one
+`Int` on each side), and rows with a text of 1,000 characters less time. A
+`tmp_table_size` that holds the table avoids the cost
+([the numbers](../language.md#mysql-set-memory)).
 
 Put the same hint into a statement that reads a view made from such SQL, because
 MySQL drops the hint from the view's own body.
